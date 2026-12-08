@@ -42,13 +42,14 @@ SERVE OPTIONS:\n\
 \n\
 CHAT / RUN OPTIONS:\n\
   -v, --verbose           Verbose diagnostics (same as --dev)\n\
-  -p, --prompt <text>     Prompt text (required for `run`, rejected by `chat`)\n\
+  -p, --prompt <text>     Prompt text for `run` (or pipe it on stdin); rejected by `chat`\n\
   --system <text>         System prompt\n\
   --ctx <tokens>          Max context length, 256..=1048576 (default: 4096)\n\
   --max-tokens <n>        Max generated tokens, >= 1 (default: 2048)\n\
   --temp <f32>            Sampling temperature, finite and >= 0.0; 0.0 = greedy (default: 0.0)\n\
   --top-p <f32>           Nucleus sampling threshold, (0.0, 1.0] (default: 0.95)\n\
   --top-k <n>             Top-k sampling cap (default: 40; 0 = off)\n\
+  --stop <str>            Stop string: halts as soon as the reply ends with it (repeatable)\n\
   --effort <level>        Reasoning effort: none|minimal|low|medium|high|xhigh|max (default: none)\n\
   --raw                   Skip chat template (`run` only, rejected by `chat`)\n\
 \n\
@@ -108,6 +109,7 @@ const VALUE_TAKING_FLAGS: &[&str] = &[
     "--temperature",
     "--top-k",
     "--top-p",
+    "--stop",
     "--effort",
     "--version",
     // Legacy dev harness modes that read a value: without these, `--dev`
@@ -928,11 +930,44 @@ fn parse_serve_and_run(
 }
 
 
+/// Whether stdin can supply a prompt because it is a pipe or a file.
+fn stdin_is_piped() -> bool {
+    use std::io::IsTerminal as _;
+    !std::io::stdin().is_terminal()
+}
+
+/// Where `inkwell run` may take its prompt from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptSource {
+    /// `-p/--prompt` only: stdin is an interactive terminal.
+    Flag,
+    /// `-p/--prompt`, or the text piped into stdin.
+    Stdin,
+}
+
+impl PromptSource {
+    /// The source implied by the current process's stdin.
+    fn detect() -> Self {
+        if stdin_is_piped() {
+            Self::Stdin
+        } else {
+            Self::Flag
+        }
+    }
+}
+
 /// `inkwell run` needs a prompt: refuse before a multi-GB model download starts.
-fn check_run_prompt(cmd: &str, opts: &cli_ui::CliRunOpts) -> Result<(), CliError> {
-    if cmd == "run" && opts.prompt.is_none() {
+///
+/// A piped stdin (`PromptSource::Stdin`) can supply the prompt itself, so a
+/// missing `-p` is only a usage error on an interactive terminal.
+fn check_run_prompt(
+    cmd: &str,
+    opts: &cli_ui::CliRunOpts,
+    source: PromptSource,
+) -> Result<(), CliError> {
+    if cmd == "run" && opts.prompt.is_none() && source == PromptSource::Flag {
         return Err(CliError::usage(
-            "missing required option -p/--prompt for 'inkwell run'",
+            "missing required option -p/--prompt for 'inkwell run' (stdin is a terminal)",
         ));
     }
     Ok(())
@@ -944,6 +979,7 @@ fn parse_cli_opts(
     args: std::vec::IntoIter<String>,
     cmd: &str,
     dev_flag: DevMode,
+    source: PromptSource,
 ) -> Result<Option<cli_ui::CliRunOpts>, CliError> {
     let mut opts = cli_ui::CliRunOpts::default();
     let parsed = parse_model_argv(Argv::new(args), cmd, dev_flag, &mut |arg, argv| {
@@ -965,6 +1001,14 @@ fn parse_cli_opts(
                 opts.top_k = v
                     .parse()
                     .map_err(|_| CliError::usage(format!("invalid top-k: {v}")))?;
+            }
+            "--stop" => {
+                let v = argv.value("--stop")?;
+                // An empty stop string would end every reply immediately.
+                if v.is_empty() {
+                    return Err(CliError::usage("--stop needs a non-empty string"));
+                }
+                opts.stop.push(v);
             }
             "--raw" => {
                 argv.no_value("--raw")?;
@@ -990,7 +1034,7 @@ fn parse_cli_opts(
     }
     inkwell_run::runner::set_verbose(shared.verbose);
     // Validate the prompt before the model picker, which may download gigabytes.
-    check_run_prompt(cmd, &opts)?;
+    check_run_prompt(cmd, &opts, source)?;
     opts.model = resolve_model(model)?;
     Ok(Some(opts))
 }
@@ -1001,7 +1045,7 @@ fn run_chat_or_run(
     cmd: &'static str,
     dev_flag: DevMode,
 ) -> Result<(), CliError> {
-    let Some(opts) = parse_cli_opts(args, cmd, dev_flag)? else {
+    let Some(opts) = parse_cli_opts(args, cmd, dev_flag, PromptSource::detect())? else {
         return Ok(());
     };
     run_on_big_stack(move || {
@@ -1137,7 +1181,7 @@ mod tests {
         bare_verbose_error, check_run_prompt, dev_enabled_from, parse_cli_opts, parse_ctx,
         parse_host, parse_max_tokens, parse_models_args, parse_serve_and_run, parse_temp,
         parse_top_p, print_version, strip_dev_flag, truthy_flag, unknown_command, CliError, DevMode,
-        ModelsRequest, HELP_TEXT, MAX_CTX, MIN_CTX, MODELS_HELP,
+        ModelsRequest, PromptSource, HELP_TEXT, MAX_CTX, MIN_CTX, MODELS_HELP,
     };
     use crate::cli_ui::CliRunOpts;
     use crate::models;
@@ -1242,7 +1286,7 @@ mod tests {
         assert_eq!(err.exit_code(), 2);
 
         // The same checks run through the real option parser.
-        let err = parse_cli_opts(iter(&["m.gguf", "--top-p", "0"]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "--top-p", "0"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("--top-p 0 must fail while parsing");
         assert_eq!(err.exit_code(), 2);
     }
@@ -1251,18 +1295,18 @@ mod tests {
     fn run_without_prompt_fails_before_model_selection() {
         // A busy or empty model directory would make the picker download GBs;
         // the missing prompt must be reported first.
-        let err = parse_cli_opts(iter(&["m.gguf"]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("run without -p must fail");
         assert_eq!(err.exit_code(), 2);
         assert!(err.to_string().contains("-p/--prompt"), "got: {err}");
 
         let opts = CliRunOpts::default();
-        assert!(check_run_prompt("chat", &opts).is_ok(), "chat needs no prompt");
-        assert!(check_run_prompt("run", &opts).is_err());
+        assert!(check_run_prompt("chat", &opts, PromptSource::Flag).is_ok(), "chat needs no prompt");
+        assert!(check_run_prompt("run", &opts, PromptSource::Flag).is_err());
 
         // With a prompt the parse succeeds and never touches the model dir
         // because the model was given explicitly.
-        let parsed = parse_cli_opts(iter(&["m.gguf", "-p", "hi"]), "run", DevMode::Off)
+        let parsed = parse_cli_opts(iter(&["m.gguf", "-p", "hi"]), "run", DevMode::Off, PromptSource::Flag)
             .expect("run with prompt")
             .expect("help was not requested");
         assert_eq!(parsed.model, "m.gguf");
@@ -1270,15 +1314,80 @@ mod tests {
 
     #[test]
     fn help_flag_returns_cleanly_instead_of_exiting() {
-        let parsed = parse_cli_opts(iter(&["m.gguf", "--help"]), "run", DevMode::Off)
+        let parsed = parse_cli_opts(iter(&["m.gguf", "--help"]), "run", DevMode::Off, PromptSource::Flag)
             .expect("--help is not an error");
         assert!(parsed.is_none(), "--help must not build options");
     }
 
     #[test]
+    fn piped_stdin_supplies_the_run_prompt() {
+        // `cat prompt.txt | inkwell run m.gguf` is valid: the prompt comes from
+        // the pipe, so parsing must not demand -p.
+        let opts = parse_cli_opts(iter(&["m.gguf"]), "run", DevMode::Off, PromptSource::Stdin)
+            .expect("piped stdin is not a usage error")
+            .expect("help was not requested");
+        assert_eq!(opts.model, "m.gguf");
+        assert!(
+            opts.prompt.is_none(),
+            "the prompt is read from stdin at run time"
+        );
+
+        // A terminal cannot supply a prompt, so the clear message stays.
+        let err = parse_cli_opts(iter(&["m.gguf"]), "run", DevMode::Off, PromptSource::Flag)
+            .expect_err("a terminal needs -p");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains("-p/--prompt"), "got: {err}");
+    }
+
+    #[test]
+    fn stop_flag_is_repeatable_and_accepts_both_spellings() {
+        let opts = parse_cli_opts(
+            iter(&["m.gguf", "-p", "hi", "--stop", "FOO", "--stop=BAR"]),
+            "run",
+            DevMode::Off,
+            PromptSource::Flag,
+        )
+        .expect("--stop parses")
+        .expect("help was not requested");
+        assert_eq!(opts.stop, ["FOO".to_owned(), "BAR".to_owned()]);
+
+        // `chat` accepts stop strings as well.
+        let opts = parse_cli_opts(
+            iter(&["m.gguf", "--stop", "END"]),
+            "chat",
+            DevMode::Off,
+            PromptSource::Flag,
+        )
+        .expect("chat accepts --stop")
+        .expect("help was not requested");
+        assert_eq!(opts.stop, ["END".to_owned()]);
+
+        // An empty stop string would end every reply immediately.
+        let err = parse_cli_opts(
+            iter(&["m.gguf", "-p", "hi", "--stop="]),
+            "run",
+            DevMode::Off,
+            PromptSource::Flag,
+        )
+        .expect_err("empty --stop must be rejected");
+        assert_eq!(err.exit_code(), 2, "got: {err}");
+
+        // `--stop` takes a value, so `--stop --dev` is a stop string, not the
+        // global developer flag.
+        let (rest, dev) = strip_dev_flag(argv(&["run", "m.gguf", "--stop", "--dev"]));
+        assert!(!dev, "--dev is the value of --stop here");
+        assert_eq!(rest, ["run", "m.gguf", "--stop", "--dev"]);
+
+        assert!(
+            HELP_TEXT.contains("--stop"),
+            "help must document --stop"
+        );
+    }
+
+    #[test]
     fn chat_rejects_prompt_and_raw_options() {
         for flag in ["-p", "--prompt"] {
-            let err = parse_cli_opts(iter(&["m.gguf", flag, "hi"]), "chat", DevMode::Off)
+            let err = parse_cli_opts(iter(&["m.gguf", flag, "hi"]), "chat", DevMode::Off, PromptSource::Flag)
                 .expect_err("chat must reject prompt flags");
             assert_eq!(err.exit_code(), 2);
             assert_eq!(
@@ -1286,14 +1395,14 @@ mod tests {
                 format!("option {flag} is only valid for 'inkwell run', not 'inkwell chat'")
             );
         }
-        let err = parse_cli_opts(iter(&["m.gguf", "--raw"]), "chat", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "--raw"]), "chat", DevMode::Off, PromptSource::Flag)
             .expect_err("chat must reject --raw");
         assert_eq!(err.exit_code(), 2);
         assert_eq!(
             err.to_string(),
             "option --raw is only valid for 'inkwell run', not 'inkwell chat'"
         );
-        let opts = parse_cli_opts(iter(&["m.gguf", "-p", "hi"]), "run", DevMode::Off)
+        let opts = parse_cli_opts(iter(&["m.gguf", "-p", "hi"]), "run", DevMode::Off, PromptSource::Flag)
             .expect("run prompt")
             .expect("help was not requested");
         assert_eq!(opts.prompt.as_deref(), Some("hi"));
@@ -1301,11 +1410,11 @@ mod tests {
 
     #[test]
     fn extra_positional_argument_is_not_reported_as_an_unknown_flag() {
-        let err = parse_cli_opts(iter(&["m.gguf", "second.gguf"]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "second.gguf"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("extra positional");
         assert_eq!(err.to_string(), "unexpected extra positional argument: second.gguf");
 
-        let err = parse_cli_opts(iter(&["m.gguf", "--nope"]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "--nope"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("unknown flag");
         assert_eq!(err.to_string(), "unknown option for run: --nope");
         assert_eq!(err.exit_code(), 2);
@@ -1313,7 +1422,7 @@ mod tests {
 
     #[test]
     fn invalid_effort_is_rejected_before_model_load() {
-        let err = parse_cli_opts(iter(&["m.gguf", "--effort", "bogus"]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "--effort", "bogus"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("bad effort");
         assert!(err.to_string().contains("unknown reasoning_effort"), "got: {err}");
         assert_eq!(err.exit_code(), 2);
@@ -1446,6 +1555,7 @@ mod tests {
             ]),
             "run",
             DevMode::Off,
+            PromptSource::Flag,
         )
         .expect("inline values parse")
         .expect("help was not requested");
@@ -1460,25 +1570,25 @@ mod tests {
         assert_eq!(opts.effort, "low");
 
         // A positional model path that contains `=` is not split.
-        let opts = parse_cli_opts(iter(&["m=1.gguf", "-p", "hi"]), "run", DevMode::Off)
+        let opts = parse_cli_opts(iter(&["m=1.gguf", "-p", "hi"]), "run", DevMode::Off, PromptSource::Flag)
             .expect("positional with =")
             .expect("help was not requested");
         assert_eq!(opts.model, "m=1.gguf");
 
         // The attached value goes through the same range checks.
-        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--temp=-1"]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--temp=-1"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("negative temp");
         assert_eq!(err.exit_code(), 2);
         assert_eq!(err.to_string(), "invalid temp: -1 (must be finite and >= 0.0)");
-        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--ctx=1"]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--ctx=1"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("ctx below the minimum");
         assert_eq!(err.exit_code(), 2);
 
         // A switch never takes a value, and an empty value is still validated.
-        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--raw=1"]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--raw=1"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("--raw takes no value");
         assert_eq!(err.to_string(), "option --raw does not take a value");
-        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--ctx="]), "run", DevMode::Off)
+        let err = parse_cli_opts(iter(&["m.gguf", "-p", "hi", "--ctx="]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("empty ctx");
         assert_eq!(err.to_string(), "invalid ctx: ");
 

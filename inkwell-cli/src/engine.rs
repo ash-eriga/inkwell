@@ -16,6 +16,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// GGUF tokenizer sidecar that ships next to the EXL3 safetensors shards.
 pub const TOKENIZER_GGUF: &str = "Inkling-2-Mini-UD-IQ2_XXS.gguf";
 
+/// Repetition-penalty history depth.
+///
+/// `Penalties::last_n` is 64, so older ids never affect a sample; dropping them
+/// keeps a long generation from growing its history without bound.
+const PENALTY_WINDOW: usize = 64;
+
 /// Sampling and stop controls for one generation request.
 #[derive(Debug, Clone)]
 pub struct GenParams {
@@ -120,29 +126,121 @@ impl GenStats {
     }
 }
 
-/// Bytes of the current chunk that precede the first stop-string occurrence
-/// in the accumulated tail. `current_text` has not been emitted yet, while the
-/// earlier tail bytes have; therefore a match starting in those earlier bytes
-/// leaves zero bytes to emit from this chunk.
-fn stop_prefix_len(content_tail: &str, current_text: &str, stops: &[String]) -> Option<usize> {
-    let hit = stops
-        .iter()
-        .filter(|s| !s.is_empty())
-        .filter_map(|s| content_tail.find(s.as_str()).map(|pos| (pos, s.len())))
-        .min_by_key(|(pos, _)| *pos)?;
-    let current_start = content_tail.len().saturating_sub(current_text.len());
-    let mut keep = hit.0.saturating_sub(current_start).min(current_text.len());
-    while keep > 0 && !current_text.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    Some(keep)
-}
-
 /// Tokens actually processed by prefill for a `prompt_len`-token prompt when
 /// the KV cache already held `start_pos` tokens. The last prompt token seeds
 /// decoding and never belongs to the prefill delta, so it is excluded.
 fn prefill_delta_len(prompt_len: usize, start_pos: usize) -> usize {
     prompt_len.saturating_sub(1).saturating_sub(start_pos)
+}
+
+/// Largest index `<= idx` that is a UTF-8 character boundary in `s`.
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Byte offset of the earliest stop-string occurrence in `hay`, if any.
+fn find_stop(hay: &str, stops: &[String]) -> Option<usize> {
+    stops
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| hay.find(s.as_str()))
+        .min()
+}
+
+/// Bytes at the tail of `buf` that must be held back because they could still
+/// grow into a stop string.
+///
+/// Only a tail that is a proper prefix of some stop string is held, so ordinary
+/// text streams out as soon as it cannot become a match.
+fn prefix_holdback_len(buf: &str, stops: &[String], max_stop_len: usize) -> usize {
+    let max_hold = max_stop_len.saturating_sub(1).min(buf.len());
+    for len in (1..=max_hold).rev() {
+        let start = buf.len() - len;
+        if !buf.is_char_boundary(start) {
+            continue;
+        }
+        let tail = &buf[start..];
+        if stops
+            .iter()
+            .any(|s| s.len() > tail.len() && s.starts_with(tail))
+        {
+            return len;
+        }
+    }
+    0
+}
+
+/// Result of feeding one decoded content chunk through a [`StopGate`].
+#[derive(Debug, PartialEq, Eq)]
+enum GateOut {
+    /// Emit these bytes (possibly none) and keep generating.
+    Continue(String),
+    /// A stop string matched: emit these bytes (possibly none), then halt.
+    Stop(String),
+}
+
+/// Holds back reply bytes that could still turn into a stop string.
+///
+/// Without the holdback a stop split across two chunks (`"ST"` + `"OP"` for
+/// stop `"STOP"`) would leak its prefix into the stream before the match is
+/// detected. Held bytes are released when generation ends without a match.
+#[derive(Debug, Default)]
+struct StopGate {
+    /// Bytes received but not yet safe to emit.
+    pending: String,
+    /// Longest stop string (`0` = nothing to wait for, hold nothing back).
+    max_stop_len: usize,
+}
+
+impl StopGate {
+    fn new(stops: &[String]) -> Self {
+        Self {
+            pending: String::new(),
+            max_stop_len: stops.iter().map(String::len).max().unwrap_or(0),
+        }
+    }
+
+    /// `true` when no usable stop string is configured.
+    fn disabled(&self) -> bool {
+        self.max_stop_len == 0
+    }
+
+    /// Append `text` and decide which bytes may be emitted now.
+    fn feed(&mut self, text: &str, stops: &[String]) -> GateOut {
+        let before = self.pending.len();
+        self.pending.push_str(text);
+        if self.disabled() {
+            return GateOut::Continue(std::mem::take(&mut self.pending));
+        }
+        // A match completed by `text` must start inside this window: a stop
+        // string spans at most `max_stop_len` bytes and has to reach into the
+        // bytes appended just now, so scanning from byte 0 every token is wasted
+        // work on a long reply.
+        let window_start = floor_char_boundary(
+            &self.pending,
+            before.saturating_sub(self.max_stop_len - 1),
+        );
+        if let Some(hit) = find_stop(&self.pending[window_start..], stops) {
+            let end = window_start + hit;
+            let mut emitted = std::mem::take(&mut self.pending);
+            emitted.truncate(end);
+            return GateOut::Stop(emitted);
+        }
+        let hold = prefix_holdback_len(&self.pending, stops, self.max_stop_len);
+        let emit_len = self.pending.len() - hold;
+        let mut emitted = std::mem::take(&mut self.pending);
+        self.pending = emitted.split_off(emit_len);
+        GateOut::Continue(emitted)
+    }
+
+    /// Everything still held back when generation ended without a stop match.
+    fn flush(&mut self) -> String {
+        std::mem::take(&mut self.pending)
+    }
 }
 
 /// Incremental UTF-8 decoder that buffers incomplete multi-byte sequences across tokens.
@@ -152,46 +250,46 @@ struct Utf8StreamDecoder {
 }
 
 impl Utf8StreamDecoder {
-    fn push(&mut self, bytes: &[u8]) -> String {
+    /// Decode `bytes`, appending every complete sequence to `out`.
+    ///
+    /// An invalid byte yields one `U+FFFD`; an incomplete trailing sequence is
+    /// kept for the next call.
+    fn push_into(&mut self, bytes: &[u8], out: &mut String) {
         self.buf.extend_from_slice(bytes);
-        let mut out = String::new();
-        loop {
+        while !self.buf.is_empty() {
             match std::str::from_utf8(&self.buf) {
                 Ok(s) => {
                     out.push_str(s);
                     self.buf.clear();
-                    break;
+                    return;
                 }
                 Err(e) => {
                     let valid = e.valid_up_to();
                     if valid > 0 {
-                        out.push_str(
-                            std::str::from_utf8(&self.buf[..valid]).expect("valid prefix"),
-                        );
+                        // SAFETY: `valid_up_to` is exactly the length of the
+                        // valid UTF-8 prefix `from_utf8` just accepted, so
+                        // re-validating it with a second scan is wasted work.
+                        out.push_str(unsafe { std::str::from_utf8_unchecked(&self.buf[..valid]) });
                     }
-                    match e.error_len() {
-                        Some(bad) => {
-                            out.push('\u{FFFD}');
-                            self.buf.drain(..valid + bad);
-                        }
-                        None => {
-                            self.buf.drain(..valid);
-                            break;
-                        }
-                    }
+                    let Some(bad) = e.error_len() else {
+                        // Incomplete trailing sequence: keep it for the next push.
+                        self.buf.drain(..valid);
+                        return;
+                    };
+                    out.push('\u{FFFD}');
+                    self.buf.drain(..valid + bad);
                 }
             }
         }
-        out
     }
 
-    fn flush(&mut self) -> String {
+    /// Decode whatever is left, replacing a truncated tail with `U+FFFD`.
+    fn flush_into(&mut self, out: &mut String) {
         if self.buf.is_empty() {
-            return String::new();
+            return;
         }
-        let s = String::from_utf8_lossy(&self.buf).into_owned();
+        out.push_str(&String::from_utf8_lossy(&self.buf));
         self.buf.clear();
-        s
     }
 }
 
@@ -208,12 +306,18 @@ pub struct Engine {
     cached_ids: Vec<u32>,
     /// Shortest prompt delta worth batching (`INKWELL_PREFILL_MIN`, read once at load).
     prefill_min: usize,
-    /// Batched prefill on/off (`INKWELL_NO_PREFILL`, read once at load).
+    /// Batched prefill on/off (EXL3 checkpoints only, `INKWELL_NO_PREFILL`, read once at load).
     prefill_batched: bool,
 }
 
 impl Engine {
     /// Load a model directory (EXL3 safetensors + GGUF tokenizer sidecar) or standalone `.gguf`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when the GGUF (or its `INKWELL_TOK_GGUF` override) cannot be
+    /// opened, the tokenizer cannot be built from it, a standalone GGUF carries an
+    /// invalid config, or the weights fail to load into the runner.
     pub fn load(model_path: &str, max_ctx: usize) -> Result<Self, String> {
         inkwell_run::prof::init();
         let p = Path::new(model_path);
@@ -282,7 +386,10 @@ impl Engine {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(24);
-        let prefill_batched = std::env::var_os("INKWELL_NO_PREFILL").is_none();
+        // `Runner::prefill_chunked` panics on a non-EXL3 model when the prompt
+        // spans more than one row, so gate batched prefill on EXL3 support.
+        let prefill_batched =
+            runner.supports_batched_prefill() && std::env::var_os("INKWELL_NO_PREFILL").is_none();
         Ok(Self {
             runner,
             tokenizer,
@@ -316,14 +423,23 @@ impl Engine {
     /// Run prefill + decode for `prompt_ids`, invoking `on_chunk` for each decoded piece.
     ///
     /// `cancel` is polled before prefill, between serial prefill tokens, and before
-    /// every decode step, so a client that hung up stops costing GPU time at once.
-    /// Return `false` from `on_chunk` to abort early as well (e.g., a dead channel).
+    /// every decode step, so a client that hung up (or Ctrl+C in the terminal) stops
+    /// costing GPU time at once. Return `false` from `on_chunk` to abort early too.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` for an empty prompt, a prompt that does not fit `max_ctx`,
+    /// a context position overflow, or a tokenizer decode failure.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "prefill -> decode -> flush reads better as one linear pipeline"
+    )]
     pub fn generate<F>(
         &mut self,
         prompt_ids: &[u32],
         params: &GenParams,
         cancel: &AtomicBool,
-        mut on_chunk: F,
+        on_chunk: F,
     ) -> Result<GenStats, String>
     where
         F: FnMut(GenChunk) -> bool,
@@ -344,82 +460,33 @@ impl Engine {
         if cancel.load(Ordering::Relaxed) {
             return Ok(empty_stats(prompt_len));
         }
-        // Reuse existing KV + conv state when the new prompt strictly extends the
-        // exact token sequence already committed on the GPU (multi-turn chat / serve).
-        let can_reuse = !self.cached_ids.is_empty()
-            && self.cached_ids.len() < prompt_len
-            && prompt_ids.starts_with(&self.cached_ids);
-
-        let start_pos = if can_reuse {
-            self.cached_ids.len()
-        } else {
-            self.runner.reset();
-            self.cached_ids.clear();
-            0
-        };
 
         let t_prefill = Instant::now();
-        let mut pos = i64::try_from(start_pos).map_err(|_| "start position overflow".to_owned())?;
-        if start_pos < prompt_len - 1 {
-            let delta = &prompt_ids[start_pos..prompt_len - 1];
-            self.prefill(delta, pos, cancel)?;
-            if cancel.load(Ordering::Relaxed) {
-                // Prefill stopped part-way: report what was done and never decode.
-                let mut stats = empty_stats(prompt_len);
-                stats.prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
-                stats.prefilled_tokens = self.cached_ids.len().saturating_sub(start_pos);
-                return Ok(stats);
-            }
-            pos += i64::try_from(delta.len()).map_err(|_| "prompt too long".to_owned())?;
-            self.runner.clear_step_cache();
+        let prefill = self.prefill_prompt(prompt_ids, cancel, t_prefill)?;
+        if prefill.cancelled {
+            // Prefill stopped part-way: report what was done and never decode.
+            let mut stats = empty_stats(prompt_len);
+            stats.prefilled_tokens = prefill.prefilled_tokens;
+            stats.prefill_ms = prefill.prefill_ms;
+            return Ok(stats);
         }
-        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
-        let prefilled_tokens = prefill_delta_len(prompt_len, start_pos);
+        let mut pos = prefill.pos;
 
         let t_decode = Instant::now();
-        let max_gen = params
-            .max_tokens
-            .min(self.max_ctx.saturating_sub(prompt_len));
-        let seed = params.seed.unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(42, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
-        });
-        let mut rng = Rng::new(seed);
-        let sampler = Sampler {
-            top_k: params.top_k,
-            top_p: params.top_p,
-            min_p: params.min_p,
-            temperature: params.temperature,
-        };
-        let penalties = Penalties {
-            repeat: params.repeat_penalty,
-            frequency: params.frequency_penalty,
-            presence: params.presence_penalty,
-            last_n: 64,
-        };
-        // Penalties only reorder the distribution, so they are free to skip when
-        // they are all at their disabled values.
-        let no_penalties = (params.repeat_penalty - 1.0).abs() < 1e-6
-            && params.frequency_penalty == 0.0
-            && params.presence_penalty == 0.0;
-        let fast_greedy = params.temperature == 0.0 && no_penalties;
+        let DecodeSetup {
+            max_gen,
+            mut rng,
+            sampler,
+            penalties,
+            fast_greedy,
+        } = decode_setup(params, self.max_ctx, prompt_len);
         let mut parser = InklingStreamParser::from_ids(self.special);
         let eos_id = self.special.eos_id;
-        let eot_id = self.special.eot_id;
+        let end_turn_id = self.special.eot_id;
 
-        let mut content_dec = Utf8StreamDecoder::default();
-        let mut reasoning_dec = Utf8StreamDecoder::default();
-        let mut header_dec = Utf8StreamDecoder::default();
-        let mut tool_dec = Utf8StreamDecoder::default();
-        let mut header_buf = String::new();
-        let mut tool_buf = String::new();
-        let mut active_tool_channel: Option<StreamChannel> = None;
-        let mut recent: Vec<u32> = Vec::with_capacity(max_gen.min(256));
+        let mut streamer = Streamer::new(on_chunk, &params.stop);
+        let mut recent: Vec<u32> = Vec::with_capacity(PENALTY_WINDOW);
         let mut tok_bytes: Vec<u8> = Vec::with_capacity(32);
-        let mut content_tail = String::new();
-        let max_stop_len = params.stop.iter().map(String::len).max().unwrap_or(0);
-
         let mut cur_id = prompt_ids[prompt_len - 1];
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
@@ -428,6 +495,12 @@ impl Engine {
         // so flushing them would leak a trailing U+FFFD into the reply.
         let mut cut_mid_stream = false;
 
+        // `pos` is the KV position prefill left off at, not a loop index, so
+        // `enumerate` would not express it.
+        #[allow(
+            clippy::explicit_counter_loop,
+            reason = "pos continues from the prefill position instead of starting at zero"
+        )]
         for _ in 0..max_gen {
             // Per-decode-step cancellation: a hung-up client burns at most one
             // more token before the engine wins back its GPU time.
@@ -447,134 +520,104 @@ impl Engine {
             pos += 1;
             cur_id = next_id;
             completion_tokens += 1;
-            recent.push(next_id);
+            if !fast_greedy {
+                recent.push(next_id);
+                if recent.len() > PENALTY_WINDOW {
+                    recent.remove(0);
+                }
+            }
 
             let action = if params.chat_mode {
                 parser.feed(next_id)
-            } else if next_id == eos_id || eot_id == Some(next_id) {
+            } else if next_id == eos_id || end_turn_id == Some(next_id) {
                 TokenAction::Stop
             } else {
                 TokenAction::Emit(StreamChannel::Content)
             };
 
             match action {
+                // Natural end of sequence: flush the decoders afterwards.
                 TokenAction::Stop => {
                     finish_reason = "stop";
                     break;
                 }
                 TokenAction::Skip => {}
-                TokenAction::EndMessage(channel) => {
-                    if matches!(channel, StreamChannel::ToolJson | StreamChannel::ToolText) {
-                        header_buf.push_str(&header_dec.flush());
-                        tool_buf.push_str(&tool_dec.flush());
-                        let keep_going =
-                            if let Some(tc) = parse_tool_invocation(channel, &header_buf, &tool_buf) {
-                                on_chunk(GenChunk::ToolCall(tc))
-                            } else if !tool_buf.is_empty() {
-                                on_chunk(GenChunk::Content(std::mem::take(&mut tool_buf)))
-                            } else {
-                                true
-                            };
-                        if !keep_going {
-                            finish_reason = "stop";
-                            cut_mid_stream = true;
-                            break;
-                        }
-                        tool_buf.clear();
-                        active_tool_channel = None;
-                    }
-                    let _ = header_dec.flush();
-                    header_buf.clear();
-                }
-                TokenAction::Emit(channel) => {
+                other => {
                     tok_bytes.clear();
                     self.tokenizer
                         .decode_bytes_into(next_id, &mut tok_bytes)
                         .map_err(|e| format!("decode error: {e}"))?;
-                    match channel {
-                        StreamChannel::Header => {
-                            header_buf.push_str(&header_dec.push(&tok_bytes));
-                        }
-                        StreamChannel::ToolJson | StreamChannel::ToolText => {
-                            active_tool_channel = Some(channel);
-                            tool_buf.push_str(&tool_dec.push(&tok_bytes));
-                        }
-                        StreamChannel::Content | StreamChannel::Reasoning => {
-                            let text = match channel {
-                                StreamChannel::Content => content_dec.push(&tok_bytes),
-                                StreamChannel::Reasoning => reasoning_dec.push(&tok_bytes),
-                                _ => unreachable!(),
-                            };
-                            if text.is_empty() {
-                                continue;
-                            }
-                            if channel == StreamChannel::Content && !params.stop.is_empty() {
-                                content_tail.push_str(&text);
-                                if let Some(keep) = stop_prefix_len(&content_tail, &text, &params.stop) {
-                                    if keep > 0
-                                        && !on_chunk(GenChunk::Content(text[..keep].to_owned()))
-                                    {
-                                        finish_reason = "stop";
-                                        cut_mid_stream = true;
-                                        break;
-                                    }
-                                    finish_reason = "stop";
-                                    cut_mid_stream = true;
-                                    break;
-                                }
-                                if content_tail.len() > max_stop_len + 64 {
-                                    let trim = content_tail.len() - (max_stop_len + 32);
-                                    let idx = content_tail
-                                        .char_indices()
-                                        .find(|(i, _)| *i >= trim)
-                                        .map_or(0, |(i, _)| i);
-                                    content_tail.drain(..idx);
-                                }
-                            }
-                            let keep_going = match channel {
-                                StreamChannel::Content => on_chunk(GenChunk::Content(text)),
-                                StreamChannel::Reasoning => on_chunk(GenChunk::Reasoning(text)),
-                                _ => unreachable!(),
-                            };
-                            if !keep_going {
-                                finish_reason = "stop";
-                                cut_mid_stream = true;
-                                break;
-                            }
-                        }
+                    if !streamer.act(other, &tok_bytes) {
+                        finish_reason = "stop";
+                        cut_mid_stream = true;
+                        break;
                     }
                 }
             }
         }
 
         if !cut_mid_stream {
-            let rem_r = reasoning_dec.flush();
-            if !rem_r.is_empty() {
-                let _ = on_chunk(GenChunk::Reasoning(rem_r));
-            }
-            let rem_c = content_dec.flush();
-            if !rem_c.is_empty() {
-                let _ = on_chunk(GenChunk::Content(rem_c));
-            }
-            if let Some(ch) = active_tool_channel {
-                header_buf.push_str(&header_dec.flush());
-                tool_buf.push_str(&tool_dec.flush());
-                if !tool_buf.is_empty() {
-                    if let Some(tc) = parse_tool_invocation(ch, &header_buf, &tool_buf) {
-                        let _ = on_chunk(GenChunk::ToolCall(tc));
-                    }
-                }
-            }
+            streamer.finish();
         }
-
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
         Ok(GenStats {
             prompt_tokens: prompt_len,
-            prefilled_tokens,
+            prefilled_tokens: prefill.prefilled_tokens,
             completion_tokens,
-            prefill_ms,
+            prefill_ms: prefill.prefill_ms,
             decode_ms,
             finish_reason,
+        })
+    }
+
+    /// Bring the runner's KV + conv state up to `prompt_ids[..len - 1]`.
+    ///
+    /// The last prompt token seeds decoding and is never prefilled.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when a context position or length does not fit `i64`/`max_ctx`.
+    fn prefill_prompt(
+        &mut self,
+        prompt_ids: &[u32],
+        cancel: &AtomicBool,
+        t0: Instant,
+    ) -> Result<PrefillOutcome, String> {
+        let prompt_len = prompt_ids.len();
+        // Reuse existing KV + conv state when the new prompt strictly extends the
+        // exact token sequence already committed on the GPU (multi-turn chat / serve).
+        let can_reuse = !self.cached_ids.is_empty()
+            && self.cached_ids.len() < prompt_len
+            && prompt_ids.starts_with(&self.cached_ids);
+
+        let start_pos = if can_reuse {
+            self.cached_ids.len()
+        } else {
+            self.runner.reset();
+            self.cached_ids.clear();
+            0
+        };
+
+        let mut pos = i64::try_from(start_pos).map_err(|_| "start position overflow".to_owned())?;
+        if start_pos < prompt_len - 1 {
+            let delta = &prompt_ids[start_pos..prompt_len - 1];
+            self.prefill(delta, pos, cancel)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(PrefillOutcome {
+                    pos,
+                    prefill_ms: t0.elapsed().as_secs_f64() * 1e3,
+                    prefilled_tokens: self.cached_ids.len().saturating_sub(start_pos),
+                    cancelled: true,
+                });
+            }
+            pos += i64::try_from(delta.len()).map_err(|_| "prompt too long".to_owned())?;
+            self.runner.clear_step_cache();
+        }
+        Ok(PrefillOutcome {
+            pos,
+            prefill_ms: t0.elapsed().as_secs_f64() * 1e3,
+            prefilled_tokens: prefill_delta_len(prompt_len, start_pos),
+            cancelled: false,
         })
     }
 
@@ -584,6 +627,10 @@ impl Engine {
     /// cancelled prefill never leaves the engine claiming state it does not have.
     /// The batched prefill's last-row logits belong to the token before the decode
     /// seed and are never sampled, so only the state write matters.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` when `pos + delta.len()` would index past `max_ctx`.
     fn prefill(&mut self, delta: &[u32], pos: i64, cancel: &AtomicBool) -> Result<(), String> {
         if delta.is_empty() {
             return Ok(());
@@ -600,7 +647,9 @@ impl Engine {
         }
 
         if self.prefill_batched && delta.len() >= self.prefill_min {
-            self.runner.prefill_chunked(delta, pos);
+            // Batched prefill only needs the KV state, never the last-row logits.
+            let pos_u = usize::try_from(pos).map_err(|_| "negative prefill position".to_owned())?;
+            self.runner.prefill_chunked_state_only(delta, pos_u);
             self.cached_ids.extend_from_slice(delta);
             return Ok(());
         }
@@ -619,6 +668,233 @@ impl Engine {
     }
 }
 
+/// What [`Engine::prefill_prompt`] did.
+#[derive(Debug, Clone, Copy)]
+struct PrefillOutcome {
+    /// Position of the decode seed token.
+    pos: i64,
+    /// Wall-clock prefill time in milliseconds.
+    prefill_ms: f64,
+    /// Prompt tokens actually processed in this call.
+    prefilled_tokens: usize,
+    /// Cancellation stopped prefill part-way: the caller must not decode.
+    cancelled: bool,
+}
+
+/// Sampling state for one decode loop, resolved once from [`GenParams`].
+#[derive(Debug)]
+struct DecodeSetup {
+    /// Tokens this call may still generate.
+    max_gen: usize,
+    /// Deterministic RNG, seeded from `params.seed` or the clock.
+    rng: Rng,
+    /// Top-k / top-p / min-p / temperature.
+    sampler: Sampler,
+    /// Repetition penalties over the recent-token window.
+    penalties: Penalties,
+    /// `true` when the greedy step can skip penalties and sampling entirely.
+    fast_greedy: bool,
+}
+
+/// Resolve the decode-loop sampling knobs for `params`.
+fn decode_setup(params: &GenParams, max_ctx: usize, prompt_len: usize) -> DecodeSetup {
+    let max_gen = params.max_tokens.min(max_ctx.saturating_sub(prompt_len));
+    let seed = params.seed.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(42, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+    });
+    // Penalties only reorder the distribution, so they are free to skip when
+    // they are all at their disabled values.
+    let no_penalties = (params.repeat_penalty - 1.0).abs() < 1e-6
+        && params.frequency_penalty == 0.0
+        && params.presence_penalty == 0.0;
+    DecodeSetup {
+        max_gen,
+        rng: Rng::new(seed),
+        sampler: Sampler {
+            top_k: params.top_k,
+            top_p: params.top_p,
+            min_p: params.min_p,
+            temperature: params.temperature,
+        },
+        penalties: Penalties {
+            repeat: params.repeat_penalty,
+            frequency: params.frequency_penalty,
+            presence: params.presence_penalty,
+            last_n: PENALTY_WINDOW,
+        },
+        fast_greedy: params.temperature == 0.0 && no_penalties,
+    }
+}
+
+/// Per-generation streaming state: one decoder per channel, the stop gate, the
+/// tool payload buffers, and the consumer callback.
+///
+/// It owns the `[thinking]`/content/tool bookkeeping that used to sit inline in
+/// [`Engine::generate`], so an aborted stream, a stop string, and an end-of-turn
+/// tool payload all take the same path.
+struct Streamer<'a, F> {
+    on_chunk: F,
+    /// Stop strings, borrowed from the request params.
+    stops: &'a [String],
+    stop_gate: StopGate,
+    content_dec: Utf8StreamDecoder,
+    reasoning_dec: Utf8StreamDecoder,
+    header_dec: Utf8StreamDecoder,
+    tool_dec: Utf8StreamDecoder,
+    /// Raw tool name between `<|message_model|>` and `<|content_*|>`.
+    header_buf: String,
+    /// Raw tool payload accumulated for the open tool block.
+    tool_buf: String,
+    /// Scratch for one decoded text chunk.
+    text_buf: String,
+    /// Channel of the open tool block (`None` = no tool block in flight).
+    ///
+    /// The channel is read when generation ends before `<|end_message|>`, so it
+    /// cannot collapse to a bare `bool`.
+    tool_channel: Option<StreamChannel>,
+}
+
+impl<'a, F> Streamer<'a, F>
+where
+    F: FnMut(GenChunk) -> bool,
+{
+    fn new(on_chunk: F, stops: &'a [String]) -> Self {
+        Self {
+            on_chunk,
+            stops,
+            stop_gate: StopGate::new(stops),
+            content_dec: Utf8StreamDecoder::default(),
+            reasoning_dec: Utf8StreamDecoder::default(),
+            header_dec: Utf8StreamDecoder::default(),
+            tool_dec: Utf8StreamDecoder::default(),
+            header_buf: String::new(),
+            tool_buf: String::new(),
+            text_buf: String::new(),
+            tool_channel: None,
+        }
+    }
+
+    /// Apply one parser action to the bytes decoded from `next_id`; `false`
+    /// means the decode loop must stop.
+    fn act(&mut self, action: TokenAction, bytes: &[u8]) -> bool {
+        match action {
+            TokenAction::Emit(channel) => self.emit(channel, bytes),
+            TokenAction::EndMessage(channel) => self.end_message(channel),
+            TokenAction::Stop | TokenAction::Skip => true,
+        }
+    }
+
+    fn emit(&mut self, channel: StreamChannel, bytes: &[u8]) -> bool {
+        match channel {
+            StreamChannel::Header => {
+                self.header_dec.push_into(bytes, &mut self.header_buf);
+                true
+            }
+            StreamChannel::ToolJson | StreamChannel::ToolText => {
+                self.tool_channel = Some(channel);
+                self.tool_dec.push_into(bytes, &mut self.tool_buf);
+                true
+            }
+            StreamChannel::Reasoning => {
+                self.reasoning_dec.push_into(bytes, &mut self.text_buf);
+                if self.text_buf.is_empty() {
+                    return true;
+                }
+                let text = std::mem::take(&mut self.text_buf);
+                (self.on_chunk)(GenChunk::Reasoning(text))
+            }
+            StreamChannel::Content => {
+                self.content_dec.push_into(bytes, &mut self.text_buf);
+                self.content()
+            }
+        }
+    }
+
+    /// Emit the decoded content chunk sitting in `text_buf` through the stop gate.
+    fn content(&mut self) -> bool {
+        if self.text_buf.is_empty() {
+            return true;
+        }
+        let text = std::mem::take(&mut self.text_buf);
+        if self.stop_gate.disabled() {
+            return (self.on_chunk)(GenChunk::Content(text));
+        }
+        match self.stop_gate.feed(&text, self.stops) {
+            GateOut::Continue(emitted) => {
+                emitted.is_empty() || (self.on_chunk)(GenChunk::Content(emitted))
+            }
+            GateOut::Stop(emitted) => {
+                if !emitted.is_empty() {
+                    let _ = (self.on_chunk)(GenChunk::Content(emitted));
+                }
+                false
+            }
+        }
+    }
+
+    fn end_message(&mut self, channel: StreamChannel) -> bool {
+        let is_tool = matches!(channel, StreamChannel::ToolJson | StreamChannel::ToolText);
+        if is_tool {
+            self.tool_dec.flush_into(&mut self.tool_buf);
+        }
+        self.header_dec.flush_into(&mut self.header_buf);
+        let keep_going = if is_tool { self.flush_tool() } else { true };
+        self.header_buf.clear();
+        if is_tool {
+            self.tool_buf.clear();
+        }
+        keep_going
+    }
+
+    /// Parse the buffered tool payload into a [`GenChunk::ToolCall`].
+    ///
+    /// A payload that does not parse is passed through as content so a malformed
+    /// call is never silently dropped; an empty payload emits nothing.
+    fn flush_tool(&mut self) -> bool {
+        let Some(channel) = self.tool_channel.take() else {
+            return true;
+        };
+        let parsed = parse_tool_invocation(channel, &self.header_buf, &self.tool_buf);
+        if let Some(tc) = parsed {
+            return (self.on_chunk)(GenChunk::ToolCall(tc));
+        }
+        if self.tool_buf.is_empty() {
+            return true;
+        }
+        let payload = std::mem::take(&mut self.tool_buf);
+        (self.on_chunk)(GenChunk::Content(payload))
+    }
+
+    /// Flush every decoder once generation ends without a truncated tail.
+    ///
+    /// Callers skip this when generation stopped on a stop string or an aborted
+    /// consumer: the decoders then hold a truncated tail whose replacement
+    /// character would leak into the reply.
+    fn finish(&mut self) {
+        self.reasoning_dec.flush_into(&mut self.text_buf);
+        if !self.text_buf.is_empty() {
+            let text = std::mem::take(&mut self.text_buf);
+            let _ = (self.on_chunk)(GenChunk::Reasoning(text));
+        }
+        self.content_dec.flush_into(&mut self.text_buf);
+        let _ = self.content();
+        // Release whatever the gate held back in case it was only a stop prefix.
+        let held = self.stop_gate.flush();
+        if !held.is_empty() {
+            let _ = (self.on_chunk)(GenChunk::Content(held));
+        }
+        if self.tool_channel.is_some() {
+            self.header_dec.flush_into(&mut self.header_buf);
+            self.tool_dec.flush_into(&mut self.tool_buf);
+            if !self.tool_buf.is_empty() {
+                let _ = self.flush_tool();
+            }
+        }
+    }
+}
+
 /// Zeroed stats for a request that produced nothing (cancelled before decode).
 fn empty_stats(prompt_len: usize) -> GenStats {
     GenStats {
@@ -633,7 +909,14 @@ fn empty_stats(prompt_len: usize) -> GenStats {
 
 #[cfg(test)]
 mod tests {
-    use super::{prefill_delta_len, stop_prefix_len, GenStats};
+    use super::{
+        find_stop, prefill_delta_len, prefix_holdback_len, GateOut, GenStats, StopGate,
+        Utf8StreamDecoder,
+    };
+
+    fn stops(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
 
     #[test]
     fn prefill_delta_excludes_the_decode_seed_token() {
@@ -664,25 +947,102 @@ mod tests {
 
     #[test]
     fn stop_string_can_end_inside_a_token_chunk() {
-        let tail = "hello STOP extra";
+        let stops = stops(&["STOP"]);
+        let mut gate = StopGate::new(&stops);
         assert_eq!(
-            stop_prefix_len(tail, "lo STOP extra", &["STOP".to_owned()]),
-            Some(3)
+            gate.feed("hello ", &stops),
+            GateOut::Continue("hello ".to_owned())
         );
+        // "lo " precedes the match inside this chunk and must still be emitted.
+        assert_eq!(gate.feed("lo STOP extra", &stops), GateOut::Stop("lo ".to_owned()));
+    }
+
+    #[test]
+    fn stop_string_split_across_chunks_never_leaks_its_prefix() {
+        let stops = stops(&["STOP"]);
+        let mut gate = StopGate::new(&stops);
+        // "ST" is a stop prefix, so it is held back instead of streamed out.
+        assert_eq!(gate.feed("ST", &stops), GateOut::Continue(String::new()));
+        // The rest of the stop string arrives: nothing leaks, generation stops.
+        assert_eq!(gate.feed("OP", &stops), GateOut::Stop(String::new()));
     }
 
     #[test]
     fn stop_string_spanning_chunks_emits_no_extra_text() {
-        let tail = "abc STOPxyz";
+        let stops = stops(&["STOP"]);
+        let mut gate = StopGate::new(&stops);
         assert_eq!(
-            stop_prefix_len(tail, "OPxyz", &["STOP".to_owned()]),
-            Some(0)
+            gate.feed("abc ST", &stops),
+            GateOut::Continue("abc ".to_owned())
         );
+        assert_eq!(gate.feed("OPxyz", &stops), GateOut::Stop(String::new()));
     }
 
     #[test]
     fn no_stop_string_keeps_streaming() {
-        let tail = "abcdef";
-        assert_eq!(stop_prefix_len(tail, "def", &["STOP".to_owned()]), None);
+        let stops = stops(&["STOP"]);
+        let mut gate = StopGate::new(&stops);
+        let mut emitted = String::new();
+        for text in ["a", "b", "cd", "ef"] {
+            match gate.feed(text, &stops) {
+                GateOut::Continue(s) => emitted.push_str(&s),
+                GateOut::Stop(s) => {
+                    emitted.push_str(&s);
+                    panic!("unexpected stop for {text:?}");
+                }
+            }
+        }
+        emitted.push_str(&gate.flush());
+        assert_eq!(emitted, "abcdef");
+        assert_eq!(find_stop("abcdef", &stops), None);
+    }
+
+    #[test]
+    fn partial_stop_prefix_is_flushed_when_generation_ends() {
+        let stops = stops(&["STOP"]);
+        let mut gate = StopGate::new(&stops);
+        assert_eq!(
+            gate.feed("hello ST", &stops),
+            GateOut::Continue("hello ".to_owned())
+        );
+        // Natural EOS with only a stop prefix pending: the reply is complete.
+        assert_eq!(gate.flush(), "ST");
+        assert_eq!(gate.flush(), "");
+    }
+
+    #[test]
+    fn holdback_never_splits_a_multibyte_char() {
+        let stop_list = stops(&["STOP"]);
+        // "é" is two bytes; a hold that would split it backs off to the boundary.
+        assert_eq!(prefix_holdback_len("é", &stop_list, 4), 0);
+        let one_byte_stop = stops(&["S"]);
+        // With a one-byte stop nothing is held back (`max_stop_len - 1 == 0`).
+        assert_eq!(prefix_holdback_len("abc", &one_byte_stop, 1), 0);
+        assert_eq!(prefix_holdback_len("abcST", &stop_list, 4), 2);
+    }
+
+    #[test]
+    fn utf8_push_into_holds_a_split_multibyte_sequence() {
+        let mut dec = Utf8StreamDecoder::default();
+        let mut out = String::new();
+        // "é" is C3 A9, split across two pushes.
+        dec.push_into(&[0xC3], &mut out);
+        assert!(out.is_empty(), "a split sequence must not emit yet: {out:?}");
+        dec.push_into(&[0xA9], &mut out);
+        assert_eq!(out, "é");
+    }
+
+    #[test]
+    fn utf8_push_into_replaces_invalid_bytes_without_panicking() {
+        let mut dec = Utf8StreamDecoder::default();
+        let mut out = String::new();
+        dec.push_into(b"ok\xFFmore", &mut out);
+        assert_eq!(out, "ok\u{FFFD}more");
+        // A truncated tail stays buffered and is replaced on flush.
+        dec.push_into(b"tail\xE2", &mut out);
+        assert_eq!(out, "ok\u{FFFD}moretail");
+        out.clear();
+        dec.flush_into(&mut out);
+        assert_eq!(out, "\u{FFFD}");
     }
 }

@@ -556,7 +556,9 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(8192);
-    let mut r = if std::path::Path::new(path).is_dir() {
+    // An EXL3 checkpoint is a directory; a standalone `.gguf` is a single file.
+    let is_exl3 = std::path::Path::new(path).is_dir();
+    let mut r = if is_exl3 {
         let repo = {
             let _g = inkwell_run::prof::guard("strepo_open");
             Box::leak(Box::new(
@@ -604,8 +606,11 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(16);
-        let use_prefill =
-            prompt.len() >= prefill_min && std::env::var_os("INKWELL_NO_PREFILL").is_none();
+        // `Runner::prefill_chunked` asserts on a multi-row prompt for a non-EXL3
+        // model, so batched prefill is only ever enabled for an EXL3 checkpoint.
+        let use_prefill = is_exl3
+            && prompt.len() >= prefill_min
+            && std::env::var_os("INKWELL_NO_PREFILL").is_none();
         if use_prefill {
             let _ = r.prefill_chunked(prompt, 0);
             pos = prompt.len() as i64;
