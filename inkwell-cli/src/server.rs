@@ -1,12 +1,13 @@
 //! OpenAI-compatible HTTP/1.1 + SSE inference server (`inkwell serve`).
 
 use crate::chat_template::{
-    encode_chat_prompt_with_tools, parse_effort, ChatMessage, ToolCall, ToolSpec,
+    encode_chat_prompt_with_tools, parse_effort, validate_chat_messages, ChatMessage, ToolCall,
+    ToolSpec,
 };
 use crate::engine::{Engine, GenChunk, GenParams, GenStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
@@ -60,6 +61,20 @@ const MAX_PENDING_JOBS: usize = 64;
 
 /// Concurrent connection cap; extra connections get a retryable 503.
 const MAX_ACTIVE_CONNS: u64 = 256;
+
+/// Header lines a request may carry before the blank terminator line.
+const MAX_HEADERS: usize = 128;
+
+/// Largest request body the server will read for any endpoint.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest body `/tokenize` accepts: a bigger text cannot be tokenized usefully
+/// and would monopolize the single inference worker while it tries.
+const MAX_TOKENIZE_BYTES: usize = 1024 * 1024;
+
+/// How long a non-streaming request waits for the next engine event before it
+/// checks whether its client is still connected.
+const PEER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 fn unix_secs() -> u64 {
     SystemTime::now()
@@ -161,6 +176,7 @@ pub fn run_server(opts: &ServeOpts) -> Result<Engine, String> {
 
 /// Serve OpenAI-compatible HTTP/SSE requests using an already-loaded [`Engine`].
 /// Stops cleanly on Ctrl+C (`SIGINT`), leaving the engine warm in VRAM.
+#[expect(clippy::too_many_lines, reason = "server accept loop, worker thread, and shutdown lifecycle stay clearest together")]
 pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(), String> {
     let _ = parse_effort(Some(&opts.default_effort))?;
     let model_id = engine.model_id().to_owned();
@@ -193,6 +209,10 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
                 Ok((mut stream, _)) => {
                     // Linux does not inherit O_NONBLOCK from the listener; be explicit.
                     let _ = stream.set_nonblocking(false);
+                    // SSE writes are small and latency-critical: Nagle would hold
+                    // a token back waiting for more data that arrives after the
+                    // client has already given up on it.
+                    let _ = stream.set_nodelay(true);
                     let prev = accept_info.active_conns.fetch_add(1, Ordering::Relaxed);
                     if prev >= MAX_ACTIVE_CONNS {
                         accept_info.active_conns.fetch_sub(1, Ordering::Relaxed);
@@ -303,178 +323,277 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+/// A failure while reading a request, plus the HTTP status it must surface as.
+///
+/// Carrying the status keeps a slow client (`408`) from looking like a malformed
+/// one (`400`), and keeps raw OS error strings out of the response body.
+#[derive(Debug)]
+struct ReadError {
+    status: u16,
+    message: String,
+}
+
+/// `true` when the error is a socket timeout rather than a broken request.
+const fn is_timeout(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::WouldBlock | ErrorKind::TimedOut)
+}
+
+impl ReadError {
+    /// Detail reported for a client that did not send its request in time.
+    const TIMEOUT_MESSAGE: &str = "request read timed out";
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: 400,
+            message: message.into(),
+        }
+    }
+
+    fn timeout() -> Self {
+        Self {
+            status: 408,
+            message: Self::TIMEOUT_MESSAGE.to_owned(),
+        }
+    }
+
+    /// Classify an I/O failure: a read timeout is the client's fault, anything
+    /// else is a malformed or truncated request.
+    fn io(err: &std::io::Error) -> Self {
+        if is_timeout(err.kind()) {
+            Self::timeout()
+        } else {
+            Self::bad_request(err.to_string())
+        }
+    }
+
+    /// Report a short read with `message`, unless it was a timeout.
+    fn truncated(err: &std::io::Error, message: &str) -> Self {
+        if is_timeout(err.kind()) {
+            Self::timeout()
+        } else {
+            Self::bad_request(message)
+        }
+    }
+}
+
 fn read_line_bounded<R: BufRead>(
     reader: &mut R,
     limit: usize,
     out: &mut String,
-) -> Result<usize, String> {
+) -> Result<usize, ReadError> {
     out.clear();
     let n = reader
         .by_ref()
         .take((limit + 1) as u64)
         .read_line(out)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ReadError::io(&e))?;
     if n > limit {
-        return Err("line exceeds length limit".to_owned());
+        return Err(ReadError::bad_request("line exceeds length limit"));
     }
     Ok(n)
 }
 
-fn parse_chunk_size(line: &str) -> Result<usize, String> {
+fn parse_chunk_size(line: &str) -> Result<usize, ReadError> {
     let without_lf = line
         .strip_suffix('\n')
-        .ok_or_else(|| "truncated chunk-size line".to_owned())?;
+        .ok_or_else(|| ReadError::bad_request("truncated chunk-size line"))?;
     let line = without_lf.strip_suffix('\r').unwrap_or(without_lf);
     let size = line.split(';').next().unwrap_or("").trim();
     if size.is_empty() || !size.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("malformed chunk size".to_owned());
+        return Err(ReadError::bad_request("malformed chunk size"));
     }
-    usize::from_str_radix(size, 16).map_err(|_| "malformed chunk size".to_owned())
+    usize::from_str_radix(size, 16).map_err(|_| ReadError::bad_request("malformed chunk size"))
 }
 
-fn discard_chunk_trailers<R: BufRead>(reader: &mut R) -> Result<(), String> {
+fn discard_chunk_trailers<R: BufRead>(reader: &mut R) -> Result<(), ReadError> {
     let mut trailer_bytes = 0usize;
-    for _ in 0..128 {
+    for _ in 0..MAX_HEADERS {
         let mut line = String::new();
         let n = read_line_bounded(reader, 8192, &mut line)?;
         if n == 0 {
-            return Err("truncated chunk trailers".to_owned());
+            return Err(ReadError::bad_request("truncated chunk trailers"));
         }
         if line == "\r\n" || line == "\n" {
             return Ok(());
         }
         if !line.ends_with('\n') {
-            return Err("truncated chunk trailers".to_owned());
+            return Err(ReadError::bad_request("truncated chunk trailers"));
         }
         trailer_bytes += n;
         if trailer_bytes > 64 * 1024 {
-            return Err("chunk trailers exceed 64 KiB".to_owned());
+            return Err(ReadError::bad_request("chunk trailers exceed 64 KiB"));
         }
     }
-    Err("too many chunk trailers".to_owned())
+    Err(ReadError::bad_request("too many chunk trailers"))
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, String> {
-    const MAX_BODY: usize = 16 * 1024 * 1024;
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, ReadError> {
     let mut body = Vec::new();
     loop {
         let mut line = String::new();
         if read_line_bounded(reader, 8192, &mut line)? == 0 {
-            return Err("truncated chunk-size line".to_owned());
+            return Err(ReadError::bad_request("truncated chunk-size line"));
         }
         let size = parse_chunk_size(&line)?;
         if size == 0 {
             discard_chunk_trailers(reader)?;
             return Ok(body);
         }
-        if size > MAX_BODY - body.len() {
-            return Err("request body exceeds 16 MiB".to_owned());
+        if size > MAX_BODY_BYTES - body.len() {
+            return Err(ReadError::bad_request("request body exceeds 16 MiB"));
         }
         let start = body.len();
         body.resize(start + size, 0);
         reader
             .read_exact(&mut body[start..])
-            .map_err(|_| "truncated chunk data".to_owned())?;
+            .map_err(|e| ReadError::truncated(&e, "truncated chunk data"))?;
         let mut ending = [0u8; 2];
         reader
             .read_exact(&mut ending)
-            .map_err(|_| "truncated chunk terminator".to_owned())?;
+            .map_err(|e| ReadError::truncated(&e, "truncated chunk terminator"))?;
         if ending != *b"\r\n" {
-            return Err("malformed chunk terminator".to_owned());
+            return Err(ReadError::bad_request("malformed chunk terminator"));
         }
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+/// Body framing announced by a request's headers.
+#[derive(Debug, Default)]
+struct Framing {
+    /// `Content-Length`, when the request declared one.
+    content_len: Option<usize>,
+    /// `Transfer-Encoding: chunked`.
+    chunked: bool,
+    /// `Expect: 100-continue`: the client waits for an interim response.
+    expects_continue: bool,
+}
+
+/// Read the request line, returning `(method, path)` with the query stripped.
+fn read_request_line<R: BufRead>(reader: &mut R) -> Result<(String, String), ReadError> {
     let mut req_line = String::new();
-    let n = read_line_bounded(&mut reader, 8192, &mut req_line)?;
-    if n == 0 {
-        return Err("empty request".to_owned());
+    if read_line_bounded(reader, 8192, &mut req_line)? == 0 {
+        return Err(ReadError::bad_request("empty request"));
     }
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let raw_path = parts.next().unwrap_or("/");
     let path = raw_path.split('?').next().unwrap_or("/").to_owned();
+    Ok((method, path))
+}
 
-    let mut content_len: Option<usize> = None;
-    let mut chunked = false;
+/// Read the header block up to its blank terminator line.
+fn read_framing<R: BufRead>(reader: &mut R) -> Result<Framing, ReadError> {
+    let mut framing = Framing::default();
     let mut header_bytes = 0usize;
-    let mut terminated = false;
-    for _ in 0..128 {
+    // `MAX_HEADERS` header lines plus the blank terminator line, so a request
+    // that sends exactly the cap is not rejected for one line too many.
+    for _ in 0..=MAX_HEADERS {
         let mut hline = String::new();
-        let hn = read_line_bounded(&mut reader, 8192, &mut hline)?;
-        if hn == 0 || hline == "\r\n" || hline == "\n" {
-            terminated = true;
-            break;
+        let hn = read_line_bounded(reader, 8192, &mut hline)?;
+        if hn == 0 {
+            // EOF inside the header block: the request never closed its headers,
+            // so there is no body framing to trust either.
+            return Err(ReadError::bad_request(
+                "request headers ended without a blank line",
+            ));
+        }
+        if hline == "\r\n" || hline == "\n" {
+            if framing.chunked && framing.content_len.is_some() {
+                return Err(ReadError::bad_request(
+                    "content-length with chunked transfer-encoding",
+                ));
+            }
+            return Ok(framing);
         }
         header_bytes += hn;
         if header_bytes > 64 * 1024 {
-            return Err("headers exceed 64 KiB".to_owned());
+            return Err(ReadError::bad_request("headers exceed 64 KiB"));
         }
         // A header line without a colon is malformed: reject it with 400 rather
         // than ignoring it, which would leave the client guessing why the
         // request behaved differently than it asked for.
         let Some((k, v)) = hline.split_once(':') else {
-            return Err(format!(
+            return Err(ReadError::bad_request(format!(
                 "malformed header line (missing ':'): {}",
                 hline.trim()
-            ));
+            )));
         };
         let name = k.trim();
         let value = v.trim();
         if name.is_empty() {
-            return Err("malformed header line (empty field name)".to_owned());
+            return Err(ReadError::bad_request(
+                "malformed header line (empty field name)",
+            ));
         }
         if name.eq_ignore_ascii_case("content-length") {
-            if content_len.is_some() {
-                return Err("duplicate content-length header".to_owned());
+            if framing.content_len.is_some() {
+                return Err(ReadError::bad_request("duplicate content-length header"));
             }
-            content_len = Some(
+            framing.content_len = Some(
                 value
                     .parse()
-                    .map_err(|_| "invalid content-length header".to_owned())?,
+                    .map_err(|_| ReadError::bad_request("invalid content-length header"))?,
             );
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
-            if chunked {
-                return Err("duplicate transfer-encoding header".to_owned());
+            if framing.chunked {
+                return Err(ReadError::bad_request("duplicate transfer-encoding header"));
             }
             let codings: Vec<&str> = value.split(',').map(str::trim).collect();
             if codings.len() != 1 || !codings[0].eq_ignore_ascii_case("chunked") {
-                return Err("unsupported transfer-encoding".to_owned());
+                return Err(ReadError::bad_request("unsupported transfer-encoding"));
             }
-            chunked = true;
+            framing.chunked = true;
+        } else if name.eq_ignore_ascii_case("expect") {
+            framing.expects_continue = value.eq_ignore_ascii_case("100-continue");
         }
     }
-    if !terminated {
-        return Err("too many headers or missing header terminator".to_owned());
-    }
-    if chunked && content_len.is_some() {
-        return Err("content-length with chunked transfer-encoding".to_owned());
-    }
+    Err(ReadError::bad_request(
+        "too many headers or missing header terminator",
+    ))
+}
 
-    if chunked {
-        let body = read_chunked_body(&mut reader)?;
-        return Ok(HttpRequest { method, path, body });
+/// Read the body `framing` announced: chunked, content-length, or nothing.
+fn read_body<R: BufRead>(reader: &mut R, framing: &Framing) -> Result<Vec<u8>, ReadError> {
+    if framing.chunked {
+        return read_chunked_body(reader);
     }
-
-    let content_len = content_len.unwrap_or(0);
-    if content_len > 16 * 1024 * 1024 {
-        return Err("request body exceeds 16 MiB".to_owned());
+    let content_len = framing.content_len.unwrap_or(0);
+    if content_len > MAX_BODY_BYTES {
+        return Err(ReadError::bad_request("request body exceeds 16 MiB"));
     }
-    let mut body = Vec::new();
+    // One allocation of the exact size: a body read that grows a `Vec` by
+    // doubling copies every byte it has already buffered.
+    let mut body = Vec::with_capacity(content_len);
     if content_len > 0 {
         let got = reader
             .by_ref()
             .take(content_len as u64)
             .read_to_end(&mut body)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ReadError::io(&e))?;
         if got != content_len {
-            return Err("request body truncated".to_owned());
+            return Err(ReadError::bad_request("request body truncated"));
         }
     }
+    Ok(body)
+}
+
+fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadError> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| ReadError::io(&e))?);
+    let (method, path) = read_request_line(&mut reader)?;
+    let framing = read_framing(&mut reader)?;
+
+    // RFC 9110: a client that sent `Expect: 100-continue` may wait for the
+    // interim response before it sends any body at all.
+    let has_body = framing.chunked || framing.content_len.is_some_and(|len| len > 0);
+    if framing.expects_continue && has_body {
+        stream
+            .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+            .map_err(|e| ReadError::io(&e))?;
+    }
+
+    let body = read_body(&mut reader, &framing)?;
     Ok(HttpRequest { method, path, body })
 }
 
@@ -534,7 +653,7 @@ fn write_json_with_headers(
 /// `error.type` that matches the HTTP status class.
 fn error_type(status: u16) -> &'static str {
     match status {
-        400 | 405 => "invalid_request_error",
+        400 | 405 | 408 | 413 => "invalid_request_error",
         404 => "not_found_error",
         _ => "server_error",
     }
@@ -559,6 +678,8 @@ fn reason_phrase(status: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        413 => "Content Too Large",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -607,6 +728,10 @@ fn write_sse_headers(stream: &mut TcpStream) -> Result<(), String> {
 }
 
 /// SSE writer that reuses one buffer instead of building a `String` per token.
+///
+/// `TcpStream` has no userspace write buffer, so `flush()` is a no-op here: the
+/// `write_all` already pushed every byte to the kernel. Calling it anyway cost
+/// two syscalls per generated token.
 struct SseStream {
     buf: Vec<u8>,
     /// Set as soon as a write fails: the peer is gone, so stop generating.
@@ -622,41 +747,193 @@ impl SseStream {
     }
 
     /// Record that the client vanished and report the write as failed.
-    fn gone(&self) -> bool {
+    fn fail(&self) -> bool {
         self.cancel.store(true, Ordering::Relaxed);
         false
     }
 
     /// Write one `data: <json>\n\n` event. Returns `false` on a dead socket.
-    fn event(&mut self, stream: &mut TcpStream, val: &Value) -> bool {
+    ///
+    /// `val` is serialized straight into the reused buffer, so a per-token event
+    /// allocates nothing beyond that buffer's first reservation.
+    fn event<T>(&mut self, stream: &mut TcpStream, val: &T) -> bool
+    where
+        T: Serialize + ?Sized,
+    {
         self.buf.clear();
         self.buf.extend_from_slice(b"data: ");
         if serde_json::to_writer(&mut self.buf, val).is_err() {
-            return self.gone();
+            return self.fail();
         }
         self.buf.extend_from_slice(b"\n\n");
-        if stream
-            .write_all(&self.buf)
-            .and_then(|()| stream.flush())
-            .is_ok()
-        {
-            return true;
+        if stream.write_all(&self.buf).is_err() {
+            return self.fail();
         }
-        self.gone()
+        true
     }
 
     /// Write the terminal `data: [DONE]` sentinel.
     fn done(&mut self, stream: &mut TcpStream) -> bool {
         self.buf.clear();
         self.buf.extend_from_slice(b"data: [DONE]\n\n");
-        if stream
-            .write_all(&self.buf)
-            .and_then(|()| stream.flush())
-            .is_ok()
-        {
-            return true;
+        if stream.write_all(&self.buf).is_err() {
+            return self.fail();
         }
-        self.gone()
+        true
+    }
+}
+
+/// Identity fields every reply payload repeats, borrowed so a per-token chunk
+/// never clones the model id.
+#[derive(Debug, Clone, Copy)]
+struct ReplyContext<'a> {
+    /// Completion id (`chatcmpl-…` / `cmpl-…`).
+    id: &'a str,
+    /// Served model id.
+    model: &'a str,
+    /// Server start time reported as `created`.
+    created: u64,
+}
+
+/// One `chat.completion.chunk` SSE payload.
+#[derive(Debug, Serialize)]
+struct ChatChunk<'a> {
+    id: &'a str,
+    object: &'a str,
+    created: u64,
+    model: &'a str,
+    choices: [ChatChunkChoice<'a>; 1],
+}
+
+#[derive(Debug, Serialize)]
+struct ChatChunkChoice<'a> {
+    index: usize,
+    delta: ChatDelta<'a>,
+    finish_reason: Option<&'a str>,
+}
+
+/// One streaming delta; only the fields belonging to this step are present.
+#[derive(Debug, Default, Serialize)]
+struct ChatDelta<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_content: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<[Value; 1]>,
+}
+
+/// Trailing `include_usage` chunk: no choices, one `usage` object.
+#[derive(Debug, Serialize)]
+struct ChatUsageChunk<'a> {
+    id: &'a str,
+    object: &'a str,
+    created: u64,
+    model: &'a str,
+    choices: [(); 0],
+    usage: UsageObj,
+}
+
+/// One `text_completion` SSE payload.
+#[derive(Debug, Serialize)]
+struct CompletionChunk<'a> {
+    id: &'a str,
+    object: &'a str,
+    created: u64,
+    model: &'a str,
+    choices: [CompletionChunkChoice<'a>; 1],
+}
+
+#[derive(Debug, Serialize)]
+struct CompletionChunkChoice<'a> {
+    index: usize,
+    text: &'a str,
+    finish_reason: Option<&'a str>,
+}
+
+impl<'a> ChatDelta<'a> {
+    /// Opening delta: announces the assistant role with an empty first content.
+    fn opening() -> Self {
+        Self {
+            role: Some("assistant"),
+            content: Some(""),
+            ..Self::default()
+        }
+    }
+
+    /// Visible assistant text.
+    fn content(text: &'a str) -> Self {
+        Self {
+            content: Some(text),
+            ..Self::default()
+        }
+    }
+
+    /// Reasoning trace text.
+    fn reasoning(text: &'a str) -> Self {
+        Self {
+            reasoning_content: Some(text),
+            ..Self::default()
+        }
+    }
+
+    /// One tool call, pre-rendered because its shape is fixed by the API.
+    fn tool_call(call: Value) -> Self {
+        Self {
+            tool_calls: Some([call]),
+            ..Self::default()
+        }
+    }
+}
+
+impl<'a> ReplyContext<'a> {
+    /// Chat completion chunk carrying `delta` and an optional `finish_reason`.
+    ///
+    /// The payload's own borrows (`'d`) are usually shorter than the reply
+    /// identity, so the identity fields are reborrowed down to them.
+    fn chat_chunk<'d>(
+        &self,
+        delta: ChatDelta<'d>,
+        finish_reason: Option<&'d str>,
+    ) -> ChatChunk<'d>
+    where
+        'a: 'd,
+    {
+        ChatChunk {
+            id: self.id,
+            object: "chat.completion.chunk",
+            created: self.created,
+            model: self.model,
+            choices: [ChatChunkChoice {
+                index: 0,
+                delta,
+                finish_reason,
+            }],
+        }
+    }
+
+    /// Text completion chunk carrying one piece of visible text.
+    fn completion_chunk<'d>(
+        &self,
+        text: &'d str,
+        finish_reason: Option<&'d str>,
+    ) -> CompletionChunk<'d>
+    where
+        'a: 'd,
+    {
+        CompletionChunk {
+            id: self.id,
+            object: "text_completion",
+            created: self.created,
+            model: self.model,
+            choices: [CompletionChunkChoice {
+                index: 0,
+                text,
+                finish_reason,
+            }],
+        }
     }
 }
 
@@ -690,7 +967,14 @@ fn model_object(state: &ServerInfo) -> Value {
 fn handle_conn(mut stream: TcpStream, state: &ServerInfo) -> Result<(), String> {
     let req = match read_request(&mut stream) {
         Ok(req) => req,
-        Err(e) => return write_error(&mut stream, 400, "invalid_request", &e),
+        Err(e) => {
+            let code = if e.status == 408 {
+                "request_timeout"
+            } else {
+                "invalid_request"
+            };
+            return write_error(&mut stream, e.status, code, &e.message);
+        }
     };
     handle_request(&req, &mut stream, state)
 }
@@ -707,13 +991,14 @@ fn handle_request(
         // client cannot mistake a typo'd endpoint for a working one.
         return match allowed_methods(&req.path) {
             Some(_) => write_no_content(stream),
-            None => write_error(
-                stream,
-                404,
-                "unknown_endpoint",
-                &format!("unknown endpoint: OPTIONS {}", req.path),
-            ),
+            None => unknown_endpoint(stream, "OPTIONS", &req.path),
         };
+    }
+
+    // One path parse for `/v1/models/{id}`: the route guard and the handler used
+    // to call the parser twice and needed `unwrap_or_default` to bridge them.
+    if let ("GET", Some(id)) = (req.method.as_str(), model_id_from_path(&req.path)) {
+        return model_by_id(stream, id, state);
     }
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -737,19 +1022,6 @@ fn handle_request(
                 "data": [model_object(state)],
             }),
         ),
-        ("GET", path) if model_id_from_path(path).is_some() => {
-            let id = model_id_from_path(path).unwrap_or_default();
-            if id == state.model_id {
-                write_json(stream, 200, "OK", &model_object(state))
-            } else {
-                write_error(
-                    stream,
-                    404,
-                    "model_not_found",
-                    &format!("model '{id}' not found; this server serves '{}'", state.model_id),
-                )
-            }
-        }
         ("POST", "/v1/chat/completions") => handle_chat(stream, &req.body, state),
         ("POST", "/v1/completions") => handle_completions(stream, &req.body, state),
         ("POST", "/tokenize" | "/v1/tokenize") => handle_tokenize(stream, &req.body, state),
@@ -764,14 +1036,31 @@ fn handle_request(
                 ),
                 &format!("Allow: {allow}, OPTIONS\r\n"),
             ),
-            None => write_error(
-                stream,
-                404,
-                "unknown_endpoint",
-                &format!("unknown endpoint: {} {}", req.method, req.path),
-            ),
+            None => unknown_endpoint(stream, &req.method, &req.path),
         },
     }
+}
+
+fn unknown_endpoint(stream: &mut TcpStream, method: &str, path: &str) -> Result<(), String> {
+    write_error(
+        stream,
+        404,
+        "unknown_endpoint",
+        &format!("unknown endpoint: {method} {path}"),
+    )
+}
+
+/// Answer `/v1/models/{id}`: the served model, or a 404 naming the request id.
+fn model_by_id(stream: &mut TcpStream, id: &str, state: &ServerInfo) -> Result<(), String> {
+    if id == state.model_id {
+        return write_json(stream, 200, "OK", &model_object(state));
+    }
+    write_error(
+        stream,
+        404,
+        "model_not_found",
+        &format!("model '{id}' not found; this server serves '{}'", state.model_id),
+    )
 }
 
 #[derive(Deserialize)]
@@ -847,8 +1136,10 @@ struct SamplingParams {
 }
 
 impl SamplingParams {
-    /// Reject request options this server would otherwise silently ignore: a
-    /// silent ignore looks like a working feature that produces wrong output.
+    /// Reject request options this server would otherwise silently ignore or
+    /// pass to the sampler unchanged: a silent ignore looks like a working
+    /// feature that produces wrong output, and `NaN`/`inf` reach the sampler as
+    /// comparisons that never hold.
     fn validate(&self) -> Result<(), String> {
         if let Some(n) = self.n {
             if n != 1 {
@@ -856,6 +1147,41 @@ impl SamplingParams {
                     "n={n} is not supported: this server returns exactly one choice per request"
                 ));
             }
+        }
+        if let Some(t) = self.temperature {
+            if !t.is_finite() || !(0.0..=2.0).contains(&t) {
+                return Err(format!(
+                    "temperature must be a finite number in [0.0, 2.0], got {t}"
+                ));
+            }
+        }
+        if let Some(p) = self.top_p {
+            if !p.is_finite() || p <= 0.0 || p > 1.0 {
+                return Err(format!(
+                    "top_p must be a finite number in (0.0, 1.0], got {p}"
+                ));
+            }
+        }
+        if let Some(p) = self.min_p {
+            if !p.is_finite() || p < 0.0 || p > 1.0 {
+                return Err(format!(
+                    "min_p must be a finite number in [0.0, 1.0], got {p}"
+                ));
+            }
+        }
+        for (name, value) in [
+            ("repeat_penalty", self.repeat_penalty),
+            ("presence_penalty", self.presence_penalty),
+            ("frequency_penalty", self.frequency_penalty),
+        ] {
+            if let Some(v) = value {
+                if !v.is_finite() {
+                    return Err(format!("{name} must be a finite number, got {v}"));
+                }
+            }
+        }
+        if self.max_tokens == Some(0) {
+            return Err("max_tokens must be at least 1".to_owned());
         }
         Ok(())
     }
@@ -911,6 +1237,7 @@ struct CompletionRequest {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
+#[expect(clippy::struct_field_names, reason = "field names are fixed by the OpenAI usage JSON schema")]
 struct UsageObj {
     prompt_tokens: usize,
     completion_tokens: usize,
@@ -922,8 +1249,17 @@ fn parse_effort_value(raw: Option<&Value>, default_effort: &str) -> Result<f32, 
         None | Some(Value::Null) => parse_effort(Some(default_effort)),
         Some(Value::String(s)) => parse_effort(Some(s)),
         Some(Value::Number(n)) => {
-            let s = n.to_string();
-            parse_effort(Some(&s))
+            // Read the number directly: rendering it back to a string and
+            // re-parsing runs the float formatter on every request.
+            let value = n
+                .as_f64()
+                .ok_or_else(|| format!("reasoning_effort is out of range: {n}"))?;
+            if !(0.0..=0.99).contains(&value) {
+                return Err(format!(
+                    "reasoning_effort must be in [0.0, 0.99], got {value}"
+                ));
+            }
+            Ok(narrow_effort(value))
         }
         Some(other) => Err(format!(
             "reasoning_effort must be a string or number, got {}",
@@ -932,15 +1268,26 @@ fn parse_effort_value(raw: Option<&Value>, default_effort: &str) -> Result<f32, 
     }
 }
 
+/// Narrow an effort value that was already range-checked as `f64`.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the value is range-checked to [0.0, 0.99] before narrowing"
+)]
+fn narrow_effort(value: f64) -> f32 {
+    value as f32
+}
+
 /// `max_tokens` used when a raw completion request omits `max_tokens`.
 const DEFAULT_MAX_TOKENS: usize = 2048;
 
 /// Flatten a chat message `content` value into plain text.
 ///
-/// Strings and `{"type":"text","text":...}` parts are accepted; every other
-/// modality is rejected instead of being silently replaced by an empty string.
+/// `null` is an absent body, a string is the text itself, and an array is a list
+/// of `{"type":"text","text":…}` parts (bare strings allowed). Everything else is
+/// rejected instead of being silently replaced by an empty string.
 fn extract_content_text(v: &Value) -> Result<String, String> {
     match v {
+        Value::Null => Ok(String::new()),
         Value::String(s) => Ok(s.clone()),
         Value::Array(parts) => {
             let mut out = String::new();
@@ -955,26 +1302,20 @@ fn extract_content_text(v: &Value) -> Result<String, String> {
                         "non-text content parts (e.g. {kind}) are not supported"
                     ));
                 }
-                if let Some(t) = part.get("text").and_then(Value::as_str) {
-                    out.push_str(t);
-                }
+                let Some(text) = part.get("text").and_then(Value::as_str) else {
+                    return Err(
+                        "text content parts must carry a string 'text' field".to_owned()
+                    );
+                };
+                out.push_str(text);
             }
             Ok(out)
         }
-        _ => Ok(String::new()),
+        other => Err(format!(
+            "message content must be a string, null, or an array of text parts, got {}",
+            json_type_name(other)
+        )),
     }
-}
-
-/// Roles the Inkling chat template understands. Validated up front so a bad
-/// request never reaches the engine; the token table itself lives in
-/// [`ChatMessage::role_token`] so server and renderer cannot disagree.
-fn validate_chat_roles(messages: &[ApiMessage]) -> Result<(), String> {
-    for (i, m) in messages.iter().enumerate() {
-        if ChatMessage::role_token(&m.role).is_none() {
-            return Err(format!("messages[{i}]: unsupported message role: {}", m.role));
-        }
-    }
-    Ok(())
 }
 
 /// Reject an unknown `model` field instead of silently serving another model.
@@ -987,26 +1328,47 @@ fn validate_model(requested: Option<&str>, available: &str) -> Result<(), String
     }
 }
 
-/// One `chat.completion.chunk` SSE payload.
-fn chat_chunk(id: &str, created: u64, model: &str, delta: &Value, finish_reason: &Value) -> Value {
-    json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{
-            "index": 0,
-            "delta": delta,
-            "finish_reason": finish_reason,
-        }],
-    })
-}
-
+/// Usage counts reported to the client; `total` includes the prompt.
 fn usage_obj(stats: &GenStats) -> UsageObj {
     UsageObj {
         prompt_tokens: stats.prompt_tokens,
         completion_tokens: stats.completion_tokens,
         total_tokens: stats.prompt_tokens + stats.completion_tokens,
+    }
+}
+
+/// HTTP status, `error.code`, and message for a request the server rejects.
+type HttpError = (u16, &'static str, String);
+
+/// `400 invalid_request` for a client-side mistake in the request body.
+fn invalid_request(message: impl Into<String>) -> HttpError {
+    (400, "invalid_request", message.into())
+}
+
+/// Write a rejection produced by request validation.
+fn respond_error(stream: &mut TcpStream, err: &HttpError) -> Result<(), String> {
+    write_error(stream, err.0, err.1, &err.2)
+}
+
+/// Queue one job behind the inference worker.
+///
+/// A full queue and a dead worker both answer `503`, but they are not the same
+/// failure: a full queue clears on its own, a disconnected worker never does.
+/// Telling the client which one happened is the difference between retrying in
+/// a second and reporting the server as down.
+fn submit_job(state: &ServerInfo, job: InferJob) -> Result<(), HttpError> {
+    match state.jobs.try_send(job) {
+        Ok(()) => Ok(()),
+        Err(mpsc::TrySendError::Full(_)) => Err((
+            503,
+            "service_unavailable",
+            "inference queue is full".to_owned(),
+        )),
+        Err(mpsc::TrySendError::Disconnected(_)) => Err((
+            503,
+            "service_unavailable",
+            "inference worker unavailable".to_owned(),
+        )),
     }
 }
 
@@ -1022,19 +1384,46 @@ struct CollectedReply {
     stats: GenStats,
 }
 
+/// One non-blocking peek at the peer's read side.
+///
+/// `Ok(0)` means the client shut the connection down for writing, i.e. it is
+/// gone and will never read the reply. The socket's blocking mode is restored
+/// immediately: the descriptor is shared with the response writes on this thread.
+fn peer_hung_up(peer: &TcpStream) -> bool {
+    if peer.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    let hung_up = match peer.peek(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock),
+    };
+    let _ = peer.set_nonblocking(false);
+    hung_up
+}
+
+/// Collect a non-streaming reply, polling for client disconnects.
+///
+/// The channel is read in short slices rather than blocked on, so a client that
+/// hangs up cancels generation instead of leaving the engine decoding a reply
+/// nobody will read.
 fn collect_reply(
-    rx: mpsc::Receiver<JobEvent>,
-) -> Result<CollectedReply, (u16, &'static str, String)> {
+    rx: &mpsc::Receiver<JobEvent>,
+    peer: Option<&TcpStream>,
+    cancel: &AtomicBool,
+) -> Result<CollectedReply, HttpError> {
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
-    for ev in rx {
-        match ev {
-            JobEvent::Chunk(GenChunk::Content(s)) => content.push_str(&s),
-            JobEvent::Chunk(GenChunk::Reasoning(s)) => reasoning.push_str(&s),
-            JobEvent::Chunk(GenChunk::ToolCall(tc)) => tool_calls.push(tc),
-            JobEvent::Tokens(_) => {}
-            JobEvent::Done(stats) => {
+    let mut disconnect_checked = false;
+    loop {
+        match rx.recv_timeout(PEER_POLL_INTERVAL) {
+            Ok(JobEvent::Chunk(GenChunk::Content(s))) => content.push_str(&s),
+            Ok(JobEvent::Chunk(GenChunk::Reasoning(s))) => reasoning.push_str(&s),
+            Ok(JobEvent::Chunk(GenChunk::ToolCall(tc))) => tool_calls.push(tc),
+            Ok(JobEvent::Tokens(_)) => {}
+            Ok(JobEvent::Done(stats)) => {
                 return Ok(CollectedReply {
                     content,
                     reasoning,
@@ -1042,11 +1431,23 @@ fn collect_reply(
                     stats,
                 });
             }
-            JobEvent::Err {
+            Ok(JobEvent::Err {
                 status,
                 code,
                 message,
-            } => return Err((status, code, message)),
+            }) => return Err((status, code, message)),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if disconnect_checked {
+                    continue;
+                }
+                // The engine notices the flag within one decode step and returns
+                // a normal (truncated) reply, so keep draining.
+                if peer.is_some_and(peer_hung_up) {
+                    cancel.store(true, Ordering::Relaxed);
+                    disconnect_checked = true;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     Err((
@@ -1255,48 +1656,42 @@ fn log_stats(route: &str, stats: &GenStats) {
     );
 }
 
-fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Result<(), String> {
-    let req: ChatRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => {
-            return write_error(stream, 400, "invalid_request", &format!("invalid JSON: {e}"))
-        }
-    };
+/// A chat request that passed every check and is ready to queue.
+#[derive(Debug)]
+struct PreparedChat {
+    messages: Vec<ChatMessage>,
+    tools: Vec<ToolSpec>,
+    effort: f32,
+    params: GenParams,
+    stream: bool,
+    include_usage: bool,
+}
+
+/// Parse, validate and translate a chat request body.
+///
+/// Every check that can fail runs here, before the first SSE byte, so a bad
+/// request stays a plain `400` JSON error instead of a `200 OK` event stream
+/// that carries an error event the client has to notice.
+fn prepare_chat(body: &[u8], state: &ServerInfo) -> Result<PreparedChat, HttpError> {
+    let req: ChatRequest = serde_json::from_slice(body)
+        .map_err(|e| invalid_request(format!("invalid JSON: {e}")))?;
     if req.messages.is_empty() {
-        return write_error(stream, 400, "invalid_request", "messages must not be empty");
+        return Err(invalid_request("messages must not be empty"));
     }
     if let Err(e) = validate_model(req.model.as_deref(), &state.model_id) {
-        return write_error(stream, 404, "model_not_found", &e);
+        return Err((404, "model_not_found", e));
     }
+    let effort = parse_effort_value(req.reasoning_effort.as_ref(), &state.default_effort)
+        .map_err(invalid_request)?;
+    req.sampling.validate().map_err(invalid_request)?;
+    let tools =
+        parse_chat_tools(req.tools.as_ref(), req.tool_choice.as_ref()).map_err(invalid_request)?;
 
-    let effort = match parse_effort_value(req.reasoning_effort.as_ref(), &state.default_effort) {
-        Ok(v) => v,
-        Err(e) => return write_error(stream, 400, "invalid_request", &e),
-    };
-
-    // Validate roles directly: rendering a throwaway prompt here only to
-    // discard it doubled the template + tokenizer work per request.
-    if let Err(e) = validate_chat_roles(&req.messages) {
-        return write_error(stream, 400, "invalid_request", &e);
-    }
-    if let Err(e) = req.sampling.validate() {
-        return write_error(stream, 400, "invalid_request", &e);
-    }
-    let tools = match parse_chat_tools(req.tools.as_ref(), req.tool_choice.as_ref()) {
-        Ok(t) => t,
-        Err(e) => return write_error(stream, 400, "invalid_request", &e),
-    };
-    let mut msgs = Vec::with_capacity(req.messages.len());
+    let mut messages = Vec::with_capacity(req.messages.len());
     for m in &req.messages {
-        let content = match extract_content_text(&m.content) {
-            Ok(c) => c,
-            Err(e) => return write_error(stream, 400, "invalid_request", &e),
-        };
-        let tool_calls = match parse_api_tool_calls(m.tool_calls.as_deref()) {
-            Ok(tc) => tc,
-            Err(e) => return write_error(stream, 400, "invalid_request", &e),
-        };
-        msgs.push(ChatMessage {
+        let content = extract_content_text(&m.content).map_err(invalid_request)?;
+        let tool_calls = parse_api_tool_calls(m.tool_calls.as_deref()).map_err(invalid_request)?;
+        messages.push(ChatMessage {
             role: m.role.clone(),
             content,
             reasoning_content: m.reasoning_content.clone(),
@@ -1305,142 +1700,166 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
             tool_calls,
         });
     }
+    // The renderer runs the same checks in the worker; doing them here is what
+    // turns a malformed tool call into a 400 instead of a broken SSE stream.
+    validate_chat_messages(&messages, &tools, effort).map_err(invalid_request)?;
 
     let max_tokens = req
         .max_completion_tokens
         .or(req.sampling.max_tokens)
         .unwrap_or(state.max_ctx);
-    let params = match req.sampling.to_gen(PromptKind::Chat, max_tokens) {
-        Ok(p) => p,
-        Err(e) => return write_error(stream, 400, "invalid_request", &e),
+    let params = req
+        .sampling
+        .to_gen(PromptKind::Chat, max_tokens)
+        .map_err(invalid_request)?;
+    Ok(PreparedChat {
+        messages,
+        tools,
+        effort,
+        params,
+        stream: req.stream,
+        include_usage: req.stream_options.as_ref().is_some_and(|o| o.include_usage),
+    })
+}
+
+fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Result<(), String> {
+    let prepared = match prepare_chat(body, state) {
+        Ok(prepared) => prepared,
+        Err(e) => return respond_error(stream, &e),
     };
-
-    let model_name = state.model_id.clone();
     let id = next_id("chatcmpl");
-    let created = unix_secs();
-    let wants_stream = req.stream;
-    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
-
+    let ctx = ReplyContext {
+        id: &id,
+        model: &state.model_id,
+        created: unix_secs(),
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
-    if state
-        .jobs
-        .try_send(InferJob {
-            prompt: PromptInput::Chat {
-                messages: msgs,
-                tools,
-                effort,
-            },
-            params,
-            cancel: Arc::clone(&cancel),
-            reply: ev_tx,
-        })
-        .is_err()
-    {
-        return write_error(
-            stream,
-            503,
-            "service_unavailable",
-            "inference queue is full",
-        );
+    let job = InferJob {
+        prompt: PromptInput::Chat {
+            messages: prepared.messages,
+            tools: prepared.tools,
+            effort: prepared.effort,
+        },
+        params: prepared.params,
+        cancel: Arc::clone(&cancel),
+        reply: ev_tx,
+    };
+    if let Err(e) = submit_job(state, job) {
+        return respond_error(stream, &e);
+    }
+    if prepared.stream {
+        stream_chat(stream, &ctx, prepared.include_usage, cancel, ev_rx);
+        Ok(())
+    } else {
+        finish_chat(stream, &ctx, &cancel, &ev_rx)
+    }
+}
+
+/// Stream one chat completion as `chat.completion.chunk` events.
+#[expect(clippy::fn_params_excessive_bools, reason = "clippy.toml sets max-fn-params-bools = 0; single include_usage flag")]
+fn stream_chat(
+    stream: &mut TcpStream,
+    ctx: &ReplyContext<'_>,
+    include_usage: bool,
+    cancel: Arc<AtomicBool>,
+    ev_rx: mpsc::Receiver<JobEvent>,
+) {
+    if write_sse_headers(stream).is_err() {
+        cancel.store(true, Ordering::Relaxed);
+        return;
+    }
+    let mut sse = SseStream::new(cancel);
+    let opening = ctx.chat_chunk(ChatDelta::opening(), None);
+    if !sse.event(stream, &opening) {
+        return;
     }
 
-    if wants_stream {
-        if write_sse_headers(stream).is_err() {
-            cancel.store(true, Ordering::Relaxed);
-            return Ok(());
-        }
-        let mut sse = SseStream::new(cancel);
-        let init_chunk = chat_chunk(
-            &id,
-            created,
-            &model_name,
-            &json!({"role": "assistant", "content": ""}),
-            &Value::Null,
-        );
-        if !sse.event(stream, &init_chunk) {
-            return Ok(());
-        }
-
-        let mut streamed_tool_calls = 0usize;
-        for ev in ev_rx {
-            match ev {
-                JobEvent::Chunk(chunk) => {
-                    let delta = match chunk {
-                        GenChunk::Content(s) => json!({"content": s}),
-                        GenChunk::Reasoning(s) => json!({"reasoning_content": s}),
-                        GenChunk::ToolCall(tc) => {
-                            let idx = streamed_tool_calls;
-                            streamed_tool_calls += 1;
-                            let mut entry = format_tool_call_json(&id, idx, &tc);
-                            entry["index"] = json!(idx);
-                            json!({"tool_calls": [entry]})
-                        }
-                    };
-                    let msg = chat_chunk(&id, created, &model_name, &delta, &Value::Null);
-                    if !sse.event(stream, &msg) {
-                        return Ok(());
+    let mut streamed_tool_calls = 0usize;
+    for ev in ev_rx {
+        match ev {
+            JobEvent::Chunk(chunk) => {
+                // Match by reference so the delta can borrow the chunk's text
+                // and still outlive the match arm.
+                let delta = match &chunk {
+                    GenChunk::Content(s) => ChatDelta::content(s),
+                    GenChunk::Reasoning(s) => ChatDelta::reasoning(s),
+                    GenChunk::ToolCall(tc) => {
+                        let idx = streamed_tool_calls;
+                        streamed_tool_calls += 1;
+                        let mut entry = format_tool_call_json(ctx.id, idx, tc);
+                        entry["index"] = json!(idx);
+                        ChatDelta::tool_call(entry)
                     }
-                }
-                JobEvent::Tokens(_) => {}
-                JobEvent::Done(stats) => {
-                    let finish_str = if streamed_tool_calls > 0 && stats.finish_reason == "stop" {
-                        "tool_calls"
-                    } else {
-                        stats.finish_reason
-                    };
-                    let finish_reason = json!(finish_str);
-                    let final_ev =
-                        chat_chunk(&id, created, &model_name, &json!({}), &finish_reason);
-                    if !sse.event(stream, &final_ev) {
-                        return Ok(());
-                    }
-                    if include_usage {
-                        // OpenAI reports usage in its own trailing chunk with
-                        // no choices, after the finish_reason chunk.
-                        let usage_chunk = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": model_name,
-                            "choices": [],
-                            "usage": usage_obj(&stats),
-                        });
-                        if !sse.event(stream, &usage_chunk) {
-                            return Ok(());
-                        }
-                    }
-                    let _ = sse.done(stream);
-                    log_stats("POST /v1/chat/completions stream=true", &stats);
-                    return Ok(());
-                }
-                JobEvent::Err {
-                    status,
-                    code,
-                    message,
-                } => {
-                    let _ = sse.event(stream, &error_payload(status, code, &message));
-                    return Ok(());
+                };
+                let msg = ctx.chat_chunk(delta, None);
+                if !sse.event(stream, &msg) {
+                    return;
                 }
             }
+            JobEvent::Tokens(_) => {}
+            JobEvent::Done(stats) => {
+                let finish = if streamed_tool_calls > 0 && stats.finish_reason == "stop" {
+                    "tool_calls"
+                } else {
+                    stats.finish_reason
+                };
+                let final_ev = ctx.chat_chunk(ChatDelta::default(), Some(finish));
+                if !sse.event(stream, &final_ev) {
+                    return;
+                }
+                if include_usage {
+                    // OpenAI reports usage in its own trailing chunk with no
+                    // choices, after the finish_reason chunk.
+                    let usage_chunk = ChatUsageChunk {
+                        id: ctx.id,
+                        object: "chat.completion.chunk",
+                        created: ctx.created,
+                        model: ctx.model,
+                        choices: [],
+                        usage: usage_obj(&stats),
+                    };
+                    if !sse.event(stream, &usage_chunk) {
+                        return;
+                    }
+                }
+                let _ = sse.done(stream);
+                log_stats("POST /v1/chat/completions stream=true", &stats);
+                return;
+            }
+            JobEvent::Err {
+                status,
+                code,
+                message,
+            } => {
+                let _ = sse.event(stream, &error_payload(status, code, &message));
+                return;
+            }
         }
-        return Ok(());
     }
+}
 
-    let reply = match collect_reply(ev_rx) {
+/// Answer one non-streaming chat completion.
+fn finish_chat(
+    stream: &mut TcpStream,
+    ctx: &ReplyContext<'_>,
+    cancel: &AtomicBool,
+    ev_rx: &mpsc::Receiver<JobEvent>,
+) -> Result<(), String> {
+    let reply = match collect_reply(ev_rx, Some(stream), cancel) {
         Ok(reply) => reply,
-        Err((status, code, message)) => return write_error(stream, status, code, &message),
+        Err(e) => return respond_error(stream, &e),
     };
 
     let has_tool_calls = !reply.tool_calls.is_empty();
-    let content_val = if has_tool_calls && reply.content.is_empty() {
+    let content = if has_tool_calls && reply.content.is_empty() {
         Value::Null
     } else {
         Value::String(reply.content)
     };
     let mut message = json!({
         "role": "assistant",
-        "content": content_val,
+        "content": content,
     });
     if !reply.reasoning.is_empty() {
         message["reasoning_content"] = Value::String(reply.reasoning);
@@ -1450,7 +1869,7 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
             .tool_calls
             .iter()
             .enumerate()
-            .map(|(i, tc)| format_tool_call_json(&id, i, tc))
+            .map(|(i, tc)| format_tool_call_json(ctx.id, i, tc))
             .collect();
         message["tool_calls"] = Value::Array(calls);
     }
@@ -1467,10 +1886,10 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
         200,
         "OK",
         &json!({
-            "id": id,
+            "id": ctx.id,
             "object": "chat.completion",
-            "created": created,
-            "model": model_name,
+            "created": ctx.created,
+            "model": ctx.model,
             "choices": [{
                 "index": 0,
                 "message": message,
@@ -1496,6 +1915,20 @@ fn handle_tokenize(
     body: &[u8],
     state: &ServerInfo,
 ) -> Result<(), String> {
+    // Reject before parsing: a multi-megabyte body would otherwise sit in the
+    // single inference worker's queue and block real requests on tokenization
+    // nobody asked for.
+    if body.len() > MAX_TOKENIZE_BYTES {
+        return write_error(
+            stream,
+            413,
+            "payload_too_large",
+            &format!(
+                "tokenize request body is {} bytes; the limit is {MAX_TOKENIZE_BYTES}",
+                body.len()
+            ),
+        );
+    }
     let req: TokenizeRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
@@ -1512,22 +1945,14 @@ fn handle_tokenize(
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
-    if state
-        .jobs
-        .try_send(InferJob {
-            prompt: PromptInput::Tokenize(text),
-            params: GenParams::default(),
-            cancel,
-            reply: ev_tx,
-        })
-        .is_err()
-    {
-        return write_error(
-            stream,
-            503,
-            "service_unavailable",
-            "inference queue is full",
-        );
+    let job = InferJob {
+        prompt: PromptInput::Tokenize(text),
+        params: GenParams::default(),
+        cancel,
+        reply: ev_tx,
+    };
+    if let Err(e) = submit_job(state, job) {
+        return respond_error(stream, &e);
     }
     match ev_rx.recv() {
         Ok(JobEvent::Tokens(tokens)) => {
@@ -1557,128 +1982,154 @@ fn handle_tokenize(
     }
 }
 
+/// Flatten the completion `prompt` field into a single string.
+///
+/// An array must hold exactly one prompt: silently answering the first of
+/// several produced a reply to a question the client did not ask, and an empty
+/// or non-string element used to surface as a confusing "prompt must not be
+/// empty".
+fn extract_prompt(v: &Value) -> Result<String, HttpError> {
+    let single = |value: &Value| match value {
+        Value::String(s) if !s.is_empty() => Ok(s.clone()),
+        Value::String(_) => Err(invalid_request("prompt must not be empty")),
+        other => Err(invalid_request(format!(
+            "prompt must be a string, got {}",
+            json_type_name(other)
+        ))),
+    };
+    if let Value::Array(arr) = v {
+        if arr.len() != 1 {
+            return Err(invalid_request(
+                "only a single prompt is supported per request",
+            ));
+        }
+        return arr
+            .first()
+            .map_or_else(|| Err(invalid_request("prompt must not be empty")), single);
+    }
+    single(v)
+}
+
+/// A completion request that passed every check and is ready to queue.
+#[derive(Debug)]
+struct PreparedCompletion {
+    prompt: String,
+    params: GenParams,
+    stream: bool,
+}
+
+/// Parse, validate and translate a raw completion request body.
+fn prepare_completion(body: &[u8], state: &ServerInfo) -> Result<PreparedCompletion, HttpError> {
+    let req: CompletionRequest = serde_json::from_slice(body)
+        .map_err(|e| invalid_request(format!("invalid JSON: {e}")))?;
+    let prompt = extract_prompt(&req.prompt)?;
+    if let Err(e) = validate_model(req.model.as_deref(), &state.model_id) {
+        return Err((404, "model_not_found", e));
+    }
+    req.sampling.validate().map_err(invalid_request)?;
+    let params = req
+        .sampling
+        .to_gen(
+            PromptKind::Raw,
+            req.sampling.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
+        )
+        .map_err(invalid_request)?;
+    Ok(PreparedCompletion {
+        prompt,
+        params,
+        stream: req.stream,
+    })
+}
+
 fn handle_completions(
     stream: &mut TcpStream,
     body: &[u8],
     state: &ServerInfo,
 ) -> Result<(), String> {
-    let req: CompletionRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => {
-            return write_error(stream, 400, "invalid_request", &format!("invalid JSON: {e}"))
-        }
+    let prepared = match prepare_completion(body, state) {
+        Ok(prepared) => prepared,
+        Err(e) => return respond_error(stream, &e),
     };
-    let prompt_text = match &req.prompt {
-        Value::String(s) => s.clone(),
-        Value::Array(arr) => arr.first().and_then(Value::as_str).unwrap_or("").to_owned(),
-        _ => return write_error(stream, 400, "invalid_request", "prompt must be a string"),
-    };
-    if prompt_text.is_empty() {
-        return write_error(stream, 400, "invalid_request", "prompt must not be empty");
-    }
-    if let Err(e) = validate_model(req.model.as_deref(), &state.model_id) {
-        return write_error(stream, 404, "model_not_found", &e);
-    }
-    if let Err(e) = req.sampling.validate() {
-        return write_error(stream, 400, "invalid_request", &e);
-    }
-
-    let params = match req
-        .sampling
-        .to_gen(PromptKind::Raw, req.sampling.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS))
-    {
-        Ok(p) => p,
-        Err(e) => return write_error(stream, 400, "invalid_request", &e),
-    };
-
-    let model_name = state.model_id.clone();
     let id = next_id("cmpl");
-    let created = unix_secs();
-    let wants_stream = req.stream;
-
+    let ctx = ReplyContext {
+        id: &id,
+        model: &state.model_id,
+        created: unix_secs(),
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
-    if state
-        .jobs
-        .try_send(InferJob {
-            prompt: PromptInput::Raw(prompt_text),
-            params,
-            cancel: Arc::clone(&cancel),
-            reply: ev_tx,
-        })
-        .is_err()
-    {
-        return write_error(
-            stream,
-            503,
-            "service_unavailable",
-            "inference queue is full",
-        );
+    let job = InferJob {
+        prompt: PromptInput::Raw(prepared.prompt),
+        params: prepared.params,
+        cancel: Arc::clone(&cancel),
+        reply: ev_tx,
+    };
+    if let Err(e) = submit_job(state, job) {
+        return respond_error(stream, &e);
     }
+    if prepared.stream {
+        stream_completion(stream, &ctx, cancel, ev_rx);
+        Ok(())
+    } else {
+        finish_completion(stream, &ctx, &cancel, &ev_rx)
+    }
+}
 
-    if wants_stream {
-        if write_sse_headers(stream).is_err() {
-            cancel.store(true, Ordering::Relaxed);
-            return Ok(());
-        }
-        let mut sse = SseStream::new(cancel);
-        for ev in ev_rx {
-            match ev {
-                JobEvent::Chunk(GenChunk::Content(s)) => {
-                    let payload = json!({
-                        "id": id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "text": s,
-                            "finish_reason": Value::Null,
-                        }],
-                    });
-                    if !sse.event(stream, &payload) {
-                        return Ok(());
-                    }
-                }
-                JobEvent::Chunk(GenChunk::Reasoning(_) | GenChunk::ToolCall(_))
-                | JobEvent::Tokens(_) => {}
-                JobEvent::Done(stats) => {
-                    let payload = json!({
-                        "id": id,
-                        "object": "text_completion",
-                        "created": created,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "text": "",
-                            "finish_reason": stats.finish_reason,
-                        }],
-                    });
-                    let _ = sse.event(stream, &payload);
-                    let _ = sse.done(stream);
-                    log_stats("POST /v1/completions stream=true", &stats);
-                    return Ok(());
-                }
-                JobEvent::Err {
-                    status,
-                    code,
-                    message,
-                } => {
-                    let _ = sse.event(stream, &error_payload(status, code, &message));
-                    return Ok(());
+/// Stream one raw completion as `text_completion` events.
+fn stream_completion(
+    stream: &mut TcpStream,
+    ctx: &ReplyContext<'_>,
+    cancel: Arc<AtomicBool>,
+    ev_rx: mpsc::Receiver<JobEvent>,
+) {
+    if write_sse_headers(stream).is_err() {
+        cancel.store(true, Ordering::Relaxed);
+        return;
+    }
+    let mut sse = SseStream::new(cancel);
+    for ev in ev_rx {
+        match ev {
+            JobEvent::Chunk(GenChunk::Content(s)) => {
+                let payload = ctx.completion_chunk(&s, None);
+                if !sse.event(stream, &payload) {
+                    return;
                 }
             }
+            JobEvent::Chunk(GenChunk::Reasoning(_) | GenChunk::ToolCall(_))
+            | JobEvent::Tokens(_) => {}
+            JobEvent::Done(stats) => {
+                let payload = ctx.completion_chunk("", Some(stats.finish_reason));
+                let _ = sse.event(stream, &payload);
+                let _ = sse.done(stream);
+                log_stats("POST /v1/completions stream=true", &stats);
+                return;
+            }
+            JobEvent::Err {
+                status,
+                code,
+                message,
+            } => {
+                let _ = sse.event(stream, &error_payload(status, code, &message));
+                return;
+            }
         }
-        return Ok(());
     }
+}
 
+/// Answer one non-streaming raw completion.
+fn finish_completion(
+    stream: &mut TcpStream,
+    ctx: &ReplyContext<'_>,
+    cancel: &AtomicBool,
+    ev_rx: &mpsc::Receiver<JobEvent>,
+) -> Result<(), String> {
     let CollectedReply {
         content: text,
         stats,
         ..
-    } = match collect_reply(ev_rx) {
+    } = match collect_reply(ev_rx, Some(stream), cancel) {
         Ok(reply) => reply,
-        Err((status, code, message)) => return write_error(stream, status, code, &message),
+        Err(e) => return respond_error(stream, &e),
     };
     log_stats("POST /v1/completions stream=false", &stats);
 
@@ -1687,10 +2138,10 @@ fn handle_completions(
         200,
         "OK",
         &json!({
-            "id": id,
+            "id": ctx.id,
             "object": "text_completion",
-            "created": created,
-            "model": model_name,
+            "created": ctx.created,
+            "model": ctx.model,
             "choices": [{
                 "index": 0,
                 "text": text,
@@ -1715,7 +2166,44 @@ mod tests {
         client
             .shutdown(Shutdown::Write)
             .map_err(|e| e.to_string())?;
-        read_request(&mut server_side)
+        read_request(&mut server_side).map_err(|e| e.message)
+    }
+
+    #[test]
+    fn accepts_a_request_at_the_header_cap() {
+        let mut bytes = b"POST / HTTP/1.1\r\n".to_vec();
+        for i in 0..MAX_HEADERS {
+            bytes.extend_from_slice(format!("x-{i}: y\r\n").as_bytes());
+        }
+        bytes.extend_from_slice(b"\r\n");
+        let req = parse_request_bytes(&bytes).expect("128 headers plus the terminator");
+        assert!(req.body.is_empty(), "no body was announced");
+    }
+
+    #[test]
+    fn expect_100_continue_gets_an_interim_response_before_the_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        let mut client = TcpStream::connect(addr).expect("connect test client");
+        let (mut server_side, _) = listener.accept().expect("accept test client");
+        client
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .expect("write request");
+        client.shutdown(Shutdown::Write).expect("shutdown");
+
+        let req = read_request(&mut server_side).expect("request with Expect");
+        assert_eq!(req.body, b"{}");
+
+        let expected = b"HTTP/1.1 100 Continue\r\n\r\n";
+        let mut interim = vec![0u8; expected.len()];
+        client.read_exact(&mut interim).expect("interim response");
+        assert_eq!(
+            interim.as_slice(),
+            &expected[..],
+            "client must see the interim response first"
+        );
     }
 
     #[test]
@@ -1877,14 +2365,26 @@ mod tests {
         (state, rx)
     }
 
-    fn api_msg(role: &str) -> ApiMessage {
-        ApiMessage {
+    fn chat_msg(role: &str) -> ChatMessage {
+        ChatMessage {
             role: role.to_owned(),
-            content: Value::Null,
-            reasoning_content: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: None,
+            ..ChatMessage::default()
+        }
+    }
+
+    fn sampling() -> SamplingParams {
+        SamplingParams {
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            min_p: None,
+            repeat_penalty: None,
+            presence_penalty: None,
+            frequency_penalty: None,
+            max_tokens: None,
+            stop: None,
+            seed: None,
+            n: None,
         }
     }
 
@@ -1911,18 +2411,37 @@ mod tests {
     }
 
     #[test]
-    fn validate_chat_roles_accepts_known_roles_only() {
+    fn chat_validation_accepts_known_roles_only() {
         let ok = [
-            api_msg("system"),
-            api_msg("developer"),
-            api_msg("user"),
-            api_msg("assistant"),
-            api_msg("tool"),
+            chat_msg("system"),
+            chat_msg("developer"),
+            chat_msg("user"),
+            chat_msg("assistant"),
+            chat_msg("tool"),
         ];
-        assert!(validate_chat_roles(&ok).is_ok());
-        let err = validate_chat_roles(&[api_msg("user"), api_msg("robot")])
+        assert!(validate_chat_messages(&ok, &[], 0.0).is_ok());
+        let err = validate_chat_messages(&[chat_msg("user"), chat_msg("robot")], &[], 0.0)
             .expect_err("unknown role must be rejected");
         assert_eq!(err, "messages[1]: unsupported message role: robot");
+    }
+
+    #[test]
+    fn handle_chat_rejects_a_mismatched_assistant_name_before_sse() {
+        let (state, _jobs) = test_state();
+        let body = br#"{
+            "stream": true,
+            "messages":[
+                {"role":"user","content":"Weather?"},
+                {"role":"assistant","name":"other","content":"","tool_calls":[{"id":"call_0","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}
+            ]
+        }"#;
+        let (status, json) = capture_response(|s| handle_chat(s, body, &state));
+        assert_eq!(status, 400, "a bad tool call must not open an SSE stream");
+        assert_eq!(json["error"]["code"], json!("invalid_request"));
+        assert_eq!(
+            json["error"]["message"],
+            json!("assistant name other does not match its tool call get_weather")
+        );
     }
 
     #[test]
@@ -1958,6 +2477,11 @@ mod tests {
             "plain"
         );
         assert_eq!(
+            extract_content_text(&Value::Null).expect("null content"),
+            "",
+            "an absent content body is empty, not an error"
+        );
+        assert_eq!(
             extract_content_text(&json!([{"type": "text", "text": "a"}, {"text": "b"}]))
                 .expect("text parts"),
             "ab"
@@ -1971,12 +2495,176 @@ mod tests {
     }
 
     #[test]
+    fn extract_content_text_rejects_wrong_types_and_text_parts_without_text() {
+        let err = extract_content_text(&json!(7)).expect_err("number content");
+        assert_eq!(
+            err,
+            "message content must be a string, null, or an array of text parts, got a number"
+        );
+        let err = extract_content_text(&json!({"role": "user"})).expect_err("object content");
+        assert_eq!(
+            err,
+            "message content must be a string, null, or an array of text parts, got an object"
+        );
+        assert!(extract_content_text(&json!(true)).is_err(), "bool content");
+
+        let err = extract_content_text(&json!([{"type": "text"}]))
+            .expect_err("text part without a text field");
+        assert_eq!(err, "text content parts must carry a string 'text' field");
+    }
+
+    #[test]
+    fn completions_rejects_multi_element_and_non_string_array_prompts() {
+        let (state, _jobs) = test_state();
+        let (status, json) =
+            capture_response(|s| handle_completions(s, br#"{"prompt":["a","b"]}"#, &state));
+        assert_eq!(status, 400);
+        assert_eq!(
+            json["error"]["message"],
+            json!("only a single prompt is supported per request")
+        );
+
+        let (status, json) =
+            capture_response(|s| handle_completions(s, br#"{"prompt":[1]}"#, &state));
+        assert_eq!(status, 400);
+        assert_eq!(json["error"]["message"], json!("prompt must be a string, got a number"));
+
+        let (status, json) =
+            capture_response(|s| handle_completions(s, br#"{"prompt":[""]}"#, &state));
+        assert_eq!(status, 400);
+        assert_eq!(json["error"]["message"], json!("prompt must not be empty"));
+    }
+
+    #[test]
+    fn sampling_params_reject_out_of_range_and_non_finite_values() {
+        let mut params = sampling();
+        params.temperature = Some(-0.5);
+        assert_eq!(
+            params.validate().expect_err("negative temperature"),
+            "temperature must be a finite number in [0.0, 2.0], got -0.5"
+        );
+        params.temperature = Some(f32::NAN);
+        assert!(params.validate().is_err(), "NaN temperature must be rejected");
+        params.temperature = Some(2.5);
+        assert!(params.validate().is_err(), "temperature above 2.0");
+
+        let mut params = sampling();
+        params.top_p = Some(0.0);
+        assert_eq!(
+            params.validate().expect_err("zero top_p"),
+            "top_p must be a finite number in (0.0, 1.0], got 0"
+        );
+        params.top_p = Some(f32::INFINITY);
+        assert!(params.validate().is_err(), "infinite top_p");
+
+        let mut params = sampling();
+        params.min_p = Some(1.5);
+        assert_eq!(
+            params.validate().expect_err("min_p above 1.0"),
+            "min_p must be a finite number in [0.0, 1.0], got 1.5"
+        );
+
+        let mut params = sampling();
+        params.repeat_penalty = Some(f32::NAN);
+        assert_eq!(
+            params.validate().expect_err("NaN repeat_penalty"),
+            "repeat_penalty must be a finite number, got NaN"
+        );
+
+        let mut params = sampling();
+        params.max_tokens = Some(0);
+        assert_eq!(
+            params.validate().expect_err("zero max_tokens"),
+            "max_tokens must be at least 1"
+        );
+
+        // The defaults a request actually sends still validate.
+        assert!(sampling().validate().is_ok());
+    }
+
+    #[test]
+    fn handle_tokenize_rejects_oversized_bodies() {
+        let (state, _jobs) = test_state();
+        let mut body = Vec::with_capacity(MAX_TOKENIZE_BYTES + 32);
+        body.extend_from_slice(br#"{"prompt":""#);
+        body.extend(std::iter::repeat_n(b'a', MAX_TOKENIZE_BYTES + 1));
+        body.extend_from_slice(br#""}"#);
+        let resp = route(&request("POST", "/tokenize", &body), &state);
+        assert_eq!(resp.status, 413);
+        let json: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(json["error"]["code"], json!("payload_too_large"));
+    }
+
+    #[test]
     fn aborted_non_stream_reply_reports_503_instead_of_an_empty_body() {
         let (tx, rx) = mpsc::channel::<JobEvent>();
         drop(tx);
-        let (status, code, _message) = collect_reply(rx).expect_err("aborted reply");
+        let cancel = AtomicBool::new(false);
+        let (status, code, _message) =
+            collect_reply(&rx, None, &cancel).expect_err("aborted reply");
         assert_eq!(status, 503);
         assert_eq!(code, "service_unavailable");
+    }
+
+    #[test]
+    fn non_stream_reply_cancels_when_the_client_hung_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        let client = TcpStream::connect(addr).expect("connect test client");
+        let (server_side, _) = listener.accept().expect("accept test client");
+        // Client half-closes: `peek` on the server side then reports Ok(0).
+        client.shutdown(Shutdown::Write).expect("client shutdown");
+
+        let (tx, rx) = mpsc::channel::<JobEvent>();
+        // Hold the reply channel open across at least one poll interval so the
+        // disconnect probe runs, then let the disconnected branch end collection.
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(tx);
+        });
+        let cancel = AtomicBool::new(false);
+        let err = collect_reply(&rx, Some(&server_side), &cancel).expect_err("reply never came");
+        worker.join().expect("worker thread");
+        assert_eq!(err.0, 503);
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "a hung-up client must set the engine cancel flag"
+        );
+        assert!(
+            peer_hung_up(&server_side),
+            "a half-closed peer is reported as gone"
+        );
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark; run with --release --ignored --nocapture"]
+    fn bench_sse_chat_chunk_serialize() {
+        let ctx = ReplyContext {
+            id: "chatcmpl-1700000000-1",
+            model: "inkling-2-mini",
+            created: 1_700_000_000,
+        };
+        let text = "a moderately sized streamed token span";
+        let mut buf = Vec::with_capacity(512);
+        let rounds = 100_000u32;
+        let start = std::time::Instant::now();
+        let mut bytes = 0u32;
+        for _ in 0..rounds {
+            let chunk = ctx.chat_chunk(ChatDelta::content(text), None);
+            buf.clear();
+            buf.extend_from_slice(b"data: ");
+            serde_json::to_writer(&mut buf, &chunk).expect("serialize chunk");
+            buf.extend_from_slice(b"\n\n");
+            bytes += u32::try_from(buf.len()).expect("chunk fits in u32");
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        eprintln!(
+            "sse chat chunk: {:.0} chunks/s, {:.1} MiB/s, {} byte sample",
+            f64::from(rounds) / elapsed,
+            f64::from(bytes) / elapsed / (1024.0 * 1024.0),
+            buf.len()
+        );
+        assert!(bytes > 0, "benchmark must serialize at least one chunk");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Inkling-2 chat template rendering and structured output stream parsing.
 
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use inkwell_tokenizer::Tokenizer;
 
@@ -109,12 +109,8 @@ fn push_part(parts: &mut Vec<PromptPart>, kind: PromptPartKind, text: &str) {
     if text.is_empty() {
         return;
     }
-    if parts.last().is_some_and(|p| p.kind == kind) {
-        parts
-            .last_mut()
-            .expect("non-empty after last check")
-            .text
-            .push_str(text);
+    if let Some(last) = parts.last_mut().filter(|p| p.kind == kind) {
+        last.text.push_str(text);
     } else {
         parts.push(PromptPart {
             kind,
@@ -123,28 +119,24 @@ fn push_part(parts: &mut Vec<PromptPart>, kind: PromptPartKind, text: &str) {
     }
 }
 
-fn canonicalize_json(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let sorted: BTreeMap<&String, Value> =
-                map.iter().map(|(k, v)| (k, canonicalize_json(v))).collect();
-            let mut out = Map::new();
-            for (k, v) in sorted {
-                out.insert(k.clone(), v);
-            }
-            Value::Object(out)
+/// Reject a tool declaration the template cannot name.
+///
+/// Called by [`serialize_tool_declarations`] and by [`validate_chat_messages`],
+/// so a declaration rejected before the first SSE byte is exactly a declaration
+/// the renderer would also reject.
+fn validate_tool_declarations(tools: &[ToolSpec]) -> Result<(), String> {
+    for (index, tool) in tools.iter().enumerate() {
+        if tool.name.trim().is_empty() {
+            return Err(format!(
+                "tools[{index}].function.name must be a non-empty string"
+            ));
         }
-        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
-        other => other.clone(),
     }
-}
-
-fn serialize_canonical_json(value: &Value) -> Result<String, String> {
-    serde_json::to_string(&canonicalize_json(value))
-        .map_err(|e| format!("failed to serialize canonical JSON: {e}"))
+    Ok(())
 }
 
 fn serialize_tool_declarations(tools: &[ToolSpec]) -> Result<String, String> {
+    validate_tool_declarations(tools)?;
     let specs: Vec<Value> = tools
         .iter()
         .map(|t| {
@@ -154,7 +146,7 @@ fn serialize_tool_declarations(tools: &[ToolSpec]) -> Result<String, String> {
                 Value::String(t.description.clone()),
             );
             obj.insert("name".to_owned(), Value::String(t.name.clone()));
-            obj.insert("parameters".to_owned(), canonicalize_json(&t.parameters));
+            obj.insert("parameters".to_owned(), t.parameters.clone());
             obj.insert(
                 "type".to_owned(),
                 Value::String(if t.tool_type.is_empty() {
@@ -170,9 +162,31 @@ fn serialize_tool_declarations(tools: &[ToolSpec]) -> Result<String, String> {
         .map_err(|e| format!("failed to serialize tool declarations: {e}"))
 }
 
-fn serialize_tool_call_payload(tc: &ToolCall) -> Result<String, String> {
-    let args_val = if tc.arguments.trim().is_empty() {
-        Value::Object(Map::new())
+/// Render one tool call as the `<|content_invoke_tool_json|>` payload.
+///
+/// `serde_json` is built without `preserve_order`, so its object map is a
+/// `BTreeMap` and `to_string` already emits keys in sorted order: the output is
+/// canonical without a second sorting pass.
+/// Validate one tool call against the assistant header name it was emitted with
+/// and parse its JSON object arguments.
+///
+/// Shared by `chat_prompt_parts` (which then renders the payload) and
+/// [`validate_chat_messages`] (which only needs the checks), so the server can
+/// reject a bad request before it commits to an SSE response.
+fn validate_tool_call(tc: &ToolCall, header_name: Option<&str>) -> Result<Value, String> {
+    if tc.name.is_empty() {
+        return Err("tool call function name must not be empty".to_owned());
+    }
+    if let Some(name) = header_name {
+        if name != tc.name {
+            return Err(format!(
+                "assistant name {name} does not match its tool call {}",
+                tc.name
+            ));
+        }
+    }
+    if tc.arguments.trim().is_empty() {
+        Ok(Value::Object(Map::new()))
     } else {
         let parsed: Value = serde_json::from_str(&tc.arguments).map_err(|e| {
             format!(
@@ -186,36 +200,109 @@ fn serialize_tool_call_payload(tc: &ToolCall) -> Result<String, String> {
                 tc.name
             ));
         }
-        parsed
-    };
+        Ok(parsed)
+    }
+}
+
+/// Validate one tool call and render its `<|content_invoke_tool_json|>` payload.
+///
+/// `serde_json` is built without `preserve_order`, so its object map is a
+/// `BTreeMap` and `to_string` already emits keys in sorted order: the output is
+/// canonical without a second sorting pass.
+fn tool_call_payload(tc: &ToolCall, header_name: Option<&str>) -> Result<String, String> {
+    let args_val = validate_tool_call(tc, header_name)?;
     let name_json = serde_json::to_string(&tc.name)
         .map_err(|e| format!("failed to serialize tool name: {e}"))?;
-    let args_json = serialize_canonical_json(&args_val)?;
+    let args_json = serde_json::to_string(&args_val)
+        .map_err(|e| format!("failed to serialize tool call arguments: {e}"))?;
     Ok(format!(r#"{{"name":{name_json},"args":{args_json}}}"#))
 }
 
-fn resolve_header_name<'a>(msg: &'a ChatMessage, messages: &'a [ChatMessage]) -> Option<&'a str> {
-    if msg.role == "tool" {
-        if let Some(name) = msg.name.as_deref().filter(|s| !s.is_empty()) {
-            return Some(name);
+/// `tool_call_id -> function name` for the assistant turns visited so far.
+///
+/// Built in one forward pass: a `role: "tool"` message resolves to the *most
+/// recently seen* assistant turn that used its `tool_call_id`, in O(1) instead
+/// of rescanning the whole conversation for every tool result.
+#[derive(Debug, Default)]
+struct ToolCallNames<'a> {
+    by_id: HashMap<&'a str, &'a str>,
+}
+
+impl<'a> ToolCallNames<'a> {
+    /// Record `msg`'s tool calls when it is an assistant turn.
+    fn record(&mut self, msg: &'a ChatMessage) {
+        if msg.role != "assistant" {
+            return;
         }
-        if let Some(call_id) = msg.tool_call_id.as_deref().filter(|s| !s.is_empty()) {
-            for prev in messages {
-                if prev.role == "assistant" {
-                    for tc in &prev.tool_calls {
-                        if tc.id == call_id && !tc.name.is_empty() {
-                            return Some(tc.name.as_str());
-                        }
-                    }
-                }
+        for tc in &msg.tool_calls {
+            if !tc.id.is_empty() && !tc.name.is_empty() {
+                // Later turns overwrite earlier ones: the latest preceding
+                // assistant call wins when an id is reused across turns.
+                self.by_id.insert(tc.id.as_str(), tc.name.as_str());
             }
         }
-        None
-    } else if msg.role == "assistant" {
-        msg.name.as_deref().filter(|s| !s.is_empty())
-    } else {
-        None
     }
+
+    /// Header name shown inside `msg`'s `<|message_*|>` block.
+    fn header_name(&self, msg: &'a ChatMessage) -> Option<&'a str> {
+        match msg.role.as_str() {
+            "tool" => msg
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    msg.tool_call_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .and_then(|id| self.by_id.get(id).copied())
+                }),
+            "assistant" => msg.name.as_deref().filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    }
+}
+
+/// Template token that opens `msg`'s turn, or the indexed `400` message when the
+/// role is not part of the template.
+fn message_role_token(index: usize, msg: &ChatMessage) -> Result<&'static str, String> {
+    ChatMessage::role_token(&msg.role)
+        .ok_or_else(|| format!("messages[{index}]: unsupported message role: {}", msg.role))
+}
+
+/// Validate a conversation before any work is committed to it.
+///
+/// Runs exactly the checks `chat_prompt_parts` performs while rendering, so the
+/// HTTP server can answer a malformed request with `400` before it sends SSE
+/// headers. Rendering afterwards cannot fail on a request that passed this.
+///
+/// # Errors
+/// Returns the first problem found: an out-of-range `effort`, a tool declaration
+/// the template cannot name, an unsupported message role (with its index), an
+/// empty tool-call function name, an assistant `name` that disagrees with its
+/// tool call, or tool-call arguments that are not a JSON object.
+pub fn validate_chat_messages(
+    messages: &[ChatMessage],
+    tools: &[ToolSpec],
+    effort: f32,
+) -> Result<(), String> {
+    if !(0.0..=0.99).contains(&effort) {
+        return Err(format!(
+            "reasoning_effort must be in [0.0, 0.99], got {effort}"
+        ));
+    }
+    if !tools.is_empty() {
+        validate_tool_declarations(tools)?;
+    }
+    let mut names = ToolCallNames::default();
+    for (index, msg) in messages.iter().enumerate() {
+        let _role_token = message_role_token(index, msg)?;
+        let header_name = names.header_name(msg);
+        for tc in &msg.tool_calls {
+            validate_tool_call(tc, header_name)?;
+        }
+        names.record(msg);
+    }
+    Ok(())
 }
 
 fn push_message_header(
@@ -252,15 +339,14 @@ fn chat_prompt_parts(
         push_part(&mut parts, PromptPartKind::Template, "<|end_message|>");
     }
 
-    for msg in messages {
-        let Some(role_tok) = ChatMessage::role_token(&msg.role) else {
-            return Err(format!("unsupported message role: {}", msg.role));
-        };
+    let mut names = ToolCallNames::default();
+    for (index, msg) in messages.iter().enumerate() {
+        let role_tok = message_role_token(index, msg)?;
         if !effort_emitted && msg.role != "system" && msg.role != "developer" {
             push_part(&mut parts, PromptPartKind::Template, &effort_block);
             effort_emitted = true;
         }
-        let header_name = resolve_header_name(msg, messages);
+        let header_name = names.header_name(msg);
         if msg.role == "assistant" {
             if let Some(rc) = &msg.reasoning_content {
                 if !rc.is_empty() {
@@ -282,18 +368,7 @@ fn chat_prompt_parts(
         }
         if msg.role == "assistant" && !msg.tool_calls.is_empty() {
             for tc in &msg.tool_calls {
-                if tc.name.is_empty() {
-                    return Err("tool call function name must not be empty".to_owned());
-                }
-                if let Some(name) = header_name {
-                    if name != tc.name {
-                        return Err(format!(
-                            "assistant name {name} does not match its tool call {}",
-                            tc.name
-                        ));
-                    }
-                }
-                let payload = serialize_tool_call_payload(tc)?;
+                let payload = tool_call_payload(tc, header_name)?;
                 push_part(&mut parts, PromptPartKind::Template, "<|message_model|>");
                 push_part(&mut parts, PromptPartKind::Content, &tc.name);
                 push_part(
@@ -320,6 +395,7 @@ fn chat_prompt_parts(
                 "<|content_model_end_sampling|>",
             );
         }
+        names.record(msg);
     }
 
     if !effort_emitted {
@@ -335,35 +411,6 @@ fn chat_prompt_parts(
     }
 
     Ok(parts)
-}
-
-/// Render chat messages using the Inkling-2 chat template from GGUF metadata.
-///
-/// This is the reference string renderer; [`encode_chat_prompt`] is what the
-/// engine calls (it keeps user content out of special-token encoding). Kept for
-/// the template-equivalence tests.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "reference renderer used by template tests")
-)]
-pub fn render_chat_prompt(messages: &[ChatMessage], effort: f32) -> Result<String, String> {
-    render_chat_prompt_with_tools(messages, &[], effort)
-}
-
-/// Render chat messages and optional tool declarations using the Inkling-2 template.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "reference renderer used by template tests")
-)]
-pub fn render_chat_prompt_with_tools(
-    messages: &[ChatMessage],
-    tools: &[ToolSpec],
-    effort: f32,
-) -> Result<String, String> {
-    Ok(chat_prompt_parts(messages, tools, effort)?
-        .iter()
-        .map(|p| p.text.as_str())
-        .collect())
 }
 
 /// Encode chat messages as an Inkling-2 prompt. Template structure can use
@@ -467,14 +514,8 @@ impl InklingSpecialIds {
 /// Stateful token-level parser for Inkling-2's `<|message_model|>` / `<|content_*|>` framing.
 #[derive(Debug)]
 pub struct InklingStreamParser {
-    eos_id: u32,
-    eot_id: Option<u32>,
-    msg_model_id: Option<u32>,
-    content_text_id: Option<u32>,
-    content_thinking_id: Option<u32>,
-    content_invoke_tool_json_id: Option<u32>,
-    content_invoke_tool_text_id: Option<u32>,
-    end_message_id: Option<u32>,
+    /// Special token ids, copied in once so `feed` never does a lookup.
+    ids: InklingSpecialIds,
     channel: StreamChannel,
 }
 
@@ -484,43 +525,37 @@ impl InklingStreamParser {
     #[must_use]
     pub fn from_ids(ids: InklingSpecialIds) -> Self {
         Self {
-            eos_id: ids.eos_id,
-            eot_id: ids.eot_id,
-            msg_model_id: ids.msg_model_id,
-            content_text_id: ids.content_text_id,
-            content_thinking_id: ids.content_thinking_id,
-            content_invoke_tool_json_id: ids.content_invoke_tool_json_id,
-            content_invoke_tool_text_id: ids.content_invoke_tool_text_id,
-            end_message_id: ids.end_message_id,
+            ids,
             channel: StreamChannel::Content,
         }
     }
 
     /// Classify one generated token id.
     pub fn feed(&mut self, id: u32) -> TokenAction {
-        if id == self.eos_id || self.eot_id == Some(id) {
+        let ids = self.ids;
+        if id == ids.eos_id || ids.eot_id == Some(id) {
             return TokenAction::Stop;
         }
-        if self.msg_model_id == Some(id) {
+        if ids.msg_model_id == Some(id) {
             self.channel = StreamChannel::Header;
             return TokenAction::Skip;
         }
-        if self.end_message_id == Some(id) {
+        if ids.end_message_id == Some(id) {
             return TokenAction::EndMessage(self.channel);
         }
-        if self.content_thinking_id == Some(id) {
+        if ids.content_thinking_id == Some(id) {
             self.channel = StreamChannel::Reasoning;
             return TokenAction::Skip;
         }
-        if self.content_text_id == Some(id) {
+        if ids.content_text_id == Some(id) {
             self.channel = StreamChannel::Content;
             return TokenAction::Skip;
         }
-        if self.content_invoke_tool_json_id == Some(id) {
+        if ids.content_invoke_tool_json_id == Some(id) {
             self.channel = StreamChannel::ToolJson;
             return TokenAction::Skip;
         }
-        if self.content_invoke_tool_text_id == Some(id) {
+        if ids.content_invoke_tool_text_id == Some(id) {
             self.channel = StreamChannel::ToolText;
             return TokenAction::Skip;
         }
@@ -590,6 +625,25 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static FIXTURE_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    /// Reference string renderer: the legacy render-then-`encode_with_special`
+    /// path the structured encoder must keep matching token for token. Only the
+    /// equivalence tests use it, so it lives with them.
+    fn render_chat_prompt_with_tools(
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        effort: f32,
+    ) -> Result<String, String> {
+        Ok(chat_prompt_parts(messages, tools, effort)?
+            .iter()
+            .map(|p| p.text.as_str())
+            .collect())
+    }
+
+    /// [`render_chat_prompt_with_tools`] without tool declarations.
+    fn render_chat_prompt(messages: &[ChatMessage], effort: f32) -> Result<String, String> {
+        render_chat_prompt_with_tools(messages, &[], effort)
+    }
 
     fn byte_token_texts() -> Vec<String> {
         let mut out = Vec::new();
@@ -692,6 +746,32 @@ mod tests {
         ChatMessage {
             role: role.to_owned(),
             content: content.to_owned(),
+            ..ChatMessage::default()
+        }
+    }
+
+    fn assistant_with_calls(name: Option<&str>, tool_calls: Vec<ToolCall>) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".to_owned(),
+            name: name.map(str::to_owned),
+            tool_calls,
+            ..ChatMessage::default()
+        }
+    }
+
+    fn call(id: &str, name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            arguments: arguments.to_owned(),
+        }
+    }
+
+    fn tool_result(call_id: &str) -> ChatMessage {
+        ChatMessage {
+            role: "tool".to_owned(),
+            content: "{}".to_owned(),
+            tool_call_id: Some(call_id.to_owned()),
             ..ChatMessage::default()
         }
     }
@@ -1030,4 +1110,159 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reused_tool_call_id_resolves_to_the_latest_preceding_assistant_turn() {
+        // The second assistant turn reuses `call_1`; its tool result must name
+        // `get_time`, not the `get_weather` call from the earlier turn.
+        let messages = vec![
+            msg("user", "Weather in Paris?"),
+            assistant_with_calls(
+                Some("get_weather"),
+                vec![call("call_1", "get_weather", r#"{"city":"Paris"}"#)],
+            ),
+            tool_result("call_1"),
+            msg("user", "And the time?"),
+            assistant_with_calls(
+                Some("get_time"),
+                vec![call("call_1", "get_time", r#"{"zone":"UTC"}"#)],
+            ),
+            tool_result("call_1"),
+        ];
+        let rendered = render_chat_prompt(&messages, 0.0).expect("render prompt");
+        let headers: Vec<&str> = rendered
+            .split("<|message_tool|>")
+            .skip(1)
+            .filter_map(|rest| rest.split("<|content_text|>").next())
+            .collect();
+        assert_eq!(
+            headers,
+            vec!["get_weather", "get_time"],
+            "each tool result must name the closest preceding assistant call: {rendered}"
+        );
+    }
+
+    #[test]
+    fn validate_chat_messages_catches_bad_turns_before_rendering() {
+        let tools = vec![ToolSpec {
+            tool_type: "function".to_owned(),
+            name: "get_weather".to_owned(),
+            description: String::new(),
+            parameters: Value::Object(Map::new()),
+        }];
+        let ok = vec![
+            msg("user", "Weather?"),
+            assistant_with_calls(
+                Some("get_weather"),
+                vec![call("call_1", "get_weather", r#"{"city":"Paris"}"#)],
+            ),
+            tool_result("call_1"),
+        ];
+        assert!(
+            validate_chat_messages(&ok, &tools, 0.7).is_ok(),
+            "a well-formed tool conversation must validate"
+        );
+        assert!(
+            render_chat_prompt_with_tools(&ok, &tools, 0.7).is_ok(),
+            "the renderer must accept what validation accepts"
+        );
+
+        let mismatched = vec![assistant_with_calls(
+            Some("other"),
+            vec![call("call_1", "get_weather", "{}")],
+        )];
+        let expected = "assistant name other does not match its tool call get_weather";
+        assert_eq!(
+            validate_chat_messages(&mismatched, &[], 0.0).expect_err("name mismatch"),
+            expected
+        );
+        assert_eq!(
+            render_chat_prompt(&mismatched, 0.0).expect_err("renderer agrees"),
+            expected,
+            "validation and rendering must report the same failure"
+        );
+
+        let bad_json = vec![assistant_with_calls(
+            None,
+            vec![call("call_1", "get_weather", "not json")],
+        )];
+        let err = validate_chat_messages(&bad_json, &[], 0.0).expect_err("invalid JSON payload");
+        assert!(
+            err.contains("must be valid JSON"),
+            "unexpected error: {err}"
+        );
+
+        let non_object = vec![assistant_with_calls(
+            None,
+            vec![call("call_1", "get_weather", "[1,2]")],
+        )];
+        assert_eq!(
+            validate_chat_messages(&non_object, &[], 0.0).expect_err("array payload"),
+            "tool call 'get_weather' arguments must be a JSON object"
+        );
+
+        let empty_name = vec![assistant_with_calls(None, vec![call("call_1", "", "{}")])];
+        assert_eq!(
+            validate_chat_messages(&empty_name, &[], 0.0).expect_err("empty tool name"),
+            "tool call function name must not be empty"
+        );
+
+        let bad_role = vec![msg("user", "hi"), msg("robot", "hi")];
+        assert_eq!(
+            validate_chat_messages(&bad_role, &[], 0.0).expect_err("unknown role"),
+            "messages[1]: unsupported message role: robot"
+        );
+
+        assert!(
+            validate_chat_messages(&ok, &tools, 1.5).is_err(),
+            "reasoning_effort outside [0.0, 0.99] must be rejected"
+        );
+    }
+
+    /// Release microbenchmark for the prompt-encoding hot path.
+    ///
+    /// Run with `cargo test --release -p inkwell-cli bench_chat_template -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "release microbenchmark; run with --release --ignored --nocapture"]
+    fn bench_chat_template_encode_tools() {
+        let tok = test_tokenizer();
+        let tools = vec![ToolSpec {
+            tool_type: "function".to_owned(),
+            name: "get_weather".to_owned(),
+            description: "Current weather for a city".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"city": {"type": "string"}},
+            }),
+        }];
+        let messages = vec![
+            msg("system", "You are a terse weather assistant."),
+            msg("user", "What's the weather in Paris?"),
+            assistant_with_calls(
+                Some("get_weather"),
+                vec![call("call_1", "get_weather", r#"{"city":"Paris"}"#)],
+            ),
+            tool_result("call_1"),
+            msg("user", "And in Lyon?"),
+            assistant_with_calls(
+                Some("get_weather"),
+                vec![call("call_2", "get_weather", r#"{"city":"Lyon"}"#)],
+            ),
+            tool_result("call_2"),
+            msg("user", "Summarize both in one sentence."),
+        ];
+        let rounds = 500u32;
+        let start = std::time::Instant::now();
+        let mut tokens = 0u32;
+        for _ in 0..rounds {
+            let ids = encode_chat_prompt_with_tools(&tok, &messages, &tools, 0.7).expect("encode");
+            tokens += u32::try_from(ids.len()).expect("prompt fits in u32");
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        eprintln!(
+            "chat template encode: {:.0} conversations/s, {:.0} tokens/s",
+            f64::from(rounds) / elapsed,
+            f64::from(tokens) / elapsed
+        );
+        assert!(tokens > 0, "benchmark must encode at least one token");
+    }
 }
