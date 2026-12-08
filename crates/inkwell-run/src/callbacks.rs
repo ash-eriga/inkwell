@@ -136,15 +136,14 @@ pub(crate) struct ConvStepArgs {
     pub(crate) snap: *mut f32,       // nullable per-position state save [3, n_sconv]
 }
 
-/// `ggml_custom_op_t`: fused conv shift + ssm_conv + taps + residual + scale.
-/// src[0]=x_in [ch], src[1]=w [4,ch], src[2]=dyn [4,nh] (optional).
-/// userdata for the fused per-column L2 clip (`clip()`).
+/// userdata for the fused per-column L2 clip (`clip_l2_cb`).
 pub(crate) struct ClipL2Args { pub(crate) thr: f32, pub(crate) has_w: i32 }
 
-/// `ggml_custom_op_t`: `y = (x*w) * min(1, thr/(||x*w||_2 + eps))` per column.
-/// src[0] = x `[d, h]`; src[1] = scale (only when `has_w`). dst = x-shaped.
+/// userdata for the router top-k (`router_cb` / `gate_router_cb`).
 pub(crate) struct RouterArgs { pub(crate) wscale: f32, pub(crate) wfloor: f32 }
 
+/// `ggml_custom_op_t`: router top-k over precomputed gate logits + bias.
+/// src[0] = logits `[n_exp, n]`; src[1] = bias. dst[0..8] = weights, dst[8..16] = ids.
 pub(crate) unsafe extern "C" fn router_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
     let a = unsafe { &*(ud as *const RouterArgs) };
     unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };
@@ -478,6 +477,8 @@ pub(crate) unsafe extern "C" fn sink_relbias_table_cb(dst: *mut std::ffi::c_void
     };
 }
 
+/// `ggml_custom_op_t`: `y = (x*w) * min(1, thr/(||x*w||_2 + eps))` per column.
+/// src[0] = x `[d, h]`; src[1] = scale (only when `has_w`). dst = x-shaped.
 pub(crate) unsafe extern "C" fn clip_l2_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
     let a = unsafe { &*ud.cast::<ClipL2Args>() };
     unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };
@@ -530,6 +531,8 @@ pub(crate) unsafe extern "C" fn exl3_mz_cb(dst: *mut std::ffi::c_void, _ith: i32
     };
 }
 
+/// `ggml_custom_op_t`: fused conv shift + ssm_conv + taps + residual + scale.
+/// src[0]=x_in [ch], src[1]=w [4,ch], src[2]=dyn [4,nh] (optional).
 pub(crate) unsafe extern "C" fn conv_step_cb(dst: *mut std::ffi::c_void, _ith: i32, _nth: i32, ud: *mut std::ffi::c_void) {
     let a = unsafe { &*ud.cast::<ConvStepArgs>() };
     unsafe { inkwell_cuda::set_stream(inkwell_ggml::cuda_stream()) };

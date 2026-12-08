@@ -225,7 +225,7 @@ fn bf16_embed_ok(et: &inkwell_st::StTensor) -> Result<(), String> {
 /// cross-check. Read once — the dump checks run inside the per-layer loop.
 fn mtp_oracle() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| mtp_oracle())
+    *ON.get_or_init(|| std::env::var_os("INKWELL_MTP_ORACLE").is_some())
 }
 
 /// `MK_CUM_TH` — confidence below which the adaptive draft length stops.
@@ -626,7 +626,7 @@ fn bytemuck_cast_i32(v: &[i32]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::{anchor_row_offset, bf16_embed_ok, win_lo, WINDOW};
+    use super::{anchor_row_offset, bf16_embed_ok, mtp_oracle, win_lo, WINDOW};
 
     fn tensor(dtype: &str) -> inkwell_st::StTensor {
         inkwell_st::StTensor {
@@ -686,5 +686,16 @@ mod tests {
         assert_eq!(win_lo(0, 100, -1), 0, "younger than one window: start at 0");
         assert_eq!(win_lo(0, 5000, 4200), 4200, "never before the appended context");
         assert_eq!(win_lo(1, 5000, 4200), 4200);
+    }
+
+    /// The oracle flag is read once behind a `OnceLock`. It must read the
+    /// environment, not itself: a self-`get_or_init` re-enters the lock and
+    /// hangs (or overflows the stack) on the very first call.
+    #[test]
+    fn mtp_oracle_returns_without_reentering_the_oncelock() {
+        let got = mtp_oracle();
+        let want = std::env::var_os("INKWELL_MTP_ORACLE").is_some();
+        assert_eq!(got, want, "flag mirrors INKWELL_MTP_ORACLE");
+        assert_eq!(mtp_oracle(), got, "second read is cached, not re-entered");
     }
 }

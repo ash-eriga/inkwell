@@ -680,21 +680,30 @@ fn spawn_pin_job(mut segs: Vec<CopySeg>, total: usize) -> PinJob {
 }
 
 /// bf16 bytes -> f32 bytes; `T`: transpose first (HF `[in,out]` -> ggml `[in,out]` col-major).
+///
+/// Widens one source row at a time through [`bf16_to_f32_into`] (so the AVX2
+/// path applies) into a reused line buffer and scatters it transposed into the
+/// returned buffer — two allocations, versus three for widen-all/transpose/copy.
 fn bf16_to_f32_t(d: &[u8], shape: &[u64]) -> Vec<u8> {
     let (r, c) = (shape[0] as usize, shape[1] as usize);
-    let mut f = vec![0f32; r * c];
-    for (i, ch) in d.chunks_exact(2).enumerate() {
-        let bits = u32::from(ch[0]) | (u32::from(ch[1]) << 8);
-        f[i] = f32::from_bits(bits << 16);
-    }
-    // A[r][c] row-major -> B[c][r] row-major = ggml dims [r,c] col-major
-    let mut out = vec![0f32; r * c];
+    let mut out = vec![0u8; r * c * 4];
+    let mut line = vec![0u8; c * 4];
     for a in 0..r {
+        let start = a * c * 2;
+        if start >= d.len() { break; }
+        let end = (start + c * 2).min(d.len());
+        let pairs = (end - start) / 2;
+        bf16_to_f32_into(&d[start..start + pairs * 2], &mut line[..pairs * 4]);
+        // A short input leaves the tail zero, as the old widen-everything loop
+        // did; the normal exact-length tensor skips this fill.
+        if pairs < c { line[pairs * 4..].fill(0); }
+        // A[r][c] row-major -> B[c][r] row-major = ggml dims [r,c] col-major
         for b in 0..c {
-            out[b * r + a] = f[a * c + b];
+            let dst = (b * r + a) * 4;
+            out[dst..dst + 4].copy_from_slice(&line[b * 4..b * 4 + 4]);
         }
     }
-    unsafe { std::slice::from_raw_parts(out.as_ptr().cast::<u8>(), r * c * 4) }.to_vec()
+    out
 }
 
 /// BF16 bytes transposed as raw 2-byte elements, same layout as `bf16_to_f32_t`.
@@ -1129,6 +1138,26 @@ fn concat_fuse(rt: &Rt, dev_buf: &Buf, off_dev: usize, ty: i32, ne: [i64; 2], pa
     (cat, offs, o + total)
 }
 
+/// Two-backend (CUDA, CPU) scheduler over the caller's buffers with 32k graph
+/// nodes — the shape both loaders build.
+fn make_sched(cuda: Ptr, cpu: Ptr, buft_dev: Ptr, buft_cpu: Ptr) -> Ptr {
+    Ptr(unsafe {
+        let mut bs = [cuda.0, cpu.0];
+        let mut bufts = [buft_dev.0, buft_cpu.0];
+        inkwell_ggml::ink_sched_new(bs.as_mut_ptr(), bufts.as_mut_ptr(), 2, 32768)
+    })
+}
+
+/// Both sink+relbias fusions need BF16 weights and exactly `n_rel` bias lanes;
+/// anything else has to fall back to the two separate ops.
+fn sink_relbias_fusable(sink_w: Ptr, rel_w: Ptr, n_rel: i64) -> bool {
+    unsafe {
+        inkwell_ggml::ink_tensor_type(sink_w.0) == BF16
+            && inkwell_ggml::ink_tensor_type(rel_w.0) == BF16
+            && inkwell_ggml::ink_tensor_ne(rel_w.0, 0) == n_rel
+    }
+}
+
 impl Runner {
     /// Load the model: tensors → device buffer (dense) / pinned host (experts).
     ///
@@ -1143,11 +1172,7 @@ impl Runner {
         let cuda = rt.backend();
         let buft_dev = rt.device_buft();
         let buft_cpu = Ptr(unsafe { inkwell_ggml::ink_cpu_buft() });
-        let sched = Ptr(unsafe {
-            let mut bs = [cuda.0, cpu.0];
-            let mut bufts = [buft_dev.0, buft_cpu.0];
-            inkwell_ggml::ink_sched_new(bs.as_mut_ptr(), bufts.as_mut_ptr(), 2, 32768)
-        });
+        let sched = make_sched(cuda, cpu, buft_dev, buft_cpu);
 
         // classify + create tensors
         let mut dev_bytes = 0usize;
@@ -1420,11 +1445,7 @@ impl Runner {
         let cuda = rt.backend();
         let buft_dev = rt.device_buft();
         let buft_cpu = Ptr(unsafe { inkwell_ggml::ink_cpu_buft() });
-        let sched = Ptr(unsafe {
-            let mut bs = [cuda.0, cpu.0];
-            let mut bufts = [buft_dev.0, buft_cpu.0];
-            inkwell_ggml::ink_sched_new(bs.as_mut_ptr(), bufts.as_mut_ptr(), 2, 32768)
-        });
+        let sched = make_sched(cuda, cpu, buft_dev, buft_cpu);
 
         drop(_g_rt);
         let lp = |il: usize, name: &str| format!("model.llm.layers.{il}.{name}");
@@ -1870,14 +1891,8 @@ impl Runner {
             // ---- experts: VRAM blob + 3 desc tables (pinned host staging) ----
             {
                 let pre = lp(il, "mlp.experts");
-                let mut total = 0usize;
-                for e in 0..128usize {
-                    for proj in ["gate_proj", "up_proj", "down_proj"] {
-                        for part in ["trellis", "suh", "svh"] {
-                            total += tp(&format!("{pre}.{e}.{proj}.{part}")).nbytes() as usize;
-                        }
-                    }
-                }
+                // Same sum the placement plan already computed above.
+                let total = expert_totals[il];
                 if il == 6 { let (f0, _) = inkwell_cuda::mem_info(); vlog!("MEM before experts: {f0}"); }
                 let mut descs: Vec<u64> = vec![0; 3 * 128 * 4];
                 let mut off = 0usize;
@@ -2718,13 +2733,17 @@ impl Runner {
         }
     }
 
-    /// `dynamic` = per-head taps tensor (conv-gated layers).
-    fn convolve(&self, x_in: Ptr, w: Ptr, dynamic: Option<Ptr>, slot: usize, region_off: i64, snap: *mut f32) -> Ptr {
-        let c = self.cur_ctx;
-        let n_conv = 4i64;
+    /// Pooled userdata for the fused conv-step op: `(ch, pool idx, arg)`.
+    ///
+    /// `step_block` visits conv sites in a different order than `step()`, so
+    /// every call rebinds its arena slot: a pooled `ConvStepArgs` never keeps
+    /// another site's fields.
+    fn conv_args(&self, x_in: Ptr, dynamic: Option<Ptr>, slot: usize, region_off: i64, snap: *mut f32)
+        -> (i64, usize, *const ConvStepArgs) {
+        const N_CONV: i64 = 4;
         let ch = t::ne(x_in, 0); // x_in: [ch, 1]
-        let n_heads = dynamic.map_or(0, |d| t::ne(d, 0) / n_conv) as i32;
-        let scale = 1.0 / ((if dynamic.is_some() { 2.0 } else { 1.0 }) * n_conv as f32 + 1.0).sqrt();
+        let n_heads = dynamic.map_or(0, |d| t::ne(d, 0) / N_CONV) as i32;
+        let scale = 1.0 / ((if dynamic.is_some() { 2.0 } else { 1.0 }) * N_CONV as f32 + 1.0).sqrt();
         let idx = self.conv_arg_idx.get();
         let pool = unsafe { &mut *self.conv_args.get() };
         let fresh = ConvStepArgs {
@@ -2738,21 +2757,27 @@ impl Runner {
         if idx >= pool.len() {
             pool.push(Box::new(fresh));
         } else {
-            // step_block calls sites in a different order than step(): rebind
-            // every call so a pooled arg never carries another site's fields.
             *pool[idx] = fresh;
         }
         let arg = &*pool[idx];
         self.conv_arg_idx.set(idx + 1);
+        (ch, idx, arg as *const ConvStepArgs)
+    }
+
+    /// `dynamic` = per-head taps tensor (conv-gated layers).
+    fn convolve(&self, x_in: Ptr, w: Ptr, dynamic: Option<Ptr>, slot: usize, region_off: i64, snap: *mut f32) -> Ptr {
+        let c = self.cur_ctx;
+        let (ch, idx, arg) = self.conv_args(x_in, dynamic, slot, region_off, snap);
         if env_flag!(VDBG_CONV, "INKWELL_VDBG") {
-            eprintln!("convdbg idx={idx} slot={slot} roff={region_off} ch={ch} nh={n_heads} state={:?}", arg.state);
+            eprintln!("convdbg idx={idx} slot={slot} roff={region_off} ch={ch} nh={} state={:?}",
+                unsafe { (*arg).n_heads }, unsafe { (*arg).state });
         }
         // the per-head tap tensor is optional, so the third slot is only used
         // when it is present
         let mut args = [x_in, w, x_in];
         let n = dynamic.map_or(2, |d| { args[2] = d; 3 });
         custom(c, [ch, 1, 1, 1], &args[..n],
-            conv_step_cb as *const () as usize, (arg as *const ConvStepArgs).cast_mut().cast())
+            conv_step_cb as *const () as usize, arg.cast_mut().cast())
     }
 
     fn convolve_add(&self, x_in: Ptr, w: Ptr, dynamic: Option<Ptr>, slot: usize, region_off: i64, snap: *mut f32, residual: Ptr) -> Ptr {
@@ -2760,28 +2785,12 @@ impl Runner {
         let contiguous = unsafe { inkwell_ggml::ink_is_contiguous(x_in.0) != 0 }
             && unsafe { inkwell_ggml::ink_is_contiguous(residual.0) != 0 };
         if contiguous && !env_flag!(NO_CONV_ADD, "INKWELL_NO_CONV_ADD") {
-            let n_conv = 4i64;
-            let ch = t::ne(x_in, 0);
-            let n_heads = dynamic.map_or(0, |d| t::ne(d, 0) / n_conv) as i32;
-            let scale = 1.0 / ((if dynamic.is_some() { 2.0 } else { 1.0 }) * n_conv as f32 + 1.0).sqrt();
-            let idx = self.conv_arg_idx.get();
-            let pool = unsafe { &mut *self.conv_args.get() };
-            let fresh = ConvStepArgs {
-                state: unsafe { inkwell_ggml::ink_tensor_data(self.conv_state[slot].0) }.cast(),
-                region_off: region_off as i32,
-                ch: ch as i32,
-                n_heads,
-                scale,
-                snap,
-            };
-            if idx >= pool.len() { pool.push(Box::new(fresh)); } else { *pool[idx] = fresh; }
-            let arg = &*pool[idx];
-            self.conv_arg_idx.set(idx + 1);
+            let (ch, _idx, arg) = self.conv_args(x_in, dynamic, slot, region_off, snap);
             // [x_in, w, dynamic?, residual]: the residual always takes the last slot
             let mut args = [x_in, w, x_in, residual];
             let n = dynamic.map_or(3, |d| { args[2] = d; 4 });
             return custom(c, [ch, 1, 1, 1], &args[..n],
-                conv_step_add_cb as *const () as usize, (arg as *const ConvStepArgs).cast_mut().cast());
+                conv_step_add_cb as *const () as usize, arg.cast_mut().cast());
         }
         t::add(c, residual, self.convolve(x_in, w, dynamic, slot, region_off, snap))
     }
@@ -3121,11 +3130,7 @@ impl Runner {
             let qkvr_sink = !env_flag!(NO_QKVR_SINK, "INKWELL_NO_QKVR_SINK")
                 && !env_flag!(NO_SINKRELBIAS_A, "INKWELL_NO_SINKRELBIAS")
                 && !use_kvq && step.dyn_nkv
-                && unsafe {
-                    inkwell_ggml::ink_tensor_type(qkvr_sink_w.0) == BF16
-                        && inkwell_ggml::ink_tensor_type(qkvr_rel_w.0) == BF16
-                        && inkwell_ggml::ink_tensor_ne(qkvr_rel_w.0, 0) == n_rel
-                };
+                && sink_relbias_fusable(qkvr_sink_w, qkvr_rel_w, n_rel);
             let bias_len = if qkvr_sink { n_kv * nh } else { 0 };
             let total = qkvr_total + bias_len;
             // at most four source tensors: q, the optional dynamic taps, tau
@@ -3277,11 +3282,8 @@ impl Runner {
         let sink_w = l.attn_sink_proj.expect("sink");
         let rel_w = l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias");
         let rel_pos = if is_swa { step.rel_pos_swa } else { step.rel_pos_full };
-        let fuse_sink_relbias = !env_flag!(NO_SINKRELBIAS_B, "INKWELL_NO_SINKRELBIAS") && unsafe {
-            inkwell_ggml::ink_tensor_type(sink_w.0) == BF16
-                && inkwell_ggml::ink_tensor_type(rel_w.0) == BF16
-                && inkwell_ggml::ink_tensor_ne(rel_w.0, 0) == n_rel
-        };
+        let fuse_sink_relbias = !env_flag!(NO_SINKRELBIAS_B, "INKWELL_NO_SINKRELBIAS")
+            && sink_relbias_fusable(sink_w, rel_w, n_rel);
         let compact_bias = fuse_sink_relbias && use_kvq && step.direct_relbias;
         let (kq_b, table_dbg) = if let Some(kqb) = qkvr_bias {
             (kqb, None)
@@ -3571,6 +3573,10 @@ impl Runner {
     fn step_impl_mode(&mut self, id: u32, pos: i64, dump_selection: bool,
         skip_head: bool, need_logits: bool) -> Vec<f32> {
         self.check_ctx_span(pos, 1, "decode");
+        // A rebuild re-allocates the graph and its inputs: any decode step still
+        // enqueued by the pipeline can never be consumed now.
+        self.set_queued(i64::MIN);
+        self.set_marshaled(i64::MIN);
         let tb0 = std::time::Instant::now();
         // per-visit max n_kv this step, padded to a bucket multiple so tensor
         // shapes stay constant across steps (CUDA-graph replayable). The
@@ -3801,7 +3807,7 @@ impl Runner {
             self.dump_all();
         }
         if prof { eprintln!("PROF compute={:.1}ms", t0.elapsed().as_secs_f64() * 1e3); }
-        let logits = if need_logits { self.read_logits(cur, prof) } else { Vec::new() };
+        let logits = if need_logits { self.read_logits(cur, Some(cur), prof) } else { Vec::new() };
         if dump_selection && crate::head_dump::enabled() {
             let token = host_argmax(&logits);
             self.dump_head_record(pos, token, head_in, cur, Some(&logits));
@@ -3835,7 +3841,7 @@ impl Runner {
             self.dump_all();
         }
         if prof { eprintln!("PROF compute={:.1}ms", t0.elapsed().as_secs_f64() * 1e3); }
-        self.read_logits(gc.out, prof)
+        self.read_logits(gc.out, Some(gc.out), prof)
     }
 
     /// Upload this step's input values into already buffer-assigned tensors.
@@ -4007,26 +4013,20 @@ impl Runner {
 
     /// Read back the [vocab_unpadded] logits from graph output tensor `out`
     /// (or run the own-head IQ4_XS lm_head when the model has no EXL3 head).
-    fn read_logits(&mut self, out: Ptr, prof: bool) -> Vec<f32> {
+    ///
+    /// `hidden` is the residual the own head consumes: `Some(out)` reads it
+    /// from the graph output, `None` reuses the row the head already holds
+    /// (the head-dump path, which must not re-run the graph read).
+    fn read_logits(&mut self, out: Ptr, hidden: Option<Ptr>, prof: bool) -> Vec<f32> {
         let tl0 = std::time::Instant::now();
         let logits = if self.out_head.is_some() {
-            self.own_head_logits(Some(out))
+            self.own_head_logits(hidden)
         } else {
             let mut logits = vec![0f32; self.cfg.vocab_unpadded as usize];
             unsafe { t::get(out, logits.as_mut_ptr().cast(), 0, logits.len() * 4) };
             logits
         };
         if prof { eprintln!("PROF logits={:.1}ms", tl0.elapsed().as_secs_f64()*1e3); }
-        logits
-    }
-
-    fn read_dump_logits(&mut self, out: Ptr) -> Vec<f32> {
-        if self.out_head.is_some() {
-            return self.own_head_logits(None);
-        }
-        let nv = self.cfg.vocab_unpadded as usize;
-        let mut logits = vec![0f32; nv];
-        unsafe { t::get(out, logits.as_mut_ptr().cast(), 0, nv * 4) };
         logits
     }
 
@@ -4039,7 +4039,7 @@ impl Runner {
         let logits = if let Some(logits) = logits {
             logits
         } else {
-            owned_logits = self.read_dump_logits(out);
+            owned_logits = self.read_logits(out, None, false);
             &owned_logits
         };
         crate::head_dump::write_record(
@@ -4260,23 +4260,32 @@ impl Runner {
         host_argmax(&self.step_impl(id, pos, true))
     }
 
-    /// Cached prompt-state step. The graph ends at the normed hidden state, so
-    /// neither the lm_head nor any logit readback runs. The blocking compute is
-    /// deliberate: it makes reuse of the pinned input mirror safe without the
-    /// speculative generation pipeline.
-    fn step_prompt_cached(&mut self, id: u32, pos: i64, gc: &StepCache) {
+    /// Stage one token's inputs into the pinned input mirror and publish them
+    /// to the device input buffer.
+    ///
+    /// The mirror is double buffered on `pos & 1`; `marshal_inputs` refreshes
+    /// the pos-dependent fields only when the mirror does not already hold
+    /// `pos`. The embedding row is dequantised into the mirror itself unless
+    /// `embd_off` is `usize::MAX`, which needs the separate staging buffer.
+    ///
+    /// Returns the instants taken after marshaling, after the embedding row and
+    /// after the async upload, for the `stepprof` breakdown.
+    fn stage_pinned_inputs(&mut self, id: u32, pos: i64, gc: &StepCache)
+        -> [std::time::Instant; 3] {
         let sp = self.sid_parts();
         let cur_pin = sp.inp[(pos & 1) as usize];
         if self.marshaled() != pos {
             self.marshal_inputs(&gc.step, &gc.in_offs, pos, cur_pin);
         }
         unsafe { (cur_pin.add(gc.in_offs[0]) as *mut i32).write(id as i32) };
+        let after_marshal = std::time::Instant::now();
         let row = if gc.embd_off == usize::MAX {
             sp.emb as *mut f32
         } else {
             unsafe { cur_pin.add(gc.embd_off) as *mut f32 }
         };
         unsafe { dequant_embd_row(self.embd_src, self.embd_rows, id, row) };
+        let after_embd = std::time::Instant::now();
         unsafe {
             inkwell_cuda::set_stream(inkwell_ggml::cuda_stream());
             let base = inkwell_ggml::ink_buf_base(self.in_buf.as_ref().expect("in_buf").ptr().0);
@@ -4287,6 +4296,15 @@ impl Runner {
                     sp.emb.cast_const().cast(), 2304 * 4);
             }
         }
+        [after_marshal, after_embd, std::time::Instant::now()]
+    }
+
+    /// Cached prompt-state step. The graph ends at the normed hidden state, so
+    /// neither the lm_head nor any logit readback runs. The blocking compute is
+    /// deliberate: it makes reuse of the pinned input mirror safe without the
+    /// speculative generation pipeline.
+    fn step_prompt_cached(&mut self, id: u32, pos: i64, gc: &StepCache) {
+        let _marks = self.stage_pinned_inputs(id, pos, gc);
         self.issue_moe_prefetch(pos);
         unsafe {
             assert_eq!(inkwell_ggml::ink_sched_compute(self.sched.0, gc.graph.0), 0,
@@ -4354,32 +4372,10 @@ impl Runner {
         let mut tp3 = tb0;
         let mut tp4 = tb0;
         if !already {
-            let cur_pin = sp.inp[(pos & 1) as usize];
-            if self.marshaled() != pos {
-                self.marshal_inputs(&gc.step, &gc.in_offs, pos, cur_pin);
-            }
-            unsafe { (cur_pin.add(gc.in_offs[0]) as *mut i32).write(id as i32) };
-            tp1 = std::time::Instant::now();
-            // embd row dequant into the pinned input mirror (or its separate staging
-            // buffer under INKWELL_NO_ONEH2D), then async copy.
-            let row = if gc.embd_off == usize::MAX {
-                sp.emb as *mut f32
-            } else {
-                unsafe { cur_pin.add(gc.embd_off) as *mut f32 }
-            };
-            unsafe { dequant_embd_row(self.embd_src, self.embd_rows, id, row) };
-            tp2 = std::time::Instant::now();
-            unsafe {
-                inkwell_cuda::set_stream(inkwell_ggml::cuda_stream());
-                let base = inkwell_ggml::ink_buf_base(self.in_buf.as_ref().expect("in_buf").ptr().0);
-                inkwell_cuda::memcpy_h2d_async(base, cur_pin.cast_const().cast(), gc.in_span);
-                if gc.embd_off == usize::MAX {
-                    inkwell_cuda::memcpy_h2d_async(
-                        inkwell_ggml::tensor_data(self.embd_row.0),
-                        sp.emb.cast_const().cast(), 2304 * 4);
-                }
-            }
-            tp3 = std::time::Instant::now();
+            let [m1, m2, m3] = self.stage_pinned_inputs(id, pos, gc);
+            tp1 = m1;
+            tp2 = m2;
+            tp3 = m3;
             if prof { eprintln!("PROF build={:.1}ms", tb0.elapsed().as_secs_f64() * 1e3); }
             let t0 = std::time::Instant::now();
             self.issue_moe_prefetch(pos);
@@ -4821,10 +4817,14 @@ impl Runner {
         inkwell_cuda::DevBuf::sync();
         self.clear_step_cache();
         self.userdata.clear();
+        // One zero-filled scratch for every conv state: the old loop allocated
+        // and freed ~80 KiB per visit (~3.8 MB of churn) on a path that runs
+        // once per sequence.
+        let mut zeros: Vec<f32> = Vec::new();
         for s in &self.conv_state {
             unsafe {
                 let n = t::ne(*s, 0) as usize * t::ne(*s, 1) as usize;
-                let zeros = vec![0f32; n];
+                if zeros.len() < n { zeros.resize(n, 0.0); }
                 t::set(*s, zeros.as_ptr().cast(), 0, n * 4);
             }
         }
@@ -4914,6 +4914,10 @@ impl Runner {
     /// On graph/alloc/compute failure.
     pub fn step_block(&mut self, ids: &[u32; NT], pos: i64) -> Vec<f32> {
         self.check_ctx_span(pos, NT as i64, "speculative decode");
+        // The block path resets the context and the scheduler below, so an
+        // enqueued-but-unwaited decode step must never be treated as replayable.
+        self.set_queued(i64::MIN);
+        self.set_marshaled(i64::MIN);
         assert!(self.kvq.is_none(), "quantized KV formats do not yet support step_block/speculative verification");
         assert!(self.output_exl3.is_some() && !self.exl3_blk.is_empty(),
             "step_block (speculative verification) needs an EXL3 checkpoint with \
@@ -6368,7 +6372,9 @@ impl Runner {
                     inkwell_cuda::event_sync(st.meta_event);
                     let eo_h = std::slice::from_raw_parts(eo_p, 129);
                     let te_h = std::slice::from_raw_parts(te_p, max_tiles);
-                    let nt = (*tn_p) as usize;
+                    // Clamp: a negative or oversized device tile count must
+                    // never index past the `max_tiles` host copy.
+                    let nt = ((*tn_p) as usize).min(max_tiles);
                     let nb = 128usize.div_ceil(st.batch_experts);
                     let spec_batches = pf_spec_batches(nb);
                     let mut rows128 = [0i32; 128];
@@ -6463,9 +6469,36 @@ impl Runner {
         }
     }
 
+    /// Whether this runner has the EXL3 weights the batched prefill path needs.
+    #[must_use]
+    pub fn supports_batched_prefill(&self) -> bool { !self.exl3_w.is_empty() }
+
     /// Encode token ids in chunks through the batched prefill path. Returns the
     /// final row's unpadded logits. State writes match serial teacher forcing.
     pub fn prefill_chunked(&mut self, ids: &[u32], pos0: i64) -> Vec<f32> {
+        self.prefill_chunked_inner(ids, pos0, true)
+    }
+
+    /// Chunked prefill for the state only: the same KV/conv writes as
+    /// [`Self::prefill_chunked`], but the final chunk skips the output mix, the
+    /// lm_head GEMV, the vocab-wide logits buffer and its device readback, so a
+    /// caller that discards the logits pays none of it.
+    ///
+    /// # Panics
+    /// On a start position above `i64::MAX`, on a span past the KV arenas and on
+    /// a runner without EXL3 weights — the same preconditions as
+    /// [`Self::prefill_chunked`].
+    pub fn prefill_chunked_state_only(&mut self, ids: &[u32], pos: usize) {
+        let pos0 = i64::try_from(pos).expect("prefill start position fits i64");
+        let _ = self.prefill_chunked_inner(ids, pos0, false);
+    }
+
+    /// Shared body of the two prefills: `want_logits = false` returns an empty
+    /// vector and skips the output head entirely.
+    fn prefill_chunked_inner(&mut self, ids: &[u32], pos0: i64, want_logits: bool) -> Vec<f32> {
+        // An enqueued-but-unwaited decode step must not race a new prefill.
+        self.set_queued(i64::MIN);
+        self.set_marshaled(i64::MIN);
         self.check_ctx_span(pos0, ids.len() as i64, "prefill");
         assert!(!self.exl3_w.is_empty(),
             "prefill_chunked needs an EXL3 (SAGE-REXL3) checkpoint; \
@@ -6628,7 +6661,7 @@ impl Runner {
             }
             // final mix + norm; compute lm_head only for the last row of the final chunk.
             let is_last_chunk = pos + c as i64 == pos0 + ids.len() as i64;
-            if is_last_chunk {
+            if is_last_chunk && want_logits {
             let (states, ns) = pf_mix_stack(&a, &blocks, a.ptr("cur").cast_const());
             self.pf_mix_run(&states[..ns], self.output_res_query, a.ptr("head"), c, 1);
             self.pf_norm(a.ptr("head"), self.output_norm, c, 2304);
@@ -6904,8 +6937,35 @@ mod kv_estimate_tests {
 
 #[cfg(test)]
 mod graph_lifetime_tests {
-    use super::{in_buf_bytes_for_ctx, in_pin_bytes_for_ctx, pf_mix_banks, relbias_mask_key,
-        UserDataArena, NT, PF_MIX_MAX_STATES};
+    use super::{bf16_to_f32_t, in_buf_bytes_for_ctx, in_pin_bytes_for_ctx, pf_mix_banks,
+        relbias_mask_key, UserDataArena, NT, PF_MIX_MAX_STATES};
+
+    /// `bf16_to_f32_t` widens exactly (a 16-bit shift) and transposes
+    /// `[r, c]` -> `[c, r]`. It widens row by row now, so a non-square shape is
+    /// what proves the row stride and the scatter are still right.
+    #[test]
+    fn bf16_to_f32_transposes_a_non_square_matrix_exactly() {
+        let (r, c) = (3usize, 5usize);
+        let mut d = vec![0u8; r * c * 2];
+        for i in 0..r * c {
+            // Distinct bit patterns incl. sign, subnormal, max-finite and NaN.
+            let bump = u16::try_from(i).expect("test matrix fits u16").wrapping_mul(7);
+            let bits: u16 = [0x3f80u16, 0xbf00, 0x0001, 0x7f7f, 0x8000][i % 5].wrapping_add(bump);
+            d[i * 2..i * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+        let got = bf16_to_f32_t(&d, &[r as u64, c as u64]);
+        assert_eq!(got.len(), r * c * 4);
+        for a in 0..r {
+            for b in 0..c {
+                let src = (a * c + b) * 2;
+                let bits = u32::from(d[src]) | (u32::from(d[src + 1]) << 8);
+                let want = f32::from_bits(bits << 16).to_bits();
+                let off = (b * r + a) * 4; // transposed: [c, r]
+                let got = u32::from_le_bytes([got[off], got[off + 1], got[off + 2], got[off + 3]]);
+                assert_eq!(got, want, "src [{a}][{b}] -> dst [{b}][{a}]");
+            }
+        }
+    }
 
     /// Byte span of one `step` input block: the 11 graph inputs (256-aligned
     /// each) followed by the packed embedding row, exactly as `step` lays it
