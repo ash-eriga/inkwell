@@ -442,32 +442,81 @@ fn read_line_stdin() -> Result<Option<String>, String> {
     }
 }
 
+/// Whether the prompt about to be shown keeps or discards queued keystrokes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeAhead {
+    /// Already-typed input belongs to the next message.
+    Keep,
+    /// The interrupted reply left a stale line behind; drop what is queued.
+    Discard,
+}
+
+/// Whether the next prompt must throw away input typed during the last reply.
+///
+/// Type-ahead is a feature: a user who starts typing the next message while the
+/// model is still answering should keep those keystrokes. Only Ctrl+C leaves a
+/// stale line behind (the partial reply and its `^C` echo), so only then is the
+/// queued input flushed. Flushing on every turn used to discard typed-ahead text
+/// silently.
+#[derive(Debug, Default)]
+struct TypeAheadFlush {
+    /// Set when the previous reply was interrupted.
+    pending: bool,
+}
+
+impl TypeAheadFlush {
+    /// The reply that just ended was cut short by Ctrl+C.
+    fn interrupt(&mut self) {
+        self.pending = true;
+    }
+
+    /// The reply that just ended completed, so queued input is still wanted.
+    fn clear(&mut self) {
+        self.pending = false;
+    }
+
+    /// Consume the decision for the prompt about to be shown.
+    fn take(&mut self) -> TypeAhead {
+        if std::mem::take(&mut self.pending) {
+            TypeAhead::Discard
+        } else {
+            TypeAhead::Keep
+        }
+    }
+}
+
 /// Read one user turn from stdin.
 ///
 /// On a Unix TTY this reads unbuffered from fd 0 with bracketed paste so
 /// `Ctrl+Shift+V` (single or multi-line) and `Ctrl+C` behave cleanly without
-/// premature sends.
-fn read_chat_turn(term: Term) -> Result<Option<String>, String> {
+/// premature sends. `type_ahead` is only [`TypeAhead::Discard`] after an
+/// interrupted reply: input typed while the model is still answering is the
+/// user's next message and must survive to the prompt.
+fn read_chat_turn(term: Term, type_ahead: TypeAhead) -> Result<Option<String>, String> {
     if !io::stdin().is_terminal() {
         return read_line_stdin();
     }
 
     #[cfg(unix)]
     {
-        raw_chat_turn(term)
+        raw_chat_turn(term, type_ahead)
     }
 
     #[cfg(not(unix))]
     {
-        let _ = term;
+        let _ = (term, type_ahead);
         read_line_stdin()
     }
 }
 
 /// The TTY half of [`read_chat_turn`].
 #[cfg(unix)]
-fn raw_chat_turn(term: Term) -> Result<Option<String>, String> {
-    flush_stdin_tty();
+fn raw_chat_turn(term: Term, type_ahead: TypeAhead) -> Result<Option<String>, String> {
+    if type_ahead == TypeAhead::Discard {
+        // Ctrl+C left a partial line and `^C` echo behind; anything still queued
+        // in the terminal buffer belongs to that abandoned input.
+        flush_stdin_tty();
+    }
     let Some(_guard) = RawTtyGuard::enter(term.tty) else {
         // Raw mode is unavailable: a buffered line read beats hanging on
         // unbuffered fd 0 reads with echo switched off.
@@ -847,7 +896,7 @@ pub fn run_chat_with_engine(engine: &mut Engine, opts: &CliRunOpts) -> Result<()
     loop {
         print!("{}", term.input_prompt());
         let _ = io::stdout().flush();
-        let Some(line) = read_chat_turn(term)? else {
+        let Some(line) = read_chat_turn(term, repl.type_ahead.take())? else {
             // One newline closes the prompt line (Ctrl+D used to add a second).
             println!();
             break;
@@ -884,6 +933,8 @@ struct Repl<'a> {
     effort_label: String,
     temperature: f32,
     history: Vec<ChatMessage>,
+    /// Type-ahead handling for the prompt that follows the previous reply.
+    type_ahead: TypeAheadFlush,
 }
 
 impl<'a> Repl<'a> {
@@ -905,6 +956,7 @@ impl<'a> Repl<'a> {
             effort_label: opts.effort.clone(),
             temperature: opts.temperature,
             history,
+            type_ahead: TypeAheadFlush::default(),
         })
     }
 
@@ -1062,6 +1114,13 @@ impl<'a> Repl<'a> {
             true
         });
         let interrupted = INTERRUPTED.swap(false, Ordering::SeqCst);
+        // Only an interrupted reply leaves a stale line (and its `^C` echo) in
+        // the terminal buffer, so only then may the next prompt discard it.
+        if interrupted {
+            self.type_ahead.interrupt();
+        } else {
+            self.type_ahead.clear();
+        }
         printer.finish(&mut out);
         let _ = writeln!(out);
         let _ = out.flush();
@@ -1110,7 +1169,7 @@ impl<'a> Repl<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_command, ChatCommand, LineEditor, Step};
+    use super::{parse_command, ChatCommand, LineEditor, Step, TypeAhead, TypeAheadFlush};
 
     /// A line editor helper: feed every byte, keep the last non-`Continue` step.
     fn feed(editor: &mut LineEditor, bytes: &[u8]) -> Step {
@@ -1240,5 +1299,37 @@ mod tests {
         assert_eq!(parse_command("/"), Some(ChatCommand::Unknown("")));
         assert_eq!(parse_command("hello /clear"), None);
         assert_eq!(parse_command(""), None);
+    }
+
+    #[test]
+    fn type_ahead_is_only_discarded_after_an_interrupted_reply() {
+        let mut flush = TypeAheadFlush::default();
+        assert_eq!(
+            flush.take(),
+            TypeAhead::Keep,
+            "the first prompt must keep input typed while the model was loading"
+        );
+
+        // A reply that ran to completion leaves typed-ahead input alone.
+        flush.clear();
+        assert_eq!(
+            flush.take(),
+            TypeAhead::Keep,
+            "typed-ahead text belongs to the next message"
+        );
+
+        // Ctrl+C asks for exactly one flush: the stale line it left behind.
+        flush.interrupt();
+        assert_eq!(
+            flush.take(),
+            TypeAhead::Discard,
+            "an interrupted reply must discard its line"
+        );
+        assert_eq!(flush.take(), TypeAhead::Keep, "the request must not repeat");
+
+        // A later clean reply clears an older request instead of stacking.
+        flush.interrupt();
+        flush.clear();
+        assert_eq!(flush.take(), TypeAhead::Keep);
     }
 }

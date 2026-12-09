@@ -5,6 +5,7 @@
 //! swaps `~/.local/share/inkwell/current`.
 
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -468,23 +469,66 @@ fn fetch_latest_tag() -> Result<String, String> {
 enum Progress {
     /// Multi-GB bundle: the meter is the only feedback the user gets.
     Show,
+    /// Same download without the meter: stderr is not a terminal, so a `#`
+    /// meter would write thousands of `\r` rows into a log file.
+    Plain,
     /// Small metadata file: a meter would be noise.
     Quiet,
 }
 
-fn download_file(url: &str, dst: &Path, progress: Progress) -> Result<(), String> {
-    let mut cmd = Command::new("curl");
-    if progress == Progress::Show {
-        cmd.arg("-fL#");
-    } else {
-        cmd.arg("-fsSL");
+/// Where curl's stderr goes, which decides whether a progress meter helps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StderrTarget {
+    /// An interactive terminal: a meter redraws one line.
+    Terminal,
+    /// A pipe, file, or CI log: `\r` rows would collapse into one long line.
+    Redirected,
+}
+
+/// Resolve the progress mode for a given stderr destination.
+///
+/// curl's `#` meter rewrites one line with `\r`, which a redirect or CI log turns
+/// into a single enormous line, so the meter is only drawn on a terminal.
+const fn resolve_progress(progress: Progress, stderr: StderrTarget) -> Progress {
+    match (progress, stderr) {
+        (Progress::Show, StderrTarget::Redirected) => Progress::Plain,
+        (other, _) => other,
     }
+}
+
+/// Where this process's stderr actually goes.
+fn stderr_target() -> StderrTarget {
+    if std::io::stderr().is_terminal() {
+        StderrTarget::Terminal
+    } else {
+        StderrTarget::Redirected
+    }
+}
+
+/// curl flags for a resolved progress mode.
+const fn curl_flags(progress: Progress) -> &'static str {
+    match progress {
+        Progress::Show => "-fL#",
+        // No `-s` here: the download itself still has to explain a failure.
+        Progress::Plain => "-fL",
+        Progress::Quiet => "-fsSL",
+    }
+}
+
+/// Whether curl's stderr stays attached to the caller's stderr.
+const fn inherits_stderr(progress: Progress) -> bool {
+    matches!(progress, Progress::Show | Progress::Plain)
+}
+
+fn download_file(url: &str, dst: &Path, progress: Progress) -> Result<(), String> {
+    let progress = resolve_progress(progress, stderr_target());
+    let mut cmd = Command::new("curl");
+    cmd.arg(curl_flags(progress));
     cmd.args(["--connect-timeout", "15", "--speed-limit", "1024", "--speed-time", "60", "-o"])
         .arg(dst)
         .arg(url);
-    if progress == Progress::Show {
-        // A multi-GB bundle needs its progress meter on the terminal, so stderr
-        // stays inherited here; curl's own error is then already visible above.
+    if inherits_stderr(progress) {
+        // The meter (and curl's own error) go straight to the terminal.
         let status = cmd.status().map_err(|e| curl_spawn_error(&e))?;
         if status.success() {
             return Ok(());
@@ -780,10 +824,10 @@ fn versions_to_prune(list: &[(std::time::SystemTime, String)], keep_tag: &str) -
 #[cfg(test)]
 mod tests {
     use super::{
-        check_message, check_platform, curl_failure, exclusive_action, exit_code_label,
-        needs_data_root, parse_semver, pid_scoped, pick_rollback_target, refresh_wrapper_to,
-        sh_quote, validate_tag, verify_sha256, version_dirs, versions_to_prune, wrapper_script,
-        StagingDir, UpdateAction,
+        check_message, check_platform, curl_failure, curl_flags, exclusive_action, exit_code_label,
+        inherits_stderr, needs_data_root, parse_semver, pid_scoped, pick_rollback_target,
+        refresh_wrapper_to, resolve_progress, sh_quote, validate_tag, verify_sha256, version_dirs,
+        versions_to_prune, wrapper_script, Progress, StagingDir, StderrTarget, UpdateAction,
     };
     use crate::test_support::TempDir;
     use std::fs;
@@ -1114,6 +1158,49 @@ mod tests {
             quiet,
             "latest release query failed for https://example.invalid (curl exit status 6)"
         );
+    }
+
+    #[test]
+    fn curl_progress_is_only_drawn_on_a_terminal() {
+        // curl's `#` meter rewrites one line with `\r`, so a redirected log or a
+        // CI transcript must get a plain download instead.
+        assert_eq!(
+            resolve_progress(Progress::Show, StderrTarget::Terminal),
+            Progress::Show
+        );
+        assert_eq!(
+            resolve_progress(Progress::Show, StderrTarget::Redirected),
+            Progress::Plain
+        );
+        assert_eq!(
+            resolve_progress(Progress::Quiet, StderrTarget::Terminal),
+            Progress::Quiet
+        );
+        assert_eq!(
+            resolve_progress(Progress::Quiet, StderrTarget::Redirected),
+            Progress::Quiet
+        );
+        assert_eq!(
+            resolve_progress(Progress::Plain, StderrTarget::Terminal),
+            Progress::Plain
+        );
+
+        assert_eq!(curl_flags(Progress::Show), "-fL#");
+        assert_eq!(curl_flags(Progress::Plain), "-fL");
+        assert_eq!(curl_flags(Progress::Quiet), "-fsSL");
+        assert!(
+            !curl_flags(Progress::Plain).contains('#'),
+            "no meter when stderr is not a terminal"
+        );
+        assert!(
+            !curl_flags(Progress::Plain).contains('s'),
+            "a failed download must still explain itself"
+        );
+
+        // Inheriting stderr is what puts curl's own error in front of the user.
+        assert!(inherits_stderr(Progress::Show));
+        assert!(inherits_stderr(Progress::Plain));
+        assert!(!inherits_stderr(Progress::Quiet));
     }
 
     #[test]

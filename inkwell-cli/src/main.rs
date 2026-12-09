@@ -46,7 +46,7 @@ CHAT / RUN OPTIONS:\n\
   --system <text>         System prompt\n\
   --ctx <tokens>          Max context length, 256..=1048576 (default: 4096)\n\
   --max-tokens <n>        Max generated tokens, >= 1 (default: 2048)\n\
-  --temp <f32>            Sampling temperature, finite and >= 0.0; 0.0 = greedy (default: 0.0)\n\
+  --temp <f32>            Sampling temperature in [0.0, 2.0]; 0.0 = greedy (default: 0.0)\n\
   --top-p <f32>           Nucleus sampling threshold, (0.0, 1.0] (default: 0.95)\n\
   --top-k <n>             Top-k sampling cap (default: 40; 0 = off)\n\
   --stop <str>            Stop string: halts as soon as the reply ends with it (repeatable)\n\
@@ -192,17 +192,27 @@ fn exit_with(err: &CliError) -> ! {
 /// Split the global `--dev` switch out of argv.
 ///
 /// `--dev` is only the developer flag when it is *not* the value of a
-/// preceding flag (`inkwell run m -p --dev` prompts with the literal `--dev`).
+/// preceding flag (`inkwell run m -p --dev` prompts with the literal `--dev`)
+/// and when it comes before the end-of-options `--`.
 fn strip_dev_flag(args: Vec<String>) -> (Vec<String>, bool) {
     let mut rest = Vec::with_capacity(args.len());
     let mut dev = false;
     let mut previous_takes_value = false;
+    let mut end_of_options = false;
     for arg in args {
-        if arg == "--dev" && !previous_takes_value {
+        if !end_of_options && !previous_takes_value && arg == "--" {
+            // Everything after `--` is positional, so a model path or prompt
+            // that is literally `--dev` has to reach the parser untouched.
+            end_of_options = true;
+            rest.push(arg);
+            continue;
+        }
+        if !end_of_options && !previous_takes_value && arg == "--dev" {
             dev = true;
             continue;
         }
-        previous_takes_value = VALUE_TAKING_FLAGS.contains(&arg.as_str());
+        previous_takes_value =
+            !end_of_options && !previous_takes_value && VALUE_TAKING_FLAGS.contains(&arg.as_str());
         rest.push(arg);
     }
     (rest, dev)
@@ -226,8 +236,14 @@ fn parse_ctx(v: &str) -> Result<usize, CliError> {
     Ok(ctx)
 }
 
-/// Parse `--temp` / `--temperature`: finite and non-negative (`NaN`, `inf` and
-/// negatives all collapse the sampler or invert it, so they are refused).
+/// Largest accepted sampling temperature.
+///
+/// The server rejects a request outside `[0.0, 2.0]`, and `/temp` in `chat` uses
+/// the same range: a CLI that accepted 5.0 would silently disagree with both.
+const MAX_TEMP: f32 = 2.0;
+
+/// Parse `--temp` / `--temperature`: finite and in `[0.0, 2.0]` (`NaN`, `inf`,
+/// negatives and above-maximum values all collapse or explode the distribution).
 fn parse_temp(v: &str) -> Result<f32, CliError> {
     let temp: f32 = v
         .parse()
@@ -235,6 +251,11 @@ fn parse_temp(v: &str) -> Result<f32, CliError> {
     if !temp.is_finite() || temp < 0.0 {
         return Err(CliError::usage(format!(
             "invalid temp: {v} (must be finite and >= 0.0)"
+        )));
+    }
+    if temp > MAX_TEMP {
+        return Err(CliError::usage(format!(
+            "invalid temp: {v} (maximum {MAX_TEMP})"
         )));
     }
     Ok(temp)
@@ -652,6 +673,12 @@ impl Argv {
         }
         Ok(())
     }
+
+    /// Take every remaining entry verbatim, for the end-of-options `--`.
+    fn drain(&mut self) -> std::vec::IntoIter<String> {
+        self.inline = None;
+        std::mem::replace(&mut self.args, Vec::new().into_iter())
+    }
 }
 
 /// A flag accepted by every subcommand that runs a model.
@@ -843,6 +870,15 @@ fn parse_model_argv(
         ..Shared::default()
     };
     while let Some(arg) = argv.advance() {
+        if arg == "--" {
+            // End of options: every remaining entry is positional, so a model
+            // path may start with '-' (`inkwell run -- -model.gguf`).
+            argv.no_value("--")?;
+            for value in argv.drain() {
+                set_model_positional(&mut model, &value)?;
+            }
+            break;
+        }
         if let Some(flag) = SharedFlag::parse(&arg, &mut argv)? {
             match flag {
                 SharedFlag::Help => {
@@ -889,11 +925,39 @@ fn parse_host(v: &str) -> Result<String, CliError> {
 /// download gigabytes).
 fn resolve_model(model: Option<String>) -> Result<String, CliError> {
     if let Some(m) = model {
-        return Ok(m);
+        return Ok(resolve_model_path(&m, &models::models_dir()));
     }
     let chosen = models::select_or_download_model().map_err(CliError::model)?;
     note_vision(&chosen);
     Ok(chosen.path)
+}
+
+/// Resolve a bare catalog name against the model root.
+///
+/// `inkwell chat inkling-2-mini-exl3-2.26bpw` names the directory that
+/// `inkwell models` lists under `INKWELL_MODELS_DIR` (default `~/models`), so the
+/// full path is not required. A path that exists as typed always wins; anything
+/// else is returned unchanged so the loader reports its own, more specific error.
+fn resolve_model_path(raw: &str, models_dir: &std::path::Path) -> String {
+    if raw.is_empty() || std::path::Path::new(raw).exists() {
+        return raw.to_owned();
+    }
+    let candidate = models_dir.join(raw);
+    if candidate.exists() {
+        return candidate.to_string_lossy().into_owned();
+    }
+    raw.to_owned()
+}
+
+/// `--dev` turns on developer diagnostics, which `models` and `update` never
+/// print: silently accepting it made those commands look like it did something.
+fn reject_dev_flag(dev: DevMode, cmd: &str) -> Result<(), CliError> {
+    if dev.is_on() {
+        return Err(CliError::usage(format!(
+            "--dev is not supported by 'inkwell {cmd}'; it applies to serve, chat, run, and the legacy harness"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_serve_and_run(
@@ -1068,6 +1132,20 @@ fn main() {
         }
         return;
     };
+    // `inkwell -- <model>`: after `--` nothing is a subcommand or an option, so
+    // a model path that starts with '-' can be named.
+    if first == "--" {
+        let Some(model) = args.next() else {
+            exit_with(&CliError::usage("missing model path after '--'"));
+        };
+        if !std::path::Path::new(&model).exists() {
+            exit_with(&CliError::usage(format!("model path not found: {model}")));
+        }
+        if let Err(e) = dev::run_legacy(model, args) {
+            exit_with(&e);
+        }
+        return;
+    }
     match first.as_str() {
         "-h" | "--help" | "help" => {
             print!("{HELP_TEXT}");
@@ -1081,6 +1159,9 @@ fn main() {
         }
         "-v" | "--verbose" => exit_with(&bare_verbose_error()),
         "models" => {
+            if let Err(e) = reject_dev_flag(dev, "models") {
+                exit_with(&e);
+            }
             match parse_models_args(args) {
                 Ok(ModelsRequest::Catalog) => models::print_model_catalog(),
                 Ok(ModelsRequest::Help) => print!("{MODELS_HELP}"),
@@ -1089,6 +1170,9 @@ fn main() {
             return;
         }
         "update" => {
+            if let Err(e) = reject_dev_flag(dev, "update") {
+                exit_with(&e);
+            }
             if let Err(e) = update::run_update(args) {
                 exit_with(&e);
             }
@@ -1180,8 +1264,9 @@ mod tests {
     use super::{
         bare_verbose_error, check_run_prompt, dev_enabled_from, parse_cli_opts, parse_ctx,
         parse_host, parse_max_tokens, parse_models_args, parse_serve_and_run, parse_temp,
-        parse_top_p, print_version, strip_dev_flag, truthy_flag, unknown_command, CliError, DevMode,
-        ModelsRequest, PromptSource, HELP_TEXT, MAX_CTX, MIN_CTX, MODELS_HELP,
+        parse_top_p, print_version, reject_dev_flag, resolve_model_path, strip_dev_flag,
+        truthy_flag, unknown_command, CliError, DevMode, ModelsRequest, PromptSource, HELP_TEXT,
+        MAX_CTX, MAX_TEMP, MIN_CTX, MODELS_HELP,
     };
     use crate::cli_ui::CliRunOpts;
     use crate::models;
@@ -1289,6 +1374,107 @@ mod tests {
         let err = parse_cli_opts(iter(&["m.gguf", "--top-p", "0"]), "run", DevMode::Off, PromptSource::Flag)
             .expect_err("--top-p 0 must fail while parsing");
         assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn temperature_is_capped_at_the_server_range() {
+        assert!((parse_temp("2").expect("maximum temp") - MAX_TEMP).abs() < f32::EPSILON);
+        let err = parse_temp("2.01").expect_err("temp above 2.0 must be rejected");
+        assert_eq!(err.exit_code(), 2);
+        assert_eq!(
+            err.to_string(),
+            format!("invalid temp: 2.01 (maximum {MAX_TEMP})")
+        );
+        // The long-standing lower-bound message is unchanged for compatibility.
+        assert_eq!(
+            parse_temp("-0.1").expect_err("negative temp").to_string(),
+            "invalid temp: -0.1 (must be finite and >= 0.0)"
+        );
+        // The real parser rejects it before a model is touched.
+        let err = parse_cli_opts(
+            iter(&["m.gguf", "-p", "hi", "--temp", "3"]),
+            "run",
+            DevMode::Off,
+            PromptSource::Flag,
+        )
+        .expect_err("temp above the maximum");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn bare_catalog_names_resolve_against_the_models_dir() {
+        let dir = crate::test_support::TempDir::new("resolve");
+        let slug = "inkling-2-mini-exl3-2.26bpw";
+        let model = dir.join(slug);
+        std::fs::create_dir_all(&model).expect("create model dir");
+
+        assert_eq!(
+            resolve_model_path(slug, &dir),
+            model.to_string_lossy().into_owned(),
+            "a bare catalog name must resolve under the model root"
+        );
+        // A path that exists as typed always wins.
+        let typed = model.to_string_lossy().into_owned();
+        assert_eq!(resolve_model_path(&typed, &dir), typed);
+        // An unknown name is passed through so the loader reports the problem.
+        assert_eq!(resolve_model_path("nope.gguf", &dir), "nope.gguf");
+        // An empty name never becomes the model root itself.
+        assert_eq!(resolve_model_path("", &dir), "");
+    }
+
+    #[test]
+    fn double_dash_ends_option_parsing() {
+        // A model path that starts with '-' is only reachable after `--`.
+        let opts = parse_cli_opts(
+            iter(&["--", "-m.gguf"]),
+            "run",
+            DevMode::Off,
+            PromptSource::Stdin,
+        )
+        .expect("`--` makes the next entry positional")
+        .expect("help was not requested");
+        assert_eq!(opts.model, "-m.gguf");
+
+        // Everything after `--` is positional, so a flag-looking entry is an
+        // extra positional instead of being parsed as an option.
+        let err = parse_cli_opts(
+            iter(&["--", "m.gguf", "-p", "hi"]),
+            "run",
+            DevMode::Off,
+            PromptSource::Stdin,
+        )
+        .expect_err("a flag after `--` is positional");
+        assert_eq!(err.to_string(), "unexpected extra positional argument: -p");
+
+        // `--` is a bare switch: `--=x` is a typo, not end-of-options.
+        let err = parse_cli_opts(
+            iter(&["m.gguf", "--=x"]),
+            "run",
+            DevMode::Off,
+            PromptSource::Stdin,
+        )
+        .expect_err("--=x must be rejected");
+        assert_eq!(err.to_string(), "option -- does not take a value");
+
+        // The global `--dev` splitter also stops at `--`.
+        let (rest, dev) = strip_dev_flag(argv(&["run", "--", "-m.gguf", "--dev"]));
+        assert!(!dev, "a literal --dev after `--` is not the global flag");
+        assert_eq!(rest, ["run", "--", "-m.gguf", "--dev"]);
+    }
+
+    #[test]
+    fn dev_flag_is_refused_by_commands_that_do_not_use_it() {
+        for cmd in ["models", "update"] {
+            assert!(reject_dev_flag(DevMode::Off, cmd).is_ok(), "{cmd}");
+            let err = reject_dev_flag(DevMode::On, cmd)
+                .expect_err("--dev must not be silently swallowed");
+            assert_eq!(err.exit_code(), 2, "{cmd}");
+            assert!(
+                err.to_string()
+                    .contains(&format!("--dev is not supported by 'inkwell {cmd}'")),
+                "got: {err}"
+            );
+        }
     }
 
     #[test]

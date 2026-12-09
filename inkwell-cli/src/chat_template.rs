@@ -162,11 +162,6 @@ fn serialize_tool_declarations(tools: &[ToolSpec]) -> Result<String, String> {
         .map_err(|e| format!("failed to serialize tool declarations: {e}"))
 }
 
-/// Render one tool call as the `<|content_invoke_tool_json|>` payload.
-///
-/// `serde_json` is built without `preserve_order`, so its object map is a
-/// `BTreeMap` and `to_string` already emits keys in sorted order: the output is
-/// canonical without a second sorting pass.
 /// Validate one tool call against the assistant header name it was emitted with
 /// and parse its JSON object arguments.
 ///

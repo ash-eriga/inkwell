@@ -271,8 +271,10 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
                     }
                     PromptInput::Raw(s) => engine.tokenizer().encode(s),
                     PromptInput::Tokenize(s) => {
-                        let ids = engine.tokenizer().encode(s);
-                        let _ = job.reply.send(JobEvent::Tokens(ids));
+                        if !job.cancel.load(Ordering::Relaxed) {
+                            let ids = engine.tokenizer().encode(s);
+                            let _ = job.reply.send(JobEvent::Tokens(ids));
+                        }
                         continue;
                     }
                 };
@@ -681,6 +683,7 @@ fn reason_phrase(status: u16) -> &'static str {
         408 => "Request Timeout",
         413 => "Content Too Large",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Internal Server Error",
     }
 }
@@ -941,7 +944,9 @@ impl<'a> ReplyContext<'a> {
 /// `OPTIONS` is accepted everywhere a route exists so CORS preflights succeed.
 fn allowed_methods(path: &str) -> Option<&'static str> {
     match path {
-        "/health" | "/v1/models" => Some("GET"),
+        // `/` is a plain index and `/v1/models/` the same list route as
+        // `/v1/models`: a trailing slash on a collection is not a different route.
+        "/" | "/health" | "/v1/models" | "/v1/models/" => Some("GET"),
         "/v1/chat/completions" | "/v1/completions" | "/tokenize" | "/v1/tokenize" => Some("POST"),
         p if model_id_from_path(p).is_some() => Some("GET"),
         _ => None,
@@ -1002,6 +1007,21 @@ fn handle_request(
     }
 
     match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => write_json(
+            stream,
+            200,
+            "OK",
+            &json!({
+                "service": "inkwell",
+                "endpoints": [
+                    "/v1/models",
+                    "/v1/chat/completions",
+                    "/v1/completions",
+                    "/tokenize",
+                    "/health",
+                ],
+            }),
+        ),
         ("GET", "/health") => write_json(
             stream,
             200,
@@ -1013,7 +1033,7 @@ fn handle_request(
                 "active_conns": state.active_conns.load(Ordering::Relaxed),
             }),
         ),
-        ("GET", "/v1/models") => write_json(
+        ("GET", "/v1/models" | "/v1/models/") => write_json(
             stream,
             200,
             "OK",
@@ -1613,11 +1633,16 @@ fn json_type_name(v: &Value) -> &'static str {
 /// Validate and collect `stop` (a string or an array of up to four strings).
 ///
 /// A non-string entry used to be dropped silently, which made the answer run
-/// past a stop sequence the client thought it had set.
+/// past a stop sequence the client thought it had set. An empty entry is
+/// rejected too: it is a prefix of every reply, so generation would stop before
+/// the first token - the CLI refuses `--stop ""` for the same reason.
 fn parse_stop(v: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(v) = v else { return Ok(Vec::new()) };
     match v {
         Value::Null => Ok(Vec::new()),
+        Value::String(s) if s.is_empty() => {
+            Err("stop must not be an empty string".to_owned())
+        }
         Value::String(s) => Ok(vec![s.clone()]),
         Value::Array(arr) => {
             if arr.len() > MAX_STOP_SEQUENCES {
@@ -1629,6 +1654,9 @@ fn parse_stop(v: Option<&Value>) -> Result<Vec<String>, String> {
             arr.iter()
                 .enumerate()
                 .map(|(i, entry)| match entry {
+                    Value::String(s) if s.is_empty() => {
+                        Err(format!("stop[{i}] must not be an empty string"))
+                    }
                     Value::String(s) => Ok(s.clone()),
                     other => Err(format!(
                         "stop[{i}] must be a string, got {}",
@@ -1684,6 +1712,11 @@ fn prepare_chat(body: &[u8], state: &ServerInfo) -> Result<PreparedChat, HttpErr
     let effort = parse_effort_value(req.reasoning_effort.as_ref(), &state.default_effort)
         .map_err(invalid_request)?;
     req.sampling.validate().map_err(invalid_request)?;
+    // `max_completion_tokens` overrides `max_tokens`, so its own floor has to be
+    // checked here: a zero used to reach the engine and return an empty reply.
+    if req.max_completion_tokens == Some(0) {
+        return Err(invalid_request("max_completion_tokens must be at least 1"));
+    }
     let tools =
         parse_chat_tools(req.tools.as_ref(), req.tool_choice.as_ref()).map_err(invalid_request)?;
 
@@ -1707,7 +1740,10 @@ fn prepare_chat(body: &[u8], state: &ServerInfo) -> Result<PreparedChat, HttpErr
     let max_tokens = req
         .max_completion_tokens
         .or(req.sampling.max_tokens)
-        .unwrap_or(state.max_ctx);
+        // Same default as `/v1/completions`, capped by the context window: an
+        // unbounded `state.max_ctx` default let one chat request reserve the
+        // whole context for a reply the client never asked to be that long.
+        .unwrap_or_else(|| DEFAULT_MAX_TOKENS.min(state.max_ctx));
     let params = req
         .sampling
         .to_gen(PromptKind::Chat, max_tokens)
@@ -1837,6 +1873,19 @@ fn stream_chat(
             }
         }
     }
+    // The worker dropped its sender without a final event (engine shutdown, or a
+    // job cancelled mid-reply). Ending a 200 event stream silently leaves a
+    // client waiting for tokens that will never come, so report the failure and
+    // close the stream the way every other reply does.
+    let _ = sse.event(
+        stream,
+        &error_payload(
+            503,
+            "service_unavailable",
+            "engine stopped before the reply completed",
+        ),
+    );
+    let _ = sse.done(stream);
 }
 
 /// Answer one non-streaming chat completion.
@@ -1915,6 +1964,17 @@ fn handle_tokenize(
     body: &[u8],
     state: &ServerInfo,
 ) -> Result<(), String> {
+    handle_tokenize_within(stream, body, state, TOKENIZE_TIMEOUT)
+}
+
+/// [`handle_tokenize`] with an explicit worker timeout, so the stalled-worker
+/// path can be tested without waiting 30 seconds.
+fn handle_tokenize_within(
+    stream: &mut TcpStream,
+    body: &[u8],
+    state: &ServerInfo,
+    timeout: Duration,
+) -> Result<(), String> {
     // Reject before parsing: a multi-megabyte body would otherwise sit in the
     // single inference worker's queue and block real requests on tokenization
     // nobody asked for.
@@ -1948,14 +2008,14 @@ fn handle_tokenize(
     let job = InferJob {
         prompt: PromptInput::Tokenize(text),
         params: GenParams::default(),
-        cancel,
+        cancel: Arc::clone(&cancel),
         reply: ev_tx,
     };
     if let Err(e) = submit_job(state, job) {
         return respond_error(stream, &e);
     }
-    match ev_rx.recv() {
-        Ok(JobEvent::Tokens(tokens)) => {
+    match await_tokens(&ev_rx, timeout) {
+        Ok(tokens) => {
             let count = tokens.len();
             write_json(
                 stream,
@@ -1968,17 +2028,55 @@ fn handle_tokenize(
                 }),
             )
         }
+        Err((status, code, message)) => {
+            cancel.store(true, Ordering::Relaxed);
+            write_error(stream, status, code, &message)
+        }
+    }
+}
+
+/// How long `/tokenize` waits for the single inference worker.
+///
+/// The worker also serves generations, so a long reply can leave a tokenize job
+/// queued; an unbounded `recv()` would then pin the connection thread (and one
+/// of the 256 connection slots) for the whole generation.
+const TOKENIZE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Wait for the token ids of a queued tokenize job.
+///
+/// The error carries the HTTP status and `error.code` to report: `504` when the
+/// worker is too slow, `503` when it stopped without answering.
+fn await_tokens(
+    ev_rx: &mpsc::Receiver<JobEvent>,
+    timeout: Duration,
+) -> Result<Vec<u32>, (u16, &'static str, String)> {
+    match ev_rx.recv_timeout(timeout) {
+        Ok(JobEvent::Tokens(tokens)) => Ok(tokens),
         Ok(JobEvent::Err {
             status,
             code,
             message,
-        }) => write_error(stream, status, code, &message),
-        _ => write_error(
-            stream,
+        }) => Err((status, code, message)),
+        // Generation events are not answers to a tokenize job; treat the
+        // mismatch as an engine fault instead of hanging on for the real reply.
+        Ok(JobEvent::Chunk(_) | JobEvent::Done(_)) => Err((
+            500,
+            "internal_error",
+            "engine sent a generation event to a tokenize request".to_owned(),
+        )),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err((
+            504,
+            "gateway_timeout",
+            format!(
+                "engine did not tokenize the prompt within {}s; retry",
+                timeout.as_secs()
+            ),
+        )),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err((
             503,
             "service_unavailable",
-            "engine stopped before tokenize completed",
-        ),
+            "engine stopped before tokenize completed".to_owned(),
+        )),
     }
 }
 
@@ -2114,6 +2212,17 @@ fn stream_completion(
             }
         }
     }
+    // Same as the chat stream: a worker that disappears without a final event
+    // must not look like a normal end of stream.
+    let _ = sse.event(
+        stream,
+        &error_payload(
+            503,
+            "service_unavailable",
+            "engine stopped before the reply completed",
+        ),
+    );
+    let _ = sse.done(stream);
 }
 
 /// Answer one non-streaming raw completion.
@@ -2353,10 +2462,14 @@ mod tests {
     }
 
     fn test_state() -> (ServerInfo, mpsc::Receiver<InferJob>) {
+        test_state_with_ctx(4096)
+    }
+
+    fn test_state_with_ctx(max_ctx: usize) -> (ServerInfo, mpsc::Receiver<InferJob>) {
         let (tx, rx) = mpsc::sync_channel(4);
         let state = ServerInfo {
             model_id: "inkling-test".to_owned(),
-            max_ctx: 4096,
+            max_ctx,
             default_effort: "none".to_owned(),
             created: 1,
             jobs: tx,
@@ -2930,9 +3043,12 @@ mod tests {
         assert_eq!(body["error"]["code"], json!("model_not_found"));
         assert_eq!(body["error"]["type"], json!("not_found_error"));
 
-        // `/v1/models/` is not a model id, and `/v1/models` is the list route.
+        // A trailing slash on the collection is the same list route, not a model
+        // id; `/v1/models` itself still lists.
         let resp = route(&request("GET", "/v1/models/", b""), &state);
-        assert_eq!(resp.status, 404);
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["object"], json!("list"));
         let resp = route(&request("GET", "/v1/models", b""), &state);
         assert_eq!(resp.status, 200);
         let body: Value = serde_json::from_str(&resp.body).expect("json body");
@@ -2965,5 +3081,266 @@ mod tests {
         // No other status advertises a retry delay.
         let resp = capture(|s| write_error(s, 400, "invalid_request", "bad"));
         assert!(!resp.head.contains("Retry-After"));
+    }
+
+    #[test]
+    fn root_index_lists_every_endpoint() {
+        let (state, _jobs) = test_state();
+        let resp = route(&request("GET", "/", b""), &state);
+        assert_eq!(resp.status, 200);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["service"], json!("inkwell"));
+        assert_eq!(
+            body["endpoints"],
+            json!([
+                "/v1/models",
+                "/v1/chat/completions",
+                "/v1/completions",
+                "/tokenize",
+                "/health"
+            ])
+        );
+
+        // `/` is a GET route, so another method gets 405 with the Allow header
+        // instead of being reported as an unknown endpoint.
+        let resp = route(&request("POST", "/", b"{}"), &state);
+        assert_eq!(resp.status, 405);
+        assert!(
+            resp.head.contains("Allow: GET, OPTIONS"),
+            "got: {}",
+            resp.head
+        );
+        let resp = route(&request("OPTIONS", "/", b""), &state);
+        assert_eq!(resp.status, 204);
+    }
+
+    #[test]
+    fn chat_defaults_max_tokens_to_the_completion_cap_limited_by_context() {
+        let (state, _jobs) = test_state();
+        let prepared = prepare_chat(br#"{"messages":[{"role":"user","content":"hi"}]}"#, &state)
+            .expect("default chat request");
+        assert_eq!(
+            prepared.params.max_tokens, DEFAULT_MAX_TOKENS,
+            "the chat default must match /v1/completions, not the whole context"
+        );
+
+        // A context window smaller than the default caps it instead of asking
+        // the engine for more tokens than the model can hold.
+        let (small, _jobs) = test_state_with_ctx(1024);
+        let prepared = prepare_chat(br#"{"messages":[{"role":"user","content":"hi"}]}"#, &small)
+            .expect("default chat request under a small ctx");
+        assert_eq!(prepared.params.max_tokens, 1024);
+
+        // Explicit values still win over the default.
+        let prepared = prepare_chat(
+            br#"{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":7}"#,
+            &state,
+        )
+        .expect("max_completion_tokens wins");
+        assert_eq!(prepared.params.max_tokens, 7);
+        let prepared = prepare_chat(
+            br#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":9}"#,
+            &state,
+        )
+        .expect("max_tokens is honoured");
+        assert_eq!(prepared.params.max_tokens, 9);
+    }
+
+    #[test]
+    fn chat_rejects_a_zero_max_completion_tokens() {
+        let (state, _jobs) = test_state();
+        let body = br#"{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0}"#;
+        let (status, json) = capture_response(|s| handle_chat(s, body, &state));
+        assert_eq!(status, 400);
+        assert_eq!(json["error"]["code"], json!("invalid_request"));
+        assert_eq!(
+            json["error"]["message"],
+            json!("max_completion_tokens must be at least 1")
+        );
+    }
+
+    #[test]
+    fn empty_stop_sequences_are_rejected_before_a_stream_starts() {
+        let (state, _jobs) = test_state();
+        for body in [
+            r#"{"stream":true,"messages":[{"role":"user","content":"hi"}],"stop":""}"#,
+            r#"{"messages":[{"role":"user","content":"hi"}],"stop":["END",""]}"#,
+        ] {
+            let (status, json) = capture_response(|s| handle_chat(s, body.as_bytes(), &state));
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(json["error"]["code"], json!("invalid_request"), "{body}");
+        }
+        let (status, json) =
+            capture_response(|s| handle_completions(s, br#"{"prompt":"hi","stop":""}"#, &state));
+        assert_eq!(status, 400);
+        assert_eq!(
+            json["error"]["message"],
+            json!("stop must not be an empty string")
+        );
+
+        assert_eq!(
+            parse_stop(Some(&json!(""))).expect_err("empty stop string"),
+            "stop must not be an empty string"
+        );
+        assert_eq!(
+            parse_stop(Some(&json!(["ok", ""]))).expect_err("empty stop entry"),
+            "stop[1] must not be an empty string"
+        );
+    }
+
+    #[test]
+    fn await_tokens_reports_a_stalled_or_dead_worker() {
+        // The normal path returns the ids unchanged.
+        let (tx, rx) = mpsc::channel::<JobEvent>();
+        tx.send(JobEvent::Tokens(vec![1, 2, 3])).expect("send tokens");
+        assert_eq!(
+            await_tokens(&rx, Duration::from_secs(5)).expect("tokens"),
+            vec![1, 2, 3]
+        );
+
+        // Nothing arrives: a 504 instead of an unbounded wait.
+        let (_hold, quiet) = mpsc::channel::<JobEvent>();
+        let (status, code, message) =
+            await_tokens(&quiet, Duration::from_millis(20)).expect_err("timeout");
+        assert_eq!(status, 504);
+        assert_eq!(code, "gateway_timeout");
+        assert!(message.contains("retry"), "got: {message}");
+
+        // The worker is gone: 503 with the message clients already see.
+        let (gone_tx, gone_rx) = mpsc::channel::<JobEvent>();
+        drop(gone_tx);
+        let (status, code, message) =
+            await_tokens(&gone_rx, Duration::from_secs(5)).expect_err("disconnected");
+        assert_eq!(status, 503);
+        assert_eq!(code, "service_unavailable");
+        assert_eq!(message, "engine stopped before tokenize completed");
+
+        // A generation event is a worker bug, not a token list.
+        let (wrong_tx, wrong_rx) = mpsc::channel::<JobEvent>();
+        wrong_tx
+            .send(JobEvent::Chunk(GenChunk::Content("x".to_owned())))
+            .expect("send chunk");
+        let (status, code, _message) =
+            await_tokens(&wrong_rx, Duration::from_secs(5)).expect_err("wrong event");
+        assert_eq!(status, 500);
+        assert_eq!(code, "internal_error");
+    }
+
+    #[test]
+    fn handle_tokenize_times_out_instead_of_wedging_the_connection() {
+        let (state, jobs) = test_state();
+        // Hold the job without answering, so the route hits its timeout.
+        let worker = std::thread::spawn(move || {
+            let _job = jobs.recv().expect("queued tokenize job");
+            std::thread::sleep(Duration::from_millis(200));
+        });
+        let resp = capture(|s| {
+            handle_tokenize_within(s, br#"{"prompt":"hi"}"#, &state, Duration::from_millis(20))
+        });
+        worker.join().expect("worker thread");
+
+        assert_eq!(resp.status, 504);
+        assert!(
+            resp.head.contains("Gateway Timeout"),
+            "504 needs its reason phrase: {}",
+            resp.head
+        );
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["error"]["code"], json!("gateway_timeout"));
+        assert_eq!(body["error"]["type"], json!("server_error"));
+    }
+
+    fn reply_context(id: &str) -> ReplyContext<'_> {
+        ReplyContext {
+            id,
+            model: "inkling-test",
+            created: 1,
+        }
+    }
+
+    #[test]
+    fn sse_streams_report_a_worker_that_stops_without_done() {
+        // Chat stream: the worker dropped its sender without a Done event.
+        let (tx, rx) = mpsc::channel::<JobEvent>();
+        drop(tx);
+        let raw = capture(|s| {
+            stream_chat(
+                s,
+                &reply_context("chatcmpl-1"),
+                false,
+                Arc::new(AtomicBool::new(false)),
+                rx,
+            );
+            Ok(())
+        });
+        assert_eq!(raw.status, 200);
+        assert!(
+            raw.body.contains(r#""code":"service_unavailable""#),
+            "a truncated reply needs an SSE error event: {}",
+            raw.body
+        );
+        assert!(
+            raw.body.ends_with("data: [DONE]\n\n"),
+            "the stream must still be terminated: {}",
+            raw.body
+        );
+
+        // Completion stream: same guarantee.
+        let (tx, rx) = mpsc::channel::<JobEvent>();
+        drop(tx);
+        let raw = capture(|s| {
+            stream_completion(
+                s,
+                &reply_context("cmpl-1"),
+                Arc::new(AtomicBool::new(false)),
+                rx,
+            );
+            Ok(())
+        });
+        assert_eq!(raw.status, 200);
+        assert!(
+            raw.body.contains(r#""code":"service_unavailable""#),
+            "a truncated reply needs an SSE error event: {}",
+            raw.body
+        );
+        assert!(
+            raw.body.ends_with("data: [DONE]\n\n"),
+            "the stream must still be terminated: {}",
+            raw.body
+        );
+    }
+
+    #[test]
+    fn sse_streams_still_end_normally_after_done() {
+        // A successful reply sends Done once and must not gain a spurious error
+        // event from the "channel closed" path.
+        let (tx, rx) = mpsc::channel::<JobEvent>();
+        tx.send(JobEvent::Done(GenStats {
+            prompt_tokens: 4,
+            prefilled_tokens: 3,
+            completion_tokens: 2,
+            prefill_ms: 1.0,
+            decode_ms: 2.0,
+            finish_reason: "stop",
+        }))
+        .expect("send done");
+        drop(tx);
+        let raw = capture(|s| {
+            stream_completion(
+                s,
+                &reply_context("cmpl-2"),
+                Arc::new(AtomicBool::new(false)),
+                rx,
+            );
+            Ok(())
+        });
+        assert_eq!(raw.status, 200);
+        assert!(
+            !raw.body.contains("service_unavailable"),
+            "a completed reply must not report a failure: {}",
+            raw.body
+        );
+        assert!(raw.body.contains(r#""finish_reason":"stop""#), "{}", raw.body);
+        assert!(raw.body.ends_with("data: [DONE]\n\n"), "{}", raw.body);
     }
 }

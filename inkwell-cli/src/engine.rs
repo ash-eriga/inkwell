@@ -22,6 +22,45 @@ pub const TOKENIZER_GGUF: &str = "Inkling-2-Mini-UD-IQ2_XXS.gguf";
 /// keeps a long generation from growing its history without bound.
 const PENALTY_WINDOW: usize = 64;
 
+/// The last [`PENALTY_WINDOW`] generated ids, kept in a fixed-size ring.
+///
+/// [`apply_penalties`] only needs the *multiset* of recent ids: it copies the
+/// window, sorts it, and counts occurrences, so neither the order nor anything
+/// older than the window can change a logit. With `Penalties::last_n` equal to
+/// `PENALTY_WINDOW`, overwriting the oldest slot is exactly equivalent to
+/// `Vec::remove(0)` but stays O(1) per generated token instead of shifting 63
+/// ids for every token of a long reply.
+#[derive(Debug)]
+struct RecentTokens {
+    ids: Vec<u32>,
+    /// Slot the next id overwrites once the ring is full.
+    pos: usize,
+}
+
+impl RecentTokens {
+    fn new() -> Self {
+        Self {
+            ids: Vec::with_capacity(PENALTY_WINDOW),
+            pos: 0,
+        }
+    }
+
+    /// Record a freshly sampled id, forgetting the oldest one when full.
+    fn push(&mut self, id: u32) {
+        if self.ids.len() < PENALTY_WINDOW {
+            self.ids.push(id);
+            return;
+        }
+        self.ids[self.pos] = id;
+        self.pos = (self.pos + 1) % PENALTY_WINDOW;
+    }
+
+    /// The ids currently in the window, in ring order.
+    fn as_slice(&self) -> &[u32] {
+        &self.ids
+    }
+}
+
 /// Sampling and stop controls for one generation request.
 #[derive(Debug, Clone)]
 pub struct GenParams {
@@ -330,10 +369,15 @@ impl Engine {
                 if Path::new(&local_gg).is_file() {
                     local_gg
                 } else {
-                    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-                    let fallback = format!("{home}/models/inkling/{TOKENIZER_GGUF}");
-                    if Path::new(&fallback).is_file() {
-                        fallback
+                    // Fall back to a shared sidecar next to the installed models,
+                    // honouring INKWELL_MODELS_DIR instead of assuming ~/models.
+                    let models_dir = crate::models::models_dir();
+                    let shared = models_dir.join("inkling").join(TOKENIZER_GGUF);
+                    let flat = models_dir.join(TOKENIZER_GGUF);
+                    if shared.is_file() {
+                        shared.to_string_lossy().into_owned()
+                    } else if flat.is_file() {
+                        flat.to_string_lossy().into_owned()
                     } else {
                         local_gg
                     }
@@ -485,7 +529,7 @@ impl Engine {
         let end_turn_id = self.special.eot_id;
 
         let mut streamer = Streamer::new(on_chunk, &params.stop);
-        let mut recent: Vec<u32> = Vec::with_capacity(PENALTY_WINDOW);
+        let mut recent = RecentTokens::new();
         let mut tok_bytes: Vec<u8> = Vec::with_capacity(32);
         let mut cur_id = prompt_ids[prompt_len - 1];
         let mut completion_tokens = 0usize;
@@ -513,7 +557,7 @@ impl Engine {
                 self.runner.step_id(cur_id, pos)
             } else {
                 let mut logits = self.runner.step(cur_id, pos);
-                apply_penalties(&mut logits, &recent, &penalties);
+                apply_penalties(&mut logits, recent.as_slice(), &penalties);
                 sampler.sample(&logits, &mut rng)
             };
             self.cached_ids.push(cur_id);
@@ -522,9 +566,6 @@ impl Engine {
             completion_tokens += 1;
             if !fast_greedy {
                 recent.push(next_id);
-                if recent.len() > PENALTY_WINDOW {
-                    recent.remove(0);
-                }
             }
 
             let action = if params.chat_mode {
@@ -1044,5 +1085,50 @@ mod tests {
         out.clear();
         dec.flush_into(&mut out);
         assert_eq!(out, "\u{FFFD}");
+    }
+
+    #[test]
+    fn recent_tokens_ring_holds_the_same_window_a_growing_vec_would() {
+        use super::{RecentTokens, PENALTY_WINDOW};
+        use inkwell_sampler::{apply_penalties, Penalties};
+
+        // The pre-ring implementation: push and drop the oldest id once full.
+        let mut window: Vec<u32> = Vec::new();
+        let mut ring = RecentTokens::new();
+        // Partial fill, exactly-full, and many wraps.
+        for id in 0..(u32::try_from(PENALTY_WINDOW).expect("window fits u32") * 3 + 7) {
+            ring.push(id);
+            window.push(id);
+            if window.len() > PENALTY_WINDOW {
+                window.remove(0);
+            }
+        }
+        assert_eq!(ring.as_slice().len(), PENALTY_WINDOW);
+        let mut ring_sorted = ring.as_slice().to_vec();
+        let mut window_sorted = window.clone();
+        ring_sorted.sort_unstable();
+        window_sorted.sort_unstable();
+        assert_eq!(ring_sorted, window_sorted, "the ring must hold the last window");
+
+        // The ring is unordered, so this is the claim that makes it correct:
+        // `apply_penalties` gives identical logits for either arrangement.
+        let penalties = Penalties {
+            repeat: 1.3,
+            frequency: 0.5,
+            presence: 0.25,
+            last_n: PENALTY_WINDOW,
+        };
+        let mut ring_logits = vec![2.0f32; 256];
+        let mut window_logits = vec![2.0f32; 256];
+        apply_penalties(&mut ring_logits, ring.as_slice(), &penalties);
+        apply_penalties(&mut window_logits, &window, &penalties);
+        assert_eq!(ring_logits, window_logits);
+
+        // A short history is the plain chronological prefix, as before.
+        let mut short = RecentTokens::new();
+        for id in 0..3u32 {
+            short.push(id);
+        }
+        assert_eq!(short.as_slice(), &[0, 1, 2]);
     }
 }

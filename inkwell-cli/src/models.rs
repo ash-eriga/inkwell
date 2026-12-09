@@ -69,7 +69,7 @@ struct LocalModel {
 
 /// Root directory where local models live (`$INKWELL_MODELS_DIR` or `~/models`).
 #[must_use]
-fn models_dir() -> PathBuf {
+pub(crate) fn models_dir() -> PathBuf {
     if let Ok(d) = std::env::var("INKWELL_MODELS_DIR") {
         if !d.trim().is_empty() {
             return PathBuf::from(d);
@@ -88,6 +88,66 @@ fn is_exl3_dir(dir: &Path) -> bool {
 /// discovery has to skip them by name or they show up as installed models.
 fn is_transient_name(name: &str) -> bool {
     name.contains(".partial.") || name.contains(".old.")
+}
+
+/// The pid a `<slug>.partial.<pid>` / `<slug>.old.<pid>` directory belongs to.
+///
+/// Returns `None` for anything that does not end in a plain pid number, so a
+/// hand-made `notes.old.x` is never mistaken for a staging directory.
+fn staging_pid(name: &str) -> Option<u32> {
+    let (_, tail) = name
+        .rsplit_once(".partial.")
+        .or_else(|| name.rsplit_once(".old."))?;
+    if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    tail.parse().ok()
+}
+
+/// Whether `pid` is this process or another one that is still running.
+#[cfg(target_os = "linux")]
+fn pid_is_alive(pid: u32) -> bool {
+    pid == std::process::id() || Path::new(&format!("/proc/{pid}")).exists()
+}
+
+/// Liveness is unknown off Linux, so every pid counts as alive and nothing is
+/// deleted on a guess.
+#[cfg(not(target_os = "linux"))]
+fn pid_is_alive(_pid: u32) -> bool {
+    true
+}
+
+/// Delete staging directories left behind by a download that is no longer running.
+///
+/// `download_preset` and `install_staged` name their scratch directories
+/// `<slug>.partial.<pid>` / `<slug>.old.<pid>`. A killed `inkwell` leaves those
+/// behind holding gigabytes, and discovery has to filter them out forever. Only
+/// entries whose pid is gone are removed: a staging directory with a live pid
+/// belongs to another picker that may be mid-download, so it is left alone.
+pub(crate) fn sweep_stale_staging_dirs(models_dir: &Path) {
+    let Ok(rd) = fs::read_dir(models_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_transient_name(name) {
+            continue;
+        }
+        let Some(pid) = staging_pid(name) else { continue };
+        if pid_is_alive(pid) {
+            continue;
+        }
+        let path = entry.path();
+        // Only a real directory is a staging dir: a user's *file* that happens
+        // to be named `x.partial.12` is not ours to delete.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_dir() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn safetensors_size(dir: &Path) -> u64 {
@@ -260,12 +320,43 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
     }
 }
 
-fn index_sha256(dir: &Path) -> String {
+/// File name of the safetensors weight index inside a model directory.
+const INDEX_FILE: &str = "model.safetensors.index.json";
+
+/// Read the shard index for `dir`, or `None` when it cannot be read.
+///
+/// A single read serves both the catalog hash and the shard check, so a
+/// multi-MB index is no longer read once per question.
+fn read_index(dir: &Path) -> Option<Vec<u8>> {
     // The index JSON is a few KiB, so a whole-file read beats streaming here.
-    match fs::read(dir.join("model.safetensors.index.json")) {
-        Ok(bytes) => sha256_hex(&bytes),
-        Err(_) => String::new(),
+    fs::read(dir.join(INDEX_FILE)).ok()
+}
+
+/// One directory as a local model, or `None` when it is not usable.
+///
+/// The transient-name test runs before any filesystem work: an abandoned
+/// download carries a complete-looking index, so checking whether it is usable
+/// would stat and parse every shard of a directory that is dropped anyway.
+fn local_model_from_entry(dir: &Path) -> Option<LocalModel> {
+    let name = dir
+        .file_name()
+        .map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned());
+    if is_transient_name(&name) || !is_exl3_dir(dir) {
+        return None;
     }
+    let index = read_index(dir)?;
+    if !index_is_usable(dir, &index) {
+        return None;
+    }
+    let sha = sha256_hex(&index);
+    let matched_preset = EXL3_PRESETS.iter().find(|pr| pr.index_sha256 == sha);
+    Some(LocalModel {
+        name,
+        size_bytes: safetensors_size(dir),
+        path: dir.to_path_buf(),
+        index_sha256: sha,
+        matched_preset,
+    })
 }
 
 /// Scan `models_dir()` for downloaded EXL3 model directories.
@@ -275,29 +366,10 @@ fn discover_local_exl3() -> Vec<LocalModel> {
     let Ok(rd) = fs::read_dir(&root) else {
         return Vec::new();
     };
-    let mut found = Vec::new();
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if is_usable_exl3(&p) {
-            let name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("model")
-                .to_owned();
-            if is_transient_name(&name) {
-                continue;
-            }
-            let sha = index_sha256(&p);
-            let matched_preset = EXL3_PRESETS.iter().find(|pr| pr.index_sha256 == sha);
-            found.push(LocalModel {
-                name,
-                size_bytes: safetensors_size(&p),
-                path: p,
-                index_sha256: sha,
-                matched_preset,
-            });
-        }
-    }
+    let mut found: Vec<LocalModel> = rd
+        .flatten()
+        .filter_map(|entry| local_model_from_entry(&entry.path()))
+        .collect();
     found.sort_by(|a, b| a.name.cmp(&b.name));
     found
 }
@@ -428,6 +500,7 @@ fn render_catalog(local: &[LocalModel], available: &[&HfPreset], vision: VisionT
 
 /// Print all local EXL3 models and not-yet-downloaded Hugging Face EXL3 presets.
 pub fn print_model_catalog() {
+    sweep_stale_staging_dirs(&models_dir());
     let local = discover_local_exl3();
     let available = missing_presets(&local);
     render_catalog(&local, &available, VisionTower::from_env());
@@ -487,7 +560,9 @@ fn install_staged(staging: &Path, dest: &Path) -> Result<PathBuf, String> {
 fn download_preset(preset: &HfPreset) -> Result<PathBuf, String> {
     let dest = models_dir().join(preset.slug);
     let staging = staging_dir(preset.slug);
-    // Leftovers from a killed run are never a working install: clear them.
+    // Leftovers from a killed run are never a working install: clear them, along
+    // with any other dead process's staging directories.
+    sweep_stale_staging_dirs(&models_dir());
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| format!("failed to create {}: {e}", staging.display()))?;
 
@@ -569,11 +644,9 @@ fn shard_names(index: &serde_json::Value, index_path: &Path) -> Result<Vec<Strin
 /// shards on disk must add up to at least that much: each safetensors shard
 /// carries a small JSON header, so a complete set is always larger than the
 /// payload, while a truncated download is smaller.
-fn bad_shards(dir: &Path) -> Result<Vec<String>, String> {
-    let index_path = dir.join("model.safetensors.index.json");
-    let raw = fs::read_to_string(&index_path)
-        .map_err(|e| format!("failed to read {}: {e}", index_path.display()))?;
-    let index: serde_json::Value = serde_json::from_str(&raw)
+fn bad_shards_from_str(dir: &Path, raw: &str) -> Result<Vec<String>, String> {
+    let index_path = dir.join(INDEX_FILE);
+    let index: serde_json::Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid {}: {e}", index_path.display()))?;
     let shards = shard_names(&index, &index_path)?;
     if shards.is_empty() {
@@ -612,7 +685,7 @@ fn bad_shards(dir: &Path) -> Result<Vec<String>, String> {
     Ok(problems)
 }
 
-/// Whether `dir` is an installed model the CLI can actually load.
+/// Whether an install with this index content is a directory the CLI can load.
 ///
 /// The index alone is not enough: a half-deleted or interrupted install keeps
 /// `model.safetensors.index.json` while losing weight shards, and offering such
@@ -620,8 +693,10 @@ fn bad_shards(dir: &Path) -> Result<Vec<String>, String> {
 /// the index names must all be present, non-empty, and add up to at least the
 /// declared `metadata.total_size`. An unreadable or invalid index counts as
 /// unusable rather than as an error: discovery must keep scanning.
-fn is_usable_exl3(dir: &Path) -> bool {
-    is_exl3_dir(dir) && bad_shards(dir).is_ok_and(|problems| problems.is_empty())
+fn index_is_usable(dir: &Path, index: &[u8]) -> bool {
+    std::str::from_utf8(index).is_ok_and(|raw| {
+        bad_shards_from_str(dir, raw).is_ok_and(|problems| problems.is_empty())
+    })
 }
 
 /// Check a downloaded snapshot against the preset's catalog hash, then check
@@ -629,7 +704,10 @@ fn is_usable_exl3(dir: &Path) -> bool {
 ///
 /// Never deletes anything: the caller owns the staging directory's lifetime.
 fn verify_download(preset: &HfPreset, dir: &Path) -> Result<(), String> {
-    let got = index_sha256(dir);
+    // One read feeds both checks: the catalog hash and the shard list come from
+    // the same bytes.
+    let bytes = read_index(dir);
+    let got = bytes.as_deref().map_or_else(String::new, sha256_hex);
     if got != preset.index_sha256 {
         let actual = if got.is_empty() {
             "missing model.safetensors.index.json".to_owned()
@@ -641,8 +719,14 @@ fn verify_download(preset: &HfPreset, dir: &Path) -> Result<(), String> {
             preset.repo_id, preset.slug, preset.index_sha256
         ));
     }
-
-    let bad = bad_shards(dir)?;
+    let Some(bytes) = bytes else {
+        // Unreachable: an empty hash never matches a preset, so this only fires
+        // when the file vanished between `read_index` and this line.
+        return Err(format!("downloaded {} lost {INDEX_FILE}", preset.slug));
+    };
+    let raw = std::str::from_utf8(&bytes)
+        .map_err(|e| format!("invalid {}: {e}", dir.join(INDEX_FILE).display()))?;
+    let bad = bad_shards_from_str(dir, raw)?;
     if let Some(first) = bad.first() {
         let rest = bad.len() - 1;
         return Err(format!(
@@ -667,9 +751,31 @@ pub struct ModelChoice {
     pub vision_enabled: bool,
 }
 
+/// Path for picker entry `choice`, downloading a curated preset when it names one.
+///
+/// The download is injected so the picker's failure handling is testable: a
+/// failed download must come back as `Err` for the caller to report and retry,
+/// never as a fatal exit out of the interactive session.
+fn choice_path(
+    choice: usize,
+    local: &[LocalModel],
+    available: &[&HfPreset],
+    download: impl FnOnce(&HfPreset) -> Result<PathBuf, String>,
+) -> Result<String, String> {
+    if (1..=local.len()).contains(&choice) {
+        return Ok(local[choice - 1].path.to_string_lossy().into_owned());
+    }
+    let preset = choice
+        .checked_sub(local.len() + 1)
+        .and_then(|index| available.get(index))
+        .ok_or_else(|| format!("selection {choice} is out of range"))?;
+    download(preset).map(|path| path.to_string_lossy().into_owned())
+}
+
 /// Interactive selector used when `inkwell serve` or `inkwell chat` is invoked without `<model>`.
 pub fn select_or_download_model() -> Result<ModelChoice, String> {
     let tty = io::stdout().is_terminal();
+    sweep_stale_staging_dirs(&models_dir());
     let local = discover_local_exl3();
     let available = missing_presets(&local);
     let mut vision = VisionTower::from_env();
@@ -751,11 +857,15 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
             }
         };
 
-        let path = if choice <= local.len() {
-            local[choice - 1].path.to_string_lossy().into_owned()
-        } else {
-            let preset = available[choice - local.len() - 1];
-            download_preset(preset)?.to_string_lossy().into_owned()
+        let path = match choice_path(choice, &local, &available, download_preset) {
+            Ok(path) => path,
+            Err(e) => {
+                // A failed download (offline, no `hf` CLI, a hash mismatch) is not
+                // a reason to drop the user out of the picker: report it and let
+                // them pick again or quit.
+                eprintln!("\ninkwell: {e}\n");
+                continue;
+            }
         };
 
         return Ok(ModelChoice {
@@ -769,6 +879,20 @@ pub fn select_or_download_model() -> Result<ModelChoice, String> {
 mod tests {
     use super::{sha256_file, sha256_hex};
     use crate::test_support::TempDir;
+
+    /// `is_exl3_dir` plus the shard check, reading the index exactly the way
+    /// discovery does: one read, then the byte-level predicate.
+    fn is_usable_exl3(dir: &std::path::Path) -> bool {
+        super::is_exl3_dir(dir)
+            && super::read_index(dir).is_some_and(|index| super::index_is_usable(dir, &index))
+    }
+
+    /// [`super::bad_shards_from_str`] for a model directory on disk.
+    fn bad_shards(dir: &std::path::Path) -> Result<Vec<String>, String> {
+        let raw = std::fs::read_to_string(dir.join(super::INDEX_FILE))
+            .map_err(|e| format!("failed to read the index: {e}"))?;
+        super::bad_shards_from_str(dir, &raw)
+    }
 
     /// NIST FIPS 180-4 example vectors plus the padding boundaries that a
     /// hand-rolled SHA-256 gets wrong.
@@ -833,6 +957,156 @@ mod tests {
         assert!(!super::is_transient_name("inkling-2-mini-exl3-2.26bpw"));
         assert!(!super::is_transient_name("partial-notes"));
         assert!(!super::is_transient_name("old"));
+    }
+
+    #[test]
+    fn picker_choice_path_reports_a_failed_download_instead_of_exiting() {
+        let dir = TempDir::new("choice");
+        let local = super::LocalModel {
+            name: "local-model".to_owned(),
+            path: dir.join("local-model"),
+            size_bytes: 1,
+            index_sha256: String::new(),
+            matched_preset: None,
+        };
+
+        // Entry 1 is the local model, so nothing is downloaded.
+        let chosen = super::choice_path(1, std::slice::from_ref(&local), &[], |_| {
+            panic!("a local entry must never download")
+        })
+        .expect("local choice");
+        assert_eq!(chosen, dir.join("local-model").to_string_lossy().into_owned());
+
+        // Entry 2 is a preset whose download fails: the error is returned so the
+        // picker prints it and asks again instead of aborting the whole CLI.
+        let preset = super::EXL3_PRESETS[0];
+        let available = [&preset];
+        let err = super::choice_path(2, std::slice::from_ref(&local), &available, |p| {
+            Err(format!("network is down for {}", p.repo_id))
+        })
+        .expect_err("a failed download must surface as an error");
+        assert!(err.contains("network is down"), "got: {err}");
+
+        // A download that succeeds resolves to the freshly installed path. With
+        // nothing installed, entry 1 is the first available preset.
+        let installed = dir.join(preset.slug);
+        let chosen = super::choice_path(1, &[], &available, |_| Ok(installed.clone()))
+            .expect("successful download");
+        assert_eq!(chosen, installed.to_string_lossy().into_owned());
+
+        // A choice the catalog does not have is an error, not a panic.
+        for choice in [0usize, 2, 99] {
+            let err = super::choice_path(choice, &[], &available, |_| {
+                panic!("an out-of-range choice must not download")
+            })
+            .expect_err("out-of-range choice");
+            assert!(err.contains("out of range"), "got: {err}");
+        }
+    }
+
+    #[test]
+    fn staging_pid_reads_the_pid_and_ignores_other_names() {
+        assert_eq!(super::staging_pid("m.partial.42"), Some(42));
+        assert_eq!(super::staging_pid("m.old.42"), Some(42));
+        assert_eq!(super::staging_pid("m.partial.0"), Some(0));
+        // A name without a numeric tail is not a staging dir, so it is never swept.
+        for name in ["m.partial.", "m.old.", "m.partial.x", "m.old.12x", "plain", "m-old-1"] {
+            assert_eq!(super::staging_pid(name), None, "{name}");
+        }
+    }
+
+    /// A pid that is certainly not running, for the sweep test.
+    #[cfg(target_os = "linux")]
+    fn dead_pid() -> u32 {
+        (2..=1_000_000u32)
+            .find(|pid| *pid != std::process::id() && !std::path::Path::new(&format!("/proc/{pid}")).exists())
+            .expect("/proc always has unused pids")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sweep_removes_only_staging_dirs_whose_process_is_gone() {
+        let dir = TempDir::new("sweep");
+        let live_pid = std::process::id();
+        let dead = dead_pid();
+        let dead_partial = dir.join(format!("model.partial.{dead}"));
+        let dead_old = dir.join(format!("model.old.{dead}"));
+        let ours_partial = dir.join(format!("model.partial.{live_pid}"));
+        let ours_old = dir.join(format!("model.old.{live_pid}"));
+        let installed = dir.join("inkling-2-mini-exl3-2.26bpw");
+        // A plain file that merely looks like a staging dir must survive too.
+        let lookalike = dir.join(format!("notes.partial.{dead}"));
+        for path in [
+            &dead_partial,
+            &dead_old,
+            &ours_partial,
+            &ours_old,
+            &installed,
+        ] {
+            std::fs::create_dir_all(path).expect("create dir");
+            std::fs::write(path.join("payload.bin"), b"bytes").expect("write payload");
+        }
+        std::fs::write(&lookalike, b"not a directory").expect("write lookalike file");
+
+        super::sweep_stale_staging_dirs(&dir);
+
+        assert!(
+            !dead_partial.exists(),
+            "an abandoned .partial dir from a dead pid must be swept"
+        );
+        assert!(
+            !dead_old.exists(),
+            "an abandoned .old dir from a dead pid must be swept"
+        );
+        assert!(
+            ours_partial.is_dir(),
+            "another live staging dir must never be swept"
+        );
+        assert!(ours_old.is_dir(), "our own .old backup must never be swept");
+        assert!(installed.is_dir(), "installed models are not staging dirs");
+        assert!(
+            lookalike.is_file(),
+            "a file named like a staging dir is not a staging dir"
+        );
+
+        // A missing model root is a no-op, not a panic.
+        super::sweep_stale_staging_dirs(&dir.join("missing"));
+    }
+
+    #[test]
+    fn catalog_discovery_skips_transient_and_unusable_directories() {
+        let root = TempDir::new("discover");
+        let index = br#"{"weight_map":{"a":"model-00001-of-00001.safetensors"}}"#;
+        let staging = root.join(format!("model.partial.{}", std::process::id()));
+        let ready = root.join("model");
+        for dir in [&staging, &ready] {
+            std::fs::create_dir_all(dir).expect("create dir");
+            std::fs::write(dir.join("model.safetensors.index.json"), index).expect("write index");
+            std::fs::write(dir.join("model-00001-of-00001.safetensors"), b"weights")
+                .expect("write shard");
+        }
+        assert!(
+            super::local_model_from_entry(&ready).is_some(),
+            "a complete install is a model"
+        );
+        assert!(
+            super::local_model_from_entry(&staging).is_none(),
+            "a complete-looking staging dir is still not a model"
+        );
+        std::fs::remove_dir_all(&staging).expect("remove staging dir");
+
+        // A corrupt index is a discovery miss, not a crash.
+        let broken = root.join("broken");
+        std::fs::create_dir_all(&broken).expect("create broken dir");
+        std::fs::write(broken.join("model.safetensors.index.json"), b"{not json").expect("index");
+        assert!(super::local_model_from_entry(&broken).is_none());
+
+        // A directory without the index is not an EXL3 install at all.
+        let stray = root.join("stray");
+        std::fs::create_dir_all(&stray).expect("create stray dir");
+        std::fs::write(stray.join("model-00001-of-00001.safetensors"), b"weights")
+            .expect("write shard");
+        assert!(super::local_model_from_entry(&stray).is_none());
     }
 
     #[test]
@@ -921,7 +1195,7 @@ mod tests {
     fn bad_shards_reports_a_missing_weight_map() {
         let index = br#"{"metadata":{}}"#;
         let dir = snapshot_dir("noweightmap", index, &[]);
-        let err = super::bad_shards(&dir).expect_err("no weight_map must be an error");
+        let err = bad_shards(&dir).expect_err("no weight_map must be an error");
         assert!(err.contains("no weight_map"), "unexpected: {err}");
     }
 
@@ -937,7 +1211,7 @@ mod tests {
             index,
             &[("model-00001-of-00001.safetensors", b"short")],
         );
-        let problems = super::bad_shards(&short).expect("the index parses");
+        let problems = bad_shards(&short).expect("the index parses");
         assert_eq!(problems.len(), 1, "got: {problems:?}");
         assert!(
             problems[0].contains("truncated download"),
@@ -962,7 +1236,7 @@ mod tests {
             &[("model-00001-of-00001.safetensors", payload.as_slice())],
         );
         assert!(
-            super::bad_shards(&complete)
+            bad_shards(&complete)
                 .expect("the index parses")
                 .is_empty(),
             "a complete shard set must pass"
@@ -973,7 +1247,7 @@ mod tests {
         let no_total = br#"{"weight_map":{"a":"model-00001-of-00001.safetensors"}}"#;
         let dir = snapshot_dir("no-total", no_total, &[("model-00001-of-00001.safetensors", b"x")]);
         assert_eq!(
-            super::bad_shards(&dir).expect("the index parses"),
+            bad_shards(&dir).expect("the index parses"),
             Vec::<String>::new()
         );
     }
@@ -989,7 +1263,7 @@ mod tests {
             &[(shard1, b"weights"), (shard2, b"more weights")],
         );
         assert!(
-            super::is_usable_exl3(&dir),
+            is_usable_exl3(&dir),
             "index plus every named shard is a usable model"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1002,7 +1276,7 @@ mod tests {
             "the index is still there, so this is the case being guarded"
         );
         assert!(
-            !super::is_usable_exl3(&dir),
+            !is_usable_exl3(&dir),
             "a missing shard must not be offered as a model"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1010,7 +1284,7 @@ mod tests {
         // A truncated shard (zero bytes) is just as unusable.
         let dir = snapshot_dir("empty-shard", index, &[(shard1, b"weights"), (shard2, b"")]);
         assert!(
-            !super::is_usable_exl3(&dir),
+            !is_usable_exl3(&dir),
             "an empty shard must not be offered as a model"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1018,7 +1292,7 @@ mod tests {
         // An index with no weight entries describes no weights at all.
         let dir = snapshot_dir("no-shards", br#"{"weight_map":{}}"#, &[]);
         assert!(
-            !super::is_usable_exl3(&dir),
+            !is_usable_exl3(&dir),
             "an index that names no shard must not be offered as a model"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1026,7 +1300,7 @@ mod tests {
         // An unreadable index is a discovery miss, not a crash.
         let dir = snapshot_dir("bad-index", b"{not json", &[(shard1, b"weights")]);
         assert!(
-            !super::is_usable_exl3(&dir),
+            !is_usable_exl3(&dir),
             "an invalid index must not be offered as a model"
         );
         let _ = std::fs::remove_dir_all(&dir);
