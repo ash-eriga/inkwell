@@ -4,6 +4,7 @@
 
 use inkwell_core::InklingConfig;
 use inkwell_gguf::{GgufFile, TensorInfo};
+use std::fmt::Write as _;
 use thiserror::Error;
 
 /// Errors resolving the model's tensor table.
@@ -52,6 +53,26 @@ const STD_ATTN_TENSORS: &[&str] = &["attn_norm.weight", "attn_res_query.weight"]
 /// checkpoint; 20-23 carry unscaled expert weights). They are optional, so
 /// the resolver keys off the file's tensor table, not a layer index.
 const EXPERT_SCALE_TENSORS: &[&str] = &["ffn_gate_up_exps.scale", "ffn_down_exps.scale"];
+
+/// Short names of the `MoE` expert matrices and their scales — the
+/// RAM-resident set the pager streams.
+///
+/// Matched by exact short name rather than by substring: a tensor that merely
+/// mentions `exps.` in its name (a router bias, a debug statistic) is not
+/// expert bytes.
+const EXPERT_TENSORS: &[&str] = &[
+    "ffn_gate_up_exps.weight",
+    "ffn_down_exps.weight",
+    "ffn_gate_up_exps.scale",
+    "ffn_down_exps.scale",
+];
+
+/// Whether `short` (a tensor's name without its `blk.N.` prefix) is an expert
+/// matrix or expert scale.
+fn is_expert_tensor(short: &str) -> bool {
+    EXPERT_TENSORS.contains(&short)
+}
+
 
 /// Conv-gated attention tensors on the conv layers
 /// ([`InklingConfig::is_conv_layer`]: `l % 6 == 5` on the shipped checkpoint).
@@ -123,9 +144,15 @@ pub struct ModelWeights<'a> {
     total_bytes: u64,
 }
 
-/// Full GGUF name of a per-layer tensor (`blk.N.short`).
-fn tensor_name(layer: u32, short: &str) -> String {
-    format!("blk.{layer}.{short}")
+/// Write `blk.{layer}.{short}` into `buf` and hand it back as a `&str`.
+///
+/// A load resolves ~40 names per layer, so the full GGUF name is formatted
+/// into one scratch buffer that every lookup borrows, instead of allocating a
+/// fresh `String` per tensor.
+fn layer_name<'b>(buf: &'b mut String, layer: u32, short: &str) -> &'b str {
+    buf.clear();
+    write!(buf, "blk.{layer}.{short}").expect("writing into a String cannot fail");
+    buf.as_str()
 }
 
 impl<'a> ModelWeights<'a> {
@@ -156,13 +183,24 @@ impl<'a> ModelWeights<'a> {
             .saturating_add(global.output_res_query.nbytes);
         let mut expert_bytes = 0u64;
         let mut layers = Vec::with_capacity(cfg.n_layer as usize);
+        // One scratch name buffer for every lookup in the whole load.
+        let mut buf = String::with_capacity(48);
         for l in 0..cfg.n_layer {
-            let mut names: Vec<&'static str> = LAYER_TENSORS.to_vec();
-            // Expert scales are optional per layer: take the ones the file
-            // actually carries. A hardcoded range (the shipped checkpoint's
-            // `l < 20`) breaks any checkpoint with another layer count.
+            let mut names: Vec<&'static str> = Vec::with_capacity(
+                LAYER_TENSORS.len() + EXPERT_SCALE_TENSORS.len() + CONV_ATTN_TENSORS.len()
+                    + LOOP_TENSORS.len()
+                    + STD_ATTN_TENSORS.len(),
+            );
+            names.extend_from_slice(LAYER_TENSORS);
+            // Expert scales are optional per layer: probe the tensor table
+            // once and keep the resolved view, so a scaled layer pays one
+            // lookup instead of a probe plus a lookup. A hardcoded range (the
+            // shipped checkpoint's `l < 20`) breaks any other layer count.
+            let mut scales: Vec<(&'static str, &'a TensorInfo)> =
+                Vec::with_capacity(EXPERT_SCALE_TENSORS.len());
             for &short in EXPERT_SCALE_TENSORS {
-                if g.tensors.contains_key(&tensor_name(l, short)) {
+                if let Some(t) = g.tensors.get(layer_name(&mut buf, l, short)) {
+                    scales.push((short, t));
                     names.push(short);
                 }
             }
@@ -173,21 +211,24 @@ impl<'a> ModelWeights<'a> {
             // - loop layers [loop_start, loop_end): + 13 loop_* controller
             //   tensors
             if cfg.is_conv_layer(l) {
-                names.extend(CONV_ATTN_TENSORS);
+                names.extend_from_slice(CONV_ATTN_TENSORS);
             } else {
-                names.extend(STD_ATTN_TENSORS.iter().take(if l == 0 { 1 } else { 2 }));
+                let take = if l == 0 { 1 } else { 2 };
+                names.extend_from_slice(&STD_ATTN_TENSORS[..take]);
             }
             if l >= cfg.loop_start && l < cfg.loop_end {
-                names.extend(LOOP_TENSORS);
+                names.extend_from_slice(LOOP_TENSORS);
             }
             let mut tensors = Vec::with_capacity(names.len());
             for &short in &names {
-                tensors.push(find(&tensor_name(l, short))?);
-            }
-            for t in &tensors {
-                total_bytes = total_bytes.saturating_add(t.nbytes);
-                if t.name.contains("exps.") {
-                    expert_bytes = expert_bytes.saturating_add(t.nbytes);
+                let tensor = match scales.iter().find(|(s, _)| *s == short) {
+                    Some(&(_, t)) => t,
+                    None => find(layer_name(&mut buf, l, short))?,
+                };
+                tensors.push(tensor);
+                total_bytes = total_bytes.saturating_add(tensor.nbytes);
+                if is_expert_tensor(short) {
+                    expert_bytes = expert_bytes.saturating_add(tensor.nbytes);
                 }
             }
             layers.push(LayerWeights { tensors, names });
@@ -539,6 +580,39 @@ mod tests {
         // the router bias is not an expert matrix
         assert!(layer_names.iter().any(|n| n.ends_with("exp_probs_b.bias")));
         assert!(mw.expert_bytes() < mw.total_bytes());
+    }
+
+    #[test]
+    fn expert_bytes_ignore_tensors_that_only_mention_exps() {
+        // Classification is by exact short name, not `contains("exps.")`.
+        for lookalike in [
+            "ffn_gate_up_exps.weight.bak",
+            "router_exps.weight",
+            "exp_probs_b.bias",
+            "ffn_down_exps",
+        ] {
+            assert!(!is_expert_tensor(lookalike), "{lookalike} is not expert bytes");
+        }
+        for expert in EXPERT_TENSORS {
+            assert!(is_expert_tensor(expert), "{expert} is expert bytes");
+        }
+        // A checkpoint that carries a lookalike tensor (the resolver never
+        // resolves it) must not move `expert_bytes`.
+        let cfg = cfg_with(8, 2, 5, 4);
+        let mut names = layout(&cfg);
+        names.push("blk.0.router_exps.dump".to_owned());
+        let mw = resolve(&cfg, &names);
+        let resolved_exps = mw
+            .layers
+            .iter()
+            .flat_map(|l| l.names.iter())
+            .filter(|s| is_expert_tensor(s))
+            .count() as u64;
+        assert_eq!(resolved_exps, 8 * 4, "two matrices + two scales per layer");
+        assert_eq!(mw.expert_bytes(), 4 * resolved_exps);
+        // A substring match would have counted the lookalike.
+        let substring = names.iter().filter(|n| n.contains("exps.")).count() as u64;
+        assert_eq!(substring, resolved_exps + 1);
     }
 
     /// The checkpoint layout for `cfg`, with expert scales placed by `scaled`

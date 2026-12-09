@@ -120,7 +120,6 @@ dependencies = [
  "inkwell-cuda",
  "inkwell-ggml",
  "inkwell-gguf",
- "inkwell-kv",
  "inkwell-sampler",
  "inkwell-st",
 ]
@@ -134,7 +133,6 @@ name = "inkwell-spec"
 version = "0.1.2"
 dependencies = [
  "inkwell-core",
- "inkwell-kv",
 ]
 
 [[package]]

@@ -123,8 +123,10 @@ pub struct Visit {
 fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     let conv = cfg.is_conv_layer(layer);
     let in_loop = layer >= cfg.loop_start && layer < cfg.loop_end;
-    // channels of one K or V tensor: `n_head_kv * head_dim`
-    let kv_dim = cfg.n_head_kv * cfg.head_dim;
+    // channels of one K or V tensor: `n_head_kv * head_dim`. Saturating so a
+    // forged `InklingConfig` (this builder does not validate) cannot panic on
+    // overflow; the offsets below only feed kernel channel indices.
+    let kv_dim = cfg.n_head_kv.saturating_mul(cfg.head_dim);
     let mut ops = Vec::with_capacity(40);
 
     // 1. depth mix for attention inputs (all layers except blk.0)
@@ -187,7 +189,7 @@ fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     ops.push(Op::ShortConv {
         w: W("attn_post_conv"),
         dynamic: None,
-        offset: 2 * kv_dim,
+        offset: 2u32.saturating_mul(kv_dim),
     });
 
     // 7. residual/block-stack split
@@ -210,7 +212,7 @@ fn layer_ops(cfg: &InklingConfig, layer: u32, pass: u32) -> Vec<Op> {
     ops.push(Op::ShortConv {
         w: W("ffn_post_conv"),
         dynamic: None,
-        offset: 2 * kv_dim + cfg.n_embd,
+        offset: 2u32.saturating_mul(kv_dim).saturating_add(cfg.n_embd),
     });
     ops.push(Op::Residual);
 
@@ -421,5 +423,29 @@ mod tests {
         cfg.attn_res_block_size = 0;
         let s = build_schedule(&cfg);
         assert!(s.visits.iter().all(|v| !is_conv(&v.ops)));
+    }
+
+    #[test]
+    fn unvalidated_config_overflow_saturates_instead_of_panicking() {
+        let mut cfg = InklingConfig::rexl3();
+        cfg.n_head_kv = u32::MAX;
+        cfg.n_embd = u32::MAX;
+        // A debug build panics on `*` overflow, so this also checks the
+        // saturating arithmetic the builder needs for unvalidated configs.
+        let s = build_schedule(&cfg);
+        assert_eq!(s.visits.len(), cfg.n_visits() as usize);
+        let mut offsets: Vec<u32> = s
+            .visits
+            .iter()
+            .flat_map(|v| v.ops.iter())
+            .filter_map(|op| match op {
+                Op::ShortConv { offset, .. } => Some(*offset),
+                _ => None,
+            })
+            .collect();
+        offsets.sort_unstable();
+        offsets.dedup();
+        // K taps at 0; the V (`kv_dim`) and both post-conv offsets saturate.
+        assert_eq!(offsets, vec![0, u32::MAX]);
     }
 }

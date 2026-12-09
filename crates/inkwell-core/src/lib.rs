@@ -154,6 +154,21 @@ const MAX_LOOP_PASSES: u32 = 64;
 /// passes needs 48; a 128-layer model with 8 passes needs 1080).
 const MAX_VISITS: u32 = 1024;
 
+/// Largest `log_scale_alpha` the kernels accept.
+///
+/// The full-attention layers multiply Q and R by
+/// `alpha * ln(ctx_train / log_scale_floor)`. `ln` of any `u32` ratio is at
+/// most `ln(u32::MAX)`, about 22.2, so bounding `alpha` to ±1 keeps that
+/// product inside `f32` — an alpha like `1e30` would make it `inf`.
+const MAX_LOG_SCALE_ALPHA: f32 = 1.0;
+
+/// Longest shortconv tap cache a checkpoint may declare.
+///
+/// The kernel keeps `sconv_l_cache` taps per channel in registers/state; the
+/// shipped checkpoint uses 4. Bounded like [`MAX_LOOP_PASSES`] so a forged
+/// header cannot size a multi-gigabyte state buffer.
+const MAX_SCONV_L_CACHE: u32 = 64;
+
 impl InklingConfig {
     /// Read `inkling2_loop` config from GGUF metadata.
     ///
@@ -252,6 +267,14 @@ impl InklingConfig {
                 self.n_loop
             )));
         }
+        // The shortconv state is `sconv_l_cache` taps wide per channel, so an
+        // unbounded value sizes a multi-GB state buffer downstream.
+        if self.sconv_l_cache > MAX_SCONV_L_CACHE {
+            return Err(ConfigError::Invalid(format!(
+                "sconv_l_cache {} exceeds {MAX_SCONV_L_CACHE} taps",
+                self.sconv_l_cache
+            )));
+        }
         // A NaN/inf scale or clip would propagate into every kernel that
         // multiplies by it.
         for (name, v) in [
@@ -268,6 +291,15 @@ impl InklingConfig {
                     "{name} must be finite, got {v}"
                 )));
             }
+        }
+        // `alpha * ln(ctx_train / log_scale_floor)` is the log-position scale
+        // the full-attention kernels apply to Q and R; a huge alpha overflows
+        // it to `inf` for a long context even though each input is finite.
+        if self.log_scale_alpha.abs() > MAX_LOG_SCALE_ALPHA {
+            return Err(ConfigError::Invalid(format!(
+                "log_scale_alpha {} exceeds {MAX_LOG_SCALE_ALPHA} in magnitude",
+                self.log_scale_alpha
+            )));
         }
         if !(self.rms_eps.is_finite() && self.rms_eps > 0.0) {
             return Err(ConfigError::Invalid(format!(
@@ -885,6 +917,34 @@ mod tests {
                 assert!(err.to_string().contains("must be finite"), "{key}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn huge_log_scale_alpha_is_rejected() {
+        let err = invalid("inkling2_loop.attention.log_scale_alpha", TestMeta::F32(1e30));
+        assert!(err.to_string().contains("log_scale_alpha"), "{err}");
+        let mut cfg = InklingConfig::rexl3();
+        cfg.log_scale_alpha = 1e30;
+        assert!(cfg.validate().is_err());
+        // The bound is exactly ±1: the shipped 0.1 and the fixture's 1.0 pass,
+        // one step past the bound does not.
+        cfg.log_scale_alpha = MAX_LOG_SCALE_ALPHA;
+        cfg.validate().expect("alpha at the bound is legal");
+        cfg.log_scale_alpha = -MAX_LOG_SCALE_ALPHA;
+        cfg.validate().expect("negative alpha at the bound is legal");
+        cfg.log_scale_alpha = f32::from_bits(MAX_LOG_SCALE_ALPHA.to_bits() + 1);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn huge_sconv_l_cache_is_rejected() {
+        let err = invalid("inkling2_loop.shortconv.l_cache", TestMeta::U32(1_000_000));
+        assert!(err.to_string().contains("sconv_l_cache"), "{err}");
+        let mut cfg = InklingConfig::rexl3();
+        cfg.sconv_l_cache = MAX_SCONV_L_CACHE;
+        cfg.validate().expect("the tap cap itself is allowed");
+        cfg.sconv_l_cache = MAX_SCONV_L_CACHE + 1;
+        assert!(cfg.validate().unwrap_err().to_string().contains("sconv_l_cache"));
     }
 
     #[test]

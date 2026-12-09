@@ -35,62 +35,95 @@ fn tok_at(context: &[u32], drafted: &[u32], idx: usize) -> u32 {
     if idx < context.len() { context[idx] } else { drafted[idx - context.len()] }
 }
 
-/// Nearest (highest) index of `target` in `s`, scanning from the end.
+/// Lanes compared per step by [`RevMatches`].
+const LANES: usize = 32;
+
+/// Reverse iterator over the indices of `target` in `s[..end]`, newest first.
 ///
-/// Sixteen lanes are compared per step and collapsed into a bitmask; only a
-/// nonzero mask pays for a `leading_zeros` to pick the winner. A plain
-/// `rposition` walks one element at a time and is ~3.5x slower on a multi-KB
-/// context, which is the dominant cost of a failing lookup.
-#[inline]
-fn rfind(s: &[u32], target: u32) -> Option<usize> {
-    const LANES: usize = 16;
-    let mut end = s.len();
-    // Short head (the newest tokens) first, so nearest-first order still holds.
-    let head = end % LANES;
-    if head != 0 {
-        if let Some(j) = s[end - head..end].iter().rposition(|&t| t == target) {
-            return Some(end - head + j);
-        }
-        end -= head;
-    }
-    while end > 0 {
-        end -= LANES;
-        let mut mask = 0u64;
-        for (j, &t) in s[end..end + LANES].iter().enumerate() {
-            mask |= u64::from(t == target) << j;
-        }
-        if mask != 0 {
-            return Some(end + (u64::BITS - 1 - mask.leading_zeros()) as usize);
-        }
-    }
-    None
+/// [`LANES`] tokens are compared per step and the result collapsed into a
+/// bitmask, and the unconsumed bits are kept between calls, so enumerating
+/// *every* occurrence of a token costs one pass over `s` however many there
+/// are. Restarting a nearest-occurrence scan per candidate is what makes a
+/// lookup on a dense-but-never-matching context quadratic.
+#[derive(Debug)]
+struct RevMatches<'a> {
+    s: &'a [u32],
+    target: u32,
+    /// exclusive end of the region not yet loaded into `mask`
+    end: usize,
+    /// index of the lowest lane covered by `mask`
+    base: usize,
+    /// matching lanes of the current block, bit `j` == `base + j`
+    mask: u64,
 }
 
-/// Nearest index `i < end` in the virtual token stream `context ++ drafted`
-/// whose token equals `target`.
-///
-/// The `<= k` drafted tokens are checked first (they are the newest, hence
-/// nearest), then the context. Keeping the two halves apart means the hot
-/// context scan has no per-element `idx < context.len()` branch.
-#[inline]
-fn find_last(context: &[u32], drafted: &[u32], end: usize, target: u32) -> Option<usize> {
-    let boundary = context.len();
-    let drafted_end = end.saturating_sub(boundary).min(drafted.len());
-    if drafted_end > 0 {
-        if let Some(d) = drafted[..drafted_end].iter().rposition(|&t| t == target) {
-            return Some(boundary + d);
+impl<'a> RevMatches<'a> {
+    #[inline]
+    fn new(s: &'a [u32], target: u32, end: usize) -> Self {
+        let end = end.min(s.len());
+        let mut it = Self { s, target, end, base: 0, mask: 0 };
+        // The newest `end % LANES` tokens form a short head; scanning them
+        // first keeps nearest-first order and leaves every later block aligned
+        // to a fixed `LANES` length the compiler can compare in vectors.
+        let head = end % LANES;
+        if head != 0 {
+            it.base = end - head;
+            it.end = it.base;
+            let mut mask = 0u64;
+            for (lane, &t) in s[it.base..end].iter().enumerate() {
+                mask |= u64::from(t == target) << lane;
+            }
+            it.mask = mask;
+        }
+        it
+    }
+
+    /// Load the next aligned block into `mask`; `false` when it is exhausted.
+    #[inline]
+    fn refill(&mut self) -> bool {
+        if self.end == 0 {
+            return false;
+        }
+        self.end -= LANES;
+        self.base = self.end;
+        let block: &[u32; LANES] = self.s[self.base..self.base + LANES]
+            .try_into()
+            .expect("LANES tokens are in range");
+        let mut mask = 0u64;
+        for (lane, &t) in block.iter().enumerate() {
+            mask |= u64::from(t == self.target) << lane;
+        }
+        self.mask = mask;
+        true
+    }
+}
+
+impl Iterator for RevMatches<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            if self.mask != 0 {
+                let lane = (u64::BITS - 1 - self.mask.leading_zeros()) as usize;
+                self.mask &= !(1u64 << lane);
+                return Some(self.base + lane);
+            }
+            if !self.refill() {
+                return None;
+            }
         }
     }
-    rfind(&context[..end.min(boundary)], target)
 }
 
 /// Whether the `plen`-token gram starting at `a` equals the one at `b`.
 #[inline]
 fn gram_matches(context: &[u32], drafted: &[u32], a: usize, b: usize, plen: usize) -> bool {
-    // Fast path: both grams live fully in `context`, so the compiler can
-    // lower the comparison to a vectorized bulk compare.
+    // Token-by-token: prompt lookup uses grams of 1..=8 tokens, where the
+    // explicit compares beat the `memcmp` call a slice comparison compiles
+    // to, and every candidate pays this cost.
     if a + plen <= context.len() && b + plen <= context.len() {
-        return context[a..a + plen] == context[b..b + plen];
+        return (0..plen).all(|j| context[a + j] == context[b + j]);
     }
     (0..plen).all(|j| tok_at(context, drafted, a + j) == tok_at(context, drafted, b + j))
 }
@@ -106,31 +139,50 @@ impl Draft for NgramDraft {
             return Vec::new();
         }
         let plen = n - 1;
-        let mut out: Vec<u32> = Vec::with_capacity(k.min(context.len().saturating_sub(plen)));
+        let boundary = context.len();
+        let mut out: Vec<u32> = Vec::with_capacity(k.min(boundary.saturating_sub(plen)));
         while out.len() < k {
-            let total = context.len() + out.len();
+            let total = boundary + out.len();
             if total < plen + 1 {
                 break;
             }
             let tail_start = total - plen;
-            // Search backwards: the first hit is the most recent
-            // (nearest-match) occurrence, which is what prompt lookup wants.
-            // Filter on the gram's first token first (a cheap scalar
-            // compare) so the `plen`-wide compare only runs on candidates.
-            // The draft needs no separate path: it is just the newest slice
-            // of `context ++ out`.
-            let first = tok_at(context, &out, tail_start);
-            let mut end = tail_start;
+            // The nearest earlier occurrence wins, so candidates are examined
+            // newest first. They are filtered on the *last* token of the
+            // pattern rather than the first: a pattern's first token is often
+            // one of the most frequent tokens in the context (whitespace, a
+            // recurring filler), which made a first-token filter walk every
+            // candidate only to fail on a later token. Any token of the gram
+            // is a valid filter, so no match is lost.
+            let anchor = plen - 1;
+            let token = tok_at(context, &out, tail_start + anchor);
             let mut next = None;
-            while end > 0 {
-                let Some(i) = find_last(context, &out, end, first) else {
-                    break;
-                };
+            // Drafted candidates first: at most `k` of them.
+            let draft_end = out.len().saturating_sub(plen - anchor);
+            for d in RevMatches::new(&out, token, draft_end) {
+                if boundary + d < anchor {
+                    break; // `i = boundary + d - anchor` would underflow
+                }
+                let i = boundary + d - anchor;
                 if gram_matches(context, &out, i, tail_start, plen) {
                     next = Some(tok_at(context, &out, i + plen));
                     break;
                 }
-                end = i;
+            }
+            // Context candidates: one reverse sweep that keeps its position
+            // across candidates, so a token that occurs at every other index
+            // costs one pass instead of one rescan per candidate.
+            if next.is_none() {
+                for p in RevMatches::new(context, token, tail_start + anchor) {
+                    if p < anchor {
+                        break;
+                    }
+                    let i = p - anchor;
+                    if gram_matches(context, &out, i, tail_start, plen) {
+                        next = Some(tok_at(context, &out, i + plen));
+                        break;
+                    }
+                }
             }
             match next {
                 Some(t) => out.push(t),
@@ -198,34 +250,63 @@ mod tests {
     }
 
     #[test]
-    fn rfind_agrees_with_rposition() {
-        for len in 0..40usize {
+    fn rev_matches_agrees_with_rposition() {
+        for len in 0..80usize {
             let mut s = vec![100u32; len];
-            // every planted position, so the chunked head and the aligned
-            // blocks are both exercised at every alignment
+            // every planted position, at every alignment of the 32-lane blocks
             for at in 0..len {
                 s.fill(100);
                 s[at] = 7;
-                assert_eq!(rfind(&s, 7), Some(at), "len={len} at={at}");
-                assert_eq!(rfind(&s, 7), s.iter().rposition(|&t| t == 7));
+                assert_eq!(
+                    RevMatches::new(&s, 7, len).next(),
+                    Some(at),
+                    "len={len} at={at}"
+                );
+                assert_eq!(RevMatches::new(&s, 7, len).collect::<Vec<_>>(), vec![at]);
+            }
+            // many hits per block: enumeration must be newest-first and exact
+            s.fill(100);
+            for at in (0..len).step_by(3) {
+                s[at] = 7;
+            }
+            let want: Vec<usize> = (0..len).rev().filter(|&i| s[i] == 7).collect();
+            assert_eq!(RevMatches::new(&s, 7, len).collect::<Vec<_>>(), want, "len={len}");
+            assert_eq!(
+                RevMatches::new(&s, 7, len).next(),
+                s.iter().rposition(|&t| t == 7),
+                "len={len}"
+            );
+            // `end` keeps the scan inside the prefix
+            for end in [0usize, 1.min(len), len / 2, len] {
+                let want: Vec<usize> = (0..end).rev().filter(|&i| s[i] == 7).collect();
+                assert_eq!(RevMatches::new(&s, 7, end).collect::<Vec<_>>(), want, "len={len}");
             }
             s.fill(100);
-            assert_eq!(rfind(&s, 7), None, "len={len} miss");
+            assert_eq!(RevMatches::new(&s, 7, len).next(), None, "len={len} miss");
         }
     }
 
     #[test]
-    fn find_last_prefers_the_nearest_draft_hit() {
-        // context ends at index 5; the draft holds 0 at 6 and 7.
-        let context = [1, 0, 0, 0, 0];
-        let drafted = [9, 0, 0];
-        assert_eq!(find_last(&context, &drafted, 8, 0), Some(7));
-        // `end` cuts the newest draft token off: the previous hit wins.
-        assert_eq!(find_last(&context, &drafted, 7, 0), Some(6));
-        // `end` at the boundary leaves only context candidates.
-        assert_eq!(find_last(&context, &drafted, 5, 0), Some(4));
-        assert_eq!(find_last(&context, &drafted, 8, 9), Some(5));
-        assert_eq!(find_last(&context, &drafted, 8, 42), None);
+    fn nearest_draft_hit_wins_over_an_earlier_context_hit() {
+        // From step 2 on the nearest occurrence of the tail token is a drafted
+        // one, which is newer than any occurrence in the context.
+        let mut d = NgramDraft::new(2);
+        assert_eq!(d.propose(&[1, 2, 1], 6), vec![2, 1, 2, 1, 2, 1]);
+    }
+
+    #[test]
+    fn adversarial_dense_first_token_returns_empty() {
+        // The tail's first token (`0`) occurs at every even index, but the
+        // full 3-gram `[0, 0, 0]` never does: the lookup must examine every
+        // candidate and still report no match.
+        let mut ctx: Vec<u32> = (0..4096u32).map(|i| i % 2).collect();
+        ctx[4092] = 0;
+        ctx[4093] = 0;
+        ctx[4094] = 0;
+        ctx[4095] = 999;
+        let mut d = NgramDraft::new(4);
+        assert_eq!(d.propose(&ctx, 8), Vec::<u32>::new());
+        assert_eq!(d.propose(&ctx, 8), naive_propose(&ctx, 4, 8));
     }
 
     #[test]
@@ -389,6 +470,29 @@ mod tests {
         let elapsed = t.elapsed().as_secs_f64() * 1e6;
         println!(
             "bench_ngram_propose_4k no-match: {:.2} us/call ({sink} tokens)",
+            elapsed / f64::from(n)
+        );
+
+        // Adversarial case: a 4096-token context of alternating `[0, 1]` with
+        // a tail whose first token (`0`) occurs at every even index but whose
+        // full 3-gram `[0, 0, 0]` never occurs. A lookup that restarts its
+        // backward scan at each candidate visits ~2048 candidates and each
+        // scan walks most of the array again.
+        let mut ctx3: Vec<u32> = (0..4096u32).map(|i| i % 2).collect();
+        ctx3[4092] = 0;
+        ctx3[4093] = 0;
+        ctx3[4094] = 0;
+        ctx3[4095] = 999;
+        let mut d = NgramDraft::new(4);
+        assert_eq!(d.propose(&ctx3, 8), Vec::<u32>::new(), "adversarial case must miss");
+        let t = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..n {
+            sink += d.propose(&ctx3, 8).len();
+        }
+        let elapsed = t.elapsed().as_secs_f64() * 1e6;
+        println!(
+            "bench_ngram_propose_4k adversarial: {:.2} us/call ({sink} tokens)",
             elapsed / f64::from(n)
         );
     }

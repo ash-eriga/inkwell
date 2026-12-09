@@ -70,6 +70,14 @@ pub struct Pager {
     /// flattened `slot_map[layer * n_expert + expert]` -> slot or NONE,
     /// one contiguous allocation so a lookup is a single indexed load
     slot_map: Vec<u32>,
+    /// resident slots per class
+    class_len: [u32; N_CLASS],
+    /// resident slots per `(class, layer)`, indexed `class * n_layers + layer`
+    ///
+    /// Lets `victim` tell in O(1) whether a class holds any slot outside the
+    /// protected layer, so a class made entirely of protected slots is skipped
+    /// without walking it.
+    class_layer: Vec<u32>,
     layout: ExpertLayout,
     /// `n_expert` cached as `u32` (hot-path index math)
     n_expert: u32,
@@ -125,6 +133,8 @@ impl Pager {
             tail: [NONE; N_CLASS],
             free_head: 0,
             slot_map,
+            class_len: [0; N_CLASS],
+            class_layer: vec![0; N_CLASS * n_layers],
             n_expert: layout.n_expert as u32,
             layout,
             fills: Vec::new(),
@@ -185,18 +195,40 @@ impl Pager {
             return;
         }
         self.unlink(s, old_c);
+        if new_c != old_c {
+            let n_layers = self.n_layers();
+            let layer = self.slots[s as usize].layer as usize;
+            self.class_len[old_c] -= 1;
+            self.class_layer[old_c * n_layers + layer] -= 1;
+            self.class_len[new_c] += 1;
+            self.class_layer[new_c * n_layers + layer] += 1;
+        }
         self.link_mru(s, new_c);
+    }
+
+    /// Whether class `c` holds at least one slot outside `protected`.
+    ///
+    /// Per-class resident counts make this O(1), so `victim` never walks a
+    /// class whose every slot is pinned to the protected layer.
+    fn class_has_unprotected(&self, c: usize, protected: u32) -> bool {
+        let n_layers = self.n_layers();
+        let idx = c * n_layers + protected as usize;
+        let pinned = self.class_layer.get(idx).copied().unwrap_or(0);
+        pinned < self.class_len[c]
     }
 
     /// Victim: a free slot (O(1)) or the LRU slot of the lowest populated
     /// class (O(1) for the lowest class). `protected` (a layer id) is
-    /// never evicted; the walk below only runs when the class head sits
-    /// on that layer, which cannot happen while `n_expert_used < slots`.
+    /// never evicted; a class whose resident slots all belong to that layer
+    /// is skipped in O(1), so an all-protected cache costs no walk at all.
     fn victim(&mut self, protected: u32) -> Option<u32> {
         if let Some(s) = self.pop_free() {
             return Some(s);
         }
         for c in 0..N_CLASS {
+            if !self.class_has_unprotected(c, protected) {
+                continue;
+            }
             let mut s = self.head[c];
             while s != NONE {
                 if self.slots[s as usize].layer != protected {
@@ -214,6 +246,9 @@ impl Pager {
     fn cold_victim(&mut self, protected: u32) -> Option<u32> {
         if let Some(s) = self.pop_free() {
             return Some(s);
+        }
+        if !self.class_has_unprotected(0, protected) {
+            return None;
         }
         let mut s = self.head[0];
         while s != NONE {
@@ -233,17 +268,22 @@ impl Pager {
     /// that slot.
     fn evict_into(&mut self, slot: u32, layer: u32, expert: u32) {
         let n_e = self.n_expert as usize;
+        let n_layers = self.n_layers();
         let old_layer = self.slots[slot as usize].layer;
         let old_expert = self.slots[slot as usize].expert;
         if old_layer != NONE {
             self.slot_map[old_layer as usize * n_e + old_expert as usize] = NONE;
             let c = class_of(self.slots[slot as usize].uses);
             self.unlink(slot, c);
+            self.class_len[c] -= 1;
+            self.class_layer[c * n_layers + old_layer as usize] -= 1;
         }
         self.slots[slot as usize].layer = layer;
         self.slots[slot as usize].expert = expert;
         self.slots[slot as usize].uses = 0;
         self.link_mru(slot, 0);
+        self.class_len[0] += 1;
+        self.class_layer[layer as usize] += 1;
         self.slot_map[layer as usize * n_e + expert as usize] = slot;
 
         let pending = self.pending_fill[slot as usize];
@@ -360,11 +400,27 @@ impl Pager {
     /// per run wants. An eviction or a prefetch interleaved with a demand
     /// batch breaks the run, so the caller still has to group them.
     pub fn take_fills(&mut self) -> Vec<(u32, u32, u32)> {
-        let fills = std::mem::take(&mut self.fills);
-        for &(_, _, slot) in &fills {
+        let mut out = Vec::with_capacity(self.fills.len());
+        self.drain_fills(&mut out);
+        out
+    }
+
+    /// Consume the fill plan into a caller-owned buffer.
+    ///
+    /// `out` is cleared and then takes every pending `(layer, expert, slot)`
+    /// entry, in the order the pager produced them — the same entries
+    /// [`Self::take_fills`] returns, without the per-call allocation. The
+    /// pager's internal fill plan keeps its capacity, so a decode loop that
+    /// keeps one `out` buffer allocates nothing on either side. A slot
+    /// appears at most once; see [`Self::take_fills`] for why.
+    pub fn drain_fills(&mut self, out: &mut Vec<(u32, u32, u32)>) {
+        out.clear();
+        let fills = &self.fills;
+        out.reserve(fills.len());
+        for &(_, _, slot) in fills {
             self.pending_fill[slot as usize] = NONE;
         }
-        fills
+        out.append(&mut self.fills);
     }
 }
 
@@ -575,6 +631,91 @@ mod tests {
         assert_eq!(slot_at(&p, 1, 2), 2);
     }
 
+    /// Every slot belongs to the protected layer: `victim` must decide that
+    /// from the per-class counts, return `NONE`, and leave the cache intact.
+    #[test]
+    fn resolve_from_a_fully_protected_cache_returns_none() {
+        let mut p = pager(3);
+        assert_eq!(p.resolve(1, &[0, 1, 2]), vec![0, 1, 2]);
+        // Every slot now belongs to layer 1, so a fourth expert has no victim
+        // that is not the protected layer itself.
+        assert_eq!(p.resolve(1, &[3]), vec![NONE]);
+        assert_eq!(p.misses, 4);
+        assert_eq!(p.fills_len(), 3, "a failed resolve must not queue a fill");
+        assert_eq!(slot_at(&p, 1, 0), 0);
+        // Another layer may still evict the class-0 LRU.
+        assert_eq!(p.resolve(0, &[3]), vec![0]);
+        assert_eq!(slot_at(&p, 1, 0), NONE);
+        assert_eq!(slot_at(&p, 0, 3), 0);
+        assert_eq!(p.misses, 5);
+    }
+
+    /// A protected class must be skipped without hiding a victim in a later
+    /// class: class 0 is all layer 1, class 1 holds a layer-2 slot.
+    #[test]
+    fn victim_skips_protected_classes_but_finds_a_later_one() {
+        let mut p = pager(3);
+        assert_eq!(p.resolve(1, &[0, 1]), vec![0, 1]);
+        assert_eq!(p.resolve(2, &[3]), vec![2]);
+        p.resolve(2, &[3]); // uses 1
+        p.resolve(2, &[3]); // uses 2 -> class 1
+        assert_eq!(class_of(p.slots[2].uses), 1);
+        assert_eq!((p.head[0], p.head[1]), (0, 2));
+        // Class 0 is entirely the protected layer 1, so the only candidate
+        // is the promoted slot 2 on layer 2.
+        assert_eq!(p.resolve(1, &[4]), vec![2]);
+        assert_eq!(slot_at(&p, 2, 3), NONE);
+        assert_eq!(slot_at(&p, 1, 4), 2);
+    }
+
+    #[test]
+    fn class_of_boundary_table() {
+        for (uses, want) in [
+            (0, 0),
+            (1, 0),
+            (2, 1),
+            (3, 1),
+            (4, 2),
+            (7, 2),
+            (8, 3),
+            (255, 7),
+            (u32::MAX, 7),
+        ] {
+            assert_eq!(class_of(uses), want, "class_of({uses})");
+        }
+    }
+
+    /// `drain_fills` hands back exactly what `take_fills` would and reuses
+    /// both the caller's buffer and the pager's own fill plan.
+    #[test]
+    fn drain_fills_matches_take_fills_and_reuses_buffers() {
+        let mut a = pager(4);
+        let mut b = pager(4);
+        let mut out: Vec<(u32, u32, u32)> = Vec::new();
+        let mut budget = 4096;
+        assert_eq!(a.prefetch(1, &[0, 1, 2, 3], &mut budget), 4);
+        let mut budget = 4096;
+        assert_eq!(b.prefetch(1, &[0, 1, 2, 3], &mut budget), 4);
+        a.drain_fills(&mut out);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out, b.take_fills());
+        let out_cap = out.capacity();
+        let plan_cap = a.fills.capacity();
+        for round in 0..8u32 {
+            assert_eq!(a.resolve(0, &[round]), b.resolve(0, &[round]));
+            a.drain_fills(&mut out);
+            assert_eq!(out, b.take_fills(), "round {round}");
+            assert_eq!(out.capacity(), out_cap, "drain_fills reallocated `out`");
+            assert_eq!(
+                a.fills.capacity(),
+                plan_cap,
+                "drain_fills reallocated the fill plan"
+            );
+        }
+        assert!(a.pending_fill.iter().all(|&v| v == NONE), "pending_fill not cleared");
+        assert_eq!(a.fills_len(), 0);
+    }
+
     #[test]
     #[should_panic(expected = "pager needs >= 1 slot")]
     fn zero_slots_panics() {
@@ -627,9 +768,10 @@ mod tests {
     /// BEFORE/AFTER benchmark: 1200 slots, 500 tokens x 48 visits x 8
     /// experts with a hot+cold (zipf-ish) distribution.
     ///
-    /// The routing is generated up front so the timed loop measures the pager,
-    /// and the two passes differ only in whether `resolve` allocates the slot
-    /// vector or `resolve_into` reuses one.
+    /// The routing is generated up front so the timed loop measures the pager.
+    /// The three passes differ only in how they hand the results back:
+    /// `resolve` allocates the slot vector vs `resolve_into` reusing one, and
+    /// `take_fills` allocating the fill batch vs `drain_fills` reusing one.
     #[test]
     #[ignore = "benchmark"]
     fn bench_pager_1200_slots() {
@@ -670,11 +812,12 @@ mod tests {
             }
         }
 
-        let mut totals = [0.0f64; 2];
+        let mut totals = [0.0f64; 3];
         for (mode, total) in totals.iter_mut().enumerate() {
             let mut p = Pager::new(layout.clone(), n_layers, 1200 * 3 * 1024 * 1024);
             assert_eq!(p.n_slots(), 1200);
             let mut slots = Vec::with_capacity(8);
+            let mut fills: Vec<(u32, u32, u32)> = Vec::new();
             // Best of five: the pager reaches steady state after one sweep,
             // and the minimum is far less noisy than a single pass.
             let mut best = f64::INFINITY;
@@ -689,14 +832,19 @@ mod tests {
                         p.resolve_into(layer, &experts, &mut slots);
                         std::hint::black_box(&slots);
                     }
-                    p.take_fills();
+                    if mode == 2 {
+                        p.drain_fills(&mut fills);
+                        std::hint::black_box(&fills);
+                    } else {
+                        p.take_fills();
+                    }
                 }
                 best = best.min(t.elapsed().as_secs_f64() * 1e3);
             }
             *total = best;
             println!(
                 "bench_pager_1200_slots[{}]: total {:.1} ms, {:.2} us/token, hits {} misses {}",
-                if mode == 0 { "resolve alloc" } else { "resolve_into reused" },
+                ["resolve alloc + take_fills", "resolve_into + take_fills", "resolve_into + drain_fills"][mode],
                 *total,
                 *total * 1e3 / f64::from(n_tokens),
                 p.hits,
@@ -707,9 +855,23 @@ mod tests {
             "bench_pager_1200_slots: resolve_into is {:.2}x the allocating path",
             totals[0] / totals[1]
         );
+        println!(
+            "bench_pager_1200_slots: drain_fills is {:.2}x take_fills",
+            totals[1] / totals[2]
+        );
+    }
 
-        // Isolate the allocation: a warm pager on an all-hit route, 200k
-        // calls, so the only difference is the slot vector.
+    /// Isolate the slot-vector allocation: a warm pager on an all-hit route,
+    /// 200k calls, so the only difference between the two modes is the vector.
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_pager_hit_path() {
+        let n_layers = 24usize;
+        let layout = ExpertLayout {
+            bytes_per_expert: vec![3 * 1024 * 1024; n_layers],
+            n_expert: 128,
+            n_expert_used: 8,
+        };
         let ids: Vec<u32> = (0..8).collect();
         let mut per_call = [0.0f64; 2];
         for (mode, cost) in per_call.iter_mut().enumerate() {
@@ -731,13 +893,13 @@ mod tests {
             std::hint::black_box(sink);
             *cost = t.elapsed().as_secs_f64() * 1e9 / 200_000.0;
             println!(
-                "bench_pager_1200_slots[hit path {}]: {:.1} ns/resolve",
+                "bench_pager_hit_path[{}]: {:.1} ns/resolve",
                 if mode == 0 { "resolve alloc" } else { "resolve_into reused" },
                 *cost
             );
         }
         println!(
-            "bench_pager_1200_slots: hit-path resolve_into is {:.2}x the allocating path",
+            "bench_pager_hit_path: resolve_into is {:.2}x the allocating path",
             per_call[0] / per_call[1]
         );
     }

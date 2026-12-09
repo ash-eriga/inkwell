@@ -85,6 +85,23 @@ impl Arena {
             }
         }
     }
+
+    /// Ring/capacity slot for `pos`, or `None` when a full-attention arena has
+    /// no room for that position.
+    ///
+    /// [`Self::slot_for`] clamps — correct for a cache that must stay in
+    /// bounds, but it silently reuses the last slot. A caller that must not
+    /// overwrite a live position (a full-attention cache smaller than the
+    /// context it is asked for) uses this to detect the overrun instead.
+    #[must_use]
+    pub fn slot_for_checked(&self, pos: usize) -> Option<usize> {
+        match self.kind {
+            ArenaKind::Sliding { window } => {
+                Some(if window == 0 { 0 } else { pos % window })
+            }
+            ArenaKind::Full { capacity } => (pos < capacity).then_some(pos),
+        }
+    }
 }
 
 /// One of the 48 attention visits mapped to its arena.
@@ -143,36 +160,51 @@ impl KvPlan {
         let swa_window = cfg.swa as usize;
 
         let mut arenas = Vec::new();
-        // arena id per (layer, pass-or-shared)
-        let mut map: std::collections::HashMap<(u32, u32), usize> = std::collections::HashMap::new();
-        let mut arena_for = |layer: u32, pass: u32, full: bool| -> usize {
-            let key = (layer, if share == Share::LoopShared { 0 } else { pass });
-            *map.entry(key).or_insert_with(|| {
-                let kind = if full {
-                    ArenaKind::Full { capacity: max_ctx }
-                } else {
-                    ArenaKind::Sliding { window: swa_window }
-                };
-                let cap = match kind {
-                    ArenaKind::Sliding { window } => window,
-                    ArenaKind::Full { capacity } => capacity,
-                };
-                let id = arenas.len();
-                arenas.push(Arena {
-                    id,
-                    kind,
-                    ty,
-                    bytes_per_token,
-                    bytes: cap.saturating_mul(bytes_per_token),
-                });
-                id
-            })
+        // Arena id per loop layer when passes share one arena. `visits()`
+        // yields every `(layer, pass)` pair exactly once, so `Share::PerPass`
+        // needs no table at all, and `Share::LoopShared` needs exactly one
+        // `usize` per layer — a flat `Vec` instead of a `HashMap` keyed by
+        // `(layer, pass)`.
+        let mut arena_ids: Vec<usize> = if share == Share::LoopShared {
+            vec![usize::MAX; cfg.n_layer as usize]
+        } else {
+            Vec::new()
         };
 
         let mut visits = Vec::with_capacity(cfg.n_visits() as usize);
         for (layer, pass) in cfg.visits() {
             let full = cfg.is_conv_layer(layer);
-            let arena = arena_for(layer, pass, full);
+            let slot = if share == Share::LoopShared {
+                arena_ids.get(layer as usize).copied()
+            } else {
+                None
+            };
+            let arena = match slot {
+                Some(id) if id != usize::MAX => id,
+                _ => {
+                    let kind = if full {
+                        ArenaKind::Full { capacity: max_ctx }
+                    } else {
+                        ArenaKind::Sliding { window: swa_window }
+                    };
+                    let cap = match kind {
+                        ArenaKind::Sliding { window } => window,
+                        ArenaKind::Full { capacity } => capacity,
+                    };
+                    let id = arenas.len();
+                    arenas.push(Arena {
+                        id,
+                        kind,
+                        ty,
+                        bytes_per_token,
+                        bytes: cap.saturating_mul(bytes_per_token),
+                    });
+                    if let Some(cell) = arena_ids.get_mut(layer as usize) {
+                        *cell = id;
+                    }
+                    id
+                }
+            };
             visits.push(Visit { index: visits.len(), layer, pass, arena, full });
         }
 
@@ -185,24 +217,35 @@ impl KvPlan {
     /// wrapping.
     #[must_use]
     pub fn total_bytes(&self) -> usize {
-        self.arenas
-            .iter()
-            .fold(0, |acc, a| acc.saturating_add(a.bytes))
+        self.byte_totals().0
     }
 
     /// Bytes held by full-attention arenas (the part that grows with ctx).
     #[must_use]
     pub fn full_bytes(&self) -> usize {
-        self.arenas
-            .iter()
-            .filter(|a| matches!(a.kind, ArenaKind::Full { .. }))
-            .fold(0, |acc, a| acc.saturating_add(a.bytes))
+        self.byte_totals().1
     }
 
     /// Bytes held by sliding rings (context-independent).
     #[must_use]
     pub fn swa_bytes(&self) -> usize {
-        self.total_bytes().saturating_sub(self.full_bytes())
+        let (total, full) = self.byte_totals();
+        total.saturating_sub(full)
+    }
+
+    /// `(total, full-attention)` bytes in one walk over the arenas.
+    ///
+    /// Both sums saturate, so a cache sized near `usize::MAX` caps out instead
+    /// of wrapping. Callers that need both halves pay for one pass, not two.
+    fn byte_totals(&self) -> (usize, usize) {
+        self.arenas.iter().fold((0, 0), |(total, full), a| {
+            let total = total.saturating_add(a.bytes);
+            if matches!(a.kind, ArenaKind::Full { .. }) {
+                (total, full.saturating_add(a.bytes))
+            } else {
+                (total, full)
+            }
+        })
     }
 }
 
@@ -282,6 +325,52 @@ mod tests {
         assert_eq!(arena(ArenaKind::Full { capacity: 0 }).slot_for(5), 0);
         assert_eq!(arena(ArenaKind::Sliding { window: 0 }).slot_for(5), 0);
         assert_eq!(arena(ArenaKind::Full { capacity: 0 }).slot_for(usize::MAX), 0);
+    }
+
+    #[test]
+    fn slot_for_checked_reports_a_full_arena_overrun() {
+        let full = arena(ArenaKind::Full { capacity: 8 });
+        assert_eq!(full.slot_for_checked(0), Some(0));
+        assert_eq!(full.slot_for_checked(7), Some(7));
+        assert_eq!(full.slot_for_checked(8), None);
+        assert_eq!(full.slot_for_checked(usize::MAX), None);
+        // `slot_for` clamps, i.e. it would reuse the slot past the capacity.
+        assert_eq!(full.slot_for(usize::MAX), 7);
+        // A sliding ring always has a slot.
+        let ring = arena(ArenaKind::Sliding { window: 4 });
+        assert_eq!(ring.slot_for_checked(0), Some(0));
+        assert_eq!(ring.slot_for_checked(9), Some(1));
+        assert_eq!(ring.slot_for_checked(usize::MAX), Some(usize::MAX % 4));
+        assert_eq!(arena(ArenaKind::Sliding { window: 0 }).slot_for_checked(3), Some(0));
+        assert_eq!(arena(ArenaKind::Full { capacity: 0 }).slot_for_checked(0), None);
+    }
+
+    /// A context budget below the sliding window still sizes the full-arena
+    /// capacity from the budget, and `slot_for_checked` flags the overrun.
+    #[test]
+    fn context_below_the_sliding_window_is_sized_by_the_budget() {
+        let cfg = InklingConfig::rexl3();
+        let max_ctx = (cfg.swa as usize) / 2;
+        let plan = KvPlan::new(&cfg, max_ctx, KvType::F8E4m3, Share::LoopShared);
+        assert_eq!(plan.swa_window, cfg.swa as usize);
+        assert!(plan.swa_window > max_ctx);
+        let full = plan
+            .arenas
+            .iter()
+            .find(|a| matches!(a.kind, ArenaKind::Full { .. }))
+            .expect("shipped config has full-attention arenas");
+        assert_eq!(full.kind, ArenaKind::Full { capacity: max_ctx });
+        assert_eq!(full.slot_for_checked(max_ctx - 1), Some(max_ctx - 1));
+        assert_eq!(full.slot_for_checked(max_ctx), None);
+        assert_eq!(full.bytes, max_ctx * full.bytes_per_token);
+        // The ring is wider than the context, so positions keep their slots.
+        let ring = plan
+            .arenas
+            .iter()
+            .find(|a| matches!(a.kind, ArenaKind::Sliding { .. }))
+            .expect("shipped config has sliding arenas");
+        assert_eq!(ring.slot_for_checked(plan.swa_window + 7), Some(7));
+        assert_eq!(plan.total_bytes(), plan.swa_bytes() + plan.full_bytes());
     }
 
     #[test]
