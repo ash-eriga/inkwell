@@ -349,6 +349,9 @@ impl DescTable {
 /// True when all expert descriptors satisfy the exl3-v2 kernel's window
 /// layout requirements. Mirrors `exl3v2::{words_of,pairable_ka}`; immutable
 /// at load, so the launchers never dereference descriptor tables on the host.
+///
+/// A slice shorter than the full `3 * 128 * 4`-word table answers `false`:
+/// there is no descriptor to check, and indexing it would panic.
 #[must_use]
 pub fn exl3_descs_v2_ok(descs: &[u64]) -> bool {
     fn words_of(ka: u64, halfk: u64) -> u64 {
@@ -356,6 +359,12 @@ pub fn exl3_descs_v2_ok(descs: &[u64]) -> bool {
     }
     fn pairable_ka(ka: u64, halfk: u64) -> bool {
         3 * ka + halfk + 16 <= 32 && words_of(ka, halfk) % 4 == 0
+    }
+    // One descriptor per (proj, expert, part): 3 * 128 * 4 words. Callers hand
+    // the check host tables of varying length, so reject a short slice instead
+    // of indexing past its end.
+    if descs.len() < 3 * 128 * 4 {
+        return false;
     }
     (0..3).all(|pi| (0..128).all(|e| {
         let d = descs[pi * 512 + e * 4 + 3];
@@ -755,5 +764,17 @@ mod tests {
         assert_eq!(spec_nslots(), VSLOTS);
         SPEC_NSLOTS.store(prev.max(1), Ordering::Relaxed);
         assert_eq!(spec_nslots(), prev.max(1).min(VSLOTS));
+    }
+
+    /// A descriptor table shorter than `3 * 128 * 4` words must answer `false`
+    /// instead of indexing past the caller's slice.
+    #[test]
+    fn exl3_descs_v2_rejects_short_slices() {
+        const FULL: usize = 3 * 128 * 4;
+        assert!(!super::exl3_descs_v2_ok(&[]), "empty table");
+        assert!(!super::exl3_descs_v2_ok(&vec![0u64; FULL - 1]), "one word short");
+        assert!(!super::exl3_descs_v2_ok(&vec![0u64; FULL - 4]), "one expert short");
+        // ka = halfk = 0 is the narrowest window, so a full zeroed table passes
+        assert!(super::exl3_descs_v2_ok(&vec![0u64; FULL]), "full table");
     }
 }

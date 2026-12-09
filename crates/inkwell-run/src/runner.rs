@@ -214,8 +214,24 @@ const F16: i32 = 1;
 const I32: i32 = 26;
 pub(crate) const BF16: i32 = 30;
 
-/// Rows of the padded embedding table in the gguf checkpoint (`token_embd`).
+/// Rows of the padded embedding table in the shipped gguf checkpoint
+/// (`token_embd`): the fallback when the file does not say (it always does).
 const GGUF_EMBD_ROWS: usize = 201_024;
+
+/// Row count of the embedding table tensor `ti`, i.e. its second ggml dim.
+///
+/// The row stride is `nbytes / rows`, so the value has to come from the tensor
+/// itself: assuming the shipped checkpoint's 201_024 rows mis-strides every row
+/// of any other table and reads past the end of the last one. Falls back to the
+/// shipped constant when the metadata is missing or does not divide evenly.
+fn embd_rows_of(ti: &inkwell_gguf::TensorInfo) -> usize {
+    let nbytes = ti.nbytes as usize;
+    ti.dims
+        .get(1)
+        .and_then(|&n| usize::try_from(n).ok())
+        .filter(|&n| n > 0 && nbytes % n == 0)
+        .unwrap_or(GGUF_EMBD_ROWS)
+}
 
 fn warm_file_pages(addr: *const u8, len: usize) {
     if len == 0 { return; }
@@ -427,7 +443,7 @@ struct L {
     attn_norm: Option<Ptr>, attn_q_inp_norm: Option<Ptr>, attn_k_inp_norm: Option<Ptr>, attn_v_inp_norm: Option<Ptr>,
     attn_res_query: Option<Ptr>, ffn_res_query: Option<Ptr>,
     wq: Option<Ptr>, wk: Option<Ptr>, wv: Option<Ptr>, wo: Option<Ptr>,
-    attn_rel: Option<Ptr>, attn_rel_bias: Option<Ptr>, attn_rel_bias_pad: Option<Ptr>, attn_rel_clip: Option<Ptr>, attn_q_clip: Option<Ptr>,
+    attn_rel: Option<Ptr>, attn_rel_bias_pad: Option<Ptr>, attn_rel_clip: Option<Ptr>, attn_q_clip: Option<Ptr>,
     attn_sink_proj: Option<Ptr>, wqkv_gate: Option<Ptr>,
     // concat of same-type {q,gate,rel} projections sharing inputs[0]
     proj0_cat: Option<Ptr>, proj0_off: [i64; 3],
@@ -443,6 +459,42 @@ struct L {
     msg_query: Option<Ptr>, ctrl_down: [Option<Ptr>; 4], ctrl_gain: [Option<Ptr>; 4], ctrl_forget: [Option<Ptr>; 4],
     /// concat of same-type {ctrl_gain, ctrl_forget} (shared input) -> 1 GEMV + slices
     ctrl_gf_cat: [Option<Ptr>; 4], ctrl_gf_off: [[i64; 2]; 4],
+}
+
+/// Reusable host staging buffers for the input-upload paths.
+///
+/// One allocation per buffer, grown on first use and kept for the life of the
+/// runner: `read_argmax` used to allocate a `n_embd` row per token and
+/// `step_block` a fresh `Vec` per input tensor (~36 per 8-token block).
+#[derive(Debug, Default)]
+struct HostScratch {
+    /// one `n_embd`-wide f32 row: a dequantized embedding row, or the hidden
+    /// state handed to the own lm_head
+    host_row: Vec<f32>,
+    /// `step_block` rel-pos of one token (`n_kv` entries)
+    rel_pos: Vec<i32>,
+    /// `step_block` mask of one token (`n_kv + 1` entries)
+    mask: Vec<f32>,
+    /// `step_block` tau values (`NT`)
+    tau: Vec<f32>,
+    /// `step_block` dequantized embedding rows (`NT * n_embd`)
+    embd_rows: Vec<f32>,
+}
+
+/// Grow `v` to at least `n` elements and hand back exactly the first `n`.
+///
+/// The fills overwrite every element, so the allocation is only ever grown:
+/// shrinking would make the next wider fill zero the tail again, and
+/// `step_block` alternates a sliding-window vector with a full-context one for
+/// every token of the block.
+fn slice_mut<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> &mut [T] {
+    if v.len() < n { v.resize(n, T::default()); }
+    &mut v[..n]
+}
+
+impl HostScratch {
+    /// The shared f32 row, grown to `n` on first use.
+    fn row(&mut self, n: usize) -> &mut [f32] { slice_mut(&mut self.host_row, n) }
 }
 
 /// Everything the decode step needs.
@@ -493,10 +545,10 @@ pub struct Runner {
     embd_src: (*const u8, i32, usize),
     /// rows of the embedding table `embd_src` points at (token-id bound).
     embd_rows: usize,
-    /// Host scratch for one n_embd-wide f32 row: the dequantized embedding row
-    /// of a token, or the hidden state handed to the own lm_head. Reused so
-    /// neither path allocates per decode step.
-    host_row: std::cell::RefCell<Vec<f32>>,
+    /// Reused host staging buffers (see [`HostScratch`]): the embedding row,
+    /// and the `step_block` rel_pos/mask/tau/embedding payloads. Reusing them
+    /// removes every per-token and per-block payload allocation.
+    host_scratch: std::cell::RefCell<HostScratch>,
     embd_dev: *mut std::ffi::c_void, embd_row: Ptr, tok_norm: Ptr, output: Ptr, output_norm: Ptr, output_res_query: Ptr,
     /// packed middle-cycle msg queries [n_embd, 48] (zero-copy per-layer views)
     msg_query_packed: Ptr,
@@ -548,8 +600,9 @@ struct StepCache {
     in_span: usize,
     /// embedding row offset inside the packed input span (`usize::MAX` when unpacked)
     embd_off: usize,
-    /// packed input bytes needed by the pipelined device-resolver path
-    input_copy_len: usize,
+    /// packed input bytes the pipelined device-resolver path copies, or
+    /// `None` when the input block has no packed span (`INKWELL_NO_ONEH2D`)
+    input_copy_len: Option<usize>,
     /// whether the cached graph output includes the lm_head logits
     has_head: bool,
 }
@@ -568,6 +621,10 @@ struct StepProfRow {
     total: u64,
 }
 
+/// Retained `INKWELL_STEPPROF` rows. One row is 9 `u64`, so the cap bounds the
+/// table at ~4.5 MiB: a long profiling run must not grow it without limit.
+const STEP_PROF_MAX_ROWS: usize = 65_536;
+
 static STEP_PROF_ROWS: std::sync::Mutex<Vec<StepProfRow>> = std::sync::Mutex::new(Vec::new());
 
 fn stepprof_enabled() -> bool {
@@ -580,7 +637,9 @@ fn stepprof_dur(a: std::time::Instant, b: std::time::Instant) -> u64 {
 }
 
 fn stepprof_push(row: StepProfRow) {
-    STEP_PROF_ROWS.lock().expect("stepprof mutex").push(row);
+    let mut rows = STEP_PROF_ROWS.lock().expect("stepprof mutex");
+    if rows.len() >= STEP_PROF_MAX_ROWS { return; }
+    rows.push(row);
 }
 
 /// Print aggregate cached-step host timings collected under `INKWELL_STEPPROF`.
@@ -615,6 +674,26 @@ struct CopySeg {
     src: usize,
     dst: usize,
     len: usize,
+}
+
+/// `INKWELL_PIN_COPY_THREADS`, clamped to `1..=hi`.
+///
+/// The loader spawns exactly this many threads per pinned expert layer, so an
+/// unbounded env value (a typo'd 100000) is a thread bomb, not a speedup.
+fn clamp_pin_copy_threads(req: Option<usize>, hi: usize) -> usize {
+    req.unwrap_or(1).clamp(1, hi.max(1))
+}
+
+/// Pinned expert-copy worker count: `INKWELL_PIN_COPY_THREADS` (default 1)
+/// clamped to at least 8 and at most the machine's parallelism.
+fn pin_copy_threads() -> usize {
+    static NTH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *NTH.get_or_init(|| {
+        let hi = std::thread::available_parallelism().map_or(8, usize::from).max(8);
+        let req = std::env::var("INKWELL_PIN_COPY_THREADS").ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        clamp_pin_copy_threads(req, hi)
+    })
 }
 
 /// Copy disjoint segments with `nth` workers and drop source PTEs as in the
@@ -670,9 +749,7 @@ fn spawn_pin_job(mut segs: Vec<CopySeg>, total: usize) -> PinJob {
             tx.send((pb.host as usize, pb.dev as usize)).expect("pinload channel");
             let base = pb.host as usize;
             for seg in &mut segs { seg.dst += base; }
-            let nth = std::env::var("INKWELL_PIN_COPY_THREADS").ok()
-                .and_then(|v| v.parse::<usize>().ok()).unwrap_or(1);
-            par_memcpy_abs(&segs, nth);
+            par_memcpy_abs(&segs, pin_copy_threads());
             pb
         })
         .expect("spawn pinned expert loader");
@@ -852,6 +929,55 @@ fn plan_visits(cfg: &InklingConfig) -> Vec<(usize, usize)> {
     }
     for il in end..nphys { visits.push((il, il)); }
     visits
+}
+
+/// Bounds of the layer-visit driver: `prelude()` runs once, `loop_region()`
+/// runs `passes` times, `tail()` runs once.
+///
+/// Sourced from the config so the graph-build, `step_block` and prefill
+/// drivers cannot drift from [`plan_visits`] on a non-default architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisitPlan {
+    /// layers before the repeated region
+    start: usize,
+    /// end of the repeated region (exclusive)
+    end: usize,
+    /// passes over `start..end` (`n_loop`)
+    passes: usize,
+    /// physical layer count
+    n_layer: usize,
+}
+
+impl VisitPlan {
+    fn new(cfg: &InklingConfig) -> Self {
+        Self {
+            start: cfg.loop_start as usize,
+            end: cfg.loop_end as usize,
+            passes: cfg.n_loop as usize,
+            n_layer: cfg.n_layer as usize,
+        }
+    }
+
+    /// Visits per token; equals `plan_visits(cfg).len()` for a valid config.
+    fn len(self) -> usize {
+        self.start + self.loop_region().len() * self.passes + self.tail().len()
+    }
+
+    /// Layers that run once before the repeated region.
+    fn prelude(self) -> std::ops::Range<usize> { 0..self.start }
+
+    /// Layers the repeated region covers, in order, once per pass.
+    fn loop_region(self) -> std::ops::Range<usize> { self.start..self.end }
+
+    /// Layers that run once after the repeated region.
+    fn tail(self) -> std::ops::Range<usize> { self.end..self.n_layer }
+
+    /// Layer index of every visit, in execution order.
+    fn layers(self) -> impl Iterator<Item = usize> {
+        self.prelude()
+            .chain((0..self.passes).flat_map(move |_| self.loop_region()))
+            .chain(self.tail())
+    }
 }
 
 /// Estimate the KV + conv VRAM `max_ctx` tokens need, counting full-attention
@@ -1158,6 +1284,20 @@ fn sink_relbias_fusable(sink_w: Ptr, rel_w: Ptr, n_rel: i64) -> bool {
     }
 }
 
+/// Reject a config the kernels cannot run.
+///
+/// The loaders build fixed-shape arenas and every sliding-window layer divides
+/// by `swa` (`swa_kv_idx`), so an out-of-range field (notably `swa == 0`) must
+/// fail here with the field name instead of dividing by zero mid-decode.
+///
+/// # Panics
+/// When `cfg.validate()` rejects the config.
+fn check_config(cfg: &InklingConfig) {
+    if let Err(e) = cfg.validate() {
+        panic!("invalid InklingConfig: {e}; refusing to load a runner that would divide by swa/rel_extent");
+    }
+}
+
 impl Runner {
     /// Load the model: tensors → device buffer (dense) / pinned host (experts).
     ///
@@ -1165,6 +1305,7 @@ impl Runner {
     /// On missing tensors or alloc failure.
     #[must_use]
     pub fn load(gg: &GgufFile, cfg: &InklingConfig, max_ctx: i64) -> Self {
+        check_config(cfg);
         let rt = Rt::cuda();
         let cpu = Ptr(unsafe { inkwell_ggml::ink_backend_cpu(4) });
         // Reuse the backend `Rt` owns and frees: a second `ink_backend_cuda(0)`
@@ -1195,11 +1336,13 @@ impl Runner {
         // layer → (gu pinned idx, dn pinned idx, gu stride, dn stride)
         let mut moe_w: HashMap<usize, (usize, usize, usize, usize)> = HashMap::new();
         let mut embd_src: (*const u8, i32, usize) = (std::ptr::null(), 0, 0);
+        let mut embd_rows = GGUF_EMBD_ROWS;
         let embd_dev = std::ptr::null_mut();
         for (name, ti, expert, host_only) in plan {
             if host_only {
                 let src = unsafe { gg.mmap.as_ptr().add(gg.data_start as usize + ti.offset as usize) };
-                embd_src = (src, ti.ggml_type as i32, ti.nbytes as usize / GGUF_EMBD_ROWS);
+                embd_rows = embd_rows_of(ti);
+                embd_src = (src, ti.ggml_type as i32, ti.nbytes as usize / embd_rows);
                 continue;
             }
             if expert {
@@ -1290,7 +1433,9 @@ impl Runner {
                 wv: opt(&p("attn_v")),
                 wo: opt(&p("attn_output")),
                 attn_rel: opt(&p("attn_rel")),
-                attn_rel_bias: opt(&p("attn_rel_bias")),
+                // The only rel-bias form the kernels read: the base weight with
+                // a zero column appended, materialised once here. `Some` iff the
+                // gguf has `attn_rel_bias`, which every consumer relies on.
                 attn_rel_bias_pad: opt(&p("attn_rel_bias")).map(|b| {
                     // pad(b, 0,1,0,0) materialized once: appends a zero column [n0, n1+1]
                     let n0 = t::ne(b, 0) as usize;
@@ -1416,8 +1561,8 @@ impl Runner {
             rt, sched, dev_buf, pinned, expert_dev: Vec::new(), moe_args,
             exl3_w: Vec::new(), exl3_blk: Vec::new(), moe_args_exl3: Vec::new(), output_exl3: None,
             cfg: cfg.clone(), layers,
-            embd_src, embd_rows: GGUF_EMBD_ROWS, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
-            host_row: std::cell::RefCell::new(vec![0f32; 2304]),
+            embd_src, embd_rows, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
+            host_scratch: std::cell::RefCell::new(HostScratch::default()),
             msg_query_packed: Ptr(std::ptr::null_mut()), out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits,
             relbias_zeroed: std::cell::Cell::new((0, 0, 0, 0)), step_gcache: None, sid: None,
@@ -1432,6 +1577,7 @@ impl Runner {
     #[must_use]
     #[expect(clippy::too_many_lines)]
     pub fn load_st(repo: &inkwell_st::StRepo, cfg: &InklingConfig, max_ctx: i64) -> Self {
+        check_config(cfg);
         crate::prof::init();
         let _g_rt = crate::prof::guard("rt_cuda_init");
         let rt = Rt::cuda();
@@ -1753,18 +1899,11 @@ impl Runner {
                 attn_q_inp_norm: conv(il).then(|| dense!(&lp(il, "q_input_norm.weight"))),
                 attn_k_inp_norm: conv(il).then(|| dense!(&lp(il, "k_input_norm.weight"))),
                 attn_v_inp_norm: conv(il).then(|| dense!(&lp(il, "v_input_norm.weight"))),
-                attn_rel_bias: Some({
-                    // HF stores [in,out]=[16,1024]; ggml wants dims [16,1024] col-major → transpose
-                    let ti = tp(&lp(il, "attn.rel_logits_proj.proj"));
-                    let bytes = bf16_to_f32_t(dtp(&lp(il, "attn.rel_logits_proj.proj")), &ti.shape);
-                    let ten = t::new(rt.ctx(), F32, &[16, 1024]);
-                    let o = (off_dev + 127) & !127;
-                    dev_buf.assign(ten, o);
-                    unsafe { t::set(ten, bytes.as_ptr(), 0, bytes.len()) };
-                    off_dev = o + t::nbytes(ten);
-                    ten
-                }),
                 attn_rel_bias_pad: Some({
+                    // HF stores [in,out]=[16,1024]; ggml wants dims [16,1024]
+                    // col-major, so transpose while widening (or while keeping
+                    // BF16 for the fused sink+relbias kernels). No separate
+                    // unpadded F32 copy: every consumer reads this tensor.
                     let n0 = 16usize; let n1 = 1024usize;
                     let raw = dtp(&lp(il, "attn.rel_logits_proj.proj"));
                     let fused = bf16w && std::env::var_os("INKWELL_NO_SINKRELBIAS").is_none();
@@ -2417,7 +2556,7 @@ impl Runner {
             moe_args: Vec::new(), exl3_w, exl3_blk, moe_args_exl3, output_exl3,
             cfg: cfg.clone(), layers,
             embd_src, embd_rows: embd_rows_st, embd_dev, embd_row, tok_norm, output, output_norm, output_res_query,
-            host_row: std::cell::RefCell::new(vec![0f32; 2304]),
+            host_scratch: std::cell::RefCell::new(HostScratch::default()),
             msg_query_packed, out_head,
             k_arena, v_arena, conv_state, kvq, conv_snap: Vec::new(), block_feats: None, feat_ud: std::cell::RefCell::new(Vec::new()), feat_ops: std::cell::RefCell::new(Vec::new()), max_ctx, swa, swa_oracle, swa_legacy_min, visits,
             relbias_zeroed: std::cell::Cell::new((0, 0, 0, 0)), step_gcache: None, sid: None,
@@ -2445,6 +2584,88 @@ impl Drop for Runner {
 
 // ============ forward ============
 
+/// Sliding-window ring geometry plus the full-attention rel-pos clamp: the
+/// knobs every rel-pos / mask fill needs.
+///
+/// Plain data, so the fills below are testable without a CUDA context.
+#[derive(Debug, Clone, Copy)]
+struct RelGeo {
+    /// ring capacity (`swa`), i.e. the modulus of [`Self::swa_kv_idx`]
+    swa: i64,
+    /// largest relative distance the kernels can index (`rel_extent`)
+    rel_extent: i64,
+    /// the "ring" is the plain position: cache sized `max_ctx`, no wrap
+    swa_oracle: bool,
+    /// ring wrap disabled: the slot saturates at `swa - 1`
+    swa_legacy_min: bool,
+}
+
+impl RelGeo {
+    /// Tokens of the window that exist after `n` positions.
+    fn swa_positions(self, n: i64) -> i64 { if self.swa_oracle { n } else { n.min(self.swa) } }
+
+    /// KV slot position `pos` is written to / read from.
+    fn swa_kv_idx(self, pos: i64) -> i64 {
+        if self.swa_oracle { pos }
+        else if self.swa_legacy_min { pos.min(self.swa - 1) }
+        else { pos.rem_euclid(self.swa) }
+    }
+
+    /// Slots holding a written row after `pos`.
+    fn swa_filled_count(self, pos: i64) -> i64 { self.swa_positions(pos + 1) }
+
+    /// Whether slot `slot` holds a written row after `pos`.
+    fn swa_filled(self, pos: i64, slot: i64) -> bool {
+        if self.swa_oracle { (0..=pos).contains(&slot) }
+        else { (0..self.swa_filled_count(pos)).contains(&slot) }
+    }
+
+    /// Whether the query at `pos` sees slot `slot`.
+    fn swa_visible(self, pos: i64, slot: i64) -> bool {
+        if self.swa_oracle { self.swa_filled(pos, slot) && slot + self.swa - 1 >= pos }
+        else { self.swa_filled(pos, slot) }
+    }
+
+    /// Relative distance from the query at `pos` to the key in `slot`, clamped
+    /// to `rel_extent` because the bias table has `rel_extent + 1` rows.
+    fn swa_rel_pos(self, pos: i64, slot: i64) -> i32 {
+        let d = if self.swa_oracle { pos - slot }
+        else if self.swa_legacy_min { self.swa_filled_count(pos) - 1 - slot }
+        else { (pos - slot).rem_euclid(self.swa) };
+        d.min(self.rel_extent).clamp(0, i64::from(i32::MAX)) as i32
+    }
+}
+
+/// Fill one visit's rel-pos vector for a query at `pos`.
+///
+/// Full attention: distance to the key, clamped to `rel_extent`. Sliding
+/// window: the ring distance ([`RelGeo::swa_rel_pos`]). Slots at or past `raw`
+/// hold no written row; they get a harmless index because their mask column is
+/// `-inf` before the softmax.
+fn fill_rel_pos_into(dst: &mut [i32], g: RelGeo, is_swa: bool, pos: i64, raw: i64) {
+    for (j, out) in dst.iter_mut().enumerate() {
+        let j = j as i64;
+        *out = if j >= raw {
+            0
+        } else if is_swa {
+            g.swa_rel_pos(pos, j)
+        } else {
+            (raw - 1 - j).min(g.rel_extent).clamp(0, i64::from(i32::MAX)) as i32
+        };
+    }
+}
+
+/// Fill one visit's attention mask (`n_kv + 1` entries) for a query at `pos`:
+/// `0.0` for a visible key and for the trailing sink column, `-inf` for every
+/// slot the query must not see.
+fn fill_mask_into(dst: &mut [f32], g: RelGeo, is_swa: bool, pos: i64, raw: i64) {
+    let sink = dst.len().saturating_sub(1);
+    for (j, out) in dst.iter_mut().enumerate() {
+        let visible = if is_swa { g.swa_visible(pos, j as i64) } else { (j as i64) < raw };
+        *out = if j == sink || visible { 0.0 } else { f32::NEG_INFINITY };
+    }
+}
+
 impl Runner {
     /// Reject batch positions that would index outside the allocated KV arenas.
     fn check_ctx_span(&self, pos: i64, n: i64, what: &str) {
@@ -2457,33 +2678,30 @@ impl Runner {
     /// layer helpers
     fn is_swa_layer(&self, il: usize) -> bool { !self.cfg.is_conv_layer(il as u32) }
 
+    /// This runner's sliding-window geometry (see [`RelGeo`]).
+    fn rel_geo(&self) -> RelGeo {
+        RelGeo {
+            swa: self.swa,
+            rel_extent: i64::from(self.cfg.rel_extent),
+            swa_oracle: self.swa_oracle,
+            swa_legacy_min: self.swa_legacy_min,
+        }
+    }
+
     fn swa_capacity(&self) -> i64 { if self.swa_oracle { self.max_ctx } else { self.swa } }
 
-    fn swa_positions(&self, n: i64) -> i64 { if self.swa_oracle { n } else { n.min(self.swa) } }
+    fn swa_positions(&self, n: i64) -> i64 { self.rel_geo().swa_positions(n) }
 
-    fn swa_kv_idx(&self, pos: i64) -> i64 {
-        if self.swa_oracle { pos }
-        else if self.swa_legacy_min { pos.min(self.swa - 1) }
-        else { pos.rem_euclid(self.swa) }
+    fn swa_kv_idx(&self, pos: i64) -> i64 { self.rel_geo().swa_kv_idx(pos) }
+
+    /// Fill one visit's rel-pos vector (see [`fill_rel_pos_into`]).
+    fn fill_rel_pos(&self, dst: &mut [i32], is_swa: bool, pos: i64, raw: i64) {
+        fill_rel_pos_into(dst, self.rel_geo(), is_swa, pos, raw);
     }
 
-    fn swa_filled_count(&self, pos: i64) -> i64 { self.swa_positions(pos + 1) }
-
-    fn swa_filled(&self, pos: i64, slot: i64) -> bool {
-        if self.swa_oracle { 0 <= slot && slot <= pos }
-        else { 0 <= slot && slot < self.swa_filled_count(pos) }
-    }
-
-    fn swa_visible(&self, pos: i64, slot: i64) -> bool {
-        if self.swa_oracle { self.swa_filled(pos, slot) && slot + self.swa - 1 >= pos }
-        else { self.swa_filled(pos, slot) }
-    }
-
-    fn swa_rel_pos(&self, pos: i64, slot: i64) -> i32 {
-        let d = if self.swa_oracle { pos - slot }
-        else if self.swa_legacy_min { self.swa_filled_count(pos) - 1 - slot }
-        else { (pos - slot).rem_euclid(self.swa) };
-        d.min(self.cfg.rel_extent as i64) as i32
+    /// Fill one visit's attention mask (see [`fill_mask_into`]).
+    fn fill_mask(&self, dst: &mut [f32], is_swa: bool, pos: i64, raw: i64) {
+        fill_mask_into(dst, self.rel_geo(), is_swa, pos, raw);
     }
 
     fn swa_wrap_hazard(&self, pos: i64, n: i64) -> bool {
@@ -3126,7 +3344,7 @@ impl Runner {
         let (q, k, v, r, qkvr_fused) = if qkvr_active {
             let qkvr_total = hd * nh + 2 * hd * hkv + n_rel * nh;
             let qkvr_sink_w = l.attn_sink_proj.expect("sink");
-            let qkvr_rel_w = l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias");
+            let qkvr_rel_w = l.attn_rel_bias_pad.expect("relbias");
             let qkvr_sink = !env_flag!(NO_QKVR_SINK, "INKWELL_NO_QKVR_SINK")
                 && !env_flag!(NO_SINKRELBIAS_A, "INKWELL_NO_SINKRELBIAS")
                 && !use_kvq && step.dyn_nkv
@@ -3280,7 +3498,7 @@ impl Runner {
 
         // rel bias (upstream): table = mm(pad(rel_bias), r) - sinks; gather by distance
         let sink_w = l.attn_sink_proj.expect("sink");
-        let rel_w = l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias");
+        let rel_w = l.attn_rel_bias_pad.expect("relbias");
         let rel_pos = if is_swa { step.rel_pos_swa } else { step.rel_pos_full };
         let fuse_sink_relbias = !env_flag!(NO_SINKRELBIAS_B, "INKWELL_NO_SINKRELBIAS")
             && sink_relbias_fusable(sink_w, rel_w, n_rel);
@@ -3683,7 +3901,16 @@ impl Runner {
         } else {
             usize::MAX
         };
-        let input_copy_len = if direct_relbias { small_end } else { embd_off };
+        // Direct-relbias resolves the embedding row on device, so only the
+        // small inputs are copied; otherwise the copy ends at the packed row.
+        // `embd_off == usize::MAX` means no packed span at all.
+        let input_copy_len = if direct_relbias {
+            Some(small_end)
+        } else if embd_off == usize::MAX {
+            None
+        } else {
+            Some(embd_off)
+        };
         assert!(o <= buf_bytes,
             "step inputs {o} B exceed the {buf_bytes} B in_buf at max_ctx={}", self.max_ctx);
         // keep buf alive for the graph
@@ -3711,8 +3938,10 @@ impl Runner {
         cur = self.norm(cur, self.tok_norm);
         self.dump("embd0", cur);
 
-        // driver: prelude, n_passes loop, tail
-        let (start, end, np) = (6usize, 18usize, 3usize);
+        // driver: prelude, n_passes loop, tail, all from the config's visit plan
+        let plan = VisitPlan::new(&self.cfg);
+        debug_assert_eq!(plan.len(), self.visits.len(), "visit plan and KV slots agree");
+        let (start, end, np) = (plan.start, plan.end, plan.passes);
         let mut blocks: Vec<Ptr> = Vec::new();
         let mut vi = 0usize;
         for il in 0..start {
@@ -3755,12 +3984,12 @@ impl Runner {
                 vi += 1;
             }
         }
-        for il in end..24 {
+        for il in end..plan.n_layer {
             let (_il_v, slot) = self.visits[vi];
             cur = self.layer(il, il, slot, 0, cur, &mut blocks, None, &self.layers[il], &step);
             vi += 1;
         }
-        debug_assert_eq!(vi, 48);
+        debug_assert_eq!(vi, self.visits.len());
 
         // output head: mix → norm → lm_head → softcap → unpadded
         cur = t::reshape2(c, self.mix(&blocks, cur, self.output_res_query), n_embd, 1);
@@ -3830,8 +4059,17 @@ impl Runner {
     /// every graph node, kernel argument and device address is unchanged.
     fn step_cached(&mut self, id: u32, pos: i64, gc: &StepCache) -> Vec<f32> {
         let tb0 = std::time::Instant::now();
-        self.upload_step_inputs(&gc.step, id, pos);
-        self.upload_embd_row(id);
+        // The replay below is synchronous, so the single packed HtoD of
+        // `stage_pinned_inputs` is safe here and replaces the twelve synced
+        // per-tensor uploads of `upload_step_inputs`. The unpacked layout
+        // (`INKWELL_NO_ONEH2D`) has no packed span and keeps the slow path.
+        let packed = gc.embd_off != usize::MAX;
+        if packed {
+            let _ = self.stage_pinned_inputs(id, pos, gc);
+        } else {
+            self.upload_step_inputs(&gc.step, id, pos);
+            self.upload_embd_row(id);
+        }
         self.issue_moe_prefetch(pos);
         let prof = prof_enabled();
         if prof { eprintln!("PROF build={:.1}ms", tb0.elapsed().as_secs_f64()*1e3); }
@@ -3841,24 +4079,35 @@ impl Runner {
             self.dump_all();
         }
         if prof { eprintln!("PROF compute={:.1}ms", t0.elapsed().as_secs_f64() * 1e3); }
+        // Nothing is left enqueued: the copy and the replay both completed, so
+        // the pipeline flags must not claim `pos` for a later step.
+        if packed { self.set_marshaled(pos); }
+        self.set_queued(i64::MIN);
         self.read_logits(gc.out, Some(gc.out), prof)
     }
 
     /// Upload this step's input values into already buffer-assigned tensors.
     fn upload_step_inputs(&self, s: &Step, id: u32, pos: i64) {
+        // rel_pos[j] = distance (pos - key_pos) clamped to extent. Ring mode
+        // recovers the key position modulo swa; padded slots get a harmless
+        // index because their logits are masked to -inf before softmax.
+        let n_kv_full_raw = pos + 1;
+        let n_kv_swa_raw = self.swa_positions(pos + 1);
+        // Dynamic mode uploads exactly the written rows; the padded fallback
+        // uploads the whole fixed-width vector.
+        let (len_full, len_swa) = if s.dyn_nkv {
+            (n_kv_full_raw, n_kv_swa_raw)
+        } else {
+            (s.n_kv_full_pad, s.n_kv_swa_pad)
+        };
+        // One reused staging buffer per vector instead of a fresh `Vec` per
+        // upload: this runs on every cached decode step.
+        let mut scratch = self.host_scratch.borrow_mut();
         unsafe {
             t::set(s.ids, [id as i32].as_ptr().cast(), 0, 4);
             t::set(s.pos, [pos as i32].as_ptr().cast(), 0, 4);
             t::set(s.kv_idx_full, [pos as i32].as_ptr().cast(), 0, 4);
             t::set(s.kv_idx_swa, [self.swa_kv_idx(pos) as i32].as_ptr().cast(), 0, 4);
-            // rel_pos[j] = distance (pos - key_pos) clamped to extent. Ring mode
-            // recovers the key position modulo swa; padded slots get a harmless
-            // index because their logits are masked to -inf before softmax.
-            let n_kv_full_raw = pos + 1;
-            let rp = |nk: i64, raw: i64| -> Vec<i32> {
-                (0..nk).map(|j| if j < raw { (raw - 1 - j).min(self.cfg.rel_extent as i64) as i32 } else { 0 }).collect()
-            };
-            let n_kv_swa_raw = self.swa_positions(pos + 1);
             if let Some(nf) = s.n_kv_full_dev {
                 t::set(nf, [n_kv_full_raw as i32].as_ptr().cast(), 0, 4);
             }
@@ -3866,59 +4115,56 @@ impl Runner {
                 t::set(ns, [n_kv_swa_raw as i32].as_ptr().cast(), 0, 4);
             }
             if !s.direct_relbias {
-                let rp_f: Vec<i32> = if s.dyn_nkv {
-                    (0..n_kv_full_raw).map(|j| (n_kv_full_raw - 1 - j).min(self.cfg.rel_extent as i64) as i32).collect()
-                } else {
-                    rp(s.n_kv_full_pad, n_kv_full_raw)
-                };
-                let rp_s: Vec<i32> = if s.dyn_nkv {
-                    (0..n_kv_swa_raw).map(|j| self.swa_rel_pos(pos, j)).collect()
-                } else {
-                    (0..s.n_kv_swa_pad).map(|j| if self.swa_filled(pos, j) { self.swa_rel_pos(pos, j) } else { 0 }).collect()
-                };
-                t::set(s.rel_pos_full, rp_f.as_ptr().cast(), 0, rp_f.len() * 4);
-                t::set(s.rel_pos_swa, rp_s.as_ptr().cast(), 0, rp_s.len() * 4);
+                for (x, is_swa, len, raw) in [
+                    (s.rel_pos_full, false, len_full, n_kv_full_raw),
+                    (s.rel_pos_swa, true, len_swa, n_kv_swa_raw),
+                ] {
+                    let n = usize::try_from(len).expect("n_kv fits usize");
+                    let rp = slice_mut(&mut scratch.rel_pos, n);
+                    self.fill_rel_pos(rp, is_swa, pos, raw);
+                    t::set(x, rp.as_ptr().cast(), 0, n * 4);
+                }
             }
-            // Dynamic mode never reads padding, so its mask is all zero.  The
-            // fallback preserves master's -inf padded columns (plus the sink 0).
-            let mk = |nk: i64, raw: i64| -> Vec<f32> {
-                (0..=nk).map(|j| if s.dyn_nkv || j < raw || j == nk { 0.0 } else { f32::NEG_INFINITY }).collect()
-            };
             if s.direct_relbias {
                 // The mask is a fixed all-zero vector here: zero the device
-                // inputs once per buffer instead of re-allocating and uploading
-                // ~256 KiB of zeros on every decode step. The key carries the
-                // byte lengths too, so a mask that grew under a recycled
-                // address is zeroed again instead of being trusted.
+                // inputs once per buffer instead of uploading ~256 KiB of zeros
+                // on every decode step. The key carries the byte lengths too, so
+                // a mask that grew under a recycled address is zeroed again
+                // instead of being trusted.
                 let key = relbias_mask_key(
                     (inkwell_ggml::ink_tensor_data(s.mask_full.0) as usize, t::nbytes(s.mask_full)),
                     (inkwell_ggml::ink_tensor_data(s.mask_swa.0) as usize, t::nbytes(s.mask_swa)));
                 if self.relbias_zeroed.get() != key {
-                    let mk_f = vec![0.0f32; (s.cap_full + 1) as usize];
-                    let mk_s = vec![0.0f32; (s.cap_swa + 1) as usize];
-                    t::set(s.mask_full, mk_f.as_ptr().cast(), 0, mk_f.len() * 4);
-                    t::set(s.mask_swa, mk_s.as_ptr().cast(), 0, mk_s.len() * 4);
+                    for (x, cap) in [(s.mask_full, s.cap_full), (s.mask_swa, s.cap_swa)] {
+                        let n = usize::try_from(cap + 1).expect("n_kv + 1 fits usize");
+                        let mk = slice_mut(&mut scratch.mask, n);
+                        mk.fill(0.0);
+                        t::set(x, mk.as_ptr().cast(), 0, n * 4);
+                    }
                     self.relbias_zeroed.set(key);
                 }
             } else {
                 // Real masks are about to land in these buffers: any zeroed
                 // direct-relbias state is stale.
                 self.relbias_zeroed.set((0, 0, 0, 0));
-                let mk_f: Vec<f32> = if s.dyn_nkv {
-                    vec![0.0; (n_kv_full_raw + 1) as usize]
-                } else {
-                    mk(s.n_kv_full_pad, n_kv_full_raw)
-                };
-                let mk_s: Vec<f32> = if s.dyn_nkv {
-                    (0..=n_kv_swa_raw).map(|j| if j == n_kv_swa_raw || self.swa_visible(pos, j) { 0.0 } else { f32::NEG_INFINITY }).collect()
-                } else {
-                    (0..=s.n_kv_swa_pad).map(|j| if j == s.n_kv_swa_pad || self.swa_visible(pos, j) { 0.0 } else { f32::NEG_INFINITY }).collect()
-                };
-                t::set(s.mask_full, mk_f.as_ptr().cast(), 0, mk_f.len() * 4);
-                t::set(s.mask_swa, mk_s.as_ptr().cast(), 0, mk_s.len() * 4);
+                for (x, is_swa, len, raw) in [
+                    (s.mask_full, false, len_full, n_kv_full_raw),
+                    (s.mask_swa, true, len_swa, n_kv_swa_raw),
+                ] {
+                    let n = usize::try_from(len + 1).expect("n_kv + 1 fits usize");
+                    let mk = slice_mut(&mut scratch.mask, n);
+                    self.fill_mask(mk, is_swa, pos, raw);
+                    t::set(x, mk.as_ptr().cast(), 0, n * 4);
+                }
             }
-            let z = vec![0f32; (t::ne(s.sink_zero, 2) * t::ne(s.sink_zero, 3)) as usize];
-            t::set(s.sink_zero, z.as_ptr().cast(), 0, z.len() * 4);
+            // sink_zero is all zeros and never written: a stack block instead
+            // of a heap `Vec` on every step.
+            let n_sink = usize::try_from(t::ne(s.sink_zero, 2) * t::ne(s.sink_zero, 3))
+                .expect("sink lane count fits usize");
+            let zeros = [0f32; 32];
+            assert!(n_sink <= zeros.len(),
+                "sink_zero has {n_sink} lanes; the stack block holds {}", zeros.len());
+            t::set(s.sink_zero, zeros.as_ptr().cast(), 0, n_sink * 4);
         }
     }
 
@@ -3930,7 +4176,8 @@ impl Runner {
     fn upload_embd_row(&self, id: u32) {
         // Reused across tokens: this runs once per decode step, and a fresh
         // 9 KiB row per token was pure allocator traffic.
-        let mut row = self.host_row.borrow_mut();
+        let mut scratch = self.host_scratch.borrow_mut();
+        let row = scratch.row(2304);
         unsafe { dequant_embd_row(self.embd_src, self.embd_rows, id, row.as_mut_ptr()) };
         unsafe { t::set(self.embd_row, row.as_ptr().cast(), 0, row.len() * 4) };
     }
@@ -3993,11 +4240,11 @@ impl Runner {
         if let Some(out) = hidden {
             // one reused row: a fresh 9 KiB buffer per token was allocator
             // traffic on the decode fast path
-            let mut normed = self.host_row.borrow_mut();
-            if normed.len() != n_embd { normed.resize(n_embd, 0.0); }
+            let mut scratch = self.host_scratch.borrow_mut();
+            let normed = scratch.row(n_embd);
             unsafe { t::get(out, normed.as_mut_ptr().cast(), 0, n_embd * 4) };
             let (w, x_dev, y_dev) = self.out_head.as_mut().expect("own head");
-            x_dev.write(&normed);
+            x_dev.write(normed);
             unsafe {
                 inkwell_cuda::mmvq_iq4_xs_moe(
                     w.dev_ptr(), x_dev.dev_ptr(), y_dev, 201024, 2304, 2304, 1);
@@ -4145,6 +4392,9 @@ impl Runner {
     /// `ids` is written by the caller once the token id is known; the
     /// sink_zero region stays zeroed since buffer init.
     fn marshal_inputs(&self, s: &Step, offs: &[usize; 11], pos: i64, dst: *mut u8) {
+        // SAFETY: the caller passes the `in_pin` mirror for `pos`, and
+        // `check_in_span` proved at build time that its `in_span` covers every
+        // offset in `offs` at the tensor's full width.
         unsafe {
             (dst.add(offs[1]) as *mut i32).write(pos as i32);
             (dst.add(offs[2]) as *mut i32).write(pos as i32);
@@ -4155,49 +4405,35 @@ impl Runner {
                 (dst.add(offs[9]) as *mut i32).write(nfr as i32);
                 (dst.add(offs[10]) as *mut i32).write(nsr as i32);
             }
+            // Dynamic mode rewrites exactly the written rows, the padded
+            // fallback the whole fixed-width vector.
+            let n_full = if s.dyn_nkv { nfr } else { s.cap_full };
+            let n_swa = if s.dyn_nkv { nsr } else { s.cap_swa };
             if !s.direct_relbias {
-                let ext = self.cfg.rel_extent as i64;
-                let rf = dst.add(offs[4]) as *mut i32;
-                if s.dyn_nkv {
-                    for j in 0..nfr {
-                        rf.add(j as usize).write((nfr - 1 - j).min(ext) as i32);
-                    }
-                } else {
-                    for j in 0..s.cap_full {
-                        rf.add(j as usize).write(if j < nfr { (nfr - 1 - j).min(ext) as i32 } else { 0 });
-                    }
-                }
-                let rs = dst.add(offs[5]) as *mut i32;
-                if s.dyn_nkv {
-                    for j in 0..nsr {
-                        rs.add(j as usize).write(self.swa_rel_pos(pos, j));
-                    }
-                } else {
-                    for j in 0..s.cap_swa {
-                        rs.add(j as usize).write(if self.swa_filled(pos, j) { self.swa_rel_pos(pos, j) } else { 0 });
-                    }
-                }
+                let rf = std::slice::from_raw_parts_mut(dst.add(offs[4]).cast::<i32>(),
+                    usize::try_from(n_full).expect("n_kv fits usize"));
+                self.fill_rel_pos(rf, false, pos, nfr);
+                let rs = std::slice::from_raw_parts_mut(dst.add(offs[5]).cast::<i32>(),
+                    usize::try_from(n_swa).expect("n_kv fits usize"));
+                self.fill_rel_pos(rs, true, pos, nsr);
             }
             if s.dyn_nkv {
                 if self.swa_oracle {
                     // Non-zero mask bytes reach the device input buffer below:
                     // the one-shot direct-relbias zeroing is stale after this.
                     self.relbias_zeroed.set((0, 0, 0, 0));
-                    let ms = dst.add(offs[7]) as *mut f32;
-                    for j in 0..=nsr {
-                        ms.add(j as usize).write(if j == nsr || self.swa_visible(pos, j) { 0.0 } else { f32::NEG_INFINITY });
-                    }
+                    let ms = std::slice::from_raw_parts_mut(dst.add(offs[7]).cast::<f32>(),
+                        usize::try_from(nsr + 1).expect("n_kv + 1 fits usize"));
+                    self.fill_mask(ms, true, pos, nsr);
                 }
             } else {
                 self.relbias_zeroed.set((0, 0, 0, 0));
-                let mf = dst.add(offs[6]) as *mut f32;
-                for j in 0..=s.n_kv_full_pad {
-                    mf.add(j as usize).write(if j < nfr || j == s.n_kv_full_pad { 0.0 } else { f32::NEG_INFINITY });
-                }
-                let ms = dst.add(offs[7]) as *mut f32;
-                for j in 0..=s.n_kv_swa_pad {
-                    ms.add(j as usize).write(if j == s.n_kv_swa_pad || self.swa_visible(pos, j) { 0.0 } else { f32::NEG_INFINITY });
-                }
+                let mf = std::slice::from_raw_parts_mut(dst.add(offs[6]).cast::<f32>(),
+                    usize::try_from(s.n_kv_full_pad + 1).expect("n_kv + 1 fits usize"));
+                self.fill_mask(mf, false, pos, nfr);
+                let ms = std::slice::from_raw_parts_mut(dst.add(offs[7]).cast::<f32>(),
+                    usize::try_from(s.n_kv_swa_pad + 1).expect("n_kv + 1 fits usize"));
+                self.fill_mask(ms, true, pos, nsr);
             }
         }
     }
@@ -4212,9 +4448,10 @@ impl Runner {
             inkwell_cuda::set_stream(inkwell_ggml::cuda_stream());
             if let Some((w, x_dev, y_dev)) = self.out_head.as_mut() {
                 // own-head: normed activations -> host-launched IQ4_XS mmvq
-                let mut normed = vec![0f32; ne];
+                let mut scratch = self.host_scratch.borrow_mut();
+                let normed = scratch.row(ne);
                 t::get(gc.out, normed.as_mut_ptr().cast(), 0, ne * 4);
-                x_dev.write(&normed);
+                x_dev.write(normed);
                 inkwell_cuda::mmvq_iq4_xs_moe(
                     w.dev_ptr(), x_dev.dev_ptr(), y_dev, 201024, 2304, 2304, 1);
                 inkwell_cuda::softcap(y_dev, cap);
@@ -4411,14 +4648,16 @@ impl Runner {
         let (_, ty, stride) = self.embd_src;
         let dev_resolve = ty == -2 && !self.embd_dev.is_null();
         let pipeline = premarshal && !no_pipe && gc.embd_off != usize::MAX
+            && gc.input_copy_len.is_some()
             && self.out_head.is_none() && !prefetch_active && dev_resolve;
         if pipeline {
             let next_pin = sp.inp[(next & 1) as usize];
+            let copy_len = gc.input_copy_len.expect("pipeline requires a packed input span");
             self.marshal_inputs(&gc.step, &gc.in_offs, next, next_pin);
             unsafe {
                 inkwell_cuda::set_stream(inkwell_ggml::cuda_stream());
                 let base = inkwell_ggml::ink_buf_base(self.in_buf.as_ref().expect("in_buf").ptr().0);
-                inkwell_cuda::memcpy_h2d_async(base, next_pin.cast_const().cast(), gc.input_copy_len);
+                inkwell_cuda::memcpy_h2d_async(base, next_pin.cast_const().cast(), copy_len);
                 let b = base as *mut u8;
                 inkwell_cuda::pipe_resolve_async(
                     sp.am.cast(), self.embd_dev.cast_const(), stride,
@@ -4724,7 +4963,7 @@ impl Runner {
             }
             let inputs0_j = self.tokslice(c, inputs[0], n_embd, j as i64);
             let sinks = t::mmq(c, l.attn_sink_proj.expect("sink"), inputs0_j);
-            let table = t::mmq(c, l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias"), r_j);
+            let table = t::mmq(c, l.attn_rel_bias_pad.expect("relbias"), r_j);
             let table = t::sub(c, table, t::reshape3(c, sinks, 1, nh, 1));
             let table = t::cont(c, t::permute(c, table, 1, 0, 2, 3));
             let rel_pos = if is_swa { step.rel_pos_swa[j] } else { step.rel_pos_full[j] };
@@ -4895,6 +5134,10 @@ impl Runner {
             f.read_exact(&mut v).expect("read state tensor");
             unsafe { t::set(x, v.as_ptr(), 0, n) };
         }
+        // `memcpy_h2d_async` only enqueues the copy: the host staging bytes must
+        // outlive it, so keep every chunk and drain the stream once at the end
+        // instead of dropping the buffer that the pending copy still reads.
+        let mut keep: Vec<Vec<u8>> = Vec::with_capacity(qpasses.len());
         for q in qpasses {
             f.read_exact(&mut u64b).expect("read quantized state length");
             let n = u64::from_le_bytes(u64b) as usize;
@@ -4902,7 +5145,10 @@ impl Runner {
             let mut v = vec![0u8; n];
             f.read_exact(&mut v).expect("read quantized state");
             unsafe { inkwell_cuda::memcpy_h2d_async(q.buf.dev_ptr(), v.as_ptr().cast(), n) };
+            keep.push(v);
         }
+        if !keep.is_empty() { inkwell_cuda::DevBuf::sync(); }
+        drop(keep);
     }
 
     /// Verify forward: run `ids[NT]` at positions `pos..pos+NT` through the full
@@ -4971,44 +5217,37 @@ impl Runner {
         let embd8 = t::new(c, F32, &[n_embd, NT as i64]);
         unsafe { inkwell_ggml::ink_set_input(embd8.0) };
         unsafe { inkwell_ggml::ink_set_input(step.tau8.0) };
-        let mut small: Vec<Ptr> = vec![embd8, step.tau8];
-        let mut sets: Vec<(Ptr, Vec<i32>)> = Vec::new();
-        let mut setf: Vec<(Ptr, Vec<f32>)> = Vec::new();
+        // Per-token input tensors in creation order, with the coordinates the
+        // rel-pos/mask fills need; the payloads are written from `HostScratch`
+        // once every input is buffer-assigned (no per-tensor `Vec`).
+        let mut small: Vec<Ptr> = Vec::with_capacity(2 + 6 * NT);
+        small.push(embd8);
+        small.push(step.tau8);
+        let mut fill_plan: Vec<(Ptr, Ptr, bool, i64, i64)> = Vec::with_capacity(2 * NT);
         for j in 0..NT {
-            for (arr, v) in [(&mut step.kv_idx_full, (pos + j as i64) as i32),
-                             (&mut step.kv_idx_swa, self.swa_kv_idx(pos + j as i64) as i32)] {
-                let t0 = t::new(c, I32, &[1]);
-                unsafe { inkwell_ggml::ink_set_input(t0.0) };
-                sets.push((t0, vec![v]));
-                arr[j] = t0;
-                small.push(t0);
+            let ppos = pos + j as i64;
+            step.kv_idx_full[j] = t::new(c, I32, &[1]);
+            step.kv_idx_swa[j] = t::new(c, I32, &[1]);
+            unsafe {
+                inkwell_ggml::ink_set_input(step.kv_idx_full[j].0);
+                inkwell_ggml::ink_set_input(step.kv_idx_swa[j].0);
             }
+            small.push(step.kv_idx_full[j]);
+            small.push(step.kv_idx_swa[j]);
             for is_swa in [true, false] {
-                let ppos = pos + j as i64;
                 let (nk, raw) = if is_swa { (n_kv_swa, self.swa_positions(ppos + 1)) }
                                 else { (n_kv_full, ppos + 1) };
-                // rel_pos[i] = distance to the key in slot i, clamped to extent
-                let rp: Vec<i32> = (0..nk).map(|i| {
-                    if i >= raw { 0 }
-                    else if is_swa { self.swa_rel_pos(ppos, i) }
-                    else { (raw - 1 - i).min(self.cfg.rel_extent as i64) as i32 }
-                }).collect();
                 let t_rp = t::new(c, I32, &[nk, 1]);
-                let mk: Vec<f32> = (0..=nk).map(|i| {
-                    let visible = if is_swa { self.swa_visible(ppos, i) } else { i < raw };
-                    if i == nk || visible { 0.0 } else { f32::NEG_INFINITY }
-                }).collect();
                 let t_mk = t::new(c, F32, &[nk + 1, 1, 1, 1]);
                 unsafe {
                     inkwell_ggml::ink_set_input(t_rp.0);
                     inkwell_ggml::ink_set_input(t_mk.0);
                 }
-                sets.push((t_rp, rp));
-                setf.push((t_mk, mk));
                 if is_swa { step.rel_pos_swa[j] = t_rp; step.mask_swa[j] = t_mk; }
                 else { step.rel_pos_full[j] = t_rp; step.mask_full[j] = t_mk; }
                 small.push(t_rp);
                 small.push(t_mk);
+                fill_plan.push((t_rp, t_mk, is_swa, ppos, raw));
             }
         }
         // assign all inputs into the device in_buf
@@ -5022,32 +5261,48 @@ impl Runner {
         assert!(o <= buf_bytes, "step_block inputs {o} B exceed the {buf_bytes} B in_buf");
         let _ = buf;
         // now that every input is buffer-assigned, upload values
-        for (t0, v) in &sets {
-            unsafe { t::set(*t0, v.as_ptr().cast(), 0, v.len() * 4) };
-        }
-        for (t0, v) in &setf {
-            unsafe { t::set(*t0, v.as_ptr().cast(), 0, v.len() * 4) };
-        }
-        // tau values + embd rows
-        let tau: Vec<f32> = (0..NT).map(|j| {
-            let p = (pos + j as i64 + 1) as f32;
-            // serial: scale_bias(ln, alpha, 1) = alpha*ln + 1
-            self.cfg.log_scale_alpha * (p / self.cfg.log_scale_floor as f32).max(1.0).ln() + 1.0
-        }).collect();
-        unsafe { t::set(step.tau8, tau.as_ptr().cast(), 0, tau.len() * 4) };
         {
-            let mut rows = vec![0f32; 2304 * NT];
+            let mut scratch = self.host_scratch.borrow_mut();
+            for j in 0..NT {
+                let ppos = pos + j as i64;
+                for (x, v) in [(step.kv_idx_full[j], ppos),
+                               (step.kv_idx_swa[j], self.swa_kv_idx(ppos))] {
+                    let v = [i32::try_from(v).expect("kv index fits i32")];
+                    unsafe { t::set(x, v.as_ptr().cast(), 0, 4) };
+                }
+            }
+            for &(t_rp, t_mk, is_swa, ppos, raw) in &fill_plan {
+                let n = usize::try_from(t::ne(t_rp, 0)).expect("n_kv fits usize");
+                let rp = slice_mut(&mut scratch.rel_pos, n);
+                self.fill_rel_pos(rp, is_swa, ppos, raw);
+                unsafe { t::set(t_rp, rp.as_ptr().cast(), 0, n * 4) };
+                let mk = slice_mut(&mut scratch.mask, n + 1);
+                self.fill_mask(mk, is_swa, ppos, raw);
+                unsafe { t::set(t_mk, mk.as_ptr().cast(), 0, (n + 1) * 4) };
+            }
+            // tau values + embd rows, from the same reused buffers
+            for (j, slot) in slice_mut(&mut scratch.tau, NT).iter_mut().enumerate() {
+                let p = (pos + j as i64 + 1) as f32;
+                // serial: scale_bias(ln, alpha, 1) = alpha*ln + 1
+                *slot = self.cfg.log_scale_alpha * (p / self.cfg.log_scale_floor as f32).max(1.0).ln() + 1.0;
+            }
+            unsafe { t::set(step.tau8, scratch.tau.as_ptr().cast(), 0, NT * 4) };
+            let ne = usize::try_from(n_embd).expect("n_embd fits usize");
+            let rows = slice_mut(&mut scratch.embd_rows, ne * NT);
             for (j, id) in ids.iter().enumerate() {
                 unsafe {
-                    dequant_embd_row(self.embd_src, self.embd_rows, *id, rows[j * 2304..].as_mut_ptr());
+                    dequant_embd_row(self.embd_src, self.embd_rows, *id,
+                        rows[j * ne..].as_mut_ptr());
                 }
             }
             unsafe { t::set(embd8, rows.as_ptr().cast(), 0, rows.len() * 4) };
         }
         let mut cur = self.norm(embd8, self.tok_norm);
 
-        // driver
-        let (start, end, np) = (6usize, 18usize, 3usize);
+        // driver: same config visit plan as the single-token path
+        let plan = VisitPlan::new(&self.cfg);
+        debug_assert_eq!(plan.len(), self.visits.len(), "visit plan and KV slots agree");
+        let (start, end, np) = (plan.start, plan.end, plan.passes);
         let mut blocks: Vec<Ptr> = Vec::new();
         let mut vi = 0usize;
         for il in 0..start {
@@ -5079,13 +5334,13 @@ impl Runner {
                 vi += 1;
             }
         }
-        for il in end..24 {
+        for il in end..plan.n_layer {
             let (_il_v, slot) = self.visits[vi];
             self.feat_tap(&c, vi, cur);
             cur = self.layer_blk(il, il, slot, 0, cur, &mut blocks, None, &self.layers[il], &step);
             vi += 1;
         }
-        debug_assert_eq!(vi, 48);
+        debug_assert_eq!(vi, self.visits.len());
 
         cur = t::reshape2(c, self.mix8(&blocks, cur, self.output_res_query), n_embd, NT as i64);
         cur = self.norm(cur, self.output_norm);
@@ -6249,7 +6504,7 @@ impl Runner {
             // path is active (m3a, default on). Reinterpreting those bytes as
             // FP32 silently corrupts every prefill attention bias, so dispatch
             // on the real tensor type.
-            let rb = l.attn_rel_bias_pad.or(l.attn_rel_bias).expect("relbias");
+            let rb = l.attn_rel_bias_pad.expect("relbias");
             if inkwell_ggml::ink_tensor_type(rb.0) == BF16 {
                 inkwell_cuda::pf_expand_rel_bf16_async(tdata(rb).cast(), a.ptr("rel"));
             } else {
@@ -6594,17 +6849,23 @@ impl Runner {
             borrowed_layer.map_or(String::new(), |l| format!(" borrowed=L{l}")));
         let mut pos = pos0;
         let mut out_logits = Vec::new();
-        let seq: Vec<usize> = (0..6)
-            .chain((0..3).flat_map(|_| 6..18))
-            .chain(18..24)
-            .collect();
+        let plan = VisitPlan::new(&self.cfg);
+        debug_assert_eq!(plan.len(), self.visits.len(), "visit plan and KV slots agree");
+        let seq: Vec<usize> = plan.layers().collect();
         let host_positions: Vec<usize> = seq.iter().enumerate()
             .filter_map(|(pos, &il)| pf_host_experts(self, il).map(|_| pos))
             .collect();
+        // See the `host_ids_keep` push inside the loop.
+        let mut host_ids_keep: Vec<Vec<i32>> = Vec::new();
         for chunk in ids.chunks(cmax) {
             let c = chunk.len();
             a.c = c;
             let host_ids: Vec<i32> = chunk.iter().map(|&x| x as i32).collect();
+            // The async HtoD below reads these bytes long after this iteration
+            // ends, and the stream is only drained after the whole chunk loop:
+            // keep them alive until then (4 B/token).
+            host_ids_keep.push(host_ids);
+            let host_ids = host_ids_keep.last().expect("just pushed");
             unsafe {
                 inkwell_cuda::memcpy_h2d_async(a.ptr("tokids").cast(), host_ids.as_ptr().cast(), c*4);
                 let embd_dev: *const u8 = if self.embd_dev.is_null() { self.embd_src.0 } else { self.embd_dev.cast() };
@@ -6626,7 +6887,7 @@ impl Runner {
                     }
                 }
             }
-            for il in 0..6 {
+            for il in plan.prelude() {
                 let (md, next_host) = pf_stage_next(self, expert_stage.as_mut(), &mut staged_pos,
                     &mut prep_idx, &host_positions, &seq, seq_pos, micro);
                 self.pf_layer(&a, il, il, self.visits[vi].1, 0, &mut blocks, "cur", false, pos, md, micro_stage.as_mut(), next_host);
@@ -6635,7 +6896,7 @@ impl Runner {
             }
             pf_copy(a.ptr("prelude"), a.ptr("cur"), c*2304*4);
             let prelude_blocks = blocks.clone();
-            for pass in 0..3 {
+            for pass in 0..plan.passes {
                 if pass > 0 {
                     // The loop message bank is the layer-12 residual checkpoint of the
                     // previous pass; bank_out is that pass's final loop output.
@@ -6644,7 +6905,7 @@ impl Runner {
                     pf_copy(a.ptr("cur"), a.ptr("prelude"), c*2304*4);
                     blocks = prelude_blocks.clone();
                 }
-                for ip in 6..18 {
+                for ip in plan.loop_region() {
                     let (md, next_host) = pf_stage_next(self, expert_stage.as_mut(), &mut staged_pos,
                         &mut prep_idx, &host_positions, &seq, seq_pos, micro);
                     self.pf_layer(&a, ip, ip, self.visits[vi].1, pass, &mut blocks, "cur", pass > 0, pos, md, micro_stage.as_mut(), next_host);
@@ -6652,13 +6913,14 @@ impl Runner {
                     seq_pos += 1;
                 }
             }
-            for il in 18..24 {
+            for il in plan.tail() {
                 let (md, next_host) = pf_stage_next(self, expert_stage.as_mut(), &mut staged_pos,
                     &mut prep_idx, &host_positions, &seq, seq_pos, micro);
                 self.pf_layer(&a, il, il, self.visits[vi].1, 0, &mut blocks, "cur", false, pos, md, micro_stage.as_mut(), next_host);
                 vi += 1;
                 seq_pos += 1;
             }
+            debug_assert_eq!(vi, self.visits.len(), "prefill drove every layer visit");
             // final mix + norm; compute lm_head only for the last row of the final chunk.
             let is_last_chunk = pos + c as i64 == pos0 + ids.len() as i64;
             if is_last_chunk && want_logits {
@@ -7105,5 +7367,291 @@ mod graph_lifetime_tests {
             "equal keys must not re-zero every step");
         let other_swa = relbias_mask_key((0x1000, 65_540), (0x3000, 4100));
         assert_ne!(same_ptr_short, other_swa, "swa pointer is part of the key");
+    }
+}
+
+#[cfg(test)]
+mod block_input_tests {
+    use super::{
+        clamp_pin_copy_threads, fill_mask_into, fill_rel_pos_into, plan_visits, slice_mut,
+        stepprof_push, HostScratch, RelGeo, StepProfRow, VisitPlan, NT, STEP_PROF_MAX_ROWS,
+        STEP_PROF_ROWS,
+    };
+    use inkwell_core::InklingConfig;
+    use std::hint::black_box;
+
+    /// The shipped ring (`swa = 1024`) is too wide to eyeball in a test, so the
+    /// same geometry runs with an 8-slot ring.
+    fn geo() -> RelGeo {
+        RelGeo { swa: 8, rel_extent: 1024, swa_oracle: false, swa_legacy_min: false }
+    }
+
+    /// Full attention: the distance back from the query, `0` past the written
+    /// rows, clamped to `rel_extent`.
+    #[test]
+    fn rel_pos_full_attention_counts_back_from_the_query() {
+        let g = geo();
+        for pos in [0i64, 7, 8, 13] {
+            let mut v = vec![0i32; (pos + 1) as usize];
+            fill_rel_pos_into(&mut v, g, false, pos, pos + 1);
+            let want: Vec<i32> = (0..=pos)
+                .map(|j| i32::try_from(pos - j).expect("fits i32"))
+                .collect();
+            assert_eq!(v, want, "pos={pos}");
+        }
+        // padding past `raw` is harmlessly 0 (its mask column is -inf)
+        let mut v = vec![-1i32; 6];
+        fill_rel_pos_into(&mut v, g, false, 2, 3);
+        assert_eq!(v, [2, 1, 0, 0, 0, 0]);
+        // clamped to rel_extent: distances 9, 8, 7 all cap at 1
+        let mut v = vec![0i32; 3];
+        fill_rel_pos_into(&mut v, RelGeo { rel_extent: 1, ..g }, false, 9, 10);
+        assert_eq!(v, [1, 1, 1]);
+    }
+
+    /// Sliding window: the distance wraps with the ring. `swa - 1` is the last
+    /// position with no wrap, `swa` the first with one, `swa + 5` five later.
+    #[test]
+    fn rel_pos_sliding_window_follows_the_ring() {
+        let g = geo();
+        let mut v = vec![0i32; 8];
+        fill_rel_pos_into(&mut v, g, true, 3, 4);
+        assert_eq!(v, [3, 2, 1, 0, 0, 0, 0, 0], "ring still filling");
+
+        let mut v = vec![0i32; 8];
+        fill_rel_pos_into(&mut v, g, true, 7, 8);
+        assert_eq!(v, [7, 6, 5, 4, 3, 2, 1, 0], "exactly full at swa - 1");
+
+        let mut v = vec![0i32; 8];
+        fill_rel_pos_into(&mut v, g, true, 8, 8);
+        assert_eq!(v, [0, 7, 6, 5, 4, 3, 2, 1], "slot 0 wrapped at swa");
+
+        let mut v = vec![0i32; 8];
+        fill_rel_pos_into(&mut v, g, true, 13, 8);
+        assert_eq!(v, [5, 4, 3, 2, 1, 0, 7, 6], "still wrapped at swa + 5");
+
+        // oracle mode is not a ring: the position itself, and `swa` slots of it
+        let o = RelGeo { swa_oracle: true, ..g };
+        let mut v = vec![0i32; 4];
+        fill_rel_pos_into(&mut v, o, true, 13, 14);
+        assert_eq!(v, [13, 12, 11, 10]);
+    }
+
+    /// Full-attention mask: `-inf` on unwritten rows, `0` on the sink column.
+    #[test]
+    fn mask_full_attention_hides_padding_and_keeps_the_sink_column() {
+        let g = geo();
+        let mut m = vec![0f32; 6];
+        fill_mask_into(&mut m, g, false, 2, 3);
+        assert_eq!(m, [0.0, 0.0, 0.0, f32::NEG_INFINITY, f32::NEG_INFINITY, 0.0]);
+
+        // dynamic n_kv: the vector is exactly as wide as the written rows
+        let mut m = vec![f32::NEG_INFINITY; 4];
+        fill_mask_into(&mut m, g, false, 2, 3);
+        assert_eq!(m, [0.0, 0.0, 0.0, 0.0]);
+
+        // position 0 sees only its own row
+        let mut m = vec![0f32; 3];
+        fill_mask_into(&mut m, g, false, 0, 1);
+        assert_eq!(m, [0.0, f32::NEG_INFINITY, 0.0]);
+    }
+
+    /// Sliding-window mask: unfilled slots are `-inf` until the ring is full,
+    /// and the sink column is always `0`.
+    #[test]
+    fn mask_sliding_window_hides_unfilled_slots() {
+        let g = geo();
+        let mut m = vec![0f32; 9];
+        fill_mask_into(&mut m, g, true, 3, 4);
+        assert_eq!(m, [0.0, 0.0, 0.0, 0.0,
+                       f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY,
+                       0.0], "only the 4 written rows are visible");
+
+        for pos in [7i64, 8, 13] {
+            let mut m = vec![f32::NEG_INFINITY; 9];
+            fill_mask_into(&mut m, g, true, pos, 8);
+            assert!(m.iter().all(|&x| x == 0.0), "full ring at pos={pos}: {m:?}");
+        }
+    }
+
+    /// `step_block` fills eight tiles' worth of payload per block. Every buffer
+    /// must keep its allocation across blocks, or the reuse buys nothing.
+    #[test]
+    fn host_scratch_buffers_are_reused_across_blocks() {
+        let g = geo();
+        let (n_full, n_swa) = (4096usize, 8usize);
+        let mut s = HostScratch::default();
+        let mut caps: Option<[usize; 5]> = None;
+        for round in 0..8i64 {
+            for _ in 0..NT {
+                let rp = slice_mut(&mut s.rel_pos, n_full);
+                fill_rel_pos_into(rp, g, false, round, round + 1);
+                let mk = slice_mut(&mut s.mask, n_full + 1);
+                fill_mask_into(mk, g, false, round, round + 1);
+                // the narrow ring-sized vector of the same token must reuse the
+                // wide allocation instead of re-zeroing it
+                let rp = slice_mut(&mut s.rel_pos, n_swa);
+                fill_rel_pos_into(rp, g, true, round, 8);
+                let mk = slice_mut(&mut s.mask, n_swa + 1);
+                fill_mask_into(mk, g, true, round, 8);
+            }
+            slice_mut(&mut s.tau, NT).fill(0.0);
+            slice_mut(&mut s.embd_rows, 2304 * NT).fill(0.0);
+            s.row(2304).fill(0.0);
+            let now = [s.rel_pos.capacity(), s.mask.capacity(), s.tau.capacity(),
+                       s.embd_rows.capacity(), s.host_row.capacity()];
+            match caps {
+                None => caps = Some(now),
+                Some(first) => assert_eq!(first, now, "reallocation in round {round}"),
+            }
+        }
+        // high-water mark: a narrow fill after a wide one must not shrink
+        assert_eq!(s.rel_pos.len(), n_full, "the buffer keeps its widest fill");
+        assert_eq!(s.mask.len(), n_full + 1);
+    }
+
+    /// `INKWELL_PIN_COPY_THREADS` spawns that many loader threads, so it has to
+    /// be clamped: the default is 1 and a typo cannot become a thread bomb.
+    #[test]
+    fn pin_copy_threads_are_clamped() {
+        assert_eq!(clamp_pin_copy_threads(None, 8), 1, "unset means one thread");
+        assert_eq!(clamp_pin_copy_threads(Some(1), 8), 1);
+        assert_eq!(clamp_pin_copy_threads(Some(4), 8), 4);
+        assert_eq!(clamp_pin_copy_threads(Some(8), 8), 8);
+        assert_eq!(clamp_pin_copy_threads(Some(100_000), 8), 8);
+        assert_eq!(clamp_pin_copy_threads(Some(0), 8), 1, "0 workers would copy nothing");
+        assert_eq!(clamp_pin_copy_threads(Some(3), 0), 1, "degenerate ceiling");
+    }
+
+    /// `INKWELL_STEPPROF` collects a row per token; a long run must not grow the
+    /// table without bound.
+    #[test]
+    fn stepprof_rows_are_capped() {
+        for i in 0..STEP_PROF_MAX_ROWS + 16 {
+            stepprof_push(StepProfRow { marshal: i as u64, ..StepProfRow::default() });
+        }
+        let n = STEP_PROF_ROWS.lock().expect("stepprof mutex").len();
+        assert_eq!(n, STEP_PROF_MAX_ROWS, "the table stopped at the cap");
+    }
+
+    /// The visit plan drives the graph build, `step_block` and prefill: it has
+    /// to reproduce `plan_visits` for any layer/loop layout, not just 24/6/18/3.
+    #[test]
+    fn visit_plan_matches_plan_visits_for_any_layout() {
+        let base = InklingConfig::rexl3();
+        for (n_layer, start, end, n_loop) in
+            [(24u32, 6u32, 18u32, 3u32), (12, 4, 8, 2), (16, 2, 14, 1), (10, 0, 10, 4)]
+        {
+            let mut cfg = base.clone();
+            cfg.n_layer = n_layer;
+            cfg.loop_start = start;
+            cfg.loop_end = end;
+            cfg.n_loop = n_loop;
+            cfg.validate().expect("test config is valid");
+
+            let plan = VisitPlan::new(&cfg);
+            let visits = plan_visits(&cfg);
+            assert_eq!(plan.len(), visits.len(), "{n_layer}/{start}/{end}/{n_loop}");
+            assert_eq!(plan.len(), cfg.n_visits() as usize);
+            assert_eq!(plan.layers().collect::<Vec<_>>(),
+                visits.iter().map(|&(il, _)| il).collect::<Vec<_>>(),
+                "layer order");
+            let mut slots: Vec<usize> = visits.iter().map(|&(_, s)| s).collect();
+            slots.sort_unstable();
+            assert_eq!(slots, (0..plan.len()).collect::<Vec<_>>(), "one KV slot per visit");
+        }
+    }
+
+    /// `#[ignore]` microbenchmark: the per-block payload `step_block` used to
+    /// heap-allocate (one `Vec` per input tensor, for every one of the NT tiles)
+    /// against filling the reused [`HostScratch`].
+    ///
+    /// `cargo test --release -p inkwell-run --lib -- --ignored --nocapture`
+    #[test]
+    #[ignore = "microbenchmark: run with --release --ignored --nocapture"]
+    fn bench_block_staging_allocating_vs_reused() {
+        const CTX: usize = 4096;
+        const ROUNDS: usize = 2_000;
+        const REPS: usize = 3;
+        let g = RelGeo { swa: 1024, rel_extent: 1024, swa_oracle: false, swa_legacy_min: false };
+        let ctx = CTX as i64;
+
+        // Per tile: [swa rel_pos, swa mask, full rel_pos, full mask, embd row].
+        let widths = [1024usize, 1025, CTX, CTX + 1, 2304];
+        let bytes: usize = widths.iter().sum::<usize>() * 4 * NT;
+
+        let mut alloc_best = f64::MAX;
+        let mut reuse_best = f64::MAX;
+        for _ in 0..REPS {
+            // Old shape: a fresh Vec per tile per input.
+            let mut sink = 0usize;
+            let t = std::time::Instant::now();
+            for round in 0..ROUNDS {
+                let pos = 1000 + round as i64;
+                for j in 0..NT {
+                    let ppos = pos + j as i64;
+                    for (nk, is_swa, raw) in
+                        [(1024usize, true, g.swa_positions(ppos + 1)), (CTX, false, ppos + 1)]
+                    {
+                        let mut rp = vec![0i32; nk];
+                        fill_rel_pos_into(&mut rp, g, is_swa, ppos, raw);
+                        let mut mk = vec![0f32; nk + 1];
+                        fill_mask_into(&mut mk, g, is_swa, ppos, raw);
+                        black_box(&rp);
+                        black_box(&mk);
+                        sink = sink.wrapping_add(rp[0] as usize ^ rp[nk - 1] as usize)
+                            .wrapping_add(mk[0].to_bits() as usize ^ mk[nk].to_bits() as usize);
+                    }
+                    let mut row = vec![0f32; 2304];
+                    row[0] = ppos as f32;
+                    black_box(&row);
+                    sink = sink.wrapping_add(row[0].to_bits() as usize);
+                }
+                let tau: Vec<f32> = (0..NT).map(|j| (pos + j as i64) as f32).collect();
+                sink = sink.wrapping_add(tau[NT - 1].to_bits() as usize);
+            }
+            alloc_best = alloc_best.min(t.elapsed().as_secs_f64());
+            black_box(sink);
+
+            // New shape: the same fills into buffers reused by every tile.
+            let mut scratch = HostScratch::default();
+            let mut sink = 0usize;
+            let t = std::time::Instant::now();
+            for round in 0..ROUNDS {
+                let pos = 1000 + round as i64;
+                for j in 0..NT {
+                    let ppos = pos + j as i64;
+                    for (nk, is_swa, raw) in
+                        [(1024usize, true, g.swa_positions(ppos + 1)), (CTX, false, ppos + 1)]
+                    {
+                        let rp = slice_mut(&mut scratch.rel_pos, nk);
+                        fill_rel_pos_into(rp, g, is_swa, ppos, raw);
+                        let mk = slice_mut(&mut scratch.mask, nk + 1);
+                        fill_mask_into(mk, g, is_swa, ppos, raw);
+                        black_box(&rp);
+                        black_box(&mk);
+                        sink = sink.wrapping_add(rp[0] as usize ^ rp[nk - 1] as usize)
+                            .wrapping_add(mk[0].to_bits() as usize ^ mk[nk].to_bits() as usize);
+                    }
+                    let row = scratch.row(2304);
+                    row[0] = ppos as f32;
+                    black_box(&row);
+                    sink = sink.wrapping_add(row[0].to_bits() as usize);
+                }
+                let tau = slice_mut(&mut scratch.tau, NT);
+                for (j, slot) in tau.iter_mut().enumerate() { *slot = (pos + j as i64) as f32; }
+                sink = sink.wrapping_add(tau[NT - 1].to_bits() as usize);
+            }
+            reuse_best = reuse_best.min(t.elapsed().as_secs_f64());
+            black_box(sink);
+        }
+
+        eprintln!(
+            "BENCH block staging: {ROUNDS} blocks x {NT} tiles x ctx {ctx} ({bytes} B/block), best of {REPS}: \
+             allocating {:.1}ms | HostScratch {:.1}ms | per block {:.2}us vs {:.2}us | speedup {:.2}x",
+            alloc_best * 1e3, reuse_best * 1e3,
+            alloc_best * 1e6 / ROUNDS as f64, reuse_best * 1e6 / ROUNDS as f64,
+            alloc_best / reuse_best.max(f64::MIN_POSITIVE));
+        assert!(reuse_best < alloc_best, "reusing the buffers must beat allocating per tile");
     }
 }
