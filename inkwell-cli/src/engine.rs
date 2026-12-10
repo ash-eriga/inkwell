@@ -16,6 +16,108 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// GGUF tokenizer sidecar that ships next to the EXL3 safetensors shards.
 pub const TOKENIZER_GGUF: &str = "Inkling-2-Mini-UD-IQ2_XXS.gguf";
 
+/// Why a generation request failed.
+///
+/// The HTTP server used to recover the status and `error.code` by substring
+/// matching the message text, so any rewording silently turned a client error
+/// into a 500. The variant now carries both facts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    /// The prompt had no tokens at all.
+    EmptyPrompt,
+    /// The prompt does not fit the configured context window.
+    PromptTooLong {
+        /// Prompt length (or the position the prompt would end at).
+        len: usize,
+        /// Configured context window.
+        max_ctx: usize,
+    },
+    /// The tokenizer could not decode a generated token id.
+    Decode(String),
+    /// An engine invariant failed (position or length overflow).
+    Internal(&'static str),
+}
+
+impl EngineError {
+    /// HTTP status this failure must surface as: `400` for bad client input,
+    /// `500` for an internal engine failure.
+    #[must_use]
+    pub const fn http_status(&self) -> u16 {
+        match self {
+            Self::EmptyPrompt | Self::PromptTooLong { .. } => 400,
+            Self::Decode(_) | Self::Internal(_) => 500,
+        }
+    }
+
+    /// OpenAI-compatible `error.code` that pairs with [`Self::http_status`].
+    #[must_use]
+    pub const fn error_code(&self) -> &'static str {
+        match self {
+            Self::EmptyPrompt => "invalid_request",
+            Self::PromptTooLong { .. } => "context_length_exceeded",
+            Self::Decode(_) | Self::Internal(_) => "internal_error",
+        }
+    }
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyPrompt => f.write_str("prompt cannot be empty"),
+            Self::PromptTooLong { len, max_ctx } => {
+                write!(f, "prompt length ({len}) exceeds max_ctx ({max_ctx})")
+            }
+            Self::Decode(detail) => write!(f, "decode error: {detail}"),
+            Self::Internal(detail) => f.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+/// Locate the GGUF file that carries the tokenizer for `model_path`.
+///
+/// A standalone `.gguf` is its own tokenizer. For an EXL3 shard directory the
+/// sidecar is looked for beside the shards, then in the installed models
+/// directory (`INKWELL_MODELS_DIR`, default `~/models`), and `INKWELL_TOK_GGUF`
+/// overrides every one of those. Shared by `Engine::load` and the developer
+/// harness so both honour the same override chain.
+///
+/// # Errors
+///
+/// Returns the missing-sidecar message (naming `INKWELL_TOK_GGUF`) when an EXL3
+/// directory has no reachable tokenizer GGUF.
+pub fn resolve_tokenizer_sidecar(model_path: &str) -> Result<std::path::PathBuf, String> {
+    let p = Path::new(model_path);
+    if !p.is_dir() {
+        return Ok(p.to_path_buf());
+    }
+    if let Ok(env_gg) = std::env::var("INKWELL_TOK_GGUF") {
+        if !env_gg.trim().is_empty() {
+            return Ok(Path::new(&env_gg).to_path_buf());
+        }
+    }
+    let local = p.join(TOKENIZER_GGUF);
+    if local.is_file() {
+        return Ok(local);
+    }
+    // Shared sidecar next to the installed models, honouring INKWELL_MODELS_DIR
+    // instead of assuming ~/models.
+    let models_dir = crate::models::models_dir();
+    for candidate in [
+        models_dir.join("inkling").join(TOKENIZER_GGUF),
+        models_dir.join(TOKENIZER_GGUF),
+    ] {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "no tokenizer sidecar for {model_path}: expected {TOKENIZER_GGUF} next to the shards or in {}, or set INKWELL_TOK_GGUF to the GGUF path",
+        models_dir.display()
+    ))
+}
+
 /// Repetition-penalty history depth.
 ///
 /// `Penalties::last_n` is 64, so older ids never affect a sample; dropping them
@@ -172,15 +274,6 @@ fn prefill_delta_len(prompt_len: usize, start_pos: usize) -> usize {
     prompt_len.saturating_sub(1).saturating_sub(start_pos)
 }
 
-/// Largest index `<= idx` that is a UTF-8 character boundary in `s`.
-fn floor_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
 /// Byte offset of the earliest stop-string occurrence in `hay`, if any.
 fn find_stop(hay: &str, stops: &[String]) -> Option<usize> {
     stops
@@ -250,21 +343,13 @@ impl StopGate {
 
     /// Append `text` and decide which bytes may be emitted now.
     fn feed(&mut self, text: &str, stops: &[String]) -> GateOut {
-        let before = self.pending.len();
         self.pending.push_str(text);
         if self.disabled() {
             return GateOut::Continue(std::mem::take(&mut self.pending));
         }
-        // A match completed by `text` must start inside this window: a stop
-        // string spans at most `max_stop_len` bytes and has to reach into the
-        // bytes appended just now, so scanning from byte 0 every token is wasted
-        // work on a long reply.
-        let window_start = floor_char_boundary(
-            &self.pending,
-            before.saturating_sub(self.max_stop_len - 1),
-        );
-        if let Some(hit) = find_stop(&self.pending[window_start..], stops) {
-            let end = window_start + hit;
+        // The pending buffer only ever holds back a stop prefix, so it is at
+        // most `max_stop_len - 1` bytes plus this chunk: scanning it is O(chunk).
+        if let Some(end) = find_stop(&self.pending, stops) {
             let mut emitted = std::mem::take(&mut self.pending);
             emitted.truncate(end);
             return GateOut::Stop(emitted);
@@ -361,35 +446,12 @@ impl Engine {
         inkwell_run::prof::init();
         let p = Path::new(model_path);
         let is_dir = p.is_dir();
-        let gguf_path = if is_dir {
-            if let Ok(env_gg) = std::env::var("INKWELL_TOK_GGUF") {
-                env_gg
-            } else {
-                let local_gg = format!("{model_path}/{TOKENIZER_GGUF}");
-                if Path::new(&local_gg).is_file() {
-                    local_gg
-                } else {
-                    // Fall back to a shared sidecar next to the installed models,
-                    // honouring INKWELL_MODELS_DIR instead of assuming ~/models.
-                    let models_dir = crate::models::models_dir();
-                    let shared = models_dir.join("inkling").join(TOKENIZER_GGUF);
-                    let flat = models_dir.join(TOKENIZER_GGUF);
-                    if shared.is_file() {
-                        shared.to_string_lossy().into_owned()
-                    } else if flat.is_file() {
-                        flat.to_string_lossy().into_owned()
-                    } else {
-                        local_gg
-                    }
-                }
-            }
-        } else {
-            model_path.to_owned()
-        };
+        let gguf_path = resolve_tokenizer_sidecar(model_path)?;
         let gg = {
             let _g = inkwell_run::prof::guard("gguf_open");
-            GgufFile::open(&gguf_path)
-                .map_err(|e| format!("failed to open GGUF {gguf_path}: {e}"))?
+            GgufFile::open(&gguf_path).map_err(|e| {
+                format!("failed to open GGUF {}: {e}", gguf_path.display())
+            })?
         };
         let tokenizer = {
             let _g = inkwell_run::prof::guard("tokenizer");
@@ -484,19 +546,18 @@ impl Engine {
         params: &GenParams,
         cancel: &AtomicBool,
         on_chunk: F,
-    ) -> Result<GenStats, String>
+    ) -> Result<GenStats, EngineError>
     where
         F: FnMut(GenChunk) -> bool,
     {
         if prompt_ids.is_empty() {
-            return Err("prompt cannot be empty".to_owned());
+            return Err(EngineError::EmptyPrompt);
         }
         if prompt_ids.len() >= self.max_ctx {
-            return Err(format!(
-                "prompt length ({}) exceeds max_ctx ({})",
-                prompt_ids.len(),
-                self.max_ctx
-            ));
+            return Err(EngineError::PromptTooLong {
+                len: prompt_ids.len(),
+                max_ctx: self.max_ctx,
+            });
         }
 
         let prompt_len = prompt_ids.len();
@@ -587,7 +648,7 @@ impl Engine {
                     tok_bytes.clear();
                     self.tokenizer
                         .decode_bytes_into(next_id, &mut tok_bytes)
-                        .map_err(|e| format!("decode error: {e}"))?;
+                        .map_err(|e| EngineError::Decode(e.to_string()))?;
                     if !streamer.act(other, &tok_bytes) {
                         finish_reason = "stop";
                         cut_mid_stream = true;
@@ -623,7 +684,7 @@ impl Engine {
         prompt_ids: &[u32],
         cancel: &AtomicBool,
         t0: Instant,
-    ) -> Result<PrefillOutcome, String> {
+    ) -> Result<PrefillOutcome, EngineError> {
         let prompt_len = prompt_ids.len();
         // Reuse existing KV + conv state when the new prompt strictly extends the
         // exact token sequence already committed on the GPU (multi-turn chat / serve).
@@ -639,7 +700,8 @@ impl Engine {
             0
         };
 
-        let mut pos = i64::try_from(start_pos).map_err(|_| "start position overflow".to_owned())?;
+        let mut pos =
+            i64::try_from(start_pos).map_err(|_| EngineError::Internal("start position overflow"))?;
         if start_pos < prompt_len - 1 {
             let delta = &prompt_ids[start_pos..prompt_len - 1];
             self.prefill(delta, pos, cancel)?;
@@ -651,7 +713,8 @@ impl Engine {
                     cancelled: true,
                 });
             }
-            pos += i64::try_from(delta.len()).map_err(|_| "prompt too long".to_owned())?;
+            pos += i64::try_from(delta.len())
+                .map_err(|_| EngineError::Internal("prefill length overflow"))?;
             self.runner.clear_step_cache();
         }
         Ok(PrefillOutcome {
@@ -672,25 +735,32 @@ impl Engine {
     /// # Errors
     ///
     /// Returns `Err` when `pos + delta.len()` would index past `max_ctx`.
-    fn prefill(&mut self, delta: &[u32], pos: i64, cancel: &AtomicBool) -> Result<(), String> {
+    fn prefill(
+        &mut self,
+        delta: &[u32],
+        pos: i64,
+        cancel: &AtomicBool,
+    ) -> Result<(), EngineError> {
         if delta.is_empty() {
             return Ok(());
         }
-        let len = i64::try_from(delta.len()).map_err(|_| "prompt too long".to_owned())?;
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| "context position overflow".to_owned())?;
-        let max_ctx = i64::try_from(self.max_ctx).map_err(|_| "max_ctx overflow".to_owned())?;
+        let start = usize::try_from(pos)
+            .map_err(|_| EngineError::Internal("negative prefill position"))?;
+        let end = start
+            .checked_add(delta.len())
+            .ok_or(EngineError::Internal("context position overflow"))?;
         // `Runner::prefill_chunked` asserts (rather than returns) on a span that
         // would index past the KV arenas, so reject it here as a client error.
-        if end > max_ctx {
-            return Err(format!("prompt length ({end}) exceeds max_ctx ({max_ctx})"));
+        if end > self.max_ctx {
+            return Err(EngineError::PromptTooLong {
+                len: end,
+                max_ctx: self.max_ctx,
+            });
         }
 
         if self.prefill_batched && delta.len() >= self.prefill_min {
             // Batched prefill only needs the KV state, never the last-row logits.
-            let pos_u = usize::try_from(pos).map_err(|_| "negative prefill position".to_owned())?;
-            self.runner.prefill_chunked_state_only(delta, pos_u);
+            self.runner.prefill_chunked_state_only(delta, start);
             self.cached_ids.extend_from_slice(delta);
             return Ok(());
         }
@@ -700,7 +770,8 @@ impl Engine {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let at = pos + i64::try_from(done).map_err(|_| "prompt too long".to_owned())?;
+            let at = i64::try_from(start + done)
+                .map_err(|_| EngineError::Internal("prefill position overflow"))?;
             self.runner.step_prompt_state(tid, at);
             done += 1;
         }
@@ -951,7 +1022,7 @@ fn empty_stats(prompt_len: usize) -> GenStats {
 #[cfg(test)]
 mod tests {
     use super::{
-        find_stop, prefill_delta_len, prefix_holdback_len, GateOut, GenStats, StopGate,
+        find_stop, prefill_delta_len, prefix_holdback_len, EngineError, GateOut, GenStats, StopGate,
         Utf8StreamDecoder,
     };
 
@@ -984,6 +1055,53 @@ mod tests {
         };
         assert_eq!(stats.prompt_tokens, 120);
         assert!((stats.prefill_tps() - 3000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn engine_errors_carry_their_own_status_and_code() {
+        let cases = [
+            (EngineError::EmptyPrompt, 400, "invalid_request"),
+            (
+                EngineError::PromptTooLong {
+                    len: 2048,
+                    max_ctx: 1024,
+                },
+                400,
+                "context_length_exceeded",
+            ),
+            (EngineError::Decode("bad utf8".to_owned()), 500, "internal_error"),
+            (
+                EngineError::Internal("context position overflow"),
+                500,
+                "internal_error",
+            ),
+        ];
+        for (err, status, code) in cases {
+            assert_eq!(err.http_status(), status, "{err}");
+            assert_eq!(err.error_code(), code, "{err}");
+        }
+
+        // The prose clients already see is preserved verbatim.
+        assert_eq!(
+            EngineError::EmptyPrompt.to_string(),
+            "prompt cannot be empty"
+        );
+        assert_eq!(
+            EngineError::PromptTooLong {
+                len: 2048,
+                max_ctx: 1024
+            }
+            .to_string(),
+            "prompt length (2048) exceeds max_ctx (1024)"
+        );
+        assert_eq!(
+            EngineError::Decode("bad utf8".to_owned()).to_string(),
+            "decode error: bad utf8"
+        );
+        assert_eq!(
+            EngineError::Internal("negative prefill position").to_string(),
+            "negative prefill position"
+        );
     }
 
     #[test]

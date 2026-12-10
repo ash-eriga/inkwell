@@ -1,7 +1,7 @@
 //! Terminal UI/UX for `inkwell run` (one-shot) and `inkwell chat` (interactive REPL).
 
-use crate::chat_template::{encode_chat_prompt, parse_effort, ChatMessage};
-use crate::engine::{Engine, GenChunk, GenParams, GenStats};
+use crate::chat_template::{encode_chat_prompt, parse_effort, ChatMessage, ChatPromptCache};
+use crate::engine::{Engine, EngineError, GenChunk, GenParams, GenStats};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -314,8 +314,15 @@ impl LineEditor {
                     Step::Interrupt
                 }
             }
-            // Ctrl+D on an empty line is EOF.
-            4 if self.buf.is_empty() => Step::Eof,
+            // Ctrl+D on an empty line is EOF; mid-line it must not insert 0x04
+            // into the prompt (a stray byte the model would then read).
+            4 => {
+                if self.buf.is_empty() {
+                    Step::Eof
+                } else {
+                    Step::Continue
+                }
+            }
             b'\r' | b'\n' => {
                 let line = String::from_utf8_lossy(&self.buf).into_owned();
                 self.buf.clear();
@@ -342,6 +349,10 @@ impl LineEditor {
                 self.buf.clear();
                 Step::ClearLine
             }
+            // Every remaining ASCII control byte is a key chord this editor does
+            // not implement (F-keys, Alt-chords, Ctrl+letter). Pushing it into the
+            // buffer used to send raw control bytes to the model and echo them.
+            other if other < 0x20 => Step::Continue,
             other => {
                 self.buf.push(other);
                 Step::Echo(vec![other])
@@ -843,10 +854,12 @@ pub fn run_oneshot(opts: &CliRunOpts) -> Result<(), String> {
 
     let mut out = io::stdout().lock();
     let mut printer = StreamPrinter::stdout("");
-    let stats = engine.generate(&ids, &params, &INTERRUPTED, |chunk| {
-        printer.chunk(&mut out, &chunk);
-        true
-    })?;
+    let stats = engine
+        .generate(&ids, &params, &INTERRUPTED, |chunk| {
+            printer.chunk(&mut out, &chunk);
+            true
+        })
+        .map_err(|e| e.to_string())?;
     printer.finish(&mut out);
     let interrupted = INTERRUPTED.swap(false, Ordering::SeqCst);
     let _ = writeln!(out);
@@ -933,6 +946,8 @@ struct Repl<'a> {
     effort_label: String,
     temperature: f32,
     history: Vec<ChatMessage>,
+    /// Ids of the turns already encoded, so a turn only tokenizes what is new.
+    prompt_cache: ChatPromptCache,
     /// Type-ahead handling for the prompt that follows the previous reply.
     type_ahead: TypeAheadFlush,
 }
@@ -956,6 +971,7 @@ impl<'a> Repl<'a> {
             effort_label: opts.effort.clone(),
             temperature: opts.temperature,
             history,
+            prompt_cache: ChatPromptCache::default(),
             type_ahead: TypeAheadFlush::default(),
         })
     }
@@ -989,6 +1005,7 @@ impl<'a> Repl<'a> {
             ChatCommand::Quit => return ReplFlow::Quit,
             ChatCommand::Clear => {
                 self.history.retain(|m| m.role == "system");
+                self.prompt_cache.invalidate();
                 println!("{}history cleared.{}\n", color(tty, DIM), color(tty, RESET));
             }
             ChatCommand::Effort(arg) => self.set_effort(arg),
@@ -1017,6 +1034,9 @@ impl<'a> Repl<'a> {
             Ok(level) => {
                 self.effort = level;
                 arg.clone_into(&mut self.effort_label);
+                // The effort block is part of the prompt text, so the ids of the
+                // turns encoded for the old level are no longer a prefix.
+                self.prompt_cache.invalidate();
                 println!(
                     "{}effort set to {} ({level}).{}\n",
                     color(tty, DIM),
@@ -1053,6 +1073,7 @@ impl<'a> Repl<'a> {
     fn set_system(&mut self, arg: &str) {
         let tty = self.term.tty;
         self.history.retain(|m| m.role != "system");
+        self.prompt_cache.invalidate();
         if arg.is_empty() {
             println!(
                 "{}system prompt cleared.{}\n",
@@ -1084,7 +1105,9 @@ impl<'a> Repl<'a> {
             ..ChatMessage::default()
         });
 
-        let ids = encode_chat_prompt(engine.tokenizer(), &self.history, self.effort)?;
+        let ids = self
+            .prompt_cache
+            .encode(engine.tokenizer(), &self.history, self.effort)?;
         let params = GenParams {
             max_tokens: self.opts.max_tokens,
             temperature: self.temperature,
@@ -1150,8 +1173,11 @@ impl<'a> Repl<'a> {
             }
             Err(e) => {
                 self.history.pop();
+                // The cached ids covered the turn that just failed, so the next
+                // prompt must be encoded from scratch.
+                self.prompt_cache.invalidate();
                 // A full context window is recoverable interactively.
-                let hint = if e.contains("exceeds max_ctx") {
+                let hint = if matches!(e, EngineError::PromptTooLong { .. }) {
                     " (try /clear)"
                 } else {
                     ""
@@ -1231,6 +1257,35 @@ mod tests {
         assert_eq!(feed(&mut editor, b"abc\x03"), Step::Interrupt);
         assert_eq!(editor.line(), "");
         assert_eq!(feed(&mut editor, b"\x03"), Step::Eof);
+    }
+
+    #[test]
+    fn ctrl_d_mid_line_is_ignored_instead_of_inserting_a_control_byte() {
+        let mut editor = LineEditor::default();
+        assert_eq!(feed(&mut editor, b"abc\x04def"), Step::Echo(b"f".to_vec()));
+        assert_eq!(editor.line(), "abcdef", "Ctrl+D must not enter the line");
+        // On an empty line Ctrl+D is still end-of-file.
+        let mut empty = LineEditor::default();
+        assert_eq!(empty.feed(0x04), Step::Eof);
+    }
+
+    #[test]
+    fn unimplemented_control_bytes_never_reach_the_line() {
+        let mut editor = LineEditor::default();
+        assert_eq!(editor.feed(b'a'), Step::Echo(b"a".to_vec()));
+        // Chords the editor does not implement: Ctrl+@/A/B/E/F/G/Tab/K/L/N/Z/\
+        // (0x03, 0x08, 0x0a, 0x0d, 0x15 and 0x1b are real commands, above).
+        for byte in [0x00u8, 0x01, 0x02, 0x05, 0x06, 0x07, 0x09, 0x0b, 0x0c, 0x0e, 0x1a, 0x1c] {
+            assert_eq!(
+                editor.feed(byte),
+                Step::Continue,
+                "0x{byte:02x} must be swallowed"
+            );
+        }
+        assert_eq!(editor.line(), "a");
+        // DEL is backspace, which still works.
+        assert_eq!(editor.feed(0x7f), Step::Echo(b"\x08 \x08".to_vec()));
+        assert_eq!(editor.line(), "");
     }
 
     #[test]

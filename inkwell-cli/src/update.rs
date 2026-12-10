@@ -719,7 +719,7 @@ fn version_dirs(versions_dir: &Path) -> Result<Vec<(std::time::SystemTime, Strin
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_transient_name(&name) {
+        if is_hidden_entry(&name) {
             continue;
         }
         let mtime = entry
@@ -735,7 +735,7 @@ fn version_dirs(versions_dir: &Path) -> Result<Vec<(std::time::SystemTime, Strin
 /// Transient entries the updater creates under `versions/`: hidden names
 /// (`.{tag}.tmp-<pid>`, `.{tag}.old-<pid>`), whatever the caller built the list
 /// from. Defense in depth for the two consumers below.
-fn is_transient_name(name: &str) -> bool {
+fn is_hidden_entry(name: &str) -> bool {
     name.starts_with('.')
 }
 
@@ -747,7 +747,7 @@ fn pick_rollback_target(
 ) -> Option<String> {
     installed
         .iter()
-        .filter(|(_, name)| !is_transient_name(name) && Some(name.as_str()) != current)
+        .filter(|(_, name)| !is_hidden_entry(name) && Some(name.as_str()) != current)
         .max_by_key(|(mtime, _)| *mtime)
         .map(|(_, name)| name.clone())
 }
@@ -806,7 +806,7 @@ fn versions_to_prune(list: &[(std::time::SystemTime, String)], keep_tag: &str) -
     for (_, name) in sorted {
         // Transient `.{tag}.tmp-*` / `.{tag}.old-*` entries are not versions:
         // they must not occupy the "one previous version" slot either.
-        if is_transient_name(name) {
+        if is_hidden_entry(name) {
             continue;
         }
         if name == keep_tag {

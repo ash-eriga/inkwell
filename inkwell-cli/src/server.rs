@@ -1,10 +1,10 @@
 //! OpenAI-compatible HTTP/1.1 + SSE inference server (`inkwell serve`).
 
 use crate::chat_template::{
-    encode_chat_prompt_with_tools, parse_effort, validate_chat_messages, ChatMessage, ToolCall,
+    encode_prompt_parts, parse_effort, render_chat_parts, ChatMessage, PromptPart, ToolCall,
     ToolSpec,
 };
-use crate::engine::{Engine, GenChunk, GenParams, GenStats};
+use crate::engine::{Engine, EngineError, GenChunk, GenParams, GenStats};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
@@ -12,7 +12,7 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static STOP_SERVER: AtomicBool = AtomicBool::new(false);
 
@@ -76,6 +76,31 @@ const MAX_TOKENIZE_BYTES: usize = 1024 * 1024;
 /// checks whether its client is still connected.
 const PEER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Every route the server answers, with its method, as `(path, method)`.
+///
+/// The index, `/health`, and the startup banner all render this one list, so a
+/// new endpoint cannot be documented in one place and forgotten in another.
+const ROUTES: &[(&str, &str)] = &[
+    ("/v1/models", "GET"),
+    ("/v1/chat/completions", "POST"),
+    ("/v1/completions", "POST"),
+    ("/tokenize", "POST"),
+    ("/health", "GET"),
+];
+
+/// Route paths in documentation order.
+fn route_paths() -> Vec<&'static str> {
+    ROUTES.iter().map(|(path, _)| *path).collect()
+}
+
+/// `METHOD /path` pairs in documentation order, for the startup banner.
+fn route_methods() -> Vec<String> {
+    ROUTES
+        .iter()
+        .map(|(path, method)| format!("{method} {path}"))
+        .collect()
+}
+
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -87,13 +112,16 @@ fn next_id(prefix: &str) -> String {
     format!("{prefix}-{}-{n}", unix_secs())
 }
 
+/// A queued job, already validated: the worker only tokenizes and generates.
 enum PromptInput {
+    /// Chat prompt rendered to template/content parts, with its sampling knobs.
     Chat {
-        messages: Vec<ChatMessage>,
-        tools: Vec<ToolSpec>,
-        effort: f32,
+        parts: Vec<PromptPart>,
+        params: GenParams,
     },
-    Raw(String),
+    /// Raw completion prompt text, with its sampling knobs.
+    Raw { text: String, params: GenParams },
+    /// Text to tokenize; it has neither sampling knobs nor generation.
     Tokenize(String),
 }
 
@@ -114,38 +142,70 @@ enum JobEvent {
     },
 }
 
-/// HTTP status for an engine error: prompt-length overflow and rejected prompts
-/// are client errors, anything else is an internal engine failure.
-fn engine_error_status(message: &str) -> u16 {
-    if message.contains("exceeds max_ctx") || message.contains("prompt cannot be empty") {
-        400
-    } else {
-        500
-    }
-}
-
-/// `error.code` that pairs with a failed generation.
-fn engine_error_code(status: u16, message: &str) -> &'static str {
-    match status {
-        400 if message.contains("exceeds max_ctx") => "context_length_exceeded",
-        400 => "invalid_request",
-        _ => "internal_error",
-    }
-}
-
-fn job_error(message: String) -> JobEvent {
-    let status = engine_error_status(&message);
-    let code = engine_error_code(status, &message);
+/// Translate an engine failure into the event the waiting client sees.
+fn job_error(e: &EngineError) -> JobEvent {
     JobEvent::Err {
-        status,
-        code,
-        message,
+        status: e.http_status(),
+        code: e.error_code(),
+        message: e.to_string(),
+    }
+}
+
+/// Answer a tokenize job: its ids, or an explicit failure.
+fn dispatch_tokenize(engine: &Engine, text: &str, cancel: &AtomicBool, reply: &Sender<JobEvent>) {
+    if cancel.load(Ordering::Relaxed) {
+        // Whoever queued this dropped its receiver (client gone, or the route
+        // timed out). Answer anyway: dropping the sender silently was
+        // indistinguishable from a worker crash.
+        let _ = reply.send(JobEvent::Err {
+            status: 503,
+            code: "service_unavailable",
+            message: "tokenize request was cancelled".to_owned(),
+        });
+        return;
+    }
+    let _ = reply.send(JobEvent::Tokens(engine.tokenizer().encode(text)));
+}
+
+/// Run one queued job on the inference worker and answer on its reply channel.
+///
+/// The job carries a prompt that is already validated and, for chat, already
+/// rendered, so the only work left is tokenization plus the decode loop. Every
+/// endpoint funnels through here, which keeps the cancellation check, the event
+/// framing, and the error mapping identical for all of them.
+fn dispatch_job(engine: &mut Engine, job: InferJob) {
+    let InferJob {
+        prompt,
+        cancel,
+        reply,
+    } = job;
+    let (ids, params) = match prompt {
+        PromptInput::Chat { parts, params } => {
+            (encode_prompt_parts(engine.tokenizer(), &parts), params)
+        }
+        PromptInput::Raw { text, params } => (engine.tokenizer().encode(&text), params),
+        PromptInput::Tokenize(text) => {
+            dispatch_tokenize(engine, &text, &cancel, &reply);
+            return;
+        }
+    };
+    let result = engine.generate(&ids, &params, &cancel, |chunk| {
+        !STOP_SERVER.load(Ordering::Relaxed)
+            && !cancel.load(Ordering::Relaxed)
+            && reply.send(JobEvent::Chunk(chunk)).is_ok()
+    });
+    match result {
+        Ok(stats) => {
+            let _ = reply.send(JobEvent::Done(stats));
+        }
+        Err(e) => {
+            let _ = reply.send(job_error(&e));
+        }
     }
 }
 
 struct InferJob {
     prompt: PromptInput,
-    params: GenParams,
     /// Flipped by the connection thread as soon as the client is gone, so the
     /// engine stops prefilling/decoding instead of burning GPU time on a dead socket.
     cancel: Arc<AtomicBool>,
@@ -155,7 +215,8 @@ struct InferJob {
 struct ServerInfo {
     model_id: String,
     max_ctx: usize,
-    default_effort: String,
+    /// Pre-validated default reasoning effort for requests that omit one.
+    default_effort: f32,
     created: u64,
     jobs: SyncSender<InferJob>,
     active_conns: AtomicU64,
@@ -164,7 +225,6 @@ struct ServerInfo {
 /// Start the OpenAI-compatible HTTP server, loading the model and returning the
 /// warm [`Engine`] when stopped via Ctrl+C so the caller can switch modes without reloading.
 pub fn run_server(opts: &ServeOpts) -> Result<Engine, String> {
-    let _ = parse_effort(Some(&opts.default_effort))?;
     eprintln!(
         "inkwell serve: loading {} (ctx={})...",
         opts.model, opts.ctx
@@ -176,9 +236,10 @@ pub fn run_server(opts: &ServeOpts) -> Result<Engine, String> {
 
 /// Serve OpenAI-compatible HTTP/SSE requests using an already-loaded [`Engine`].
 /// Stops cleanly on Ctrl+C (`SIGINT`), leaving the engine warm in VRAM.
-#[expect(clippy::too_many_lines, reason = "server accept loop, worker thread, and shutdown lifecycle stay clearest together")]
 pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(), String> {
-    let _ = parse_effort(Some(&opts.default_effort))?;
+    // Validate the configured effort once here; every request then reuses the
+    // parsed value instead of re-parsing (and re-checking) the same string.
+    let default_effort = parse_effort(Some(&opts.default_effort))?;
     let model_id = engine.model_id().to_owned();
     let max_ctx = engine.max_ctx();
 
@@ -196,7 +257,7 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
     let info = Arc::new(ServerInfo {
         model_id: model_id.clone(),
         max_ctx,
-        default_effort: opts.default_effort.clone(),
+        default_effort,
         created: unix_secs(),
         jobs: job_tx,
         active_conns: AtomicU64::new(0),
@@ -245,54 +306,7 @@ pub fn run_server_with_engine(engine: &mut Engine, opts: &ServeOpts) -> Result<(
 
     while !STOP_SERVER.load(Ordering::Relaxed) {
         match job_rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(job) => {
-                let ids = match &job.prompt {
-                    PromptInput::Chat {
-                        messages,
-                        tools,
-                        effort,
-                    } => {
-                        match encode_chat_prompt_with_tools(
-                            engine.tokenizer(),
-                            messages,
-                            tools,
-                            *effort,
-                        ) {
-                            Ok(ids) => ids,
-                            Err(e) => {
-                                let _ = job.reply.send(JobEvent::Err {
-                                    status: 400,
-                                    code: "invalid_request",
-                                    message: e,
-                                });
-                                continue;
-                            }
-                        }
-                    }
-                    PromptInput::Raw(s) => engine.tokenizer().encode(s),
-                    PromptInput::Tokenize(s) => {
-                        if !job.cancel.load(Ordering::Relaxed) {
-                            let ids = engine.tokenizer().encode(s);
-                            let _ = job.reply.send(JobEvent::Tokens(ids));
-                        }
-                        continue;
-                    }
-                };
-                let reply = job.reply;
-                let cancel = Arc::clone(&job.cancel);
-                match engine.generate(&ids, &job.params, &cancel, |chunk| {
-                    !STOP_SERVER.load(Ordering::Relaxed)
-                        && !cancel.load(Ordering::Relaxed)
-                        && reply.send(JobEvent::Chunk(chunk)).is_ok()
-                }) {
-                    Ok(stats) => {
-                        let _ = reply.send(JobEvent::Done(stats));
-                    }
-                    Err(e) => {
-                        let _ = reply.send(job_error(e));
-                    }
-                }
-            }
+            Ok(job) => dispatch_job(engine, job),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
@@ -313,7 +327,8 @@ fn log_listening(listener: &TcpListener, model_id: &str, max_ctx: usize) -> Resu
         .local_addr()
         .map_err(|e| format!("failed to read bound address: {e}"))?;
     eprintln!(
-        "\ninkwell server listening on http://{bound}\n  model:     {model_id}\n  max_ctx:   {max_ctx}\n  endpoints: GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions\n"
+        "\ninkwell server listening on http://{bound}\n  model:     {model_id}\n  max_ctx:   {max_ctx}\n  endpoints: {}\n",
+        route_methods().join(", ")
     );
     Ok(())
 }
@@ -1013,13 +1028,7 @@ fn handle_request(
             "OK",
             &json!({
                 "service": "inkwell",
-                "endpoints": [
-                    "/v1/models",
-                    "/v1/chat/completions",
-                    "/v1/completions",
-                    "/tokenize",
-                    "/health",
-                ],
+                "endpoints": route_paths(),
             }),
         ),
         ("GET", "/health") => write_json(
@@ -1031,6 +1040,7 @@ fn handle_request(
                 "model": state.model_id,
                 "max_ctx": state.max_ctx,
                 "active_conns": state.active_conns.load(Ordering::Relaxed),
+                "endpoints": route_paths(),
             }),
         ),
         ("GET", "/v1/models" | "/v1/models/") => write_json(
@@ -1264,9 +1274,11 @@ struct UsageObj {
     total_tokens: usize,
 }
 
-fn parse_effort_value(raw: Option<&Value>, default_effort: &str) -> Result<f32, String> {
+/// Resolve a request's reasoning effort, falling back to the server default that
+/// was already validated at startup.
+fn parse_effort_value(raw: Option<&Value>, default_effort: f32) -> Result<f32, String> {
     match raw {
-        None | Some(Value::Null) => parse_effort(Some(default_effort)),
+        None | Some(Value::Null) => Ok(default_effort),
         Some(Value::String(s)) => parse_effort(Some(s)),
         Some(Value::Number(n)) => {
             // Read the number directly: rendering it back to a string and
@@ -1427,7 +1439,10 @@ fn peer_hung_up(peer: &TcpStream) -> bool {
 ///
 /// The channel is read in short slices rather than blocked on, so a client that
 /// hangs up cancels generation instead of leaving the engine decoding a reply
-/// nobody will read.
+/// nobody will read. The disconnect probe runs on a wall clock rather than on a
+/// receive timeout: a fast token stream returns from `recv_timeout` immediately
+/// every time, so checking only the timeout arm never probed at all and a dead
+/// client kept the GPU busy for the whole reply.
 fn collect_reply(
     rx: &mpsc::Receiver<JobEvent>,
     peer: Option<&TcpStream>,
@@ -1437,12 +1452,22 @@ fn collect_reply(
     let mut reasoning = String::new();
     let mut tool_calls = Vec::new();
     let mut disconnect_checked = false;
+    let mut last_check = Instant::now();
     loop {
+        if !disconnect_checked && last_check.elapsed() >= PEER_POLL_INTERVAL {
+            last_check = Instant::now();
+            // The engine notices the flag within one decode step and returns a
+            // normal (truncated) reply, so keep draining rather than bailing out.
+            if peer.is_some_and(peer_hung_up) {
+                cancel.store(true, Ordering::Relaxed);
+                disconnect_checked = true;
+            }
+        }
         match rx.recv_timeout(PEER_POLL_INTERVAL) {
             Ok(JobEvent::Chunk(GenChunk::Content(s))) => content.push_str(&s),
             Ok(JobEvent::Chunk(GenChunk::Reasoning(s))) => reasoning.push_str(&s),
             Ok(JobEvent::Chunk(GenChunk::ToolCall(tc))) => tool_calls.push(tc),
-            Ok(JobEvent::Tokens(_)) => {}
+            Ok(JobEvent::Tokens(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(JobEvent::Done(stats)) => {
                 return Ok(CollectedReply {
                     content,
@@ -1456,17 +1481,6 @@ fn collect_reply(
                 code,
                 message,
             }) => return Err((status, code, message)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if disconnect_checked {
-                    continue;
-                }
-                // The engine notices the flag within one decode step and returns
-                // a normal (truncated) reply, so keep draining.
-                if peer.is_some_and(peer_hung_up) {
-                    cancel.store(true, Ordering::Relaxed);
-                    disconnect_checked = true;
-                }
-            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
@@ -1687,9 +1701,8 @@ fn log_stats(route: &str, stats: &GenStats) {
 /// A chat request that passed every check and is ready to queue.
 #[derive(Debug)]
 struct PreparedChat {
-    messages: Vec<ChatMessage>,
-    tools: Vec<ToolSpec>,
-    effort: f32,
+    /// Prompt already rendered (and validated) by [`render_chat_parts`].
+    parts: Vec<PromptPart>,
     params: GenParams,
     stream: bool,
     include_usage: bool,
@@ -1699,7 +1712,9 @@ struct PreparedChat {
 ///
 /// Every check that can fail runs here, before the first SSE byte, so a bad
 /// request stays a plain `400` JSON error instead of a `200 OK` event stream
-/// that carries an error event the client has to notice.
+/// that carries an error event the client has to notice. Rendering the prompt
+/// here (rather than in the worker) also means the tool-call JSON is parsed and
+/// validated exactly once per request: the worker only tokenizes the parts.
 fn prepare_chat(body: &[u8], state: &ServerInfo) -> Result<PreparedChat, HttpError> {
     let req: ChatRequest = serde_json::from_slice(body)
         .map_err(|e| invalid_request(format!("invalid JSON: {e}")))?;
@@ -1709,7 +1724,7 @@ fn prepare_chat(body: &[u8], state: &ServerInfo) -> Result<PreparedChat, HttpErr
     if let Err(e) = validate_model(req.model.as_deref(), &state.model_id) {
         return Err((404, "model_not_found", e));
     }
-    let effort = parse_effort_value(req.reasoning_effort.as_ref(), &state.default_effort)
+    let effort = parse_effort_value(req.reasoning_effort.as_ref(), state.default_effort)
         .map_err(invalid_request)?;
     req.sampling.validate().map_err(invalid_request)?;
     // `max_completion_tokens` overrides `max_tokens`, so its own floor has to be
@@ -1733,9 +1748,10 @@ fn prepare_chat(body: &[u8], state: &ServerInfo) -> Result<PreparedChat, HttpErr
             tool_calls,
         });
     }
-    // The renderer runs the same checks in the worker; doing them here is what
-    // turns a malformed tool call into a 400 instead of a broken SSE stream.
-    validate_chat_messages(&messages, &tools, effort).map_err(invalid_request)?;
+    // Render the prompt here: it runs every check the template can fail on, so a
+    // malformed tool call becomes a 400 instead of a broken SSE stream, and the
+    // worker never re-parses the tool-call JSON.
+    let parts = render_chat_parts(&messages, &tools, effort).map_err(invalid_request)?;
 
     let max_tokens = req
         .max_completion_tokens
@@ -1749,9 +1765,7 @@ fn prepare_chat(body: &[u8], state: &ServerInfo) -> Result<PreparedChat, HttpErr
         .to_gen(PromptKind::Chat, max_tokens)
         .map_err(invalid_request)?;
     Ok(PreparedChat {
-        messages,
-        tools,
-        effort,
+        parts,
         params,
         stream: req.stream,
         include_usage: req.stream_options.as_ref().is_some_and(|o| o.include_usage),
@@ -1773,11 +1787,9 @@ fn handle_chat(stream: &mut TcpStream, body: &[u8], state: &ServerInfo) -> Resul
     let (ev_tx, ev_rx) = mpsc::channel();
     let job = InferJob {
         prompt: PromptInput::Chat {
-            messages: prepared.messages,
-            tools: prepared.tools,
-            effort: prepared.effort,
+            parts: prepared.parts,
+            params: prepared.params,
         },
-        params: prepared.params,
         cancel: Arc::clone(&cancel),
         reply: ev_tx,
     };
@@ -1869,6 +1881,10 @@ fn stream_chat(
                 message,
             } => {
                 let _ = sse.event(stream, &error_payload(status, code, &message));
+                // A terminal error still ends the event stream explicitly: every
+                // other SSE exit writes `[DONE]`, and a client that only reads
+                // until the sentinel would hang without it.
+                let _ = sse.done(stream);
                 return;
             }
         }
@@ -1995,19 +2011,32 @@ fn handle_tokenize_within(
             return write_error(stream, 400, "invalid_request", &format!("invalid JSON: {e}"))
         }
     };
-    let Some(text) = req.prompt.or(req.content).or(req.text) else {
-        return write_error(
-            stream,
-            400,
-            "invalid_request",
-            "tokenize requires one of 'prompt', 'content', or 'text'",
-        );
+    // Exactly one text field: taking the first of several silently ignored the
+    // ones that followed, so a client that sent `prompt` and `content` got the
+    // tokens of a string it may not have meant.
+    let text = match (req.prompt, req.content, req.text) {
+        (Some(text), None, None) | (None, Some(text), None) | (None, None, Some(text)) => text,
+        (None, None, None) => {
+            return write_error(
+                stream,
+                400,
+                "invalid_request",
+                "tokenize requires one of 'prompt', 'content', or 'text'",
+            )
+        }
+        _ => {
+            return write_error(
+                stream,
+                400,
+                "invalid_request",
+                "tokenize accepts only one of 'prompt', 'content', or 'text'",
+            )
+        }
     };
     let cancel = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
     let job = InferJob {
         prompt: PromptInput::Tokenize(text),
-        params: GenParams::default(),
         cancel: Arc::clone(&cancel),
         reply: ev_tx,
     };
@@ -2157,8 +2186,10 @@ fn handle_completions(
     let cancel = Arc::new(AtomicBool::new(false));
     let (ev_tx, ev_rx) = mpsc::channel();
     let job = InferJob {
-        prompt: PromptInput::Raw(prepared.prompt),
-        params: prepared.params,
+        prompt: PromptInput::Raw {
+            text: prepared.prompt,
+            params: prepared.params,
+        },
         cancel: Arc::clone(&cancel),
         reply: ev_tx,
     };
@@ -2208,6 +2239,9 @@ fn stream_completion(
                 message,
             } => {
                 let _ = sse.event(stream, &error_payload(status, code, &message));
+                // Same as the chat stream: the terminal error still ends with the
+                // sentinel every other exit writes.
+                let _ = sse.done(stream);
                 return;
             }
         }
@@ -2470,12 +2504,17 @@ mod tests {
         let state = ServerInfo {
             model_id: "inkling-test".to_owned(),
             max_ctx,
-            default_effort: "none".to_owned(),
+            default_effort: 0.0,
             created: 1,
             jobs: tx,
             active_conns: AtomicU64::new(0),
         };
         (state, rx)
+    }
+
+    /// The rendered prompt text a chat job carries, in order.
+    fn parts_text(parts: &[PromptPart]) -> String {
+        parts.iter().map(|p| p.text.as_str()).collect()
     }
 
     fn chat_msg(role: &str) -> ChatMessage {
@@ -2532,8 +2571,8 @@ mod tests {
             chat_msg("assistant"),
             chat_msg("tool"),
         ];
-        assert!(validate_chat_messages(&ok, &[], 0.0).is_ok());
-        let err = validate_chat_messages(&[chat_msg("user"), chat_msg("robot")], &[], 0.0)
+        assert!(render_chat_parts(&ok, &[], 0.0).is_ok());
+        let err = render_chat_parts(&[chat_msg("user"), chat_msg("robot")], &[], 0.0)
             .expect_err("unknown role must be rejected");
         assert_eq!(err, "messages[1]: unsupported message role: robot");
     }
@@ -2750,6 +2789,58 @@ mod tests {
     }
 
     #[test]
+    fn non_stream_reply_polls_for_a_hung_up_peer_between_fast_tokens() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
+        let addr = listener.local_addr().expect("test listener addr");
+        let client = TcpStream::connect(addr).expect("connect test client");
+        let (server_side, _) = listener.accept().expect("accept test client");
+        client.shutdown(Shutdown::Write).expect("client shutdown");
+
+        let (tx, rx) = mpsc::channel::<JobEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let started = Instant::now();
+        // Tokens arrive every 5 ms: `recv_timeout` then returns immediately every
+        // time, so a probe that only ran on the timeout arm never ran at all.
+        let worker = std::thread::spawn(move || {
+            for _ in 0..200 {
+                if tx
+                    .send(JobEvent::Chunk(GenChunk::Content("tok".to_owned())))
+                    .is_err()
+                {
+                    return None;
+                }
+                if worker_cancel.load(Ordering::Relaxed) {
+                    return Some(started.elapsed());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = tx.send(JobEvent::Done(GenStats {
+                prompt_tokens: 4,
+                prefilled_tokens: 3,
+                completion_tokens: 200,
+                prefill_ms: 1.0,
+                decode_ms: 1000.0,
+                finish_reason: "length",
+            }));
+            None
+        });
+
+        let reply = collect_reply(&rx, Some(&server_side), &cancel);
+        let cancelled_after = worker.join().expect("worker thread");
+
+        let cancelled_after =
+            cancelled_after.expect("a hung-up client must cancel a fast token stream");
+        assert!(
+            cancelled_after < Duration::from_millis(400),
+            "cancellation took {cancelled_after:?}, which means the disconnect was only \
+             noticed at the end of the stream"
+        );
+        // The worker stops answering, so the collector reports the aborted reply.
+        assert_eq!(reply.expect_err("reply never completed").0, 503);
+    }
+
+    #[test]
     #[ignore = "release microbenchmark; run with --release --ignored --nocapture"]
     fn bench_sse_chat_chunk_serialize() {
         let ctx = ReplyContext {
@@ -2782,14 +2873,85 @@ mod tests {
 
     #[test]
     fn engine_errors_carry_the_right_status_and_code() {
-        let overflow = "prompt length (2048) exceeds max_ctx (1024)";
-        assert_eq!(engine_error_status(overflow), 400);
-        assert_eq!(engine_error_code(400, overflow), "context_length_exceeded");
-        assert_eq!(engine_error_status("decode error: bad utf8"), 500);
-        assert_eq!(
-            engine_error_code(500, "decode error: bad utf8"),
-            "internal_error"
+        // No substring matching: the variant decides, so rewording the message
+        // can never turn a client error into a 500.
+        let overflow = EngineError::PromptTooLong {
+            len: 2048,
+            max_ctx: 1024,
+        };
+        let event = job_error(&overflow);
+        match event {
+            JobEvent::Err {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 400);
+                assert_eq!(code, "context_length_exceeded");
+                assert_eq!(message, "prompt length (2048) exceeds max_ctx (1024)");
+            }
+            _ => panic!("expected an error event"),
+        }
+        for (err, status, code) in [
+            (EngineError::EmptyPrompt, 400u16, "invalid_request"),
+            (
+                EngineError::Decode("bad utf8".to_owned()),
+                500,
+                "internal_error",
+            ),
+        ] {
+            match job_error(&err) {
+                JobEvent::Err {
+                    status: got_status,
+                    code: got_code,
+                    ..
+                } => {
+                    assert_eq!(got_status, status, "{err}");
+                    assert_eq!(got_code, code, "{err}");
+                }
+                _ => panic!("expected an error event"),
+            }
+        }
+    }
+
+    /// Microbenchmark for the chat request path.
+    ///
+    /// `prepare_chat` now parses the body, validates the conversation, *and*
+    /// renders the prompt once; the old path validated here and then re-parsed
+    /// the same tool-call JSON a second time in the worker before encoding.
+    ///
+    /// Run with `cargo test --release -p inkwell-cli bench_prepare_chat -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "release microbenchmark; run with --release --ignored --nocapture"]
+    fn bench_prepare_chat_tool_calls() {
+        let (state, _jobs) = test_state();
+        let body = br#"{
+            "messages":[
+                {"role":"system","content":"You are a terse weather assistant."},
+                {"role":"user","content":"What is the weather in Paris?"},
+                {"role":"assistant","name":"get_weather","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]},
+                {"role":"tool","tool_call_id":"call_1","content":"{\"temp_c\":17}"},
+                {"role":"user","content":"And in Lyon?"},
+                {"role":"assistant","name":"get_weather","tool_calls":[{"id":"call_2","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Lyon\"}"}}]},
+                {"role":"tool","tool_call_id":"call_2","content":"{\"temp_c\":19}"}
+            ],
+            "tools":[{"type":"function","function":{"name":"get_weather","description":"Weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]
+        }"#;
+        let rounds = 20_000u32;
+        let start = Instant::now();
+        let mut parts = 0usize;
+        for _ in 0..rounds {
+            let prepared = prepare_chat(body, &state).expect("valid chat request");
+            parts += prepared.parts.len();
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let per_request_us = elapsed / f64::from(rounds) * 1e6;
+        eprintln!(
+            "prepare_chat (parse + validate + render once): {:.0} requests/s, {per_request_us:.2} us/request, {} parts",
+            f64::from(rounds) / elapsed,
+            parts / usize::try_from(rounds).expect("rounds fit usize")
         );
+        assert!(parts > 0);
     }
 
     #[test]
@@ -2879,11 +3041,17 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let job = jobs.recv().expect("queued job");
             match &job.prompt {
-                PromptInput::Chat { tools, .. } => {
-                    assert_eq!(tools.len(), 1);
-                    assert_eq!(tools[0].name, "get_weather");
+                PromptInput::Chat { parts, params } => {
+                    let rendered = parts_text(parts);
+                    // The worker receives the rendered prompt, so the tool
+                    // declaration is already in it exactly once.
+                    assert_eq!(rendered.matches("get_weather").count(), 1, "{rendered}");
+                    assert!(rendered.contains("Weather in Paris?"), "{rendered}");
+                    assert!(params.chat_mode);
                 }
-                PromptInput::Raw(_) | PromptInput::Tokenize(_) => panic!("expected chat prompt"),
+                PromptInput::Raw { .. } | PromptInput::Tokenize(_) => {
+                    panic!("expected chat prompt")
+                }
             }
             let _ = job.reply.send(JobEvent::Chunk(GenChunk::Reasoning("Need weather.".to_owned())));
             let _ = job.reply.send(JobEvent::Chunk(GenChunk::ToolCall(ToolCall {
@@ -2933,13 +3101,21 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let job = jobs.recv().expect("queued job");
             match &job.prompt {
-                PromptInput::Chat { messages, tools, .. } => {
-                    assert_eq!(tools.len(), 1);
-                    assert_eq!(messages.len(), 3);
-                    assert_eq!(messages[1].tool_calls.len(), 1);
-                    assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_0"));
+                PromptInput::Chat { parts, .. } => {
+                    let rendered = parts_text(parts);
+                    // Replayed turns: the tool result names the call it answers,
+                    // and only the newly generated call is not replayed.
+                    assert_eq!(
+                        rendered.matches("<|message_tool|>get_weather<|content_text|>").count(),
+                        1,
+                        "{rendered}"
+                    );
+                    assert!(rendered.contains(r#"{"temp_c":17}"#), "{rendered}");
+                    assert!(rendered.contains("<|end_message|>"), "{rendered}");
                 }
-                PromptInput::Raw(_) | PromptInput::Tokenize(_) => panic!("expected chat prompt"),
+                PromptInput::Raw { .. } | PromptInput::Tokenize(_) => {
+                    panic!("expected chat prompt")
+                }
             }
             let _ = job.reply.send(JobEvent::Chunk(GenChunk::ToolCall(ToolCall {
                 id: String::new(),
@@ -3248,6 +3424,97 @@ mod tests {
         let body: Value = serde_json::from_str(&resp.body).expect("json body");
         assert_eq!(body["error"]["code"], json!("gateway_timeout"));
         assert_eq!(body["error"]["type"], json!("server_error"));
+    }
+
+    #[test]
+    fn sse_streams_terminate_after_a_terminal_error_event() {
+        // The engine failed mid-reply: the error event must still be followed by
+        // the `[DONE]` sentinel every other exit writes.
+        let (tx, rx) = mpsc::channel::<JobEvent>();
+        tx.send(JobEvent::Err {
+            status: 500,
+            code: "internal_error",
+            message: "decode error: bad utf8".to_owned(),
+        })
+        .expect("send err");
+        let raw = capture(|s| {
+            stream_chat(
+                s,
+                &reply_context("chatcmpl-err"),
+                false,
+                Arc::new(AtomicBool::new(false)),
+                rx,
+            );
+            Ok(())
+        });
+        assert_eq!(raw.status, 200);
+        assert!(
+            raw.body.contains(r#""code":"internal_error""#),
+            "missing error event: {}",
+            raw.body
+        );
+        assert!(
+            raw.body.ends_with("data: [DONE]\n\n"),
+            "an error must not leave the stream unterminated: {}",
+            raw.body
+        );
+
+        let (tx, rx) = mpsc::channel::<JobEvent>();
+        tx.send(JobEvent::Err {
+            status: 400,
+            code: "context_length_exceeded",
+            message: "prompt length (4096) exceeds max_ctx (2048)".to_owned(),
+        })
+        .expect("send err");
+        let raw = capture(|s| {
+            stream_completion(
+                s,
+                &reply_context("cmpl-err"),
+                Arc::new(AtomicBool::new(false)),
+                rx,
+            );
+            Ok(())
+        });
+        assert_eq!(raw.status, 200);
+        assert!(
+            raw.body.contains(r#""code":"context_length_exceeded""#),
+            "missing error event: {}",
+            raw.body
+        );
+        assert!(
+            raw.body.ends_with("data: [DONE]\n\n"),
+            "an error must not leave the stream unterminated: {}",
+            raw.body
+        );
+    }
+
+    #[test]
+    fn handle_tokenize_rejects_more_than_one_text_field() {
+        let (state, _jobs) = test_state();
+        let resp = route(
+            &request(
+                "POST",
+                "/tokenize",
+                br#"{"prompt":"a","content":"b"}"#,
+            ),
+            &state,
+        );
+        assert_eq!(resp.status, 400);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(body["error"]["code"], json!("invalid_request"));
+        assert_eq!(
+            body["error"]["message"],
+            json!("tokenize accepts only one of 'prompt', 'content', or 'text'")
+        );
+
+        // No text field at all keeps its own message.
+        let resp = route(&request("POST", "/tokenize", b"{}"), &state);
+        assert_eq!(resp.status, 400);
+        let body: Value = serde_json::from_str(&resp.body).expect("json body");
+        assert_eq!(
+            body["error"]["message"],
+            json!("tokenize requires one of 'prompt', 'content', or 'text'")
+        );
     }
 
     fn reply_context(id: &str) -> ReplyContext<'_> {

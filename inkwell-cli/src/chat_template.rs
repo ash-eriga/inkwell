@@ -93,16 +93,24 @@ fn format_effort(effort: f32) -> String {
     }
 }
 
+/// Assistant opener the template appends after the last message so the model
+/// starts writing. Constant, so an incremental encoder can strip it, encode the
+/// conversation body once, and put it back.
+const ASSISTANT_SEED: &str = "<|message_model|><|content_text|>";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PromptPartKind {
+pub(crate) enum PromptPartKind {
+    /// Template structure: encoded with special tokens enabled.
     Template,
+    /// User- or model-supplied text: encoded as plain text.
     Content,
 }
 
+/// One contiguous run of prompt text with a single encoding mode.
 #[derive(Debug)]
-struct PromptPart {
-    kind: PromptPartKind,
-    text: String,
+pub(crate) struct PromptPart {
+    pub(crate) kind: PromptPartKind,
+    pub(crate) text: String,
 }
 
 fn push_part(parts: &mut Vec<PromptPart>, kind: PromptPartKind, text: &str) {
@@ -121,9 +129,9 @@ fn push_part(parts: &mut Vec<PromptPart>, kind: PromptPartKind, text: &str) {
 
 /// Reject a tool declaration the template cannot name.
 ///
-/// Called by [`serialize_tool_declarations`] and by [`validate_chat_messages`],
-/// so a declaration rejected before the first SSE byte is exactly a declaration
-/// the renderer would also reject.
+/// Called by [`render_chat_parts`] up front and by [`serialize_tool_declarations`]
+/// while rendering, so a declaration rejected before the first SSE byte is exactly
+/// a declaration the renderer would also reject.
 fn validate_tool_declarations(tools: &[ToolSpec]) -> Result<(), String> {
     for (index, tool) in tools.iter().enumerate() {
         if tool.name.trim().is_empty() {
@@ -165,9 +173,9 @@ fn serialize_tool_declarations(tools: &[ToolSpec]) -> Result<String, String> {
 /// Validate one tool call against the assistant header name it was emitted with
 /// and parse its JSON object arguments.
 ///
-/// Shared by `chat_prompt_parts` (which then renders the payload) and
-/// [`validate_chat_messages`] (which only needs the checks), so the server can
-/// reject a bad request before it commits to an SSE response.
+/// Shared by `chat_prompt_parts` (which then renders the payload) and the
+/// up-front validation in [`render_chat_parts`], so a malformed tool call is
+/// rejected before the server commits to an SSE response.
 fn validate_tool_call(tc: &ToolCall, header_name: Option<&str>) -> Result<Value, String> {
     if tc.name.is_empty() {
         return Err("tool call function name must not be empty".to_owned());
@@ -264,22 +272,25 @@ fn message_role_token(index: usize, msg: &ChatMessage) -> Result<&'static str, S
         .ok_or_else(|| format!("messages[{index}]: unsupported message role: {}", msg.role))
 }
 
-/// Validate a conversation before any work is committed to it.
+/// Render a conversation into prompt parts, validating it on the way.
 ///
-/// Runs exactly the checks `chat_prompt_parts` performs while rendering, so the
-/// HTTP server can answer a malformed request with `400` before it sends SSE
-/// headers. Rendering afterwards cannot fail on a request that passed this.
+/// This is the single place a chat request is validated: it returns the first
+/// problem found (an out-of-range `effort`, a tool declaration the template
+/// cannot name, an unsupported message role with its index, an empty tool-call
+/// function name, an assistant `name` that disagrees with its tool call, or
+/// tool-call arguments that are not a JSON object). The HTTP server calls it
+/// before the first SSE byte, then hands the parts to the inference worker,
+/// which only encodes them, so a request is parsed and validated once instead
+/// of three times.
 ///
 /// # Errors
-/// Returns the first problem found: an out-of-range `effort`, a tool declaration
-/// the template cannot name, an unsupported message role (with its index), an
-/// empty tool-call function name, an assistant `name` that disagrees with its
-/// tool call, or tool-call arguments that are not a JSON object.
-pub fn validate_chat_messages(
+///
+/// Returns the first validation problem, as a message fit for `error.message`.
+pub(crate) fn render_chat_parts(
     messages: &[ChatMessage],
     tools: &[ToolSpec],
     effort: f32,
-) -> Result<(), String> {
+) -> Result<Vec<PromptPart>, String> {
     if !(0.0..=0.99).contains(&effort) {
         return Err(format!(
             "reasoning_effort must be in [0.0, 0.99], got {effort}"
@@ -288,16 +299,7 @@ pub fn validate_chat_messages(
     if !tools.is_empty() {
         validate_tool_declarations(tools)?;
     }
-    let mut names = ToolCallNames::default();
-    for (index, msg) in messages.iter().enumerate() {
-        let _role_token = message_role_token(index, msg)?;
-        let header_name = names.header_name(msg);
-        for tc in &msg.tool_calls {
-            validate_tool_call(tc, header_name)?;
-        }
-        names.record(msg);
-    }
-    Ok(())
+    chat_prompt_parts(messages, tools, effort)
 }
 
 fn push_message_header(
@@ -398,11 +400,7 @@ fn chat_prompt_parts(
     }
 
     if effort == 0.0 && tools.is_empty() {
-        push_part(
-            &mut parts,
-            PromptPartKind::Template,
-            "<|message_model|><|content_text|>",
-        );
+        push_part(&mut parts, PromptPartKind::Template, ASSISTANT_SEED);
     }
 
     Ok(parts)
@@ -425,14 +423,139 @@ pub fn encode_chat_prompt_with_tools(
     tools: &[ToolSpec],
     effort: f32,
 ) -> Result<Vec<u32>, String> {
+    Ok(encode_prompt_parts(
+        tokenizer,
+        &render_chat_parts(messages, tools, effort)?,
+    ))
+}
+
+/// Encode already rendered prompt parts into token ids.
+///
+/// Template runs are encoded with special tokens enabled, content runs as plain
+/// text, so user text can never inject a special token.
+pub(crate) fn encode_prompt_parts(tokenizer: &Tokenizer, parts: &[PromptPart]) -> Vec<u32> {
     let mut out = Vec::new();
-    for part in chat_prompt_parts(messages, tools, effort)? {
+    encode_parts_range(tokenizer, parts, 0, usize::MAX, &mut out);
+    out
+}
+
+/// Append the token ids of the rendered text in `[skip, end)` to `out`.
+///
+/// Both offsets are byte offsets into the concatenation of the parts' text, so a
+/// caller that already holds the ids for a prefix of the prompt only pays for
+/// the tail. Slices are taken per part, which keeps the template/content
+/// encoding modes intact.
+fn encode_parts_range(
+    tokenizer: &Tokenizer,
+    parts: &[PromptPart],
+    skip: usize,
+    end: usize,
+    out: &mut Vec<u32>,
+) {
+    let mut pos = 0usize;
+    for part in parts {
+        let part_start = pos;
+        pos += part.text.len();
+        if pos <= skip {
+            continue;
+        }
+        if part_start >= end {
+            break;
+        }
+        let from = skip.saturating_sub(part_start);
+        let to = (end - part_start).min(part.text.len());
+        let Some(text) = part.text.get(from..to) else {
+            debug_assert!(false, "prompt cache offset split a UTF-8 character");
+            continue;
+        };
         match part.kind {
-            PromptPartKind::Template => out.extend(tokenizer.encode_with_special(&part.text)),
-            PromptPartKind::Content => out.extend(tokenizer.encode(&part.text)),
+            PromptPartKind::Template => out.extend(tokenizer.encode_with_special(text)),
+            PromptPartKind::Content => out.extend(tokenizer.encode(text)),
         }
     }
-    Ok(out)
+}
+
+/// Incrementally tokenized chat prompt for the multi-turn repl.
+///
+/// A conversation only ever grows, and the template renders it front to back, so
+/// the ids of the turns already sent stay valid: each turn tokenizes just the
+/// new tail instead of the whole history. Without this the repl was O(turns²) in
+/// tokens for a long session, since every turn re-encoded every earlier turn.
+///
+/// The cached prefix is only reused while the render still starts with it:
+/// [`Self::invalidate`] must be called when the history is rewritten rather than
+/// appended to (`/clear`, `/system`, a dropped failed turn), and the effort is
+/// part of the cache identity because it moves text into the prompt.
+#[derive(Debug, Default)]
+pub(crate) struct ChatPromptCache {
+    /// Ids of the rendered conversation body (everything but the final seed).
+    ids: Vec<u32>,
+    /// Bytes of rendered prompt text those ids cover.
+    text_len: usize,
+    /// Messages the cached render was built from.
+    turns: usize,
+    /// Reasoning effort the cached render was built with.
+    effort: f32,
+}
+
+impl ChatPromptCache {
+    /// Forget the cached prefix: the next call re-encodes the whole history.
+    pub(crate) fn invalidate(&mut self) {
+        self.ids.clear();
+        self.text_len = 0;
+        self.turns = 0;
+        self.effort = 0.0;
+    }
+
+    /// Token ids for `messages`, tokenizing only the turns added since the last
+    /// call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation error [`render_chat_parts`] would.
+    pub(crate) fn encode(
+        &mut self,
+        tokenizer: &Tokenizer,
+        messages: &[ChatMessage],
+        effort: f32,
+    ) -> Result<Vec<u32>, String> {
+        let parts = render_chat_parts(messages, &[], effort)?;
+        let full_len: usize = parts.iter().map(|p| p.text.len()).sum();
+        // The seed is the last text the template emits, so the body ends exactly
+        // `ASSISTANT_SEED.len()` bytes before it. Caching the body (not the seed)
+        // keeps the cached prefix a prefix of every later turn's render.
+        let body_len = full_len - seed_len(effort);
+        // Exact bit comparison on purpose: the effort is a value that came from
+        // `parse_effort`, and any change to it changes the rendered text.
+        if self.effort.to_bits() != effort.to_bits()
+            || self.text_len > body_len
+            || self.turns >= messages.len()
+        {
+            self.invalidate();
+            self.effort = effort;
+        }
+
+        let mut ids = std::mem::take(&mut self.ids);
+        encode_parts_range(tokenizer, &parts, self.text_len, body_len, &mut ids);
+        let mut request = ids.clone();
+        encode_parts_range(tokenizer, &parts, body_len, full_len, &mut request);
+
+        self.ids = ids;
+        self.text_len = body_len;
+        self.turns = messages.len();
+        self.effort = effort;
+        Ok(request)
+    }
+}
+
+/// Bytes the trailing assistant seed occupies for `effort` (zero when the
+/// template does not append one).
+fn seed_len(effort: f32) -> usize {
+    if effort == 0.0 {
+        ASSISTANT_SEED.len()
+    } else {
+        0
+    }
 }
 
 /// Output channel for structured Inkling-2 generation tokens.
@@ -1137,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_chat_messages_catches_bad_turns_before_rendering() {
+    fn render_chat_parts_catches_bad_turns_before_encoding() {
         let tools = vec![ToolSpec {
             tool_type: "function".to_owned(),
             name: "get_weather".to_owned(),
@@ -1153,12 +1276,8 @@ mod tests {
             tool_result("call_1"),
         ];
         assert!(
-            validate_chat_messages(&ok, &tools, 0.7).is_ok(),
-            "a well-formed tool conversation must validate"
-        );
-        assert!(
-            render_chat_prompt_with_tools(&ok, &tools, 0.7).is_ok(),
-            "the renderer must accept what validation accepts"
+            render_chat_parts(&ok, &tools, 0.7).is_ok(),
+            "a well-formed tool conversation must render"
         );
 
         let mismatched = vec![assistant_with_calls(
@@ -1167,20 +1286,19 @@ mod tests {
         )];
         let expected = "assistant name other does not match its tool call get_weather";
         assert_eq!(
-            validate_chat_messages(&mismatched, &[], 0.0).expect_err("name mismatch"),
+            render_chat_parts(&mismatched, &[], 0.0).expect_err("name mismatch"),
             expected
         );
         assert_eq!(
             render_chat_prompt(&mismatched, 0.0).expect_err("renderer agrees"),
-            expected,
-            "validation and rendering must report the same failure"
+            expected
         );
 
         let bad_json = vec![assistant_with_calls(
             None,
             vec![call("call_1", "get_weather", "not json")],
         )];
-        let err = validate_chat_messages(&bad_json, &[], 0.0).expect_err("invalid JSON payload");
+        let err = render_chat_parts(&bad_json, &[], 0.0).expect_err("invalid JSON payload");
         assert!(
             err.contains("must be valid JSON"),
             "unexpected error: {err}"
@@ -1191,24 +1309,24 @@ mod tests {
             vec![call("call_1", "get_weather", "[1,2]")],
         )];
         assert_eq!(
-            validate_chat_messages(&non_object, &[], 0.0).expect_err("array payload"),
+            render_chat_parts(&non_object, &[], 0.0).expect_err("array payload"),
             "tool call 'get_weather' arguments must be a JSON object"
         );
 
         let empty_name = vec![assistant_with_calls(None, vec![call("call_1", "", "{}")])];
         assert_eq!(
-            validate_chat_messages(&empty_name, &[], 0.0).expect_err("empty tool name"),
+            render_chat_parts(&empty_name, &[], 0.0).expect_err("empty tool name"),
             "tool call function name must not be empty"
         );
 
         let bad_role = vec![msg("user", "hi"), msg("robot", "hi")];
         assert_eq!(
-            validate_chat_messages(&bad_role, &[], 0.0).expect_err("unknown role"),
+            render_chat_parts(&bad_role, &[], 0.0).expect_err("unknown role"),
             "messages[1]: unsupported message role: robot"
         );
 
         assert!(
-            validate_chat_messages(&ok, &tools, 1.5).is_err(),
+            render_chat_parts(&ok, &tools, 1.5).is_err(),
             "reasoning_effort outside [0.0, 0.99] must be rejected"
         );
     }
@@ -1259,5 +1377,119 @@ mod tests {
             f64::from(tokens) / elapsed
         );
         assert!(tokens > 0, "benchmark must encode at least one token");
+    }
+
+    /// The repl encodes the growing conversation through [`ChatPromptCache`];
+    /// its ids must stay identical to a from-scratch encode of the whole history,
+    /// or a long session would quietly drift away from the template.
+    #[test]
+    fn incremental_prompt_cache_matches_a_full_encode_turn_for_turn() {
+        for effort in [0.0f32, 0.7] {
+            let tok = test_tokenizer();
+            let mut cache = ChatPromptCache::default();
+            let mut messages = vec![msg("system", "be terse")];
+            let mut previous = Vec::new();
+            for turn in 0..6 {
+                messages.push(msg("user", &format!("question {turn} about the world")));
+                let incremental = cache
+                    .encode(&tok, &messages, effort)
+                    .expect("incremental encode");
+                let full =
+                    encode_chat_prompt(&tok, &messages, effort).expect("full encode");
+                assert_eq!(
+                    incremental, full,
+                    "effort={effort} turn={turn}: incremental ids must equal a full encode"
+                );
+                assert!(
+                    incremental.starts_with(&previous),
+                    "effort={effort} turn={turn}: the previous prompt must be a token prefix"
+                );
+                previous = incremental;
+                // The model's answer becomes the next assistant turn.
+                messages.push(msg("assistant", &format!("answer {turn}: hello world")));
+            }
+        }
+    }
+
+    /// A rewritten history, a changed effort, or a repeated call must invalidate
+    /// the cached prefix instead of reusing ids that no longer match the prompt.
+    #[test]
+    fn incremental_prompt_cache_invalidates_on_rewrite_and_effort_change() {
+        let tok = test_tokenizer();
+        let mut cache = ChatPromptCache::default();
+
+        let first = vec![msg("user", "hello world")];
+        let ids = cache.encode(&tok, &first, 0.0).expect("first turn");
+        assert_eq!(ids, encode_chat_prompt(&tok, &first, 0.0).expect("full"));
+
+        // Same history again: the cached prefix covers it, so start over.
+        assert_eq!(
+            cache.encode(&tok, &first, 0.0).expect("repeated turn"),
+            ids
+        );
+
+        // A changed effort moves the effort block, so ids cannot be reused.
+        let ids = cache.encode(&tok, &first, 0.7).expect("effort change");
+        assert_eq!(ids, encode_chat_prompt(&tok, &first, 0.7).expect("full"));
+
+        // A rewritten (shorter) history must not be served from the cache.
+        let rewritten = vec![msg("user", "a much longer replacement message")];
+        assert_eq!(
+            cache.encode(&tok, &rewritten, 0.7).expect("rewritten"),
+            encode_chat_prompt(&tok, &rewritten, 0.7).expect("full")
+        );
+        // `/clear` on the repl keeps only the system prompt.
+        cache.invalidate();
+        let cleared = vec![msg("system", "be terse")];
+        assert_eq!(
+            cache.encode(&tok, &cleared, 0.7).expect("cleared"),
+            encode_chat_prompt(&tok, &cleared, 0.7).expect("full")
+        );
+    }
+
+    /// Release microbenchmark for the repl path: a 40-turn conversation encoded
+    /// incrementally versus re-encoding the whole history every turn.
+    ///
+    /// Run with `cargo test --release -p inkwell-cli bench_chat_cache -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "release microbenchmark; run with --release --ignored --nocapture"]
+    fn bench_chat_prompt_cache_vs_full() {
+        let tok = test_tokenizer();
+        let turns = 40u32;
+        let mut messages = vec![msg("system", "You are a terse weather assistant.")];
+        // One prefix per turn, so both paths encode exactly the same prompts.
+        let mut prefixes: Vec<Vec<ChatMessage>> = Vec::new();
+        for turn in 0..turns {
+            messages.push(msg("user", &format!("question {turn} about the world")));
+            prefixes.push(messages.clone());
+            messages.push(msg("assistant", &format!("answer {turn}: hello world")));
+        }
+
+        let start = std::time::Instant::now();
+        let mut incremental_ids = 0u32;
+        let mut cache = ChatPromptCache::default();
+        let mut last_incremental = Vec::new();
+        for prefix in &prefixes {
+            let ids = cache.encode(&tok, prefix, 0.7).expect("incremental");
+            incremental_ids += u32::try_from(ids.len()).expect("prompt fits in u32");
+            last_incremental = ids;
+        }
+        let incremental = start.elapsed();
+
+        let start = std::time::Instant::now();
+        let mut full_ids = 0u32;
+        let mut last_full = Vec::new();
+        for prefix in &prefixes {
+            let ids = encode_chat_prompt(&tok, prefix, 0.7).expect("full");
+            full_ids += u32::try_from(ids.len()).expect("prompt fits in u32");
+            last_full = ids;
+        }
+        let full = start.elapsed();
+        eprintln!(
+            "chat repl prompt encode over {turns} turns: incremental ({incremental_ids} tokens) {incremental:?} vs full re-encode ({full_ids} tokens) {full:?}, {:.1}x faster",
+            full.as_secs_f64() / incremental.as_secs_f64()
+        );
+        assert_eq!(incremental_ids, full_ids, "both paths encode the same prompts");
+        assert_eq!(last_incremental, last_full);
     }
 }

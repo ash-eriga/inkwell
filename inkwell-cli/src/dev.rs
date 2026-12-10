@@ -25,7 +25,7 @@
     clippy::unwrap_used
 )]
 
-use crate::engine::TOKENIZER_GGUF;
+use crate::engine::resolve_tokenizer_sidecar;
 use crate::{run_on_big_stack, CliError};
 use inkwell_core::InklingConfig;
 use inkwell_gguf::GgufFile;
@@ -33,18 +33,21 @@ use inkwell_tokenizer::Tokenizer;
 
 /// Open the GGUF the legacy modes read: the model file itself, or the tokenizer
 /// sidecar when `path` is an EXL3 safetensors directory.
+///
+/// Uses the same override chain as `Engine::load` (`INKWELL_TOK_GGUF`, then the
+/// shard directory, then `INKWELL_MODELS_DIR`), so a model directory that loads
+/// for `inkwell run` also loads here.
 fn open_gguf(path: &str) -> Result<GgufFile, String> {
     let st_dir = std::path::Path::new(path).is_dir();
-    let gguf = if st_dir {
-        std::env::var("INKWELL_TOK_GGUF").unwrap_or_else(|_| format!("{path}/{TOKENIZER_GGUF}"))
-    } else {
-        path.to_owned()
-    };
+    let gguf = resolve_tokenizer_sidecar(path)?;
     GgufFile::open(&gguf).map_err(|e| {
         if st_dir {
-            format!("failed to open GGUF tokenizer sidecar {gguf}: {e}")
+            format!(
+                "failed to open GGUF tokenizer sidecar {}: {e}",
+                gguf.display()
+            )
         } else {
-            format!("failed to open GGUF {gguf}: {e}")
+            format!("failed to open GGUF {}: {e}", gguf.display())
         }
     })
 }
@@ -140,15 +143,16 @@ pub fn run_legacy(path: String, mut args: std::vec::IntoIter<String>) -> Result<
     // that parses the output.
     eprintln!("{cfg:?}");
     eprintln!("visits/token: {}", cfg.n_visits());
-    let mut total = 0u64;
-    for t in g.tensors.values() {
-        total += t.nbytes;
+    // The weight total walks every tensor descriptor and is only ever printed by
+    // the summary mode, so skip the work for every other mode.
+    if matches!(mode, Mode::Summary) {
+        let total: u64 = g.tensors.values().map(|t| t.nbytes).sum();
+        eprintln!(
+            "tensors: {}, weights {} MiB",
+            g.tensors.len(),
+            total / 1_048_576
+        );
     }
-    eprintln!(
-        "tensors: {}, weights {} MiB",
-        g.tensors.len(),
-        total / 1_048_576
-    );
 
     match mode {
         Mode::Summary => Ok(()),
@@ -202,7 +206,7 @@ fn encode_file(g: &GgufFile, input: &str, output: &str) -> Result<(), CliError> 
 }
 
 fn decode_file(g: &GgufFile, input: &str, output: &str) -> Result<(), CliError> {
-    let ids = read_ids_file(std::ffi::OsStr::new(input)).map_err(CliError::runtime)?;
+    let ids = read_ids_file(std::path::Path::new(input)).map_err(CliError::runtime)?;
     let text = load_tokenizer(g)
         .map_err(CliError::runtime)?
         .decode(&ids)
@@ -529,8 +533,8 @@ fn dump_f32(f: &mut std::fs::File, v: f32) -> Result<(), String> {
 }
 
 /// Read a file of little-endian `u32` token ids.
-fn read_ids_file(path: &std::ffi::OsStr) -> Result<Vec<u32>, String> {
-    let shown = std::path::Path::new(path).display();
+fn read_ids_file(path: &std::path::Path) -> Result<Vec<u32>, String> {
+    let shown = path.display();
     let bytes = std::fs::read(path).map_err(|e| format!("failed to read {shown}: {e}"))?;
     if !bytes.len().is_multiple_of(4) {
         return Err(format!(
@@ -574,7 +578,7 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
     eprintln!("runner loaded");
     // real prompt via our tokenizer (bit-identical to llama.cpp)
     let ids = if let Ok(path) = std::env::var("INKWELL_PROMPT_IDS") {
-        read_ids_file(std::ffi::OsStr::new(&path))?
+        read_ids_file(std::path::Path::new(&path))?
     } else {
         {
             let _g = inkwell_run::prof::guard("tokenizer");
@@ -646,7 +650,7 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
     // INKWELL_FORCE_IDS=<u32le file>: teacher-force this generated-token sequence.
     // Row 0 is produced from the final prompt token; force[0] is then fed at row 1.
     let force_ids = match std::env::var_os("INKWELL_FORCE_IDS") {
-        Some(path) => Some(read_ids_file(&path)?),
+        Some(path) => Some(read_ids_file(std::path::Path::new(&path))?),
         None => None,
     };
     if let Some(f) = &force_ids {
@@ -836,7 +840,7 @@ fn run_e2e(gg: &GgufFile, cfg: &InklingConfig, path: &str) -> Result<(), String>
         .decode(&gen_ids)
         .unwrap_or_else(|_| "<decode error>".into());
     eprintln!("generated text: {text:?}");
-    eprintln!("decode 8 tok in {dec_t:?}");
+    eprintln!("decode {} tok in {dec_t:?}", gen_ids.len());
     if warm_gen > 0 {
         eprintln!(
             "decode_timed {} tok in {:.6}s",
@@ -1310,15 +1314,15 @@ mod tests {
 
         let good = dir.join("good.ids");
         std::fs::write(&good, [1u32.to_le_bytes(), 2u32.to_le_bytes()].concat()).expect("write ids");
-        assert_eq!(read_ids_file(good.as_os_str()).expect("read ids"), [1, 2]);
+        assert_eq!(read_ids_file(&good).expect("read ids"), [1, 2]);
 
         let torn = dir.join("torn.ids");
         std::fs::write(&torn, [0u8; 7]).expect("write torn ids");
-        let err = read_ids_file(torn.as_os_str()).expect_err("7 bytes is not u32 ids");
+        let err = read_ids_file(&torn).expect_err("7 bytes is not u32 ids");
         assert!(err.contains("multiple of 4"), "got: {err}");
 
         assert!(
-            read_ids_file(dir.join("missing.ids").as_os_str()).is_err(),
+            read_ids_file(&dir.join("missing.ids")).is_err(),
             "a missing file must be an error, not a panic"
         );
     }
