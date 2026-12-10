@@ -1,3 +1,4 @@
+//! Gold reference check for the Q2_0 quantized GEMV kernel.
 use inkwell_cuda as _;
 use std::ffi::c_void;
 extern "C" {

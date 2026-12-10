@@ -1,3 +1,4 @@
+//! Single-head attention block smoke test (IQ2_XXS / IQ1_S weights).
 use inkwell_cuda as _;
 fn main() {
     let mut w = inkwell_cuda::DevBuf::new_bytes(16 * 9 * 136); // 16 rows x 9 blocks x 136B

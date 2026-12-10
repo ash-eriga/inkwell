@@ -1,3 +1,4 @@
+//! Small convolver step test: state layout and residual add.
 use inkwell_cuda as cu;
 fn main() {
     let ch = 2304usize;

@@ -29,7 +29,7 @@ fn to_f16(v: f64) -> u16 { // round-to-nearest-even
     while a < 1.0 { a *= 2.0; e -= 1; }
     if e > 15 { return sign | 0x7bff; }
     if e >= -14 {
-        let mut m = (a - 1.0) * 1024.0;
+        let m = (a - 1.0) * 1024.0;
         let mut mi = m.round() as u32;
         if mi == 1024 { mi = 0; e += 1; if e > 15 { return sign | 0x7bff; } }
         return sign | (((e + 15) as u16) << 10) | mi as u16;
@@ -45,7 +45,7 @@ fn dec_mul1(w: u32) -> f64 {
     f16(to_f16(h * f16(0x1eee) + f16(0xc931)))
 }
 fn step_widths(ka: usize, halfk: bool) -> Vec<usize> {
-    (0..256).map(|i| ka + if halfk { ((0xAAAAusize >> (i & 15)) & 1) } else { 0 }).collect()
+    (0..256).map(|i| ka + if halfk { (0xAAAAusize >> (i & 15)) & 1 } else { 0 }).collect()
 }
 fn tile_perm() -> [usize; 256] {
     let mut p = [0usize; 256];

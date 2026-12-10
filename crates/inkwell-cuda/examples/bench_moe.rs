@@ -1,3 +1,4 @@
+//! Microbench for the batched MoE expert GEMV kernels (all quant formats).
 use inkwell_cuda as _;
 
 use std::ffi::c_void;
@@ -38,7 +39,6 @@ fn main() {
     if std::env::var("GOLD_ATTN").is_ok() { gold_attn(); return; }
     if std::env::var("GOLD_Q80").is_ok() { gold_q80(); return; }
     const NR: i64 = 2304; // gu rows (2*ff) and down rows = embd
-    const NC: i64 = 2304; // max cols (down=1152 also tested)
     const NS: i32 = 8;
     let cases: [(&str, unsafe extern "C" fn(*const *const c_void, *const f32, *mut f32, i64, i64, i64, i32, *mut c_void), usize); 13] = [
         ("iq2_xxs", ink_launch_mmvq_iq2_xxs_moe, 66 * 256 / 256), // bytes per 64 vals
@@ -237,7 +237,7 @@ fn gold_q80() {
     }
     let x: Vec<f32> = (0..ncols).map(|i| ((i * 13) % 29) as f32 * 0.01 - 0.14).collect();
     let mut y = vec![0f32; nrows as usize];
-    let mut dx: *mut c_void = std::ptr::null_mut();
+    let dx: *mut c_void;
     unsafe {
         let dw = alloc(w.len());
         cudaMemcpy(dw, w.as_ptr().cast(), w.len(), 1);

@@ -1,5 +1,5 @@
+//! Scratch example verifying ggml tensor concatenation and 1D views.
 use inkwell_ggml as g;
-use std::ffi::c_void;
 fn main() {
     unsafe {
         let c = g::ink_ctx_new();

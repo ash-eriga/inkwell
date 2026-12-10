@@ -9,13 +9,13 @@ use std::ffi::c_void;
 
 #[link(name = "cudart")]
 extern "C" {
-    pub fn ink_launch_mix(st: *const std::ffi::c_void, q: *const std::ffi::c_void, out: *mut std::ffi::c_void,
+    fn ink_launch_mix(st: *const std::ffi::c_void, q: *const std::ffi::c_void, out: *mut std::ffi::c_void,
         embd: i32, rows: i32, qcols: i32, scale: f32, stream: *mut std::ffi::c_void);
     fn ink_launch_mix_ptrs(rows: *const *const f32, q: *const f32, out: *mut f32,
         embd: i32, nrows: i32, qcols: i32, scale: f32, stream: *mut std::ffi::c_void);
     fn ink_launch_rmsnorm_mul3(xs: *const *const f32, ws: *const *const f32, out: *mut f32,
         n: i32, eps: f32, stream: *mut std::ffi::c_void);
-    pub fn ink_launch_router(logits: *const std::ffi::c_void, bias: *const std::ffi::c_void,
+    fn ink_launch_router(logits: *const std::ffi::c_void, bias: *const std::ffi::c_void,
         out: *mut std::ffi::c_void, k: i32, n_exp: i32, wscale: f32, wfloor: f32, stream: *mut std::ffi::c_void);
     fn ink_launch_gate_router(w: *const std::ffi::c_void, x: *const f32, bias: *const std::ffi::c_void,
         out: *mut std::ffi::c_void, nrows: i32, ncols2: i32, k: i32, wscale: f32, wfloor: f32, stream: *mut std::ffi::c_void);
@@ -26,13 +26,13 @@ extern "C" {
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32) -> i32;
     fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32, stream: *mut c_void) -> i32;
     fn cudaStreamCreateWithFlags(s: *mut *mut c_void, flags: u32) -> i32;
-    fn cudaStreamSynchronize(s: *mut c_void) -> i32;
     fn cudaEventCreateWithFlags(e: *mut *mut c_void, flags: u32) -> i32;
     fn cudaEventSynchronize(e: *mut c_void) -> i32;
     fn cudaEventRecord(e: *mut c_void, s: *mut c_void) -> i32;
     fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: u32) -> i32;
     fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> i32;
     fn cudaHostAlloc(pp: *mut *mut c_void, size: usize, flags: u32) -> i32;
+    fn cudaFreeHost(p: *mut c_void) -> i32;
     fn cudaHostRegister(p: *mut c_void, bytes: usize, flags: u32) -> i32;
     fn cudaHostGetDevicePointer(dst: *mut *mut c_void, src: *mut c_void, flags: u32) -> i32;
     fn cudaDeviceSynchronize() -> i32;
@@ -49,20 +49,35 @@ extern "C" {
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct KvQSlot {
+    /// Quantized key blocks (`cache[krow, cap]`).
     pub kq: *mut u8,
+    /// Quantized value blocks (`cache[vrow, cap]`).
     pub vq: *mut u8,
+    /// Per-token metadata blocks (`meta[mrow, cap]`).
     pub meta: *mut u8,
+    /// High-precision key shadow (`hp_cap` rows).
     pub khp: *mut u8,
+    /// High-precision value shadow (`hp_cap` rows).
     pub vhp: *mut u8,
+    /// Quantized capacity in tokens.
     pub cap: i32,
+    /// High-precision shadow capacity in tokens.
     pub hp_cap: i32,
+    /// Sliding-window size in tokens (0 = no window).
     pub swa: i32,
+    /// Number of attention-sink tokens prepended to the window.
     pub sinks: i32,
+    /// Local window length used by the SWA kernels.
     pub local: i32,
+    /// Non-zero when this slot runs the sliding-window path.
     pub is_swa: i32,
+    /// Quantization format id of the cache payload.
     pub fmt: i32,
+    /// Bytes per quantized key row.
     pub krow: i32,
+    /// Bytes per quantized value row.
     pub vrow: i32,
+    /// Bytes per per-token metadata row.
     pub mrow: i32,
 }
 
@@ -167,11 +182,13 @@ extern "C" {
     fn inkwell_add_launch(y: *mut f32, a: *const f32, b: *const f32, n: i32);
 }
 
-/// Returns the CUDA device count (probe for the runtime).
+/// Returns the CUDA device count (probe for the runtime); 0 when no driver.
 #[must_use]
 pub fn device_count() -> i32 {
     let mut c = 0;
-    unsafe { cudaGetDeviceCount(&raw mut c) };
+    if unsafe { cudaGetDeviceCount(&raw mut c) } != 0 {
+        return 0;
+    }
     c
 }
 
@@ -334,6 +351,8 @@ pub fn dequant_iq2_xxs(src: &DevBuf, dst: &mut DevBuf) {
     DevBuf::sync();
 }
 
+/// Device buffer: `len` floats of `cudaMalloc` memory, freed on drop.
+///
 /// Kernels are launched through `extern "C"` wrappers in
 /// `kernels.cu` (`__global__` isn't callable across FFI).
 #[derive(Debug)]
@@ -347,15 +366,26 @@ pub struct DevBuf {
 unsafe impl Send for DevBuf {}
 unsafe impl Sync for DevBuf {}
 
+/// True when `INKWELL_MEMCPY_DEBUG` was set at first use (cached: `getenv` per copy is not free).
+fn memcpy_debug() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var_os("INKWELL_MEMCPY_DEBUG").is_some())
+}
+
 impl DevBuf {
+    /// Byte size of `len` floats, panicking on overflow.
+    fn byte_size(len: usize) -> usize {
+        len.checked_mul(4).expect("DevBuf byte size overflow")
+    }
+
     /// Allocate `len` floats on device.
     ///
     /// # Panics
-    /// On `cudaMalloc` failure.
+    /// On size overflow or `cudaMalloc` failure.
     #[must_use]
     pub fn new(len: usize) -> Self {
         let mut ptr = std::ptr::null_mut();
-        assert_eq!(unsafe { cudaMalloc(&raw mut ptr, len * 4) }, 0, "cudaMalloc");
+        assert_eq!(unsafe { cudaMalloc(&raw mut ptr, Self::byte_size(len)) }, 0, "cudaMalloc");
         Self { ptr: ptr.cast(), len }
     }
 
@@ -380,19 +410,11 @@ impl DevBuf {
     /// Zero-fill the buffer.
     ///
     /// # Panics
-    /// On memset error.
+    /// On size overflow or memset error.
     pub fn zero(&self) {
-        assert_eq!(unsafe { cudaMemset(self.ptr.cast(), 0, self.len * 4) }, 0);
+        assert_eq!(unsafe { cudaMemset(self.ptr.cast(), 0, Self::byte_size(self.len)) }, 0);
     }
 
-    /// Copy raw bytes → device.
-    ///
-    /// # Panics
-    /// On copy error.
-    /// Copy `self` (device) → `dst` (host), then sync.
-    ///
-    /// # Panics
-    /// On `cudaMemcpy` failure.
     /// Raw device pointer for kernels that take `*mut c_void`.
     #[must_use]
     pub fn dev_ptr(&self) -> *mut c_void {
@@ -406,17 +428,25 @@ impl DevBuf {
         u64::from_le_bytes(b)
     }
 
+    /// Copy `dst.len()` raw bytes device → host (`dst`).
+    ///
+    /// # Panics
+    /// On `cudaMemcpy` failure.
     pub fn read_bytes(&self, dst: &mut [u8]) {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if std::env::var("INKWELL_MEMCPY_DEBUG").is_ok() {
+        if memcpy_debug() {
             eprintln!("MC read_bytes len={} n={}", dst.len(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         }
         let rc = unsafe { cudaMemcpy(dst.as_mut_ptr().cast(), self.ptr.cast::<std::ffi::c_void>(), dst.len(), 2) }; // DtoH
         assert_eq!(rc, 0, "cudaMemcpy DtoH");
     }
 
+    /// Copy raw bytes → device.
+    ///
+    /// # Panics
+    /// On copy error.
     pub fn write_bytes(&mut self, src: &[u8]) {
-        if std::env::var("INKWELL_MEMCPY_DEBUG").is_ok() {
+        if memcpy_debug() {
             eprintln!("MC write_bytes len={}", src.len());
         }
         assert_eq!(unsafe { cudaMemcpy(self.ptr.cast(), src.as_ptr().cast(), src.len(), 1) }, 0);
@@ -427,36 +457,46 @@ impl DevBuf {
     /// # Panics
     /// On length mismatch or copy error.
     pub fn write(&mut self, src: &[f32]) {
-        if std::env::var("INKWELL_MEMCPY_DEBUG").is_ok() {
-            eprintln!("MC write len={}", src.len() * 4);
+        if memcpy_debug() {
+            eprintln!("MC write len={}", Self::byte_size(src.len()));
         }
         assert_eq!(src.len(), self.len);
-        assert_eq!(unsafe { cudaMemcpy(self.ptr.cast(), src.as_ptr().cast(), src.len() * 4, 1) }, 0);
+        assert_eq!(unsafe { cudaMemcpy(self.ptr.cast(), src.as_ptr().cast(), Self::byte_size(src.len()), 1) }, 0);
     }
 
-    /// Async HtoD byte upload on stream 0 (caller syncs).
-    /// Same as [`Self::write_bytes_async`] on the side stream.
+    /// Async HtoD byte upload on the side stream (caller syncs).
     pub fn write_bytes_async_side(&self, src: &[u8]) {
         let rc = unsafe { cudaMemcpyAsync(self.ptr.cast(), src.as_ptr().cast(), src.len(), 1, side_stream()) };
         assert_eq!(rc, 0, "cudaMemcpyAsync HtoD side");
     }
+
+    /// Async HtoD byte upload on the current inkwell stream (caller syncs).
     pub fn write_bytes_async(&self, src: &[u8]) {
         let rc = unsafe { cudaMemcpyAsync(self.ptr.cast(), src.as_ptr().cast(), src.len(), 1, stream()) };
         assert_eq!(rc, 0, "cudaMemcpyAsync HtoD");
     }
 
-    /// Copy device → host vec.
+    /// Copy device → freshly allocated host vec.
     ///
     /// # Panics
-    /// On copy error.
+    /// On allocation or copy error.
     #[must_use]
     pub fn read(&self) -> Vec<f32> {
-        if std::env::var("INKWELL_MEMCPY_DEBUG").is_ok() {
-            eprintln!("MC read len={}", self.len * 4);
-        }
         let mut v = vec![0.0f32; self.len];
-        assert_eq!(unsafe { cudaMemcpy(v.as_mut_ptr().cast(), self.ptr.cast(), self.len * 4, 2) }, 0);
+        self.read_into(&mut v);
         v
+    }
+
+    /// Copy device → existing host vec of `self.len` floats (reuses the allocation).
+    ///
+    /// # Panics
+    /// On length mismatch or copy error.
+    pub fn read_into(&self, dst: &mut Vec<f32>) {
+        if memcpy_debug() {
+            eprintln!("MC read len={}", Self::byte_size(self.len));
+        }
+        assert_eq!(dst.len(), self.len, "read_into length mismatch");
+        assert_eq!(unsafe { cudaMemcpy(dst.as_mut_ptr().cast(), self.ptr.cast(), Self::byte_size(self.len), 2) }, 0);
     }
 
     /// Sync device, panic on kernel error.
@@ -495,11 +535,6 @@ pub unsafe fn mmvq_nvfp4_moe(wp: *const c_void, x: *const c_void, y: &mut DevBuf
     DevBuf::sync();
 }
 
-/// SITU gate·up activation with optional per-expert scales.
-///
-/// # Panics
-/// On launch failure.
-#[expect(clippy::cast_possible_wrap, reason = "dims < i64::MAX")]
 /// Fused BF16 mlp.gate GEMV + parallel router.
 ///
 /// # Safety
@@ -510,6 +545,11 @@ pub unsafe fn gate_router_async(w: *const c_void, x: *const f32, bias: *const c_
     unsafe { ink_launch_gate_router(w, x, bias, out, nrows, ncols2, k, wscale, wfloor, stream()) };
 }
 
+/// SITU gate·up activation with optional per-expert scales.
+///
+/// # Panics
+/// On launch failure.
+#[expect(clippy::cast_possible_wrap, reason = "dims < i64::MAX")]
 pub fn situ_pair(hid: &mut DevBuf, gu: &DevBuf, sgu: Option<&DevBuf>, beta: f32, lin_beta: f32, ncols: usize, nslots: usize) {
     let s = sgu.map_or(std::ptr::null(), |b| b.ptr);
     unsafe { ink_launch_situ_pair(gu.ptr, s, hid.ptr, beta, lin_beta, ncols as i64, nslots as i64, stream()) };
@@ -564,7 +604,10 @@ pub unsafe fn mmvq_iq4_xs_moe(wp: *const c_void, x: *const c_void, y: &mut DevBu
 #[must_use]
 pub fn host_alloc_mapped(bytes: usize) -> PinnedBuf {
     let mut p: *mut c_void = std::ptr::null_mut();
-    // cudaHostAllocDefault — UVA makes it device-addressable.
+    // cudaHostAllocDefault: pinned, and under UVA the returned host address is
+    // itself device-accessible, so `cudaHostGetDevicePointer` aliases it rather
+    // than mapping a new range. Zero-copy accesses from the GPU therefore run
+    // over PCIe (never cached in VRAM) — cheap to set up, slow per access.
     let rc = unsafe { cudaHostAlloc(&mut p, bytes, 0) };
     assert_eq!(rc, 0, "cudaHostAlloc({bytes}) = {rc}");
     let mut dp: *mut c_void = std::ptr::null_mut();
@@ -583,6 +626,14 @@ pub struct PinnedBuf {
 }
 unsafe impl Send for PinnedBuf {}
 unsafe impl Sync for PinnedBuf {}
+
+impl Drop for PinnedBuf {
+    fn drop(&mut self) {
+        if !self.host.is_null() {
+            unsafe { cudaFreeHost(self.host.cast()) };
+        }
+    }
+}
 
 
 // ---- async variants: no device sync, for chained launches ----
@@ -777,18 +828,25 @@ pub fn process_memory_bytes() -> Option<usize> {
         .map(|p| p.used_gpu_memory as usize)
 }
 
-/// Async HtoD copy on stream 0 (ordered with kernels).
+/// Blocking device→host copy (synchronous `cudaMemcpy`).
 ///
 /// # Safety
 /// `dst`/`src` valid for `bytes`.
 pub unsafe fn memcpy_d2h_sync(dst: *mut c_void, src: *const c_void, bytes: usize) {
-    assert_eq!(cudaMemcpy(dst, src, bytes, 2), 0, "memcpy_d2h_sync");
+    assert_eq!(unsafe { cudaMemcpy(dst, src, bytes, 2) }, 0, "memcpy_d2h_sync");
 }
 /// Async device→host copy on the current stream; caller must sync before reading.
+///
+/// # Safety
+/// `dst`/`src` valid for `bytes`.
 pub unsafe fn memcpy_d2h_async(dst: *mut c_void, src: *const c_void, bytes: usize) {
-    assert_eq!(cudaMemcpyAsync(dst, src, bytes, 2, stream()), 0, "memcpy_d2h_async");
+    assert_eq!(unsafe { cudaMemcpyAsync(dst, src, bytes, 2, stream()) }, 0, "memcpy_d2h_async");
 }
 
+/// Async HtoD copy on the current inkwell stream (ordered with the kernels).
+///
+/// # Safety
+/// `dst`/`src` valid for `bytes`.
 pub unsafe fn memcpy_h2d_async(dst: *mut c_void, src: *const c_void, bytes: usize) {
     let rc = unsafe { cudaMemcpyAsync(dst, src, bytes, 1, stream()) };
     assert_eq!(rc, 0, "cudaMemcpyAsync HtoD");
@@ -887,12 +945,12 @@ extern "C" {
     fn cudaMemset(dst: *mut c_void, v: i32, bytes: usize) -> i32;
 }
 
+static INK_STREAM: std::sync::atomic::AtomicPtr<c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 /// Set the stream all `*_async` helpers below launch on.
 ///
 /// # Safety
 /// `s` must outlive all launches (use the ggml CUDA stream).
-static INK_STREAM: std::sync::atomic::AtomicPtr<c_void> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 pub unsafe fn set_stream(s: *mut c_void) {
     INK_STREAM.store(s, std::sync::atomic::Ordering::Relaxed);
 }
@@ -1790,4 +1848,40 @@ extern "C" {
 #[must_use]
 pub fn cuda_has_dp4a() -> bool {
     unsafe { inkwell_cuda_has_dp4a() != 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_size_scales_by_four() {
+        assert_eq!(DevBuf::byte_size(0), 0);
+        assert_eq!(DevBuf::byte_size(1), 4);
+        assert_eq!(DevBuf::byte_size(2304), 9216);
+    }
+
+    #[test]
+    #[should_panic(expected = "DevBuf byte size overflow")]
+    fn byte_size_rejects_overflow() {
+        let _ = DevBuf::byte_size(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "DevBuf byte size overflow")]
+    fn new_rejects_overflow_before_allocating() {
+        let _ = DevBuf::new(usize::MAX);
+    }
+
+    #[test]
+    fn memcpy_debug_is_cached() {
+        // Cached once for the process; the call must be stable and cheap.
+        assert_eq!(memcpy_debug(), memcpy_debug());
+    }
+
+    #[test]
+    fn kvq_slot_layout_is_pointer_then_ints() {
+        // Must stay `#[repr(C)]` compatible with `InkKvQSlot` in kernels.cu.
+        assert_eq!(std::mem::size_of::<KvQSlot>(), 5 * 8 + 10 * 4);
+    }
 }

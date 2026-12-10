@@ -1,3 +1,5 @@
+//! Microbench for the EXL3 staging copy and the full MoE chain call.
+
 use inkwell_cuda as cu;
 use std::ffi::c_void;
 extern "C" {
@@ -36,20 +38,25 @@ fn main() {
         eprintln!("stage kernel: {:.3} ms/call (16MB pinned->dev)", ms / 10.0);
 
         // full moe call: x[8*2304] xh gu hid dn w out
-        let mut x = cu::DevBuf::new_bytes(8 * 2304 * 4); x.write_bytes(unsafe{std::slice::from_raw_parts(vec![0.01f32;8*2304].as_ptr().cast::<u8>(), 8*2304*4)});
-        let mut xh = cu::DevBuf::new_bytes(8 * 2304 * 4);
-        let mut gu = cu::DevBuf::new_bytes(8 * 2304 * 4);
-        let mut hid = cu::DevBuf::new_bytes(8 * 2304 * 4);
-        let mut dn = cu::DevBuf::new_bytes(8 * 2304 * 4);
-        let mut wv = cu::DevBuf::new_bytes(64); wv.write_bytes(unsafe{std::slice::from_raw_parts(vec![0.125f32;8].as_ptr().cast::<u8>(), 32)});
-        let mut out = cu::DevBuf::new_bytes(2304 * 4);
+        let xv = vec![0.01f32; 8 * 2304];
+        let mut x = cu::DevBuf::new_bytes(8 * 2304 * 4);
+        x.write_bytes(std::slice::from_raw_parts(xv.as_ptr().cast::<u8>(), 8 * 2304 * 4));
+        let xh = cu::DevBuf::new_bytes(8 * 2304 * 4);
+        let gu = cu::DevBuf::new_bytes(8 * 2304 * 4);
+        let hid = cu::DevBuf::new_bytes(8 * 2304 * 4);
+        let dn = cu::DevBuf::new_bytes(8 * 2304 * 4);
+        let wvv = vec![0.125f32; 8];
+        let mut wv = cu::DevBuf::new_bytes(64);
+        wv.write_bytes(std::slice::from_raw_parts(wvv.as_ptr().cast::<u8>(), 32));
+        let out = cu::DevBuf::new_bytes(2304 * 4);
         cudaEventRecord(e0, std::ptr::null_mut());
         for _ in 0..10 {
             cu::exl3_moe_async(desc_pb.dev, desc_pb.dev, desc_pb.dev,
                 ids_dev.dev_ptr() as *const i32, x.dev_ptr().cast::<f32>(),
                 xh.dev_ptr().cast::<f32>(), gu.dev_ptr().cast::<f32>(), hid.dev_ptr().cast::<f32>(), dn.dev_ptr().cast::<f32>(),
                 wv.dev_ptr().cast::<f32>(), out.dev_ptr().cast::<f32>(), 8,
-                stage.dev_ptr(), sd.dev_ptr(), sd.dev_ptr(), sd.dev_ptr(), false, false);
+                stage.dev_ptr(), sd.dev_ptr(), sd.dev_ptr(), sd.dev_ptr(), false, false,
+                std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), 0, 0.0);
         }
         cudaEventRecord(e1, std::ptr::null_mut());
         cudaEventSynchronize(e1);

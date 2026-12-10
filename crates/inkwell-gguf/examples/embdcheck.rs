@@ -1,4 +1,16 @@
 //! Dequantise one `token_embd.weight` row and print its sum.
+// Diagnostic example: raw panics and lossy numeric casts are intentional here.
+#![allow(
+    clippy::unwrap_used,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_precision_loss,
+    clippy::cast_lossless,
+    clippy::cast_ptr_alignment,
+    clippy::ptr_as_ptr,
+    clippy::unreadable_literal,
+    clippy::doc_markdown
+)]
 fn main() {
     let g = inkwell_gguf::GgufFile::open(std::env::args().nth(1).unwrap()).unwrap();
     let ti = &g.tensors["token_embd.weight"];

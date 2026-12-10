@@ -1,3 +1,4 @@
+//! Debug harness for the int8 dp4a quantized GEMV path.
 use std::ffi::c_void;
 use inkwell_cuda as _;
 extern "C" {
