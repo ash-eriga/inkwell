@@ -195,6 +195,10 @@ pub struct Mtp {
     lo: i64,
     /// row capacity of `kc`/`vc` (ctx_append writes `NB` rows past `c`).
     maxctx: i64,
+    /// host scratch: one anchor embedding row, reused by every `propose`.
+    embd_row: Vec<f32>,
+    /// host scratch: absolute positions of the `NB` draft rows.
+    posbuf: Vec<i32>,
 }
 
 pub fn dev_sync() { inkwell_cuda::DevBuf::sync() }
@@ -226,6 +230,33 @@ fn bf16_embed_ok(et: &inkwell_st::StTensor) -> Result<(), String> {
 fn mtp_oracle() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("INKWELL_MTP_ORACLE").is_some())
+}
+
+/// `INKWELL_MTP_DUMP`: dump the runner's tap slab on every `ctx_append`.
+/// Read once — `ctx_append` runs per verify cycle.
+fn mtp_dump() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("INKWELL_MTP_DUMP").is_some())
+}
+
+/// `INKWELL_MTP_NOCTX`: skip the draft-ctx K/V writes entirely. Read once.
+fn mtp_noctx() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("INKWELL_MTP_NOCTX").is_some())
+}
+
+/// `INKWELL_MTP_BASE`: also dump the unembed-only argmax of row 1. Read once.
+fn mtp_base_dbg() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("INKWELL_MTP_BASE").is_some())
+}
+
+/// Absolute positions of the `NB` draft rows starting at base position `c`.
+/// Fills an existing buffer so `ctx_append`/`propose` allocate nothing.
+fn fill_pos(dst: &mut [i32], c: i64) {
+    for (i, p) in dst.iter_mut().enumerate() {
+        *p = (c + i as i64) as i32;
+    }
 }
 
 /// `MK_CUM_TH` — confidence below which the adaptive draft length stops.
@@ -358,6 +389,8 @@ impl Mtp {
             feats,
             lo: -1,
             maxctx: maxctx as i64,
+            embd_row: vec![0f32; H],
+            posbuf: vec![0i32; NB],
         };
         if mtp_oracle() {
             unsafe {
@@ -385,11 +418,11 @@ impl Mtp {
     /// # Panics
     /// When `c` would write past the `kc`/`vc` row capacity.
     pub fn ctx_append(&mut self, c: i64) {
-        if std::env::var_os("INKWELL_MTP_NOCTX").is_some() { if self.lo < 0 { self.lo = c; } return; }
+        if mtp_noctx() { if self.lo < 0 { self.lo = c; } return; }
         if self.lo < 0 { self.lo = c; }
         assert!(c + NB as i64 <= self.maxctx + NB as i64 + 8,
             "draft ctx_append at {c} would write past the {}-row draft KV cache", self.maxctx + NB as i64 + 8);
-        if std::env::var_os("INKWELL_MTP_DUMP").is_some() {
+        if mtp_dump() {
             unsafe {
                 inkwell_cuda::DevBuf::sync();
                 let mut h = [0f32; 8];
@@ -405,9 +438,9 @@ impl Mtp {
                 }
             }
         }
+        fill_pos(&mut self.posbuf, c);
+        self.posd.write_bytes(bytemuck_cast_i32(&self.posbuf));
         unsafe {
-            let posh: Vec<i32> = (0..NB).map(|i| (c + i as i64) as i32).collect();
-            self.posd.write_bytes(bytemuck_cast_i32(&posh));
             for (l, w) in self.w.iter().enumerate() {
                 // u = mix(feats, alpha[l]) -> dflare_norm ; [8][2304]
                 inkwell_cuda::draft_mix_async(self.feats, self.d(&self.alpha).add(l * 4),
@@ -437,7 +470,11 @@ impl Mtp {
     pub fn propose(&mut self, c: i64, anchor: u32, frow: usize, kp: &mut usize) -> [u32; NB] {
         unsafe {
             // x[0] = rms(embd[anchor]) * embed_norm (host) ; rows 1..7 = mask_embed
-            let mut e = vec![0f32; H];
+            // `e` is the persistent scratch row (taken and put back at the
+            // end of this function): a fresh 9 KiB Vec per proposal was pure
+            // allocator traffic on the draft path.
+            let mut e = std::mem::take(&mut self.embd_row);
+            e.resize(H, 0.0);
             // A bogus anchor (corrupt token id, sampler bug) must not read past
             // the mmap'd embedding table.
             let aoff = anchor_row_offset(self.embd_rows, H * 2, self.embd_stride, anchor)
@@ -455,8 +492,8 @@ impl Mtp {
                 inkwell_cuda::memcpy_d2d_async(self.d(&self.x).add(r * H).cast(),
                     self.d(&self.mask_embed).cast(), H * 4);
             }
-            let posh: Vec<i32> = (0..NB).map(|i| (c + i as i64) as i32).collect();
-            self.posd.write_bytes(bytemuck_cast_i32(&posh));
+            fill_pos(&mut self.posbuf, c);
+            self.posd.write_bytes(bytemuck_cast_i32(&self.posbuf));
             if mtp_oracle()
                 && !std::path::Path::new("/tmp/mtp_in/feats.bin").exists() {
                 std::fs::create_dir_all("/tmp/mtp_in").unwrap();
@@ -545,6 +582,8 @@ impl Mtp {
                 && !std::path::Path::new("/tmp/mtp_in/f2.bin").exists() {
                 dev_dump(&self.f, H, "/tmp/mtp_in/f2.bin");
             }
+            // hand the scratch row back for the next proposal
+            self.embd_row = e;
             self.state.zero();
             let mut prev = anchor;
             let mut out = [0u32; NB];
@@ -582,7 +621,7 @@ impl Mtp {
                 self.dz[i].resize(VOCAB, 0.0);
                 inkwell_cuda::memcpy_d2h_async(self.dz[i].as_mut_ptr().cast(),
                     self.d(&self.z).cast(), VOCAB * 4);
-                if i == 1 && std::env::var_os("INKWELL_MTP_BASE").is_some() {
+                if i == 1 && mtp_base_dbg() {
                     // diagnostic: argmax of unembed(hid_1) alone (no markov/ho)
                     let (t_, s_, v_, k_, n_, ka_, hk_, scr_) = self.un;
                     inkwell_cuda::memcpy_d2d_async(self.d(&self.u2).cast(), self.d(&self.h).add(i * H).cast(), H * 4);
@@ -626,7 +665,7 @@ fn bytemuck_cast_i32(v: &[i32]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::{anchor_row_offset, bf16_embed_ok, mtp_oracle, win_lo, WINDOW};
+    use super::{anchor_row_offset, bf16_embed_ok, fill_pos, mtp_oracle, win_lo, NB, WINDOW};
 
     fn tensor(dtype: &str) -> inkwell_st::StTensor {
         inkwell_st::StTensor {
@@ -686,6 +725,20 @@ mod tests {
         assert_eq!(win_lo(0, 100, -1), 0, "younger than one window: start at 0");
         assert_eq!(win_lo(0, 5000, 4200), 4200, "never before the appended context");
         assert_eq!(win_lo(1, 5000, 4200), 4200);
+    }
+
+    /// `propose`/`ctx_append` refill one persistent position buffer instead of
+    /// collecting a fresh `Vec` per call: the same allocation must produce the
+    /// right rows the second time, without growing.
+    #[test]
+    fn fill_pos_reuses_one_buffer_across_calls() {
+        let mut buf = vec![0i32; NB];
+        fill_pos(&mut buf, 128);
+        assert_eq!(buf, [128, 129, 130, 131, 132, 133, 134, 135]);
+        let cap = buf.capacity();
+        fill_pos(&mut buf, 0);
+        assert_eq!(buf, [0, 1, 2, 3, 4, 5, 6, 7], "rewritten in place");
+        assert_eq!(buf.capacity(), cap, "the second call allocates nothing");
     }
 
     /// The oracle flag is read once behind a `OnceLock`. It must read the

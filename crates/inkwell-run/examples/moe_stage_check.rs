@@ -54,8 +54,6 @@ fn main() {
     wbuf.write_bytes(&g.mmap[gu_b..gu_b + gu_t.nbytes as usize]);
     let mut dbuf = inkwell_cuda::DevBuf::new_bytes(dn_t.nbytes as usize);
     dbuf.write_bytes(&g.mmap[dn_b..dn_b + dn_t.nbytes as usize]);
-    let mut ids_b = inkwell_cuda::DevBuf::new_bytes(32);
-    ids_b.write_bytes(&d[9216..9248]);
     let mut xb = inkwell_cuda::DevBuf::new(N_E); xb.write(&x);
     let mut wb = inkwell_cuda::DevBuf::new(8); wb.write(&w);
     let mut sgu_b = inkwell_cuda::DevBuf::new(8); sgu_b.write(&sgu);
@@ -64,14 +62,26 @@ fn main() {
     let mut hid = inkwell_cuda::DevBuf::new(8 * N_FF);
     let mut dn = inkwell_cuda::DevBuf::new(8 * N_E);
     let mut out = inkwell_cuda::DevBuf::new(N_E);
+    // Device arrays of resolved weight pointers, one per slot (`moe.rs`
+    // fills the same array from `ids` in `moe_resolve_async`).
+    let mut gu_ptrs = inkwell_cuda::DevBuf::new_bytes(8 * 8);
+    let gup: Vec<u64> = (0..8)
+        .map(|si| wbuf.dev_ptr() as u64 + (ids[si] as usize * gu_rb) as u64).collect();
+    gu_ptrs.write_bytes(unsafe { std::slice::from_raw_parts(gup.as_ptr().cast::<u8>(), 8 * 8) });
+    let mut dn_ptrs = inkwell_cuda::DevBuf::new_bytes(8 * 8);
+    let dnp: Vec<u64> = (0..8)
+        .map(|si| dbuf.dev_ptr() as u64 + (ids[si] as usize * dn_rb) as u64).collect();
+    dn_ptrs.write_bytes(unsafe { std::slice::from_raw_parts(dnp.as_ptr().cast::<u8>(), 8 * 8) });
     unsafe {
-        inkwell_cuda::mmvq_iq1_s_moe(wbuf.dev_ptr(), &ids_b, gu_rb, &xb, &mut gu, 2 * N_FF, N_E, 0, 8);
+        inkwell_cuda::mmvq_iq1_s_moe(gu_ptrs.dev_ptr().cast_const(), xb.dev_ptr().cast_const(),
+            &mut gu, 2 * N_FF, N_E, 0, 8);
     }
     let gud = gu.read();
     inkwell_cuda::situ_pair(&mut hid, &gu, Some(&sgu_b), 4.0, 25.0, N_FF, 8);
     let hidd = hid.read();
     unsafe {
-        inkwell_cuda::mmvq_q2_0_moe(dbuf.dev_ptr(), &ids_b, dn_rb, &hid, &mut dn, N_E, N_FF, N_FF, 8);
+        inkwell_cuda::mmvq_q2_0_moe(dn_ptrs.dev_ptr().cast_const(), hid.dev_ptr().cast_const(),
+            &mut dn, N_E, N_FF, N_FF, 8);
         inkwell_cuda::expert_wsum(&mut out, &dn, &wb, Some(&sdn_b), N_E, 8);
     }
     let dnd = dn.read();

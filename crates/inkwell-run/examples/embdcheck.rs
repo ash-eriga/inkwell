@@ -1,3 +1,4 @@
+//! Token-embedding rows vs the CPU dequant reference.
 fn main() {
     let g = inkwell_gguf::GgufFile::open(std::env::args().nth(1).unwrap()).unwrap();
     let ti = &g.tensors["token_embd.weight"];

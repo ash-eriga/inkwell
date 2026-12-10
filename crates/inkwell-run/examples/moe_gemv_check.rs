@@ -39,19 +39,23 @@ fn main() {
         // device copy of just that expert (as a 1-expert table)
         let mut wsrc = inkwell_cuda::DevBuf::new_bytes(row_bytes);
         wsrc.write_bytes(eraw);
-        let mut ids = inkwell_cuda::DevBuf::new_bytes(4);
-        ids.write_bytes(&[0u8; 4]);
         let mut xb = inkwell_cuda::DevBuf::new(ncols);
         xb.write(&x);
         let mut yb = inkwell_cuda::DevBuf::new(nrows);
+        // The `_moe` kernels take a device array of resolved weight pointers,
+        // one per slot (`moe_resolve_async` fills the same array in `moe.rs`).
+        let mut ptrs = inkwell_cuda::DevBuf::new_bytes(8);
+        ptrs.write_bytes(&(wsrc.dev_ptr() as u64).to_le_bytes());
+        let wp = ptrs.dev_ptr().cast_const();
+        let xp = xb.dev_ptr().cast_const();
         unsafe {
             match ty {
-                16 => inkwell_cuda::mmvq_iq2_xxs_moe(wsrc.dev_ptr(), &ids, row_bytes, &xb, &mut yb, nrows, ncols, 0, 1),
-                17 => inkwell_cuda::mmvq_iq2_xs_moe(wsrc.dev_ptr(), &ids, row_bytes, &xb, &mut yb, nrows, ncols, 0, 1),
-                19 => inkwell_cuda::mmvq_iq1_s_moe(wsrc.dev_ptr(), &ids, row_bytes, &xb, &mut yb, nrows, ncols, 0, 1),
-                22 => inkwell_cuda::mmvq_iq2_s_moe(wsrc.dev_ptr(), &ids, row_bytes, &xb, &mut yb, nrows, ncols, 0, 1),
-                40 => inkwell_cuda::mmvq_nvfp4_moe(wsrc.dev_ptr(), &ids, row_bytes, &xb, &mut yb, nrows, ncols, 0, 1),
-                _ => inkwell_cuda::mmvq_q2_0_moe(wsrc.dev_ptr(), &ids, row_bytes, &xb, &mut yb, nrows, ncols, 0, 1),
+                16 => inkwell_cuda::mmvq_iq2_xxs_moe(wp, xp, &mut yb, nrows, ncols, 0, 1),
+                17 => inkwell_cuda::mmvq_iq2_xs_moe(wp, xp, &mut yb, nrows, ncols, 0, 1),
+                19 => inkwell_cuda::mmvq_iq1_s_moe(wp, xp, &mut yb, nrows, ncols, 0, 1),
+                22 => inkwell_cuda::mmvq_iq2_s_moe(wp, xp, &mut yb, nrows, ncols, 0, 1),
+                40 => inkwell_cuda::mmvq_nvfp4_moe(wp, xp, &mut yb, nrows, ncols, 0, 1),
+                _ => inkwell_cuda::mmvq_q2_0_moe(wp, xp, &mut yb, nrows, ncols, 0, 1),
             }
         }
         let y = yb.read();

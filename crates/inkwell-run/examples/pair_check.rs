@@ -1,4 +1,4 @@
-// 2 gemvs on 2 streams vs serial on 1 stream — does pairing overlap?
+//! 2 gemvs on 2 streams vs serial on 1 stream — does pairing overlap?
 fn main() {
     let model = std::env::args()
         .nth(1)
@@ -30,9 +30,9 @@ fn main() {
     x.write(&xv);
     let mut x2 = inkwell_cuda::DevBuf::new(k2);
     x2.write(&xv[..k2.min(xv.len())].to_vec());
-    let mut y = inkwell_cuda::DevBuf::new(n + n2);
-    let mut scr_a = inkwell_cuda::DevBuf::new(k + 8 * n);
-    let mut scr_b = inkwell_cuda::DevBuf::new(k2 + 8 * n2);
+    let y = inkwell_cuda::DevBuf::new(n + n2);
+    let scr_a = inkwell_cuda::DevBuf::new(k + 8 * n);
+    let scr_b = inkwell_cuda::DevBuf::new(k2 + 8 * n2);
     let ev_pre = inkwell_cuda::new_event();
     let ev_post = inkwell_cuda::new_event();
     let side = inkwell_cuda::side_stream_raw();

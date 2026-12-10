@@ -1,4 +1,4 @@
-// ntok gemv vs per-token gemv on a real REXL3 weight.
+//! ntok gemv vs per-token gemv on a real REXL3 weight.
 fn main() {
     let model = std::env::args()
         .nth(1)
@@ -23,10 +23,10 @@ fn main() {
     let mut x = inkwell_cuda::DevBuf::new(8 * k);
     let xv: Vec<f32> = (0..8 * k).map(|i| ((i * 2654435761usize) % 1000) as f32 / 500.0 - 1.0).collect();
     x.write(&xv);
-    let mut y_ref = inkwell_cuda::DevBuf::new(8 * n);
-    let mut y_nt = inkwell_cuda::DevBuf::new(8 * n);
-    let mut scratch = inkwell_cuda::DevBuf::new(8 * k + 64 * n);
-    let mut scr1 = inkwell_cuda::DevBuf::new(k + 8 * n);
+    let y_ref = inkwell_cuda::DevBuf::new(8 * n);
+    let y_nt = inkwell_cuda::DevBuf::new(8 * n);
+    let scratch = inkwell_cuda::DevBuf::new(8 * k + 64 * n);
+    let scr1 = inkwell_cuda::DevBuf::new(k + 8 * n);
     unsafe {
         for tt in 0..8 {
             inkwell_cuda::exl3_gemv_async(

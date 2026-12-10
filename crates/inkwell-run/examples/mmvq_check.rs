@@ -13,7 +13,7 @@ fn main() {
     let g = inkwell_gguf::GgufFile::open(&path).expect("gguf");
 
     // deterministic pseudo-random x
-    let mut xs = |n: usize| -> Vec<f32> {
+    let xs = |n: usize| -> Vec<f32> {
         let mut s = 0x9e3779b9u64;
         (0..n).map(|_| { s ^= s << 13; s ^= s >> 7; s ^= s << 17; ((s >> 33) & 0xffff) as f32 / 65536.0 - 0.5 }).collect()
     };

@@ -1,4 +1,4 @@
-// minimal situ check
+//! Minimal situ check.
 fn main() {
     let n = 16usize;
     let mut gu = inkwell_cuda::DevBuf::new(n * 2);

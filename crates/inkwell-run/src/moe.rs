@@ -95,20 +95,49 @@ impl Cache {
 }
 
 /// Device staging buffers shared by all MoE visits of a step.
+///
+/// One `Mutex` guards the whole group: a visit takes a single guard, destructures
+/// it into the disjoint buffers it needs, and drops it after the enqueue. That is
+/// the lifetime the previous per-buffer mutexes had, at one lock/unlock cycle per
+/// visit instead of one per buffer.
+struct StagingBufs {
+    gu_ptrs: cu::DevBuf, // [N_SLOTS] u64
+    dn_ptrs: cu::DevBuf, // [N_SLOTS] u64
+    gu: cu::DevBuf,      // [N_SLOTS][2*N_FF] f32
+    hid: cu::DevBuf,     // [N_SLOTS][N_FF] f32
+    dn: cu::DevBuf,      // [N_SLOTS][N_EMBD] f32
+    xh: cu::DevBuf,      // [N_SLOTS][N_EMBD] f32 — EXL3 hadamard staging
+    exl3_stage: cu::DevBuf, // [N_SLOTS×3][672768] staged expert weights
+    sdescs_g: cu::DevBuf,   // staged desc tables (indexed by ids[slot])
+    sdescs_u: cu::DevBuf,
+    sdescs_d: cu::DevBuf,
+    exl3_map: cu::DevBuf,   // [N_SLOTS] i32 — slot→cache slot (cached path)
+    exl3_miss: cu::DevBuf,  // [N_SLOTS] i32 — miss flags (cached path)
+}
+
+impl StagingBufs {
+    fn new() -> Self {
+        Self {
+            gu_ptrs: cu::DevBuf::new_bytes(N_SLOTS * 8),
+            dn_ptrs: cu::DevBuf::new_bytes(N_SLOTS * 8),
+            gu: cu::DevBuf::new_bytes(N_SLOTS * 2 * N_FF * 4),
+            hid: cu::DevBuf::new_bytes(N_SLOTS * N_FF * 4),
+            dn: cu::DevBuf::new_bytes(N_SLOTS * N_EMBD * 4),
+            xh: cu::DevBuf::new_bytes(N_SLOTS * N_EMBD * 4),
+            exl3_stage: cu::DevBuf::new_bytes(N_SLOTS * 3 * EXL3_STAGE_PROJ),
+            sdescs_g: cu::DevBuf::new_bytes(128 * 32),
+            sdescs_u: cu::DevBuf::new_bytes(128 * 32),
+            sdescs_d: cu::DevBuf::new_bytes(128 * 32),
+            exl3_map: cu::DevBuf::new_bytes(N_SLOTS * 4),
+            exl3_miss: cu::DevBuf::new_bytes(N_SLOTS * 4),
+        }
+    }
+}
+
 struct Staging {
     stats: cu::DevBuf,
-    gu_ptrs: Mutex<cu::DevBuf>, // [N_SLOTS] u64
-    dn_ptrs: Mutex<cu::DevBuf>, // [N_SLOTS] u64
-    gu: Mutex<cu::DevBuf>,      // [N_SLOTS][2*N_FF] f32
-    hid: Mutex<cu::DevBuf>,     // [N_SLOTS][N_FF] f32
-    dn: Mutex<cu::DevBuf>,      // [N_SLOTS][N_EMBD] f32
-    xh: Mutex<cu::DevBuf>,      // [N_SLOTS][N_EMBD] f32 — EXL3 hadamard staging
-    exl3_stage: Mutex<cu::DevBuf>, // [N_SLOTS×3][672768] staged expert weights
-    sdescs_g: Mutex<cu::DevBuf>,   // staged desc tables (indexed by ids[slot])
-    sdescs_u: Mutex<cu::DevBuf>,
-    sdescs_d: Mutex<cu::DevBuf>,
-    exl3_map: Mutex<cu::DevBuf>,   // [N_SLOTS] i32 — slot→cache slot (cached path)
-    exl3_miss: Mutex<cu::DevBuf>,  // [N_SLOTS] i32 — miss flags (cached path)
+    /// Every shared staging buffer, behind one lock (see [`StagingBufs`]).
+    bufs: Mutex<StagingBufs>,
 }
 
 static STAGING: OnceLock<Staging> = OnceLock::new();
@@ -140,18 +169,7 @@ pub(crate) fn warmup_staging() {
 fn staging() -> &'static Staging {
     STAGING.get_or_init(|| Staging {
         stats: { let d = cu::DevBuf::new_bytes(16); d.zero(); d },
-        gu_ptrs: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 8)),
-        dn_ptrs: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 8)),
-        gu: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 2 * N_FF * 4)),
-        hid: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * N_FF * 4)),
-        dn: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * N_EMBD * 4)),
-        xh: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * N_EMBD * 4)),
-        exl3_stage: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 3 * EXL3_STAGE_PROJ)),
-        sdescs_g: Mutex::new(cu::DevBuf::new_bytes(128 * 32)),
-        sdescs_u: Mutex::new(cu::DevBuf::new_bytes(128 * 32)),
-        sdescs_d: Mutex::new(cu::DevBuf::new_bytes(128 * 32)),
-        exl3_map: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 4)),
-        exl3_miss: Mutex::new(cu::DevBuf::new_bytes(N_SLOTS * 4)),
+        bufs: Mutex::new(StagingBufs::new()),
     })
 }
 
@@ -195,8 +213,11 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
         sdn_dev = src(3);
     }
 
-    let gu_ptrs = st.gu_ptrs.lock().expect("gu_ptrs");
-    let dn_ptrs = st.dn_ptrs.lock().expect("dn_ptrs");
+    // One lock for the whole visit. Destructuring the guard splits it into
+    // disjoint buffers, so the pointer tables and the GEMV staging below are
+    // usable at the same time without re-locking anything.
+    let mut sb = st.bufs.lock().expect("moe staging");
+    let StagingBufs { gu_ptrs, dn_ptrs, gu, hid, dn, .. } = &mut *sb;
     unsafe {
         let mut caches = a.caches.lock().expect("caches");
         if env_flag(&MOE_NOCACHE, "INKWELL_MOE_NOCACHE") { *caches = None; }
@@ -252,9 +273,6 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
                 eprintln!("MOESTATS visit={n} gathered={:.1}MiB misses_total={m}", v as f64/1048576.0);
             }
         }
-        let mut gu = st.gu.lock().expect("gu");
-        let mut hid = st.hid.lock().expect("hid");
-        let mut dn = st.dn.lock().expect("dn");
         // An unsupported quantization type is a load-time mistake, but this
         // runs inside an `extern "C"` callback: panicking here aborts the
         // process and poisons the staging mutexes. Zero the output row and
@@ -265,24 +283,24 @@ unsafe extern "C" fn moe_cb(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mut c_v
         };
         match a.gu_type {
             T_IQ2_XXS if env_flag(&IQ2XXS_FP, "INKWELL_IQ2XXS_FP") =>
-                cu::mmvq_iq2_xxs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            T_IQ2_XXS => cu::mmvq_iq2_xxs_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            T_IQ1_S => cu::mmvq_iq1_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
+                cu::mmvq_iq2_xxs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut *gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
+            T_IQ2_XXS => cu::mmvq_iq2_xxs_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut *gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
+            T_IQ1_S => cu::mmvq_iq1_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut *gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             T_IQ2_XS if env_flag(&IQ2XS_FP, "INKWELL_IQ2XS_FP") =>
-                cu::mmvq_iq2_xs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            T_IQ2_XS => cu::mmvq_iq2_xs_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
+                cu::mmvq_iq2_xs_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut *gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
+            T_IQ2_XS => cu::mmvq_iq2_xs_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut *gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             T_IQ2_S if env_flag(&IQ2S_FP, "INKWELL_IQ2S_FP") =>
-                cu::mmvq_iq2_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
-            T_IQ2_S => cu::mmvq_iq2_s_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
+                cu::mmvq_iq2_s_moe_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut *gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
+            T_IQ2_S => cu::mmvq_iq2_s_moe_i8_async(gu_ptrs.dev_ptr().cast_const(), x_dev, &mut *gu, 2 * N_FF, N_EMBD, 0, N_SLOTS),
             t => { unsupported("gate_up", t); return; }
         }
-        cu::situ_pair_async(&mut hid, &gu, sgu_dev, 4.0, 25.0, N_FF, N_SLOTS);
+        cu::situ_pair_async(&mut *hid, gu, sgu_dev, 4.0, 25.0, N_FF, N_SLOTS);
         match a.dn_type {
-            T_Q2_0 => cu::mmvq_q2_0_moe_i8_async(dn_ptrs.dev_ptr().cast_const(), hid.dev_ptr().cast_const(), &mut dn, N_EMBD, N_FF, N_FF, N_SLOTS),
-            T_NVFP4 => cu::mmvq_nvfp4_moe_i8_async(dn_ptrs.dev_ptr().cast_const(), hid.dev_ptr().cast_const(), &mut dn, N_EMBD, N_FF, N_FF, N_SLOTS),
+            T_Q2_0 => cu::mmvq_q2_0_moe_i8_async(dn_ptrs.dev_ptr().cast_const(), hid.dev_ptr().cast_const(), &mut *dn, N_EMBD, N_FF, N_FF, N_SLOTS),
+            T_NVFP4 => cu::mmvq_nvfp4_moe_i8_async(dn_ptrs.dev_ptr().cast_const(), hid.dev_ptr().cast_const(), &mut *dn, N_EMBD, N_FF, N_FF, N_SLOTS),
             t => { unsupported("down", t); return; }
         }
-        cu::expert_wsum_async(inkwell_ggml::ink_tensor_data(dst), &dn, w_dev, sdn_dev, N_EMBD, N_SLOTS);
+        cu::expert_wsum_async(inkwell_ggml::ink_tensor_data(dst), dn, w_dev, sdn_dev, N_EMBD, N_SLOTS);
         if env_flag(&MOE_CHECK, "INKWELL_MOE_CHECK") { cu::sync_check("gemv"); }
         if env_flag(&MOE_PTRS, "INKWELL_MOE_PTRS") {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -562,10 +580,11 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
         unsafe { cu::memset_dev_async(inkwell_ggml::ink_tensor_data(dst), 0, N_EMBD * 4) };
         return;
     }
-    let gu = st.gu.lock().expect("gu");
-    let hid = st.hid.lock().expect("hid");
-    let dn = st.dn.lock().expect("dn");
-    let xh = st.xh.lock().expect("xh");
+    // One guard for the whole visit: `gu`/`hid`/`dn`/`xh` and the staged
+    // descriptor tables are disjoint fields of the same guarded struct.
+    let mut sb = st.bufs.lock().expect("moe staging");
+    let StagingBufs { gu, hid, dn, xh, exl3_map, exl3_miss, sdescs_g, sdescs_u, sdescs_d,
+        exl3_stage, .. } = &mut *sb;
     if env_flag(&MOE_IDSEQ, "INKWELL_IDSEQ") { moe_idseq(ids_dev, a.layer); }
     let idlog = env_flag(&MOE_IDLOG, "INKWELL_MOE_IDLOG");
     unsafe {
@@ -579,12 +598,12 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
                 dn.dev_ptr().cast(), w_dev, inkwell_ggml::ink_tensor_data(dst).cast(),
                 N_SLOTS as i32,
                 c.buf.dev_ptr(), c.tag.dev_ptr().cast(),
-                st.exl3_map.lock().expect("map").dev_ptr().cast(),
-                st.exl3_miss.lock().expect("miss").dev_ptr().cast(),
+                exl3_map.dev_ptr().cast(),
+                exl3_miss.dev_ptr().cast(),
                 c.cnt.dev_ptr().cast(), c.k, c.slot as i64,
-                st.sdescs_g.lock().expect("sg").dev_ptr(),
-                st.sdescs_u.lock().expect("su").dev_ptr(),
-                st.sdescs_d.lock().expect("sd").dev_ptr(),
+                sdescs_g.dev_ptr(),
+                sdescs_u.dev_ptr(),
+                sdescs_d.dev_ptr(),
                 a.v2_descs_ok,
                 c.prefetch.as_ref().map_or(std::ptr::null(), |p| p.ptag.dev_ptr().cast()),
                 c.prefetch.as_ref().map_or(std::ptr::null(), |p| p.pready.dev_ptr().cast()),
@@ -601,10 +620,10 @@ unsafe extern "C" fn moe_cb_exl3(dst: *mut c_void, _ith: i32, _nth: i32, ud: *mu
                 x_dev, xh.dev_ptr().cast(), gu.dev_ptr().cast(), hid.dev_ptr().cast(),
                 dn.dev_ptr().cast(), w_dev, inkwell_ggml::ink_tensor_data(dst).cast(),
                 N_SLOTS as i32,
-                st.exl3_stage.lock().expect("stg").dev_ptr(),
-                st.sdescs_g.lock().expect("sg").dev_ptr(),
-                st.sdescs_u.lock().expect("su").dev_ptr(),
-                st.sdescs_d.lock().expect("sd").dev_ptr(),
+                exl3_stage.dev_ptr(),
+                sdescs_g.dev_ptr(),
+                sdescs_u.dev_ptr(),
+                sdescs_d.dev_ptr(),
                 a.on_dev, a.v2_descs_ok, conv_w, conv_res, conv_state, conv_region_off, conv_scale);
         }
     }
@@ -640,40 +659,53 @@ fn moe_pool() -> Option<&'static Exl3Cache> {
 }
 
 /// Verify-path expanded scratch: 64 (expert,consumer) slots.
+///
+/// All buffers live behind one `Mutex`: a verify visit takes that single guard
+/// instead of one lock/unlock per buffer.
+struct VScratchBufs {
+    xh_e: cu::DevBuf,   // [64][2304]
+    gu_e: cu::DevBuf,   // [64][2304]
+    hid_e: cu::DevBuf,  // [64][1152]
+    dn_e: cu::DevBuf,   // [64][2304]
+    uids: cu::DevBuf,   // [64] i32
+    eids: cu::DevBuf,   // [64] i32
+    euni: cu::DevBuf,   // [64] i32
+    etok: cu::DevBuf,   // [64] i32
+    estart: cu::DevBuf, // [65] i32
+    epos: cu::DevBuf,   // [64] i32
+    unexp: cu::DevBuf,  // [1] i32
+    map: cu::DevBuf,    // [64] i32
+    miss: cu::DevBuf,   // [64] i32
+}
+
+impl VScratchBufs {
+    fn new() -> Self {
+        Self {
+            xh_e: cu::DevBuf::new_bytes(64 * N_EMBD * 4),
+            gu_e: cu::DevBuf::new_bytes(64 * N_EMBD * 4),
+            hid_e: cu::DevBuf::new_bytes(64 * N_FF * 4),
+            dn_e: cu::DevBuf::new_bytes(64 * N_EMBD * 4),
+            uids: cu::DevBuf::new_bytes(64 * 4),
+            eids: cu::DevBuf::new_bytes(64 * 4),
+            euni: cu::DevBuf::new_bytes(64 * 4),
+            etok: cu::DevBuf::new_bytes(64 * 4),
+            estart: cu::DevBuf::new_bytes(65 * 4),
+            epos: cu::DevBuf::new_bytes(64 * 4),
+            unexp: cu::DevBuf::new_bytes(4),
+            map: cu::DevBuf::new_bytes(64 * 4),
+            miss: cu::DevBuf::new_bytes(64 * 4),
+        }
+    }
+}
+
 struct VScratch {
-    xh_e: Mutex<cu::DevBuf>,   // [64][2304]
-    gu_e: Mutex<cu::DevBuf>,   // [64][2304]
-    hid_e: Mutex<cu::DevBuf>,  // [64][1152]
-    dn_e: Mutex<cu::DevBuf>,   // [64][2304]
-    uids: Mutex<cu::DevBuf>,   // [64] i32
-    eids: Mutex<cu::DevBuf>,   // [64] i32
-    euni: Mutex<cu::DevBuf>,   // [64] i32
-    etok: Mutex<cu::DevBuf>,   // [64] i32
-    estart: Mutex<cu::DevBuf>, // [65] i32
-    epos: Mutex<cu::DevBuf>,   // [64] i32
-    unexp: Mutex<cu::DevBuf>,  // [1] i32
-    map: Mutex<cu::DevBuf>,    // [64] i32
-    miss: Mutex<cu::DevBuf>,   // [64] i32
+    bufs: Mutex<VScratchBufs>,
 }
 
 static VSCRATCH: OnceLock<VScratch> = OnceLock::new();
 
 fn vscratch() -> &'static VScratch {
-    VSCRATCH.get_or_init(|| VScratch {
-        xh_e: Mutex::new(cu::DevBuf::new_bytes(64 * N_EMBD * 4)),
-        gu_e: Mutex::new(cu::DevBuf::new_bytes(64 * N_EMBD * 4)),
-        hid_e: Mutex::new(cu::DevBuf::new_bytes(64 * N_FF * 4)),
-        dn_e: Mutex::new(cu::DevBuf::new_bytes(64 * N_EMBD * 4)),
-        uids: Mutex::new(cu::DevBuf::new_bytes(64 * 4)),
-        eids: Mutex::new(cu::DevBuf::new_bytes(64 * 4)),
-        euni: Mutex::new(cu::DevBuf::new_bytes(64 * 4)),
-        etok: Mutex::new(cu::DevBuf::new_bytes(64 * 4)),
-        estart: Mutex::new(cu::DevBuf::new_bytes(65 * 4)),
-        epos: Mutex::new(cu::DevBuf::new_bytes(64 * 4)),
-        unexp: Mutex::new(cu::DevBuf::new_bytes(4)),
-        map: Mutex::new(cu::DevBuf::new_bytes(64 * 4)),
-        miss: Mutex::new(cu::DevBuf::new_bytes(64 * 4)),
-    })
+    VSCRATCH.get_or_init(|| VScratch { bufs: Mutex::new(VScratchBufs::new()) })
 }
 
 /// Verify-length bound for the union expand (kp*8 slots); 64 = full block.
@@ -697,6 +729,12 @@ unsafe extern "C" fn moe_cb_exl3_ntok(dst: *mut c_void, _ith: i32, _nth: i32, ud
     let st = staging();
     let v = vscratch();
     unsafe { cu::set_stream(inkwell_ggml::cuda_stream()) };
+    // One guard per group for the whole visit (was one lock per buffer).
+    let mut sb = st.bufs.lock().expect("moe staging");
+    let StagingBufs { sdescs_g, sdescs_u, sdescs_d, .. } = &mut *sb;
+    let mut vb = v.bufs.lock().expect("verify scratch");
+    let VScratchBufs { xh_e, gu_e, hid_e, dn_e, uids, eids, euni, etok, estart, epos, unexp,
+        map, miss } = &mut *vb;
     let src = |i: i32| unsafe {
         let t = inkwell_ggml::ink_tensor_src(dst, i);
         inkwell_ggml::ink_tensor_data(t)
@@ -722,24 +760,24 @@ unsafe extern "C" fn moe_cb_exl3_ntok(dst: *mut c_void, _ith: i32, _nth: i32, ud
         };
         cu::exl3_moe_ntok_async(a.descs_g.dev(), a.descs_u.dev(), a.descs_d.dev(),
             x8, ids8, w8, out8,
-            v.xh_e.lock().expect("x").dev_ptr().cast(),
-            v.gu_e.lock().expect("g").dev_ptr().cast(),
-            v.hid_e.lock().expect("h").dev_ptr().cast(),
-            v.dn_e.lock().expect("d").dev_ptr().cast(),
-            v.uids.lock().expect("u").dev_ptr().cast(),
-            v.eids.lock().expect("i").dev_ptr().cast(),
-            v.euni.lock().expect("n").dev_ptr().cast(),
-            v.etok.lock().expect("t").dev_ptr().cast(),
-            v.estart.lock().expect("s").dev_ptr().cast(),
-            v.epos.lock().expect("p").dev_ptr().cast(),
-            v.unexp.lock().expect("e").dev_ptr().cast(),
+            xh_e.dev_ptr().cast(),
+            gu_e.dev_ptr().cast(),
+            hid_e.dev_ptr().cast(),
+            dn_e.dev_ptr().cast(),
+            uids.dev_ptr().cast(),
+            eids.dev_ptr().cast(),
+            euni.dev_ptr().cast(),
+            etok.dev_ptr().cast(),
+            estart.dev_ptr().cast(),
+            epos.dev_ptr().cast(),
+            unexp.dev_ptr().cast(),
             cache, tag,
-            v.map.lock().expect("m").dev_ptr().cast(),
-            v.miss.lock().expect("f").dev_ptr().cast(),
+            map.dev_ptr().cast(),
+            miss.dev_ptr().cast(),
             cnt, k, slot_proj,
-            st.sdescs_g.lock().expect("sg").dev_ptr(),
-            st.sdescs_u.lock().expect("su").dev_ptr(),
-            st.sdescs_d.lock().expect("sd").dev_ptr(),
+            sdescs_g.dev_ptr(),
+            sdescs_u.dev_ptr(),
+            sdescs_d.dev_ptr(),
             a.on_dev, a.v2_descs_ok, key_base,
             spec_nslots(), hm, gexp, soff, fl);
     }
