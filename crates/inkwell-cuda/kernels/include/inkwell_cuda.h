@@ -30,6 +30,42 @@ void inkwell_silu_mul_f32(const float* x, const float* y, float* z, int n,
 void inkwell_rope_partial_f32(float* x, int rows, int n_rot, float base,
                               int pos_offset, void* stream);
 
+// Vocab argmax, one launch for up to 4 rows (MTP verify). out_id/out_val hold
+// `rows` entries. Contract: strictly greatest element wins, ties go to the
+// lowest index, NaN never wins; a row with no comparable element yields id
+// 0xffffffff and val -inf.
+void inkwell_argmax_f32(const float* x, unsigned int* out_id, float* out_val,
+                        int n, int rows, void* stream);
+
+// Token embedding gather: rows `tokens[r]` of a [vocab][n_embd] bf16 (or fp16)
+// table written as f32 (out_f16 == 0) or fp16 rows. Up to 4 rows per launch.
+void inkwell_embed_gather_bf16(const void* table, const int* tokens, void* out,
+                               int n_embd, int rows, int out_f16, void* stream);
+void inkwell_embed_gather_f16(const void* table, const int* tokens, void* out,
+                              int n_embd, int rows, int out_f16, void* stream);
+
+// Batched fp16-weight / f32-acc GEMV: y[m][n] = w[n][k] @ x[m][k], w row-major
+// fp16, x f32, accumulation f32. `m` is 1 (decode) to 512 (prefill); n == 1
+// and non-multiple tails are supported.
+void inkwell_gemv_f16(const void* w, const float* x, float* y, int n, int k,
+                      void* stream);
+void inkwell_gemv_f16_b(const void* w, const float* x, float* y, int m, int n,
+                        int k, void* stream);
+
+// Pack `cells` consecutive KV cells from pitched f32 K/V planes (k_stride /
+// v_stride in f32 per cell) into the attn_fp16 cell layout: cell c at
+// dst + c * (2*n_kvh*dh) halves, all K heads then all V heads.
+void inkwell_kv_pack_f16(void* dst, const float* k, const float* v, int n_kvh,
+                         int dh, int cells, int k_stride, int v_stride,
+                         void* stream);
+
+// z = fp16(x) elementwise over n elements.
+void inkwell_f32_to_f16(void* dst, const float* src, long long n, void* stream);
+
+// Shared-expert sigmoid gate: dst[r][c] = src[r][c] * sigmoid(gates[r]).
+void inkwell_gate_mul_f32(const float* gates, const float* src, float* dst,
+                          int m, int n, void* stream);
+
 // ---- EXL3 (kernels/exl3/) ----
 
 // M=1 stock mul1 stream GEMV for every rate K in {1.5..5} plus K=6.

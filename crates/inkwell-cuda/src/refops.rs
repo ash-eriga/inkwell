@@ -112,20 +112,30 @@ pub fn f16_to_f64(b: u16) -> f64 {
         };
     }
     if e == 31 {
-        return f64::INFINITY;
+        // NaN (m != 0) stays NaN, not infinity: `__half2float` preserves it
+        return if m == 0.0 { f64::INFINITY } else { f64::NAN };
     }
     (1.0 - 2.0 * s) * (1.0 + m / 1024.0) * 2.0f64.powi(e - 15)
 }
 
-/// f64 -> fp16 bits, round-to-nearest-even (ties and subnormals included).
+/// f64 -> fp16 bits, round-to-nearest-even, matching `__float2half_rn` bit
+/// for bit: ties and subnormals to even, overflow to +-inf, every NaN to the
+/// device's canonical 0x7fff.
 #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "rounding a checked-magnitude f64 into fp16 bits")]
 #[must_use]
 pub fn f64_to_f16(v: f64) -> u16 {
+    if v.is_nan() {
+        return 0x7fff;
+    }
     if v == 0.0 {
-        return 0;
+        return if v.is_sign_negative() { 0x8000 } else { 0 };
     }
     let sign = if v < 0.0 { 0x8000u16 } else { 0 };
     let mut a = v.abs();
+    if a >= 65520.0 {
+        // 65520 is the RNE overflow midpoint between 65504 and inf
+        return sign | 0x7c00;
+    }
     if a >= 65504.0 {
         return sign | 0x7bff;
     }
@@ -141,21 +151,32 @@ pub fn f64_to_f16(v: f64) -> u16 {
     if e > 15 {
         return sign | 0x7bff;
     }
+    // round-half-to-even, matching `__float2half_rn` bit for bit
+    #[allow(clippy::float_cmp, reason = "exact tie detection is the point of RNE")]
+    let rne = |x: f64| -> u32 {
+        let fl = x.floor();
+        let frac = x - fl;
+        let up = frac > 0.5 || (frac == 0.5 && (fl as u64) % 2 == 1);
+        (if up { fl + 1.0 } else { fl }) as u32
+    };
     if e >= -14 {
-        let m = (a - 1.0) * 1024.0;
-        let mut mi = m.round() as u32;
+        let m = rne((a - 1.0) * 1024.0);
+        let mut mi = m;
+        let mut ee = e;
         if mi == 1024 {
             mi = 0;
-            e += 1;
-            if e > 15 {
+            ee += 1;
+            if ee > 15 {
                 return sign | 0x7bff;
             }
         }
-        return sign | ((u16::try_from(e + 15).unwrap_or(0) & 0x1f) << 10) | (mi as u16 & 0x3ff);
+        return sign | ((u16::try_from(ee + 15).unwrap_or(0) & 0x1f) << 10) | (mi as u16 & 0x3ff);
     }
-    // subnormal
-    let m = (a * 2.0f64.powi(24)).round() as u32;
-    sign | (m.min(1023) as u16)
+    // subnormal: quantize `a * 2^e` to the 2^-24 grid with ties to even (a
+    // is the normalized [1, 2) mantissa). A rounded 1024 carries into the
+    // smallest normal, which `sign | 0x0400` encodes.
+    let m = rne(a * 2.0f64.powi(e + 24));
+    sign | (m as u16)
 }
 
 /// The stock `ExLlamaV3` `mul1` weight decode: `w16 -> f16(f16(1024 +
@@ -445,6 +466,182 @@ pub fn expert_wsum_ref(
                 acc += f64::from(w[s]) * scale * f64::from(dn[s * ncols + c]);
             }
             acc as f32
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- argmax & friends
+
+/// The argmax contract the kernel implements, on exact f32 inputs: strictly
+/// greatest value wins, ties go to the lowest index, NaN never wins, and a
+/// row with no comparable element yields `u32::MAX` and `-inf`.
+#[must_use]
+pub fn argmax_ref(x: &[f32], rows: usize) -> (Vec<u32>, Vec<f32>) {
+    assert_eq!(x.len() % rows, 0);
+    let n = x.len() / rows;
+    let mut ids = Vec::with_capacity(rows);
+    let mut vals = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row = &x[r * n..(r + 1) * n];
+        let mut best: Option<(usize, f32)> = None;
+        for (i, &v) in row.iter().enumerate() {
+            // NaN never wins; `v` is finite here so `<=` matches the kernel's
+            // "strictly greatest wins, ties to the lowest index" contract.
+            if v.is_nan() || best.is_some_and(|(_, bv)| v <= bv) {
+                continue;
+            }
+            best = Some((i, v));
+        }
+        if let Some((i, v)) = best {
+            ids.push(u32::try_from(i).expect("index in range"));
+            vals.push(v);
+        } else {
+            ids.push(u32::MAX);
+            vals.push(f32::NEG_INFINITY);
+        }
+    }
+    (ids, vals)
+}
+
+/// fp16 bit pattern of an exact f32 (round-to-nearest-even), via [`f64_to_f16`].
+#[must_use]
+pub fn f32_to_f16_bits(v: f32) -> u16 {
+    f64_to_f16(f64::from(v))
+}
+
+/// Reference for `embed_gather` with f32 output: rows `tokens[r]` of a
+/// 16-bit table widened to f32 (bf16 and fp16 widenings are exact).
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "bf16_table mirrors the kernel's table-format flag"
+)]
+#[must_use]
+pub fn embed_gather_ref_f32(
+    table: &[u16],
+    tokens: &[usize],
+    n_embd: usize,
+    bf16_table: bool,
+) -> Vec<f32> {
+    let widen = |b: u16| -> f32 {
+        if bf16_table {
+            f32::from_bits(u32::from(b) << 16)
+        } else {
+            f16_to_f64(b) as f32
+        }
+    };
+    let mut out = vec![0f32; tokens.len() * n_embd];
+    for (r, &t) in tokens.iter().enumerate() {
+        for (e, o) in out[r * n_embd..(r + 1) * n_embd].iter_mut().enumerate() {
+            *o = widen(table[t * n_embd + e]);
+        }
+    }
+    out
+}
+
+/// Reference for `embed_gather` with fp16 output: widen, then round back to
+/// fp16 bits (RNE), compared bit-exactly against the kernel.
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "bf16_table mirrors the kernel's table-format flag"
+)]
+#[must_use]
+pub fn embed_gather_ref_f16(
+    table: &[u16],
+    tokens: &[usize],
+    n_embd: usize,
+    bf16_table: bool,
+) -> Vec<u16> {
+    let widen = |b: u16| -> f32 {
+        if bf16_table {
+            f32::from_bits(u32::from(b) << 16)
+        } else {
+            f16_to_f64(b) as f32
+        }
+    };
+    let mut out = vec![0u16; tokens.len() * n_embd];
+    for (r, &t) in tokens.iter().enumerate() {
+        for (e, o) in out[r * n_embd..(r + 1) * n_embd].iter_mut().enumerate() {
+            *o = f32_to_f16_bits(widen(table[t * n_embd + e]));
+        }
+    }
+    out
+}
+
+/// f64 reference for the batched fp16-weight GEMV:
+/// `y[m][n] = sum_k f16(w[n][k]) * x[m][k]`, accumulated in f64.
+#[allow(
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    reason = "m/n/k/w/x mirror the kernel's parameter names"
+)]
+#[must_use]
+pub fn gemv_f16_ref(w: &[u16], x: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
+    assert_eq!(w.len(), n * k);
+    assert_eq!(x.len(), m * k);
+    let mut y = vec![0f32; m * n];
+    for r in 0..m {
+        for col in 0..n {
+            let mut acc = 0f64;
+            for c in 0..k {
+                acc += f16_to_f64(w[col * k + c]) * f64::from(x[r * k + c]);
+            }
+            y[r * n + col] = acc as f32;
+        }
+    }
+    y
+}
+
+/// Reference for `kv_pack_f16`: the fp16 bits each packed cell element gets.
+#[must_use]
+pub fn kv_pack_ref(
+    k: &[f32],
+    v: &[f32],
+    n_kvh: usize,
+    dh: usize,
+    cells: usize,
+    k_stride: usize,
+    v_stride: usize,
+) -> Vec<u16> {
+    let row = n_kvh * dh;
+    assert_eq!(k.len(), (cells - 1) * k_stride + row);
+    assert_eq!(v.len(), (cells - 1) * v_stride + row);
+    let mut out = Vec::with_capacity(cells * 2 * row);
+    for c in 0..cells {
+        for i in 0..row {
+            out.push(f32_to_f16_bits(k[c * k_stride + i]));
+        }
+        for i in 0..row {
+            out.push(f32_to_f16_bits(v[c * v_stride + i]));
+        }
+    }
+    out
+}
+
+/// Reference for `f32_to_f16`: fp16 bit patterns, RNE.
+#[must_use]
+pub fn f32_to_f16_vec(src: &[f32]) -> Vec<u16> {
+    src.iter().map(|&v| f32_to_f16_bits(v)).collect()
+}
+
+/// bf16 (top 16 bits of an f32, truncating) bit pattern of an f32. The tests
+/// generate bf16 weights with this and the references widen the same words,
+/// so the reference measures the kernel's arithmetic, not the quantizer.
+#[must_use]
+pub fn bf16_trunc(v: f32) -> u16 {
+    (v.to_bits() >> 16) as u16
+}
+
+/// f64 reference for the shared-expert gate:
+/// `dst[r][c] = src[r][c] * sigmoid(gates[r])`.
+#[must_use]
+pub fn gate_mul_ref(gates: &[f32], src: &[f32], m: usize, n: usize) -> Vec<f32> {
+    assert_eq!(gates.len(), m);
+    assert_eq!(src.len(), m * n);
+    (0..m * n)
+        .map(|i| {
+            let g = f64::from(gates[i / n]);
+            let s = 1.0 / (1.0 + (-g).exp());
+            (f64::from(src[i]) * s) as f32
         })
         .collect()
 }
