@@ -1,5 +1,5 @@
-//! f64 refops for the ported Qwen4 kernels: hyper-connections, DeltaNet
-//! step/multi/rollback, gated RMSNorm, QSA top-k, exact GQA decode/prefill
+//! f64 refops for the ported Qwen4 kernels: hyper-connections, `DeltaNet`
+//! step/multi/rollback, gated RMS norm, QSA top-k, exact GQA decode/prefill
 //! attention, PLE finish, and the MoE route/combine. Same rounding contract
 //! as the parent module.
 
