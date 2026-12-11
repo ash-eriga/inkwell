@@ -8,15 +8,24 @@ description = "Inkwell V0.2 CLI: chat REPL, server + SSE (feature `server`), mod
 name = "inkwell"
 path = "src/main.rs"
 
+# `default = ["cuda"]` is the shipping build; `--no-default-features --features
+# server` is the CI gate, which builds and tests the whole crate against
+# `MockBackend` with no engine and no GPU.
 [features]
-default = []
-server = ["dep:serde", "dep:serde_json"]
+default = ["cuda"]
+cuda = ["dep:inkwell-engine"]
+server = ["dep:serde"]
 
 [dependencies]
 inkwell-core = { workspace = true }
-inkwell-engine = { workspace = true }
+inkwell-engine = { workspace = true, optional = true }
+# serde_json is unconditional: `chat_template` validates tool-call argument JSON
+# on every render, which the REPL needs too. `serde` derive is only used by the
+# HTTP payload structs, so it stays behind `server`.
+serde_json = { workspace = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+# SIGINT for `inkwell serve`: a signal handler can only flip a static atomic.
+libc = "0.2"
 
 [lints]
 workspace = true

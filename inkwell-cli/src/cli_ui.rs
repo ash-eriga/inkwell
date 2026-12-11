@@ -1,0 +1,360 @@
+//! Terminal front end: one-shot prompt and the interactive REPL, both driving a
+//! [`Backend`] through the shared chat template and prompt cache.
+
+use std::io::{self, BufRead, IsTerminal, Write};
+
+use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats};
+use crate::chat_template::{encode_parts, render_parts, ChatMessage, ChatPromptCache};
+
+/// Options for one CLI run.
+#[derive(Debug, Clone)]
+pub struct CliRunOpts {
+    /// Explicit checkpoint path; `None` uses the single discovered model.
+    pub model: Option<String>,
+    /// Context window to load with.
+    pub ctx: usize,
+    /// Sampling knobs.
+    pub params: GenParams,
+    /// Print reasoning traces and the closing stats line.
+    pub show_stats: bool,
+    /// System prompt prepended to the conversation.
+    pub system: Option<String>,
+    /// Reasoning effort in `[0.0, 0.99]`.
+    pub effort: f32,
+}
+
+impl Default for CliRunOpts {
+    fn default() -> Self {
+        Self {
+            model: None,
+            ctx: 4096,
+            params: GenParams::default(),
+            show_stats: true,
+            system: None,
+            effort: 0.0,
+        }
+    }
+}
+
+/// Writes reply chunks to the terminal: content on stdout, reasoning on stderr.
+#[derive(Debug)]
+pub struct StreamPrinter {
+    show_stats: bool,
+    content: String,
+    reasoning: String,
+    wrote_content: bool,
+    stderr_dim: bool,
+}
+
+impl StreamPrinter {
+    /// Printer for one reply.
+    #[must_use]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "one flag: show reasoning and stats or stay quiet"
+    )]
+    pub fn new(show_stats: bool) -> Self {
+        Self {
+            show_stats,
+            content: String::new(),
+            reasoning: String::new(),
+            wrote_content: false,
+            stderr_dim: io::stderr().is_terminal(),
+        }
+    }
+
+    /// Handle one chunk. Always continues: the REPL never abandons a reply.
+    pub fn on_chunk(&mut self, chunk: GenChunk) -> bool {
+        match chunk {
+            GenChunk::Content(text) => {
+                self.content.push_str(&text);
+                let mut out = io::stdout().lock();
+                let _ = out.write_all(text.as_bytes());
+                let _ = out.flush();
+                self.wrote_content = true;
+            }
+            GenChunk::Reasoning(text) => {
+                self.reasoning.push_str(&text);
+                if self.show_stats {
+                    let mut err = io::stderr().lock();
+                    if self.stderr_dim {
+                        let _ = err.write_all(b"\x1b[2m");
+                    }
+                    let _ = err.write_all(text.as_bytes());
+                    if self.stderr_dim {
+                        let _ = err.write_all(b"\x1b[0m");
+                    }
+                    let _ = err.flush();
+                }
+            }
+            GenChunk::ToolCall(call) => {
+                if self.show_stats {
+                    eprintln!("\n  [tool call {} {}]", call.name, call.arguments);
+                }
+            }
+        }
+        true
+    }
+
+    /// Terminate the reply with a newline.
+    pub fn finish(&mut self) {
+        if self.wrote_content || !self.reasoning.is_empty() {
+            println!();
+        }
+    }
+
+    /// The assistant turn this reply produced, ready to replay as history.
+    #[must_use]
+    pub fn reply(&self) -> ChatMessage {
+        ChatMessage {
+            role: "assistant".to_owned(),
+            content: self.content.clone(),
+            reasoning_content: (!self.reasoning.is_empty()).then(|| self.reasoning.clone()),
+            ..ChatMessage::default()
+        }
+    }
+
+}
+
+/// Print the one-line timing summary.
+pub fn print_stats(stats: &GenStats) {
+    eprintln!(
+        "  [prompt {} tok | {} tok out | {:.0} ms | {:.1} tok/s]",
+        stats.prompt_tokens,
+        stats.completion_tokens,
+        stats.decode_ms,
+        stats.decode_tps()
+    );
+}
+
+/// Answer `prompt` once and exit.
+///
+/// # Errors
+///
+/// A template or generation failure.
+pub fn run_oneshot(
+    opts: &CliRunOpts,
+    backend: &mut dyn Backend,
+    prompt: &str,
+) -> Result<(), EngineError> {
+    let mut messages = Vec::with_capacity(2);
+    if let Some(system) = &opts.system {
+        messages.push(ChatMessage {
+            role: "system".to_owned(),
+            content: system.clone(),
+            ..ChatMessage::default()
+        });
+    }
+    messages.push(ChatMessage {
+        role: "user".to_owned(),
+        content: prompt.to_owned(),
+        ..ChatMessage::default()
+    });
+    let parts = render_parts(&messages, &[], opts.effort, backend.model_kind())?;
+    let ids = encode_parts(&|text, special| backend.encode(text, special), &parts)?;
+    check_fits(ids.len(), backend.max_ctx())?;
+
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut printer = StreamPrinter::new(opts.show_stats);
+    let stats = backend.generate(&ids, &opts.params, &cancel, &mut |chunk| {
+        printer.on_chunk(chunk)
+    })?;
+    printer.finish();
+    if opts.show_stats {
+        print_stats(&stats);
+    }
+    Ok(())
+}
+
+/// Reject a prompt longer than the context window before generating.
+fn check_fits(len: usize, max_ctx: usize) -> Result<(), EngineError> {
+    if len > max_ctx {
+        return Err(EngineError::PromptTooLong { len, max_ctx });
+    }
+    Ok(())
+}
+
+/// Apply one REPL command; `true` when the loop should exit.
+fn handle_command(
+    line: &str,
+    history: &mut Vec<ChatMessage>,
+    cache: &mut ChatPromptCache,
+    show_stats: &mut bool,
+) -> bool {
+    match line {
+        "/exit" | "/quit" => return true,
+        "/clear" => {
+            history.retain(|msg| msg.role == "system" || msg.role == "developer");
+            cache.invalidate();
+        }
+        "/stats" => {
+            *show_stats = !*show_stats;
+            eprintln!("stats {}", if *show_stats { "on" } else { "off" });
+        }
+        _ => {
+            if let Some(system) = line.strip_prefix("/system ") {
+                history.retain(|msg| msg.role != "system" && msg.role != "developer");
+                history.insert(
+                    0,
+                    ChatMessage {
+                        role: "system".to_owned(),
+                        content: system.trim().to_owned(),
+                        ..ChatMessage::default()
+                    },
+                );
+                cache.invalidate();
+            }
+        }
+    }
+    false
+}
+
+/// Interactive REPL over stdin.
+///
+/// Each turn encodes only the new tail of the conversation through
+/// [`ChatPromptCache`], which is what keeps a long session linear in tokens
+/// instead of quadratic.
+///
+/// # Errors
+///
+/// A template, encode or generation failure, or an unrecoverable stdin error.
+pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), EngineError> {
+    let kind = backend.model_kind();
+    let mut history: Vec<ChatMessage> = Vec::new();
+    if let Some(system) = &opts.system {
+        history.push(ChatMessage {
+            role: "system".to_owned(),
+            content: system.clone(),
+            ..ChatMessage::default()
+        });
+    }
+    let mut cache = ChatPromptCache::default();
+    let mut show_stats = opts.show_stats;
+    let stdin = io::stdin();
+    let interactive = stdin.is_terminal();
+    let mut line = String::new();
+
+    loop {
+        if interactive {
+            print!("❯ ");
+            let _ = io::stdout().flush();
+        }
+        line.clear();
+        match stdin.lock().read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                eprintln!("^C");
+                continue;
+            }
+            Err(e) => return Err(EngineError::Decode(format!("stdin: {e}"))),
+        }
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if handle_command(text, &mut history, &mut cache, &mut show_stats) {
+            break;
+        }
+        if text.starts_with('/') && !text.starts_with("/system ") {
+            eprintln!("unknown command {text}; try /clear, /stats, /system <text>, /exit");
+            continue;
+        }
+
+        history.push(ChatMessage {
+            role: "user".to_owned(),
+            content: text.to_owned(),
+            ..ChatMessage::default()
+        });
+        let ids = match cache.encode(
+            &|part, special| backend.encode(part, special),
+            &history,
+            opts.effort,
+            kind,
+        ) {
+            Ok(ids) => ids,
+            Err(e) => {
+                history.pop();
+                eprintln!("inkwell: {e}");
+                continue;
+            }
+        };
+        if let Err(e) = check_fits(ids.len(), backend.max_ctx()) {
+            history.pop();
+            eprintln!("inkwell: {e}");
+            continue;
+        }
+
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut printer = StreamPrinter::new(show_stats);
+        match backend.generate(&ids, &opts.params, &cancel, &mut |chunk| printer.on_chunk(chunk)) {
+            Ok(stats) => {
+                printer.finish();
+                if show_stats {
+                    print_stats(&stats);
+                }
+                history.push(printer.reply());
+                // The reply is appended, not rewritten, so the cache still holds
+                // a prefix of the next render and the next encode stays O(new).
+            }
+            Err(e) => {
+                history.pop();
+                eprintln!("inkwell: {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MockBackend;
+
+    #[test]
+    fn oneshot_streams_and_reports_stats() {
+        let opts = CliRunOpts::default();
+        let mut backend = MockBackend::new();
+        run_oneshot(&opts, &mut backend, "hello").expect("one-shot reply");
+    }
+
+    #[test]
+    fn oneshot_rejects_a_prompt_longer_than_the_context() {
+        let opts = CliRunOpts::default();
+        let mut backend = MockBackend::new();
+        // The mock encodes one id per byte, so this overflows its 4096 window.
+        let prompt = "x".repeat(backend.max_ctx() + 1);
+        let err = run_oneshot(&opts, &mut backend, &prompt).expect_err("prompt too long");
+        assert!(matches!(err, EngineError::PromptTooLong { .. }), "{err}");
+    }
+
+    #[test]
+    fn repl_commands_edit_history_and_cache() {
+        let mut history = vec![ChatMessage {
+            role: "system".to_owned(),
+            content: "old".to_owned(),
+            ..ChatMessage::default()
+        }];
+        let mut cache = ChatPromptCache::default();
+        let mut show_stats = true;
+
+        assert!(!handle_command("/system be terse", &mut history, &mut cache, &mut show_stats));
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].content, "be terse");
+
+        assert!(!handle_command("/stats", &mut history, &mut cache, &mut show_stats));
+        assert!(!show_stats);
+        assert!(!handle_command("/stats", &mut history, &mut cache, &mut show_stats));
+        assert!(show_stats);
+
+        history.push(ChatMessage {
+            role: "user".to_owned(),
+            content: "hi".to_owned(),
+            ..ChatMessage::default()
+        });
+        assert!(!handle_command("/clear", &mut history, &mut cache, &mut show_stats));
+        assert_eq!(history.len(), 1, "only the system turn survives /clear");
+        assert!(handle_command("/exit", &mut history, &mut cache, &mut show_stats));
+        assert!(handle_command("/quit", &mut history, &mut cache, &mut show_stats));
+    }
+}
