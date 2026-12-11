@@ -1,0 +1,730 @@
+//! The MTP drafter (the checkpoint's `mtp.*` node) and the verify group.
+//!
+//! The drafter runs one full node per proposal: the entry projection off the
+//! trunk's four-stream residual, the node's attention half over its own fp16
+//! ring, its `MoE` half, and the head — whose argmax is the proposal. A chain
+//! of `k` proposals feeds each link the previous node's own output residual.
+//!
+//! The verify group runs `k + 1` rows (the anchor token plus the drafts)
+//! through one layer-major pass, accepts the longest prefix of drafts the
+//! trunk's own argmax reproduces, and gives back every store row `a + 1..`
+//! touched: KV/QSA marks, the conv rings' per-row snapshots, the Engram
+//! history, and the `DeltaNet` pending slots (folded in ascending order for
+//! the accepted prefix, which leaves exactly the state `a` committed steps
+//! write).
+
+use inkwell_core::{Error, Result};
+use inkwell_cuda::arena::DeviceSlice;
+use inkwell_cuda::qwen4 as k;
+use inkwell_cuda::sys;
+
+use super::state::{MTP_KV_POS, RowMarks};
+use super::step;
+use super::Engine;
+
+/// Rows of the shared head the drafter scores (`INKWELL_DRAFT_VOCAB`, `0`
+/// for the whole head). A proposal the verifier rejects costs nothing but
+/// time, so a shorter prefix can only lower acceptance, never change a
+/// token.
+#[must_use]
+pub fn draft_vocab(engine: &Engine) -> usize {
+    draft_vocab_rows(engine.w.config.vocab as usize)
+}
+
+/// [`draft_vocab`] without an engine handle (the loader needs it first).
+#[must_use]
+pub(crate) fn draft_vocab_rows(vocab: usize) -> usize {
+    let v = std::env::var("INKWELL_DRAFT_VOCAB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(32_768);
+    if v == 0 {
+        vocab
+    } else {
+        v.min(vocab)
+    }
+}
+
+/// One verify group's outcome.
+#[derive(Debug)]
+pub struct GroupOut {
+    /// the tokens the group committed (the anchor first)
+    pub emitted: Vec<u32>,
+    /// the trunk's own next token (the next group's anchor)
+    pub next: u32,
+}
+
+// ---------------------------------------------------------------------------
+// The drafter's node, on row 0 of the engine's scratch.
+// ---------------------------------------------------------------------------
+
+/// Point the drafter's residual input at a device plane (D2D).
+pub(crate) fn set_res_in(e: &mut Engine, res: &DeviceSlice) -> Result<()> {
+    let dst = e.scratch.row("m_res_in", 0);
+    k::conv_copy(&dst, res, 8192, &e.gpu.streams.compute)
+}
+
+/// Upload one token's embedding row (broadcast over the four streams).
+pub(crate) fn upload_emb(e: &mut Engine, token: u32) -> Result<()> {
+    let emb = e.w.global.embed.clone();
+    let data = e.w.dir.data(&emb)?;
+    let row_b = e.w.config.n_embd as usize * 2;
+    let at = token as usize * row_b;
+    if at + row_b > data.len() {
+        return Err(Error::Format(format!("token {token} past the embedding table")));
+    }
+    let mut vals = [0.0f32; 2048];
+    for (i, c) in data[at..at + row_b].as_chunks::<2>().0.iter().enumerate() {
+        vals[i] = super::bf16_to_f32(u16::from_le_bytes(*c));
+    }
+    let mut block = e.ring.alloc(8192 * 4)?;
+    let host = block.as_mut_slice();
+    for s in 0..k::HC_MULT {
+        for (i, v) in vals.iter().enumerate() {
+            let at = (s * 2048 + i) * 4;
+            host[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let dst = e.scratch.row("m_emb", 0);
+    // The m_emb row is a live device buffer of 8192 f32. The sync bounds the
+    // transfer before the ring rewinds: a later refill of the same pinned
+    // bytes must not race the copy still in flight.
+    sys::memcpy_async(
+        dst.as_ptr().cast(),
+        block.ptr().cast(),
+        8192 * 4,
+        sys::MEMCPY_H2D,
+        e.gpu.streams.compute.raw(),
+    )?;
+    e.gpu.streams.compute.synchronize()?;
+    e.ring.reset();
+    Ok(())
+}
+
+/// The drafter's entry: `[enorm(e) ; hnorm(res)_s]` through the two entry
+/// matrices, per stream, combined in one pass.
+fn entry(e: &mut Engine) -> Result<()> {
+    let m = &e.w.mtp;
+    let res_in = e.scratch.row("m_res_in", 0);
+    let xn = e.scratch.row("m_xn", 0);
+    let cat = e.scratch.row("m_cat", 0);
+    let mvec = e.scratch.row("m_mvec", 0);
+    let res_a0 = e.scratch.row("m_res_a", 0);
+    k::grouped_norm(
+        &res_in,
+        &m.norm_hidden.w,
+        &xn,
+        k::HC_MULT,
+        k::HC_MULT,
+        k::N_EMBD,
+        e.w.config.rms_eps,
+        k::NormReduce::Serial,
+        &e.gpu.streams.compute,
+    )?;
+    // enorm(e) into cat[0..2048] (one 2048-wide stream)
+    k::grouped_norm(
+        &e.scratch.row("m_emb", 0),
+        &m.norm_embed.w,
+        &cat,
+        1,
+        1,
+        k::N_EMBD,
+        e.w.config.rms_eps,
+        k::NormReduce::Serial,
+        &e.gpu.streams.compute,
+    )?;
+    let t2 = e.scratch.row("t2", 0);
+    let xh = e.scratch.row("xh", 0);
+    let one = e.plan.one;
+    for s in 0..k::HC_MULT {
+        // hidden half of cat = this stream's normalized residual
+        // SAFETY: both slices are live planes inside the same arena.
+        unsafe {
+            sys::memcpy_async(
+                cat.as_ptr().add(2048 * 4).cast(),
+                xn.as_ptr().add(s * 2048 * 4).cast(),
+                2048 * 4,
+                sys::MEMCPY_D2D,
+                e.gpu.streams.compute.raw(),
+            )?;
+        }
+        // res_a[s] = fc_hidden @ hidden + fc_embedding @ emb, one combine
+        step::exl3_proj(
+            &m.fc_hidden,
+            &cat.range(2048 * 4, 2048 * 4),
+            &xh,
+            &t2,
+            &res_a0.range(s * 2048 * 4, 2048 * 4),
+            1,
+            &e.gpu.streams.compute,
+        )?;
+        step::exl3_proj(
+            &m.fc_embedding,
+            &cat,
+            &xh,
+            &t2,
+            &mvec,
+            1,
+            &e.gpu.streams.compute,
+        )?;
+        k::moe_combine(
+            &res_a0.range(s * 2048 * 4, 2048 * 4),
+            &one,
+            Some(&mvec),
+            &res_a0.range(s * 2048 * 4, 2048 * 4),
+            k::N_EMBD,
+            1,
+            &e.gpu.streams.compute,
+        )?;
+    }
+    Ok(())
+}
+
+/// One of the node's hyper-connection mixers; returns the raw inject row.
+fn hc_mix_one(e: &mut Engine, which: usize, src: &DeviceSlice) -> Result<DeviceSlice> {
+    let l = &e.w.mtp.layer;
+    let norm = &l.hc_norm[which];
+    let down = &l.hc_down[which];
+    let up = &l.hc_up[which];
+    let inject = &l.inject[which];
+    let xn = e.scratch.row("m_xn", 0);
+    let li = e.scratch.row("li_rank", 0);
+    let inj = e.scratch.row("li_inj", 0);
+    let gate = e.scratch.row("m_gate", 0);
+    let mixed = e.scratch.row("m_mixed", 0);
+    k::grouped_norm(
+        src,
+        &norm.w,
+        &xn,
+        k::HC_MULT,
+        k::HC_MULT,
+        k::N_EMBD,
+        e.w.config.rms_eps,
+        k::NormReduce::Serial,
+        &e.gpu.streams.compute,
+    )?;
+    let dir = &e.w.dir;
+    let ring = &mut e.ring;
+    let s = &e.gpu.streams.compute;
+    super::glue::gemv_f16(dir, down, &xn, &li, 1, k::HC_RANK, 8192, ring, s)?;
+    super::glue::gemv_f16(dir, inject, &xn, &inj, 1, k::HC_MULT, 8192, ring, s)?;
+    k::hc_pre_act(&li, 1, k::HC_RANK, k::HC_RANK, 0.25, s)?;
+    super::glue::gemv_f16(dir, up, &li, &gate, 1, k::HC_MULT * k::N_EMBD, k::HC_RANK, ring, s)?;
+    k::hc_pre(&xn, &gate, &mixed, 1, k::N_EMBD, k::HC_MULT, 0.25, s)?;
+    Ok(inj)
+}
+
+/// The node's attention prefix: q/k/v, prep at `pos`, and the ring append.
+fn attn_prefix(e: &mut Engine, pos: usize, slot: usize) -> Result<()> {
+    let l = &e.w.mtp.layer;
+    let q_proj = l
+        .q_proj
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("mtp node without q_proj".to_owned()))?;
+    let k_proj = l
+        .k_proj
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("mtp node without k_proj".to_owned()))?;
+    let v_proj = l
+        .v_proj
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("mtp node without v_proj".to_owned()))?;
+    let q_norm = l
+        .q_norm
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("mtp node without q_norm".to_owned()))?;
+    let k_norm = l
+        .k_norm
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("mtp node without k_norm".to_owned()))?;
+    let mixed = e.scratch.row("m_mixed", 0);
+    let qfull = e.scratch.row("qfull", 0);
+    let kk = e.scratch.row("kk", 0);
+    let vv = e.scratch.row("vv", 0);
+    let xh = e.scratch.row("xh", 0);
+    let t_wide = e.scratch.row("t_wide", 0);
+    let t1 = e.scratch.row("t1", 0);
+    let q = e.scratch.row("q", 0);
+    let gsig = e.scratch.row("gsig", 0);
+    let s = &e.gpu.streams.compute;
+    step::exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, 1, s)?;
+    step::exl3_proj(k_proj, &mixed, &xh, &t1, &kk, 1, s)?;
+    step::exl3_proj(v_proj, &mixed, &xh, &t1, &vv, 1, s)?;
+    k::attn_qk_prep(
+        &qfull,
+        &q_norm.w,
+        &kk,
+        &k_norm.w,
+        &q,
+        &kk,
+        &gsig,
+        &e.plan.freq,
+        pos,
+        k::N_HEAD,
+        k::N_HEAD_KV,
+        k::HEAD_DIM,
+        k::N_ROT,
+        e.w.config.rms_eps,
+        s,
+    )?;
+    let cell_b = super::state::MTP_CELL;
+    super::glue::kv_pack_f16(
+        &e.plan.mtp_kv.range(slot * cell_b, cell_b),
+        &kk,
+        &vv,
+        k::N_HEAD_KV,
+        k::HEAD_DIM,
+        1,
+        &mut e.ring,
+        s,
+    )
+}
+
+/// The node's attention output half: attend over the ring, `out_proj`, post.
+fn attend(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
+    let o_proj = e
+        .w
+        .mtp
+        .layer
+        .o_proj
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("mtp node without o_proj".to_owned()))?;
+    let len = e.sess.mtp_len + 1;
+    // the ring in chronological order; page_tokens = 1 maps a page id to a slot
+    let mut cells = Vec::with_capacity(len);
+    for j in 0..len {
+        cells.push(i32::try_from((e.sess.mtp_head + j) % MTP_KV_POS).unwrap_or(0));
+    }
+    let mut block = e.ring.alloc(cells.len() * 4)?;
+    for (v, c) in block.as_mut_slice().as_chunks_mut::<4>().0.iter_mut().zip(&cells) {
+        *v = c.to_le_bytes();
+    }
+    let ids = e.scratch.row("sel_ids", 0);
+    // The ids plane holds 2056 i32. The sync bounds the transfer before the
+    // ring rewinds: a later refill of the same pinned bytes must not race
+    // the copy still in flight.
+    sys::memcpy_async(
+        ids.as_ptr().cast(),
+        block.ptr().cast(),
+        cells.len() * 4,
+        sys::MEMCPY_H2D,
+        e.gpu.streams.compute.raw(),
+    )?;
+    e.gpu.streams.compute.synchronize()?;
+    e.ring.reset();
+    let q = e.scratch.row("q", 0);
+    let gsig = e.scratch.row("gsig", 0);
+    let attn_out = e.scratch.row("attn_out", 0);
+    let y = e.scratch.row("y", 0);
+    let xh = e.scratch.row("xh", 0);
+    let t2 = e.scratch.row("t2", 0);
+    let res_a = e.scratch.all("m_res_a");
+    let s = &e.gpu.streams.compute;
+    k::attn_fp16(
+        &e.plan.mtp_kv,
+        &e.plan.mtp_bt,
+        1,
+        &ids,
+        len,
+        MTP_KV_POS,
+        &q,
+        &gsig,
+        &attn_out,
+        k::N_HEAD,
+        k::N_HEAD_KV,
+        k::HEAD_DIM,
+        k::ATTN_SCALE,
+        &e.plan.attn_scr,
+        s,
+    )?;
+    step::exl3_proj(o_proj, &attn_out, &xh, &t2, &y, 1, s)?;
+    k::hc_post(
+        &res_a,
+        &y,
+        inj,
+        1,
+        k::N_EMBD,
+        k::HC_MULT,
+        0.25,
+        s,
+    )
+}
+
+/// The node's `MoE` half (router, routed experts off the MTP bank, shared
+/// expert, combine, post).
+fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
+    let l = &e.w.mtp.layer;
+    let mixed = e.scratch.row("m_mixed", 0);
+    let router = e.scratch.row("router", 0);
+    let ids = e.scratch.row("moe_ids", 0);
+    let wts = e.scratch.row("moe_w", 0);
+    let s = &e.gpu.streams.compute;
+    super::glue::gemv_f16(
+        &e.w.dir,
+        &l.router,
+        &mixed,
+        &router,
+        1,
+        k::N_EXPERT,
+        k::N_EMBD,
+        &mut e.ring,
+        s,
+    )?;
+    k::moe_route(
+        &router,
+        &ids,
+        &wts,
+        k::N_EXPERT,
+        k::N_EXPERT_USE,
+        1,
+        k::RouterGate::Softmax,
+        None,
+        s,
+    )?;
+    // shared expert
+    let sh_gu = e.scratch.row("sh_gu", 0);
+    let sh_act = e.scratch.row("sh_act", 0);
+    let sh_y = e.scratch.row("sh_y", 0);
+    let xh = e.scratch.row("xh", 0);
+    let t1 = e.scratch.row("t1", 0);
+    let t2 = e.scratch.row("t2", 0);
+    step::exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, 512 * 4), 1, s)?;
+    step::exl3_proj(&l.sh_u, &mixed, &xh, &t1, &sh_gu.range(512 * 4, 512 * 4), 1, s)?;
+    exl3_swiglu(e, &sh_act, &sh_gu)?;
+    step::exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, 1, s)?;
+    let sg = e.scratch.row("gate", 0);
+    super::glue::gemv_f16(
+        &e.w.dir,
+        &l.shexp_gate,
+        &mixed,
+        &sg,
+        1,
+        1,
+        k::N_EMBD,
+        &mut e.ring,
+        s,
+    )?;
+    super::glue::gate_mul_f32(&sg, &sh_y, &sh_y, 1, k::N_EMBD, &mut e.ring, s)?;
+    // routed experts through the drafter's own bank
+    let dn = e.scratch.all("moe_dn");
+    super::moe::experts_forward(
+        &mut e.mtp_pager,
+        &e.mtp_sources,
+        &e.w,
+        &e.plan.mtp_bank,
+        0,
+        &e.w.mtp_expert_geom,
+        &ids,
+        &wts,
+        &mixed,
+        &dn,
+        1,
+        k::N_EXPERT_USE,
+        &mut e.ring,
+        &e.gpu.streams.h2d,
+        s,
+        &e.scratch,
+    )?;
+    let y = e.scratch.row("y", 0);
+    k::moe_combine(
+        &dn,
+        &wts,
+        Some(&sh_y),
+        &y,
+        k::N_EMBD,
+        k::N_EXPERT_USE,
+        s,
+    )?;
+    let res_a = e.scratch.all("m_res_a");
+    k::hc_post(&res_a, &y, inj, 1, k::N_EMBD, k::HC_MULT, 0.25, s)
+}
+
+/// `exl3::swiglu_pair` over the node's single row.
+fn exl3_swiglu(e: &Engine, act: &DeviceSlice, gu: &DeviceSlice) -> Result<()> {
+    inkwell_cuda::exl3::swiglu_pair(act, gu, 1, 512, &e.gpu.streams.compute)
+}
+
+/// The node's head: mixer, `lm_head` prefix, argmax.
+#[expect(
+    clippy::many_single_char_names,
+    reason = "e/m/s/g/v are the engine, node, stream, head mixer and logits"
+)]
+fn head_one(e: &mut Engine) -> Result<u32> {
+    let m = &e.w.mtp;
+    let res_a = e.scratch.all("m_res_a");
+    let xn = e.scratch.row("m_xn", 0);
+    let li = e.scratch.row("head_li", 0);
+    let gate = e.scratch.row("m_gate", 0);
+    let hidden = e.scratch.row("hidden", 0);
+    let xh = e.scratch.row("xh", 0);
+    let t_head = e.scratch.row("t_head", 0);
+    let logits = e.scratch.row("logits", 0);
+    let argmax_p = e.scratch.row("argmax", 0);
+    let s = &e.gpu.streams.compute;
+    // The compacted prefix head when one was built; its `n` is the draft
+    // vocab, so the argmax width follows it.
+    let dh = e.plan.draft_head;
+    let dv = dh.as_ref().map_or_else(
+        || draft_vocab_rows(e.w.config.vocab as usize),
+        |h| h.n,
+    );
+    k::grouped_norm(
+        &res_a,
+        &m.head_norm.w,
+        &xn,
+        k::HC_MULT,
+        k::HC_MULT,
+        k::N_EMBD,
+        e.w.config.rms_eps,
+        k::NormReduce::Serial,
+        s,
+    )?;
+    super::glue::gemv_f16(
+        &e.w.dir,
+        &m.head_down,
+        &xn,
+        &li,
+        1,
+        k::HC_RANK,
+        8192,
+        &mut e.ring,
+        s,
+    )?;
+    k::hc_pre_act(&li, 1, k::HC_RANK, k::HC_RANK, 0.25, s)?;
+    super::glue::gemv_f16(
+        &e.w.dir,
+        &m.head_up,
+        &li,
+        &gate,
+        1,
+        k::HC_MULT * k::N_EMBD,
+        k::HC_RANK,
+        &mut e.ring,
+        s,
+    )?;
+    k::hc_pre(&xn, &gate, &hidden, 1, k::N_EMBD, k::HC_MULT, 0.25, s)?;
+    let g = &e.w.global;
+    let logits_dv = logits.range(0, dv * 4);
+    match &dh {
+        // The compacted prefix: only `dv` output rows exist to compute.
+        Some(h) => step::exl3_proj(h, &hidden, &xh, &t_head, &logits_dv, 1, s)?,
+        None => step::exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits_dv, 1, s)?,
+    }
+    super::glue::argmax_rows(&logits_dv, &argmax_p, dv, 1, &mut e.ring, s)?;
+    e.ring.reset();
+    let v = e.copy_to_host(&argmax_p, 4)?;
+    let bits = v[0].to_bits();
+    Ok(u32::from_le_bytes(bits.to_le_bytes()))
+}
+
+/// One draft node: the entry, the attention half (its own ring append), the
+/// `MoE` half and the head; returns the proposed token.
+///
+/// # Errors
+/// Any kernel failure.
+pub fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<u32> {
+    // ring bookkeeping: the node appends at `base + len`
+    if e.sess.mtp_len == 0 {
+        e.sess.mtp_base = pos;
+    }
+    if e.sess.mtp_len == MTP_KV_POS {
+        e.sess.mtp_head = (e.sess.mtp_head + 1) % MTP_KV_POS;
+        e.sess.mtp_len -= 1;
+        e.sess.mtp_base += 1;
+    }
+    let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
+    upload_emb(e, token)?;
+    entry(e)?;
+    let inj = hc_mix_one(e, 0, &e.scratch.all("m_res_a"))?;
+    attn_prefix(e, pos, slot)?;
+    attend(e, &inj)?;
+    // hc_post wrote the attention half in place, so the FFN half mixes the
+    // same plane.
+    let inj2 = hc_mix_one(e, 1, &e.scratch.all("m_res_a"))?;
+    moe_half(e, &inj2)?;
+    let out = head_one(e)?;
+    e.sess.mtp_len += 1;
+    Ok(out)
+}
+
+/// `k` proposals ahead of `pos`, one node pass each. Link 0 conditions on
+/// the trunk's residual; every later link on the previous node's own output.
+///
+/// # Errors
+/// Any kernel failure.
+pub fn draft_chain(e: &mut Engine, token: u32, pos: usize, k: usize, out: &mut Vec<u32>) -> Result<()> {
+    out.clear();
+    let mut tok = token;
+    for j in 0..k {
+        let d = draft_next(e, tok, pos + j)?;
+        out.push(d);
+        if j + 1 == k {
+            break;
+        }
+        let res_a = e.scratch.all("m_res_a");
+        set_res_in(e, &res_a)?;
+        tok = d;
+    }
+    Ok(())
+}
+
+/// Append the KV cell for `token` at `pos` without proposing: the node's
+/// prefix only (entry, attention mixer, q/k/v, prep, append).
+///
+/// # Errors
+/// Any kernel failure.
+pub fn push_cell(e: &mut Engine, token: u32, pos: usize) -> Result<()> {
+    if e.sess.mtp_len == 0 {
+        e.sess.mtp_base = pos;
+    }
+    if e.sess.mtp_len == MTP_KV_POS {
+        e.sess.mtp_head = (e.sess.mtp_head + 1) % MTP_KV_POS;
+        e.sess.mtp_len -= 1;
+        e.sess.mtp_base += 1;
+    }
+    let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
+    upload_emb(e, token)?;
+    entry(e)?;
+    let inj = hc_mix_one(e, 0, &e.scratch.all("m_res_a"))?;
+    attn_prefix(e, pos, slot)?;
+    let _ = inj;
+    e.sess.mtp_len += 1;
+    Ok(())
+}
+
+/// Drop every KV entry at or after `pos`; a rejected speculation reuses
+/// those positions.
+pub fn rollback(e: &mut Engine, pos: usize) {
+    if pos <= e.sess.mtp_base {
+        e.sess.mtp_head = 0;
+        e.sess.mtp_len = 0;
+        e.sess.mtp_base = 0;
+        return;
+    }
+    if pos < e.sess.mtp_base + e.sess.mtp_len {
+        e.sess.mtp_len = pos - e.sess.mtp_base;
+    }
+}
+
+/// Empty the drafter's window.
+pub fn reset(e: &mut Engine) {
+    e.sess.mtp_head = 0;
+    e.sess.mtp_len = 0;
+    e.sess.mtp_base = 0;
+}
+
+// ---------------------------------------------------------------------------
+// The verify group.
+// ---------------------------------------------------------------------------
+
+/// Fold `n_slots` withheld `DeltaNet` updates into every recurrent layer's
+/// state, ascending (the accepted prefix's rows, slot `r - 1` = row `r`).
+///
+/// # Errors
+/// Any kernel failure.
+pub fn fold(e: &mut Engine, n_slots: usize) -> Result<()> {
+    let s = &e.gpu.streams.compute;
+    for st in e.plan.rec.iter_mut().flatten() {
+        for slot in 0..n_slots {
+            k::deltanet_fold(
+                &st.state,
+                &st.pending.range(
+                    slot * k::DELTANET_PENDING * 4,
+                    k::DELTANET_PENDING * 4,
+                ),
+                k::SSM_N_K_HEAD,
+                k::SSM_N_V_HEAD,
+                s,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Give back everything rows `a + 1..` of the last verify batch wrote,
+/// leaving the engine where row `a` left it.
+fn undo(e: &mut Engine, a: usize, marks: &RowMarks) {
+    let s = &e.gpu.streams.compute;
+    let conv_f = (k::SSM_CONV_K - 1) * k::SSM_CONV_CHANNELS;
+    let mut ai = 0usize;
+    for (il, layer) in e.plan.attn.iter_mut().enumerate() {
+        let Some(st) = layer.as_mut() else { continue };
+        let _ = il;
+        if let Some(m) = marks.rows.get(a).and_then(|r| r.get(ai)) {
+            st.restore(*m);
+        }
+        ai += 1;
+    }
+    for st in e.plan.rec.iter_mut().flatten() {
+        if let Some(snap) = st.snaps.get(a) {
+            let _ = k::conv_copy(&st.conv, snap, conv_f, s);
+        }
+    }
+    if let Some(dev) = e.plan.ple.as_mut() {
+        if let Some(snap) = e.plan.ple_snaps.get(a) {
+            let _ = k::conv_copy(&dev.hist[0], snap, 9 * 8192, s);
+            dev.live = 0;
+        }
+    }
+}
+
+/// One verify group at the session's next position: draft, verify in one
+/// batched pass, accept the longest verified prefix, restore and fold.
+///
+/// # Errors
+/// Any kernel failure.
+pub fn group(e: &mut Engine, t0: u32) -> Result<GroupOut> {
+    let kd = e.drafts;
+    let pos = e.sess.tokens.len();
+    let mut drafts: Vec<u32> = Vec::with_capacity(kd);
+    if kd > 0 {
+        draft_chain(e, t0, pos, kd, &mut drafts)?;
+    }
+    let mut rows_tokens = vec![t0];
+    rows_tokens.extend_from_slice(&drafts);
+    let rows = rows_tokens.len();
+    let mut marks = RowMarks::new(rows);
+    step_forward_marked(e, &rows_tokens, pos, &mut marks)?;
+    // verdicts: the trunk's own argmax per row
+    let mut verdict: Vec<u32> = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let v = e.copy_to_host(&e.scratch.row("argmax", r), 4)?;
+        verdict.push(u32::from_le_bytes(v[0].to_bits().to_le_bytes()));
+    }
+    let mut hits = 0usize;
+    while hits < kd && verdict[hits] == drafts[hits] {
+        hits += 1;
+    }
+    let a = if e.force_reject { 0 } else { hits };
+    if a + 1 < rows {
+        undo(e, a, &marks);
+    }
+    fold(e, a)?;
+    e.sess.tokens.extend_from_slice(&rows_tokens[..=a]);
+    // the drafter's window: keep the anchor's cell, re-append the accepted
+    // drafts from the trunk's own residuals
+    rollback(e, pos + 1);
+    for (j, d) in drafts[..a].iter().enumerate() {
+        let res = e.scratch.row("res", j);
+        set_res_in(e, &res)?;
+        push_cell(e, *d, pos + 1 + j)?;
+    }
+    let res = e.scratch.row("res", a);
+    set_res_in(e, &res)?;
+    let mut emitted = vec![t0];
+    emitted.extend_from_slice(&drafts[..a]);
+    Ok(GroupOut {
+        emitted,
+        next: verdict[a],
+    })
+}
+
+/// The verify batch's pass (layers + head) with row marks collected.
+fn step_forward_marked(
+    e: &mut Engine,
+    tokens: &[u32],
+    pos0: usize,
+    marks: &mut RowMarks,
+) -> Result<()> {
+    e.pass_marked(tokens, pos0, marks, true)
+}
