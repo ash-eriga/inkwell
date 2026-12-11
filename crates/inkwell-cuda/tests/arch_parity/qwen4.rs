@@ -29,9 +29,8 @@
     clippy::too_many_lines
 )]
 
-mod common;
 
-use common::{assert_parity, cosine_sqnr, with_ctx, Ctx};
+use crate::common::{assert_parity, cosine_sqnr, with_ctx, Ctx};
 use inkwell_cuda::qwen4::{
     self as q, CellList, DeltaRows, NormGate, NormReduce, QkPitches, RouterGate,
 };

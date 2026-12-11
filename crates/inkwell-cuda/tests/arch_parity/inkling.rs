@@ -5,9 +5,8 @@
 
 #![allow(dead_code)]
 
-mod common;
 
-use common::{assert_parity, cosine_sqnr, Ctx};
+use crate::common::{assert_parity, cosine_sqnr, Ctx};
 use inkwell_cuda::inkling::{self, AttnStrides, InkKvSlot, KvFormat, KvRing, HEAD_DIM};
 use inkwell_cuda::refops;
 use inkwell_cuda::{refops::f64_to_f16, DeviceSlice};
@@ -137,7 +136,7 @@ fn alloc_partials(c: &mut Ctx, geo: Geo, n_kv: usize, chunk_len: usize) -> Devic
 /// Run one decode case through the single-block exact kernel and compare
 /// against the f64 reference over the same fp16 rows.
 fn check_exact(geo: Geo, n_kv: usize, sink: f32, window: Option<usize>, seed: u64) {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         let (q, k, v, bias) = attn_inputs(geo, n_kv, seed);
         let mut mask = vec![0f32; n_kv + 1];
         if let Some(win) = window {
@@ -202,7 +201,7 @@ fn check_split(
     seed: u64,
     len_src: Len,
 ) {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         // With a device-supplied length the launch is sized for a *capacity*
         // larger than the live length, and rows past the live length hold
         // different data: reading any of them would break parity.
@@ -329,7 +328,7 @@ fn attn_decode_split_matches_refops() {
 
 #[test]
 fn attn_decode_exact_rejects_oversized_window() {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         // The single-block path stages the whole window in shared memory; a
         // longer one is a caller error, not a silently truncated result.
         let geo = REAL;
@@ -354,7 +353,7 @@ fn attn_decode_exact_rejects_oversized_window() {
 
 #[test]
 fn attn_decode_split_matches_path_choice() {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         // `attn_decode` must pick the exact kernel below the shared-memory
         // limit and the split kernel above it, both matching the reference.
         let geo = REAL;
@@ -416,7 +415,7 @@ fn attn_decode_dyn_length_matches_static() {
 
 #[test]
 fn attn_decode_extreme_inputs_match_refops() {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         let geo = TAIL;
         let n_kv = 37;
         let mut q = refops::lcg_f32(71, geo.nh * HEAD_DIM);
@@ -486,7 +485,7 @@ fn attn_decode_extreme_inputs_match_refops() {
 /// Run one prefill case. `kv_cap` rows of fp16 K/V are filled with the tokens
 /// the window will read; row `p % swa_win` holds position `p` when windowed.
 fn check_prefill(geo: Geo, count: usize, pos0: usize, kv_cap: usize, swa_win: usize, seed: u64) {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         let q = refops::lcg_f32(seed, count * geo.nh * HEAD_DIM);
         let k16 = halves(&refops::lcg_f32(seed + 1, geo.hkv * kv_cap * HEAD_DIM));
         let v16 = halves(&refops::lcg_f32(seed + 2, geo.hkv * kv_cap * HEAD_DIM));
@@ -548,7 +547,7 @@ fn flash_prefill_matches_refops() {
 /// Append `total` tokens into a `cap`-row ring through both write paths and
 /// check every row against the token the ring mapping says survived.
 fn check_append(fmt: KvFormat, cap: usize, total: usize, ring: KvRing, batch: usize) {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         let hkv = REAL.hkv;
         let row_elems = hkv * HEAD_DIM;
         // Inputs are pre-rounded to f16-exact values so the store is exact and
@@ -653,7 +652,7 @@ fn kv_write_batch_compact_maps_rows() {
 
 #[test]
 fn kv_quant_e4m3_matches_reference_bits() {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         let mut x = refops::lcg_f32(101, 4096);
         x[0] = 448.0;
         x[1] = -448.0;
@@ -686,7 +685,7 @@ fn kv_quant_e4m3_matches_reference_bits() {
 
 #[test]
 fn softcap_matches_refops() {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         let mut x = refops::lcg_f32(111, 2049);
         x[0] = 0.0;
         x[1] = -0.0;
@@ -712,7 +711,7 @@ fn softcap_matches_refops() {
 
 #[test]
 fn clip_matches_refops() {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         let (rows, width) = (13usize, 320usize);
         let mut x = refops::lcg_f32(121, rows * width);
         for v in x.iter_mut().take(width) {
@@ -745,7 +744,7 @@ fn clip_matches_refops() {
 
 #[test]
 fn clip_l2_matches_refops() {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         for (len, rows) in [(320usize, 7usize), (37, 3)] {
             let mut x = refops::lcg_f32(131, rows * len);
             x[0] = 1e4;
@@ -783,7 +782,7 @@ fn clip_l2_matches_refops() {
 
 #[test]
 fn kv_sconv_matches_refops() {
-    common::with_ctx(|c: &mut Ctx| {
+    crate::common::with_ctx(|c: &mut Ctx| {
         for (nrows, ncols2) in [(37usize, 512usize), (5, 37), (1, 1)] {
             // bf16 weights from f32 inputs (top 16 bits).
             let wf = refops::lcg_f32(141, 2 * nrows * 2 * ncols2);
