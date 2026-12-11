@@ -275,6 +275,8 @@ fn attn_prefix(e: &mut Engine, pos: usize, slot: usize) -> Result<()> {
         k::N_HEAD_KV,
         k::HEAD_DIM,
         1,
+        k::N_HEAD_KV * k::HEAD_DIM,
+        k::N_HEAD_KV * k::HEAD_DIM,
         &mut e.ring,
         s,
     )
@@ -510,7 +512,8 @@ fn head_one(e: &mut Engine) -> Result<u32> {
         Some(h) => step::exl3_proj(h, &hidden, &xh, &t_head, &logits_dv, 1, s)?,
         None => step::exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits_dv, 1, s)?,
     }
-    super::glue::argmax_rows(&logits_dv, &argmax_p, dv, 1, &mut e.ring, s)?;
+    let argmax_val = e.scratch.row("argmax_val", 0);
+    super::glue::argmax_rows(&logits_dv, &argmax_p, &argmax_val, dv, 1, &mut e.ring, s)?;
     e.ring.reset();
     let v = e.copy_to_host(&argmax_p, 4)?;
     let bits = v[0].to_bits();

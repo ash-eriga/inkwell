@@ -249,23 +249,25 @@ impl ExpertGeom {
         reason = "`suh`/`svh` are the checkpoint's own scale-vector names"
     )]
     pub fn build(k_in: usize, ff: usize, rate: Rate) -> Self {
-        let proj = |k: usize, n: usize| {
+        let proj = |k: usize, n: usize, base: usize| {
             let trel_b = (k / 16) * (n / 16) * rate.words() * 4;
-            let suh_off = align256(trel_b);
+            let suh_off = base + align256(trel_b);
             let svh_off = align256(suh_off + k * 2);
             ProjGeom {
                 k,
                 n,
                 rate,
-                trel_off: 0,
+                trel_off: base,
                 suh_off,
                 svh_off,
                 trel_b,
             }
         };
-        let g = proj(k_in, ff);
-        let u = proj(k_in, ff);
-        let d = proj(ff, k_in);
+        // The slot is three sequential projection blocks:
+        // `[gate trel|suh|svh][up ...][down ...]`.
+        let g = proj(k_in, ff, 0);
+        let u = proj(k_in, ff, align256(g.svh_off + ff * 2));
+        let d = proj(ff, k_in, align256(u.svh_off + ff * 2));
         Self {
             gate: g,
             up: u,

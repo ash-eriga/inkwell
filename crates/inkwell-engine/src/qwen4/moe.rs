@@ -135,9 +135,6 @@ pub fn experts_forward(
     }
     let mut slots = Vec::with_capacity(ids_u32.len());
     pager.resolve_into(layer, &ids_u32, &mut slots);
-    if slots.contains(&inkwell_pager::NONE) {
-        eprintln!("DBG none-slot: layer {layer} ids {ids_u32:?} slots {slots:?} n_slots {}", pager.n_slots());
-    }
     let mut fills: Vec<(u32, u32, u32)> = Vec::new();
     pager.drain_fills(&mut fills);
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream).
@@ -315,16 +312,6 @@ fn stage_expert(
         let off = offs[i];
         let end = off + src.len();
         if end > slot_bytes {
-            eprintln!(
-                "DBG overflow: layer {layer} expert {expert} piece {i} off {off} len {} slot {slot_bytes} geom k {} n {} rate {:?} trel_b {} suh {} svh {}",
-                src.len(),
-                geom.gate.k,
-                geom.gate.n,
-                geom.gate.rate,
-                geom.gate.trel_b,
-                geom.gate.suh_off,
-                geom.gate.svh_off
-            );
             return Err(Error::Format(format!(
                 "expert {layer}/{expert} piece {i} overflows its slot"
             )));

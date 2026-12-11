@@ -55,12 +55,14 @@ mod dev {
             n_kvh: i32,
             dh: i32,
             cells: i32,
+            k_stride: i32,
+            v_stride: i32,
             stream: cudaStream_t,
         );
         pub fn inkwell_f32_to_f16(
             dst: *mut c_void,
             src: *const f32,
-            n: i32,
+            n: i64,
             stream: cudaStream_t,
         );
         pub fn inkwell_gate_mul_f32(
@@ -71,9 +73,10 @@ mod dev {
             n: i32,
             stream: cudaStream_t,
         );
-        pub fn inkwell_argmax_rows(
+        pub fn inkwell_argmax_f32(
             logits: *const f32,
-            out: *mut i32,
+            out_id: *mut i32,
+            out_val: *mut f32,
             vocab: i32,
             rows: i32,
             stream: cudaStream_t,
@@ -203,6 +206,8 @@ pub fn kv_pack_f16(
     n_kvh: usize,
     dh: usize,
     cells: usize,
+    k_stride: usize,
+    v_stride: usize,
     ring: &mut PinnedRing,
     stream: &CudaStream,
 ) -> Result<()> {
@@ -223,6 +228,8 @@ pub fn kv_pack_f16(
                 n32(n_kvh),
                 n32(dh),
                 n32(cells),
+                n32(k_stride),
+                n32(v_stride),
                 stream.raw(),
             );
         }
@@ -255,7 +262,7 @@ pub fn f32_to_f16(
         let ctx = "glue_f32_to_f16";
         // SAFETY: live device buffers of n elements / n halfs.
         unsafe {
-            dev::inkwell_f32_to_f16(dst.as_ptr().cast(), src.as_f32(), n32(n), stream.raw());
+            dev::inkwell_f32_to_f16(dst.as_ptr().cast(), src.as_f32(), i64::try_from(n).unwrap_or(i64::MAX), stream.raw());
         }
         check(ctx, last_error())
     }
@@ -306,12 +313,14 @@ pub fn gate_mul_f32(
 }
 
 /// Per-row argmax over `rows` rows of `vocab` logits, first index on ties.
+/// The row ids land in `out_id` (u32 each), the values in `out_val`.
 ///
 /// # Errors
 /// [`Error::Cuda`] on launch failure.
 pub fn argmax_rows(
     logits: &DeviceSlice,
-    out: &DeviceSlice,
+    out_id: &DeviceSlice,
+    out_val: &DeviceSlice,
     vocab: usize,
     rows: usize,
     ring: &mut PinnedRing,
@@ -327,9 +336,10 @@ pub fn argmax_rows(
         let ctx = "glue_argmax_rows";
         // SAFETY: live device buffers of rows * vocab logits and rows ids.
         unsafe {
-            dev::inkwell_argmax_rows(
+            dev::inkwell_argmax_f32(
                 logits.as_f32(),
-                out.as_ptr().cast(),
+                out_id.as_ptr().cast(),
+                out_val.as_f32(),
                 n32(vocab),
                 n32(rows),
                 stream.raw(),
@@ -339,7 +349,7 @@ pub fn argmax_rows(
     }
     #[cfg(feature = "host-glue")]
     {
-        host_argmax(logits, out, vocab, rows, ring, stream)
+        host_argmax(logits, out_id, vocab, rows, ring, stream)
     }
 }
 

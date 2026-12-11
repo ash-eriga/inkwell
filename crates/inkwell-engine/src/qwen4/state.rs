@@ -142,6 +142,7 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("hidden", rows * k::N_EMBD, f),
         ("logits", rows * vocab, f),
         ("argmax", rows, 4),
+        ("argmax_val", rows, 4),
         // Engram (PLE)
         ("ple_emb", rows * k::N_EMBD, f),
         ("ple_key", rows * k::HC_MULT * k::N_EMBD, f),

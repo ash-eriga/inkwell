@@ -18,6 +18,10 @@ fn arg(name: &str) -> Option<String> {
         .cloned()
 }
 
+fn flag(name: &str) -> bool {
+    std::env::args().any(|a| a == name)
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
@@ -44,7 +48,7 @@ fn run() -> Result<()> {
     if let Some(dv) = arg("--draft-vocab") {
         std::env::set_var("INKWELL_DRAFT_VOCAB", dv);
     }
-    if arg("--force-reject").is_some() {
+    if flag("--force-reject") {
         std::env::set_var("INKWELL_FORCE_REJECT", "1");
     }
     if m > 1 {
@@ -58,7 +62,7 @@ fn run() -> Result<()> {
     let mut engine = inkwell_engine::qwen4::Engine::new(&ModelConfig::Qwen4(cfg))?;
     eprintln!("engine up in {:.2?}", t0.elapsed());
 
-    if arg("--probe").is_some() {
+    if flag("--probe") {
         let t1 = std::time::Instant::now();
         engine.prefill(&ids)?;
         eprintln!("prefill {} in {:.2?}", ids.len(), t1.elapsed());

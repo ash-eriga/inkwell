@@ -188,20 +188,20 @@ impl Engine {
         )?;
         let cap = ctx_capacity();
         let mut plan = build_plan(&w, &mut perm, &mut ring, &gpu, cap)?;
-        // The expert banks take what the budget left.
-        let pool = perm.free().min(1960 * 1024 * 1024);
-        plan.slot_bytes = w.pager_layout().slot_bytes();
-        plan.bank = perm.alloc(pool)?;
         let sources = ExpertSources::build(&w.dir, w.config.n_layer, w.config.n_expert as usize)?;
         let mtp_sources = ExpertSources::build_mtp(&w.dir, w.config.n_expert as usize)?;
         let mtp_geom = w.mtp_expert_geom.clone();
         // All MTP experts resident: the drafter's node routes 8 of 256 per
         // call, and a single-layer pager cannot evict (every slot protects
-        // layer 0), so the bank holds the whole node's expert set.
+        // layer 0), so the bank holds the whole node's expert set. It is
+        // placed first; the trunk bank takes what remains.
         let mtp_pool = mtp_geom.total * w.config.n_expert as usize;
         plan.mtp_slot_bytes = mtp_geom.total;
         plan.mtp_bank = perm.alloc(mtp_pool)?;
         plan.mtp_kv = perm.alloc(MTP_KV_POS * MTP_CELL)?;
+        let pool = perm.free().min(1960 * 1024 * 1024);
+        plan.slot_bytes = w.pager_layout().slot_bytes();
+        plan.bank = perm.alloc(pool)?;
         let pager = Pager::new(
             w.pager_layout(),
             w.config.n_layer as usize,
@@ -223,6 +223,7 @@ impl Engine {
             let ids: Vec<u32> = (0..n_exp).map(|i| i as u32).collect();
             let mut slots = Vec::with_capacity(n_exp);
             mtp_pager.resolve_into(0, &ids, &mut slots);
+            let mut pending = 0usize;
             for (&e, &slot) in ids.iter().zip(&slots) {
                 moe::stage_expert_pub(
                     &w,
@@ -236,6 +237,12 @@ impl Engine {
                     &mut ring,
                     &gpu.streams.h2d,
                 )?;
+                pending += mtp_geom.total;
+                if pending >= 160 * 1024 * 1024 {
+                    gpu.streams.h2d.synchronize()?;
+                    ring.reset();
+                    pending = 0;
+                }
             }
             mtp_pager.drain_fills(&mut Vec::new());
             gpu.streams.h2d.synchronize()?;
