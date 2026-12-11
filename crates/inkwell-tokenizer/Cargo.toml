@@ -8,6 +8,8 @@ description = "Inkwell V0.2 tokenizer: HF tokenizer.json + GGUF tables, hand-rol
 inkwell-core = { workspace = true }
 thiserror = { workspace = true }
 rustc-hash = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [lints]
 workspace = true
