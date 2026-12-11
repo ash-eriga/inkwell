@@ -448,3 +448,7 @@ pub fn expert_wsum_ref(
         })
         .collect()
 }
+
+// Submodule refops for the P2/P3 ported kernel groups (Inkling / Qwen4).
+pub mod inkling;
+pub mod qwen4;

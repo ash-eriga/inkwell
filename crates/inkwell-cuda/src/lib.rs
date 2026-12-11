@@ -4,7 +4,9 @@
 pub mod arena;
 pub mod exl3;
 pub mod graph;
+pub mod inkling;
 pub mod kernels;
+pub mod qwen4;
 pub mod refops;
 pub mod stream;
 pub mod sys;
