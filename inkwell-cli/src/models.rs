@@ -1,0 +1,290 @@
+//! Local model discovery: which EXL3 checkpoints sit in `models_dir`, and which
+//! family each one is. Nothing here downloads anything (DESIGN §1.1).
+
+use std::path::{Path, PathBuf};
+
+use inkwell_core::ModelKind;
+
+use crate::backend::EngineError;
+
+/// Directory searched for local checkpoints: `INKWELL_MODELS_DIR`, else
+/// `~/models`.
+#[must_use]
+pub fn models_dir() -> PathBuf {
+    std::env::var_os("INKWELL_MODELS_DIR").map_or_else(|| home_dir().join("models"), PathBuf::from)
+}
+
+/// The user's home directory, or `.` when `$HOME` is unset.
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
+}
+
+/// One checkpoint the CLI can load.
+#[derive(Debug, Clone)]
+pub struct ModelChoice {
+    /// Checkpoint directory.
+    pub path: PathBuf,
+    /// Checkpoint family.
+    pub kind: ModelKind,
+    /// Human-readable name, including any Qwen4 budget variant.
+    pub label: String,
+    /// Total size of the checkpoint files, in GiB.
+    pub size_gib: f32,
+}
+
+/// `true` when `name` mentions `needle` case-insensitively.
+fn has_name(name: &str, needle: &str) -> bool {
+    name.to_lowercase().contains(needle)
+}
+
+/// Directory name used for family detection, lowercased.
+fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or_default()
+        .to_lowercase()
+}
+
+/// `true` when `dir` holds at least one file with `extension`.
+fn has_file_with_extension(dir: &Path, extension: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .path()
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
+    })
+}
+
+/// Total size of a checkpoint directory's files, in GiB.
+fn size_gib(dir: &Path) -> f32 {
+    let total: u64 = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| entry.metadata().ok())
+                .filter(std::fs::Metadata::is_file)
+                .map(|meta| meta.len())
+                .sum()
+        })
+        .unwrap_or(0);
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "checkpoint sizes are far below 2^53 bytes"
+    )]
+    let bytes = total as f64;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a two-decimal GiB figure fits an f32 comfortably"
+    )]
+    let gib = (bytes / 1024.0 / 1024.0 / 1024.0) as f32;
+    gib
+}
+
+/// Qwen4 budget variant named by the directory, when it names one.
+fn qwen4_variant(name: &str) -> Option<&'static str> {
+    for (marker, variant) in [("12gb", "v2-12GB"), ("16gb", "v2-16GB"), ("24gb", "v2-24GB")] {
+        if name.contains(marker) {
+            return Some(variant);
+        }
+    }
+    None
+}
+
+/// Read `path` as a checkpoint directory and report its family and label.
+///
+/// # Errors
+///
+/// [`EngineError::Unsupported`] when the directory holds no EXL3 checkpoint, or
+/// when its name names neither family.
+pub fn detect_model(path: &Path) -> Result<(ModelKind, String), EngineError> {
+    if !path.is_dir() {
+        return Err(EngineError::Unsupported(format!(
+            "{} is not a checkpoint directory; pass one of the model directories listed by `inkwell models`",
+            path.display()
+        )));
+    }
+    if !path.join("index.json").is_file() && !has_file_with_extension(path, "safetensors") {
+        return Err(EngineError::Unsupported(format!(
+            "{} holds no EXL3 checkpoint: expected an index.json or *.safetensors file",
+            path.display()
+        )));
+    }
+    let name = dir_name(path);
+    if has_name(&name, "inkling") {
+        return Ok((ModelKind::Inkling2Mini, "Inkling-2-Mini".to_owned()));
+    }
+    if has_name(&name, "qwen4") || has_name(&name, "qwen") {
+        let label = match qwen4_variant(&name) {
+            Some(variant) => format!("Qwen4-35B-A3B ({variant})"),
+            None => "Qwen4-35B-A3B".to_owned(),
+        };
+        return Ok((ModelKind::Qwen4_35BA3B, label));
+    }
+    Err(EngineError::Unsupported(format!(
+        "cannot tell which family {} belongs to: name the directory with 'inkling' or 'qwen4' (the label also reads a '12gb'/'16gb'/'24gb' Qwen4 budget variant)",
+        path.display()
+    )))
+}
+
+/// Every checkpoint under [`models_dir`], classified; unreadable entries are
+/// skipped rather than failing the listing.
+#[must_use]
+pub fn discover_local() -> Vec<ModelChoice> {
+    let dir = models_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<ModelChoice> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter_map(|path| {
+            let (kind, label) = detect_model(&path).ok()?;
+            Some(ModelChoice {
+                size_gib: size_gib(&path),
+                path,
+                kind,
+                label,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.path.cmp(&b.path)));
+    found
+}
+
+/// Print the local catalog as an aligned table.
+pub fn print_catalog() {
+    let models = discover_local();
+    if models.is_empty() {
+        println!(
+            "no local models in {} (set INKWELL_MODELS_DIR to point elsewhere)",
+            models_dir().display()
+        );
+        return;
+    }
+    println!("{:<26} {:<16} {:>9}  PATH", "MODEL", "KIND", "SIZE");
+    for model in &models {
+        println!(
+            "{:<26} {:<16} {:>6.1} GiB  {}",
+            model.label,
+            format!("{:?}", model.kind),
+            model.size_gib,
+            model.path.display()
+        );
+    }
+}
+
+/// Pick the model an explicit flag named, or the single local one.
+///
+/// # Errors
+///
+/// [`EngineError::Unsupported`] when the explicit path is not a checkpoint, or
+/// when the local catalog holds no model or more than one (the table is printed
+/// first so the user can pick).
+pub fn select_or_detect(explicit: Option<String>) -> Result<ModelChoice, EngineError> {
+    if let Some(path) = explicit {
+        let path = PathBuf::from(path);
+        let (kind, label) = detect_model(&path)?;
+        return Ok(ModelChoice {
+            size_gib: size_gib(&path),
+            path,
+            kind,
+            label,
+        });
+    }
+    let models = discover_local();
+    match models.len() {
+        1 => Ok(models.into_iter().next().unwrap_or_else(|| unreachable!("len is 1"))),
+        0 => Err(EngineError::Unsupported(format!(
+            "no local models in {}; pass --model <dir> or set INKWELL_MODELS_DIR",
+            models_dir().display()
+        ))),
+        _ => {
+            print_catalog();
+            Err(EngineError::Unsupported(
+                "several local models: pass --model <dir> to pick one".to_owned(),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    /// A throwaway checkpoint directory named `name` with an `index.json`.
+    fn checkpoint(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("inkwell-models-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp model dir");
+        fs::write(dir.join("index.json"), b"{}").expect("write index.json");
+        dir
+    }
+
+    #[test]
+    fn detects_both_families_and_qwen_budgets_from_the_directory_name() {
+        let inkling = checkpoint("inkling2-mini-exl3");
+        let (kind, label) = detect_model(&inkling).expect("inkling");
+        assert_eq!(kind, ModelKind::Inkling2Mini);
+        assert_eq!(label, "Inkling-2-Mini");
+
+        let qwen = checkpoint("qwen4-35b-a3b-exl3-v2-16GB");
+        let (kind, label) = detect_model(&qwen).expect("qwen4");
+        assert_eq!(kind, ModelKind::Qwen4_35BA3B);
+        assert_eq!(label, "Qwen4-35B-A3B (v2-16GB)");
+
+        let plain = checkpoint("qwen4-35b-a3b-exl3");
+        assert_eq!(
+            detect_model(&plain).expect("qwen4").1,
+            "Qwen4-35B-A3B"
+        );
+    }
+
+    #[test]
+    fn rejects_a_directory_without_a_checkpoint_or_a_known_family() {
+        let empty = std::env::temp_dir().join(format!("inkwell-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&empty);
+        fs::create_dir_all(&empty).expect("temp dir");
+        let err = detect_model(&empty).expect_err("no checkpoint files");
+        assert!(err.to_string().contains("no EXL3 checkpoint"), "{err}");
+
+        fs::write(empty.join("w.safetensors"), b"x").expect("write weights");
+        let err = detect_model(&empty).expect_err("unnamed family");
+        assert!(err.to_string().contains("cannot tell which family"), "{err}");
+
+        let missing = std::env::temp_dir().join("inkwell-does-not-exist-at-all");
+        assert!(detect_model(&missing).is_err());
+    }
+
+    #[test]
+    fn discover_and_select_follow_inkwell_models_dir() {
+        let root = std::env::temp_dir().join(format!("inkwell-catalog-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("inkling2-mini")).expect("model dir");
+        fs::write(root.join("inkling2-mini").join("w.safetensors"), vec![0u8; 4096])
+            .expect("weights");
+        std::env::set_var("INKWELL_MODELS_DIR", &root);
+
+        let found = discover_local();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].kind, ModelKind::Inkling2Mini);
+        assert!(found[0].size_gib > 0.0);
+
+        let chosen = select_or_detect(None).expect("single model is chosen");
+        assert_eq!(chosen.path, root.join("inkling2-mini"));
+        let explicit = select_or_detect(Some(chosen.path.display().to_string())).expect("explicit");
+        assert_eq!(explicit.kind, ModelKind::Inkling2Mini);
+
+        std::env::set_var("INKWELL_MODELS_DIR", root.join("absent"));
+        assert!(discover_local().is_empty());
+        let err = select_or_detect(None).expect_err("empty catalog");
+        assert!(err.to_string().contains("no local models"), "{err}");
+
+        std::env::remove_var("INKWELL_MODELS_DIR");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
