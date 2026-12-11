@@ -2,6 +2,7 @@
 //! events, graphs, and the f64 refop parity harness.
 
 pub mod arena;
+pub mod exl3;
 pub mod graph;
 pub mod kernels;
 pub mod refops;

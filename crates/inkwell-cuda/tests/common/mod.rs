@@ -32,6 +32,29 @@ impl Ctx {
         self.ring.reset();
     }
 
+    /// Upload raw bytes (trellis words, fp16 scales, i32 tables) and return
+    /// the device slice.
+    ///
+    /// # Panics
+    /// Allocation or copy failure: the test cannot continue meaningfully.
+    pub fn upload_bytes(&mut self, data: &[u8]) -> DeviceSlice {
+        let d = self.arena.alloc(data.len().max(1)).expect("arena alloc");
+        if data.is_empty() {
+            return d;
+        }
+        let mut pin = self.ring.alloc(data.len()).expect("pinned alloc");
+        pin.as_mut_slice()[..data.len()].copy_from_slice(data);
+        inkwell_cuda::sys::memcpy_async(
+            d.as_ptr().cast(),
+            pin.ptr().cast(),
+            data.len(),
+            inkwell_cuda::sys::MEMCPY_H2D,
+            self.gpu.streams.compute.raw(),
+        )
+        .expect("h2d");
+        d
+    }
+
     /// Upload f32s and return the device slice.
     ///
     /// Copies go through the pinned ring with a stream-ordered

@@ -1,0 +1,911 @@
+//! Launch table for the `exl3/` kernel group: one static `extern "C"` symbol
+//! per kernel, wrapped in typed launchers. No dynamic symbol lookup on the hot
+//! path (DESIGN §5).
+//!
+//! EXL3 geometry: weights are `tk * tn` tiles of 16x16, each tile
+//! `words_of(ka, halfk)` u32 words; `k = tk * 16`, `n = tn * 16`. Rates are
+//! `K = ka + (halfk ? 0.5 : 0.0)` with ka in 1..=6 (K = 6 is Qwen4 `lm_head`).
+
+use inkwell_core::{Error, Result};
+
+use crate::arena::DeviceSlice;
+use crate::stream::CudaStream;
+
+unsafe extern "C" {
+    fn inkwell_exl3_gemv_m1(
+        trel: *const u32,
+        xh: *const f32,
+        t: *mut f32,
+        tk: i32,
+        tn: i32,
+        ka: i32,
+        halfk: i32,
+        nky: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_gemv_mb(
+        trel: *const u32,
+        xh: *const f32,
+        t: *mut f32,
+        nm: i32,
+        tk: i32,
+        tn: i32,
+        ka: i32,
+        halfk: i32,
+        nky: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_had_in_b(
+        x: *const f32,
+        suh: *const u16,
+        xh: *mut f32,
+        k: i32,
+        m: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_had_in_gated(
+        a: *const f32,
+        gate: *const f32,
+        suh: *const u16,
+        xh: *mut f32,
+        k: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_had_out_b(
+        t: *const f32,
+        svh: *const u16,
+        y: *mut f32,
+        n: i32,
+        nky: i32,
+        tstride: i32,
+        m: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_moe_stage(
+        descs_g: *const u64,
+        descs_u: *const u64,
+        descs_d: *const u64,
+        ids: *const i32,
+        staging: *mut u8,
+        sdescs_g: *mut u64,
+        sdescs_u: *mut u64,
+        sdescs_d: *mut u64,
+        trel_tiles: i64,
+        suh_b_gu: i32,
+        svh_b_gu: i32,
+        suh_b_d: i32,
+        svh_b_d: i32,
+        stage_proj: i64,
+        nslots: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_cache_resolve(
+        ids: *const i32,
+        tag: *mut i32,
+        map: *mut i32,
+        miss: *mut i32,
+        cnt: *mut i32,
+        nslots: i32,
+        k: i32,
+        ptag: *const i32,
+        pready: *const i32,
+        pf_hit: *mut i32,
+        pnexp: *const i32,
+        key_base: i32,
+        force_direct: i32,
+        hm: *mut i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_kslot_resolve(
+        ids: *const i32,
+        soff: *mut u64,
+        tag: *mut i32,
+        map: *mut i32,
+        miss: *mut i32,
+        cnt: *mut i32,
+        nslots: i32,
+        kmax: i32,
+        gexp: *const i32,
+        fl: *mut i32,
+        ptag: *const i32,
+        pready: *const i32,
+        pf_hit: *mut i32,
+        pnexp: *const i32,
+        key_base: i32,
+        force_direct: i32,
+        hm: *mut i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_moe_ccopy(
+        descs_g: *const u64,
+        descs_u: *const u64,
+        descs_d: *const u64,
+        ids: *const i32,
+        cache: *mut u8,
+        map: *const i32,
+        miss: *const i32,
+        bank: *mut u8,
+        slot_proj: i64,
+        sdescs_g: *mut u64,
+        sdescs_u: *mut u64,
+        sdescs_d: *mut u64,
+        mode: i32,
+        pnexp: *const i32,
+        soff: *const u64,
+        trel_tiles: i64,
+        suh_b_gu: i32,
+        svh_b_gu: i32,
+        suh_b_d: i32,
+        svh_b_d: i32,
+        blocks: i32,
+        nparts: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_situ_pair(
+        gu: *const f32,
+        sgu: *const f32,
+        hid: *mut f32,
+        situ_beta: f32,
+        situ_lin_beta: f32,
+        ncols: i64,
+        nslots: i64,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_swiglu_pair(
+        y: *mut f32,
+        gu: *const f32,
+        nslots: i64,
+        ncols: i64,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_expert_wsum(
+        dn: *const f32,
+        w: *const f32,
+        sd: *const f32,
+        out: *mut f32,
+        ncols: i64,
+        nslots: i64,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_had_in_pf(
+        x: *const f32,
+        suh: *const u16,
+        xh: *mut f32,
+        m: i32,
+        k: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_had_out_pf(
+        t: *const f32,
+        svh: *const u16,
+        y: *mut f32,
+        m: i32,
+        n: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_exl3_gemm_pf(
+        trel: *const u32,
+        xh: *const f32,
+        t: *mut f32,
+        m: i32,
+        tk: i32,
+        tn: i32,
+        ka: i32,
+        halfk: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+}
+
+/// Trellis rate: `K = ka + 0.5 * halfk` bits per weight, ka in 1..=6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    /// integer bits per weight (1..=6)
+    pub ka: u8,
+    /// half-bit tail (K = ka + 0.5)
+    pub halfk: bool,
+}
+
+impl Rate {
+    /// Ring words per 16x16 trellis tile.
+    #[must_use]
+    pub fn words(self) -> usize {
+        let base = 256 * self.ka as usize;
+        let bits = if self.halfk { base + 128 } else { base };
+        bits / 32
+    }
+
+    /// `k`/`n` elements: 16 per tile row/column.
+    #[must_use]
+    pub fn valid(self) -> bool {
+        (1..=6).contains(&self.ka)
+            && (!self.halfk || self.ka <= 5)
+            && self.words().is_multiple_of(4)
+    }
+}
+
+fn dim(context: &'static str, name: &str, v: usize) -> Result<i32> {
+    i32::try_from(v).map_err(|_| Error::Invalid(format!("{context}: {name} {v} exceeds i32 launch limits")))
+}
+
+fn launch_failed(context: &'static str) -> Error {
+    let code = unsafe { cuda_peek_last_error() };
+    Error::Cuda {
+        code,
+        context,
+        message: crate::sys::error_string(code),
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "cudaPeekAtLastError"]
+    fn cuda_peek_last_error() -> i32;
+}
+
+fn check(context: &'static str) -> Result<()> {
+    if unsafe { cuda_peek_last_error() } != 0 {
+        return Err(launch_failed(context));
+    }
+    Ok(())
+}
+
+/// Validated EXL3 weight shape: `k = tk*16` inputs, `n = tn*16` outputs.
+#[derive(Debug, Clone, Copy)]
+struct Shape {
+    tk: i32,
+    tn: i32,
+}
+
+fn shape(context: &'static str, k: usize, n: usize, rate: Rate) -> Result<Shape> {
+    if !rate.valid() {
+        return Err(Error::Invalid(format!(
+            "{context}: unsupported rate ka={} halfk={}",
+            rate.ka, rate.halfk
+        )));
+    }
+    if k == 0 || n == 0 || !k.is_multiple_of(16) || !n.is_multiple_of(16) {
+        return Err(Error::Invalid(format!(
+            "{context}: k={k} n={n} must be positive multiples of 16"
+        )));
+    }
+    Ok(Shape {
+        tk: dim(context, "tk", k / 16)?,
+        tn: dim(context, "tn", n / 16)?,
+    })
+}
+
+/// M=1 decode GEMV: `t[z][n] = affine(xh @ dec(W))` over `nky` k-slices.
+///
+/// # Errors
+/// [`Error::Invalid`] on unsupported shapes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn gemv_m1(
+    trel: &DeviceSlice,
+    xh: &DeviceSlice,
+    t: &DeviceSlice,
+    k: usize,
+    n: usize,
+    rate: Rate,
+    nky: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_gemv_m1";
+    let s = shape(ctx, k, n, rate)?;
+    let nky = dim(ctx, "nky", nky)?;
+    // SAFETY: slices are live device buffers sized by the caller for the
+    // validated shape.
+    unsafe {
+        inkwell_exl3_gemv_m1(
+            trel.as_const_ptr().cast(),
+            xh.as_f32(),
+            t.as_f32(),
+            s.tk,
+            s.tn,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            nky,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Batched verify GEMV for `nm` in 2..=4 rows: `t[z][row][n]`.
+///
+/// # Errors
+/// [`Error::Invalid`] on unsupported shapes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn gemv_batched(
+    trel: &DeviceSlice,
+    xh: &DeviceSlice,
+    t: &DeviceSlice,
+    nm: usize,
+    k: usize,
+    n: usize,
+    rate: Rate,
+    nky: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_gemv_mb";
+    if !(2..=4).contains(&nm) {
+        return Err(Error::Invalid(format!("{ctx}: nm {nm} outside 2..=4")));
+    }
+    let s = shape(ctx, k, n, rate)?;
+    let (nm, nky) = (dim(ctx, "nm", nm)?, dim(ctx, "nky", nky)?);
+    // SAFETY: slices are live device buffers sized by the caller for the
+    // validated shape.
+    unsafe {
+        inkwell_exl3_gemv_mb(
+            trel.as_const_ptr().cast(),
+            xh.as_f32(),
+            t.as_f32(),
+            nm,
+            s.tk,
+            s.tn,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            nky,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Batched input Hadamard over `m` rows: `xh[row] = H128 * (suh .* x[row]) /
+/// sqrt(128)`; `x`/`xh` are `[m][k]` contiguous, `suh` is `k` f16 bits. A
+/// partial trailing 128-block is zero-padded, exactly like the reference.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+pub fn had_in_b(
+    x: &DeviceSlice,
+    suh: &DeviceSlice,
+    xh: &DeviceSlice,
+    k: usize,
+    m: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_had_in_b";
+    if k == 0 {
+        return Err(Error::Invalid(format!("{ctx}: k {k} must be positive")));
+    }
+    let (k, m) = (dim(ctx, "k", k)?, dim(ctx, "m", m)?);
+    // SAFETY: slices are live device buffers of m*k / k elements.
+    unsafe {
+        inkwell_exl3_had_in_b(x.as_f32(), suh.as_const_ptr().cast(), xh.as_f32(), k, m, stream.raw());
+    }
+    check(ctx)
+}
+
+/// M=1 input Hadamard (single row).
+///
+/// # Errors
+/// As [`had_in_b`].
+pub fn had_in(
+    x: &DeviceSlice,
+    suh: &DeviceSlice,
+    xh: &DeviceSlice,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    had_in_b(x, suh, xh, k, 1, stream)
+}
+
+/// Gated input Hadamard: `xh = H128 * (suh .* (a .* sigmoid(gate))) / sqrt(128)`.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+pub fn had_in_gated(
+    a: &DeviceSlice,
+    gate: &DeviceSlice,
+    suh: &DeviceSlice,
+    xh: &DeviceSlice,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_had_in_gated";
+    if k == 0 || !k.is_multiple_of(128) {
+        return Err(Error::Invalid(format!("{ctx}: k {k} must be a positive multiple of 128")));
+    }
+    let k = dim(ctx, "k", k)?;
+    // SAFETY: slices are live device buffers of k elements.
+    unsafe {
+        inkwell_exl3_had_in_gated(
+            a.as_f32(),
+            gate.as_f32(),
+            suh.as_const_ptr().cast(),
+            xh.as_f32(),
+            k,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Batched output Hadamard over `m` rows: `y[row] = svh .* (H128 * sum_z
+/// t[z][row]) / sqrt(128)`; `t` is `[nky][m][n]` with `tstride = m*n`, `y` is
+/// `[m][n]`.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn had_out_b(
+    t: &DeviceSlice,
+    svh: &DeviceSlice,
+    y: &DeviceSlice,
+    n: usize,
+    nky: usize,
+    tstride: usize,
+    m: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_had_out_b";
+    if n == 0 {
+        return Err(Error::Invalid(format!("{ctx}: n {n} must be positive")));
+    }
+    let (n, nky, tstride, m) = (
+        dim(ctx, "n", n)?,
+        dim(ctx, "nky", nky)?,
+        dim(ctx, "tstride", tstride)?,
+        dim(ctx, "m", m)?,
+    );
+    // SAFETY: slices are live device buffers of nky*tstride / m*n elements.
+    unsafe {
+        inkwell_exl3_had_out_b(
+            t.as_f32(),
+            svh.as_const_ptr().cast(),
+            y.as_f32(),
+            n,
+            nky,
+            tstride,
+            m,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// M=1 output Hadamard: `y = svh .* (H128 * sum_z t[z]) / sqrt(128)`.
+///
+/// # Errors
+/// As [`had_out_b`].
+pub fn had_out(
+    t: &DeviceSlice,
+    svh: &DeviceSlice,
+    y: &DeviceSlice,
+    n: usize,
+    nky: usize,
+    tstride: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    had_out_b(t, svh, y, n, nky, tstride, 1, stream)
+}
+
+/// `MoE` expert staging into the staging arena; one block per slot-projection
+/// pair.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn moe_stage(
+    descs_g: &DeviceSlice,
+    descs_u: &DeviceSlice,
+    descs_d: &DeviceSlice,
+    ids: &DeviceSlice,
+    staging: &DeviceSlice,
+    sdescs_g: &DeviceSlice,
+    sdescs_u: &DeviceSlice,
+    sdescs_d: &DeviceSlice,
+    trel_tiles: usize,
+    blob: &ExpertBlobBytes,
+    stage_proj: usize,
+    nslots: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_moe_stage";
+    let (trel_tiles, stage_proj, nslots) = (
+        i64::try_from(trel_tiles)
+            .map_err(|_| Error::Invalid(format!("{ctx}: trel_tiles overflow")))?,
+        i64::try_from(stage_proj)
+            .map_err(|_| Error::Invalid(format!("{ctx}: stage_proj overflow")))?,
+        dim(ctx, "nslots", nslots)?,
+    );
+    // SAFETY: slices are live device buffers laid out per the pager contract.
+    unsafe {
+        inkwell_exl3_moe_stage(
+            descs_g.as_const_ptr().cast(),
+            descs_u.as_const_ptr().cast(),
+            descs_d.as_const_ptr().cast(),
+            ids.as_const_ptr().cast(),
+            staging.as_ptr(),
+            sdescs_g.as_ptr().cast(),
+            sdescs_u.as_ptr().cast(),
+            sdescs_d.as_ptr().cast(),
+            trel_tiles,
+            blob.suh_b_gu,
+            blob.svh_b_gu,
+            blob.suh_b_d,
+            blob.svh_b_d,
+            stage_proj,
+            nslots,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// suh/svh byte extents of the three expert projections (gate/up share one
+/// input width; down has its own).
+#[derive(Debug, Clone, Copy)]
+pub struct ExpertBlobBytes {
+    /// gate/up suh bytes
+    pub suh_b_gu: i32,
+    /// gate/up svh bytes
+    pub svh_b_gu: i32,
+    /// down suh bytes
+    pub suh_b_d: i32,
+    /// down svh bytes
+    pub svh_b_d: i32,
+}
+
+/// Per-layer LFU cache resolve (uniform slots).
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+#[allow(clippy::fn_params_excessive_bools, reason = "force_direct mirrors the kernel flag")]
+pub fn cache_resolve(
+    ids: &DeviceSlice,
+    tag: &DeviceSlice,
+    map: &DeviceSlice,
+    miss: &DeviceSlice,
+    cnt: &DeviceSlice,
+    nslots: usize,
+    k: usize,
+    ptag: Option<&DeviceSlice>,
+    pready: Option<&DeviceSlice>,
+    pf_hit: Option<&DeviceSlice>,
+    pnexp: Option<&DeviceSlice>,
+    key_base: i32,
+    force_direct: bool,
+    hm: Option<&DeviceSlice>,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_cache_resolve";
+    let (nslots, k) = (dim(ctx, "nslots", nslots)?, dim(ctx, "k", k)?);
+    // SAFETY: slices are live device buffers per the pager contract; the
+    // optional pointers are null when the feature is off.
+    unsafe {
+        inkwell_exl3_cache_resolve(
+            ids.as_const_ptr().cast(),
+            tag.as_ptr().cast(),
+            map.as_ptr().cast(),
+            miss.as_ptr().cast(),
+            cnt.as_ptr().cast(),
+            nslots,
+            k,
+            ptag.map_or(std::ptr::null(), DeviceSlice::as_const_ptr).cast(),
+            pready.map_or(std::ptr::null(), DeviceSlice::as_const_ptr).cast(),
+            pf_hit.map_or(std::ptr::null_mut(), DeviceSlice::as_ptr).cast(),
+            pnexp.map_or(std::ptr::null(), DeviceSlice::as_const_ptr).cast(),
+            key_base,
+            i32::from(force_direct),
+            hm.map_or(std::ptr::null_mut(), DeviceSlice::as_ptr).cast(),
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Variable-size kslot resolve over the granule arena.
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+#[allow(clippy::fn_params_excessive_bools, reason = "force_direct mirrors the kernel flag")]
+pub fn kslot_resolve(
+    ids: &DeviceSlice,
+    soff: &DeviceSlice,
+    tag: &DeviceSlice,
+    map: &DeviceSlice,
+    miss: &DeviceSlice,
+    cnt: &DeviceSlice,
+    nslots: usize,
+    kmax: usize,
+    gexp: &DeviceSlice,
+    fl: &DeviceSlice,
+    ptag: Option<&DeviceSlice>,
+    pready: Option<&DeviceSlice>,
+    pf_hit: Option<&DeviceSlice>,
+    pnexp: Option<&DeviceSlice>,
+    key_base: i32,
+    force_direct: bool,
+    hm: Option<&DeviceSlice>,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_kslot_resolve";
+    let (nslots, kmax) = (dim(ctx, "nslots", nslots)?, dim(ctx, "kmax", kmax)?);
+    // SAFETY: slices are live device buffers per the pager contract.
+    unsafe {
+        inkwell_exl3_kslot_resolve(
+            ids.as_const_ptr().cast(),
+            soff.as_ptr().cast(),
+            tag.as_ptr().cast(),
+            map.as_ptr().cast(),
+            miss.as_ptr().cast(),
+            cnt.as_ptr().cast(),
+            nslots,
+            kmax,
+            gexp.as_const_ptr().cast(),
+            fl.as_ptr().cast(),
+            ptag.map_or(std::ptr::null(), DeviceSlice::as_const_ptr).cast(),
+            pready.map_or(std::ptr::null(), DeviceSlice::as_const_ptr).cast(),
+            pf_hit.map_or(std::ptr::null_mut(), DeviceSlice::as_ptr).cast(),
+            pnexp.map_or(std::ptr::null(), DeviceSlice::as_const_ptr).cast(),
+            key_base,
+            i32::from(force_direct),
+            hm.map_or(std::ptr::null_mut(), DeviceSlice::as_ptr).cast(),
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Miss copy into the cache (or prefetch bank). `blocks` is the mode's
+/// (slot, proj) packing: `3*nslots` for modes 1..=3, `2*nslots` for mode 4,
+/// `nslots` for mode 5; `nparts` y-splits each copy.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad modes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn moe_ccopy(
+    descs_g: &DeviceSlice,
+    descs_u: &DeviceSlice,
+    descs_d: &DeviceSlice,
+    ids: &DeviceSlice,
+    cache: &DeviceSlice,
+    map: &DeviceSlice,
+    miss: &DeviceSlice,
+    bank: &DeviceSlice,
+    slot_proj: usize,
+    sdescs_g: &DeviceSlice,
+    sdescs_u: &DeviceSlice,
+    sdescs_d: &DeviceSlice,
+    mode: i32,
+    pnexp: Option<&DeviceSlice>,
+    soff: Option<&DeviceSlice>,
+    trel_tiles: usize,
+    blob: &ExpertBlobBytes,
+    blocks: usize,
+    nparts: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_moe_ccopy";
+    if !(1..=5).contains(&mode) {
+        return Err(Error::Invalid(format!("{ctx}: mode {mode} outside 1..=5")));
+    }
+    let slot_proj = i64::try_from(slot_proj)
+        .map_err(|_| Error::Invalid(format!("{ctx}: slot_proj overflow")))?;
+    let trel_tiles = i64::try_from(trel_tiles)
+        .map_err(|_| Error::Invalid(format!("{ctx}: trel_tiles overflow")))?;
+    let mode_usize =
+        usize::try_from(i64::from(mode)).map_err(|_| Error::Invalid(format!("{ctx}: mode {mode} out of range")))?;
+    let (mode, blocks, nparts) = (
+        dim(ctx, "mode", mode_usize)?,
+        dim(ctx, "blocks", blocks)?,
+        dim(ctx, "nparts", nparts)?,
+    );
+    // SAFETY: slices are live device buffers per the pager contract.
+    unsafe {
+        inkwell_exl3_moe_ccopy(
+            descs_g.as_const_ptr().cast(),
+            descs_u.as_const_ptr().cast(),
+            descs_d.as_const_ptr().cast(),
+            ids.as_const_ptr().cast(),
+            cache.as_ptr(),
+            map.as_const_ptr().cast(),
+            miss.as_const_ptr().cast(),
+            bank.as_ptr(),
+            slot_proj,
+            sdescs_g.as_ptr().cast(),
+            sdescs_u.as_ptr().cast(),
+            sdescs_d.as_ptr().cast(),
+            mode,
+            pnexp.map_or(std::ptr::null(), DeviceSlice::as_const_ptr).cast(),
+            soff.map_or(std::ptr::null(), DeviceSlice::as_const_ptr).cast(),
+            trel_tiles,
+            blob.suh_b_gu,
+            blob.svh_b_gu,
+            blob.suh_b_d,
+            blob.svh_b_d,
+            blocks,
+            nparts,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// situ activation over `[nslots, ncols]` slot rows (gate and up halves of
+/// `gu`, scaled per slot).
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn situ_pair(
+    gu: &DeviceSlice,
+    sgu: Option<&DeviceSlice>,
+    hid: &DeviceSlice,
+    situ_beta: f32,
+    situ_lin_beta: f32,
+    ncols: usize,
+    nslots: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_situ_pair";
+    let (ncols, nslots) = (
+        i64::try_from(ncols).map_err(|_| Error::Invalid(format!("{ctx}: ncols overflow")))?,
+        i64::try_from(nslots).map_err(|_| Error::Invalid(format!("{ctx}: nslots overflow")))?,
+    );
+    // SAFETY: slices are live device buffers of 2*nslots*ncols / nslots*ncols.
+    unsafe {
+        inkwell_exl3_situ_pair(
+            gu.as_f32(),
+            sgu.map_or(std::ptr::null_mut(), DeviceSlice::as_f32).cast_const(),
+            hid.as_f32(),
+            situ_beta,
+            situ_lin_beta,
+            ncols,
+            nslots,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// swiglu activation over `[nslots, ncols]` slot rows: `y = silu(g) * u`.
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure.
+pub fn swiglu_pair(
+    y: &DeviceSlice,
+    gu: &DeviceSlice,
+    nslots: usize,
+    ncols: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_swiglu_pair";
+    let (nslots, ncols) = (
+        i64::try_from(nslots).map_err(|_| Error::Invalid(format!("{ctx}: nslots overflow")))?,
+        i64::try_from(ncols).map_err(|_| Error::Invalid(format!("{ctx}: ncols overflow")))?,
+    );
+    // SAFETY: slices are live device buffers of nslots*2*ncols / nslots*ncols.
+    unsafe {
+        inkwell_exl3_swiglu_pair(y.as_f32(), gu.as_f32(), nslots, ncols, stream.raw());
+    }
+    check(ctx)
+}
+
+/// Weighted expert sum: `out[c] = sum_s w[s] * sd[s] * dn[s*ncols + c]`.
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure.
+pub fn expert_wsum(
+    dn: &DeviceSlice,
+    w: &DeviceSlice,
+    sd: Option<&DeviceSlice>,
+    out: &DeviceSlice,
+    ncols: usize,
+    nslots: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_expert_wsum";
+    let (ncols, nslots) = (
+        i64::try_from(ncols).map_err(|_| Error::Invalid(format!("{ctx}: ncols overflow")))?,
+        i64::try_from(nslots).map_err(|_| Error::Invalid(format!("{ctx}: nslots overflow")))?,
+    );
+    // SAFETY: slices are live device buffers of nslots*ncols / ncols elements.
+    unsafe {
+        inkwell_exl3_expert_wsum(
+            dn.as_f32(),
+            w.as_f32(),
+            sd.map_or(std::ptr::null_mut(), DeviceSlice::as_f32).cast_const(),
+            out.as_f32(),
+            ncols,
+            nslots,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Prefill input Hadamard over `m` rows (k multiple of 128).
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+pub fn had_in_pf(
+    x: &DeviceSlice,
+    suh: &DeviceSlice,
+    xh: &DeviceSlice,
+    m: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_had_in_pf";
+    if k == 0 || !k.is_multiple_of(128) {
+        return Err(Error::Invalid(format!("{ctx}: k {k} must be a positive multiple of 128")));
+    }
+    let (k, m) = (dim(ctx, "k", k)?, dim(ctx, "m", m)?);
+    // SAFETY: slices are live device buffers of m*k / k elements.
+    unsafe {
+        inkwell_exl3_had_in_pf(x.as_f32(), suh.as_const_ptr().cast(), xh.as_f32(), m, k, stream.raw());
+    }
+    check(ctx)
+}
+
+/// Prefill output Hadamard over `m` rows (n multiple of 128).
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+pub fn had_out_pf(
+    t: &DeviceSlice,
+    svh: &DeviceSlice,
+    y: &DeviceSlice,
+    m: usize,
+    n: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_had_out_pf";
+    if n == 0 || !n.is_multiple_of(128) {
+        return Err(Error::Invalid(format!("{ctx}: n {n} must be a positive multiple of 128")));
+    }
+    let (n, m) = (dim(ctx, "n", n)?, dim(ctx, "m", m)?);
+    // SAFETY: slices are live device buffers of m*n elements.
+    unsafe {
+        inkwell_exl3_had_out_pf(
+            t.as_f32(),
+            svh.as_const_ptr().cast(),
+            y.as_f32(),
+            m,
+            n,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Prefill GEMM stage: `t = xh @ dec(W)` with the affine epilogue; M <= 32
+/// takes the BM=32 core, larger M the BM=64 core.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+#[allow(clippy::many_single_char_names, reason = "t/m/k/n are the GEMM's own dimension names")]
+pub fn gemm_pf(
+    trel: &DeviceSlice,
+    xh: &DeviceSlice,
+    t: &DeviceSlice,
+    m: usize,
+    k: usize,
+    n: usize,
+    rate: Rate,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_gemm_pf";
+    let s = shape(ctx, k, n, rate)?;
+    let m = dim(ctx, "m", m)?;
+    // SAFETY: slices are live device buffers sized for the validated shape.
+    unsafe {
+        inkwell_exl3_gemm_pf(
+            trel.as_const_ptr().cast(),
+            xh.as_f32(),
+            t.as_f32(),
+            m,
+            s.tk,
+            s.tn,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
