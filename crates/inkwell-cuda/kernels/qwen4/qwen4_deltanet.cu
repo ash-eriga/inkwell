@@ -1,0 +1,647 @@
+// Qwen4 DeltaNet (gated linear attention) kernels: 30 of the 40 layers are
+// recurrent. Ported from Prometheus kernels/cuda/qwen4_deltanet.cu.
+//
+// Per layer and token:
+//   qkv = silu(conv1d_k4(qkv, ring))            inkwell_qwen4_conv1d_ring
+//   g   = -A_log.exp() * softplus(alpha + dt_bias), beta = sigmoid(b)
+//                                              inkwell_qwen4_deltanet_gate
+//   S   = S * exp(g) + k (x) ((v - S^T k) * beta)
+//   out = (S^T q) / sqrt(dk)                    inkwell_qwen4_deltanet_step
+//   out = rmsnorm_128(out, ssm_norm) * f(z)     inkwell_qwen4_gated_rmsnorm
+//
+// Two algebraic identities keep the 128x128 f32 state in registers:
+// `S *= exp(g)` is folded into the k/q products instead of a pass over S, and
+// `out = S_new^T q` is expanded to `decay*(S_old^T q) + delta*(k.q)`. Both are
+// exact; only the f32 summation order differs from the reference.
+
+#include "qwen4.h"
+#include "qwen4_common.cuh"
+
+// ---------------------------------------------------------------------------
+// Causal depthwise conv1d over `channels` with the k-1 taps in a ring.
+//
+// The shift form moves 2 x channels x 4 B of state every call to re-centre
+// taps that only ever grow at one end. The ring holds the same values and moves
+// nothing: tap `j` (0 = oldest) of token `pos` lives in slot `(pos + j) % taps`,
+// and the newest input overwrites the slot whose value just aged out. Same
+// ascending `j`, same weights, so the output is bit-identical to the shift form.
+// ---------------------------------------------------------------------------
+__global__ void q4_conv1d_ring_kernel(float* __restrict__ state, const float* __restrict__ x,
+                                      const float* __restrict__ w, float* __restrict__ out,
+                                      int c_n, int k, unsigned pos) {
+    const unsigned taps = (unsigned)(k - 1);
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < c_n; c += blockDim.x * gridDim.x) {
+        float acc = 0.0f;
+        for (int j = 0; j < k - 1; ++j) {
+            const unsigned slot = (pos + (unsigned)j) % taps;
+            acc += w[j + k * c] * state[(int)slot * c_n + c];
+        }
+        acc += w[(k - 1) + k * c] * x[c];
+        out[c] = acc / (1.0f + expf(-acc));
+        state[(int)(pos % taps) * c_n + c] = x[c];
+    }
+}
+
+// The same conv over a whole chunk: one thread owns one channel and walks the
+// rows in token order, so row t gets the bits its own launch would have written.
+__global__ void q4_conv1d_rows_kernel(float* __restrict__ state, const float* __restrict__ x,
+                                      const float* __restrict__ w, float* __restrict__ out,
+                                      int c_n, int k, unsigned pos0, int rows,
+                                      long long x_pitch, long long o_pitch) {
+    const unsigned taps = (unsigned)(k - 1);
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < c_n; c += blockDim.x * gridDim.x) {
+        for (int t = 0; t < rows; ++t) {
+            const unsigned pos = pos0 + (unsigned)t;
+            const float* xr = x + (long long)t * x_pitch;
+            float acc = 0.0f;
+            for (int j = 0; j < k - 1; ++j) {
+                const unsigned slot = (pos + (unsigned)j) % taps;
+                acc += w[j + k * c] * state[(int)slot * c_n + c];
+            }
+            acc += w[(k - 1) + k * c] * xr[c];
+            out[(long long)t * o_pitch + c] = acc / (1.0f + expf(-acc));
+            state[(int)(pos % taps) * c_n + c] = xr[c];
+        }
+    }
+}
+
+// Ring snapshot / rewind: the whole ring state block, one launch.
+__global__ void q4_conv_copy_kernel(float* __restrict__ dst, const float* __restrict__ src,
+                                    int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dst[i] = src[i];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The two per-head scalars of the delta rule, for `rows` tokens:
+//   beta[v] = sigmoid(ba[v]),  gate[v] = softplus(ba[n + v] + dt_bias[v]) * a[v]
+// The linear branch past 20 keeps the f32 exponent range. The step kernels
+// apply exp() to `gate` and take `beta` already sigmoided.
+// ---------------------------------------------------------------------------
+__global__ void q4_deltanet_gate_rows_kernel(const float* __restrict__ ba,
+                                             const float* __restrict__ dt_bias,
+                                             const float* __restrict__ a,
+                                             float* __restrict__ beta, float* __restrict__ gate,
+                                             int n, int rows, long long ba_pitch,
+                                             long long g_pitch) {
+    const int row = blockIdx.y;
+    if (row >= rows) {
+        return;
+    }
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const float* b = ba + (long long)row * ba_pitch;
+    beta[(long long)row * g_pitch + i] = 1.0f / (1.0f + expf(-b[i]));
+    const float x = b[n + i] + dt_bias[i];
+    const float sp = x > 20.0f ? x : log1pf(expf(x));
+    gate[(long long)row * g_pitch + i] = sp * a[i];
+}
+
+// ---------------------------------------------------------------------------
+// out = rmsnorm_dh(x) * w * f(z) per head-block, `SILU` picking silu (the ggml
+// DeltaNet convention) over sigmoid (the block norm this model reproduces).
+// ---------------------------------------------------------------------------
+template <bool SILU>
+__global__ void q4_gated_rmsnorm_kernel(const float* __restrict__ x,
+                                        const float* __restrict__ z,
+                                        const float* __restrict__ w, float* __restrict__ out,
+                                        int n_heads, int dh, int rows, float eps, int z_off,
+                                        long long x_pitch, long long z_pitch,
+                                        long long o_pitch) {
+    const int h = blockIdx.x;
+    const int row = blockIdx.y;
+    if (h >= n_heads || row >= rows) {
+        return;
+    }
+    const float* xh = x + (long long)row * x_pitch + (long long)h * dh;
+    const float* zh = z + (long long)row * z_pitch + z_off + (long long)h * dh;
+    float* oh = out + (long long)row * o_pitch + (long long)h * dh;
+
+    __shared__ float red[33];
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < dh; i += blockDim.x) {
+        const float v = xh[i];
+        sum += v * v;
+    }
+    const float total = q4_block_sum(sum, red);
+    const float inv = rsqrtf(total / (float)dh + eps);
+    for (int i = threadIdx.x; i < dh; i += blockDim.x) {
+        const float zv = zh[i];
+        const float g = SILU ? zv / (1.0f + expf(-zv)) : 1.0f / (1.0f + expf(-zv));
+        oh[i] = xh[i] * inv * w[i] * g;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One delta-rule step, state read once instead of twice.
+//
+// A warp holds one state row in registers across both halves: the dot and the
+// rank-1 update see the same values, so the second read of the 64 KiB block is
+// not needed, and `delta[j]` is formed from that warp's own `kdot` -- no shared
+// arrays, three barriers. Comments in the donor's version record the
+// expression-by-expression proof that this is the two-pass kernel's bits.
+//
+// `COMMIT = false` is the speculator's arm: the update is withheld and its three
+// ingredients go to `pending`, so a rejected draft needs no copy to undo. `out`
+// never depends on the write-back, so a draft's output is exact either way.
+// `inkwell_qwen4_deltanet_fold` applies the withheld update with the same
+// expression, which is what keeps a deferred step bit-identical to a committed
+// one.
+//
+// pending layout per slot: `decay[n_vh] | delta[n_vh][dv] | ks[n_kh][dk]`.
+// ---------------------------------------------------------------------------
+template <int DK, int DV, bool COMMIT>
+__global__ void q4_deltanet_step_kernel(float* __restrict__ state, const float* __restrict__ q,
+                                        const float* __restrict__ k, const float* __restrict__ v,
+                                        const float* __restrict__ gate,
+                                        const float* __restrict__ beta, float* __restrict__ out,
+                                        float* __restrict__ pending, int n_kh, int n_vh,
+                                        float l2_eps) {
+    constexpr int WARPS = 8;
+    constexpr int ROWS_PER_WARP = DV / WARPS;
+
+    __shared__ float qs[DK];
+    __shared__ float ks[DK];
+    __shared__ float red_q[33];
+    __shared__ float red_k[33];
+
+    const int vh = blockIdx.x;
+    const int kh = vh % n_kh;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const bool owner = threadIdx.x < DK;
+    const float qv = owner ? q[(long long)kh * DK + threadIdx.x] : 0.0f;
+    const float kv_in = owner ? k[(long long)kh * DK + threadIdx.x] : 0.0f;
+
+    float sq = q4_warp_sum(qv * qv);
+    float sk = q4_warp_sum(kv_in * kv_in);
+    if (lane == 0) {
+        red_q[warp] = sq;
+        red_k[warp] = sk;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const int n_warps = (int)((blockDim.x + 31) >> 5);
+        float tq = (lane < n_warps) ? red_q[lane] : 0.0f;
+        float tk = (lane < n_warps) ? red_k[lane] : 0.0f;
+        tq = q4_warp_sum(tq);
+        tk = q4_warp_sum(tk);
+        if (lane == 0) {
+            red_q[32] = tq;
+            red_k[32] = tk;
+        }
+    }
+    __syncthreads();
+
+    const float inv_q = 1.0f / fmaxf(sqrtf(red_q[32]), l2_eps);
+    const float inv_k = 1.0f / fmaxf(sqrtf(red_k[32]), l2_eps);
+    if (owner) {
+        qs[threadIdx.x] = qv * inv_q;
+        ks[threadIdx.x] = kv_in * inv_k;
+    }
+    __syncthreads();  // qs/ks published: kappa sums them, every warp reads them
+
+    float kappa = 0.0f;
+    if (lane == 0) {
+        for (int i = 0; i < DK; ++i) {
+            kappa += ks[i] * qs[i];
+        }
+    }
+    kappa = __shfl_sync(0xffffffffu, kappa, 0);
+
+    const float decay = expf(gate[vh]);
+    const float beta_v = beta[vh];
+
+    if (!COMMIT) {
+        // Every slice block carries the same values; one of them writes.
+        if (blockIdx.y == 0 && threadIdx.x == 0) {
+            pending[vh] = decay;
+        }
+        if (blockIdx.y == 0 && threadIdx.x < DK && vh < n_kh) {
+            pending[n_vh + n_vh * DV + (long long)vh * DK + threadIdx.x] = ks[threadIdx.x];
+        }
+    }
+
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int j = (int)(blockIdx.y * WARPS + warp) * ROWS_PER_WARP + r;
+        float* row = state + ((long long)vh * DV + j) * DK;
+        const float s0 = row[lane];
+        const float s1 = row[lane + 32];
+        const float s2 = row[lane + 64];
+        const float s3 = row[lane + 96];
+        const float d0 = s0 * decay;
+        const float d1 = s1 * decay;
+        const float d2 = s2 * decay;
+        const float d3 = s3 * decay;
+        float acc_k = 0.0f;
+        float acc_q = 0.0f;
+        acc_k += d0 * ks[lane];
+        acc_q += d0 * qs[lane];
+        acc_k += d1 * ks[lane + 32];
+        acc_q += d1 * qs[lane + 32];
+        acc_k += d2 * ks[lane + 64];
+        acc_q += d2 * qs[lane + 64];
+        acc_k += d3 * ks[lane + 96];
+        acc_q += d3 * qs[lane + 96];
+        const float ak = q4_warp_sum(acc_k);
+        const float aq = q4_warp_sum(acc_q);
+        const float dj = (v[(long long)vh * DV + j] - ak) * beta_v;
+        if (COMMIT) {
+            // The `fmaf` spelling is load-bearing: written `s0 * decay + ks * dj`
+            // ptxas picks the other legal contraction under `-ffp-contract=fast`
+            // and the result moves by 1 ULP against the two-pass kernel.
+            row[lane] = fmaf(s0, decay, ks[lane] * dj);
+            row[lane + 32] = fmaf(s1, decay, ks[lane + 32] * dj);
+            row[lane + 64] = fmaf(s2, decay, ks[lane + 64] * dj);
+            row[lane + 96] = fmaf(s3, decay, ks[lane + 96] * dj);
+        } else if (lane == 0) {
+            pending[n_vh + (long long)vh * DV + j] = dj;
+        }
+        if (lane == 0) {
+            out[(long long)vh * DV + j] = (aq + dj * kappa) * rsqrtf((float)DK);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Up to four verify rows in one pass over the state.
+//
+// The rows are dependent (row j's dots read the state row j-1 leaves behind) but
+// they can share the state traffic. Row 0 commits -- its value is what goes back
+// to memory -- and every later row updates the registers (so the next row sees
+// it) while staging its own rank-1 update into its own pending slot. The caller
+// folds slots 1..=accepted and never touches the rest, which is what a reject
+// does today. Every expression is the single-row kernel's, in its order, so M
+// rows return the same bits as M sequential launches.
+// ---------------------------------------------------------------------------
+#define Q4_DN_MAX_ROWS 4
+
+// The rows' 24 pointers ride in one POD launch parameter: no upload buffer and
+// no stream ordering to reason about.
+struct Q4DnRows {
+    const float* q[Q4_DN_MAX_ROWS];
+    const float* k[Q4_DN_MAX_ROWS];
+    const float* v[Q4_DN_MAX_ROWS];
+    const float* gate[Q4_DN_MAX_ROWS];
+    const float* beta[Q4_DN_MAX_ROWS];
+    float* out[Q4_DN_MAX_ROWS];
+};
+
+template <int DK, int DV, int M>
+__global__ void q4_deltanet_step_multi_kernel(float* __restrict__ state, const Q4DnRows rows,
+                                              float* __restrict__ pending, int pending_stride,
+                                              int n_kh, int n_vh, float l2_eps) {
+    constexpr int WARPS = 8;
+    constexpr int ROWS_PER_WARP = DV / WARPS;
+
+    __shared__ float qs[M][DK];
+    __shared__ float ks[M][DK];
+    __shared__ float red_q[33];
+    __shared__ float red_k[33];
+
+    const int vh = blockIdx.x;
+    const int kh = vh % n_kh;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const bool owner = threadIdx.x < DK;
+    const int n_warps = (int)((blockDim.x + 31) >> 5);
+
+    // Prologue: L2-normalise every row's q/k, one row's reduction at a time.
+    float kappa[Q4_DN_MAX_ROWS];
+    float decay[Q4_DN_MAX_ROWS];
+    float betav[Q4_DN_MAX_ROWS];
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+        const float qv = owner ? rows.q[r][(long long)kh * DK + threadIdx.x] : 0.0f;
+        const float kv = owner ? rows.k[r][(long long)kh * DK + threadIdx.x] : 0.0f;
+        float sq = q4_warp_sum(qv * qv);
+        float sk = q4_warp_sum(kv * kv);
+        // The previous row's `red_*[32]` read must land before this reuse.
+        __syncthreads();
+        if (lane == 0) {
+            red_q[warp] = sq;
+            red_k[warp] = sk;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float tq = (lane < n_warps) ? red_q[lane] : 0.0f;
+            float tk = (lane < n_warps) ? red_k[lane] : 0.0f;
+            tq = q4_warp_sum(tq);
+            tk = q4_warp_sum(tk);
+            if (lane == 0) {
+                red_q[32] = tq;
+                red_k[32] = tk;
+            }
+        }
+        __syncthreads();
+        const float inv_q = 1.0f / fmaxf(sqrtf(red_q[32]), l2_eps);
+        const float inv_k = 1.0f / fmaxf(sqrtf(red_k[32]), l2_eps);
+        if (owner) {
+            qs[r][threadIdx.x] = qv * inv_q;
+            ks[r][threadIdx.x] = kv * inv_k;
+        }
+    }
+    __syncthreads();  // every row's qs/ks published before kappa reads them
+
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+            float kp = 0.0f;
+            for (int i = 0; i < DK; ++i) {
+                kp += ks[r][i] * qs[r][i];
+            }
+            kappa[r] = kp;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+        kappa[r] = __shfl_sync(0xffffffffu, kappa[r], 0);
+        decay[r] = expf(rows.gate[r][vh]);
+        betav[r] = rows.beta[r][vh];
+    }
+
+    // Rows 1..M-1 withhold; slot r-1 holds row r's update.
+    if (blockIdx.y == 0 && threadIdx.x == 0) {
+#pragma unroll
+        for (int r = 1; r < M; ++r) {
+            pending[(long long)(r - 1) * pending_stride + vh] = decay[r];
+        }
+    }
+    if (blockIdx.y == 0 && threadIdx.x < DK && vh < n_kh) {
+#pragma unroll
+        for (int r = 1; r < M; ++r) {
+            pending[(long long)(r - 1) * pending_stride + n_vh + n_vh * DV +
+                    (long long)vh * DK + threadIdx.x] = ks[r][threadIdx.x];
+        }
+    }
+
+    for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
+        const int j = (int)(blockIdx.y * WARPS + warp) * ROWS_PER_WARP + rr;
+        float* row = state + ((long long)vh * DV + j) * DK;
+        float s0 = row[lane];
+        float s1 = row[lane + 32];
+        float s2 = row[lane + 64];
+        float s3 = row[lane + 96];
+
+        float acc_k = 0.0f;
+        float acc_q = 0.0f;
+        {
+            // Row 0: dots against the stored row, then the commit in registers.
+            const float d0 = s0 * decay[0];
+            const float d1 = s1 * decay[0];
+            const float d2 = s2 * decay[0];
+            const float d3 = s3 * decay[0];
+            acc_k += d0 * ks[0][lane];
+            acc_q += d0 * qs[0][lane];
+            acc_k += d1 * ks[0][lane + 32];
+            acc_q += d1 * qs[0][lane + 32];
+            acc_k += d2 * ks[0][lane + 64];
+            acc_q += d2 * qs[0][lane + 64];
+            acc_k += d3 * ks[0][lane + 96];
+            acc_q += d3 * qs[0][lane + 96];
+            const float ak = q4_warp_sum(acc_k);
+            const float aq = q4_warp_sum(acc_q);
+            const float dj = (rows.v[0][(long long)vh * DV + j] - ak) * betav[0];
+            s0 = fmaf(s0, decay[0], ks[0][lane] * dj);
+            s1 = fmaf(s1, decay[0], ks[0][lane + 32] * dj);
+            s2 = fmaf(s2, decay[0], ks[0][lane + 64] * dj);
+            s3 = fmaf(s3, decay[0], ks[0][lane + 96] * dj);
+            if (lane == 0) {
+                rows.out[0][(long long)vh * DV + j] = (aq + dj * kappa[0]) * rsqrtf((float)DK);
+            }
+        }
+        // Row 0's committed value is what goes back to memory, whatever the rest do.
+        const float t0 = s0;
+        const float t1 = s1;
+        const float t2 = s2;
+        const float t3 = s3;
+
+#pragma unroll
+        for (int r = 1; r < M; ++r) {
+            const float e0 = s0 * decay[r];
+            const float e1 = s1 * decay[r];
+            const float e2 = s2 * decay[r];
+            const float e3 = s3 * decay[r];
+            acc_k = 0.0f;
+            acc_q = 0.0f;
+            acc_k += e0 * ks[r][lane];
+            acc_q += e0 * qs[r][lane];
+            acc_k += e1 * ks[r][lane + 32];
+            acc_q += e1 * qs[r][lane + 32];
+            acc_k += e2 * ks[r][lane + 64];
+            acc_q += e2 * qs[r][lane + 64];
+            acc_k += e3 * ks[r][lane + 96];
+            acc_q += e3 * qs[r][lane + 96];
+            const float ak = q4_warp_sum(acc_k);
+            const float aq = q4_warp_sum(acc_q);
+            const float dj = (rows.v[r][(long long)vh * DV + j] - ak) * betav[r];
+            if (lane == 0) {
+                pending[(long long)(r - 1) * pending_stride + n_vh + (long long)vh * DV + j] = dj;
+                rows.out[r][(long long)vh * DV + j] = (aq + dj * kappa[r]) * rsqrtf((float)DK);
+            }
+            // The chain must keep going for the next row; for M = 2 it is dead and
+            // the compiler drops it, which makes `multi<2>` the pair kernel's schedule.
+            if (r + 1 < M) {
+                s0 = fmaf(s0, decay[r], ks[r][lane] * dj);
+                s1 = fmaf(s1, decay[r], ks[r][lane + 32] * dj);
+                s2 = fmaf(s2, decay[r], ks[r][lane + 64] * dj);
+                s3 = fmaf(s3, decay[r], ks[r][lane + 96] * dj);
+            }
+        }
+
+        row[lane] = t0;
+        row[lane + 32] = t1;
+        row[lane + 64] = t2;
+        row[lane + 96] = t3;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apply a withheld rank-1 update: state = state * decay + ks (x) delta.
+//
+// The `fmaf` is the committing step's expression, so folding a deferred step
+// leaves the state in exactly the bits that step would have written. Fusing the
+// fold into the next step's prologue does not divide out (the next step would
+// then dot against a different rounding), which is why this stays a pass.
+// ---------------------------------------------------------------------------
+template <int DK, int DV>
+__global__ void q4_deltanet_fold_kernel(float* __restrict__ state,
+                                        const float* __restrict__ pending, int n_vh, int n_kh) {
+    constexpr int WARPS = 8;
+    constexpr int ROWS_PER_WARP = DV / WARPS;
+
+    __shared__ float ks[DK];
+
+    const int vh = blockIdx.x;
+    const int kh = vh % n_kh;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    if (threadIdx.x < DK) {
+        ks[threadIdx.x] = pending[n_vh + n_vh * DV + (long long)kh * DK + threadIdx.x];
+    }
+    __syncthreads();
+    const float decay = pending[vh];
+    const float* dp = pending + n_vh + (long long)vh * DV;
+
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int j = warp * ROWS_PER_WARP + r;
+        float* row = state + ((long long)vh * DV + j) * DK;
+        const float dj = dp[j];
+        for (int i = lane; i < DK; i += 32) {
+            row[i] = fmaf(row[i], decay, ks[i] * dj);
+        }
+    }
+}
+
+static int q4_blocks(int n, int threads) { return (n + threads - 1) / threads; }
+
+extern "C" {
+
+void inkwell_qwen4_conv1d_ring(float* state, const float* x, const float* w, float* out,
+                               int channels, int k, unsigned pos, void* stream) {
+    if (state == nullptr || x == nullptr || w == nullptr || out == nullptr || channels <= 0 ||
+        k < 2) {
+        return;
+    }
+    q4_conv1d_ring_kernel<<<q4_blocks(channels, 256), 256, 0, (cudaStream_t)stream>>>(
+        state, x, w, out, channels, k, pos);
+}
+
+void inkwell_qwen4_conv1d_rows(float* state, const float* x, const float* w, float* out,
+                               int channels, int k, unsigned pos0, int rows, long long x_pitch,
+                               long long o_pitch, void* stream) {
+    if (state == nullptr || x == nullptr || w == nullptr || out == nullptr || channels <= 0 ||
+        k < 2 || rows <= 0) {
+        return;
+    }
+    q4_conv1d_rows_kernel<<<q4_blocks(channels, 256), 256, 0, (cudaStream_t)stream>>>(
+        state, x, w, out, channels, k, pos0, rows, x_pitch, o_pitch);
+}
+
+void inkwell_qwen4_conv_copy(float* dst, const float* src, int n, void* stream) {
+    if (dst == nullptr || src == nullptr || n <= 0) {
+        return;
+    }
+    q4_conv_copy_kernel<<<q4_blocks(n, 256), 256, 0, (cudaStream_t)stream>>>(dst, src, n);
+}
+
+void inkwell_qwen4_deltanet_gate(const float* ba, const float* dt_bias, const float* a,
+                                 float* beta, float* gate, int n, int rows, long long ba_pitch,
+                                 long long g_pitch, void* stream) {
+    if (ba == nullptr || dt_bias == nullptr || a == nullptr || beta == nullptr || gate == nullptr ||
+        n <= 0 || rows <= 0) {
+        return;
+    }
+    const dim3 grid((unsigned)q4_blocks(n, 32), (unsigned)rows, 1);
+    q4_deltanet_gate_rows_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(ba, dt_bias, a, beta, gate,
+                                                                       n, rows, ba_pitch, g_pitch);
+}
+
+void inkwell_qwen4_gated_rmsnorm(const float* x, const float* z, const float* w, float* out,
+                                 int n_heads, int dh, int rows, float eps, int z_off,
+                                 int use_silu, long long x_pitch, long long z_pitch,
+                                 long long o_pitch, void* stream) {
+    if (x == nullptr || z == nullptr || w == nullptr || out == nullptr || n_heads <= 0 || dh <= 0 ||
+        rows <= 0) {
+        return;
+    }
+    const dim3 grid((unsigned)n_heads, (unsigned)rows, 1);
+    if (use_silu != 0) {
+        q4_gated_rmsnorm_kernel<true><<<grid, 128, 0, (cudaStream_t)stream>>>(
+            x, z, w, out, n_heads, dh, rows, eps, z_off, x_pitch, z_pitch, o_pitch);
+    } else {
+        q4_gated_rmsnorm_kernel<false><<<grid, 128, 0, (cudaStream_t)stream>>>(
+            x, z, w, out, n_heads, dh, rows, eps, z_off, x_pitch, z_pitch, o_pitch);
+    }
+}
+
+void inkwell_qwen4_deltanet_step(float* state, const float* q, const float* k, const float* v,
+                                 const float* gate, const float* beta, float* out, int n_kh,
+                                 int n_vh, int dk, int dv, float l2_eps, void* stream) {
+    if (state == nullptr || q == nullptr || k == nullptr || v == nullptr || gate == nullptr ||
+        beta == nullptr || out == nullptr || n_kh <= 0 || n_vh <= 0 || n_vh % n_kh != 0) {
+        return;
+    }
+    if (dk != 128 || dv != 128) {
+        return;  // the register-resident state is compiled for the model geometry
+    }
+    q4_deltanet_step_kernel<128, 128, true><<<dim3((unsigned)n_vh, 1), 256, 0, (cudaStream_t)stream>>>(
+        state, q, k, v, gate, beta, out, nullptr, n_kh, n_vh, l2_eps);
+}
+
+void inkwell_qwen4_deltanet_step_pending(float* state, const float* q, const float* k,
+                                         const float* v, const float* gate, const float* beta,
+                                         float* out, float* pending, int n_kh, int n_vh, int dk,
+                                         int dv, float l2_eps, void* stream) {
+    if (state == nullptr || q == nullptr || k == nullptr || v == nullptr || gate == nullptr ||
+        beta == nullptr || out == nullptr || pending == nullptr || n_kh <= 0 || n_vh <= 0 ||
+        n_vh % n_kh != 0) {
+        return;
+    }
+    if (dk != 128 || dv != 128) {
+        return;
+    }
+    q4_deltanet_step_kernel<128, 128, false><<<dim3((unsigned)n_vh, 1), 256, 0, (cudaStream_t)stream>>>(
+        state, q, k, v, gate, beta, out, pending, n_kh, n_vh, l2_eps);
+}
+
+void inkwell_qwen4_deltanet_step_multi(float* state, const void* const* ptrs, float* pending,
+                                       int pending_stride, int rows, int n_kh, int n_vh, int dk,
+                                       int dv, float l2_eps, void* stream) {
+    if (state == nullptr || ptrs == nullptr || pending == nullptr || n_kh <= 0 || n_vh <= 0 ||
+        n_vh % n_kh != 0) {
+        return;
+    }
+    if (dk != 128 || dv != 128 || rows < 2 || rows > Q4_DN_MAX_ROWS) {
+        return;
+    }
+    if (pending_stride < n_vh + n_vh * dv + n_kh * dk) {
+        return;
+    }
+    // Field-major, four slots each: q[0..4) k[4..8) v[8..12) gate[12..16)
+    // beta[16..20) out[20..24).
+    Q4DnRows r;
+    for (int i = 0; i < Q4_DN_MAX_ROWS; ++i) {
+        r.q[i] = (const float*)ptrs[i];
+        r.k[i] = (const float*)ptrs[4 + i];
+        r.v[i] = (const float*)ptrs[8 + i];
+        r.gate[i] = (const float*)ptrs[12 + i];
+        r.beta[i] = (const float*)ptrs[16 + i];
+        r.out[i] = (float*)ptrs[20 + i];
+    }
+    const dim3 grid((unsigned)n_vh, 1);
+    const cudaStream_t s = (cudaStream_t)stream;
+    switch (rows) {
+        case 2:
+            q4_deltanet_step_multi_kernel<128, 128, 2><<<grid, 256, 0, s>>>(
+                state, r, pending, pending_stride, n_kh, n_vh, l2_eps);
+            break;
+        case 3:
+            q4_deltanet_step_multi_kernel<128, 128, 3><<<grid, 256, 0, s>>>(
+                state, r, pending, pending_stride, n_kh, n_vh, l2_eps);
+            break;
+        default:
+            q4_deltanet_step_multi_kernel<128, 128, 4><<<grid, 256, 0, s>>>(
+                state, r, pending, pending_stride, n_kh, n_vh, l2_eps);
+            break;
+    }
+}
+
+void inkwell_qwen4_deltanet_fold(float* state, const float* pending, int n_kh, int n_vh, int dk,
+                                 int dv, void* stream) {
+    if (state == nullptr || pending == nullptr || n_kh <= 0 || n_vh <= 0 || n_vh % n_kh != 0) {
+        return;
+    }
+    if (dk != 128 || dv != 128) {
+        return;
+    }
+    q4_deltanet_fold_kernel<128, 128><<<n_vh, 256, 0, (cudaStream_t)stream>>>(state, pending, n_vh,
+                                                                             n_kh);
+}
+
+}  // extern "C"
