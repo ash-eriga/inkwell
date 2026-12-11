@@ -354,6 +354,87 @@ unsafe extern "C" {
         ncols2: i32,
         stream: crate::sys::cudaStream_t,
     );
+    fn inkwell_mix_ptrs(
+        rowptr: *const *const f32,
+        q: *const f32,
+        out: *mut f32,
+        embd: i32,
+        rows: i32,
+        qcols: i32,
+        scale: f32,
+        stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn inkwell_attn_qkvr_prep(
+        proj: *const f32,
+        nmax: i32,
+        dynkv: *const f32,
+        kw: *const f32,
+        vw: *const f32,
+        qw: *const f32,
+        rw: *const f32,
+        tau: *const f32,
+        state: *mut f32,
+        k_region_off: i32,
+        v_region_off: i32,
+        out: *mut f32,
+        kvpos: *const i32,
+        kdst: *mut u8,
+        vdst: *mut u8,
+        kvcap: i32,
+        hd: i32,
+        nh: i32,
+        hkv: i32,
+        nrel: i32,
+        conv_scale: f32,
+        qk_thr: f32,
+        rel_thr: f32,
+        sink_w: *const u8,
+        sink_inp: *const f32,
+        sink_rel_bias: *const u8,
+        sink_pos: *const i32,
+        sink_dnkv: *const i32,
+        sink_bias_off: i32,
+        sink_ystride: i32,
+        sink_nkv_static: i32,
+        sink_ncols2: i32,
+        sink_mode: i32,
+        sink_swa: i32,
+        sink_rel_extent: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_ctrl_apply(
+        g3: *const f32,
+        cur: *const f32,
+        msg: *const f32,
+        y: *mut f32,
+        n: i32,
+        ng: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_gf_apply(
+        x: *const u8,
+        x_is_bf16: i32,
+        y: *const f32,
+        cur: *const f32,
+        msg: *const f32,
+        dst: *mut f32,
+        n: i32,
+        fo: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_gate_router_fused(
+        w: *const u8,
+        x: *const f32,
+        bias: *const f32,
+        out: *mut f32,
+        nrows: i32,
+        ncols2: i32,
+        k: i32,
+        wscale: f32,
+        wfloor: f32,
+        stream: crate::sys::cudaStream_t,
+    );
 }
 
 /// Narrow a dimension to `i32` for the C launch ABI, rejecting out-of-range
@@ -933,6 +1014,354 @@ pub fn kv_sconv(
             dv.as_f32(),
             r,
             c,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Maximum state columns the fused residual-stack mix accepts (the kernel
+/// carries the pointer table in launch-parameter memory).
+pub const MIX_MAX_ROWS: usize = 9;
+
+/// Fused residual-stack softmax mix over `rows` state columns:
+/// `out[:,qc] = sum_j normed(col_j) * softmax(scale * normed(col_j) . q[:,qc])[j]`.
+///
+/// `rowptr` holds up to [`MIX_MAX_ROWS`] host addresses of device columns
+/// (`embd` f32 each, e.g. slices of one arena allocation); `q` is
+/// `[qcols][embd]` f32 and `out` `[qcols][embd]` f32.
+///
+/// # Errors
+/// [`Error::Invalid`] on an empty shape or too many rows, [`Error::Cuda`]
+/// when the launch fails.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn mix_ptrs(
+    rowptr: &[*const f32],
+    q: &DeviceSlice,
+    out: &DeviceSlice,
+    embd: usize,
+    rows: usize,
+    qcols: usize,
+    scale: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "mix_ptrs";
+    if rows == 0 || qcols == 0 || embd == 0 {
+        return Err(invalid(ctx, "embd, rows and qcols must be positive"));
+    }
+    if rows > MIX_MAX_ROWS {
+        return Err(invalid(ctx, "rows exceeds the fused mix limit"));
+    }
+    if qcols > 8 {
+        return Err(invalid(ctx, "qcols exceeds the fused mix limit of 8"));
+    }
+    let (e, r, qc) = (
+        dim(ctx, "embd", embd)?,
+        dim(ctx, "rows", rows)?,
+        dim(ctx, "qcols", qcols)?,
+    );
+    // SAFETY: each entry of `rowptr` is a live device buffer of `embd` f32;
+    // `q`/`out` hold qcols * embd f32. The host pointer table is copied into
+    // the launch parameters and needs no device lifetime.
+    unsafe {
+        inkwell_mix_ptrs(
+            rowptr.as_ptr(),
+            q.as_f32(),
+            out.as_f32(),
+            e,
+            r,
+            qc,
+            scale,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// One-launch decode pre-projection: Q/K/V/R from the fused `proj` buffer,
+/// the K/V conv state rings updated in place and appended to the FP16 ring,
+/// and the optional fused sink projection + relative-bias gather.
+///
+/// `proj` is [5][nmax] f32 per head block (Q rows at 0, R at 2, K at 3, V at
+/// 4); `state` holds the two 3-deep conv rings at `k_region_off` /
+/// `v_region_off` (f32 per channel, ch = hd * hkv). `kdst`/`vdst` are the
+/// FP16 rings ([hkv][kvcap][hd] halves) appended at `kvpos[0]`. When
+/// `sink_w` is given, the head-relative bias gather writes
+/// `[nh][sink_ystride]` f32 at `out + sink_bias_off`, with `sink_mode`
+/// selecting the position mapping (>= 0: live ring from `sink_pos`/`sink_dnkv`,
+/// 1: SWA, 2: reverse, < 0: per-head table in `sink_pos`).
+///
+/// # Errors
+/// [`Error::Invalid`] on a zero extent, [`Error::Cuda`] when the launch fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "launch ABI mirrors the C signature"
+)]
+#[allow(
+    clippy::fn_params_excessive_bools,
+    reason = "the two ring pointers are optional toggles of one launch"
+)]
+pub fn attn_qkvr_prep(
+    proj: &DeviceSlice,
+    nmax: usize,
+    dynkv: Option<&DeviceSlice>,
+    kw: Option<&DeviceSlice>,
+    vw: Option<&DeviceSlice>,
+    qw: Option<&DeviceSlice>,
+    rw: Option<&DeviceSlice>,
+    tau: Option<&DeviceSlice>,
+    state: &DeviceSlice,
+    k_region_off: usize,
+    v_region_off: usize,
+    out: &DeviceSlice,
+    kvpos: &DeviceSlice,
+    kdst: Option<&DeviceSlice>,
+    vdst: Option<&DeviceSlice>,
+    kvcap: usize,
+    hd: usize,
+    nh: usize,
+    hkv: usize,
+    nrel: usize,
+    conv_scale: f32,
+    qk_thr: f32,
+    rel_thr: f32,
+    sink: Option<SinkGather<'_>>,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "attn_qkvr_prep";
+    if nmax == 0 || hd == 0 || nh == 0 || hkv == 0 {
+        return Err(invalid(ctx, "nmax, hd, nh and hkv must be positive"));
+    }
+    let sink = sink.unwrap_or(SinkGather {
+        w: None,
+        inp: None,
+        rel_bias: None,
+        pos: None,
+        dnkv: None,
+        bias_off: 0,
+        ystride: 0,
+        nkv_static: 0,
+        ncols2: 0,
+        mode: 0,
+        swa: 0,
+        rel_extent: 0,
+    });
+    let (nmax_i, kvcap_i) = (dim(ctx, "nmax", nmax)?, dim(ctx, "kvcap", kvcap)?);
+    let (hd_i, nh_i, hkv_i, nrel_i) = (
+        dim(ctx, "hd", hd)?,
+        dim(ctx, "nh", nh)?,
+        dim(ctx, "hkv", hkv)?,
+        dim(ctx, "nrel", nrel)?,
+    );
+    let (kr, vr) = (
+        dim(ctx, "k_region_off", k_region_off)?,
+        dim(ctx, "v_region_off", v_region_off)?,
+    );
+    // SAFETY: every pointer is a live device buffer of the extents the launch
+    // ABI documents; optional ones are null when absent.
+    unsafe {
+        inkwell_attn_qkvr_prep(
+            proj.as_f32(),
+            nmax_i,
+            opt_f32(dynkv),
+            opt_f32(kw),
+            opt_f32(vw),
+            opt_f32(qw),
+            opt_f32(rw),
+            opt_f32(tau),
+            state.as_f32(),
+            kr,
+            vr,
+            out.as_f32(),
+            kvpos.as_f32().cast::<i32>(),
+            kdst.map_or(std::ptr::null_mut(), ptr_mut::<u8>),
+            vdst.map_or(std::ptr::null_mut(), ptr_mut::<u8>),
+            kvcap_i,
+            hd_i,
+            nh_i,
+            hkv_i,
+            nrel_i,
+            conv_scale,
+            qk_thr,
+            rel_thr,
+            sink.w.map_or(std::ptr::null(), ptr::<u8>),
+            sink.inp.map_or(std::ptr::null(), ptr::<f32>),
+            sink.rel_bias.map_or(std::ptr::null(), ptr::<u8>),
+            sink.pos.map_or(std::ptr::null(), ptr::<i32>),
+            sink.dnkv.map_or(std::ptr::null(), ptr::<i32>),
+            dim(ctx, "bias_off", sink.bias_off)?,
+            dim(ctx, "ystride", sink.ystride)?,
+            dim(ctx, "nkv_static", sink.nkv_static)?,
+            dim(ctx, "ncols2", sink.ncols2)?,
+            sink.mode,
+            sink.swa,
+            dim(ctx, "rel_extent", sink.rel_extent)?,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// The optional fused sink projection + relative-bias gather of
+/// [`attn_qkvr_prep`]. `mode` mirrors the donor: `>= 0` recomputes the ring
+/// row from the live position (`1` = SWA, `2` = reverse, other = linear
+/// clamp), `< 0` reads per-head positions from `pos`.
+#[derive(Debug)]
+pub struct SinkGather<'a> {
+    /// `[nh][2 * ncols2]` bf16 sink weights (top 16 bits of f32)
+    pub w: Option<&'a DeviceSlice>,
+    /// `[2 * ncols2]` f32 sink input
+    pub inp: Option<&'a DeviceSlice>,
+    /// `[rel_extent + 1][16]` bf16 relative-bias rows
+    pub rel_bias: Option<&'a DeviceSlice>,
+    /// live position scalar, or `[nh][nkv_static]` when `mode < 0`
+    pub pos: Option<&'a DeviceSlice>,
+    /// device `nkv` override (graph-capture-safe live length)
+    pub dnkv: Option<&'a DeviceSlice>,
+    /// f32 offset of the score block inside `out`
+    pub bias_off: usize,
+    /// f32 stride between heads of the score block
+    pub ystride: usize,
+    /// static `nkv` used when `dnkv` is absent
+    pub nkv_static: usize,
+    /// bf16 pairs per sink row
+    pub ncols2: usize,
+    /// position mapping mode (see above)
+    pub mode: i32,
+    /// SWA window for `mode == 1`
+    pub swa: i32,
+    /// relative-bias rows available (`rel_bias` holds `rel_extent + 1`)
+    pub rel_extent: usize,
+}
+
+/// Loop controller: `y[i] = (cur[i] - tanh(g3[ng+i]) * cur[i]) + tanh(g3[i]) * msg[i]`.
+///
+/// # Errors
+/// [`Error::Invalid`] on a zero extent, [`Error::Cuda`] when the launch fails.
+pub fn ctrl_apply(
+    g3: &DeviceSlice,
+    cur: &DeviceSlice,
+    msg: &DeviceSlice,
+    y: &DeviceSlice,
+    n: usize,
+    ng: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "ctrl_apply";
+    if n == 0 {
+        return Err(invalid(ctx, "n must be positive"));
+    }
+    let (n_i, ngroups_i) = (dim(ctx, "n", n)?, dim(ctx, "ng", ng)?);
+    // SAFETY: `g3` holds n + ng f32; `cur`, `msg`, `y` hold n f32 each.
+    unsafe {
+        inkwell_ctrl_apply(
+            g3.as_f32(),
+            cur.as_f32(),
+            msg.as_f32(),
+            y.as_f32(),
+            n_i,
+            ngroups_i,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Loop controller with the gate GEMV folded in: `x` holds `2n` rows of 64
+/// weights (gain rows `0..n`, forget rows `fo..fo+n`), `y` is the 64-wide
+/// gate vector, and `y[i] = (cur[i] - tanh(f) * cur[i]) + tanh(g) * msg[i]`
+/// with `g`/`f` the two dots of row `i` / row `fo + i`.
+///
+/// `x_is_bf16` selects bf16 (top-16-bits) or f32 weights.
+///
+/// # Errors
+/// [`Error::Invalid`] on a zero extent, [`Error::Cuda`] when the launch fails.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "launch ABI mirrors the C signature"
+)]
+pub fn gf_apply(
+    x: &DeviceSlice,
+    x_is_bf16: bool,
+    y: &DeviceSlice,
+    cur: &DeviceSlice,
+    msg: &DeviceSlice,
+    dst: &DeviceSlice,
+    n: usize,
+    fo: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "gf_apply";
+    if n == 0 {
+        return Err(invalid(ctx, "n must be positive"));
+    }
+    let (n_i, fo_i) = (dim(ctx, "n", n)?, dim(ctx, "fo", fo)?);
+    // SAFETY: `x` holds 2n rows of 64 weights, `y` 64 f32, `cur`/`msg`/`dst`
+    // n f32 each.
+    unsafe {
+        inkwell_gf_apply(
+            x.as_const_ptr(),
+            i32::from(x_is_bf16),
+            y.as_f32(),
+            cur.as_f32(),
+            msg.as_f32(),
+            dst.as_f32(),
+            n_i,
+            fo_i,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Fused mlp.gate: 128 bf16 rows dotted against the f32 gate vector, then the
+/// 128-expert top-k router with sigmoid + bias + weight normalization, all in
+/// one launch. `out[0..k)` receives the normalized weights scaled by
+/// `wscale`, `out[k..2k)` the selected expert ids as i32 bit patterns.
+///
+/// # Errors
+/// [`Error::Invalid`] on a shape other than 128 rows, [`Error::Cuda`] when
+/// the launch fails.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::many_single_char_names,
+    reason = "launch ABI mirrors the C signature (w/x are the kernel's names)"
+)]
+pub fn gate_router_fused(
+    w: &DeviceSlice,
+    x: &DeviceSlice,
+    bias: &DeviceSlice,
+    out: &DeviceSlice,
+    nrows: usize,
+    ncols2: usize,
+    k: usize,
+    wscale: f32,
+    wfloor: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "gate_router_fused";
+    if nrows != 128 || ncols2 == 0 || k == 0 {
+        return Err(invalid(ctx, "nrows must be 128; ncols2 and k positive"));
+    }
+    let (r, c, k_i) = (
+        dim(ctx, "nrows", nrows)?,
+        dim(ctx, "ncols2", ncols2)?,
+        dim(ctx, "k", k)?,
+    );
+    // SAFETY: `w` holds 128 * 2 * ncols2 bf16, `x` 2 * ncols2 f32, `bias` and
+    // `out` 2 * k f32 each.
+    unsafe {
+        inkwell_gate_router_fused(
+            w.as_const_ptr(),
+            x.as_f32(),
+            bias.as_f32(),
+            out.as_f32(),
+            r,
+            c,
+            k_i,
+            wscale,
+            wfloor,
             stream.raw(),
         );
     }

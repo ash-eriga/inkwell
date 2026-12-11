@@ -119,6 +119,47 @@ impl Ctx {
         });
         out
     }
+
+    /// Download `n` raw 16-bit words from a device slice, stream-ordered
+    /// through the pinned ring (fp16/bf16 bit-exact comparisons).
+    ///
+    /// # Panics
+    /// Copy failure: the test cannot continue meaningfully.
+    // Kept as a method so test bodies read symmetrically with `download_f32`.
+    #[allow(clippy::unused_self)]
+    pub fn download_u16(
+        &self,
+        d: DeviceSlice,
+        n: usize,
+        stream: &inkwell_cuda::CudaStream,
+    ) -> Vec<u16> {
+        let bytes = n * 2;
+        assert!(bytes <= d.len(), "download_u16 overruns the device slice");
+        let mut out = vec![0u16; n];
+        let mut pin = PIN_RING
+            .get_or_init(|| {
+                Mutex::new(
+                    inkwell_cuda::PinnedRing::new(16 * 1024 * 1024, 4 * 1024 * 1024)
+                        .expect("pinned download ring"),
+                )
+            })
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pin = pin.alloc(bytes).expect("pinned download alloc");
+        inkwell_cuda::sys::memcpy_async(
+            pin.ptr().cast(),
+            d.as_ptr().cast(),
+            bytes,
+            inkwell_cuda::sys::MEMCPY_D2H,
+            stream.raw(),
+        )
+        .expect("d2h");
+        stream.synchronize().expect("d2h sync");
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = u16::from_le_bytes([pin.as_slice()[2 * i], pin.as_slice()[2 * i + 1]]);
+        }
+        out
+    }
 }
 
 /// One GPU context + arena for the whole test binary, serialized by mutex.
@@ -131,6 +172,17 @@ where
         Mutex::new(Ctx::new().expect("CUDA context (tests need a visible GPU)"))
     });
     let mut guard = mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Drain every queued op before rewinding the arena and the pinned rings:
+    // a test may return (or panic) with an H2D copy still queued, and a stale
+    // copy that executes after the rewind reads recycled pin bytes and writes
+    // them into recycled arena offsets, corrupting the next test's buffers.
+    // `VramArena::reset` and `PinnedRing::reset` both require drained streams;
+    // this is the one place the harness can enforce that contract.
+    guard
+        .gpu
+        .streams
+        .synchronize()
+        .expect("stream drain at ctx boundary");
     guard.reset();
     // Every download synchronized before its test returned, so rewinding the
     // download ring here cannot strand an in-flight D2H.
