@@ -1,0 +1,635 @@
+// Qwen4 full-attention kernels: 10 of the 40 layers. Ported from Prometheus
+// kernels/cuda/qwen4_attn.cu and prefill_attn.cu.
+//
+//   q, gate = W_q @ x, rmsnorm_256(q), partial RoPE      inkwell_qwen4_attn_qk_prep
+//   k       = W_k @ x, rmsnorm_256(k), same RoPE
+//   out     = softmax(q.k^T / 16) @ v, 16 q heads : 2 kv heads
+//   out    *= sigmoid(gate)          fp16 (default) or paged Q8_0 (opt-in)
+//
+// The cells a token attends to arrive as a list of logical positions: the QSA
+// top-k expansion for an indexed layer, `0..n_kv-1` for a dense one. Positions
+// map to physical pages through the block table, so the kernels read exactly the
+// paged layout the KV manager writes. `PAGE1` (page_tokens == 1) is the engine's
+// case and folds the table and the divide away.
+//
+// Shared-KV GQA: one block owns a kv head and the `n_qh / n_kvh` q heads that
+// read it; a cell's K and V are staged into shared once and read by all of them,
+// so each KV byte crosses DRAM once per block instead of once per head. Warp `h`
+// owns q head `h`, each lane holds eight q values 32 apart (conflict-free shared
+// reads), and each head keeps its own online softmax state in registers.
+// Split-K flash decoding slices the cell list across blocks; `attn_combine`
+// merges the partials in split order.
+
+#include "qwen4.h"
+#include "qwen4_common.cuh"
+
+// ---------------------------------------------------------------------------
+// Fused q/k preparation for `rows` chunk rows at positions `pos0 + row`.
+//
+// `qfull`'s row layout is `[q head 0 (dh) | gate head 0 (dh) | q head 1 | ...]`,
+// which is what the q projection produces. The rmsnorm sum is kept in double and
+// accumulated in ascending index order by one thread, and the rotation angle is
+// `pos * freq[j]` with the host's double table, so the result matches the host
+// reference bit for bit.
+// ---------------------------------------------------------------------------
+__global__ void q4_attn_qk_prep_rows_kernel(const float* __restrict__ qfull,
+                                            const float* __restrict__ qn,
+                                            const float* __restrict__ kraw,
+                                            const float* __restrict__ kn, float* __restrict__ q,
+                                            float* __restrict__ k, float* __restrict__ gate_sig,
+                                            const double* __restrict__ freq, long long pos0,
+                                            int n_qh, int dh, int n_rot, float eps,
+                                            long long q_full_pitch, long long k_raw_pitch,
+                                            long long q_pitch, long long k_pitch,
+                                            long long g_pitch) {
+    const int row = blockIdx.x;
+    const long long row_i = blockIdx.y;
+    const bool is_q = row < n_qh;
+    const int head = is_q ? row : row - n_qh;
+    const int stride = 2 * dh;
+    const float* src = is_q ? qfull + row_i * q_full_pitch + (long long)head * stride
+                            : kraw + row_i * k_raw_pitch + (long long)head * dh;
+    const float* w = is_q ? qn : kn;
+    float* dst = is_q ? q + row_i * q_pitch + (long long)head * dh
+                      : k + row_i * k_pitch + (long long)head * dh;
+
+    __shared__ double ss;
+    if (threadIdx.x == 0) {
+        double acc = 0.0;
+        for (int i = 0; i < dh; ++i) {
+            const double v = (double)src[i];
+            acc += v * v;
+        }
+        ss = acc;
+    }
+    __syncthreads();
+    const double inv = 1.0 / sqrt(ss / (double)dh + (double)eps);
+    for (int i = threadIdx.x; i < dh; i += blockDim.x) {
+        dst[i] = (float)((double)src[i] * inv) * w[i];
+    }
+    if (is_q) {
+        const float* g = src + dh;
+        for (int i = threadIdx.x; i < dh; i += blockDim.x) {
+            gate_sig[row_i * g_pitch + (long long)head * dh + i] = q4_sigmoid(g[i]);
+        }
+    }
+    __syncthreads();
+
+    const int pairs = n_rot >> 1;
+    const long long pos = pos0 + row_i;
+    for (int j = threadIdx.x; j < pairs; j += blockDim.x) {
+        const double angle = (double)pos * freq[j];
+        double s;
+        double c;
+        sincos(angle, &s, &c);
+        const float x0 = dst[2 * j];
+        const float x1 = dst[2 * j + 1];
+        dst[2 * j] = (float)((double)x0 * c - (double)x1 * s);
+        dst[2 * j + 1] = (float)((double)x0 * s + (double)x1 * c);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The fp16 KV decode pass. Identical structure and expression order to the Q8_0
+// kernel below; only the cell decode differs (a plain `__half`, no scale), which
+// is what makes FP16 the exact default rather than a second numerics path.
+// ---------------------------------------------------------------------------
+template <int NB, int PAGE1, int TILE>
+__global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
+                                    const int* __restrict__ block_table, int page_tokens,
+                                    const int* __restrict__ ids, int n_ids, int n_kv,
+                                    const float* __restrict__ q, float* __restrict__ partial,
+                                    int n_kvh, int ratio, int n_splits, float scale) {
+    constexpr int DH = NB * 32;
+    constexpr int WARPS = 8;
+
+    __shared__ float sk[TILE][DH];
+    __shared__ float sv[TILE][DH];
+
+    const int kvh = blockIdx.x / n_splits;
+    const int split = blockIdx.x % n_splits;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const long long vec_elems = (long long)n_kvh * DH;
+    const long long page_elems = 2 * (long long)page_tokens * vec_elems;
+    const long long k_off = (long long)kvh * DH;
+    const long long v_off = k_off + (long long)page_tokens * vec_elems;
+
+    const int qh = kvh * ratio + warp;
+    const bool active = warp < ratio;
+    float qreg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qreg[i] = active ? q[(long long)qh * DH + i * 32 + lane] : 0.0f;
+    }
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    // Stage cell `t` of this split into tile slot `buf`. Liveness is
+    // block-uniform, so nothing here can make two threads disagree at a barrier.
+    auto stage = [&](int t, int buf) -> bool {
+        if (t >= n_ids) {
+            return false;
+        }
+        const int pos = __ldg(ids + t);
+        if (pos < 0 || pos >= n_kv) {
+            return false;
+        }
+        const __half* cell;
+        if (PAGE1) {
+            cell = kv + (long long)pos * (2 * vec_elems);
+        } else {
+            const int page = __ldg(block_table + pos / page_tokens);
+            const int slot = pos - (pos / page_tokens) * page_tokens;
+            cell = kv + (long long)page * page_elems + (long long)slot * vec_elems;
+        }
+        if (warp < NB) {
+            const int i = 32 * warp + lane;
+            sk[buf][i] = __half2float(__ldg(cell + k_off + i));
+            sv[buf][i] = __half2float(__ldg(cell + v_off + i));
+        }
+        return true;
+    };
+
+    for (int j = 0;; j += TILE) {
+        bool live[TILE];
+        int nst = 0;
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            live[u] = stage(split + (j + u) * n_splits, u);
+            nst += live[u] ? 1 : 0;
+        }
+        __syncthreads();  // the tile is published
+        if (nst == 0) {
+            break;  // past the end of this split, and block-uniform
+        }
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            if (!live[u] || !active) {
+                continue;
+            }
+            float logit = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                logit = fmaf(qreg[i], sk[u][i * 32 + lane], logit);
+            }
+            logit = q4_warp_sum(logit) * scale;
+            if (!isfinite(logit)) {
+                logit = -INFINITY;  // a masked cell must not poison the running max
+            }
+            if (logit != -INFINITY) {
+                const float m_new = fmaxf(m, logit);
+                const float corr = expf(m - m_new);
+                const float w = expf(logit - m_new);
+                m = m_new;
+                l = l * corr + w;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[i] = fmaf(acc[i], corr, w * sv[u][i * 32 + lane]);
+                }
+            }
+        }
+        __syncthreads();  // separates this tile's reads from the next writes
+    }
+
+    if (!active) {
+        return;
+    }
+    float* p = partial + (long long)(qh * n_splits + split) * (DH + 2);
+    if (lane == 0) {
+        p[0] = m;
+        p[1] = l;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        p[2 + i * 32 + lane] = acc[i];
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The same pass over a paged Q8_0 cache: a cell's K and V are 34-byte ggml
+// blocks, dequantized into shared once per cell and read by all heads.
+// ---------------------------------------------------------------------------
+template <int NB, int PAGE1, int TILE>
+__global__ void q4_attn_paged_q8_kernel(const q4_kv_q8_block* __restrict__ kv,
+                                        const int* __restrict__ block_table, int page_tokens,
+                                        const int* __restrict__ ids, int n_ids, int n_kv,
+                                        const float* __restrict__ q, float* __restrict__ partial,
+                                        int n_kvh, int ratio, int n_splits, float scale) {
+    constexpr int DH = NB * 32;
+    constexpr int WARPS = 8;
+
+    __shared__ float sk[TILE][DH];
+    __shared__ float sv[TILE][DH];
+
+    const int kvh = blockIdx.x / n_splits;
+    const int split = blockIdx.x % n_splits;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const int nb_tensor = n_kvh * NB;
+    const long long page_bytes = (long long)2 * page_tokens * nb_tensor * 34;
+    const long long vec_bytes = (long long)nb_tensor * 34;
+    const long long k_off = (long long)kvh * NB;
+    const long long v_off = k_off + (long long)page_tokens * nb_tensor;
+
+    const int qh = kvh * ratio + warp;
+    const bool active = warp < ratio;
+    float qreg[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qreg[i] = active ? q[(long long)qh * DH + i * 32 + lane] : 0.0f;
+    }
+    float acc[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    auto stage = [&](int t, int buf) -> bool {
+        if (t >= n_ids) {
+            return false;
+        }
+        const int pos = __ldg(ids + t);
+        if (pos < 0 || pos >= n_kv) {
+            return false;
+        }
+        const q4_kv_q8_block* cell;
+        if (PAGE1) {
+            cell = kv + (long long)pos * (2 * nb_tensor);
+        } else {
+            const int page = __ldg(block_table + pos / page_tokens);
+            const int slot = pos - (pos / page_tokens) * page_tokens;
+            cell = kv + ((long long)page * page_bytes + (long long)slot * vec_bytes) / 34;
+        }
+        if (warp < NB) {
+            const q4_kv_q8_block* kb = cell + k_off + warp;
+            const q4_kv_q8_block* vb = cell + v_off + warp;
+            sk[buf][32 * warp + lane] = __half2float(__ldg((const __half*)kb)) *
+                                        (float)__ldg((const signed char*)kb + 2 + lane);
+            sv[buf][32 * warp + lane] = __half2float(__ldg((const __half*)vb)) *
+                                        (float)__ldg((const signed char*)vb + 2 + lane);
+        }
+        return true;
+    };
+
+    for (int j = 0;; j += TILE) {
+        bool live[TILE];
+        int nst = 0;
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            live[u] = stage(split + (j + u) * n_splits, u);
+            nst += live[u] ? 1 : 0;
+        }
+        __syncthreads();
+        if (nst == 0) {
+            break;
+        }
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            if (!live[u] || !active) {
+                continue;
+            }
+            float logit = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                logit = fmaf(qreg[i], sk[u][i * 32 + lane], logit);
+            }
+            logit = q4_warp_sum(logit) * scale;
+            if (!isfinite(logit)) {
+                logit = -INFINITY;
+            }
+            if (logit != -INFINITY) {
+                const float m_new = fmaxf(m, logit);
+                const float corr = expf(m - m_new);
+                const float w = expf(logit - m_new);
+                m = m_new;
+                l = l * corr + w;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[i] = fmaf(acc[i], corr, w * sv[u][i * 32 + lane]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active) {
+        return;
+    }
+    float* p = partial + (long long)(qh * n_splits + split) * (DH + 2);
+    if (lane == 0) {
+        p[0] = m;
+        p[1] = l;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        p[2 + i * 32 + lane] = acc[i];
+    }
+}
+
+// Combine the split partials: softmax normalisation across slices, then the
+// output gate. One block per q head, so every head's normalisation is one
+// split-order sum and identical between the fp16 and Q8_0 paths.
+__global__ void q4_attn_combine_kernel(const float* __restrict__ partial,
+                                       const float* __restrict__ gate, float* __restrict__ out,
+                                       int n_qh, int n_splits, int dh) {
+    const int qh = blockIdx.x;
+    const float* base = partial + (long long)qh * n_splits * (dh + 2);
+
+    float m_all = -INFINITY;
+    for (int s = 0; s < n_splits; ++s) {
+        m_all = fmaxf(m_all, base[(long long)s * (dh + 2) + 0]);
+    }
+    float l_all = 0.0f;
+    for (int s = 0; s < n_splits; ++s) {
+        const float* p = base + (long long)s * (dh + 2);
+        l_all += p[1] * (p[0] == -INFINITY ? 0.0f : expf(p[0] - m_all));
+    }
+
+    for (int d = threadIdx.x; d < dh; d += blockDim.x) {
+        float tot = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            const float* p = base + (long long)s * (dh + 2);
+            const float c = (p[0] == -INFINITY) ? 0.0f : expf(p[0] - m_all);
+            tot += p[2 + d] * c;
+        }
+        const float res = l_all > 0.0f ? tot / l_all : 0.0f;
+        out[(long long)qh * dh + d] = res * q4_sigmoid(gate[(long long)qh * dh + d]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exact f32-softmax prefill attention over the flat f32 KV planes: one block per
+// (row, kv head), warp `w` owning q head `kh*ratio + w` with the paged kernel's
+// register layout. No packed score frame, no host round trip.
+//
+// Dense mode (`ids == nullptr`) walks the causal cells `0 .. pos0+row`; selected
+// mode (QSA) walks the per-row list, which the caller builds causal-safe. Ascending
+// cell order per output element, f32 running denominator.
+// ---------------------------------------------------------------------------
+template <int DH, int TILE>
+__global__ void q4_attn_online_rows_kernel(const float* __restrict__ q,
+                                           const float* __restrict__ kc,
+                                           const float* __restrict__ vc,
+                                           const float* __restrict__ gate,
+                                           float* __restrict__ out, const int* __restrict__ ids,
+                                           int ids_stride, const int* __restrict__ n_ids_per_row,
+                                           int pos0, int n_kv, int n_qh, int ratio, float scale,
+                                           long long q_pitch, long long kv_pitch,
+                                           long long g_pitch, long long o_pitch) {
+    __shared__ float sk[TILE][DH];
+    __shared__ float sv[TILE][DH];
+    const int row = blockIdx.x;
+    const int kh = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    constexpr int ELEMS = DH / 32;
+    const int h = kh * ratio + warp;
+    const bool active = warp < ratio;
+    const bool dense = (ids == nullptr);
+    const int T = dense ? (pos0 + row + 1) : n_ids_per_row[row];
+
+    float qreg[ELEMS];
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        qreg[i] = active ? q[(long long)row * q_pitch + (long long)h * DH + i * 32 + lane] : 0.0f;
+    }
+    float acc[ELEMS];
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    auto stage = [&](int j, int buf) -> bool {
+        if (j >= T) {
+            return false;
+        }
+        int t;
+        if (dense) {
+            t = j;
+        } else {
+            t = __ldg(ids + (long long)row * ids_stride + j);
+            if (t < 0 || t >= n_kv) {
+                return false;
+            }
+        }
+        if (warp < DH / 32) {
+            // One float4 per lane: 8 lanes cover the warp's 32-float slice.
+            const float4* kb = reinterpret_cast<const float4*>(kc + (long long)t * kv_pitch +
+                                                               (long long)kh * DH);
+            const float4* vb = reinterpret_cast<const float4*>(vc + (long long)t * kv_pitch +
+                                                               (long long)kh * DH);
+            float4* sk4 = reinterpret_cast<float4*>(sk[buf]);
+            float4* sv4 = reinterpret_cast<float4*>(sv[buf]);
+            const int q4 = warp * 8 + (lane >> 2);
+            sk4[q4] = __ldg(kb + q4);
+            sv4[q4] = __ldg(vb + q4);
+        }
+        return true;
+    };
+
+    for (int j0 = 0; j0 < T; j0 += TILE) {
+        bool live[TILE];
+        int nst = 0;
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            live[u] = stage(j0 + u, u);
+            nst += live[u] ? 1 : 0;
+        }
+        __syncthreads();
+        if (nst == 0) {
+            break;
+        }
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            if (!live[u] || !active) {
+                continue;
+            }
+            float logit = 0.0f;
+#pragma unroll
+            for (int i = 0; i < ELEMS; ++i) {
+                logit = __fadd_rn(logit, __fmul_rn(qreg[i], sk[u][i * 32 + lane]));
+            }
+            // Broadcast warp sum: every lane needs the same logit, or each lane
+            // runs its own softmax state.
+            logit = q4_warp_sum(logit);
+            logit *= scale;
+            if (!isfinite(logit)) {
+                logit = -INFINITY;
+            }
+            if (logit != -INFINITY) {
+                if (logit <= m) {
+                    const float w = expf(logit - m);
+                    l += w;
+#pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) {
+                        acc[i] = fmaf(w, sv[u][i * 32 + lane], acc[i]);
+                    }
+                } else {
+                    const float corr = expf(m - logit);
+                    m = logit;
+                    l = l * corr + 1.0f;
+#pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) {
+                        acc[i] = fmaf(acc[i], corr, sv[u][i * 32 + lane]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active) {
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        const int idx = i * 32 + lane;
+        // `gate` already holds sigmoid(gate): qk_prep wrote it.
+        const float g = gate[(long long)row * g_pitch + (long long)h * DH + idx];
+        out[(long long)row * o_pitch + (long long)h * DH + idx] =
+            (l > 0.0f ? acc[i] / l : 0.0f) * g;
+    }
+}
+
+static int q4_blocks(int n, int threads) { return (n + threads - 1) / threads; }
+
+// Splits and scratch/geometry checks shared by both decode paths.
+static bool q4_attn_ok(int n_qh, int n_kvh, int dh, int n_ids, float* scratch,
+                       long long scratch_bytes, int& ratio, int& n_splits) {
+    if (n_qh <= 0 || n_kvh <= 0 || n_qh % n_kvh != 0 || n_ids < 0 || dh != 256) {
+        return false;
+    }
+    ratio = n_qh / n_kvh;
+    if (ratio > 8) {
+        return false;  // shared-KV kernel: 8 warps of 256 pooled dims
+    }
+    // One slice per 32 cells: two blocks per kv head would leave 18 SMs idle on a
+    // 4K window, and the cell loop is latency bound on the staged KV load.
+    n_splits = n_ids == 0 ? 1 : (n_ids + 31) / 32;
+    if (n_splits > 32) {
+        n_splits = 32;
+    }
+    const long long need = (long long)n_qh * n_splits * (dh + 2) * 4;
+    return scratch != nullptr && scratch_bytes >= need;
+}
+
+extern "C" {
+
+void inkwell_qwen4_attn_qk_prep(const float* qfull, const float* qn, const float* kraw,
+                                const float* kn, float* q, float* k, float* gate_sig,
+                                const double* freq, long long pos, int n_qh, int n_kvh, int dh,
+                                int n_rot, float eps, void* stream) {
+    if (qfull == nullptr || qn == nullptr || kraw == nullptr || kn == nullptr || q == nullptr ||
+        k == nullptr || gate_sig == nullptr || freq == nullptr || n_qh <= 0 || n_kvh <= 0 ||
+        dh <= 0 || n_rot <= 0 || (n_rot & 1) != 0 || n_rot > dh) {
+        return;
+    }
+    const dim3 grid((unsigned)(n_qh + n_kvh), 1, 1);
+    q4_attn_qk_prep_rows_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        qfull, qn, kraw, kn, q, k, gate_sig, freq, pos, n_qh, dh, n_rot, eps,
+        (long long)2 * dh, (long long)dh, (long long)dh, (long long)dh, (long long)dh);
+}
+
+void inkwell_qwen4_attn_qk_prep_rows(const float* qfull, const float* qn, const float* kraw,
+                                     const float* kn, float* q, float* k, float* gate_sig,
+                                     const double* freq, long long pos0, int rows, int n_qh,
+                                     int n_kvh, int dh, int n_rot, float eps,
+                                     long long q_full_pitch, long long k_raw_pitch,
+                                     long long q_pitch, long long k_pitch, long long g_pitch,
+                                     void* stream) {
+    if (qfull == nullptr || qn == nullptr || kraw == nullptr || kn == nullptr || q == nullptr ||
+        k == nullptr || gate_sig == nullptr || freq == nullptr || n_qh <= 0 || n_kvh <= 0 ||
+        dh <= 0 || n_rot <= 0 || (n_rot & 1) != 0 || n_rot > dh || rows <= 0) {
+        return;
+    }
+    const dim3 grid((unsigned)(n_qh + n_kvh), (unsigned)rows, 1);
+    q4_attn_qk_prep_rows_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        qfull, qn, kraw, kn, q, k, gate_sig, freq, pos0, n_qh, dh, n_rot, eps, q_full_pitch,
+        k_raw_pitch, q_pitch, k_pitch, g_pitch);
+}
+
+void inkwell_qwen4_attn_fp16(const void* kv, const int* block_table, int page_tokens,
+                             const int* ids, int n_ids, int n_kv, const float* q,
+                             const float* gate, float* out, int n_qh, int n_kvh, int dh,
+                             float scale, float* scratch, long long scratch_bytes, void* stream) {
+    int ratio = 0;
+    int n_splits = 0;
+    if (kv == nullptr || block_table == nullptr || page_tokens <= 0 || ids == nullptr ||
+        q == nullptr || gate == nullptr || out == nullptr || n_kv <= 0 ||
+        !q4_attn_ok(n_qh, n_kvh, dh, n_ids, scratch, scratch_bytes, ratio, n_splits)) {
+        return;
+    }
+    const int grid = n_kvh * n_splits;
+    const cudaStream_t s = (cudaStream_t)stream;
+    if (page_tokens == 1) {
+        q4_attn_fp16_kernel<8, 1, 4><<<grid, 256, 0, s>>>(
+            (const __half*)kv, block_table, page_tokens, ids, n_ids, n_kv, q, scratch, n_kvh,
+            ratio, n_splits, scale);
+    } else {
+        q4_attn_fp16_kernel<8, 0, 4><<<grid, 256, 0, s>>>(
+            (const __half*)kv, block_table, page_tokens, ids, n_ids, n_kv, q, scratch, n_kvh,
+            ratio, n_splits, scale);
+    }
+    q4_attn_combine_kernel<<<n_qh, 256, 0, s>>>(scratch, gate, out, n_qh, n_splits, dh);
+}
+
+void inkwell_qwen4_attn_paged_q8(const void* kv, const int* block_table, int page_tokens,
+                                 const int* ids, int n_ids, int n_kv, const float* q,
+                                 const float* gate, float* out, int n_qh, int n_kvh, int dh,
+                                 float scale, float* scratch, long long scratch_bytes,
+                                 void* stream) {
+    int ratio = 0;
+    int n_splits = 0;
+    if (kv == nullptr || block_table == nullptr || page_tokens <= 0 || ids == nullptr ||
+        q == nullptr || gate == nullptr || out == nullptr || n_kv <= 0 ||
+        !q4_attn_ok(n_qh, n_kvh, dh, n_ids, scratch, scratch_bytes, ratio, n_splits)) {
+        return;
+    }
+    const int grid = n_kvh * n_splits;
+    const cudaStream_t s = (cudaStream_t)stream;
+    if (page_tokens == 1) {
+        q4_attn_paged_q8_kernel<8, 1, 4><<<grid, 256, 0, s>>>(
+            (const q4_kv_q8_block*)kv, block_table, page_tokens, ids, n_ids, n_kv, q, scratch,
+            n_kvh, ratio, n_splits, scale);
+    } else {
+        q4_attn_paged_q8_kernel<8, 0, 4><<<grid, 256, 0, s>>>(
+            (const q4_kv_q8_block*)kv, block_table, page_tokens, ids, n_ids, n_kv, q, scratch,
+            n_kvh, ratio, n_splits, scale);
+    }
+    q4_attn_combine_kernel<<<n_qh, 256, 0, s>>>(scratch, gate, out, n_qh, n_splits, dh);
+}
+
+void inkwell_qwen4_attn_online_rows(const float* q, const float* kc, const float* vc,
+                                    const float* gate, float* out, const int* ids, int ids_stride,
+                                    const int* n_ids_per_row, int rows, int pos0, int n_kv,
+                                    int n_kh, int n_qh, int dh, float scale, long long q_pitch,
+                                    long long kv_pitch, long long g_pitch, long long o_pitch,
+                                    void* stream) {
+    if (q == nullptr || kc == nullptr || vc == nullptr || gate == nullptr || out == nullptr ||
+        rows <= 0 || n_kh <= 0 || n_qh <= 0 || n_qh % n_kh != 0 || dh != 256 || pos0 < 0 ||
+        n_kv <= 0) {
+        return;
+    }
+    if (ids != nullptr && (ids_stride <= 0 || n_ids_per_row == nullptr)) {
+        return;
+    }
+    const int ratio = n_qh / n_kh;
+    const dim3 grid((unsigned)rows, (unsigned)n_kh, 1);
+    q4_attn_online_rows_kernel<256, 4><<<grid, 256, 0, (cudaStream_t)stream>>>(
+        q, kc, vc, gate, out, ids, ids_stride, n_ids_per_row, pos0, n_kv, n_qh, ratio, scale,
+        q_pitch, kv_pitch, g_pitch, o_pitch);
+}
+
+}  // extern "C"
