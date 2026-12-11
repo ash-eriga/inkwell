@@ -1,11 +1,13 @@
 [package]
 name = "inkwell-cuda"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
+description = "Inkwell V0.2 CUDA: clang per-TU build, runtime FFI, buffers/streams/events/graphs, refop parity harness"
 build = "build.rs"
 links = "inkwell_cuda"
 
+[dependencies]
+inkwell-core = { workspace = true }
+
 [lints]
 workspace = true
-
-[dependencies]

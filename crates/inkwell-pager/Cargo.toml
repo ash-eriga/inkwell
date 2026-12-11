@@ -1,10 +1,11 @@
 [package]
 name = "inkwell-pager"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
+description = "Inkwell V0.2 expert pager: LFU pool, O(1) class buckets, speculative prefetch"
+
+[dependencies]
+inkwell-core = { workspace = true }
 
 [lints]
 workspace = true
-
-[dependencies]
-inkwell-core = { path = "../inkwell-core" }

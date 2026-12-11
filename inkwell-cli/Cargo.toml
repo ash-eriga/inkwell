@@ -1,27 +1,22 @@
 [package]
 name = "inkwell-cli"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
+description = "Inkwell V0.2 CLI: chat REPL, server + SSE (feature `server`), model picker"
 
 [[bin]]
 name = "inkwell"
 path = "src/main.rs"
 
-[dependencies]
-inkwell-gguf = { path = "../crates/inkwell-gguf" }
-inkwell-core = { path = "../crates/inkwell-core" }
-inkwell-tokenizer = { path = "../crates/inkwell-tokenizer" }
-inkwell-model = { path = "../crates/inkwell-model" }
-inkwell-kv = { path = "../crates/inkwell-kv" }
-inkwell-pager = { path = "../crates/inkwell-pager" }
-inkwell-sampler = { path = "../crates/inkwell-sampler" }
-inkwell-graph = { path = "../crates/inkwell-graph" }
-inkwell-spec = { path = "../crates/inkwell-spec" }
-inkwell-st = { path = "../crates/inkwell-st" }
+[features]
+default = []
+server = ["dep:serde", "dep:serde_json"]
 
-inkwell-run = { path = "../crates/inkwell-run" }
-libc = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+[dependencies]
+inkwell-core = { workspace = true }
+inkwell-engine = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
 [lints]
 workspace = true

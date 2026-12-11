@@ -1,13 +1,13 @@
 [package]
 name = "inkwell-tokenizer"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
+description = "Inkwell V0.2 tokenizer: HF tokenizer.json + GGUF tables, hand-rolled pre-tokenizer"
 
 [dependencies]
-inkwell-gguf = { path = "../inkwell-gguf" }
-fancy-regex = "0.14"
-rustc-hash = "2.1"
-thiserror = "2"
+inkwell-core = { workspace = true }
+thiserror = { workspace = true }
+rustc-hash = { workspace = true }
 
 [lints]
 workspace = true

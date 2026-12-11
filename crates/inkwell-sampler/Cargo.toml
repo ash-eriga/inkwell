@@ -1,9 +1,12 @@
 [package]
 name = "inkwell-sampler"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
+description = "Inkwell V0.2 sampler: fused penalties -> top-k -> pick chain"
+
+[dependencies]
+inkwell-core = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true
-
-[dependencies]
