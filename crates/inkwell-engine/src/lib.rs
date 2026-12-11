@@ -4,6 +4,8 @@
 //! P0 ships the dependency spine and session surface; the step path lands in
 //! P1-P3.
 
+pub mod inkling;
+
 use inkwell_core::{InklingConfig, ModelKind, Qwen4Config, Result};
 
 /// Which checkpoint the engine was built for, with its typed config.

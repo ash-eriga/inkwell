@@ -1,0 +1,75 @@
+//! Inkling-2-Mini end-to-end bench and golden-parity harness.
+//!
+//! `cargo run --release -p inkwell-engine --example inkling_bench -- <model_dir> [max_ctx] [gens]`
+//!
+//! Reproduces the TASK-1 baseline protocol: prompt `The capital of France is`
+//! (no BOS), last prompt token seeds decode, 64 greedy tokens, then prints
+//! timings, VRAM, and the generated text line (`generated text: "..."`).
+
+use std::path::PathBuf;
+use std::time::Instant;
+
+use inkwell_engine::inkling::InklingEngine;
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "bench arithmetic; magnitudes exact in f32/f64 at these sizes"
+)]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("usage: inkling_bench <model_dir> [max_ctx] [gens] [prompt]");
+        std::process::exit(2);
+    }
+    let dir = PathBuf::from(&args[1]);
+    let max_ctx: usize = args.get(2).map_or(512, |v| v.parse().unwrap_or(512));
+    let gens: usize = args.get(3).map_or(64, |v| v.parse().unwrap_or(64));
+    let prompt_text = args
+        .get(4)
+        .cloned()
+        .unwrap_or_else(|| "The capital of France is".to_owned());
+
+    let t_load = Instant::now();
+    let mut eng = InklingEngine::load(&dir, max_ctx)?;
+    let load_s = t_load.elapsed().as_secs_f64();
+    let tok = eng.tokenizer();
+    let prompt: Vec<u32> = tok.encode(&prompt_text);
+    eprintln!("prompt {prompt_text:?} -> {prompt:?}");
+    eprintln!(
+        "load {load_s:.1}s, vram {:.0} MiB, pinned {:.0} MiB",
+        eng.vram_bytes as f64 / 1024.0 / 1024.0,
+        eng.pinned_bytes as f64 / 1024.0 / 1024.0
+    );
+
+    // startup gate: load -> first generated token
+    let t0 = Instant::now();
+    eng.reset();
+    eng.prefill(&prompt[..prompt.len() - 1])?;
+    let mut id = prompt[prompt.len() - 1];
+    let mut gen: Vec<u32> = Vec::with_capacity(gens);
+    let first = eng.step_greedy(id)?;
+    gen.push(first);
+    id = first;
+    let startup_s = t0.elapsed().as_secs_f64();
+
+    // timed decode
+    let t1 = Instant::now();
+    for _ in 1..gens {
+        let next = eng.step_greedy(id)?;
+        gen.push(next);
+        id = next;
+    }
+    let dec_s = t1.elapsed().as_secs_f64() / (gens - 1).max(1) as f64;
+
+    let text = eng.tokenizer().decode(&gen)?;
+    eprintln!("startup (load->first token) {startup_s:.2}s");
+    eprintln!("decode {gens} tok in {:.3}s = {:.1} tok/s ({:.1} ms/tok)", dec_s * f64::from(gens as u32), 1.0 / dec_s, dec_s * 1000.0);
+    println!("generated text: {text:?}");
+
+    if prompt_text == "The capital of France is" && gens >= 8 {
+        let ok = text.starts_with(" Paris. The capital of the United States is Washington, D.C.");
+        eprintln!("golden gate: {}", if ok { "PASS" } else { "FAIL" });
+    }
+    Ok(())
+}

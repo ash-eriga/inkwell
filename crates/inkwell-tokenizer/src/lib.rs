@@ -8,7 +8,7 @@ mod unicode;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 
-use pretok::PreTok;
+pub use pretok::PreTok;
 use rustc_hash::FxHashMap;
 
 use inkwell_core::Error;

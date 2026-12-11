@@ -12,6 +12,7 @@ inkwell-kv = { workspace = true }
 inkwell-pager = { workspace = true }
 inkwell-cuda = { workspace = true }
 inkwell-sampler = { workspace = true }
+memmap2 = { workspace = true }
 
 [lints]
 workspace = true
