@@ -1,0 +1,293 @@
+//! Persistent device state: the per-layer `DeltaNet` states and conv rings,
+//! the fp16 full-attention arenas, the QSA pool-key stores, the expert banks
+//! and the MTP drafter's KV ring — everything that survives between tokens.
+//!
+//! Sizing is bump-order: weights first, then states, then KV, then the `MoE`
+//! banks take what is left. The per-step scratch planes live in their own
+//! arena ([`Scratch`]) so a step can recycle it wholesale.
+
+use inkwell_core::Result;
+use inkwell_cuda::arena::DeviceSlice;
+use inkwell_cuda::qwen4 as k;
+
+/// Q8 pooled-key row bytes: 4 indexer heads x 34-byte `Q8_0` blocks.
+pub const QSA_ROW: usize = 4 * 34;
+/// Pooled keys hold this many cells.
+pub const QSA_POOL: usize = 4;
+/// Cells a decode attends over once the layer is past the dense boundary.
+pub const QSA_DENSE_CELLS: usize = 2048;
+/// Pools a sparse decode selects (2048 cells).
+pub const QSA_TOP_POOLS: usize = 512;
+/// MTP drafter ring slots.
+pub const MTP_KV_POS: usize = 8192;
+/// MTP drafter cell bytes: the ring is fp16 (`2 * n_kvh * dh` halfs).
+pub const MTP_CELL: usize = 2 * 2 * 256 * 2;
+/// `DeltaNet` inner width: `n_vh * d_state` (the v stream and the z gate).
+pub const SSM_D_INNER: usize = k::SSM_N_V_HEAD * k::SSM_D_STATE;
+
+/// One recurrent layer's `DeltaNet` state planes.
+#[derive(Debug)]
+pub struct RecState {
+    /// `[32][128][128]` f32
+    pub state: DeviceSlice,
+    /// `(k-1) * 8192` f32 ring
+    pub conv: DeviceSlice,
+    /// `4 * DELTANET_PENDING` f32 (the verify's staged updates; slot `r - 1`
+    /// holds row `r`'s withheld rank-1 update)
+    pub pending: DeviceSlice,
+    /// conv-ring snapshots: `snaps[j]` is the ring before verify row `j + 1`,
+    /// which is the ring a rollback to `j` accepted rows restores
+    pub snaps: Vec<DeviceSlice>,
+}
+
+/// One full-attention layer's sparse-tier state.
+#[derive(Debug)]
+pub struct AttnState {
+    /// fp16 arena, `cap * 2 * n_kvh * dh` halfs (flat, one cell per position)
+    pub kv: DeviceSlice,
+    /// Q8 pooled-key store, `max_pools * QSA_ROW` bytes
+    pub qsa: DeviceSlice,
+    /// live cell count (the position appended next)
+    pub cells: usize,
+    /// pool accumulator over the pool being filled (128 `idx_key` values)
+    pub acc: Vec<f32>,
+    /// cells in the accumulator
+    pub acc_n: usize,
+    /// flushed pools
+    pub pools: usize,
+}
+
+/// One scratch plane, row-sliced on demand.
+#[derive(Debug)]
+struct Plane {
+    rows: usize,
+    row_elems: usize,
+    elem_bytes: usize,
+    s: DeviceSlice,
+}
+
+impl Plane {
+    fn row(&self, r: usize) -> DeviceSlice {
+        self.s
+            .range(r * self.row_elems * self.elem_bytes, self.row_elems * self.elem_bytes)
+    }
+}
+
+/// The per-step scratch: one slab per logical plane, row-sliced on demand.
+#[derive(Debug)]
+pub struct Scratch {
+    planes: Vec<(&'static str, Plane)>,
+}
+
+/// `(plane, row elements, element bytes)` triples for the decode scratch.
+///
+/// Every plane is row-major with the row pitch equal to its per-row element
+/// count, so `row(r)` is one contiguous row and the batched kernels' pitched
+/// views line up with the single-row launches.
+#[must_use]
+pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
+    let f = 4usize;
+    let vocab = 248_320usize;
+    vec![
+        // residual stream and the hyper-connection mixers
+        ("res", rows * k::HC_MULT * k::N_EMBD, f),
+        ("xn", rows * k::HC_MULT * k::N_EMBD, f),
+        ("li_rank", rows * k::HC_RANK, f),
+        ("li_inj", rows * k::HC_MULT, f),
+        ("gate", rows * k::HC_MULT * k::N_EMBD, f),
+        ("mixed", rows * k::N_EMBD, f),
+        // per-half projection output (the layer half's own contribution)
+        ("y", rows * k::HC_MULT * k::N_EMBD, f),
+        // DeltaNet half
+        ("qkv", rows * k::SSM_CONV_CHANNELS, f),
+        ("z", rows * SSM_D_INNER, f),
+        ("ba", rows * 2 * k::SSM_N_V_HEAD, f),
+        ("bg", rows * 2 * k::SSM_N_V_HEAD, f),
+        ("conv_out", rows * k::SSM_CONV_CHANNELS, f),
+        ("dn_norm", rows * SSM_D_INNER, f),
+        ("dn_out", rows * SSM_D_INNER, f),
+        // full-attention half
+        ("qfull", rows * k::N_HEAD * 2 * k::HEAD_DIM, f),
+        ("kk", rows * k::N_HEAD_KV * k::HEAD_DIM, f),
+        ("vv", rows * k::N_HEAD_KV * k::HEAD_DIM, f),
+        ("q", rows * k::N_HEAD * k::HEAD_DIM, f),
+        ("gsig", rows * k::N_HEAD * k::HEAD_DIM, f),
+        ("attn_out", rows * k::N_HEAD * k::HEAD_DIM, f),
+        ("sel_ids", rows * MTP_KV_POS, 4),
+        ("idx", rows * 640, f),
+        ("idx_q", rows * k::IDX_N_HEAD * k::IDX_DIM, f),
+        // FFN half
+        ("router", rows * k::N_EXPERT, f),
+        ("moe_ids", rows * k::N_EXPERT_USE, 4),
+        ("moe_w", rows * k::N_EXPERT_USE, f),
+        ("sh_gu", rows * 2 * 512, f),
+        ("sh_act", rows * 512, f),
+        ("sh_y", rows * k::N_EMBD, f),
+        ("moe_dn", rows * k::N_EXPERT_USE * k::N_EMBD, f),
+        // routed-expert chain scratch (distinct from the shared expert's)
+        ("r_gu", rows * 2 * 512, f),
+        ("r_act", rows * 512, f),
+        ("xd", rows * 512, f),
+        // shared EXL3 scratch: hadamard outputs and gemv tile buffers
+        ("xh", rows * 4096, f),
+        ("t_wide", rows * 2 * k::SSM_CONV_CHANNELS, f),
+        ("t_z", rows * 2 * SSM_D_INNER, f),
+        ("t2", rows * 2 * k::N_EMBD, f),
+        ("t1", rows * 2 * 512, f),
+        ("t_idx", rows * 2 * 640, f),
+        ("t_head", rows * 2 * vocab, f),
+        // head
+        ("head_li", rows * k::HC_RANK, f),
+        ("head_gate", rows * k::HC_MULT * k::N_EMBD, f),
+        ("hidden", rows * k::N_EMBD, f),
+        ("logits", rows * vocab, f),
+        ("argmax", rows, 4),
+        ("argmax_val", rows, 4),
+        // Engram (PLE)
+        ("ple_emb", rows * k::N_EMBD, f),
+        ("ple_key", rows * k::HC_MULT * k::N_EMBD, f),
+        ("ple_val", rows * k::N_EMBD, f),
+        ("ple_gate", rows * k::HC_MULT * k::N_EMBD, f),
+        ("ple_qnorm", rows * k::HC_MULT * k::N_EMBD, f),
+        ("ple_normed", rows * k::HC_MULT * k::N_EMBD, f),
+        ("ple_conv", rows * k::HC_MULT * k::N_EMBD, f),
+        // the MTP drafter's own planes (single-row use, between passes)
+        ("m_res_in", rows * k::HC_MULT * k::N_EMBD, f),
+        ("m_res_a", rows * k::HC_MULT * k::N_EMBD, f),
+        ("m_xn", rows * k::HC_MULT * k::N_EMBD, f),
+        ("m_gate", rows * k::HC_MULT * k::N_EMBD, f),
+        ("m_mixed", rows * k::N_EMBD, f),
+        ("m_cat", rows * 2 * k::N_EMBD, f),
+        ("m_emb", rows * k::N_EMBD, f),
+        ("m_mvec", rows * k::N_EMBD, f),
+    ]
+}
+
+impl Scratch {
+    /// Allocate every decode plane for `rows` rows.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when the arena is full.
+    pub fn new(arena: &mut inkwell_cuda::arena::VramArena, rows: usize) -> Result<Self> {
+        let mut planes = Vec::new();
+        for (name, elems, eb) in plane_specs(rows) {
+            let s = arena.alloc(elems * eb)?;
+            planes.push((
+                name,
+                Plane {
+                    rows,
+                    row_elems: elems / rows.max(1),
+                    elem_bytes: eb,
+                    s,
+                },
+            ));
+        }
+        Ok(Self { planes })
+    }
+
+    fn find(&self, name: &str) -> &Plane {
+        self.planes
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map_or_else(|| panic!("scratch plane {name} missing"), |(_, p)| p)
+    }
+
+    /// The plane's full slice (all rows).
+    ///
+    /// # Panics
+    /// Unknown plane name (a programming error).
+    #[must_use]
+    pub fn all(&self, name: &str) -> DeviceSlice {
+        self.find(name).s
+    }
+
+    /// One row's slice of a plane.
+    ///
+    /// # Panics
+    /// Unknown plane name, or `r` past the plane's row count.
+    #[must_use]
+    pub fn row(&self, name: &str, r: usize) -> DeviceSlice {
+        let p = self.find(name);
+        assert!(r < p.rows, "row {r} past plane {name} rows {}", p.rows);
+        p.row(r)
+    }
+
+    /// Plane width per row, in elements.
+    ///
+    /// # Panics
+    /// Unknown plane name.
+    #[must_use]
+    pub fn width(&self, name: &str) -> usize {
+        self.find(name).row_elems
+    }
+}
+
+/// `nky` k-slice split for a GEMV: the occupancy rule the parity suite's
+/// engine lane uses (`tk >= 128` splits in two).
+#[must_use]
+pub fn nky_of(k: usize) -> usize {
+    if k / 16 >= 128 { 2 } else { 1 }
+}
+
+/// Attention split scratch bytes for `n_ids` cells.
+#[must_use]
+pub fn attn_scratch_bytes(n_ids: usize) -> usize {
+    let splits = 32.min(n_ids.div_ceil(32).max(1));
+    k::N_HEAD * splits * (256 + 2) * 4
+}
+
+/// Per-layer QSA bookkeeping across a verify group.
+#[derive(Debug, Clone, Copy)]
+pub struct QsaMark {
+    /// live KV cells (the fp16 store's append position)
+    pub cells: usize,
+    /// accumulated pool key sum (128 values)
+    pub acc: [f32; 128],
+    /// cells in the accumulator
+    pub acc_n: usize,
+    /// flushed pools
+    pub pools: usize,
+}
+
+impl AttnState {
+    /// Snapshot the layer's store state (for a verify rollback).
+    #[must_use]
+    pub fn mark(&self) -> QsaMark {
+        let mut acc = [0.0f32; 128];
+        for (a, v) in acc.iter_mut().zip(&self.acc) {
+            *a = *v;
+        }
+        QsaMark {
+            cells: self.cells,
+            acc,
+            acc_n: self.acc_n,
+            pools: self.pools,
+        }
+    }
+
+    /// Restore a snapshot exactly.
+    pub fn restore(&mut self, m: QsaMark) {
+        self.cells = m.cells;
+        self.acc.copy_from_slice(&m.acc);
+        self.acc_n = m.acc_n;
+        self.pools = m.pools;
+    }
+}
+
+/// The verify batch's per-row store snapshots, taken inside the layer loop
+/// after each row's full-attention half.
+#[derive(Debug, Default)]
+pub struct RowMarks {
+    /// one mark list per row; entry `i` is the `i`-th full-attention layer
+    pub rows: Vec<Vec<QsaMark>>,
+}
+
+impl RowMarks {
+    /// Empty marks for `rows` rows.
+    #[must_use]
+    pub fn new(rows: usize) -> Self {
+        Self {
+            rows: vec![Vec::new(); rows],
+        }
+    }
+}

@@ -1,12 +1,13 @@
 //! The direct driver: per-block-kind step functions, prefill, M=4 spec
 //! verify, `MoE` dispatch and expert tiering, CUDA-graph capture. No graph
 //! builder, no callbacks - the engine launches kernels directly (DESIGN §2).
-//! P0 ships the dependency spine and session surface; the step path lands in
-//! P1-P3.
+//! P0 shipped the dependency spine and session surface; P3 lands the Qwen4
+//! engine.
 
 pub mod inkling;
+pub mod qwen4;
 
-use inkwell_core::{InklingConfig, ModelKind, Qwen4Config, Result};
+use inkwell_core::{Error, InklingConfig, ModelKind, Qwen4Config, Result};
 
 /// Which checkpoint the engine was built for, with its typed config.
 #[derive(Debug)]
@@ -37,27 +38,31 @@ pub struct Session {
 
 /// The engine over a loaded model.
 #[derive(Debug)]
-pub struct Engine {
-    /// typed model config
-    pub config: ModelConfig,
-    /// per-request state
-    pub session: Session,
+pub enum Engine {
+    /// The Qwen4-35B-A3B engine (EXL3 checkpoints).
+    Qwen4(qwen4::Engine),
 }
 
 impl Engine {
-    /// Build an engine for a model config. P0 placeholder: weights arrive
-    /// with the loader phase.
+    /// Build an engine for a model config: the Qwen4 family loads its
+    /// checkpoint (`INKWELL_MODEL` names the directory); the Inkling family
+    /// waits for its own phase.
     ///
     /// # Errors
-    /// [`inkwell_core::Error::Config`] when the config fails validation;
-    /// [`inkwell_core::Error::Unsupported`] until the P1/P2 phases land.
+    /// [`Error::Config`] when the config fails validation;
+    /// [`Error::Unsupported`] for the families without an engine yet.
     pub fn new(config: &ModelConfig) -> Result<Self> {
         match config {
-            ModelConfig::Inkling(c) => c.validate()?,
-            ModelConfig::Qwen4(c) => c.validate()?,
+            ModelConfig::Inkling(c) => {
+                c.validate()?;
+                Err(Error::Unsupported(
+                    "the inkling engine lands with its own phase".to_owned(),
+                ))
+            }
+            ModelConfig::Qwen4(c) => {
+                c.validate()?;
+                Ok(Self::Qwen4(qwen4::Engine::new(config)?))
+            }
         }
-        Err(inkwell_core::Error::Unsupported(
-            "engine step path lands with the P1/P2 phases".to_owned(),
-        ))
     }
 }

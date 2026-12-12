@@ -14,5 +14,12 @@ inkwell-cuda = { workspace = true }
 inkwell-sampler = { workspace = true }
 memmap2 = { workspace = true }
 
+[features]
+# Bring-up arm: every fused-glue call site runs its slow host fallback
+# (D2H, CPU, H2D) so the engine compiles and can be correctness-brought-up
+# before the P2-Glue kernels land. The device path is the only supported
+# configuration for the benchmark gates.
+host-glue = []
+
 [lints]
 workspace = true
