@@ -467,6 +467,7 @@ unsafe extern "C" {
         out: *mut f32,
         ncols: i32,
         n_slots: i32,
+        rows: i32,
         stream: cudaStream_t,
     );
     fn inkwell_q4_moe_gate_up(
@@ -1792,11 +1793,16 @@ pub fn moe_gather(
     check(ctx)
 }
 
-/// `out[c] = sum_s w[s] * dn[s][c] + shared[c]`: the routed experts' weighted sum
-/// with the shared expert folded in, one pass.
+/// `out[r][c] = sum_s w[r][s] * dn[r][s][c] + shared[r][c]`: the routed
+/// experts' weighted sum with the shared expert folded in, all rows in one
+/// launch (`dn` is `rows` x `n_slots` x `ncols`, `w` `rows` x `n_slots`).
 ///
 /// # Errors
 /// [`Error::Invalid`] on a bad shape, [`Error::Cuda`] on launch failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the launch ABI mirrors the C signature"
+)]
 pub fn moe_combine(
     dn: &DeviceSlice,
     w: &DeviceSlice,
@@ -1804,13 +1810,15 @@ pub fn moe_combine(
     out: &DeviceSlice,
     ncols: usize,
     n_slots: usize,
+    rows: usize,
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "qwen4_moe_combine";
     let c = dim(ctx, "ncols", ncols)?;
     let s = dim(ctx, "n_slots", n_slots)?;
+    let r = dim(ctx, "rows", rows)?;
     let sh: *const f32 = shared.map_or(core::ptr::null(), |s| s.as_const_ptr().cast());
-    // SAFETY: live device buffers; `dn` is n_slots x ncols and `w` n_slots.
+    // SAFETY: live device buffers; `dn` is rows x n_slots x ncols, `w` rows x n_slots.
     unsafe {
         inkwell_qwen4_moe_combine(
             dn.as_f32(),
@@ -1819,6 +1827,7 @@ pub fn moe_combine(
             out.as_f32(),
             c,
             s,
+            r,
             stream.raw(),
         );
     }

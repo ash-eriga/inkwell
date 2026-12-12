@@ -178,6 +178,7 @@ fn entry(e: &mut Engine) -> Result<()> {
             &res_a0.range(s * 2048 * 4, 2048 * 4),
             k::N_EMBD,
             1,
+            1,
             &e.gpu.streams.compute,
         )?;
     }
@@ -439,6 +440,7 @@ fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
         &y,
         k::N_EMBD,
         k::N_EXPERT_USE,
+        1,
         s,
     )?;
     let res_a = e.scratch.all("m_res_a");
@@ -711,13 +713,13 @@ pub fn group(e: &mut Engine, t0: u32) -> Result<GroupOut> {
     profile::count("groups", 1);
     profile::count("drafts_proposed", kd as u64);
     profile::count("tokens_emitted", (a + 1) as u64);
-    for j in 0..kd {
+    for (j, name) in ALPHA.iter().enumerate().take(kd) {
         // alpha_j = P(the trunk reproduces draft j); the denominator is
         // `groups` (the chain always proposes all kd drafts), so the dump's
         // alpha_j = hits_j / groups.
-        profile::count(ALPHA[j], 0);
+        profile::count(name, 0);
         if j < hits {
-            profile::count(ALPHA[j], 1);
+            profile::count(name, 1);
         }
     }
     if a + 1 < rows {

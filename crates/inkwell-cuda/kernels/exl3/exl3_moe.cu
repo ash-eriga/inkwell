@@ -373,6 +373,20 @@ extern "C" __global__ void inkwell_swiglu_pair(float* __restrict__ y, const floa
     y[i] = (g / (1.f + expf(-g))) * u;
 }
 
+// swiglu over two contiguous `[nslots, ncols]` blocks of one buffer: the
+// gate block at `gu[0..nslots*ncols)`, the up block at
+// `gu[un..un+nslots*ncols)` (the batched gate/up projections' layout).
+extern "C" __global__ void inkwell_swiglu_split(float* __restrict__ y,
+                                                const float* __restrict__ gu,
+                                                long long un, long long nslots,
+                                                long long ncols) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= nslots * ncols) return;
+    const float g = gu[i];
+    const float u = gu[un + i];
+    y[i] = (g / (1.f + expf(-g))) * u;
+}
+
 // out[c] = sum_s w[s] * sd[s] * dn[s*ncols + c] (sd == nullptr -> 1.0).
 extern "C" __global__ void inkwell_expert_wsum(const float* __restrict__ dn,
                                                const float* __restrict__ w,
@@ -399,6 +413,13 @@ extern "C" void inkwell_exl3_swiglu_pair(float* y, const float* gu, long long ns
     const long long n = nslots * ncols;
     inkwell_swiglu_pair<<<static_cast<unsigned>((n + 255) / 256), 256, 0,
                           static_cast<cudaStream_t>(stream)>>>(y, gu, nslots, ncols);
+}
+
+extern "C" void inkwell_exl3_swiglu_split(float* y, const float* gu, long long un,
+                                          long long nslots, long long ncols, void* stream) {
+    const long long n = nslots * ncols;
+    inkwell_swiglu_split<<<static_cast<unsigned>((n + 255) / 256), 256, 0,
+                           static_cast<cudaStream_t>(stream)>>>(y, gu, un, nslots, ncols);
 }
 
 extern "C" void inkwell_exl3_expert_wsum(const float* dn, const float* w, const float* sd,

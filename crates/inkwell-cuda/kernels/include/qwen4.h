@@ -204,8 +204,9 @@ void inkwell_qwen4_moe_route(const float* logits, int* ids, float* weights, int 
 void inkwell_qwen4_moe_gather(float* dst, const float* src, const int* ids, int n_rows,
                               int ncols, void* stream);
 
-// out[c] = sum_s w[s] * dn[s][c] + shared[c] (an optional shared expert).
+// out[r][c] = sum_s w[r][s] * dn[r][s][c] + shared[r][c] (an optional shared
+// expert); `dn` is rows x n_slots x ncols, `w` rows x n_slots.
 void inkwell_qwen4_moe_combine(const float* dn, const float* w, const float* shared, float* out,
-                               int ncols, int n_slots, void* stream);
+                               int ncols, int n_slots, int rows, void* stream);
 
 }  // extern "C"

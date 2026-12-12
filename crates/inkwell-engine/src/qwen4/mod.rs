@@ -1,4 +1,4 @@
-//! The Qwen4-35B-A3B EXL3 engine: load, prefill, decode, and M=2..4 MTP-3
+//! The Qwen4-35B-A3B EXL3 engine: load, prefill, decode, and M=2..4 `MTP-3`
 //! speculative verify with prefix-closed rollback.
 //!
 //! Layout: [`weights`] loads the checkpoint onto the device; [`state`] holds
@@ -36,10 +36,16 @@ use weights::nlen;
 /// arenas (display overhead, fragmentation, CUDA context growth).
 const VRAM_MARGIN: usize = 384 * 1024 * 1024;
 
-/// Per-step scratch arena budget.
-const SCRATCH_CAP: usize = 320 * 1024 * 1024;
+/// Per-step scratch arena budget. The planes need ~20 MB at `MAX_ROWS=4`;
+/// the arena reserves its cap eagerly, so the cap itself is VRAM.
+const SCRATCH_CAP: usize = 64 * 1024 * 1024;
 
-/// The engine's row count for batched passes (MTP-3 verify = 4 rows).
+/// Headroom carved off the persistent arena: it reserves its whole cap
+/// eagerly and the trunk bank takes only what it caps at, so the unspent
+/// remainder would otherwise sit reserved past the VRAM gate.
+const PERM_TRIM: usize = 384 * 1024 * 1024;
+
+/// The engine's row count for batched passes (`MTP-3` verify = 4 rows).
 pub const MAX_ROWS: usize = 4;
 
 /// The loaded Qwen4 engine.
@@ -168,6 +174,10 @@ impl Engine {
     ///
     /// # Errors
     /// [`Error::Unsupported`] for a non-Qwen4 config; loader errors below.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one load-allocate-prime sequence over the checkpoint's subsystems"
+    )]
     pub fn open(config: &ModelConfig, dir: &std::ffi::OsStr) -> Result<Self> {
         let ModelConfig::Qwen4(cfg) = config else {
             return Err(Error::Unsupported(
@@ -177,7 +187,10 @@ impl Engine {
         check_geometry(cfg)?;
         let gpu = GpuContext::open(0)?;
         let free = gpu.info.free_mem.saturating_sub(VRAM_MARGIN);
-        let perm_cap = free.saturating_sub(SCRATCH_CAP).min(5 * 1024 * 1024 * 1024);
+        let perm_cap = free
+            .saturating_sub(SCRATCH_CAP)
+            .saturating_sub(PERM_TRIM)
+            .min(5 * 1024 * 1024 * 1024);
         let mut ring = PinnedRing::standard()?;
         let mut perm = VramArena::with_capacity(gpu.device, perm_cap)?;
         let mut scratch_a = VramArena::with_capacity(gpu.device, SCRATCH_CAP)?;

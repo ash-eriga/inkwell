@@ -237,38 +237,54 @@ __global__ void embed_gather_kernel(const unsigned short* __restrict__ table,
 // row streams once for the whole batch (the verify group's 4 rows read w
 // 4x when m owns a grid dimension). Half2 loads pair the k iterations;
 // per-row accumulation keeps the lane-strided order, so every row's result
-// is independent of m. n == 1 leaves 7 of 8 warps idle instead of faulting,
-// and non-multiple tails fall out of the lane-strided loop and the guard.
+// is independent of m (rows beyond 4 run in the next blockIdx.y group).
+// n == 1 leaves 7 of 8 warps idle instead of faulting, and non-multiple
+// tails fall out of the lane-strided loop and the guard.
 __global__ void gemv_f16_kernel(const unsigned short* __restrict__ w,
                                 const float* __restrict__ x,
                                 float* __restrict__ y, int m, int n, int k) {
     const int col = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int rbase = blockIdx.y * 4;
     const int lane = threadIdx.x & 31;
     if (col >= n) {
         return;
     }
     const __half2* wr = reinterpret_cast<const __half2*>(w + (size_t)col * k);
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const int k2 = k >> 1;
-    for (int c = lane; c < k2; c += 32) {
-        const float2 wv = __half22float2(__ldg(&wr[c]));
+    if (k & 1) {
+        // odd k: half2/float2 loads would misalign; scalar lane-strided dot
+        for (int c = lane; c < k; c += 32) {
+            const float wv =
+                __half2float(__ushort_as_half(__ldg(&w[(size_t)col * k + c])));
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            if (r >= m) break;
-            const float2 xv = *reinterpret_cast<const float2*>(&x[(size_t)r * k + 2 * c]);
-            acc[r] = fmaf(wv.x, xv.x, acc[r]);
-            acc[r] = fmaf(wv.y, xv.y, acc[r]);
+            for (int r = 0; r < 4; ++r) {
+                if (rbase + r >= m) break;
+                acc[r] = fmaf(wv, x[(size_t)(rbase + r) * k + c], acc[r]);
+            }
+        }
+    } else {
+        const int k2 = k >> 1;
+        for (int c = lane; c < k2; c += 32) {
+            const float2 wv = __half22float2(__ldg(&wr[c]));
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (rbase + r >= m) break;
+                const float2 xv =
+                    *reinterpret_cast<const float2*>(&x[(size_t)(rbase + r) * k + 2 * c]);
+                acc[r] = fmaf(wv.x, xv.x, acc[r]);
+                acc[r] = fmaf(wv.y, xv.y, acc[r]);
+            }
         }
     }
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        if (r >= m) break;
+        if (rbase + r >= m) break;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], off);
         }
         if (lane == 0) {
-            y[(size_t)r * n + col] = acc[r];
+            y[(size_t)(rbase + r) * n + col] = acc[r];
         }
     }
 }
@@ -387,7 +403,7 @@ void inkwell_gemv_f16(const void* w, const float* x, float* y, int n, int k,
 
 void inkwell_gemv_f16_b(const void* w, const float* x, float* y, int m, int n,
                         int k, void* stream) {
-    const dim3 grid((unsigned)((n + 7) / 8));
+    const dim3 grid((unsigned)((n + 7) / 8), (unsigned)((m + 3) / 4));
     gemv_f16_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
         (const unsigned short*)w, x, y, m, n, k);
 }

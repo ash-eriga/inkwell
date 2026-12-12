@@ -118,15 +118,22 @@ __global__ void q4_moe_gather_kernel(float* __restrict__ dst, const float* __res
     }
 }
 
-// out[c] = sum_s w[s] * dn[s][c] + shared[c]. One block per 128 columns, the
-// `n_use` rows accumulated in slot order.
+// out[r][c] = sum_s w[r][s] * dn[r][s][c] + shared[r][c]. One block per
+// 128 columns and row, the `n_use` slots accumulated in slot order.
 __global__ void q4_moe_combine_kernel(const float* __restrict__ dn, const float* __restrict__ w,
                                       const float* __restrict__ shared,
                                       float* __restrict__ out, int ncols, int n_slots) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int r = blockIdx.y;
     if (c >= ncols) {
         return;
     }
+    dn += (long long)r * n_slots * ncols;
+    w += (long long)r * n_slots;
+    if (shared != nullptr) {
+        shared += (long long)r * ncols;
+    }
+    out += (long long)r * ncols;
     float acc = 0.0f;
     for (int s = 0; s < n_slots; ++s) {
         acc += w[s] * dn[(long long)s * ncols + c];
@@ -161,12 +168,13 @@ void inkwell_qwen4_moe_gather(float* dst, const float* src, const int* ids, int 
 }
 
 void inkwell_qwen4_moe_combine(const float* dn, const float* w, const float* shared, float* out,
-                               int ncols, int n_slots, void* stream) {
-    if (dn == nullptr || w == nullptr || out == nullptr || ncols <= 0 || n_slots <= 0) {
+                               int ncols, int n_slots, int rows, void* stream) {
+    if (dn == nullptr || w == nullptr || out == nullptr || ncols <= 0 || n_slots <= 0 || rows <= 0) {
         return;
     }
-    q4_moe_combine_kernel<<<(ncols + 255) / 256, 256, 0, (cudaStream_t)stream>>>(dn, w, shared, out,
-                                                                               ncols, n_slots);
+    const dim3 grid((ncols + 255) / 256, (unsigned)rows, 1);
+    q4_moe_combine_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(dn, w, shared, out, ncols,
+                                                                  n_slots);
 }
 
 }  // extern "C"

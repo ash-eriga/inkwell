@@ -663,30 +663,27 @@ fn ffn_half(
         ctx.compute,
     )?;
     profile::mark("moe_route", ctx.compute)?;
-    // shared expert: gate/up chains into adjacent halves per row, one
-    // batched swiglu, one batched down chain
+    // shared expert: two batched gate/up projections into contiguous
+    // blocks (one launch each over all rows), one split swiglu, one
+    // batched down chain
     let sh_gu = ctx.scratch.all("sh_gu");
     let sh_act = ctx.scratch.all("sh_act");
     let sh_y = ctx.scratch.all("sh_y");
     let xh = ctx.scratch.all("xh");
     let t1 = ctx.scratch.all("t1");
     let t2 = ctx.scratch.all("t2");
-    for r in 0..rows {
-        let xr = mixed.range(r * k::N_EMBD * 4, k::N_EMBD * 4);
-        let xh_r = xh.range(r * 4096 * 4, 4096 * 4);
-        let gu_r = sh_gu.range(r * 1024 * 4, 1024 * 4);
-        let t1_r = t1.range(r * 1024 * 4, 1024 * 4);
-        chain_half(&l.sh_g, &xr, &xh_r, &t1_r, &gu_r.range(0, 512 * 4), ctx.compute)?;
-        chain_half(
-            &l.sh_u,
-            &xr,
-            &xh_r,
-            &t1_r,
-            &gu_r.range(512 * 4, 512 * 4),
-            ctx.compute,
-        )?;
-    }
-    exl3::swiglu_pair(&sh_act, &sh_gu, rows, 512, ctx.compute)?;
+    let half = 512 * rows;
+    exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, half * 4), rows, ctx.compute)?;
+    exl3_proj(
+        &l.sh_u,
+        &mixed,
+        &xh,
+        &t1,
+        &sh_gu.range(half * 4, half * 4),
+        rows,
+        ctx.compute,
+    )?;
+    exl3::swiglu_split(&sh_act, &sh_gu, half, rows, 512, ctx.compute)?;
     exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, rows, ctx.compute)?;
     // the shared gate: sigmoid(dot(shexp_gate, mixed)) per row
     let sg = ctx.scratch.all("gate").range(0, rows * k::HC_MULT * 4);
@@ -724,38 +721,19 @@ fn ffn_half(
         ctx.compute,
         ctx.scratch,
     )?;
-    // combine: routed weighted sum + the gated shared expert, per row
+    // combine: routed weighted sum + the gated shared expert, all rows in
+    // one launch
     let y = ctx.scratch.all("y");
-    for r in 0..rows {
-        k::moe_combine(
-            &dn.range(
-                r * k::N_EXPERT_USE * k::N_EMBD * 4,
-                k::N_EXPERT_USE * k::N_EMBD * 4,
-            ),
-            &wts.range(r * k::N_EXPERT_USE * 4, k::N_EXPERT_USE * 4),
-            Some(&sh_y.range(r * k::N_EMBD * 4, k::N_EMBD * 4)),
-            &y.range(r * k::N_EMBD * 4, k::N_EMBD * 4),
-            k::N_EMBD,
-            k::N_EXPERT_USE,
-            ctx.compute,
-        )?;
-    }
-    Ok(())
-}
-
-/// One EXL3 chain into a single output half (the shared expert's gate/up).
-fn chain_half(
-    w: &Exl3W,
-    x: &DeviceSlice,
-    xh: &DeviceSlice,
-    t: &DeviceSlice,
-    y: &DeviceSlice,
-    stream: &CudaStream,
-) -> Result<()> {
-    let nky = nky_of(w.k);
-    exl3::had_in(x, &w.suh, xh, w.k, stream)?;
-    exl3::gemv_m1(&w.trel, xh, t, w.k, w.n, w.rate, nky, stream)?;
-    exl3::had_out(t, &w.svh, y, w.n, nky, w.n, stream)?;
+    k::moe_combine(
+        &dn,
+        &wts,
+        Some(&sh_y),
+        &y,
+        k::N_EMBD,
+        k::N_EXPERT_USE,
+        rows,
+        ctx.compute,
+    )?;
     Ok(())
 }
 

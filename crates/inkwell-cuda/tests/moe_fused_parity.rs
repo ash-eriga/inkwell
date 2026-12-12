@@ -8,7 +8,9 @@
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
     clippy::cast_possible_wrap,
-    reason = "test-shape math is bounded"
+    clippy::similar_names,
+    clippy::many_single_char_names,
+    reason = "test-shape math is bounded; test geometry uses short names"
 )]
 mod common;
 
@@ -191,7 +193,7 @@ fn le(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
-/// The fused path for the same batch: gate_up -> swiglu -> down.
+/// The fused path for the same batch: `gate_up` -> `swiglu` -> `down`.
 #[allow(clippy::too_many_arguments)]
 fn run_fused(
     c: &mut common::Ctx,
@@ -317,45 +319,6 @@ fn moe_fused_matches_chain() {
         ];
         let (got_dn, got_gu, got_act) =
             run_fused(c, &bank, &g, &u, &d, &x, rows, n_use, &items);
-        let mut worst = 0f64;
-        let mut worst_pair = 0usize;
-        let mut worst_stage = "";
-        for (slot, pairs) in &items {
-            for &p in pairs {
-                let row = p / n_use;
-                let s0 = &bank[*slot as usize * total_slot_bytes()
-                    ..(*slot as usize + 1) * total_slot_bytes()];
-                let g0 = proj_geom(0, K, FF);
-                let u0 = proj_geom(align256(g0.svh_off + FF * 2), K, FF);
-                let (suh_g, svh_g) = scales(s0, &g0);
-                let (suh_u, svh_u) = scales(s0, &u0);
-                let trel_g = trellis(s0, &g0);
-                let trel_u = trellis(s0, &u0);
-                let y_g = refops::exl3_mul1_reference(
-                    &trel_g, K / 16, FF / 16, RATE.ka as usize, RATE.halfk,
-                    &x[row * K..(row + 1) * K], &suh_g, &svh_g, true);
-                let y_u = refops::exl3_mul1_reference(
-                    &trel_u, K / 16, FF / 16, RATE.ka as usize, RATE.halfk,
-                    &x[row * K..(row + 1) * K], &suh_u, &svh_u, true);
-                let md_g = maxdiff(&y_g, &got_gu[p * 2 * FF..p * 2 * FF + FF]);
-                let md_u = maxdiff(&y_u, &got_gu[p * 2 * FF + FF..(p + 1) * 2 * FF]);
-                let mut gu = vec![0f32; FF * 2];
-                gu[..FF].copy_from_slice(&y_g);
-                gu[FF..].copy_from_slice(&y_u);
-                let act = refops::swiglu_ref(&gu, 1, FF);
-                let md_a = maxdiff(&act, &got_act[p * FF..(p + 1) * FF]);
-                let md_d = maxdiff(
-                    &chain_ref(&bank, *slot, &x[row * K..(row + 1) * K]),
-                    &got_dn[p]);
-                for (md, st) in [(md_g, "gate"), (md_u, "up"), (md_a, "act"), (md_d, "down")] {
-                    if md > worst {
-                        worst = md;
-                        worst_pair = p;
-                        worst_stage = st;
-                    }
-                }
-            }
-        }
         // bound: the fused kernels reorder the reference's per-z affine
         // epilogue into one distributed affine (finish), so results match to
         // fp rounding (~2e-6 relative, SQNR > 100 dB) rather than bit-for-bit;

@@ -142,8 +142,6 @@ pub fn experts_forward(
     profile::count("moe_fills", fills.len() as u64);
     profile::mark("moe_pager", compute)?;
     let slot_bytes = geom.total;
-    // debug kill-switch: INKWELL_Q4_NOFUSED=1 forces the per-expert chain
-    static NO_FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let fused = fused_supported(geom)
         && !*NO_FUSED.get_or_init(|| std::env::var("INKWELL_Q4_NOFUSED").is_ok());
     if fused {
@@ -203,7 +201,7 @@ pub fn experts_forward(
         Ok(())
     };
     // hits first (their banks are already resident)
-    run_chain(false, &slots, &dn, x, scratch, compute)?;
+    run_chain(false, &slots, dn, x, scratch, compute)?;
     profile::mark("moe_hits", compute)?;
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream).
     for (fl, fe, slot) in &fills {
@@ -218,10 +216,13 @@ pub fn experts_forward(
     ring.reset();
     profile::mark("moe_fill", compute)?;
     // 4. the miss items, off the filled slots.
-    run_chain(true, &slots, &dn, x, scratch, compute)?;
+    run_chain(true, &slots, dn, x, scratch, compute)?;
     profile::mark("moe_chain", compute)?;
     Ok(())
 }
+
+/// Debug kill-switch: `INKWELL_Q4_NOFUSED=1` forces the per-expert chain.
+static NO_FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// The fused kernels ship the trunk tiers' rates and need the chain shapes
 /// the fused smem staging holds: gate/up `n <= 512` (one output row), down
@@ -229,9 +230,9 @@ pub fn experts_forward(
 /// butterfly block).
 fn fused_supported(geom: &ExpertGeom) -> bool {
     let (g, u, d) = (&geom.gate, &geom.up, &geom.down);
-    let rate_ok = |r: &inkwell_cuda::exl3::Rate| !r.halfk && matches!(r.ka, 2 | 3 | 4);
-    let mult128 = |v: usize| v % 128 == 0;
-    let mult256 = |v: usize| v % 256 == 0; // even 128-block count: the in-block butterflies run two halves in lockstep
+    let rate_ok = |r: &inkwell_cuda::exl3::Rate| !r.halfk && (2..=4).contains(&r.ka);
+    let mult128 = |v: usize| v.is_multiple_of(128);
+    let mult256 = |v: usize| v.is_multiple_of(256); // even 128-block count: the in-block butterflies run two halves in lockstep
     rate_ok(&g.rate)
         && rate_ok(&u.rate)
         && rate_ok(&d.rate)
@@ -251,11 +252,22 @@ fn fused_supported(geom: &ExpertGeom) -> bool {
 /// the misses and the item descriptors on the h2d stream, then run the
 /// whole routed half in three launches per row-count group (gate/up,
 /// swiglu, down).
+/// The kernels' max rows per item (NP template arms 1..=4).
+const NP_MAX: usize = 4;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the engine context (weights, pager, bank, sources) is one coherent bundle"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one coherent staging + launch sequence; splitting it scatters the invariants"
+)]
 #[allow(clippy::similar_names, reason = "islot/ipairs/inp are one descriptor triple")]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the engine context bundle's conventional short bindings"
+)]
 fn run_fused(
     w: &Weights,
     sources: &ExpertSources,
@@ -279,11 +291,11 @@ fn run_fused(
     // row-major layout of the dn/act/gu planes). An expert drawn by more
     // than NP_MAX rows splits into several <=NP_MAX-pair items (same slot,
     // disjoint pairs) so every launch's NP covers all its rows.
-    const NP_MAX: usize = 4;
     let mut items: Vec<(u32, u32, Vec<i32>)> = Vec::new();
     for (i, e) in ids_u32.iter().enumerate() {
         let r = i / n_use;
         let s = i % n_use;
+        #[expect(clippy::cast_possible_truncation, reason = "pair ids fit i32")]
         #[expect(clippy::cast_possible_wrap, reason = "pair ids fit i32")]
         let pair = (r * n_use + s) as i32;
         match items.iter_mut().find(|(ie, _, ps)| *ie == *e && ps.len() < NP_MAX) {
@@ -332,6 +344,7 @@ fn run_fused(
             }
         }
         for _ in group {
+            #[expect(clippy::cast_possible_truncation, reason = "np <= 4")]
             #[expect(clippy::cast_possible_wrap, reason = "np <= 4")]
             blob.extend_from_slice(&(np as i32).to_le_bytes());
         }
@@ -344,7 +357,7 @@ fn run_fused(
         let mut islot_at = 0usize;
         let mut pairs_at = 0usize;
         let mut inp_at = 0usize;
-        for (n_g, np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
+        for (n_g, _np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
             let n_i32 = n_g * 4;
             let pairs_i32 = n_g * 4 * 4; // 4 pair slots per item
             // SAFETY: the descriptor planes are live device buffers sized

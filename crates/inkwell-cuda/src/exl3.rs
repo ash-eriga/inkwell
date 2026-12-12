@@ -158,6 +158,14 @@ unsafe extern "C" {
         ncols: i64,
         stream: crate::sys::cudaStream_t,
     );
+    fn inkwell_exl3_swiglu_split(
+        y: *mut f32,
+        gu: *const f32,
+        un: i64,
+        nslots: i64,
+        ncols: i64,
+        stream: crate::sys::cudaStream_t,
+    );
     fn inkwell_exl3_expert_wsum(
         dn: *const f32,
         w: *const f32,
@@ -781,6 +789,33 @@ pub fn swiglu_pair(
     // SAFETY: slices are live device buffers of nslots*2*ncols / nslots*ncols.
     unsafe {
         inkwell_exl3_swiglu_pair(y.as_f32(), gu.as_f32(), nslots, ncols, stream.raw());
+    }
+    check(ctx)
+}
+
+/// swiglu over two contiguous `[nslots, ncols]` blocks of one buffer: the
+/// gate block at `gu[0..nslots*ncols)`, the up block at
+/// `gu[un..un + nslots*ncols)`; `un` is the up block's f32 offset.
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure.
+pub fn swiglu_split(
+    y: &DeviceSlice,
+    gu: &DeviceSlice,
+    un: usize,
+    nslots: usize,
+    ncols: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_swiglu_split";
+    let (un, nslots, ncols) = (
+        i64::try_from(un).map_err(|_| Error::Invalid(format!("{ctx}: un overflow")))?,
+        i64::try_from(nslots).map_err(|_| Error::Invalid(format!("{ctx}: nslots overflow")))?,
+        i64::try_from(ncols).map_err(|_| Error::Invalid(format!("{ctx}: ncols overflow")))?,
+    );
+    // SAFETY: slices are live device buffers of un + nslots*ncols / nslots*ncols.
+    unsafe {
+        inkwell_exl3_swiglu_split(y.as_f32(), gu.as_f32(), un, nslots, ncols, stream.raw());
     }
     check(ctx)
 }

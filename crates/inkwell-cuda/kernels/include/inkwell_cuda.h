@@ -136,6 +136,8 @@ void inkwell_exl3_situ_pair(const float* gu, const float* sgu, float* hid,
                             long long ncols, long long nslots, void* stream);
 void inkwell_exl3_swiglu_pair(float* y, const float* gu, long long nslots,
                               long long ncols, void* stream);
+void inkwell_exl3_swiglu_split(float* y, const float* gu, long long un,
+                               long long nslots, long long ncols, void* stream);
 void inkwell_exl3_expert_wsum(const float* dn, const float* w, const float* sd,
                               float* out, long long ncols, long long nslots,
                               void* stream);

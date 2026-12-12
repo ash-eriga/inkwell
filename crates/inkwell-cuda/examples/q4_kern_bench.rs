@@ -1,5 +1,5 @@
-//! Micro-timing for the glue kernels the decode profile flags: hc_post,
-//! gemv_f16 (m=1 and m=4), grouped_norm, moe_combine. Median of 200 after a
+//! Micro-timing for the glue kernels the decode profile flags: `hc_post`,
+//! `gemv_f16` (m=1 and m=4), `grouped_norm`, `moe_combine`. Median of 200 after a
 //! 50-iteration warmup, one stream sync per timed batch.
 //!
 //! ```text

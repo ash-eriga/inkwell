@@ -92,23 +92,34 @@ pub fn tokens(n: u64) {
     PROF.with_borrow_mut(|p| p.tokens += n);
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "display-only microsecond counts, far under f64's 2^53"
+)]
+fn as_f64(v: u64) -> f64 {
+    v as f64
+}
+
 /// Print the stage table to stderr: total, per-token, share, calls.
 pub fn dump() {
     PROF.with_borrow(|p| {
         if !p.on {
             return;
         }
-        let span_us = p.span.map_or(0, |t| u64::try_from((Instant::now() - t).as_micros()).unwrap_or(0));
+        let span_ms = p
+            .span
+            .map_or(0.0f64, |t| t.elapsed().as_secs_f64() * 1000.0);
         let per_tok = p.tokens.max(1);
         let total: u64 = p.stages.iter().map(|(_, us, _)| us).sum();
-        eprintln!("---- stage profile ({} tokens, span {:.1} ms) ----", p.tokens, f64::from(u32::try_from(span_us / 1000).unwrap_or(0)));
+        let span = span_ms;
+        eprintln!("---- stage profile ({} tokens, span {span:.1} ms) ----", p.tokens);
         let mut stages = p.stages.clone();
-        stages.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        stages.sort_unstable_by_key(|&(_, us, _)| std::cmp::Reverse(us));
         for (name, us, calls) in stages {
             eprintln!(
                 "{name:<14} {us:>9} us  {:>7.2} ms/tok  {:>5.1}%  {calls:>6} calls",
-                us as f64 / 1000.0 / per_tok as f64,
-                us as f64 * 100.0 / total.max(1) as f64,
+                as_f64(us) / 1000.0 / as_f64(per_tok),
+                as_f64(us) * 100.0 / as_f64(total.max(1)),
             );
         }
         eprintln!("---- counts ----");

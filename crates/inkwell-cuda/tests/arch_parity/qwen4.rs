@@ -1478,6 +1478,7 @@ fn moe_route_gather_and_combine() {
             &out,
             ncols,
             n_use,
+            1,
             &ctx.gpu.streams.compute,
         )
         .expect("moe_combine");
@@ -1487,7 +1488,7 @@ fn moe_route_gather_and_combine() {
             &combined,
             "moe_combine with shared",
         );
-        q::moe_combine(&gd, &wd, None, &out, ncols, n_use, &ctx.gpu.streams.compute)
+        q::moe_combine(&gd, &wd, None, &out, ncols, n_use, 1, &ctx.gpu.streams.compute)
             .expect("moe_combine");
         let combined = ctx.download_f32(out, ncols, &ctx.gpu.streams.compute);
         parity_gate(

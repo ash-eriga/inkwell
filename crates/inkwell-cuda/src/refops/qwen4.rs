@@ -548,7 +548,9 @@ pub fn attn_decode(
             }
         }
         for d in 0..dh {
-            out[qh * dh + d] = (acc[d] * sigmoid(f64::from(gate[qh * dh + d]))) as f32;
+            // the gate arrives already sigmoided (the combine kernel's
+            // contract since the double-gate fix)
+            out[qh * dh + d] = (acc[d] * f64::from(gate[qh * dh + d])) as f32;
         }
     }
     out

@@ -22,6 +22,15 @@ fn flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
 }
 
+#[expect(clippy::cast_precision_loss, reason = "display-only counts")]
+fn cast_f64(n: usize) -> f64 {
+    n as f64
+}
+
+fn bytes_to_mib(b: usize) -> usize {
+    b / (1024 * 1024)
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
@@ -46,10 +55,16 @@ fn prefill_bench(engine: &mut inkwell_engine::qwen4::Engine, n: usize) -> Result
     eprintln!(
         "prefill {n} in {:.3}s ({:.1} tok/s)",
         dt.as_secs_f64(),
-        n as f64 / dt.as_secs_f64(),
+        cast_f64(n) / dt.as_secs_f64(),
     );
-    let (_free, total) = inkwell_cuda::sys::mem_info()?;
-    eprintln!("vram total {total} MiB, in use {}", total - _free);
+    let (free, total) = inkwell_cuda::sys::mem_info()?;
+    {
+        eprintln!(
+            "vram total {} MiB, in use {}",
+            bytes_to_mib(total),
+            bytes_to_mib(total - free)
+        );
+    }
     Ok(())
 }
 
@@ -108,7 +123,7 @@ fn run() -> Result<()> {
         "prefill {} in {:.3}s ({:.1} tok/s)",
         ids.len(),
         prefill_dt.as_secs_f64(),
-        ids.len() as f64 / prefill_dt.as_secs_f64(),
+        cast_f64(ids.len()) / prefill_dt.as_secs_f64(),
     );
     let argmax = |l: &[f32]| -> u32 {
         let mut best = 0usize;
