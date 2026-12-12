@@ -469,6 +469,52 @@ unsafe extern "C" {
         n_slots: i32,
         stream: cudaStream_t,
     );
+    fn inkwell_q4_moe_gate_up(
+        bank: *const c_void,
+        slot_bytes: i64,
+        item_slot: *const i32,
+        item_pairs: *const i32,
+        item_np: *const i32,
+        np: i32,
+        x: *const f32,
+        gu: *mut f32,
+        xh: *mut f32,
+        n_items: i32,
+        rows: i32,
+        n_use: i32,
+        k: i32,
+        n: i32,
+        ka: i32,
+        halfk: i32,
+        off_gt: i64,
+        off_gs: i64,
+        off_gv: i64,
+        off_ut: i64,
+        off_us: i64,
+        off_uv: i64,
+        stream: cudaStream_t,
+    );
+    fn inkwell_q4_moe_down(
+        bank: *const c_void,
+        slot_bytes: i64,
+        item_slot: *const i32,
+        item_pairs: *const i32,
+        item_np: *const i32,
+        np: i32,
+        act: *const f32,
+        dn: *mut f32,
+        n_items: i32,
+        rows: i32,
+        n_use: i32,
+        k: i32,
+        n: i32,
+        ka: i32,
+        halfk: i32,
+        off_t: i64,
+        off_suh: i64,
+        off_svh: i64,
+        stream: cudaStream_t,
+    );
 
     #[link_name = "cudaPeekAtLastError"]
     fn cuda_peek_last_error() -> i32;
@@ -1773,6 +1819,132 @@ pub fn moe_combine(
             out.as_f32(),
             c,
             s,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Fused routed-expert gate/up chain for one row-count group: grid
+/// `(n_items, 2)`, one expert's gate and up projections (all its rows,
+/// decode amortized) into the pair-adjacent `gu` plane, bit-identical to
+/// the per-expert `had_in -> gemv_m1 -> had_out` chain.
+///
+/// # Errors
+/// [`Error::Invalid`] on a bad shape, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn moe_gate_up(
+    bank: &DeviceSlice,
+    slot_bytes: usize,
+    item_slot: &DeviceSlice,
+    item_pairs: &DeviceSlice,
+    item_np: &DeviceSlice,
+    np: usize,
+    x: &DeviceSlice,
+    gu: &DeviceSlice,
+    xh: &DeviceSlice,
+    n_items: usize,
+    rows: usize,
+    n_use: usize,
+    k: usize,
+    n: usize,
+    rate: crate::exl3::Rate,
+    offs: [usize; 6],
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "q4_moe_gate_up";
+    if !(1..=4).contains(&np) || n_items == 0 {
+        return Err(Error::Invalid(format!("{ctx}: np {np} / items {n_items}")));
+    }
+    let o = |v: usize| -> Result<i64> {
+        i64::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: offset {v}")))
+    };
+    // SAFETY: live device buffers laid out per the pager slot contract.
+    unsafe {
+        inkwell_q4_moe_gate_up(
+            bank.as_const_ptr().cast(),
+            i64::try_from(slot_bytes)
+                .map_err(|_| Error::Invalid(format!("{ctx}: slot_bytes {slot_bytes}")))?,
+            item_slot.as_const_ptr().cast(),
+            item_pairs.as_const_ptr().cast(),
+            item_np.as_const_ptr().cast(),
+            i32::try_from(np).map_err(|_| Error::Invalid(format!("{ctx}: np {np}")))?,
+            x.as_f32(),
+            gu.as_f32(),
+            xh.as_f32(),
+            i32::try_from(n_items).map_err(|_| Error::Invalid(format!("{ctx}: items")))?,
+            i32::try_from(rows).map_err(|_| Error::Invalid(format!("{ctx}: rows")))?,
+            i32::try_from(n_use).map_err(|_| Error::Invalid(format!("{ctx}: n_use")))?,
+            i32::try_from(k).map_err(|_| Error::Invalid(format!("{ctx}: k")))?,
+            i32::try_from(n).map_err(|_| Error::Invalid(format!("{ctx}: n")))?,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            o(offs[0])?,
+            o(offs[1])?,
+            o(offs[2])?,
+            o(offs[3])?,
+            o(offs[4])?,
+            o(offs[5])?,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Fused routed-expert down chain for one row-count group: grid
+/// `(n_items, n/128)`, one 128-output chunk per block, input activations
+/// already silu'd.
+///
+/// # Errors
+/// As [`moe_gate_up`].
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn moe_down(
+    bank: &DeviceSlice,
+    slot_bytes: usize,
+    item_slot: &DeviceSlice,
+    item_pairs: &DeviceSlice,
+    item_np: &DeviceSlice,
+    np: usize,
+    act: &DeviceSlice,
+    dn: &DeviceSlice,
+    n_items: usize,
+    rows: usize,
+    n_use: usize,
+    k: usize,
+    n: usize,
+    rate: crate::exl3::Rate,
+    offs: [usize; 3],
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "q4_moe_down";
+    if !(1..=4).contains(&np) || n_items == 0 {
+        return Err(Error::Invalid(format!("{ctx}: np {np} / items {n_items}")));
+    }
+    let o = |v: usize| -> Result<i64> {
+        i64::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: offset {v}")))
+    };
+    // SAFETY: live device buffers laid out per the pager slot contract.
+    unsafe {
+        inkwell_q4_moe_down(
+            bank.as_const_ptr().cast(),
+            i64::try_from(slot_bytes)
+                .map_err(|_| Error::Invalid(format!("{ctx}: slot_bytes {slot_bytes}")))?,
+            item_slot.as_const_ptr().cast(),
+            item_pairs.as_const_ptr().cast(),
+            item_np.as_const_ptr().cast(),
+            i32::try_from(np).map_err(|_| Error::Invalid(format!("{ctx}: np {np}")))?,
+            act.as_f32(),
+            dn.as_f32(),
+            i32::try_from(n_items).map_err(|_| Error::Invalid(format!("{ctx}: items")))?,
+            i32::try_from(rows).map_err(|_| Error::Invalid(format!("{ctx}: rows")))?,
+            i32::try_from(n_use).map_err(|_| Error::Invalid(format!("{ctx}: n_use")))?,
+            i32::try_from(k).map_err(|_| Error::Invalid(format!("{ctx}: k")))?,
+            i32::try_from(n).map_err(|_| Error::Invalid(format!("{ctx}: n")))?,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            o(offs[0])?,
+            o(offs[1])?,
+            o(offs[2])?,
             stream.raw(),
         );
     }

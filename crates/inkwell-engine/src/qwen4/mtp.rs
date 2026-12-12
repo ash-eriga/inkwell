@@ -18,6 +18,7 @@ use inkwell_cuda::arena::DeviceSlice;
 use inkwell_cuda::qwen4 as k;
 use inkwell_cuda::sys;
 
+use super::profile;
 use super::state::{MTP_KV_POS, RowMarks};
 use super::step;
 use super::Engine;
@@ -53,6 +54,9 @@ pub struct GroupOut {
     /// the trunk's own next token (the next group's anchor)
     pub next: u32,
 }
+
+/// Per-position acceptance counter names for the profile dump.
+const ALPHA: [&str; 3] = ["alpha_1", "alpha_2", "alpha_3"];
 
 // ---------------------------------------------------------------------------
 // The drafter's node, on row 0 of the engine's scratch.
@@ -118,7 +122,7 @@ fn entry(e: &mut Engine) -> Result<()> {
         k::HC_MULT,
         k::N_EMBD,
         e.w.config.rms_eps,
-        k::NormReduce::Serial,
+        k::NormReduce::Parallel,
         &e.gpu.streams.compute,
     )?;
     // enorm(e) into cat[0..2048] (one 2048-wide stream)
@@ -130,7 +134,7 @@ fn entry(e: &mut Engine) -> Result<()> {
         1,
         k::N_EMBD,
         e.w.config.rms_eps,
-        k::NormReduce::Serial,
+        k::NormReduce::Parallel,
         &e.gpu.streams.compute,
     )?;
     let t2 = e.scratch.row("t2", 0);
@@ -200,7 +204,7 @@ fn hc_mix_one(e: &mut Engine, which: usize, src: &DeviceSlice) -> Result<DeviceS
         k::HC_MULT,
         k::N_EMBD,
         e.w.config.rms_eps,
-        k::NormReduce::Serial,
+        k::NormReduce::Parallel,
         &e.gpu.streams.compute,
     )?;
     let dir = &e.w.dir;
@@ -478,7 +482,7 @@ fn head_one(e: &mut Engine) -> Result<u32> {
         k::HC_MULT,
         k::N_EMBD,
         e.w.config.rms_eps,
-        k::NormReduce::Serial,
+        k::NormReduce::Parallel,
         s,
     )?;
     super::glue::gemv_f16(
@@ -538,14 +542,19 @@ pub fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<u32> {
     let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
     upload_emb(e, token)?;
     entry(e)?;
+    profile::mark("d_entry", &e.gpu.streams.compute)?;
     let inj = hc_mix_one(e, 0, &e.scratch.all("m_res_a"))?;
     attn_prefix(e, pos, slot)?;
+    profile::mark("d_qkv", &e.gpu.streams.compute)?;
     attend(e, &inj)?;
+    profile::mark("d_attend", &e.gpu.streams.compute)?;
     // hc_post wrote the attention half in place, so the FFN half mixes the
     // same plane.
     let inj2 = hc_mix_one(e, 1, &e.scratch.all("m_res_a"))?;
     moe_half(e, &inj2)?;
+    profile::mark("d_moe", &e.gpu.streams.compute)?;
     let out = head_one(e)?;
+    profile::mark("d_head", &e.gpu.streams.compute)?;
     e.sess.mtp_len += 1;
     Ok(out)
 }
@@ -699,6 +708,18 @@ pub fn group(e: &mut Engine, t0: u32) -> Result<GroupOut> {
         hits += 1;
     }
     let a = if e.force_reject { 0 } else { hits };
+    profile::count("groups", 1);
+    profile::count("drafts_proposed", kd as u64);
+    profile::count("tokens_emitted", (a + 1) as u64);
+    for j in 0..kd {
+        // alpha_j = P(the trunk reproduces draft j); the denominator is
+        // `groups` (the chain always proposes all kd drafts), so the dump's
+        // alpha_j = hits_j / groups.
+        profile::count(ALPHA[j], 0);
+        if j < hits {
+            profile::count(ALPHA[j], 1);
+        }
+    }
     if a + 1 < rows {
         undo(e, a, &marks);
     }

@@ -125,13 +125,16 @@ pub fn embed(
         &ple_w.head_offsets,
     );
     let shard_rows = u64::from(ng.shard_rows);
+    let mut touched: Vec<usize> = Vec::with_capacity(N_HEADS);
     for (h, &r) in idx.iter().enumerate() {
         // `indices` already folded `head_offsets[h]` into `r`; adding it again would
         // address a second copy of every head's rows.
         let global = u64::from(r);
         let shard = usize::try_from(global / shard_rows).unwrap_or(0);
         let local = global % shard_rows;
-        let tre = &w.dir.tensors()[ng.shards[shard.min(ng.shards.len() - 1)] as usize];
+        let shard_id = ng.shards[shard.min(ng.shards.len() - 1)] as usize;
+        let tre = &w.dir.tensors()[shard_id];
+        let shard_file = tre.shard as usize;
         let bytes = w.dir.data(tre)?;
         let at = nlen(local) * ROW_WORDS * 2;
         if at + ROW_WORDS * 2 > bytes.len() {
@@ -144,6 +147,15 @@ pub fn embed(
             Some(bias),
             &mut out[h * HEAD_DIM..(h + 1) * HEAD_DIM],
         )?;
+        if !touched.contains(&shard_file) {
+            touched.push(shard_file);
+        }
+    }
+    // Keep-out policy: the 10 GB table reads ~500 B/token at random; its
+    // pages must never compete with the 6 GB expert tier for page cache, so
+    // drop what this lookup touched (a repeat pays one 4 KiB read).
+    for shard in touched {
+        w.dir.drop_shard_pages(shard)?;
     }
     Ok(())
 }

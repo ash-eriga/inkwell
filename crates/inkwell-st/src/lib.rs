@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use memmap2::Mmap;
+use memmap2::{Advice, Mmap};
 use rustc_hash::FxHashMap;
 
 use inkwell_core::{Error, Exl3K, Result};
@@ -310,6 +310,84 @@ impl ModelDir {
             .tensor(name)
             .ok_or_else(|| Error::Format(format!("unknown tensor {name}")))?;
         self.data(t)
+    }
+
+    /// `madvise` one shard's whole mapping (a table's keep-out policy: the
+    /// Engram shards drop their pages after every read so a 10 GB random
+    /// table never competes with the expert tier for page cache).
+    ///
+    /// # Errors
+    /// [`Error::Io`] when the `madvise` call fails; [`Error::Format`] when
+    /// the shard id is out of range.
+    pub fn advise_shard(&self, shard: usize, advice: Advice) -> Result<()> {
+        let s = self
+            .shards
+            .get(shard)
+            .ok_or_else(|| Error::Format(format!("shard {shard} out of range")))?;
+        s.mmap.advise(advice)
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
+    }
+
+    /// Drop one shard's cached pages (`MADV_DONTNEED` over the whole
+    /// mapping: only touched pages exist, so this is cheap and keeps a
+    /// huge sparse-read table out of the page cache).
+    ///
+    /// # Safety
+    /// `MADV_DONTNEED` is unchecked advice (a private dirty mapping would
+    /// lose writes); the shard maps are read-only and file-backed, so
+    /// dropped pages re-fault from the file with no loss.
+    ///
+    /// # Errors
+    /// As [`advise_shard`](Self::advise_shard).
+    pub fn drop_shard_pages(&self, shard: usize) -> Result<()> {
+        let s = self
+            .shards
+            .get(shard)
+            .ok_or_else(|| Error::Format(format!("shard {shard} out of range")))?;
+        // SAFETY: read-only file-backed mapping; see the doc comment.
+        unsafe { s.mmap.unchecked_advise(memmap2::UncheckedAdvice::DontNeed) }
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
+    }
+
+    /// `madvise` one tensor's shard range (e.g. `WILLNEED` to prefault the
+    /// expert tier after load).
+    ///
+    /// # Errors
+    /// [`Error::Format`] when the tensor's range leaves its shard;
+    /// [`Error::Io`] when the `madvise` call fails.
+    pub fn advise_tensor(&self, t: &TensorEntry, advice: Advice) -> Result<()> {
+        let shard = &self.shards[t.shard as usize];
+        let start = usize::try_from(shard.data_start.saturating_add(t.offset))
+            .map_err(|_| Error::Format("tensor offset past address space".to_owned()))?;
+        let len = usize::try_from(t.len).unwrap_or(usize::MAX);
+        shard
+            .mmap
+            .advise_range(advice, start, len)
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
+    }
+
+    /// Drop one tensor's cached pages (its shard range). After the loader
+    /// has copied the device-resident weights to VRAM, their host pages are
+    /// dead weight against the cgroup's memory cap; the expert tier and the
+    /// embedding table are the only host ranges re-read at decode time.
+    ///
+    /// # Safety
+    /// As [`drop_shard_pages`](Self::drop_shard_pages).
+    ///
+    /// # Errors
+    /// [`Error::Format`] when the tensor's range leaves its shard.
+    pub fn drop_tensor_pages(&self, t: &TensorEntry) -> Result<()> {
+        let shard = &self.shards[t.shard as usize];
+        let start = usize::try_from(shard.data_start.saturating_add(t.offset))
+            .map_err(|_| Error::Format("tensor offset past address space".to_owned()))?;
+        let len = usize::try_from(t.len).unwrap_or(usize::MAX);
+        // SAFETY: read-only file-backed mapping; see drop_shard_pages.
+        unsafe {
+            shard
+                .mmap
+                .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, len)
+        }
+        .map_err(|e| Error::Io(std::io::Error::other(e)))
     }
 
 /// The one classification walk: every `.trellis` names an EXL3 group  (with its `.suh`/`.svh` siblings), expert bases build the routed

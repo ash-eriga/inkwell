@@ -115,6 +115,17 @@ pub fn error_string(code: i32) -> String {
     }
 }
 
+/// Free and total device memory in bytes (`cudaMemGetInfo`).
+///
+/// # Errors
+/// [`Error::Cuda`] on the query failure.
+pub fn mem_info() -> Result<(usize, usize)> {
+    let mut free = 0usize;
+    let mut total = 0usize;
+    check(unsafe { cudaMemGetInfo(&mut free, &mut total) }, "cudaMemGetInfo")?;
+    Ok((free, total))
+}
+
 /// Process-wide CUDA context selection. The runtime API creates the primary
 /// context on first use; doing it once at startup keeps later calls
 /// allocation-free.

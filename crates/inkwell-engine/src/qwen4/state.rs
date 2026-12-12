@@ -124,6 +124,15 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("sh_act", rows * 512, f),
         ("sh_y", rows * k::N_EMBD, f),
         ("moe_dn", rows * k::N_EXPERT_USE * k::N_EMBD, f),
+        // fused MoE: per-pair gu halves, silu'd activations, the items'
+        // hadamard stages (two projections x up to 4 rows), and the item
+        // descriptors (slot, pairs, row count) uploaded per pass
+        ("moe_gu", rows * k::N_EXPERT_USE * 2 * k::N_EMBD, f),
+        ("moe_act", rows * k::N_EXPERT_USE * 512, f),
+        ("moe_xh", rows * k::N_EXPERT_USE * 2 * 4 * 2048, f),
+        ("moe_islot", rows * k::N_EXPERT_USE, 4),
+        ("moe_ipairs", rows * k::N_EXPERT_USE * 4, 4),
+        ("moe_inp", rows * k::N_EXPERT_USE, 4),
         // routed-expert chain scratch (distinct from the shared expert's)
         ("r_gu", rows * 2 * 512, f),
         ("r_act", rows * 512, f),

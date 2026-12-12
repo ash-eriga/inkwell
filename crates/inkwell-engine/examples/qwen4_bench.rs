@@ -36,6 +36,23 @@ fn top8(logits: &[f32]) -> Vec<(usize, f32)> {
     idx.into_iter().map(|i| (i, logits[i])).collect()
 }
 
+/// Prefill-only timing: `n` tokens cycled from a fixed spread of ids.
+fn prefill_bench(engine: &mut inkwell_engine::qwen4::Engine, n: usize) -> Result<()> {
+    let seeds: [u32; 8] = [760, 6511, 314, 9338, 279, 1919, 5515, 6924];
+    let ids: Vec<u32> = (0..n).map(|i| seeds[i % seeds.len()]).collect();
+    let t = std::time::Instant::now();
+    engine.prefill(&ids)?;
+    let dt = t.elapsed();
+    eprintln!(
+        "prefill {n} in {:.3}s ({:.1} tok/s)",
+        dt.as_secs_f64(),
+        n as f64 / dt.as_secs_f64(),
+    );
+    let (_free, total) = inkwell_cuda::sys::mem_info()?;
+    eprintln!("vram total {total} MiB, in use {}", total - _free);
+    Ok(())
+}
+
 fn run() -> Result<()> {
     let cfg = Qwen4Config::qwen4_35b_a3b();
     let ids: Vec<u32> = arg("--ids")
@@ -44,23 +61,31 @@ fn run() -> Result<()> {
         .filter_map(|s| s.trim().parse().ok())
         .collect();
     let n_gen: usize = arg("--n").and_then(|s| s.parse().ok()).unwrap_or(32);
-    let m: usize = arg("--m").and_then(|s| s.parse().ok()).unwrap_or(1);
+    let m: usize = arg("--m").and_then(|s| s.parse().ok()).unwrap_or(4);
     if let Some(dv) = arg("--draft-vocab") {
         std::env::set_var("INKWELL_DRAFT_VOCAB", dv);
     }
     if flag("--force-reject") {
         std::env::set_var("INKWELL_FORCE_REJECT", "1");
     }
-    if m > 1 {
-        std::env::set_var("INKWELL_MTP_DRAFTS", m.to_string());
-    }
+    // m = 0: pure M=1 greedy (no drafts). m in 1..=3: that many drafts.
+    // m >= 4: the full M=4 verify group (MTP-3).
+    std::env::set_var("INKWELL_MTP_DRAFTS", m.min(3).to_string());
     if let Some(ctx) = arg("--ctx") {
         std::env::set_var("INKWELL_QWEN4_CTX", ctx);
     }
 
     let t0 = std::time::Instant::now();
     let mut engine = inkwell_engine::qwen4::Engine::new(&ModelConfig::Qwen4(cfg))?;
-    eprintln!("engine up in {:.2?}", t0.elapsed());
+    eprintln!(
+        "engine up in {:.2?} (drafts {})",
+        t0.elapsed(),
+        m.min(3),
+    );
+
+    if let Some(n) = arg("--prefill").and_then(|s| s.parse::<usize>().ok()) {
+        return prefill_bench(&mut engine, n);
+    }
 
     if flag("--probe") {
         let t1 = std::time::Instant::now();
@@ -77,14 +102,47 @@ fn run() -> Result<()> {
     }
 
     let t1 = std::time::Instant::now();
-    let out = engine.generate(&ids, n_gen)?;
-    let dt = t1.elapsed();
+    let logits = engine.prefill(&ids)?;
+    let prefill_dt = t1.elapsed();
+    eprintln!(
+        "prefill {} in {:.3}s ({:.1} tok/s)",
+        ids.len(),
+        prefill_dt.as_secs_f64(),
+        ids.len() as f64 / prefill_dt.as_secs_f64(),
+    );
+    let argmax = |l: &[f32]| -> u32 {
+        let mut best = 0usize;
+        for (i, v) in l.iter().enumerate() {
+            if *v > l[best] {
+                best = i;
+            }
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "vocab fits u32")]
+        {
+            best as u32
+        }
+    };
+    let mut next = argmax(&logits);
+    let out_start = std::time::Instant::now();
+    inkwell_engine::qwen4::profile::start();
+    let mut out: Vec<u32> = Vec::with_capacity(n_gen);
+    while out.len() < n_gen {
+        let group = inkwell_engine::qwen4::mtp::group(&mut engine, next)?;
+        out.extend_from_slice(&group.emitted);
+        next = group.next;
+    }
+    out.truncate(n_gen);
+    inkwell_engine::qwen4::profile::tokens(out.len() as u64);
+    inkwell_engine::qwen4::profile::dump();
+    let dt = out_start.elapsed();
     let secs = dt.as_secs_f64();
     eprintln!(
-        "{} prompt + {n_gen} generated in {secs:.3}s ({:.1} tok/s)",
-        ids.len(),
+        "decode {n_gen} in {secs:.3}s ({:.1} tok/s, {:.2} ms/tok)",
         f64::from(u32::try_from(n_gen).unwrap_or(0)) / secs,
+        secs * 1000.0 / f64::from(u32::try_from(n_gen).unwrap_or(1)),
     );
+    let (free, total) = inkwell_cuda::sys::mem_info()?;
+    eprintln!("vram: in use {} of {total} MiB (free {free})", total - free);
     println!(
         "{}",
         out.iter()

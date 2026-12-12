@@ -13,6 +13,7 @@ pub mod moe;
 pub mod mtp;
 pub mod ple;
 pub mod prefill;
+pub mod profile;
 pub mod state;
 pub mod step;
 pub mod weights;
@@ -253,7 +254,7 @@ impl Engine {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(3)
-            .clamp(1, 3);
+            .clamp(0, 3);
         Ok(Self {
             w,
             gpu,
@@ -332,12 +333,15 @@ impl Engine {
     pub fn generate(&mut self, prompt: &[u32], n_gen: usize) -> Result<Vec<u32>> {
         let mut out = Vec::with_capacity(n_gen);
         let logits = self.prefill(prompt)?;
+        profile::start();
         let mut next = u32::try_from(argmax(&logits)).unwrap_or(0);
         while out.len() < n_gen {
             let group = mtp::group(self, next)?;
             out.extend_from_slice(&group.emitted);
             next = group.next;
         }
+        profile::tokens(out.len() as u64);
+        profile::dump();
         out.truncate(n_gen);
         Ok(out)
     }

@@ -469,6 +469,18 @@ impl Weights {
         h2d: &CudaStream,
     ) -> Result<Self> {
         let md = ModelDir::open(dir)?;
+        // The Engram table is read ~500 B/token at random offsets; random
+        // advice stops readahead from caching unused neighbourhoods of a
+        // 10 GB sparse table (its touched pages are dropped after each
+        // lookup, see `ple::embed`).
+        if let Some(ng) = md.ngram.as_ref() {
+            for &t in &ng.shards {
+                // ng.shards holds tensor-table ids of the shard headers,
+                // not shard-file indices.
+                let shard = md.tensors()[t as usize].shard as usize;
+                md.advise_shard(shard, memmap2::Advice::Random)?;
+            }
+        }
         let mut config = Qwen4Config::qwen4_35b_a3b();
         let svh = md
             .tensor("lm_head.svh")
@@ -494,6 +506,20 @@ impl Weights {
             .collect::<Result<Vec<_>>>()?;
         let mtp_expert_geom = up.expert_geom(0, true)?;
         up.finish()?;
+        // Host pages of device-resident weights are dead weight against the
+        // process's memory cap: after load only the routed-expert tier, the
+        // MTP expert tier (pager fills) and the embedding table (per-token
+        // gathers) are re-read from the mmaps; drop the rest so the expert
+        // tier keeps the page cache.
+        for t in md.tensors() {
+            let keep = t.name.contains(".mlp.experts.") || t.name.contains("embed_tokens");
+            if !keep {
+                md.drop_tensor_pages(t)?;
+            }
+        }
+        // (A WILLNEED prefault of the expert tier was tried here and
+        // reverted: under the 9 GiB cgroup cap the kernel evicts the pages
+        // again before they are read, so the 6 GB pass is pure wasted IO.)
         let weight_bytes = arena.used();
         Ok(Self {
             dir: md,

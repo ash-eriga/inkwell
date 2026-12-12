@@ -21,6 +21,7 @@ use inkwell_pager::Pager;
 use super::glue;
 use super::moe::{self, ExpertSources};
 use super::ple;
+use super::profile;
 use super::state::{nky_of, SSM_D_INNER as SDI, Scratch};
 use super::weights::{u32n, Exl3W, F16W, F32W, Weights};
 
@@ -93,11 +94,13 @@ pub fn run_layers(
         }
         // ---- attention half: one mixer for every row ----
         hc_mix(ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
+        profile::mark("hc_mix", ctx.compute)?;
         if ctx.w.config.is_recurrent(il) {
             deltanet_half(ctx, plan, l, il, rows, pos0)?;
         } else {
             full_attn_half(ctx, plan, l, il, rows, pos0, marks.as_deref_mut())?;
         }
+        profile::mark("attn", ctx.compute)?;
         k::hc_post(
             &ctx.scratch.all("res"),
             &ctx.scratch.all("y"),
@@ -108,8 +111,10 @@ pub fn run_layers(
             0.25,
             ctx.compute,
         )?;
+        profile::mark("hc_post", ctx.compute)?;
         // ---- FFN half ----
         hc_mix(ctx, &l.hc_norm[1], &l.hc_down[1], &l.hc_up[1], &l.inject[1], rows)?;
+        profile::mark("hc_mix", ctx.compute)?;
         ffn_half(ctx, plan, pager, sources, l, il, rows)?;
         k::hc_post(
             &ctx.scratch.all("res"),
@@ -121,9 +126,11 @@ pub fn run_layers(
             0.25,
             ctx.compute,
         )?;
+        profile::mark("ffn", ctx.compute)?;
     }
     if with_head {
         head(ctx, rows)?;
+        profile::mark("head", ctx.compute)?;
     }
     Ok(())
 }
@@ -155,7 +162,7 @@ fn hc_mix(
         k::HC_MULT,
         k::N_EMBD,
         ctx.w.config.rms_eps,
-        k::NormReduce::Serial,
+        k::NormReduce::Parallel,
         ctx.compute,
     )?;
     glue::gemv_f16(
@@ -655,6 +662,7 @@ fn ffn_half(
         None,
         ctx.compute,
     )?;
+    profile::mark("moe_route", ctx.compute)?;
     // shared expert: gate/up chains into adjacent halves per row, one
     // batched swiglu, one batched down chain
     let sh_gu = ctx.scratch.all("sh_gu");
@@ -693,7 +701,8 @@ fn ffn_half(
         ctx.ring,
         ctx.compute,
     )?;
-    glue::gate_mul_f32(&sg, &sh_y, &sh_y, rows, k::N_EMBD, ctx.ring, ctx.compute)?;
+    super::glue::gate_mul_f32(&sg, &sh_y, &sh_y, rows, k::N_EMBD, ctx.ring, ctx.compute)?;
+    profile::mark("moe_shared", ctx.compute)?;
     // routed experts through the bank
     let dn = ctx.scratch.all("moe_dn");
     let bank = plan.bank;
@@ -773,7 +782,7 @@ pub fn head(ctx: &mut Ctx<'_>, rows: usize) -> Result<()> {
         k::HC_MULT,
         k::N_EMBD,
         ctx.w.config.rms_eps,
-        k::NormReduce::Serial,
+        k::NormReduce::Parallel,
         ctx.compute,
     )?;
     glue::gemv_f16(
