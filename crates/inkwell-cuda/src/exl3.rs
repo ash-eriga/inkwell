@@ -202,6 +202,30 @@ unsafe extern "C" {
         halfk: i32,
         stream: crate::sys::cudaStream_t,
     );
+    fn inkwell_dense_had_in_n(
+        x: *const *const f32,
+        suh: *const *const u16,
+        xh: *const *mut f32,
+        n: i32,
+        k: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_dense_gemv_sf_ch2(
+        trel: *const u32,
+        xh: *const f32,
+        svh: *const u16,
+        y: *mut f32,
+        t: *mut f32,
+        ctr: *mut i32,
+        tk: i32,
+        tn: i32,
+        ka: i32,
+        halfk: i32,
+        nky: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_dense_gemv_batchf(args: *const DenseGemvBatchArgs, stream: crate::sys::cudaStream_t);
+    fn inkwell_dense_sgemv_tgt() -> i32;
 }
 
 /// Trellis rate: `K = ka + 0.5 * halfk` bits per weight, ka in 1..=6.
@@ -261,6 +285,21 @@ fn check(context: &'static str) -> Result<()> {
 struct Shape {
     tk: i32,
     tn: i32,
+}
+
+/// Tile dims `(tk, tn)` of a weight shape, for callers that lay out
+/// fused-launch scratch from Rust (rate-independent).
+///
+/// # Errors
+/// [`Error::Invalid`] when the shape is unsupported.
+pub fn proj_shape(k: usize, n: usize) -> Result<(i32, i32)> {
+    const CTX: &str = "exl3_proj_shape";
+    if k == 0 || n == 0 || !k.is_multiple_of(16) || !n.is_multiple_of(16) {
+        return Err(Error::Invalid(format!(
+            "{CTX}: k={k} n={n} must be positive multiples of 16"
+        )));
+    }
+    Ok((dim(CTX, "tk", k / 16)?, dim(CTX, "tn", n / 16)?))
 }
 
 fn shape(context: &'static str, k: usize, n: usize, rate: Rate) -> Result<Shape> {
@@ -354,6 +393,214 @@ pub fn gemv_batched(
             nky,
             stream.raw(),
         );
+    }
+    check(ctx)
+}
+
+/// One member projection of a fused dense GEMV batch (mirrors master's
+/// `GemvSfBatchProj`; pointers are device addresses).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DenseGemvProj {
+    pub trel: *const u32,
+    pub xh: *const f32,
+    pub svh: *const u16,
+    pub y: *mut f32,
+    pub t: *mut f32,
+    pub ctr: *mut i32,
+    pub tk: i32,
+    pub tn: i32,
+    pub ka: i32,
+    pub halfk: i32,
+    pub nky: i32,
+    pub nb: i32,
+}
+
+/// Launch block of the fused dense batch (mirrors master's `GemvSfBatchArgs`):
+/// `map[b] = proj<<20 | ky<<16 | local_bx`.
+#[repr(C)]
+pub struct DenseGemvBatchArgs {
+    pub p: [DenseGemvProj; 8],
+    pub map: [u32; 512],
+    pub np: i32,
+    pub total: i32,
+}
+
+impl Default for DenseGemvBatchArgs {
+    fn default() -> Self {
+        Self {
+            p: [DenseGemvProj {
+                trel: std::ptr::null(),
+                xh: std::ptr::null(),
+                svh: std::ptr::null(),
+                y: std::ptr::null_mut(),
+                t: std::ptr::null_mut(),
+                ctr: std::ptr::null_mut(),
+                tk: 0,
+                tn: 0,
+                ka: 0,
+                halfk: 0,
+                nky: 0,
+                nb: 0,
+            }; 8],
+            map: [0u32; 512],
+            np: 0,
+            total: 0,
+        }
+    }
+}
+
+impl DenseGemvBatchArgs {
+    /// Split-K target the launcher tuned the members against (master's
+    /// `ink_sgemv_dense_tgt`).
+    #[must_use]
+    pub fn split_k_target() -> i32 {
+        // SAFETY: plain attribute query with a static-lifetime cached result.
+        unsafe { inkwell_dense_sgemv_tgt() }
+    }
+
+    /// Pack `projs` (each with its `nb` block count) into the interleaved
+    /// ky-major launch map, mirroring master's `exl3_mz` builder. Returns
+    /// `None` when the batch exceeds the 512-block ABI bound.
+    #[must_use]
+    pub fn build(projs: &[DenseGemvProj]) -> Option<Self> {
+        if projs.is_empty() || projs.len() > 8 {
+            return None;
+        }
+        let mut args = Self::default();
+        let mut maxnb = 0i32;
+        for (z, pr) in projs.iter().enumerate() {
+            args.p[z] = *pr;
+            maxnb = maxnb.max(pr.nb);
+        }
+        let mut total = 0usize;
+        'outer: for ky in 0..8i32 {
+            let mut any = false;
+            for bx in 0..maxnb {
+                for (z, pr) in projs.iter().enumerate() {
+                    if bx < pr.nb && ky < pr.nky {
+                        if total >= 512 {
+                            return None;
+                        }
+                        args.map[total] = ((z as u32) << 20) | ((ky as u32) << 16) | (bx as u32);
+                        total += 1;
+                        any = true;
+                    }
+                }
+            }
+            if !any {
+                break 'outer;
+            }
+        }
+        args.np = projs.len() as i32;
+        args.total = total as i32;
+        Some(args)
+    }
+}
+
+/// Merged multi-member had_in: `xh[z] = H128 * (suh[z] .* x[z]) / sqrt(128)`
+/// for up to 8 members in one launch.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+pub fn dense_had_in_n(
+    x: &[&DeviceSlice],
+    suh: &[&DeviceSlice],
+    xh: &[&DeviceSlice],
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_dense_had_in_n";
+    let n = x.len();
+    if n == 0 || n > 8 || suh.len() != n || xh.len() != n || k == 0 || !k.is_multiple_of(128) {
+        return Err(Error::Invalid(format!(
+            "{ctx}: members {n} (suh {}, xh {}) k {k} must match, be 1..=8 and a multiple of 128",
+            suh.len(),
+            xh.len()
+        )));
+    }
+    let mut xp = [std::ptr::null::<f32>(); 8];
+    let mut sp = [std::ptr::null::<u16>(); 8];
+    let mut hp = [std::ptr::null_mut::<f32>(); 8];
+    for z in 0..n {
+        xp[z] = x[z].as_f32();
+        sp[z] = suh[z].as_const_ptr().cast();
+        hp[z] = xh[z].as_f32();
+    }
+    // SAFETY: each slice is a live device buffer of at least k elements and
+    // the pointers arrays live across the launch call.
+    unsafe {
+        inkwell_dense_had_in_n(
+            xp.as_ptr(),
+            sp.as_ptr(),
+            hp.as_ptr().cast(),
+            dim(ctx, "n", n)?,
+            dim(ctx, "k", k)?,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Dense fused GEMV + had_out for one projection (master's `gemv_sf_ch2`):
+/// `y = svh .* (H128 * affine(xh @ dec(W)))`, split-K partials in `t`, strip
+/// counters in `ctr` (pre-zeroed once; the kernel self-resets them).
+///
+/// # Errors
+/// [`Error::Invalid`] on unsupported shapes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn dense_gemv_sf_ch2(
+    trel: &DeviceSlice,
+    xh: &DeviceSlice,
+    svh: &DeviceSlice,
+    y: &DeviceSlice,
+    t: &DeviceSlice,
+    ctr: &DeviceSlice,
+    k: usize,
+    n: usize,
+    rate: Rate,
+    nky: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_dense_gemv_sf_ch2";
+    let s = shape(ctx, k, n, rate)?;
+    let nky = dim(ctx, "nky", nky)?;
+    // SAFETY: slices are live device buffers sized by the caller for the
+    // validated shape; t holds nky*n floats and ctr at least tn/8 ints.
+    unsafe {
+        inkwell_dense_gemv_sf_ch2(
+            trel.as_const_ptr().cast(),
+            xh.as_f32(),
+            svh.as_const_ptr().cast(),
+            y.as_f32(),
+            t.as_f32(),
+            ctr.as_ptr().cast(),
+            s.tk,
+            s.tn,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            nky,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Fused multi-projection dense GEMV batch (master's `gemv_batchf`): one
+/// launch over every (projection, k-slice, tile) block; each output is
+/// bit-identical to a separate [`dense_gemv_sf_ch2`] launch.
+///
+/// # Errors
+/// [`Error::Invalid`] on a malformed batch, [`Error::Cuda`] on launch failure.
+pub fn dense_gemv_batchf(args: &DenseGemvBatchArgs, stream: &CudaStream) -> Result<()> {
+    let ctx = "exl3_dense_gemv_batchf";
+    if args.total <= 0 || args.total as usize > args.map.len() {
+        return Err(Error::Invalid(format!("{ctx}: total {}", args.total)));
+    }
+    // SAFETY: args' pointers are live device buffers sized by the caller;
+    // the struct is copied into the launch's parameter buffer.
+    unsafe {
+        inkwell_dense_gemv_batchf(std::ptr::from_ref(args).cast(), stream.raw());
     }
     check(ctx)
 }

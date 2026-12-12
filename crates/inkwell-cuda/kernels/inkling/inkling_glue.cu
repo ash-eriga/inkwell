@@ -726,6 +726,63 @@ __global__ void __launch_bounds__(256) ink_gate_router_fused(
     ink_router_par_128_body(s_log, bias, out, k, wscale, wfloor);
 }
 
+// Three independent RMS-norm+multiply rows in one launch (port of master's
+// inkwell_rmsnorm_mul3_h2304, decode_fuse.cuh): mirrors the float4 /
+// 1024-thread rms_norm_f32 reduction exactly for n=2304, one 1024-thread
+// block per row.
+struct InkRms3Ptrs {
+    const float* x[3];
+    const float* w[3];
+    float* out[3];
+};
+
+__global__ void __launch_bounds__(1024) ink_rmsnorm_mul3_h2304(InkRms3Ptrs p,
+                                                               int n, float eps) {
+    __shared__ float s_sum[32];
+    const int row = blockIdx.x;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31, wid = tid >> 5;
+    const int n4 = n >> 2;
+    const float4* x4 = reinterpret_cast<const float4*>(p.x[row]);
+    const float4* w4 = reinterpret_cast<const float4*>(p.w[row]);
+    float4 xs = make_float4(0.f, 0.f, 0.f, 0.f);
+    float tmp = 0.f;
+    if (tid < n4) {
+        xs = x4[tid];
+        tmp += xs.x * xs.x + xs.y * xs.y + xs.z * xs.z + xs.w * xs.w;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) tmp += __shfl_xor_sync(~0u, tmp, off);
+    if (lane == 0) s_sum[wid] = tmp;
+    __syncthreads();
+    tmp = 0.f;
+    if (lane < 32) tmp = s_sum[lane];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) tmp += __shfl_xor_sync(~0u, tmp, off);
+    const float scale = rsqrtf(tmp / static_cast<float>(n) + eps);
+    if (tid < n4) {
+        float4 r = make_float4(scale * xs.x, scale * xs.y, scale * xs.z, scale * xs.w);
+        const float4 m = w4[tid];
+        r.x *= m.x;
+        r.y *= m.y;
+        r.z *= m.z;
+        r.w *= m.w;
+        float4* o4 = reinterpret_cast<float4*>(p.out[row]);
+        o4[tid] = r;
+    }
+}
+
+extern "C" void inkwell_rmsnorm_mul3(const float* const* xs, const float* const* ws,
+                                     float* const* outs, int n, float eps, void* stream) {
+    InkRms3Ptrs p;
+    for (int i = 0; i < 3; ++i) {
+        p.x[i] = xs[i];
+        p.w[i] = ws[i];
+        p.out[i] = outs[i];
+    }
+    ink_rmsnorm_mul3_h2304<<<3, 1024, 0, static_cast<cudaStream_t>(stream)>>>(p, n, eps);
+}
+
 // Pack builder for the loop controllers: pack[row] = rmsnorm(row) for the
 // 2*npairs pointered rows (x_j then m_j per pair), one 256-thread block per
 // output row. Same rsqrtf form as the shared rmsnorm kernel.

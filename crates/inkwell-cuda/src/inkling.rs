@@ -464,6 +464,14 @@ unsafe extern "C" {
         eps: f32,
         stream: crate::sys::cudaStream_t,
     );
+    fn inkwell_rmsnorm_mul3(
+        xs: *const *const f32,
+        ws: *const *const f32,
+        outs: *const *mut f32,
+        n: i32,
+        eps: f32,
+        stream: crate::sys::cudaStream_t,
+    );
     fn inkwell_gate_router_fused(
         w: *const u8,
         x: *const f32,
@@ -1527,6 +1535,40 @@ pub fn ctrl_one(
             CTRL_EPS,
             stream.raw(),
         );
+    }
+    check(ctx)
+}
+
+/// Three independent RMS-norm+multiply rows in one launch (the attention
+/// input norms of a full-attn layer). Each `x[i]`/`out[i]` holds `n` f32 and
+/// each `w[i]` the row's norm weights; `out[i]` may alias `x[i]`.
+///
+/// # Errors
+/// [`Error::Invalid`] on a zero extent, [`Error::Cuda`] when the launch fails.
+pub fn rmsnorm_mul3(
+    xs: &[&DeviceSlice; 3],
+    ws: &[&DeviceSlice; 3],
+    outs: &[&DeviceSlice; 3],
+    n: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "rmsnorm_mul3";
+    if n == 0 {
+        return Err(invalid(ctx, "n must be positive"));
+    }
+    let n_i = dim(ctx, "n", n)?;
+    let mut xp = [std::ptr::null(); 3];
+    let mut wp = [std::ptr::null(); 3];
+    let mut op = [std::ptr::null_mut(); 3];
+    for i in 0..3 {
+        xp[i] = xs[i].as_f32();
+        wp[i] = ws[i].as_f32();
+        op[i] = outs[i].as_f32();
+    }
+    // SAFETY: each `x`/`out` holds n f32, each `w` n f32 of norm weights; all
+    // are live device buffers for the launch.
+    unsafe {
+        inkwell_rmsnorm_mul3(xp.as_ptr(), wp.as_ptr(), op.as_ptr(), n_i, 1e-6, stream.raw());
     }
     check(ctx)
 }

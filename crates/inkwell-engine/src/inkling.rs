@@ -2555,21 +2555,24 @@ impl InklingEngine {
                 self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
             }
         } else {
-            for (dev, off) in [
-                (&self.sc.in0, self.ws.g_q_inp(layer_ix).0),
-                (&self.sc.in1, self.ws.g_k_inp(layer_ix).0),
-                (&self.sc.in2, self.ws.g_v_inp(layer_ix).0),
-            ] {
-                kernels::rmsnorm_f32(
-                    dev,
-                    &erng(&self.ws.glue_dev, off, 2304),
-                    dev,
-                    1,
-                    2304,
-                    1e-6,
-                    &self.stream,
-                )?;
-            }
+            let devs = [&self.sc.in0, &self.sc.in1, &self.sc.in2];
+            let offs = [
+                self.ws.g_q_inp(layer_ix).0,
+                self.ws.g_k_inp(layer_ix).0,
+                self.ws.g_v_inp(layer_ix).0,
+            ];
+            let weights = [
+                erng(&self.ws.glue_dev, offs[0], 2304),
+                erng(&self.ws.glue_dev, offs[1], 2304),
+                erng(&self.ws.glue_dev, offs[2], 2304),
+            ];
+            // SAFETY: the three views above are live for the launch; the
+            // kernel reads them by value (graph-capturable, fixed buffers).
+            let refs = [&weights[0], &weights[1], &weights[2]];
+            let d0 = &devs[0];
+            let d1 = &devs[1];
+            let d2 = &devs[2];
+            ink::rmsnorm_mul3(&[d0, d1, d2], &refs, &[d0, d1, d2], 2304, &self.stream)?;
         }
 
         // 4. attention segment graph: five projections, dynamic taps, fused
@@ -3254,7 +3257,9 @@ impl InklingEngine {
             }
             let msgs = if pass >= 2 {
                 let i = (layer - self.cfg.loop_start) as usize;
-                // packed layout: layer i owns columns [4i, 4i+4)
+                // packed layout: layer i owns columns [4i, 4i+4); the four
+                // msg queries are consecutive rows, so one qcols=4 launch
+                // covers them (the mix kernel's grid.y fans the columns out)
                 let rows: Vec<*const f32> = self
                     .bank_slots
                     .iter()
@@ -3266,19 +3271,17 @@ impl InklingEngine {
                             .cast_const()
                     }))
                     .collect();
-                for j in 0..4 {
-                    let (qoff, _) = self.ws.g_msg_query(4 * i + j);
-                    ink::mix_ptrs(
-                        &rows,
-                        &erng(&self.ws.glue_dev, qoff, 2304),
-                        &erng(&self.sc.msgs, j * 2304, 2304),
-                        2304,
-                        rows.len(),
-                        1,
-                        1.0 / (2304f32).sqrt(),
-                        &self.stream,
-                    )?;
-                }
+                let (qoff, _) = self.ws.g_msg_query(4 * i);
+                ink::mix_ptrs(
+                    &rows,
+                    &erng(&self.ws.glue_dev, qoff, 4 * 2304),
+                    &self.sc.msgs,
+                    2304,
+                    rows.len(),
+                    4,
+                    1.0 / (2304f32).sqrt(),
+                    &self.stream,
+                )?;
                 true
             } else {
                 false

@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include "../exl3/exl3_ch2.cuh"
 #include "../exl3/exl3_common.cuh"
 #include "../exl3/exl3_sgemv.cuh"
 
@@ -231,13 +232,21 @@ __global__ void __launch_bounds__(256) moe_gemv_s_kernel(
     const int kk = rates[row * 2] * 2 + rates[row * 2 + 1];
     const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
     const int span = e_hi - e_lo;
+    // CH2 core for the 3-bit-class rates (the model's experts are kk 3..8);
+    // the permutation below is the layout ch2_run_impl's float4 loads expect.
+    const bool ch2 = kk >= 3 && kk <= 8 && (tn == 72 || tn == 144);
     const auto* trel = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(trel_rows[row]));
     const float* xrow = xh + static_cast<size_t>(row) * tk * 16;
     float sx = 0.f;
     for (int ei = e_lo + static_cast<int>(threadIdx.x); ei < e_hi; ei += 256) {
         const float v = xrow[ei];
         sx += v;
-        xs[ei - e_lo] = v;
+        if (ch2) {
+            const int r = ei & 15;
+            xs[((ei & ~15) - e_lo) + (((r & 7) >> 1) * 4) + (r & 1) + ((r & 8) ? 2 : 0)] = v;
+        } else {
+            xs[ei - e_lo] = v;
+        }
     }
 #pragma unroll
     for (int o = 16; o; o >>= 1) sx += __shfl_xor_sync(0xffffffffu, sx, o);
@@ -250,16 +259,32 @@ __global__ void __launch_bounds__(256) moe_gemv_s_kernel(
     const bool live = tn_i < tn;
     float a0[1] = {0.f}, a1[1] = {0.f};
     if (tk_hi > tk_lo && live) {
-        switch (kk) {
-            case 3: exl3::sgemv::run<1, 1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 4: exl3::sgemv::run<2, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 5: exl3::sgemv::run<2, 1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 6: exl3::sgemv::run<3, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 7: exl3::sgemv::run<3, 1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 8: exl3::sgemv::run<4, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 10: exl3::sgemv::run<5, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 11: exl3::sgemv::run<5, 1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            default: exl3::sgemv::run<6, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+        if (ch2) {
+            // The ch2 core indexes xs with absolute tile-row offsets (kb =
+            // a*16+..), but this kernel's dynamic smem is staged relative to
+            // this block's k-range; shift the base back so reads land in
+            // [xs, xs+span).
+            const float* xs_abs = xs - e_lo;
+            switch (kk) {
+                case 3: exl3ch2::ch2_run<1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs_abs, a0[0], a1[0]); break;
+                case 4: exl3ch2::ch2_run<2, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs_abs, a0[0], a1[0]); break;
+                case 5: exl3ch2::ch2_run<2, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs_abs, a0[0], a1[0]); break;
+                case 6: exl3ch2::ch2_run<3, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs_abs, a0[0], a1[0]); break;
+                case 7: exl3ch2::ch2_run<3, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs_abs, a0[0], a1[0]); break;
+                default: exl3ch2::ch2_run<4, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs_abs, a0[0], a1[0]); break;
+            }
+        } else {
+            switch (kk) {
+                case 3: exl3::sgemv::run<1, 1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 4: exl3::sgemv::run<2, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 5: exl3::sgemv::run<2, 1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 6: exl3::sgemv::run<3, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 7: exl3::sgemv::run<3, 1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 8: exl3::sgemv::run<4, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 10: exl3::sgemv::run<5, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 11: exl3::sgemv::run<5, 1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                default: exl3::sgemv::run<6, 0, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+            }
         }
     }
     a0[0] += __shfl_xor_sync(0xffffffffu, a0[0], 1);
