@@ -93,20 +93,11 @@ pub fn run_layers(
         }
         // ---- attention half: one mixer for every row ----
         hc_mix(ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
-        probe_mid(ctx, il, "attn", "mixed");
-        probe_mid(ctx, il, "attn", "xn");
-        probe_mid(ctx, il, "attn", "li_rank");
-        probe_mid(ctx, il, "attn", "li_inj");
-        probe_mid(ctx, il, "attn", "gate");
         if ctx.w.config.is_recurrent(il) {
             deltanet_half(ctx, plan, l, il, rows, pos0)?;
         } else {
             full_attn_half(ctx, plan, l, il, rows, pos0, marks.as_deref_mut())?;
         }
-        probe_mid(ctx, il, "attn", "qkv");
-        probe_mid(ctx, il, "attn", "conv_out");
-        probe_mid(ctx, il, "attn", "dn_out");
-        probe_mid(ctx, il, "attn", "dn_norm");
         k::hc_post(
             &ctx.scratch.all("res"),
             &ctx.scratch.all("y"),
@@ -117,14 +108,8 @@ pub fn run_layers(
             0.25,
             ctx.compute,
         )?;
-        probe_half(ctx, il, "attn");
         // ---- FFN half ----
         hc_mix(ctx, &l.hc_norm[1], &l.hc_down[1], &l.hc_up[1], &l.inject[1], rows)?;
-        probe_mid(ctx, il, "ffn", "mixed");
-        probe_mid(ctx, il, "ffn", "xn");
-        probe_mid(ctx, il, "ffn", "li_rank");
-        probe_mid(ctx, il, "ffn", "li_inj");
-        probe_mid(ctx, il, "ffn", "gate");
         ffn_half(ctx, plan, pager, sources, l, il, rows)?;
         k::hc_post(
             &ctx.scratch.all("res"),
@@ -136,7 +121,6 @@ pub fn run_layers(
             0.25,
             ctx.compute,
         )?;
-        probe_half(ctx, il, "ffn");
     }
     if with_head {
         head(ctx, rows)?;
@@ -371,9 +355,9 @@ fn deltanet_half(
         ctx.w.config.rms_eps,
         ctx.compute,
     )?;
-    // gated norm of the value stream against the z gate, then out_proj
+    // gated norm of the delta-rule output against the z gate, then out_proj
     k::gated_rmsnorm(
-        &conv_out.range(2 * qk * 4, rows * k::SSM_CONV_CHANNELS * 4 - 2 * qk * 4),
+        &dn_out,
         &z,
         &ssm_norm.w,
         &dn_norm,
@@ -383,7 +367,7 @@ fn deltanet_half(
         ctx.w.config.rms_eps,
         0,
         k::NormGate::Sigmoid,
-        [k::SSM_CONV_CHANNELS, SDI, SDI],
+        [SDI, SDI, SDI],
         ctx.compute,
     )?;
     exl3_proj(out_proj, &dn_norm, &xh, &t2, &y, rows, ctx.compute)?;
@@ -748,74 +732,6 @@ fn ffn_half(
         )?;
     }
     Ok(())
-}
-
-/// Env-gated per-half stats probe (`INKWELL_PROBE`): row 0's `res` and `y`
-/// mean / absmax / rms after each layer half, to localize a numeric
-/// divergence. Cheap only when the env var is set.
-fn probe_half(ctx: &mut Ctx<'_>, il: u32, half: &str) {
-    if std::env::var_os("INKWELL_PROBE").is_none() {
-        return;
-    }
-    let res = ctx.scratch.row("res", 0);
-    let y = ctx.scratch.all("y");
-    for (name, plane, n) in [
-        ("res", &res, k::HC_MULT * k::N_EMBD),
-        ("y", &y, k::HC_MULT * k::N_EMBD),
-    ] {
-        let Ok(v) = d2h_f32(plane, n, ctx.ring, ctx.compute) else {
-            eprintln!("probe {il}/{half} {name}: d2h failed");
-            continue;
-        };
-        let n = v.len() as f64;
-        let mean = v.iter().map(|x| *x as f64).sum::<f64>() / n;
-        let absmax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-        let rms = (v
-            .iter()
-            .map(|x| (*x as f64) * (*x as f64))
-            .sum::<f64>()
-            / n)
-            .sqrt();
-        eprintln!(
-            "probe row0 layer {il} {half} {name}: mean {mean:+.6} absmax {absmax:.4} rms {rms:.4}"
-        );
-    }
-}
-
-/// Env-gated mid-flight plane probe (`INKWELL_PROBE_MID`): row 0 stats of one
-/// named scratch plane after a pipeline step, layers 0..=1 only. Temporary
-/// bisection aid.
-fn probe_mid(ctx: &mut Ctx<'_>, il: u32, half: &str, name: &str) {
-    if std::env::var_os("INKWELL_PROBE_MID").is_none() || il > 1 {
-        return;
-    }
-    let n = match name {
-        "mixed" => k::N_EMBD,
-        "xn" | "gate" => k::HC_MULT * k::N_EMBD,
-        "li_rank" => k::HC_RANK,
-        "li_inj" => k::HC_MULT,
-        "qkv" => k::SSM_CONV_CHANNELS,
-        "conv_out" => k::SSM_CONV_CHANNELS,
-        "dn_out" | "dn_norm" => SDI,
-        _ => return,
-    };
-    let _ = half;
-    let is_rec = ctx.w.config.is_recurrent(il);
-    if !is_rec && matches!(name, "qkv" | "conv_out" | "dn_out" | "dn_norm") {
-        return;
-    }
-    let plane = ctx.scratch.all(name);
-    let Ok(v) = d2h_f32(&plane, n, ctx.ring, ctx.compute) else {
-        eprintln!("probe {il}/{half} {name}: d2h failed");
-        return;
-    };
-    let nv = v.len() as f64;
-    let mean = v.iter().map(|x| *x as f64).sum::<f64>() / nv;
-    let absmax = v.iter().fold(0.0f32, |m, x| m.max(x.abs()));
-    let rms = (v.iter().map(|x| (*x as f64) * (*x as f64)).sum::<f64>() / nv).sqrt();
-    eprintln!(
-        "probe row0 layer {il} {half} {name}: mean {mean:+.6} absmax {absmax:.4} rms {rms:.4}"
-    );
 }
 
 /// One EXL3 chain into a single output half (the shared expert's gate/up).

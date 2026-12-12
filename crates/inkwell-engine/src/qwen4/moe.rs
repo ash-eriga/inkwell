@@ -164,11 +164,12 @@ pub fn experts_forward(
         for s in 0..n_use {
             let slot = slots[r * n_use + s] as usize;
             let base = slot * slot_bytes;
-            assert!(
-                base + slot_bytes <= bank.len(),
-                "slot {slot} (base {base}) past bank {} (slot_bytes {slot_bytes}, layer {layer})",
-                bank.len()
-            );
+            if base + slot_bytes > bank.len() {
+                return Err(Error::Invalid(format!(
+                    "slot {slot} (base {base}) past bank {} (slot_bytes {slot_bytes}, layer {layer})",
+                    bank.len()
+                )));
+            }
             let dn_s = dn_r.range(s * k::N_EMBD * 4, k::N_EMBD * 4);
             expert_chain(
                 bank,
@@ -281,6 +282,10 @@ pub(crate) fn stage_expert_pub(
     stage_expert(w, sources, bank, slot_bytes, geom, layer, expert, slot, ring, h2d)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one slot's staging needs the full (weight, source, bank, geometry) bundle"
+)]
 fn stage_expert(
     w: &Weights,
     sources: &ExpertSources,

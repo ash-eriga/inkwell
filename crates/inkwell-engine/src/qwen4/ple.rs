@@ -126,7 +126,9 @@ pub fn embed(
     );
     let shard_rows = u64::from(ng.shard_rows);
     for (h, &r) in idx.iter().enumerate() {
-        let global = ple_w.head_offsets[h] + u64::from(r);
+        // `indices` already folded `head_offsets[h]` into `r`; adding it again would
+        // address a second copy of every head's rows.
+        let global = u64::from(r);
         let shard = usize::try_from(global / shard_rows).unwrap_or(0);
         let local = global % shard_rows;
         let tre = &w.dir.tensors()[ng.shards[shard.min(ng.shards.len() - 1)] as usize];

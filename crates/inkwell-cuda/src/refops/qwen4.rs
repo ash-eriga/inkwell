@@ -272,7 +272,8 @@ pub fn deltanet_step(
     let mut out = vec![0f32; n_vh * dv];
     let scale = 1.0 / (dk as f64).sqrt();
     for vh in 0..n_vh {
-        let kh = vh % n_kh;
+        // v slots are grouped rep-per-key-head (HF repeat-interleave order)
+        let kh = vh / (n_vh / n_kh);
         let norm = |src: &[f32]| -> Vec<f64> {
             let mut acc = 0f64;
             for i in 0..dk {
@@ -335,7 +336,8 @@ pub fn deltanet_fold(
     dv: usize,
 ) {
     for vh in 0..n_vh {
-        let kh = vh % n_kh;
+        // v slots are grouped rep-per-key-head (HF repeat-interleave order)
+        let kh = vh / (n_vh / n_kh);
         let decay = pending[vh];
         let dp = &pending[n_vh + vh * dv..n_vh + (vh + 1) * dv];
         let ks = &pending[n_vh + n_vh * dv + kh * dk..n_vh + n_vh * dv + (kh + 1) * dk];

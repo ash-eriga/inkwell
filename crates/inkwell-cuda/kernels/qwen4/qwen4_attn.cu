@@ -363,7 +363,9 @@ __global__ void q4_attn_combine_kernel(const float* __restrict__ partial,
             tot += p[2 + d] * c;
         }
         const float res = l_all > 0.0f ? tot / l_all : 0.0f;
-        out[(long long)qh * dh + d] = res * q4_sigmoid(gate[(long long)qh * dh + d]);
+        // `gate` arrives already sigmoided by `qk_prep`; sigmoiding again was
+        // the double-gate that flattened every full-attention layer.
+        out[(long long)qh * dh + d] = res * gate[(long long)qh * dh + d];
     }
 }
 

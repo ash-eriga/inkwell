@@ -32,8 +32,8 @@ pub use weights::Weights;
 use weights::nlen;
 
 /// Safety margin subtracted from the device's free memory when sizing the
-/// arenas (display overhead, fragmentation).
-const VRAM_MARGIN: usize = 96 * 1024 * 1024;
+/// arenas (display overhead, fragmentation, CUDA context growth).
+const VRAM_MARGIN: usize = 384 * 1024 * 1024;
 
 /// Per-step scratch arena budget.
 const SCRATCH_CAP: usize = 320 * 1024 * 1024;
@@ -220,7 +220,7 @@ impl Engine {
         // this), stage each into its slot, and clear the fill plan.
         {
             let n_exp = w.config.n_expert as usize;
-            let ids: Vec<u32> = (0..n_exp).map(|i| i as u32).collect();
+            let ids: Vec<u32> = (0..w.config.n_expert).collect();
             let mut slots = Vec::with_capacity(n_exp);
             mtp_pager.resolve_into(0, &ids, &mut slots);
             let mut pending = 0usize;

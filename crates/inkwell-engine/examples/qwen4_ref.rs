@@ -12,6 +12,17 @@
 //! side. The reference runs one token at a time; the engine's batched prefill
 //! is exact-equivalent, so the stats must match to float noise.
 
+// The harness computes in f64 and stores f32 on purpose; the casts below are
+// the reference's narrowing points, not accidents.
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    clippy::unnecessary_cast,
+    reason = "f64 reference math narrows to f32 storage by design"
+)]
+
 use inkwell_cuda::refops;
 use inkwell_cuda::refops::qwen4 as rq;
 use inkwell_core::{Error, Qwen4Config, Result};
@@ -42,11 +53,15 @@ fn lname(l: usize, rest: &str) -> String {
     format!("model.language_model.layers.{l}.{rest}")
 }
 
+/// The deltanet internals snapshotted per call: qkv, conv out, `dn_out`,
+/// gated-norm output.
+type DnDebug = (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>);
+
 struct Ref {
     md: ModelDir,
-    /// snapshotted deltanet internals of the last call (`qkv`, conv out,
-    /// `dn_out`, gated-norm output), for the mid-flight probe diff
-    last_debug: std::cell::RefCell<Option<(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>)>>,
+    /// snapshotted deltanet internals of the last call, for the mid-flight
+    /// probe diff
+    last_debug: std::cell::RefCell<Option<DnDebug>>,
     /// the token position now running (probe gating)
     pos: std::cell::Cell<usize>,
 }
@@ -89,6 +104,17 @@ impl Ref {
                 .collect(),
             other => panic!("tf32 {name}: {other:?} unsupported"),
         }
+    }
+
+    /// `tf32` with the `(1 + w)` gamma fold restored: the safetensors keep the
+    /// raw learned gamma while the model convention (and the GGUF converter)
+    /// applies `1 + w` (bit-exact against `output_hc_norm` et al).
+    fn tf32_folded(&self, name: &str) -> Vec<f32> {
+        let mut v = self.tf32(name);
+        for x in &mut v {
+            *x += 1.0;
+        }
+        v
     }
 
     /// Tensor as raw little-endian `u16` bits (the f16 scales).
@@ -134,7 +160,7 @@ impl Ref {
         let stored = trel.len() / (tk * tn);
         assert_eq!(stored * 2 % 16, 0, "{base}: tile words");
         let w = stored / 2;
-        let (ka, halfk) = if w % 8 == 0 {
+        let (ka, halfk) = if w.is_multiple_of(8) {
             (w / 8, false)
         } else {
             ((w - 4) / 8, true)
@@ -142,10 +168,14 @@ impl Ref {
         refops::exl3_mul1_reference(&trel, tk, tn, ka, halfk, x, &suh, &svh, true)
     }
 
-    /// F16 matvec, `w` row-major `[n][k]`.
-    fn gemv16(&self, name: &str, x: &[f32], m: usize, n: usize, k: usize) -> Result<Vec<f32>> {
+    /// F16 matvec, `w` row-major `[n][k]`; `name` must name an `[n][k]` F16 tensor.
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "m/n/k are the matvec's own shape names"
+    )]
+    fn gemv16(&self, name: &str, x: &[f32], m: usize, n: usize, k: usize) -> Vec<f32> {
         let w = self.tu16(name);
-        assert_eq!(w.len(), n * k, "{name}");
+        debug_assert_eq!(w.len(), n * k, "{name}");
         let mut y = vec![0f32; m * n];
         for r in 0..m {
             for col in 0..n {
@@ -156,12 +186,16 @@ impl Ref {
                 y[r * n + col] = acc as f32;
             }
         }
-        Ok(y)
+        y
     }
 
     /// Per-plane RMS normalisation with the kernel's exact rounding:
     /// `y = (f32)(x.f64 * inv) * gamma[(r % streams) * n + i]` — the gamma
     /// is `[streams][n]`, one segment per hyper-connection stream.
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "x/n mirror the kernel's rms-norm shape names"
+    )]
     fn grouped_norm(
         x: &[f32],
         gamma: &[f32],
@@ -184,13 +218,13 @@ impl Ref {
     }
 
     /// One hyper-connection mixer half: `which` 0 = attn, 1 = ffn.
-    fn hc_mix(&self, res: &[f32], il: usize, which: usize) -> Result<Half> {
+    fn hc_mix(&self, res: &[f32], il: usize, which: usize) -> Half {
         let pre = if which == 0 {
             "attn_hyper_connection"
         } else {
             "mlp_hyper_connection"
         };
-        let gamma = self.tf32(&lname(il, &format!("{pre}.hc_norm.weight")));
+        let gamma = self.tf32_folded(&lname(il, &format!("{pre}.hc_norm.weight")));
         let xn = Self::grouped_norm(res, &gamma, HC, HC, N_EMBD);
         let down = self.gemv16(
             &lname(il, &format!("{pre}.input_mix_weight_down.weight")),
@@ -198,14 +232,14 @@ impl Ref {
             1,
             HC_RANK,
             HC_DIM,
-        )?;
+        );
         let inject = self.gemv16(
             &lname(il, &format!("{pre}.block_inject_weight.weight")),
             &xn,
             1,
             HC,
             HC_DIM,
-        )?;
+        );
         let mut lo = down.clone();
         for l in &mut lo {
             *l = silu(f64::from(*l) * 0.25);
@@ -216,7 +250,7 @@ impl Ref {
             1,
             HC_DIM,
             HC_RANK,
-        )?;
+        );
         let mut mixed = vec![0f32; N_EMBD];
         for s in 0..HC {
             for (e, m) in mixed.iter_mut().enumerate() {
@@ -230,25 +264,29 @@ impl Ref {
         for (i, v) in inject.iter().enumerate() {
             inj[i] = (f64::from(*v) * 0.25) as f32;
         }
-        if self.pos.get() == 0 && il <= 1 {
+        if self.pos.get() == 0 {
             report(il, if which == 0 { "attn" } else { "ffn" }, "xn", &xn);
             report(il, if which == 0 { "attn" } else { "ffn" }, "li_rank", &lo);
             let injv: Vec<f32> = inj.to_vec();
             report(il, if which == 0 { "attn" } else { "ffn" }, "li_inj", &injv);
             report(il, if which == 0 { "attn" } else { "ffn" }, "gate", &gate);
         }
-        Ok(Half { mixed, inj })
+        Half { mixed, inj }
     }
 
     /// The recurrent half for one token: returns the block `[2048]`.
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "q/k/v/z and w are the delta-net's own channel names"
+    )]
     fn deltanet_half(
         &self,
         il: usize,
         mixed: &[f32],
         pos: u32,
-        conv: &mut Vec<f32>,
-        state: &mut Vec<f32>,
-    ) -> Result<Vec<f32>> {
+        conv: &mut [f32],
+        state: &mut [f32],
+    ) -> Vec<f32> {
         let qkv = self.exl3(&lname(il, "linear_attn.in_proj_qkv"), mixed);
         let z = self.exl3(&lname(il, "linear_attn.in_proj_z"), mixed);
         // the beta/alpha projection: two matrices or one fused
@@ -260,14 +298,14 @@ impl Ref {
                     1,
                     N_VH,
                     N_EMBD,
-                )?;
+                );
                 let a = self.gemv16(
                     &lname(il, "linear_attn.in_proj_a.weight"),
                     mixed,
                     1,
                     N_VH,
                     N_EMBD,
-                )?;
+                );
                 [b, a].concat()
             }
             None => self.gemv16(
@@ -276,16 +314,39 @@ impl Ref {
                 1,
                 2 * N_VH,
                 N_EMBD,
-            )?,
+            ),
         };
         let dt = self.tf32(&lname(il, "linear_attn.dt_bias"));
         let a_log = self.tf32(&lname(il, "linear_attn.A_log"));
         let a_vec: Vec<f32> = a_log.iter().map(|v| -v.exp()).collect();
         let (beta, gate) = rq::deltanet_gate(&ba, &dt, &a_vec, N_VH, 1, 2 * N_VH);
+        if self.pos.get() == 0 {
+            report(il, "attn", "beta", &beta);
+            report(il, "attn", "gdn_gate", &gate);
+            report(il, "attn", "z", &z);
+        }
         // depthwise causal conv + silu over the qkv channels
         let w = self.tf32(&lname(il, "linear_attn.conv1d.weight"));
         let (out, next) = rq::conv1d_ring(conv, &qkv, &w, CONV_CH, CONV_K, pos);
-        *conv = next;
+        conv.copy_from_slice(&next);
+        if self.pos.get() == 0 {
+            let l2 = |src: &[f32]| -> Vec<f32> {
+                let mut y = vec![0f32; src.len()];
+                for h in 0..src.len() / D_STATE {
+                    let row = &src[h * D_STATE..(h + 1) * D_STATE];
+                    let n: f64 = row.iter().map(|x| f64::from(*x) * f64::from(*x)).sum::<f64>()
+                        .sqrt();
+                    let inv = 1.0 / n.max(1e-6);
+                    for (i, x) in row.iter().enumerate() {
+                        y[h * D_STATE + i] = (f64::from(*x) * inv) as f32;
+                    }
+                }
+                y
+            };
+            let dk = N_KH * D_STATE;
+            report(il, "attn", "q_l2", &l2(&out[..dk]));
+            report(il, "attn", "k_l2", &l2(&out[dk..2 * dk]));
+        }
         // gated delta rule, f64, from the reference's exact arithmetic
         let dk = N_KH * D_STATE;
         let (q, rest) = out.split_at(dk);
@@ -306,10 +367,10 @@ impl Ref {
             D_STATE,
             EPS as f32,
         );
-        // gated rmsnorm by sigmoid(z), per head
+        // gated rmsnorm by sigmoid(z), per head, on the delta-rule output
         let nw = self.tf32(&lname(il, "linear_attn.norm.weight"));
         let normed = rq::gated_rmsnorm(
-            &v,
+            &dn_out,
             &z,
             &nw,
             N_VH,
@@ -318,12 +379,12 @@ impl Ref {
             EPS as f32,
             0,
             inkwell_cuda::qwen4::NormGate::Sigmoid,
-            [CONV_CH, N_VH * D_STATE, N_VH * D_STATE],
+            [N_VH * D_STATE, N_VH * D_STATE, N_VH * D_STATE],
         );
         *self
             .last_debug
             .borrow_mut() = Some((qkv, out, dn_out, normed.clone()));
-        Ok(self.exl3(&lname(il, "linear_attn.out_proj"), &normed))
+        self.exl3(&lname(il, "linear_attn.out_proj"), &normed)
     }
 
     /// The full-attention half for one token (dense path only: the probe
@@ -334,13 +395,13 @@ impl Ref {
         mixed: &[f32],
         pos: usize,
         kv: &mut Vec<u16>,
-    ) -> Result<Vec<f32>> {
+    ) -> Vec<f32> {
         let pre = lname(il, "self_attn");
         let qfull = self.exl3(&format!("{pre}.q_proj"), mixed);
         let kraw = self.exl3(&format!("{pre}.k_proj"), mixed);
         let v = self.exl3(&format!("{pre}.v_proj"), mixed);
-        let qn_w = self.tf32(&format!("{pre}.q_norm.weight"));
-        let kn_w = self.tf32(&format!("{pre}.k_norm.weight"));
+        let qn_w = self.tf32_folded(&format!("{pre}.q_norm.weight"));
+        let kn_w = self.tf32_folded(&format!("{pre}.k_norm.weight"));
         // rmsnorm per head, then partial rope on the first n_rot dims
         let mut q = vec![0f32; N_HEAD * DH];
         let mut gsig = vec![0f32; N_HEAD * DH];
@@ -364,9 +425,15 @@ impl Ref {
         }
         rope(&mut q, N_HEAD, pos);
         rope(&mut k, N_KVH, pos);
+        if pos == 0 && il <= 3 {
+            report(il, "attn", "q", &q);
+            report(il, "attn", "gsig", &gsig);
+            report(il, "attn", "kk", &k);
+            report(il, "attn", "vv", &v);
+        }
         // push the fp16 cell (K heads then V heads, RNE)
-        for i in 0..N_KVH * DH {
-            kv.push(refops::f32_to_f16_bits(k[i]));
+        for bits in k.iter().map(|&x| refops::f32_to_f16_bits(x)).take(N_KVH * DH) {
+            kv.push(bits);
         }
         for h in 0..N_KVH {
             for i in 0..DH {
@@ -384,8 +451,8 @@ impl Ref {
                 let cell = &kv[t * 2 * N_KVH * DH..(t + 1) * 2 * N_KVH * DH];
                 let kb = &cell[kh * DH..(kh + 1) * DH];
                 let mut dot = 0f64;
-                for i in 0..DH {
-                    dot += f64::from(qh[i]) * f64::from(refops::f16_to_f64(kb[i]));
+                for (qi, ki) in qh.iter().zip(kb.iter()) {
+                    dot += f64::from(*qi) * refops::f16_to_f64(*ki);
                 }
                 scores[t] = (dot as f32) * ATTN_SCALE;
             }
@@ -402,11 +469,14 @@ impl Ref {
                 out[h * DH + i] = (f64::from(gsig[h * DH + i]) * *a) as f32;
             }
         }
-        Ok(self.exl3(&format!("{pre}.o_proj"), &out))
+        if pos == 0 {
+            report(il, "attn", "attn_out", &out);
+        }
+        self.exl3(&format!("{pre}.o_proj"), &out)
     }
 
     /// The FFN half: router, shared expert, routed experts.
-    fn ffn_half(&self, il: usize, mixed: &[f32]) -> Result<Vec<f32>> {
+    fn ffn_half(&self, il: usize, mixed: &[f32]) -> Vec<f32> {
         let logits = {
             let w = self.tu16(&lname(il, "mlp.gate.weight"));
             let mut y = vec![0f32; N_EXPERT];
@@ -429,7 +499,7 @@ impl Ref {
         gu.extend_from_slice(&sh_u);
         let act = refops::swiglu_ref(&gu, 1, 512);
         let sh_d = self.exl3(&lname(il, "mlp.shared_expert.down_proj"), &act);
-        let sg = self.gemv16(&lname(il, "mlp.shared_expert_gate.weight"), mixed, 1, 1, N_EMBD)?;
+        let sg = self.gemv16(&lname(il, "mlp.shared_expert_gate.weight"), mixed, 1, 1, N_EMBD);
         let sh_scale = sigmoid(f64::from(sg[0]));
         let mut y = vec![0f32; N_EMBD];
         for (e, o) in y.iter_mut().enumerate() {
@@ -445,17 +515,21 @@ impl Ref {
             let act = refops::swiglu_ref(&gu, 1, 512);
             let d = self.exl3(&format!("{pre}.down_proj"), &act);
             for (o, d) in y.iter_mut().zip(&d) {
-                *o += f32::from(wt) * *d;
+                *o += wt * *d;
             }
         }
-        Ok(y)
+        y
     }
 
     /// The Engram layer at layer 1, one token.
-    fn ple_apply(&self, res: &mut [f32], tokens: &[u32], hist: &mut Vec<f32>) -> Result<()> {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the Engram chain reads as one pass: window, rows, decode, conv"
+    )]
+    fn ple_apply(&self, res: &mut [f32], tokens: &[u32], hist: &mut [f32]) -> Result<()> {
         let base = "model.language_model.layers.1.ple";
         let ng_base = format!("{base}.ple_embedding.ngram_embedding");
-        let eos: u32 = 151_645;
+        let eos: u32 = 248_044; // <|endoftext|>; matches GGUF metadata qwen4exp.ple.eos_token_id
         let cur = *tokens.last().expect("non-empty");
         let prev: Vec<u32> = tokens[..tokens.len() - 1]
             .iter()
@@ -468,15 +542,15 @@ impl Ref {
         let first = 2usize.saturating_sub(prev.len());
         let mut ctx = [cur, eos, eos];
         let mut cut = false;
-        for s in 1..3 {
-            let j: usize = 2 - s;
+        for (s, slot) in ctx.iter_mut().enumerate().skip(1) {
+            let j = 2 - s;
             let t = if cut {
                 None
             } else {
                 j.checked_sub(first).and_then(|k| prev.get(k).copied())
             };
             cut = cut || t.is_none() || t == Some(eos);
-            ctx[s] = if cut { eos } else { t.unwrap_or(eos) };
+            *slot = if cut { eos } else { t.unwrap_or(eos) };
         }
         // rows: 8 bigram then 8 trigram heads
         let mult = self.tu64(&format!("{ng_base}.layer_multipliers"));
@@ -500,7 +574,8 @@ impl Ref {
             let dir = self.md.ngram.as_ref().expect("ngram table");
             let shard_rows = u64::from(dir.shard_rows);
             for (h, &r) in idx.iter().enumerate() {
-                let global = offs[h] + u64::from(r);
+                // idx already includes head_offsets
+                let global = u64::from(r);
                 let shard = (global / shard_rows) as usize;
                 let local = global % shard_rows;
                 let tre = &self.md.tensors()[dir.shards[shard.min(dir.shards.len() - 1)] as usize];
@@ -518,10 +593,10 @@ impl Ref {
                 )?;
             }
         }
-        let key = self.gemv16(&format!("{base}.key_proj.weight"), &emb, 1, HC_DIM, N_EMBD)?;
-        let value = self.gemv16(&format!("{base}.value_proj.weight"), &emb, 1, N_EMBD, N_EMBD)?;
-        let gk = self.tf32(&format!("{base}.norm_key.weight"));
-        let gq = self.tf32(&format!("{base}.norm_query.weight"));
+        let key = self.gemv16(&format!("{base}.key_proj.weight"), &emb, 1, HC_DIM, N_EMBD);
+        let value = self.gemv16(&format!("{base}.value_proj.weight"), &emb, 1, N_EMBD, N_EMBD);
+        let gk = self.tf32_folded(&format!("{base}.norm_key.weight"));
+        let gq = self.tf32_folded(&format!("{base}.norm_query.weight"));
         let key_n = Self::grouped_norm(&key, &gk, HC, HC, N_EMBD);
         let query_n = Self::grouped_norm(res, &gq, HC, HC, N_EMBD);
         let mut gated = vec![0f32; HC_DIM];
@@ -537,8 +612,12 @@ impl Ref {
                 gated[s * N_EMBD + e] = value[e] * g as f32;
             }
         }
-        let gc = self.tf32(&format!("{base}.norm_conv.weight"));
+        let gc = self.tf32_folded(&format!("{base}.norm_conv.weight"));
         let normed = Self::grouped_norm(&gated, &gc, HC, HC, N_EMBD);
+        if self.pos.get() == 0 {
+            report(1, "ple", "gated", &gated);
+            report(1, "ple", "normed", &normed);
+        }
         let w = self.tf32(&format!("{base}.conv1d.weight"));
         let mut conv_out = vec![0f32; HC_DIM];
         for c in 0..HC_DIM {
@@ -551,6 +630,9 @@ impl Ref {
         }
         hist.copy_within(HC_DIM.., 0);
         hist[8 * HC_DIM..].copy_from_slice(&normed);
+        if self.pos.get() == 0 {
+            report(1, "ple", "conv_out", &conv_out);
+        }
         for (r, o) in res.iter_mut().enumerate() {
             *o += gated[r] + conv_out[r];
         }
@@ -558,9 +640,9 @@ impl Ref {
     }
 
     /// The head: mixer then the K6 `lm_head`.
-    fn head(&self, res: &[f32]) -> Result<Vec<f32>> {
+    fn head(&self, res: &[f32]) -> Vec<f32> {
         let g = "model.language_model.hyper_connection_mixer";
-        let gamma = self.tf32(&format!("{g}.hc_norm.weight"));
+        let gamma = self.tf32_folded(&format!("{g}.hc_norm.weight"));
         let xn = Self::grouped_norm(res, &gamma, HC, HC, N_EMBD);
         let li = self.gemv16(
             &format!("{g}.input_mix_weight_down.weight"),
@@ -568,7 +650,7 @@ impl Ref {
             1,
             HC_RANK,
             HC_DIM,
-        )?;
+        );
         let mut lo = vec![0f32; HC_RANK];
         for (o, l) in lo.iter_mut().zip(&li) {
             *o = silu(f64::from(*l) * 0.25);
@@ -579,7 +661,7 @@ impl Ref {
             1,
             HC_DIM,
             HC_RANK,
-        )?;
+        );
         let mut hidden = vec![0f32; N_EMBD];
         for s in 0..HC {
             for (e, h) in hidden.iter_mut().enumerate() {
@@ -589,7 +671,7 @@ impl Ref {
         for h in &mut hidden {
             *h = (f64::from(*h) * 0.25) as f32;
         }
-        Ok(self.exl3("lm_head", &hidden))
+        self.exl3("lm_head", &hidden)
     }
 }
 
@@ -657,6 +739,10 @@ fn main() {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "the whole forward pass reads as one straight line by design"
+)]
 fn run() -> Result<()> {
     let dir = std::env::var_os("INKWELL_MODEL")
         .ok_or_else(|| Error::Format("INKWELL_MODEL must name the checkpoint".to_owned()))?;
@@ -703,7 +789,7 @@ fn run() -> Result<()> {
                 }
             }
             // attention half
-            let h = r.hc_mix(&res, il, 0)?;
+            let h = r.hc_mix(&res, il, 0);
             if pos == 0 {
                 report(il, "attn", "mixed", &h.mixed);
             }
@@ -711,10 +797,10 @@ fn run() -> Result<()> {
                 let conv = convs[il].get_or_insert_with(|| vec![0f32; (CONV_K - 1) * CONV_CH]);
                 let st = states[il]
                     .get_or_insert_with(|| vec![0f32; N_VH * D_STATE * D_STATE]);
-                r.deltanet_half(il, &h.mixed, u32::try_from(pos).unwrap_or(0), conv, st)?
+                r.deltanet_half(il, &h.mixed, u32::try_from(pos).unwrap_or(0), conv, st)
             } else {
                 let kv = kvs[il].get_or_insert_with(Vec::new);
-                r.attn_half(il, &h.mixed, pos, kv)?
+                r.attn_half(il, &h.mixed, pos, kv)
             };
             if pos == 0 && cfg.is_recurrent(il as u32) {
                 let (qkv, cout, dn, dnn) = r.last_debug.take().expect("debug snapshot");
@@ -729,25 +815,29 @@ fn run() -> Result<()> {
                     *o += y[e] * w as f32;
                 }
             }
-            if il < 2 || il == 3 {
+            if pos == 0 {
                 report(il, "attn", "y", &y);
                 report(il, "attn", "res", &res);
             }
             // ffn half
-            let h = r.hc_mix(&res, il, 1)?;
-            let y = r.ffn_half(il, &h.mixed)?;
+            let h = r.hc_mix(&res, il, 1);
+            let y = r.ffn_half(il, &h.mixed);
             for s in 0..HC {
                 let w = 2.0 * sigmoid(f64::from(h.inj[s]));
                 for (e, o) in res[s * N_EMBD..(s + 1) * N_EMBD].iter_mut().enumerate() {
                     *o += y[e] * w as f32;
                 }
             }
-            if il < 2 || il == 3 {
+            if pos == 0 {
                 report(il, "ffn", "y", &y);
                 report(il, "ffn", "res", &res);
             }
         }
-        let logits = r.head(&res)?;
+        let logits = r.head(&res);
+        if pos == 0 {
+            report(40, "head", "res", &res);
+            report(40, "head", "logits", &logits);
+        }
         let (lmean, labsmax, lrms) = stats(&logits);
         let (rmean, rabsmax, rrms) = stats(&res);
         eprintln!(

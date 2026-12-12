@@ -762,6 +762,23 @@ impl Uploader<'_> {
         self.f32_up(&vals)
     }
 
+    /// Convert + upload a stored gamma, restoring the `(1 + w)` fold: the
+    /// GGUF converter stores `1 + w` while the safetensors keep the raw
+    /// learned value (bit-exact against `output_hc_norm` and the layer gammas).
+    fn norm_folded(&mut self, name: &str, n: usize) -> Result<F32W> {
+        let vals = self.norm_host_folded(name, n)?;
+        self.f32_up(&vals)
+    }
+
+    /// Host twin of [`Self::norm_folded`].
+    fn norm_host_folded(&self, name: &str, n: usize) -> Result<Vec<f32>> {
+        let mut vals = self.norm_host(name, n)?;
+        for v in &mut vals {
+            *v += 1.0;
+        }
+        Ok(vals)
+    }
+
     /// Read a small integer vector as `u64`s.
     fn i64s(&self, name: &str, n: usize) -> Result<Vec<u64>> {
         let e = self.tensor(name)?;
@@ -806,7 +823,7 @@ impl Uploader<'_> {
         Ok((
             self.f16(&format!("{prefix}.input_mix_weight_down.weight"), 256, 8192)?,
             self.f16(&format!("{prefix}.input_mix_weight_up.weight"), 8192, 256)?,
-            self.norm(&format!("{prefix}.hc_norm.weight"), 8192)?,
+            self.norm_folded(&format!("{prefix}.hc_norm.weight"), 8192)?,
         ))
     }
 
@@ -915,8 +932,8 @@ impl Uploader<'_> {
             k_proj = Some(self.exl3(&self.exl3_by_name(&p(&format!("{pre}.k_proj")))? )?);
             v_proj = Some(self.exl3(&self.exl3_by_name(&p(&format!("{pre}.v_proj")))? )?);
             o_proj = Some(self.exl3(&self.exl3_by_name(&p(&format!("{pre}.o_proj")))? )?);
-            q_norm = Some(self.norm(&p(&format!("{pre}.q_norm.weight")), 256)?);
-            k_norm = Some(self.norm(&p(&format!("{pre}.k_norm.weight")), 256)?);
+            q_norm = Some(self.norm_folded(&p(&format!("{pre}.q_norm.weight")), 256)?);
+            k_norm = Some(self.norm_folded(&p(&format!("{pre}.k_norm.weight")), 256)?);
             // The indexer projection is K6 in this checkpoint: outside the
             // classified rate set, so the group lookup misses and the raw
             // name path loads it.
@@ -925,10 +942,10 @@ impl Uploader<'_> {
                 Ok(t) => self.exl3(&t)?,
                 Err(_) => self.exl3_raw(&idx_base)?,
             });
-            idx_q_norm = Some(self.norm(&p("self_attn.indexer.q_layernorm.weight"), 128)?);
-            idx_k_norm = Some(self.norm(&p("self_attn.indexer.k_layernorm.weight"), 128)?);
-            idx_qn_host = Some(self.norm_host(&p("self_attn.indexer.q_layernorm.weight"), 128)?);
-            idx_kn_host = Some(self.norm_host(&p("self_attn.indexer.k_layernorm.weight"), 128)?);
+            idx_q_norm = Some(self.norm_folded(&p("self_attn.indexer.q_layernorm.weight"), 128)?);
+            idx_k_norm = Some(self.norm_folded(&p("self_attn.indexer.k_layernorm.weight"), 128)?);
+            idx_qn_host = Some(self.norm_host_folded(&p("self_attn.indexer.q_layernorm.weight"), 128)?);
+            idx_kn_host = Some(self.norm_host_folded(&p("self_attn.indexer.k_layernorm.weight"), 128)?);
         }
         Ok(LayerW {
             hc_down: [a_down, m_down],
@@ -967,7 +984,7 @@ impl Uploader<'_> {
         let g = "model.language_model.hyper_connection_mixer";
         let head_down = self.f16(&format!("{g}.input_mix_weight_down.weight"), 256, 8192)?;
         let head_up = self.f16(&format!("{g}.input_mix_weight_up.weight"), 8192, 256)?;
-        let head_norm = self.norm(&format!("{g}.hc_norm.weight"), 8192)?;
+        let head_norm = self.norm_folded(&format!("{g}.hc_norm.weight"), 8192)?;
         // `lm_head` is K6: `exl3_k(96)` is outside the classified rate set, so
         // the group must be assembled by name.
         let md = self.md;
@@ -1020,14 +1037,14 @@ impl Uploader<'_> {
         let eos = std::env::var("INKWELL_QWEN4_PLE_EOS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(151_645); // <|im_end|>: the chat template's turn end
+            .unwrap_or(248_044); // <|endoftext|>; matches GGUF metadata qwen4exp.ple.eos_token_id
         Ok(Some(PleW {
             key: self.f16(&format!("{base}.key_proj.weight"), 8192, 2048)?,
             value: self.f16(&format!("{base}.value_proj.weight"), 2048, 2048)?,
             conv: self.norm(&format!("{base}.conv1d.weight"), 8192 * 4)?,
-            norm_key: self.norm(&format!("{base}.norm_key.weight"), 8192)?,
-            norm_query: self.norm(&format!("{base}.norm_query.weight"), 8192)?,
-            norm_conv: self.norm(&format!("{base}.norm_conv.weight"), 8192)?,
+            norm_key: self.norm_folded(&format!("{base}.norm_key.weight"), 8192)?,
+            norm_query: self.norm_folded(&format!("{base}.norm_query.weight"), 8192)?,
+            norm_conv: self.norm_folded(&format!("{base}.norm_conv.weight"), 8192)?,
             head_bias: bias_bits.iter().map(|b| f16_to_f32(*b)).collect(),
             head_offsets: self.i64s(&format!("{ng}.head_offsets"), 16)?,
             head_vocab_sizes: self.i64s(&format!("{ng}.head_vocab_sizes"), 16)?,
@@ -1057,13 +1074,13 @@ impl Uploader<'_> {
         let k_proj = self.exl3(&self.exl3_by_name(&format!("{pre}.k_proj"))?)?;
         let v_proj = self.exl3(&self.exl3_by_name(&format!("{pre}.v_proj"))?)?;
         let o_proj = self.exl3(&self.exl3_by_name(&format!("{pre}.o_proj"))?)?;
-        let q_norm = self.norm(&format!("{pre}.q_norm.weight"), 256)?;
-        let k_norm = self.norm(&format!("{pre}.k_norm.weight"), 256)?;
+        let q_norm = self.norm_folded(&format!("{pre}.q_norm.weight"), 256)?;
+        let k_norm = self.norm_folded(&format!("{pre}.k_norm.weight"), 256)?;
         let idx_qk = self.exl3(&self.exl3_by_name(&format!("{pre}.indexer.index_qk_proj"))?)?;
-        let idx_q_norm = self.norm(&format!("{pre}.indexer.q_layernorm.weight"), 128)?;
-        let idx_k_norm = self.norm(&format!("{pre}.indexer.k_layernorm.weight"), 128)?;
-        let idx_qn_host = self.norm_host(&format!("{pre}.indexer.q_layernorm.weight"), 128)?;
-        let idx_kn_host = self.norm_host(&format!("{pre}.indexer.k_layernorm.weight"), 128)?;
+        let idx_q_norm = self.norm_folded(&format!("{pre}.indexer.q_layernorm.weight"), 128)?;
+        let idx_k_norm = self.norm_folded(&format!("{pre}.indexer.k_layernorm.weight"), 128)?;
+        let idx_qn_host = self.norm_host_folded(&format!("{pre}.indexer.q_layernorm.weight"), 128)?;
+        let idx_kn_host = self.norm_host_folded(&format!("{pre}.indexer.k_layernorm.weight"), 128)?;
         let layer = LayerW {
             hc_down: [a_down, m_down],
             hc_up: [a_up, m_up],
@@ -1098,9 +1115,9 @@ impl Uploader<'_> {
             layer,
             fc_hidden: self.exl3(&self.exl3_by_name("mtp.fc_hidden")?)?,
             fc_embedding: self.exl3(&self.exl3_by_name("mtp.fc_embedding")?)?,
-            norm_hidden: self.norm("mtp.pre_fc_norm_hidden.weight", 8192)?,
-            norm_embed: self.norm("mtp.pre_fc_norm_embedding.weight", 2048)?,
-            head_norm: self.norm("mtp.hyper_connection_mixer.hc_norm.weight", 8192)?,
+            norm_hidden: self.norm_folded("mtp.pre_fc_norm_hidden.weight", 8192)?,
+            norm_embed: self.norm_folded("mtp.pre_fc_norm_embedding.weight", 2048)?,
+            head_norm: self.norm_folded("mtp.hyper_connection_mixer.hc_norm.weight", 8192)?,
             head_down: self.f16(
                 "mtp.hyper_connection_mixer.input_mix_weight_down.weight",
                 256,

@@ -170,7 +170,9 @@ __global__ void q4_deltanet_step_kernel(float* __restrict__ state, const float* 
     __shared__ float red_k[33];
 
     const int vh = blockIdx.x;
-    const int kh = vh % n_kh;
+    // The checkpoint's value heads are grouped in pairs per key head (the HF
+    // repeat-interleave order), not tiled: v slot j reads key head j / rep.
+    const int kh = vh / (n_vh / n_kh);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const bool owner = threadIdx.x < DK;
@@ -221,8 +223,8 @@ __global__ void q4_deltanet_step_kernel(float* __restrict__ state, const float* 
         if (blockIdx.y == 0 && threadIdx.x == 0) {
             pending[vh] = decay;
         }
-        if (blockIdx.y == 0 && threadIdx.x < DK && vh < n_kh) {
-            pending[n_vh + n_vh * DV + (long long)vh * DK + threadIdx.x] = ks[threadIdx.x];
+        if (blockIdx.y == 0 && threadIdx.x < DK && vh % (n_vh / n_kh) == 0) {
+            pending[n_vh + n_vh * DV + (long long)kh * DK + threadIdx.x] = ks[threadIdx.x];
         }
     }
 
@@ -304,7 +306,9 @@ __global__ void q4_deltanet_step_multi_kernel(float* __restrict__ state, const Q
     __shared__ float red_k[33];
 
     const int vh = blockIdx.x;
-    const int kh = vh % n_kh;
+    // The checkpoint's value heads are grouped in pairs per key head (the HF
+    // repeat-interleave order), not tiled: v slot j reads key head j / rep.
+    const int kh = vh / (n_vh / n_kh);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const bool owner = threadIdx.x < DK;
@@ -371,11 +375,11 @@ __global__ void q4_deltanet_step_multi_kernel(float* __restrict__ state, const Q
             pending[(long long)(r - 1) * pending_stride + vh] = decay[r];
         }
     }
-    if (blockIdx.y == 0 && threadIdx.x < DK && vh < n_kh) {
+    if (blockIdx.y == 0 && threadIdx.x < DK && vh % (n_vh / n_kh) == 0) {
 #pragma unroll
         for (int r = 1; r < M; ++r) {
             pending[(long long)(r - 1) * pending_stride + n_vh + n_vh * DV +
-                    (long long)vh * DK + threadIdx.x] = ks[r][threadIdx.x];
+                    (long long)kh * DK + threadIdx.x] = ks[r][threadIdx.x];
         }
     }
 
@@ -477,7 +481,9 @@ __global__ void q4_deltanet_fold_kernel(float* __restrict__ state,
     __shared__ float ks[DK];
 
     const int vh = blockIdx.x;
-    const int kh = vh % n_kh;
+    // The checkpoint's value heads are grouped in pairs per key head (the HF
+    // repeat-interleave order), not tiled: v slot j reads key head j / rep.
+    const int kh = vh / (n_vh / n_kh);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
 
