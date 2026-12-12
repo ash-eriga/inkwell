@@ -568,6 +568,79 @@ fn conv_step(
     *rot = r1;
 }
 
+/// Fixed pinned staging offsets (bytes). Per-visit host->device values are
+/// written here before a segment graph launches; the graphs' memcpy nodes
+/// read these fixed addresses, so captured work never bakes per-token
+/// pointers. D2H outputs land here too. One staging set is safe: every
+/// segment ends in a device->host copy and a stream sync, so the previous
+/// segment's reads have drained before the next write.
+const ST_IN0: usize = 0;
+const ST_IN1: usize = ST_IN0 + 9216;
+const ST_IN2: usize = ST_IN1 + 9216;
+const ST_PACK1: usize = ST_IN2 + 9216;
+const ST_PACK2: usize = ST_PACK1 + 3 * 4608 * 4;
+const ST_TAU: usize = ST_PACK2 + 4608 * 4;
+const ST_NKV: usize = ST_TAU + 4;
+const ST_FCUR: usize = ST_NKV + 4;
+const ST_WO: usize = ST_FCUR + 9216;
+const ST_G3: usize = ST_WO + 9216;
+const ST_G3F: usize = ST_G3 + 3 * 4608 * 4;
+const ST_ROUTE: usize = ST_G3F + 4608 * 4;
+const ST_ARG: usize = ST_ROUTE + 64;
+const ST_HIN: usize = ST_ARG + 8;
+const ST_SIZE: usize = ST_HIN + 9216;
+
+/// The fixed pinned staging buffer behind [`ST_SIZE`].
+struct Stage {
+    ptr: *mut u8,
+}
+
+impl Stage {
+    /// # Safety
+    /// `ptr` must be `ST_SIZE` bytes of live pinned host memory.
+    unsafe fn new(ptr: *mut u8) -> Self {
+        Self { ptr }
+    }
+
+    fn write_f32(&self, off: usize, v: &[f32]) {
+        // SAFETY: offsets are compile-time constants inside ST_SIZE; each
+        // write's length matches the region reserved for it.
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), self.ptr.add(off), v.len() * 4);
+        }
+    }
+
+    fn write_u32(&self, off: usize, v: u32) {
+        // SAFETY: fixed offset inside ST_SIZE.
+        unsafe {
+            (self.ptr.add(off)).cast::<u32>().write_unaligned(v);
+        }
+    }
+
+    fn read_f32(&self, off: usize, n: usize) -> Vec<f32> {
+        // SAFETY: fixed offsets inside ST_SIZE, read after the segment sync.
+        // The staging allocation is 256-byte aligned and every staging offset
+        // is 4-byte aligned, so the f32 cast is well defined.
+        #[allow(clippy::cast_ptr_alignment)]
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.add(off).cast::<f32>(), n).to_vec()
+        }
+    }
+
+    fn src(&self, off: usize) -> *const u8 {
+        // SAFETY: offset arithmetic within the pinned allocation.
+        unsafe { self.ptr.add(off) }
+    }
+
+    fn dst(&self, off: usize) -> *mut u8 {
+        // SAFETY: offset arithmetic within the pinned allocation; the target
+        // region is written by a D2H node of the owning segment.
+        unsafe { self.ptr.add(off) }
+    }
+}
+
+unsafe impl Send for Stage {}
+
 // ---------------------------------------------------------------------------
 // engine
 // ---------------------------------------------------------------------------
@@ -621,6 +694,12 @@ pub struct InklingEngine {
     ws: Box<Ws>,
     /// VRAM LFU expert pool (pager + pinned host blobs + staging stream)
     pool: ExpertPool,
+    /// fixed pinned staging for the segment graphs
+    stage: Stage,
+    /// captured segment graphs: `visit*4 + kind`, head = `u32::MAX`
+    segs: std::collections::HashMap<u32, sys::cudaGraphExec_t>,
+    /// live `n_kv` scalar the attention/prep kernels read through
+    nkv_dev: DeviceSlice,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
@@ -655,6 +734,17 @@ impl std::fmt::Debug for InklingEngine {
             .field("vram_bytes", &self.vram_bytes)
             .field("pinned_bytes", &self.pinned_bytes)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for InklingEngine {
+    fn drop(&mut self) {
+        // SAFETY: each exec handle is owned by this engine and dropped once.
+        for exec in self.segs.values() {
+            unsafe {
+                sys::graph_exec_destroy(*exec);
+            }
+        }
     }
 }
 
@@ -899,7 +989,7 @@ impl InklingEngine {
             vconv_proj,
         };
 
-        let sc = Self::alloc_scratch(max_ctx)?;
+        let sc = Self::alloc_scratch(max_ctx.max(cfg.swa as usize))?;
         let scratch_bytes = sc.1;
         let sc = sc.0;
         let sc = Box::new(sc);
@@ -928,6 +1018,9 @@ impl InklingEngine {
             down: PinnedRing::new(64 << 20, 8 << 20)?,
             ws: Box::new(ws),
             pool,
+            stage: unsafe { Stage::new(sys::malloc_host(ST_SIZE)?.cast::<u8>()) },
+            segs: std::collections::HashMap::new(),
+            nkv_dev: alloc_i32(1)?,
             kv_cap,
             kv_k,
             kv_v,
@@ -1226,6 +1319,8 @@ fn alloc_i32(n: usize) -> Result<DeviceSlice> {
 
 impl InklingEngine {
     fn alloc_scratch(max_ctx: usize) -> Result<(Scratch, usize)> {
+        // split-attention partials cover the largest slot cap (SWA slots can
+        // exceed max_ctx when the window is longer than the runtime context)
         let nchunks = max_ctx.div_ceil(512).max(1);
         let zeros = alloc_f32(max_ctx + 2)?;
         let null_stream: sys::cudaStream_t = std::ptr::null_mut();
@@ -1333,6 +1428,315 @@ impl InklingEngine {
         Ok(())
     }
 
+    // -- segment graphs -------------------------------------------------------
+
+    /// Launch the segment graph `key`, capturing it with `build` on first
+    /// use. Captured work does not execute, so the first call instantiates
+    /// and then launches: both paths leave the segment executed exactly once.
+    fn run_seg(&mut self, key: u32, build: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        if std::env::var_os("INKWELL_NO_GRAPHS").is_some() {
+            // debug escape hatch: run the segment's launches directly
+            return build(self);
+        }
+        if let Some(&exec) = self.segs.get(&key) {
+            return sys::graph_launch(exec, self.stream.raw());
+        }
+        sys::graph_begin_capture(self.stream.raw())?;
+        match build(self) {
+            Ok(()) => {}
+            Err(e) => {
+                // unwind the partial capture; its topology is discarded
+                if let Ok(g) = sys::graph_end_capture(self.stream.raw()) {
+                    // SAFETY: the captured topology, owned here.
+                    unsafe {
+                        sys::graph_destroy(g);
+                    }
+                }
+                return Err(e);
+            }
+        }
+        let graph = sys::graph_end_capture(self.stream.raw())?;
+        let exec = sys::graph_instantiate(graph)?;
+        // SAFETY: the topology is owned by the instantiated executable now.
+        unsafe {
+            sys::graph_destroy(graph);
+        }
+        sys::graph_launch(exec, self.stream.raw())?;
+        self.segs.insert(key, exec);
+        Ok(())
+    }
+
+    /// Loop-controller segment: staged pack -> ctrl gemv chain -> softcap ->
+    /// staged g3 readback. `wide` selects the 3-column (attention) or
+    /// 1-column (ffn) controller pack.
+    #[allow(clippy::fn_params_excessive_bools)]
+    fn seg_ctrl_build(&mut self, layer_ix: usize, wide: bool) -> Result<()> {
+        let stream = &self.stream;
+        let li = layer_ix - 6;
+        let (src_off, pack_n, gate_base, g3_off, g3_stage) = if wide {
+            (ST_PACK1, 3 * 4608, 0usize, 0usize, ST_G3)
+        } else {
+            (ST_PACK2, 4608, 192, 3 * 4608, ST_G3F)
+        };
+        let pb = erng(&self.sc.ctrl_pack, if wide { 0 } else { 3 * 4608 }, pack_n);
+        sys::memcpy_async(
+            pb.as_ptr().cast(),
+            self.stage.src(src_off).cast(),
+            pack_n * 4,
+            sys::MEMCPY_H2D,
+            stream.raw(),
+        )?;
+        let ctrl = |s: &Self, ci: usize, gate: &DeviceSlice| {
+            let (gain, forget) = (&s.ws.ctrl_gf[li][ci].0.dev, &s.ws.ctrl_gf[li][ci].1.dev);
+            // the ffn controller's gain/forget land at g3[3*4608..]; the
+            // attention controllers' at g3[j*4608..]
+            let base = g3_off + if wide { ci * 4608 } else { 0 };
+            ink::kv_sconv(
+                gain,
+                forget,
+                gate,
+                gate,
+                &erng(&s.sc.g3, base, 2304),
+                &erng(&s.sc.g3, base + 2304, 2304),
+                2304,
+                32,
+                stream,
+            )
+        };
+        if wide {
+            let d0 = self.ws.ctrl_down[li][0].dev;
+            let d1 = self.ws.ctrl_down[li][1].dev;
+            let d2 = self.ws.ctrl_down[li][2].dev;
+            let p0 = erng(&pb, 0, 4608);
+            let p1 = erng(&pb, 4608, 4608);
+            let p2 = erng(&pb, 2 * 4608, 4608);
+            let gq = erng(&self.sc.gate_all, 0, 64);
+            let gk = erng(&self.sc.gate_all, 64, 64);
+            let gv = erng(&self.sc.gate_all, 128, 64);
+            ink::kv_sconv(&d0, &d1, &p0, &p1, &gq, &gk, 64, 2304, stream)?;
+            ink::kv_sconv(&d2, &d2, &p2, &p2, &gv, &gv, 64, 2304, stream)?;
+            for j in 0..3 {
+                let gate = erng(&self.sc.gate_all, j * 64, 64);
+                ctrl(self, j, &gate)?;
+            }
+        } else {
+            let dd = self.ws.ctrl_down[li][3].dev;
+            let gate = erng(&self.sc.gate_all, gate_base, 64);
+            ink::kv_sconv(&dd, &dd, &pb, &pb, &gate, &gate, 64, 2304, stream)?;
+            ctrl(self, 3, &gate)?;
+        }
+        ink::softcap(&erng(&self.sc.g3, g3_off, pack_n), pack_n, 1.0, stream)?;
+        sys::memcpy_async(
+            self.stage.dst(g3_stage).cast(),
+            erng(&self.sc.g3, g3_off, pack_n).as_const_ptr().cast(),
+            pack_n * 4,
+            sys::MEMCPY_D2H,
+            stream.raw(),
+        )?;
+        Ok(())
+    }
+
+    /// Attention segment: staged inputs (+tau) -> five projections -> dynamic
+    /// taps -> fused prep -> split attention (live `n_kv` through `nkv_dev`)
+    /// -> wo projection -> staged wo readback.
+    #[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
+    fn seg_attn_build(
+        &mut self,
+        v: usize,
+        layer_ix: usize,
+        is_swa: bool,
+        cap: usize,
+        bstride: usize,
+    ) -> Result<()> {
+        let stream = &self.stream;
+        for (dev, off) in [
+            (&self.sc.in0, ST_IN0),
+            (&self.sc.in1, ST_IN1),
+            (&self.sc.in2, ST_IN2),
+        ] {
+            sys::memcpy_async(
+                dev.as_ptr().cast(),
+                self.stage.src(off).cast(),
+                9216,
+                sys::MEMCPY_H2D,
+                stream.raw(),
+            )?;
+        }
+        if !is_swa {
+            sys::memcpy_async(
+                self.sc.tau_dev.as_ptr().cast(),
+                self.stage.src(ST_TAU).cast(),
+                4,
+                sys::MEMCPY_H2D,
+                stream.raw(),
+            )?;
+        }
+        sys::memcpy_async(
+            self.nkv_dev.as_ptr().cast(),
+            self.stage.src(ST_NKV).cast(),
+            4,
+            sys::MEMCPY_H2D,
+            stream.raw(),
+        )?;
+        let g = &self.ws.glue[layer_ix];
+        let wq = &self.ws.exl3[layer_ix][0];
+        let wk = &self.ws.exl3[layer_ix][1];
+        let wv = &self.ws.exl3[layer_ix][2];
+        let wr = &self.ws.exl3[layer_ix][3];
+        let wg = &self.ws.exl3[layer_ix][5];
+        wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 0, 3072), stream)?;
+        wk.forward(&self.sc.in1, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
+        wv.forward(&self.sc.in2, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 4 * 3072, 1024), stream)?;
+        wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 2 * 3072, 384), stream)?;
+        wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)?;
+        if let (Some(kp), Some(vp)) = (&self.ws.kconv_proj[layer_ix], &self.ws.vconv_proj[layer_ix]) {
+            ink::kv_sconv(&kp.dev, &vp.dev, &self.sc.in1, &self.sc.in2, &erng(&self.sc.dynkv, 0, 32), &erng(&self.sc.dynkv, 32, 32), 32, 1152, stream)?;
+        }
+        let kv_scale = if is_swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 };
+        let sink = ink::SinkGather {
+            w: Some(&g.sink_bf16),
+            inp: Some(&self.sc.in0),
+            rel_bias: Some(&g.rel_bf16),
+            pos: Some(&self.sc.pos_dev),
+            dnkv: Some(&self.nkv_dev),
+            bias_off: 5504,
+            ystride: bstride,
+            nkv_static: bstride,
+            ncols2: 1152,
+            mode: i32::from(is_swa),
+            swa: i32::try_from(self.cfg.swa).unwrap_or(0),
+            rel_extent: usize::try_from(self.cfg.rel_extent).unwrap_or(0),
+        };
+        ink::attn_qkvr_prep(
+            &self.sc.qkvr_proj,
+            3072,
+            if is_swa { None } else { Some(&self.sc.dynkv) },
+            Some(&g.k_conv_dev),
+            Some(&g.v_conv_dev),
+            Some(&g.q_clip_dev),
+            Some(&g.rel_clip_dev),
+            if is_swa { None } else { Some(&self.sc.tau_dev) },
+            &self.kv_conv[v],
+            0,
+            1024,
+            &self.sc.qkvr_out,
+            &self.sc.pos_dev,
+            Some(&self.kv_k[v]),
+            Some(&self.kv_v[v]),
+            cap,
+            128,
+            24,
+            8,
+            16,
+            kv_scale,
+            self.cfg.qk_clip,
+            self.cfg.rel_clip,
+            Some(sink),
+            stream,
+        )?;
+        let q_dev = erng(&self.sc.qkvr_out, 0, 3072);
+        let bias = erng(&self.sc.qkvr_out, 5504, 24 * bstride);
+        let st = ink::AttnStrides {
+            k_s1: 256,
+            k_s2: cap * 256,
+            v_s1: 256,
+            v_s2: cap * 256,
+            q_s2: 128,
+            b_s2: bstride,
+        };
+        // always the split path: the exact kernel has no device-n_kv override,
+        // and the graph must stay shape-stable while n_kv grows
+        ink::attn_decode_split(
+            &self.kv_k[v],
+            &self.kv_v[v],
+            &q_dev,
+            &bias,
+            &self.sc.zeros,
+            &self.sc.part,
+            &self.sc.attn_out,
+            24,
+            8,
+            cap,
+            Some(&self.nkv_dev),
+            st,
+            ink::KvFormat::F16,
+            512,
+            ATTN_SCALE,
+            stream,
+        )?;
+        let wo = &self.ws.exl3[layer_ix][4];
+        exl3::had_in_gated(&self.sc.attn_out, &self.sc.gate_lin, &wo.suh, &self.sc.xh, 3072, stream)?;
+        exl3::gemv_m1(&wo.trel, &self.sc.xh, &self.sc.t, wo.k, wo.n, wo.rate, wo.nky, stream)?;
+        exl3::had_out(&self.sc.t, &wo.svh, &self.sc.wo_out, wo.n, wo.nky, wo.n, stream)?;
+        sys::memcpy_async(
+            self.stage.dst(ST_WO).cast(),
+            self.sc.wo_out.as_const_ptr().cast(),
+            9216,
+            sys::MEMCPY_D2H,
+            stream.raw(),
+        )?;
+        Ok(())
+    }
+
+    /// Router segment: staged `fcur_n` -> fused gate GEMV + top-8 router ->
+    /// staged weights|ids readback.
+    fn seg_route_build(&mut self, layer_ix: usize, k: usize, wscale: f32) -> Result<()> {
+        let stream = &self.stream;
+        sys::memcpy_async(
+            self.sc.fcur_n.as_ptr().cast(),
+            self.stage.src(ST_FCUR).cast(),
+            9216,
+            sys::MEMCPY_H2D,
+            stream.raw(),
+        )?;
+        ink::gate_router_fused(
+            &self.ws.glue[layer_ix].gate_inp.dev,
+            &self.sc.fcur_n,
+            &self.ws.glue[layer_ix].gate_bias_dev,
+            &self.sc.route_out,
+            128,
+            1152,
+            k,
+            wscale,
+            6.103_515_6e-5,
+            stream,
+        )?;
+        sys::memcpy_async(
+            self.stage.dst(ST_ROUTE).cast(),
+            self.sc.route_out.as_const_ptr().cast(),
+            64,
+            sys::MEMCPY_D2H,
+            stream.raw(),
+        )?;
+        Ok(())
+    }
+
+    /// Head segment: staged head input -> unembed -> softcap -> device argmax
+    /// -> staged id|value readback.
+    fn seg_head_build(&mut self, k_log: usize) -> Result<()> {
+        let stream = &self.stream;
+        sys::memcpy_async(
+            self.sc.cur_h.as_ptr().cast(),
+            self.stage.src(ST_HIN).cast(),
+            9216,
+            sys::MEMCPY_H2D,
+            stream.raw(),
+        )?;
+        self.ws
+            .unembed
+            .forward(&self.sc.cur_h, &self.sc.xh, &self.sc.t, &self.sc.logits, stream)?;
+        ink::softcap(&self.sc.logits, 201_088, self.cfg.softcap, stream)?;
+        kernels::argmax_f32(&self.sc.logits, &self.sc.arg_id, &self.sc.arg_val, k_log, 1, stream)?;
+        sys::memcpy_async(
+            self.stage.dst(ST_ARG).cast(),
+            self.sc.arg_id.as_const_ptr().cast(),
+            4,
+            sys::MEMCPY_D2H,
+            stream.raw(),
+        )?;
+        Ok(())
+    }
+
     // -- per-visit forward ---------------------------------------------------
 
     /// One layer visit. `msgs` is present on loop passes > 0.
@@ -1349,7 +1753,6 @@ impl InklingEngine {
         let is_swa = !self.cfg.is_full_attn(layer);
         let pos = self.pos;
         let dim = 2304usize;
-        let stream = &self.stream;
 
         let tp = Instant::now();
         let inp_sa = self.cur.clone();
@@ -1381,40 +1784,20 @@ impl InklingEngine {
         }
 
         acc(&T_MIX, tp);
-        // 2. loop controllers q/k/v (device gemvs + host tail)
+        // 2. loop controllers q/k/v (segment graph + host tail)
         let tp = Instant::now();
         if let Some(m) = msgs {
-            let li = layer_ix - 6;
             let mut pack = vec![0f32; 3 * 4608];
             for j in 0..3 {
                 rms_ng(&inputs[j], &mut pack[j * 4608..j * 4608 + 2304]);
                 rms_ng(&m[j], &mut pack[j * 4608 + 2304..(j + 1) * 4608]);
             }
-            let pb = self.sc.ctrl_pack;
-            Self::h2d(&mut self.up, stream, &[(pb, f32_bytes(&pack))])?;
-            let d0 = self.ws.ctrl_down[li][0].dev;
-            let d1 = self.ws.ctrl_down[li][1].dev;
-            let d2 = self.ws.ctrl_down[li][2].dev;
-            let p0 = pb;
-            let p1 = erng(&pb, 4608, 4608);
-            let p2 = erng(&pb, 2 * 4608, 4608);
-            let gq = erng(&self.sc.gate_all, 0, 64);
-            let gk = erng(&self.sc.gate_all, 64, 64);
-            let gv = erng(&self.sc.gate_all, 128, 64);
-            ink::kv_sconv(&d0, &d1, &p0, &p1, &gq, &gk, 64, 2304, stream)?;
-            ink::kv_sconv(&d2, &d2, &p2, &p2, &gv, &gv, 64, 2304, stream)?;
-            for j in 0..3 {
-                let (gain, forget) = (&self.ws.ctrl_gf[li][j].0.dev, &self.ws.ctrl_gf[li][j].1.dev);
-                let gate = erng(&self.sc.gate_all, j * 64, 64);
-                let out = erng(&self.sc.g3, j * 4608, 4608);
-                ink::kv_sconv(gain, forget, &gate, &gate, &erng(&out, 0, 2304), &erng(&out, 2304, 2304), 2304, 32, stream)?;
-            }
-            ink::softcap(&erng(&self.sc.g3, 0, 3 * 4608), 3 * 4608, 1.0, stream)?;
-            let pin = Self::d2h(&mut self.down, stream, &[(&erng(&self.sc.g3, 0, 3 * 4608), 3 * 4608)])?;
-            let g3: Vec<f32> = pin.as_slice()[..3 * 4608 * 4]
-                .as_chunks::<4>().0.iter()
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect();
+            self.stage.write_f32(ST_PACK1, &pack);
+            self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4, |s| {
+                s.seg_ctrl_build(layer_ix, true)
+            })?;
+            self.stream.synchronize()?;
+            let g3 = self.stage.read_f32(ST_G3, 3 * 4608);
             for j in 0..3 {
                 let gn = &g3[j * 4608..j * 4608 + 2304];
                 let fg = &g3[j * 4608 + 2304..(j + 1) * 4608];
@@ -1428,154 +1811,68 @@ impl InklingEngine {
         acc(&T_CTRL, tp);
         let tp = Instant::now();
         // 3. input norms
-        let g = &self.ws.glue[layer_ix];
         if is_swa {
             if msgs.is_some() {
                 for inp in &mut inputs {
-                    *inp = rms_w(inp, &g.attn_norm);
+                    *inp = rms_w(inp, &self.ws.glue[layer_ix].attn_norm);
                 }
             } else {
-                let t = rms_w(&inputs[0], &g.attn_norm);
+                let t = rms_w(&inputs[0], &self.ws.glue[layer_ix].attn_norm);
                 inputs[1].clone_from(&t);
                 inputs[2].clone_from(&t);
                 inputs[0] = t;
             }
         } else {
-            for (j, wgt) in [&g.q_inp_norm, &g.k_inp_norm, &g.v_inp_norm].into_iter().enumerate() {
+            for (j, wgt) in [
+                &self.ws.glue[layer_ix].q_inp_norm,
+                &self.ws.glue[layer_ix].k_inp_norm,
+                &self.ws.glue[layer_ix].v_inp_norm,
+            ]
+            .into_iter()
+            .enumerate()
+        {
                 inputs[j] = rms_w(&inputs[j], wgt);
             }
         }
 
-        // 4. upload the (at most three distinct) normed inputs; with loop msgs
-        // even SWA layers carry three distinct ctrl-corrected columns
-        let in0b = f32_bytes(&inputs[0]);
-        let in1b = if is_swa && msgs.is_none() { in0b.clone() } else { f32_bytes(&inputs[1]) };
-        let in2b = if is_swa && msgs.is_none() { in0b.clone() } else { f32_bytes(&inputs[2]) };
-        Self::h2d(&mut self.up, stream, &[
-            (self.sc.in0, in0b),
-            (self.sc.in1, in1b),
-            (self.sc.in2, in2b),
-        ])?;
-
-        // 5. the five projections (wq/wk/wv/rel/gate); K/V always consume the
-        // k/v input columns (== in0 on SWA layers without loop msgs). The
-        // qkvr outputs land in the fused-prep packed layout
-        // [Q | pad | R | K | V] so the prep kernel can consume them directly.
-        let wq = &self.ws.exl3[layer_ix][0];
-        let wk = &self.ws.exl3[layer_ix][1];
-        let wv = &self.ws.exl3[layer_ix][2];
-        let wr = &self.ws.exl3[layer_ix][3];
-        let wg = &self.ws.exl3[layer_ix][5];
-        wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 0, 3072), stream)?;
-        wk.forward(&self.sc.in1, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
-        wv.forward(&self.sc.in2, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 4 * 3072, 1024), stream)?;
-        wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 2 * 3072, 384), stream)?;
-        wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)?;
-
-        // 6. dynamic taps (full layers only; the prep kernel consumes them)
-        if let (Some(kp), Some(vp)) = (&self.ws.kconv_proj[layer_ix], &self.ws.vconv_proj[layer_ix]) {
-            ink::kv_sconv(&kp.dev, &vp.dev, &self.sc.in1, &self.sc.in2, &erng(&self.sc.dynkv, 0, 32), &erng(&self.sc.dynkv, 32, 32), 32, 1152, stream)?;
+        // 4-9. stage the normed inputs (+tau), then the attention segment
+        // graph: five projections, dynamic taps, fused prep (live n_kv
+        // through the device scalar), split attention, wo projection, staged
+        // wo readback
+        self.stage.write_f32(ST_IN0, &inputs[0]);
+        self.stage.write_f32(ST_IN1, &inputs[1]);
+        self.stage.write_f32(ST_IN2, &inputs[2]);
+        if !is_swa {
+            #[expect(clippy::cast_precision_loss, reason = "positions stay below 2^24, exact in f32")]
+            let p = pos.max(8192) as f32;
+            let tau = 1.0 + 0.1 * (p / 8192.0).ln();
+            self.stage.write_f32(ST_TAU, &[tau]);
         }
-
-        // 6b. visit extents for the fused prep and the attention
         let n_kv: usize = if is_swa {
             ((pos as usize) + 1).min(self.cfg.swa as usize)
         } else {
             pos as usize + 1
         };
-        // k/v convs are dynamic sites at full layers: scale = 1/3; the SWA
-        // sites are static (1/sqrt(5)) — matching the donor's rule.
-        let kv_scale = if is_swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 };
-
-        // 7. fused prep: conv + clip + arena append + sink/rel bias on device
-        // (the kernel owns the K/V conv ring state in kv_conv[slot])
-        let tau_opt = if is_swa {
-            None
-        } else {
-            #[expect(clippy::cast_precision_loss, reason = "positions stay below 2^24, exact in f32")]
-            let p = pos.max(8192) as f32;
-            let tau = 1.0 + 0.1 * (p / 8192.0).ln();
-            Self::h2d(&mut self.up, stream, &[(self.sc.tau_dev, f32_bytes(&[tau]))])?;
-            Some(&self.sc.tau_dev)
-        };
+        self.stage
+            .write_u32(ST_NKV, u32::try_from(n_kv).unwrap_or(u32::MAX));
         let cap = self.kv_cap[kv_slot];
-        let sink = ink::SinkGather {
-            w: Some(&g.sink_bf16),
-            inp: Some(&self.sc.in0),
-            rel_bias: Some(&g.rel_bf16),
-            pos: Some(&self.sc.pos_dev),
-            dnkv: None,
-            bias_off: 5504,
-            ystride: n_kv,
-            nkv_static: n_kv,
-            ncols2: 1152,
-            mode: i32::from(is_swa),
-            swa: i32::try_from(self.cfg.swa).unwrap_or(0),
-            rel_extent: usize::try_from(self.cfg.rel_extent).unwrap_or(0),
-        };
-        ink::attn_qkvr_prep(
-            &self.sc.qkvr_proj,
-            3072,
-            if is_swa { None } else { Some(&self.sc.dynkv) },
-            Some(&g.k_conv_dev),
-            Some(&g.v_conv_dev),
-            Some(&g.q_clip_dev),
-            Some(&g.rel_clip_dev),
-            tau_opt,
-            &self.kv_conv[conv_slot],
-            0,
-            1024,
-            &self.sc.qkvr_out,
-            &self.sc.pos_dev,
-            Some(&self.kv_k[kv_slot]),
-            Some(&self.kv_v[kv_slot]),
-            cap,
-            128,
-            24,
-            8,
-            16,
-            kv_scale,
-            self.cfg.qk_clip,
-            self.cfg.rel_clip,
-            Some(sink),
-            stream,
-        )?;
-
-        // 8. attention reads the clipped q and the fused score bias
-        let q_dev = erng(&self.sc.qkvr_out, 0, 3072);
-        let bias = erng(&self.sc.qkvr_out, 5504, 24 * n_kv);
-        let st = ink::AttnStrides {
-            k_s1: 256,
-            k_s2: cap * 256,
-            v_s1: 256,
-            v_s2: cap * 256,
-            q_s2: 128,
-            b_s2: n_kv,
-        };
-        if n_kv <= ink::EXACT_MAX_NKV {
-            ink::attn_decode_exact(&self.kv_k[kv_slot], &self.kv_v[kv_slot], &q_dev, &bias, &self.sc.zeros, &self.sc.attn_out, 8, n_kv, None, st, ATTN_SCALE, stream)?;
-        } else {
-            let chunk = 512usize;
-            ink::attn_decode_split(&self.kv_k[kv_slot], &self.kv_v[kv_slot], &q_dev, &bias, &self.sc.zeros, &self.sc.part, &self.sc.attn_out, 24, 8, n_kv, None, st, ink::KvFormat::F16, chunk, ATTN_SCALE, stream)?;
-        }
-
+        let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
+        self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 1, |s| {
+            s.seg_attn_build(kv_slot, layer_ix, is_swa, cap, bstride)
+        })?;
+        self.stream.synchronize()?;
         acc(&T_ATTN, tp);
         let tp = Instant::now();
-        let wo = &self.ws.exl3[layer_ix][4];
-        exl3::had_in_gated(&self.sc.attn_out, &self.sc.gate_lin, &wo.suh, &self.sc.xh, 3072, stream)?;
-        exl3::gemv_m1(&wo.trel, &self.sc.xh, &self.sc.t, wo.k, wo.n, wo.rate, wo.nky, stream)?;
-        exl3::had_out(&self.sc.t, &wo.svh, &self.sc.wo_out, wo.n, wo.nky, wo.n, stream)?;
+        let woh = self.stage.read_f32(ST_WO, 2304);
 
-        // 10. packet 2: wo output -> host post-conv (+ residual / block push)
-        let pin2 = Self::d2h(&mut self.down, stream, &[(&self.sc.wo_out, 2304)])?;
-        let woh = f32s(&pin2.as_slice()[..9216]);
+        // 10. wo output -> host post-conv (+ residual / block push)
         let boundary = layer_ix.is_multiple_of(self.cfg.attn_res_block_size as usize);
         let post_scale = 1.0 / 5.0f32.sqrt();
         let mut cur_new = vec![0f32; dim];
         {
             let cs = &mut self.conv[conv_slot];
             let res = if boundary { None } else { Some(&inp_sa[..]) };
-            conv_step(&mut cs.a, &mut cs.rot[2], &g.attn_post, &woh, None, post_scale, res, &mut cur_new);
+            conv_step(&mut cs.a, &mut cs.rot[2], &self.ws.glue[layer_ix].attn_post, &woh, None, post_scale, res, &mut cur_new);
         }
         if boundary {
             self.blocks.push(inp_sa);
@@ -1595,53 +1892,42 @@ impl InklingEngine {
         let mut fcur = vec![0f32; dim];
         {
             let mut scratch = std::mem::take(&mut self.mix_xn);
-            mix(&mut scratch, &states, &[&g.ffn_query], std::slice::from_mut(&mut fcur));
+            mix(&mut scratch, &states, &[&self.ws.glue[layer_ix].ffn_query], std::slice::from_mut(&mut fcur));
             self.mix_xn = scratch;
         }
 
         if let Some(m) = msgs {
-            let li = layer_ix - 6;
             let mut pack = vec![0f32; 4608];
             rms_ng(&fcur, &mut pack[..2304]);
             rms_ng(&m[3], &mut pack[2304..]);
-            let pb = erng(&self.sc.ctrl_pack, 3 * 4608, 4608);
-            Self::h2d(&mut self.up, stream, &[(pb, f32_bytes(&pack))])?;
-            let d = &self.ws.ctrl_down[li][3].dev;
-            let gf = &self.ws.ctrl_gf[li][3];
-            let gate = erng(&self.sc.gate_all, 192, 64);
-            ink::kv_sconv(d, d, &pb, &pb, &gate, &gate, 64, 2304, stream)?;
-            let out = erng(&self.sc.g3, 3 * 4608, 4608);
-            ink::kv_sconv(&gf.0.dev, &gf.1.dev, &gate, &gate, &erng(&out, 0, 2304), &erng(&out, 2304, 2304), 2304, 32, stream)?;
-            ink::softcap(&out, 4608, 1.0, stream)?;
-            let pin3 = Self::d2h(&mut self.down, stream, &[(&out, 4608)])?;
-            let g3 = f32s(&pin3.as_slice()[..4608 * 4]);
+            self.stage.write_f32(ST_PACK2, &pack);
+            self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 2, |s| {
+                s.seg_ctrl_build(layer_ix, false)
+            })?;
+            self.stream.synchronize()?;
+            let g3 = self.stage.read_f32(ST_G3F, 4608);
             for i in 0..dim {
                 let cur = fcur[i];
                 fcur[i] = (cur - g3[2304 + i] * cur) + g3[i] * m[3][i];
             }
         }
-        let fcur_n = rms_w(&fcur, &g.ffn_norm);
-        Self::h2d(&mut self.up, stream, &[(self.sc.fcur_n, f32_bytes(&fcur_n))])?;
+        let fcur_n = rms_w(&fcur, &self.ws.glue[layer_ix].ffn_norm);
+        self.stage.write_f32(ST_FCUR, &fcur_n);
 
         acc(&T_FFN, tp);
         let tp = Instant::now();
-        // fused router: gate GEMV + sigmoid/bias top-k + weight normalization
-        // in one launch; the pager needs the 8 ids on the host, so one 64 B
-        // readback (weights stay on device for expert_wsum)
-        ink::gate_router_fused(
-            &g.gate_inp.dev,
-            &self.sc.fcur_n,
-            &g.gate_bias_dev,
-            &self.sc.route_out,
-            128,
-            1152,
-            self.cfg.n_expert_used as usize,
-            self.cfg.expert_weights_scale,
-            6.103_515_6e-5,
-            stream,
-        )?;
-        let pin4 = Self::d2h(&mut self.down, stream, &[(&self.sc.route_out, 16)])?;
-        let rb = f32s(&pin4.as_slice()[..64]);
+        // fused router segment: gate GEMV + sigmoid/bias top-k + weight
+        // normalization in one launch; the pager needs the 8 ids on the host,
+        // so one 64 B readback (weights stay on device for expert_wsum)
+        self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 3, |s| {
+            s.seg_route_build(
+                layer_ix,
+                s.cfg.n_expert_used as usize,
+                s.cfg.expert_weights_scale,
+            )
+        })?;
+        self.stream.synchronize()?;
+        let rb = self.stage.read_f32(ST_ROUTE, 16);
         let ids: Vec<i32> = rb[8..16]
             .iter()
             .map(|f| f32::to_bits(*f).cast_signed())
@@ -1649,14 +1935,14 @@ impl InklingEngine {
 
         acc(&T_ROUTE, tp);
         let tp = Instant::now();
-        Self::moe_forward(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), stream)?;
-        let pin5 = Self::d2h(&mut self.down, stream, &[(&self.sc.moe_out, 2304)])?;
+        Self::moe_forward(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), &self.stream)?;
+        let pin5 = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.moe_out, 2304)])?;
         acc(&T_MOE, tp);
         let moeh = f32s(&pin5.as_slice()[..9216]);
         let mut cur_new = vec![0f32; dim];
         {
             let cs = &mut self.conv[conv_slot];
-            conv_step(&mut cs.f, &mut cs.rot[3], &g.ffn_post, &moeh, None, post_scale, Some(&ffn_inp), &mut cur_new);
+            conv_step(&mut cs.f, &mut cs.rot[3], &self.ws.glue[layer_ix].ffn_post, &moeh, None, post_scale, Some(&ffn_inp), &mut cur_new);
         }
         self.cur = cur_new;
         Ok(())
@@ -1880,17 +2166,34 @@ impl InklingEngine {
         Ok(())
     }
 
-    /// Output head with the argmax taken on device (one 4 B readback instead
+    /// Output head with the argmax taken on device (one 8 B readback instead
     /// of the 782 KB logits download). Ties go to the lowest index, the
     /// `argmax_f32` kernel contract.
     fn head_argmax(&mut self) -> Result<u32> {
-        self.head_logits()?;
         let tp = Instant::now();
-        kernels::argmax_f32(&self.sc.logits, &self.sc.arg_id, &self.sc.arg_val, 200_058, 1, &self.stream)?;
-        let pin = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.arg_id, 1)])?;
-        let b = pin.as_slice();
+        // output mix + final norm on the host (the residual stack is
+        // host-resident), then the head segment graph
+        let n = 2304usize;
+        let states: Vec<&[f32]> = self
+            .blocks
+            .iter()
+            .map(Vec::as_slice)
+            .chain(std::iter::once(self.cur.as_slice()))
+            .collect();
+        let mut out = vec![0f32; n];
+        {
+            let oq = self.ws.output_query.clone();
+            let mut scratch = std::mem::take(&mut self.mix_xn);
+            mix(&mut scratch, &states, &[&oq], std::slice::from_mut(&mut out));
+            self.mix_xn = scratch;
+        }
+        let out = rms_w(&out, &self.ws.out_norm);
+        self.stage.write_f32(ST_HIN, &out);
+        self.run_seg(u32::MAX, |s| s.seg_head_build(200_058))?;
+        self.stream.synchronize()?;
+        let arg = self.stage.read_f32(ST_ARG, 1);
         acc(&T_HEAD, tp);
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        Ok(f32::to_bits(arg[0]))
     }
 
     /// Prefill prompt tokens (state only, no head) starting at the current pos.
