@@ -204,6 +204,61 @@ __global__ void __launch_bounds__(256) ink_mix_fused_ptrs_h2304(InkMixPtrs rows,
     }
 }
 
+// Device-table variant of the h2304 mix for graph capture: the row pointer
+// table and the live row count live in device memory the host refreshes
+// per visit, so a captured launch replays with fresh rows instead of the
+// kernel-parameter snapshot taken at capture time.
+__global__ void __launch_bounds__(256) ink_mix_fused_ptrs_h2304_dev(
+        const float* const* __restrict__ rows_dev, const int* __restrict__ nrows_dev,
+        const float* __restrict__ q, float* __restrict__ out,
+        int embd, float scale) {
+    __shared__ float s_q[2304];
+    __shared__ float s_rms[64];
+    __shared__ float s_p[64];
+    const int nrows = min(*nrows_dev, kMixMaxRows);
+    const int qc = blockIdx.y;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int i = threadIdx.x; i < embd; i += (int)blockDim.x)
+        s_q[i] = q[(size_t)qc * embd + i];
+    __syncthreads();
+    for (int j = w; j < nrows; j += nw) {
+        const float* col = rows_dev[j];
+        float c[kMixNpl];
+#pragma unroll
+        for (int t = 0; t < kMixNpl; ++t) c[t] = col[lane + 32 * t];
+        float ss = 0.f;
+#pragma unroll
+        for (int t = 0; t < kMixNpl; ++t) ss += c[t] * c[t];
+        for (int m = 16; m; m >>= 1) ss += __shfl_xor_sync(~0u, ss, m);
+        const float rms = sqrtf(ss / (float)embd + 1e-6f);
+        float dp = 0.f;
+#pragma unroll
+        for (int t = 0; t < kMixNpl; ++t) dp += c[t] / rms * s_q[lane + 32 * t];
+        for (int m = 16; m; m >>= 1) dp += __shfl_xor_sync(~0u, dp, m);
+        if (lane == 0) { s_rms[j] = rms; s_p[j] = dp; }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mx = -INFINITY;
+        for (int j = 0; j < nrows; ++j) { s_p[j] *= scale; mx = fmaxf(mx, s_p[j]); }
+        float d = 0.f;
+        for (int j = 0; j < nrows; ++j) { s_p[j] = expf(s_p[j] - mx); d += s_p[j]; }
+        for (int j = 0; j < nrows; ++j) s_p[j] /= d;
+    }
+    __syncthreads();
+    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < embd; e += (int)gridDim.x * (int)blockDim.x) {
+        float a = 0.f;
+        for (int j0 = 0; j0 < nrows; j0 += 8) {
+            float v[8];
+#pragma unroll
+            for (int u = 0; u < 8; ++u) v[u] = (j0 + u < nrows) ? rows_dev[j0 + u][e] : 0.f;
+#pragma unroll
+            for (int u = 0; u < 8; ++u) if (j0 + u < nrows) a += v[u] / s_rms[j0 + u] * s_p[j0 + u];
+        }
+        out[(size_t)qc * embd + e] = a;
+    }
+}
+
 // Any-embedding fallback (donor `inkwell_mix`): fully dynamic loops, no
 // per-thread strips. Slower than the 2304 kernel but correct for every
 // embd <= 64 rows * any width; the decode loop only ever hits 2304.
@@ -742,6 +797,16 @@ void inkwell_clip_l2(const float* x, const float* w, float* y, int d, int h,
                      float threshold, void* stream) {
     ink_clip_l2<<<dim3((unsigned)h), kReduce, 0, (cudaStream_t)stream>>>(x, w, y, d,
                                                                         threshold);
+}
+
+void inkwell_mix_ptrs_dev(const float* const* rows_dev, const int* nrows_dev,
+                          const float* q, float* out, int embd, int qcols,
+                          float scale, void* stream) {
+    // graph-capture variant: one query column, Inkling geometry, the row
+    // table and count read from device memory at kernel run time
+    ink_mix_fused_ptrs_h2304_dev<<<dim3(9, (unsigned)qcols), 256, 0,
+                                   (cudaStream_t)stream>>>(
+        rows_dev, nrows_dev, q, out, embd, scale);
 }
 
 void inkwell_kv_sconv(const void* wk, const void* wv, const float* xk,

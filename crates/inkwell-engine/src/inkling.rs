@@ -679,7 +679,15 @@ const ST_ARG: usize = ST_ROUTE + 64;
 const ST_HIN: usize = ST_ARG + 8;
 const ST_SLOTS: usize = ST_HIN + 9216;
 const ST_RATES: usize = ST_SLOTS + 576;
-const ST_SIZE: usize = ST_RATES + 48;
+const ST_KVOFF: usize = ST_RATES + 48;
+// mix row tables for the full-visit graph: 2 x (9 pointers + count) per
+// visit index. One slot per visit: the tables change from visit to visit,
+// and the host runs ahead of the async H2D, so a shared slot would let
+// visit v's copy read visit v+k's rows (ST_NKV/ST_TAU/ST_KVOFF are
+// constant within a token and safe to share).
+const ST_MIX: usize = ST_KVOFF + 4;
+const ST_MIX_SLICE: usize = 168;
+const ST_SIZE: usize = ST_MIX + 48 * ST_MIX_SLICE;
 
 /// The fixed pinned staging buffer behind [`ST_SIZE`].
 struct Stage {
@@ -816,6 +824,12 @@ pub struct InklingEngine {
     segs: std::collections::HashMap<u32, sys::cudaGraphExec_t>,
     /// live `n_kv` scalar the attention/prep kernels read through
     nkv_dev: DeviceSlice,
+    /// SWA window base row, staged per visit (device scalar for the split
+    /// kernel so the attention stays graph-capturable)
+    kvoff_dev: DeviceSlice,
+    /// mix row tables the visit body reads from device memory (2 x 9
+    /// pointers + counts), refreshed per visit outside any graph capture
+    mix_dev: DeviceSlice,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
@@ -839,6 +853,8 @@ pub struct InklingEngine {
     route_ev: Vec<CudaEvent>,
     /// (visit layer, ring slot) pairs awaiting the pump
     route_q: std::collections::VecDeque<(u32, usize)>,
+    /// a full-visit graph capture is in progress: sub-segments inline
+    capturing_visit: bool,
     /// device block-ring slot per pushed block (host-side bookkeeping only)
     block_slots: Vec<usize>,
     prelude_slots: Vec<usize>,
@@ -1209,6 +1225,8 @@ impl InklingEngine {
             stage: unsafe { Stage::new(sys::malloc_host(ST_SIZE)?.cast::<u8>()) },
             segs: std::collections::HashMap::new(),
             nkv_dev: alloc_i32(1)?,
+            kvoff_dev: alloc_i32(1)?,
+            mix_dev: alloc_bytes(176)?,
             kv_cap,
             kv_k,
             kv_v,
@@ -1223,6 +1241,7 @@ impl InklingEngine {
             route_pin: pin_host_uninit(128 * 64)?,
             route_ev: (0..128).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>()?,
             route_q: std::collections::VecDeque::new(),
+            capturing_visit: false,
             block_slots: Vec::new(),
             prelude_slots: Vec::new(),
             bank_slots: Vec::new(),
@@ -1723,6 +1742,10 @@ impl InklingEngine {
             // debug escape hatch: run the segment's launches directly
             return build(self);
         }
+        if self.capturing_visit {
+            // a full-visit capture is in progress: inline the segment
+            return build(self);
+        }
         if let Some(&exec) = self.segs.get(&key) {
             return sys::graph_launch(exec, self.stream.raw());
         }
@@ -1899,6 +1922,15 @@ impl InklingEngine {
                 sys::MEMCPY_H2D,
                 stream.raw(),
             )?;
+            if is_swa {
+                sys::memcpy_async(
+                    self.kvoff_dev.as_ptr().cast(),
+                    self.stage.src(ST_KVOFF).cast(),
+                    4,
+                    sys::MEMCPY_H2D,
+                    stream.raw(),
+                )?;
+            }
         }
         let g = &self.ws.glue[layer_ix];
         let wq = &self.ws.exl3[layer_ix][0];
@@ -1987,6 +2019,7 @@ impl InklingEngine {
             8,
             if use_dnk { cap } else { nkv_live },
             if use_dnk { Some(&self.nkv_dev) } else { None },
+            if use_dnk && is_swa { Some(&self.kvoff_dev) } else { None },
             st,
             ink::KvFormat::F16,
             512,
@@ -2110,46 +2143,167 @@ impl InklingEngine {
         )
     }
 
-    #[expect(clippy::too_many_lines, reason = "one linear per-visit pipeline; splitting it would hide the data flow")]
     #[expect(clippy::fn_params_excessive_bools, reason = "the visit flags mirror the visit table")]
     fn visit_inner(&mut self, layer: u32, kv_slot: usize, conv_slot: usize, msgs: bool) -> Result<()> {
+        let layer_ix = usize::try_from(layer).unwrap_or(0);
+        let is_swa = !self.cfg.is_full_attn(layer);
+        let pos = self.pos;
+        let n_kv: usize = if is_swa {
+            ((pos as usize) + 1).min(self.cfg.swa as usize)
+        } else {
+            pos as usize + 1
+        };
+        if !is_swa {
+            #[expect(clippy::cast_precision_loss, reason = "positions stay below 2^24, exact in f32")]
+            let p = pos.max(8192) as f32;
+            let tau = 1.0 + 0.1 * (p / 8192.0).ln();
+            self.stage.write_f32(ST_TAU, &[tau]);
+        }
+        self.stage.write_u32(ST_NKV, u32::try_from(n_kv).unwrap_or(u32::MAX));
+        let kv_off = if is_swa { (pos as usize + 1 - n_kv) * 256 } else { 0 };
+        if is_swa {
+            self.stage.write_u32(ST_KVOFF, u32::try_from(kv_off / 256).unwrap_or(u32::MAX));
+        }
+        // boundary layers push the pre-attention residual onto the block
+        // ring; the device copy is the visit body's first op (before the
+        // attention overwrites the residual), while the host bookkeeping and
+        // the two mix row tables are resolved here: the full-visit capture
+        // bakes the tables, and the FFN mix includes this visit's own slot
+        let boundary = layer_ix.is_multiple_of(self.cfg.attn_res_block_size as usize);
+        let push_slot = if boundary {
+            let slot = self.bank_next % 32;
+            self.bank_next += 1;
+            Some(slot)
+        } else {
+            None
+        };
+        let attn_rows = self.mix_rows();
+        if let Some(slot) = push_slot {
+            self.block_slots.push(slot);
+        }
+        let ffn_rows = self.mix_rows();
+        let ring_ix = kv_slot % 128;
+        // refresh the mix row tables the body reads from device memory: the
+        // row set changes per token, so a captured graph must not bake them
+        // (this memcpy runs outside the capture, over pinned staging)
+        let mut mbuf = [0u8; 168];
+        for (i, &p) in attn_rows.iter().enumerate().take(9) {
+            mbuf[i * 8..i * 8 + 8].copy_from_slice(&(p as usize as u64).to_ne_bytes());
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "the mix takes at most 9 rows")]
+        let attn_n = attn_rows.len() as u32;
+        mbuf[160..164].copy_from_slice(&attn_n.to_ne_bytes());
+        for (i, &p) in ffn_rows.iter().enumerate().take(9) {
+            mbuf[80 + i * 8..88 + i * 8].copy_from_slice(&(p as usize as u64).to_ne_bytes());
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "the mix takes at most 9 rows")]
+        let ffn_n = ffn_rows.len() as u32;
+        mbuf[164..168].copy_from_slice(&ffn_n.to_ne_bytes());
+        let mst = ST_MIX + kv_slot * ST_MIX_SLICE;
+        self.stage.write_bytes(mst, &mbuf);
+        sys::memcpy_async(
+            self.mix_dev.as_ptr().cast(),
+            self.stage.src(mst).cast(),
+            ST_MIX_SLICE,
+            sys::MEMCPY_H2D,
+            self.stream.raw(),
+        )?;
+        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && std::env::var_os("INKWELL_NO_GRAPHS").is_none()
+            && std::env::var_os("INKWELL_NO_VISIT_GRAPH").is_none()
+        {
+            // one graph per visit index: every launch from the input mix to
+            // the FFN post-conv replays with a single host call; the route
+            // readback lands in the ring and the pump runs between visits
+            self.drain_route_pump()?;
+            self.run_seg(10_000 + u32::try_from(kv_slot).unwrap_or(0), |s| {
+                s.capturing_visit = true;
+                let r = s.visit_body(layer, kv_slot, conv_slot, msgs, push_slot);
+                s.capturing_visit = false;
+                r
+            })?;
+            // both records sit outside the capture: an event record captured
+            // into a graph cannot be waited on or queried (cudaError 1)
+            // until the graph has executed, and the pump drains on both
+            self.route_ev[ring_ix].record(&self.stream)?;
+            self.pool.ev_cd.record(&self.stream)?;
+            if self.route_q.len() >= 128 {
+                self.route_q.pop_front();
+            }
+            self.route_q.push_back((layer, ring_ix));
+            return Ok(());
+        }
+        self.visit_body(layer, kv_slot, conv_slot, msgs, push_slot)?;
+        // no capture here, so the expert pipeline may record its own
+        // completion event; the resident path defers the record to the
+        // caller (moe_forward_desc skips it), keep the ordering contract
+        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+            self.pool.ev_cd.record(&self.stream)?;
+            // without the full-visit graph the route readback still needs
+            // its ring event and the pump its per-visit drain, or every
+            // expert read stays on the zero-copy blob path
+            self.route_ev[ring_ix].record(&self.stream)?;
+            if self.route_q.len() >= 128 {
+                self.route_q.pop_front();
+            }
+            self.route_q.push_back((layer, ring_ix));
+            self.drain_route_pump()?;
+        }
+        Ok(())
+    }
+
+    /// The visit pipeline's device work, from the input mix to the FFN
+    /// post-conv. Called either directly (legacy, sub-segment graphs) or
+    /// inside a full-visit capture. The mix row tables and the boundary slot
+    /// are resolved by the caller: a capture bakes them, so they must be
+    /// pure functions of the visit index.
+    #[expect(clippy::too_many_lines, reason = "one linear per-visit pipeline; splitting it would hide the data flow")]
+    #[expect(clippy::fn_params_excessive_bools, reason = "the visit flags mirror the visit table")]
+    fn visit_body(
+        &mut self,
+        layer: u32,
+        kv_slot: usize,
+        conv_slot: usize,
+        msgs: bool,
+        push_slot: Option<usize>,
+    ) -> Result<()> {
         let layer_ix = usize::try_from(layer).unwrap_or(0);
         let is_swa = !self.cfg.is_full_attn(layer);
         let pos = self.pos;
         let dim = 2304usize;
         #[expect(clippy::cast_precision_loss, reason = "fixed 2304 lanes, exact in f32")]
         let mix_scale = 1.0 / (dim as f32).sqrt();
-
+        let n_kv: usize = if is_swa {
+            ((pos as usize) + 1).min(self.cfg.swa as usize)
+        } else {
+            pos as usize + 1
+        };
+        let cap = self.kv_cap[kv_slot];
+        let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
         let tp = Instant::now();
-        // boundary layers push the pre-attention residual onto the block
-        // ring; queue the device copy before the attention segment overwrites
-        // the residual
-        let boundary = layer_ix.is_multiple_of(self.cfg.attn_res_block_size as usize);
-        let push_slot = if boundary {
-            let slot = self.bank_next % 32;
-            self.bank_next += 1;
+        if let Some(slot) = push_slot {
             self.d2d(
                 &erng(&self.sc.bank, slot * 2304, 2304),
                 &self.sc.cur,
                 2304,
             )?;
-            Some(slot)
-        } else {
-            None
-        };
+        }
 
         // 1. attention input mix (layers >= 1 mix the residual stack)
         if layer_ix >= 1 {
             let (qoff, _) = self.ws.g_attn_query(layer_ix);
-            let rows = self.mix_rows();
-            let nrows = rows.len();
+            // row table + count live in device memory, refreshed per visit
+            // outside the capture (a baked launch-parameter table would go
+            // stale as the block ring advances)
+            let attn_tab = erng(&self.mix_dev, 0, 18);
+            let attn_cnt = erng(&self.mix_dev, 40, 1);
             if is_swa {
-                ink::mix_ptrs(
-                    &rows,
+                ink::mix_ptrs_dev(
+                    &attn_tab,
+                    &attn_cnt,
                     &erng(&self.ws.glue_dev, qoff, 2304),
                     &self.sc.in0,
                     dim,
-                    nrows,
                     1,
                     mix_scale,
                     &self.stream,
@@ -2158,12 +2312,12 @@ impl InklingEngine {
                 self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
             } else {
                 for (j, dst) in [&self.sc.in0, &self.sc.in1, &self.sc.in2].into_iter().enumerate() {
-                    ink::mix_ptrs(
-                        &rows,
+                    ink::mix_ptrs_dev(
+                        &attn_tab,
+                        &attn_cnt,
                         &erng(&self.ws.glue_dev, qoff + j * 2304, 2304),
                         dst,
                         dim,
-                        nrows,
                         1,
                         mix_scale,
                         &self.stream,
@@ -2238,56 +2392,46 @@ impl InklingEngine {
         // 4. attention segment graph: five projections, dynamic taps, fused
         // prep (live n_kv through the device scalar), split attention, wo
         // projection, post-conv into the device residual
-        let n_kv: usize = if is_swa {
-            ((pos as usize) + 1).min(self.cfg.swa as usize)
-        } else {
-            pos as usize + 1
-        };
-        let cap = self.kv_cap[kv_slot];
-        let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
-        if !is_swa {
-            #[expect(clippy::cast_precision_loss, reason = "positions stay below 2^24, exact in f32")]
-            let p = pos.max(8192) as f32;
-            let tau = 1.0 + 0.1 * (p / 8192.0).ln();
-            self.stage.write_f32(ST_TAU, &[tau]);
-        }
-        let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
+        // event timing inside a full-visit capture would record into the
+        // graph (unmeasurable, and reusing the events afterwards fails)
+        let gpu =
+            PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
+                && !self.capturing_visit;
         if gpu {
             self.ev_t0.record(&self.stream)?;
         }
         if is_swa {
-            // compact SWA window: the attention reads the last n_kv rows
-            // through a row-offset view, so this segment cannot be captured
-            // (the offset changes per token) and runs on the launch path
-            let kv_off = (pos as usize + 1 - n_kv) * 256;
-            self.seg_attn_build(kv_slot, layer_ix, true, cap, bstride, n_kv, false, kv_off)?;
+            // the graph-stable SWA form: capacity grid, live n_kv and the
+            // window base row through device scalars
+            // the graph-stable SWA form: capacity grid, live n_kv and the
+            // window base row through device scalars. A captured launch
+            // cannot take the legacy row-offset view: its base pointer is a
+            // launch parameter and the offset changes per token.
+            let use_dnk = self.capturing_visit
+                || std::env::var_os("INKWELL_SWA_DNK").is_some();
+            let kv_off = if use_dnk {
+                0
+            } else {
+                (pos as usize + 1 - n_kv) * 256
+            };
+            self.seg_attn_build(kv_slot, layer_ix, true, cap, bstride, n_kv, use_dnk, kv_off)?;
         } else {
-            self.stage
-                .write_u32(ST_NKV, u32::try_from(n_kv).unwrap_or(u32::MAX));
             self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 1, |s| {
                 s.seg_attn_build(kv_slot, layer_ix, false, cap, bstride, n_kv, true, 0)
             })?;
         }
-        if gpu {
-            self.ev_t1.record(&self.stream)?;
-        }
         acc(&T_ATTN, tp);
-        let tp = Instant::now();
-        // the boundary block push registered the pre-attention residual slot
-        if let Some(slot) = push_slot {
-            self.block_slots.push(slot);
-        }
 
         // 5. FFN: mix, ctrl, norm, router, experts, post-conv
-        let rows = self.mix_rows();
-        let nrows = rows.len();
         let (fq_off, _) = self.ws.g_ffn_query(layer_ix);
-        ink::mix_ptrs(
-            &rows,
+        let ffn_tab = erng(&self.mix_dev, 20, 18);
+        let ffn_cnt = erng(&self.mix_dev, 41, 1);
+        ink::mix_ptrs_dev(
+            &ffn_tab,
+            &ffn_cnt,
             &erng(&self.ws.glue_dev, fq_off, 2304),
             &self.sc.fcur,
             dim,
-            nrows,
             1,
             mix_scale,
             &self.stream,
@@ -2303,7 +2447,11 @@ impl InklingEngine {
         // fused router segment: FFN norm, gate GEMV + sigmoid/bias top-k +
         // weight normalization in one launch; the pager needs the 8 ids on
         // the host, so one 64 B readback (weights stay on device)
-        let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
+        // event timing inside a full-visit capture would record into the
+        // graph (unmeasurable, and reusing the events afterwards fails)
+        let gpu =
+            PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
+                && !self.capturing_visit;
         if gpu {
             self.ev_t0.record(&self.stream)?;
         }
@@ -2316,20 +2464,9 @@ impl InklingEngine {
                 ring_ix,
             )
         })?;
-        // descriptor dispatch keeps the ids on device: no sync, no readback,
-        // and the visit pipeline never drains here. Completed readbacks are
-        // pumped asynchronously (LFU fills + descriptor updates). The event
-        // is recorded outside the graph: an event record captured into a
-        // graph makes cudaEventQuery on the handle fail (cudaError 1).
-        let desc_mode = FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed);
-        if desc_mode {
-            self.route_ev[ring_ix].record(&self.stream)?;
-            if self.route_q.len() >= 128 {
-                self.route_q.pop_front();
-            }
-            self.route_q.push_back((layer, ring_ix));
-            self.drain_route_pump()?;
-        } else {
+        // legacy path: synchronize so the ids can be read on the host; the
+        // descriptor path drains the pump from the caller instead
+        if !FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
             self.stream.synchronize()?;
             if gpu {
                 self.ev_t1.record(&self.stream)?;
@@ -2337,7 +2474,8 @@ impl InklingEngine {
                 G_ROUTE.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
             }
         }
-        let ids: Option<Vec<i32>> = if desc_mode {
+
+        let ids: Option<Vec<i32>> = if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
             None
         } else {
             // the route readback landed in this visit's ring slot (the
@@ -2359,8 +2497,8 @@ impl InklingEngine {
         if gpu {
             self.ev_t0.record(&self.stream)?;
         }
-        if desc_mode {
-            Self::moe_forward_desc(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &erng(&self.sc.route_out, 8, 8), &erng(&self.sc.route_out, 0, 8), &self.stream, &self.ev_t2, &self.ev_t3)?;
+        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+            Self::moe_forward_desc(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &erng(&self.sc.route_out, 8, 8), &erng(&self.sc.route_out, 0, 8), &self.stream, &self.ev_t2, &self.ev_t3, !self.capturing_visit)?;
         } else {
             let ids = ids.unwrap_or_default();
             Self::moe_forward(&mut self.pool, &self.sc, &self.stage, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), &self.stream, &self.ev_t2, &self.ev_t3)?;
@@ -2411,6 +2549,8 @@ impl InklingEngine {
         ev_dn: &CudaEvent,
         ev_cd: &CudaEvent,
         waits: bool,
+        record_cd: bool,
+        timing: bool,
     ) -> Result<()> {
         let (kg, ng) = (g0.gate.k, g0.gate.n);
         let (kd, nd) = (g0.down.k, g0.down.n);
@@ -2448,7 +2588,7 @@ impl InklingEngine {
                 );
             }
         }
-        if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+        if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
             ev_gu_t.record(stream)?;
         }
         // hidden = situ(gate, up) for all 8 slots, then the down projections
@@ -2479,11 +2619,16 @@ impl InklingEngine {
                 );
             }
         }
-        if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+        if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
             ev_dn_t.record(stream)?;
         }
         exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
-        ev_cd.record(stream)?;
+        // an event record captured into a graph cannot be waited on or
+        // queried until the graph has executed; the caller records ev_cd
+        // outside the capture in resident mode
+        if record_cd {
+            ev_cd.record(stream)?;
+        }
         Ok(())
     }
 
@@ -2554,6 +2699,10 @@ impl InklingEngine {
         if n_entries > 0 {
             let bytes = n_entries * 9 * 8;
             if self.pool.desc_off + bytes > self.pool.desc_pin.len() {
+                // the pinned ring wraps: the compute stream may still hold
+                // pending table updates reading the old region, so drain it
+                // before the host rewrites the space
+                self.stream.synchronize()?;
                 self.pool.h2d.synchronize()?;
                 self.pool.desc_off = 0;
             }
@@ -2588,12 +2737,19 @@ impl InklingEngine {
                     base.add(off)
                         .copy_from_nonoverlapping(row.as_ptr().cast::<u8>(), 9 * 8);
                 }
+                // the table updates ride the COMPUTE stream, not the staging
+                // stream: a graph queued behind them then sees either the
+                // whole old entry or the whole new one. On the staging stream
+                // an update could tear mid-entry while a queued graph's
+                // gather reads the table, and a torn eviction entry points
+                // some rows at a slot already refilled with another expert's
+                // weights.
                 sys::memcpy_async(
                     self.pool.desc_rows.as_ptr().wrapping_add(dest_idx * 8).cast(),
                     unsafe { base.add(off) }.cast(),
                     9 * 8,
                     sys::MEMCPY_H2D,
-                    h2d,
+                    self.stream.raw(),
                 )?;
                 off += 9 * 8;
             }
@@ -2607,6 +2763,11 @@ impl InklingEngine {
     /// per-layer descriptor tables (VRAM slot or zero-copy host blob), then
     /// the shared launch sequence runs.
     #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
+    /// Resident-dispatch expert pipeline: the router ids never reach the
+    /// host, the descriptor tables resolve every expert to its pool slot or
+    /// zero-copy blob on device. `timing` is false inside a full-visit
+    /// capture, where piece-event records would poison the events.
+    #[expect(clippy::fn_params_excessive_bools, reason = "the timing gate mirrors the capture state the caller knows")]
     fn moe_forward_desc(
         pool: &mut ExpertPool,
         sc: &Scratch,
@@ -2618,6 +2779,7 @@ impl InklingEngine {
         stream: &CudaStream,
         ev_gu_t: &CudaEvent,
         ev_dn_t: &CudaEvent,
+        timing: bool,
     ) -> Result<()> {
         G_FUSED_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let g0 = &pool.geom[layer_ix][0];
@@ -2638,7 +2800,7 @@ impl InklingEngine {
                 stream.raw(),
             );
         }
-        Self::moe_fused_launch(sc, g0, w8, situ_beta, situ_linear_beta, stream, ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, false)
+        Self::moe_fused_launch(sc, g0, w8, situ_beta, situ_linear_beta, stream, ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, false, false, timing)
     }
 
     /// Router output -> experts: pool stage (LFU resolve + H2D fills on the
@@ -2776,7 +2938,7 @@ impl InklingEngine {
                     sys::MEMCPY_H2D,
                     stream.raw(),
                 )?;
-                Self::moe_fused_launch(sc, g0, w8, situ_beta, situ_linear_beta, stream, ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, true)?;
+                Self::moe_fused_launch(sc, g0, w8, situ_beta, situ_linear_beta, stream, ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, true, true, true)?;
                 return Ok(());
             }
         }

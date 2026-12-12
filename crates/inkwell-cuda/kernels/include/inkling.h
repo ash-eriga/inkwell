@@ -61,7 +61,7 @@ void inkwell_attn_decode_gqa3_exact(const void* k, const void* v,
 void inkwell_attn_decode_splitw(const void* k, const void* v, const float* q,
                                 const float* bias, const float* mask,
                                 float* part, int nh, int n_kv_head, int n_kv,
-                                const int* d_nkv, int k_s1, int k_s2, int v_s1,
+                                const int* d_nkv, const int* d_row0, int k_s1, int k_s2, int v_s1,
                                 int v_s2, int q_s2, int b_s2, float scale,
                                 int chunk_len, int fmt, void* stream);
 
@@ -142,6 +142,13 @@ void inkwell_kv_sconv(const void* wk, const void* wv, const float* xk,
 // spill-free shared-memory variant; other sizes the generic kernel.
 void inkwell_mix_ptrs(const float* const* rowptr, const float* q, float* out,
                       int embd, int rows, int qcols, float scale, void* stream);
+
+// Graph-capture variant: the row pointer table and live count are read from
+// device memory (`rows_dev` holds up to 9 pointers, `nrows_dev` one int), so
+// a captured launch replays with fresh rows. Inkling geometry, any qcols.
+void inkwell_mix_ptrs_dev(const float* const* rows_dev, const int* nrows_dev,
+                          const float* q, float* out, int embd, int qcols,
+                          float scale, void* stream);
 
 // One-launch decode pre-projection: per Q head a scaled clip, per K/V head a
 // 4-tap conv step (state ring updated in place) with K clipped and V

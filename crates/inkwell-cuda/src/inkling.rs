@@ -251,6 +251,7 @@ unsafe extern "C" {
         n_kv_head: i32,
         n_kv: i32,
         d_nkv: *const i32,
+        d_row0: *const i32,
         k_s1: i32,
         k_s2: i32,
         v_s1: i32,
@@ -360,6 +361,16 @@ unsafe extern "C" {
         out: *mut f32,
         embd: i32,
         rows: i32,
+        qcols: i32,
+        scale: f32,
+        stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_mix_ptrs_dev(
+        rows_dev: *const *const f32,
+        nrows_dev: *const i32,
+        q: *const f32,
+        out: *mut f32,
+        embd: i32,
         qcols: i32,
         scale: f32,
         stream: crate::sys::cudaStream_t,
@@ -597,6 +608,7 @@ pub fn attn_decode_split(
     n_kv_head: usize,
     n_kv: usize,
     d_nkv: Option<&DeviceSlice>,
+    d_row0: Option<&DeviceSlice>,
     st: AttnStrides,
     fmt: KvFormat,
     chunk_len: usize,
@@ -634,6 +646,7 @@ pub fn attn_decode_split(
     let (v_s1, v_s2) = (dim(ctx, "v_s1", st.v_s1)?, dim(ctx, "v_s2", st.v_s2)?);
     let (q_s2, b_s2) = (dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?);
     let d_ptr = d_nkv.map_or(std::ptr::null(), ptr::<i32>);
+    let row0_ptr = d_row0.map_or(std::ptr::null(), ptr::<i32>);
     // SAFETY: every slice is a live device buffer sized by the caller for the
     // shape validated above.
     unsafe {
@@ -648,6 +661,7 @@ pub fn attn_decode_split(
             hkv_i,
             n_kv_i,
             d_ptr,
+            row0_ptr,
             k_s1,
             k_s2,
             v_s1,
@@ -701,6 +715,7 @@ pub fn attn_decode(
     n_kv_head: usize,
     n_kv: usize,
     d_nkv: Option<&DeviceSlice>,
+    d_row0: Option<&DeviceSlice>,
     st: AttnStrides,
     fmt: KvFormat,
     chunk_len: usize,
@@ -713,8 +728,8 @@ pub fn attn_decode(
         );
     }
     attn_decode_split(
-        k, v, q, bias, mask, part, out, nh, n_kv_head, n_kv, d_nkv, st, fmt, chunk_len, scale,
-        stream,
+        k, v, q, bias, mask, part, out, nh, n_kv_head, n_kv, d_nkv, d_row0, st, fmt, chunk_len,
+        scale, stream,
     )
 }
 
@@ -1070,6 +1085,56 @@ pub fn mix_ptrs(
             out.as_f32(),
             e,
             r,
+            qc,
+            scale,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Graph-capture variant of [`mix_ptrs`]: the row pointer table and the
+/// live row count are read from device memory at kernel run time, so a
+/// captured launch replays with fresh rows. `rows_dev` holds up to
+/// [`MIX_MAX_ROWS`] consecutive device pointers and `nrows_dev` one i32.
+///
+/// # Errors
+/// [`Error::Invalid`] on an empty shape, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn mix_ptrs_dev(
+    rows_dev: &DeviceSlice,
+    nrows_dev: &DeviceSlice,
+    q: &DeviceSlice,
+    out: &DeviceSlice,
+    embd: usize,
+    qcols: usize,
+    scale: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "mix_ptrs_dev";
+    if qcols == 0 || embd == 0 {
+        return Err(invalid(ctx, "embd and qcols must be positive"));
+    }
+    if rows_dev.len() < MIX_MAX_ROWS * 8 {
+        return Err(invalid(ctx, "row table holds fewer than 9 pointers"));
+    }
+    if nrows_dev.len() < 4 {
+        return Err(invalid(ctx, "row count buffer too small"));
+    }
+    if qcols > 8 {
+        return Err(invalid(ctx, "qcols exceeds the fused mix limit of 8"));
+    }
+    let e = dim(ctx, "embd", embd)?;
+    let qc = dim(ctx, "qcols", qcols)?;
+    // SAFETY: `rows_dev` holds live device addresses of `embd`-f32 columns
+    // and `nrows_dev` the live row count; `q`/`out` hold qcols * embd f32.
+    unsafe {
+        inkwell_mix_ptrs_dev(
+            rows_dev.as_const_ptr().cast(),
+            nrows_dev.as_const_ptr().cast(),
+            q.as_f32(),
+            out.as_f32(),
+            e,
             qc,
             scale,
             stream.raw(),

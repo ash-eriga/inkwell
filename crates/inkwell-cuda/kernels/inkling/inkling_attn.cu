@@ -258,6 +258,7 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
                                 const float* __restrict__ mask,
                                 float* __restrict__ part, int nh, int hkv,
                                 int n_kv, const int* __restrict__ d_nkv,
+                                const int* __restrict__ d_row0,
                                 int k_s1, int k_s2, int v_s1, int v_s2,
                                 int q_s2, int b_s2, float scale, int chunk_len,
                                 int qper, int nsub) {
@@ -266,6 +267,8 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
     float* smm = sacc + kMaxQg * kGqaHd;
     float* sml = smm + kMaxQg;
     if (d_nkv != nullptr) n_kv = d_nkv[0];
+    // graph-safe SWA window: the physical first row rides in a device scalar
+    const int row0 = d_row0 ? d_row0[0] : 0;
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -282,8 +285,8 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
     if (j0 >= n_kv) return;
     const int j1 = min(n_kv, j0 + chunk_len);
     const int d0 = lane * 4;
-    const char* Kh = (const char*)K + (size_t)hk * k_s2;
-    const char* Vh = (const char*)V + (size_t)hk * v_s2;
+    const char* Kh = (const char*)K + (size_t)hk * k_s2 + (size_t)row0 * k_s1;
+    const char* Vh = (const char*)V + (size_t)hk * v_s2 + (size_t)row0 * v_s1;
 
     constexpr int kFmt = Q8 ? ink::kE4M3 : ink::kF16;
     float qr[kMaxQg][4] = {};
@@ -458,9 +461,10 @@ void inkwell_attn_decode_gqa3_exact(const void* k, const void* v, const float* q
 void inkwell_attn_decode_splitw(const void* k, const void* v, const float* q,
                                 const float* bias, const float* mask, float* part,
                                 int nh, int n_kv_head, int n_kv,
-                                const int* d_nkv, int k_s1, int k_s2, int v_s1,
-                                int v_s2, int q_s2, int b_s2, float scale,
-                                int chunk_len, int fmt, void* stream) {
+                                const int* d_nkv, const int* d_row0, int k_s1,
+                                int k_s2, int v_s1, int v_s2, int q_s2,
+                                int b_s2, float scale, int chunk_len, int fmt,
+                                void* stream) {
     const int ratio = nh / n_kv_head;
     // `n_kv` is the grid capacity when `d_nkv` is supplied: the launched
     // chunk grid must cover the longest length the graph can see.
@@ -471,12 +475,12 @@ void inkwell_attn_decode_splitw(const void* k, const void* v, const float* q,
     const size_t smw = (size_t)(kMaxQg * kGqaHd + 2 * kMaxQg) * sizeof(float);
     if (fmt == INK_KV_E4M3) {
         ink_attn_splitw<true><<<gp, dim3(64), smw, (cudaStream_t)stream>>>(
-            k, v, q, bias, mask, part, nh, n_kv_head, n_kv, d_nkv, k_s1, k_s2,
-            v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
+            k, v, q, bias, mask, part, nh, n_kv_head, n_kv, d_nkv, d_row0,
+            k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
     } else {
         ink_attn_splitw<false><<<gp, dim3(64), smw, (cudaStream_t)stream>>>(
-            k, v, q, bias, mask, part, nh, n_kv_head, n_kv, d_nkv, k_s1, k_s2,
-            v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
+            k, v, q, bias, mask, part, nh, n_kv_head, n_kv, d_nkv, d_row0,
+            k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
     }
 }
 
