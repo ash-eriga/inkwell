@@ -60,16 +60,14 @@ fn has_file_with_extension(dir: &Path, extension: &str) -> bool {
 
 /// Total size of a checkpoint directory's files, in GiB.
 fn size_gib(dir: &Path) -> f32 {
-    let total: u64 = std::fs::read_dir(dir)
-        .map(|entries| {
-            entries
-                .flatten()
-                .filter_map(|entry| entry.metadata().ok())
-                .filter(std::fs::Metadata::is_file)
-                .map(|meta| meta.len())
-                .sum()
-        })
-        .unwrap_or(0);
+    let total: u64 = std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .filter_map(|entry| entry.metadata().ok())
+            .filter(std::fs::Metadata::is_file)
+            .map(|meta| meta.len())
+            .sum()
+    });
     #[expect(
         clippy::cast_precision_loss,
         reason = "checkpoint sizes are far below 2^53 bytes"

@@ -159,6 +159,7 @@ fn next_val(args: &[String], index: &mut usize, flag: &str) -> Result<String, Cl
 }
 
 /// Parse a listen port, including `0` (the OS picks one).
+#[cfg_attr(not(feature = "server"), allow(dead_code))]
 fn parse_port(value: &str) -> Result<u16, CliError> {
     value.parse::<u16>().map_err(|_| {
         CliError::Usage(format!("--port must be 0-65535, got {value}"))
@@ -404,6 +405,7 @@ fn bench(args: &[String]) -> Result<(), CliError> {
 
 /// `inkwell info`: what a checkpoint is, or the local catalog.
 fn info(args: &[String]) -> Result<(), CliError> {
+    const MIB: usize = 1024 * 1024;
     let mut model = None;
     let mut index = 0usize;
     while index < args.len() {
@@ -422,6 +424,20 @@ fn info(args: &[String]) -> Result<(), CliError> {
         Some(path) => {
             let (kind, label) = models::detect_model(Path::new(&path))?;
             println!("{label}\n  kind: {kind:?}\n  path: {path}");
+            // Load the engine so `info` reports what a real run would hold; a
+            // build without the engine (or a load failure) stays informational.
+            match load_backend(Some(&path), 4096) {
+                Ok(backend) => {
+                    if let Some((device, pinned)) = backend.memory_bytes() {
+                        println!(
+                            "  engine: {} MiB device, {} MiB pinned",
+                            device / MIB,
+                            pinned / MIB
+                        );
+                    }
+                }
+                Err(error) => eprintln!("  engine: not loaded ({error})"),
+            }
         }
         None => models::print_catalog(),
     }
