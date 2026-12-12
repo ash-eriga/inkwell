@@ -1494,10 +1494,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "the levels are exact literals from parse_effort"
-    )]
     fn parse_effort_maps_levels_and_numbers() {
         assert_eq!(parse_effort(None).expect("default"), 0.0);
         assert_eq!(parse_effort(Some(" none ")).expect("none"), 0.0);
