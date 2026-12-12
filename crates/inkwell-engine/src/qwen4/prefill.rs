@@ -21,10 +21,10 @@ use super::{Engine, MAX_ROWS};
 
 /// Prefill sub-batch rows (`INKWELL_Q4_PF_ROWS`; `<= 4` restores the legacy
 /// 4-row decode-kernel pass).
-const PF_ROWS_DEFAULT: usize = 32;
+const PF_ROWS_DEFAULT: usize = 64;
 
-/// Transient wide-scratch arena cap (the planes need ~90 MB at 32 rows).
-const PF_SCRATCH_CAP: usize = 160 * 1024 * 1024;
+/// Transient wide-scratch arena cap (the planes need ~275 MB at 64 rows).
+const PF_SCRATCH_CAP: usize = 288 * 1024 * 1024;
 
 /// The sub-batch the tiled prefill runs.
 #[must_use]

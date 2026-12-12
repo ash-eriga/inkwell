@@ -1,9 +1,13 @@
 //! Qwen4 engine bench: prefill + generate, M=1 vs MTP-M timing.
 //!
 //! ```text
-//! INKWELL_MODEL=<dir> cargo run -p inkwell-engine --features host-glue \
-//!     --example qwen4_bench -- --ids 760,6511 --n 32 --m 4
+//! INKWELL_MODEL=<dir> cargo run -p inkwell-engine --example qwen4_bench -- \
+//!     --ids 760,6511 --n 32 --m 4
 //! ```
+//! Build with DEFAULT features: the device glue kernels are the only
+//! supported configuration. `--features host-glue` swaps every glue call
+//! for a slow host fallback (per-call D2H/H2D syncs + mmap re-reads) and is
+//! a bring-up aid only — it measures the fallback, not the engine.
 //! Token ids come from `tests/qwen4/tok.py` (or any tokenizer). `--probe`
 //! prefills only and prints the next-token logits' top 8.
 
@@ -71,6 +75,10 @@ fn prefill_bench(engine: &mut inkwell_engine::qwen4::Engine, n: usize) -> Result
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one bench main: arg parsing, prefill, decode, and the io report"
+)]
 fn run() -> Result<()> {
     let cfg = Qwen4Config::qwen4_35b_a3b();
     let ids: Vec<u32> = arg("--ids")
@@ -100,6 +108,13 @@ fn run() -> Result<()> {
         t0.elapsed(),
         m.min(3),
     );
+    if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+        let (free, total) = inkwell_cuda::sys::mem_info()?;
+        eprintln!(
+            "memdbg[post-open]: in use {} MiB",
+            bytes_to_mib(total - free)
+        );
+    }
 
     if let Some(n) = arg("--prefill").and_then(|s| s.parse::<usize>().ok()) {
         return prefill_bench(&mut engine, n);
@@ -128,6 +143,10 @@ fn run() -> Result<()> {
         prefill_dt.as_secs_f64(),
         cast_f64(ids.len()) / prefill_dt.as_secs_f64(),
     );
+    if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+        let (f2, t2) = inkwell_cuda::sys::mem_info()?;
+        eprintln!("memdbg[post-prefill]: in use {} MiB", bytes_to_mib(t2 - f2));
+    }
     let argmax = |l: &[f32]| -> u32 {
         let mut best = 0usize;
         for (i, v) in l.iter().enumerate() {
@@ -160,7 +179,14 @@ fn run() -> Result<()> {
         secs * 1000.0 / f64::from(u32::try_from(n_gen).unwrap_or(1)),
     );
     let (free, total) = inkwell_cuda::sys::mem_info()?;
-    eprintln!("vram: in use {} of {total} MiB (free {free})", total - free);
+    eprintln!(
+        "vram: in use {} of {total} MiB (free {free})",
+        total - free
+    );
+    if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+        let (f2, t2) = inkwell_cuda::sys::mem_info()?;
+        eprintln!("memdbg[post-decode]: in use {} MiB", bytes_to_mib(t2 - f2));
+    }
     println!(
         "{}",
         out.iter()
@@ -171,5 +197,30 @@ fn run() -> Result<()> {
     if let Some(bad) = out.iter().find(|t| **t > 400_000) {
         return Err(Error::Invalid(format!("token id out of range: {bad}")));
     }
+    io_report();
     Ok(())
+}
+
+/// Print the process's storage-read and fault counters (bench diagnostics:
+/// separates page-cache hits from disk reads in the expert fill path).
+fn io_report() {
+    let Ok(io) = std::fs::read_to_string("/proc/self/io") else {
+        return;
+    };
+    let mut rchar = String::from("?");
+    let mut read_bytes = String::from("?");
+    for line in io.lines() {
+        if let Some(v) = line.strip_prefix("rchar: ") {
+            v.trim().clone_into(&mut rchar);
+        }
+        if let Some(v) = line.strip_prefix("read_bytes: ") {
+            v.trim().clone_into(&mut read_bytes);
+        }
+    }
+    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let minflt = stat.split_whitespace().nth(9).unwrap_or("?").to_owned();
+    let majflt = stat.split_whitespace().nth(11).unwrap_or("?").to_owned();
+    eprintln!(
+        "io: rchar {rchar} B, disk read_bytes {read_bytes} B, faults min {minflt} maj {majflt}"
+    );
 }

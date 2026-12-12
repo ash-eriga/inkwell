@@ -8,7 +8,7 @@
 //! descriptor table built host-side from the same slot math.
 
 use inkwell_core::{Error, Result};
-use inkwell_cuda::arena::{DeviceSlice, PinnedRing};
+use inkwell_cuda::arena::{DeviceSlice, PinnedBlock, PinnedRing};
 use inkwell_cuda::exl3;
 use inkwell_cuda::qwen4 as k;
 use inkwell_cuda::stream::{CudaEvent, CudaStream};
@@ -241,11 +241,11 @@ pub fn experts_forward(
     // hits first (their banks are already resident)
     run_chain(false, slots, dn, x, scratch, compute)?;
     profile::mark("moe_hits", compute)?;
-    // 3. stage + copy the misses (pinned -> bank, async on the h2d stream).
-    for (fl, fe, slot) in fills {
-        debug_assert_eq!(*fl, layer, "fill from another layer");
-        stage_expert(w, sources, bank, slot_bytes, geom, *fl, *fe, *slot, ring, h2d)?;
-    }
+    // 3. stage + copy the misses (pinned -> bank, async on the h2d stream,
+    // host copies in parallel).
+    stage_fills(
+        w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d,
+    )?;
     // The bank writes land on the h2d stream; the event the compute stream
     // waits on orders them before the miss decodes below read the bank, and
     // bounds the staged pinned blocks before the ring rewinds. The host
@@ -351,11 +351,10 @@ fn run_fused(
     for (idx, (_, _, pairs)) in items.iter().enumerate() {
         groups[pairs.len() - 1].push(idx);
     }
-    // stage the misses on the h2d stream
-    for (fl, fe, slot) in fills {
-        debug_assert_eq!(*fl, layer, "fill from another layer");
-        stage_expert(w, sources, bank, slot_bytes, geom, *fl, *fe, *slot, ring, h2d)?;
-    }
+    // stage the misses on the h2d stream (parallel host copies)
+    stage_fills(
+        w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d,
+    )?;
     // item descriptors: per group, compacted [slot | pairs | np] arrays at
     // group bases inside the descriptor planes; one pinned upload, three
     // async copies, covered by the fill sync below.
@@ -599,6 +598,149 @@ fn d2h_i32(
     Ok(v)
 }
 
+/// Copy one expert's nine pieces from the checkpoint mmaps into a pinned
+/// slot-sized block (pure host bandwidth; the piece layout is the slot's).
+fn fill_block(
+    md: &ModelDir,
+    sources: &ExpertSources,
+    geom: &ExpertGeom,
+    layer: u32,
+    expert: u32,
+    host: &mut [u8],
+) -> Result<()> {
+    let pieces = sources.get(layer, expert);
+    let offs = [
+        geom.gate.trel_off,
+        geom.up.trel_off,
+        geom.down.trel_off,
+        geom.gate.suh_off,
+        geom.gate.svh_off,
+        geom.up.suh_off,
+        geom.up.svh_off,
+        geom.down.suh_off,
+        geom.down.svh_off,
+    ];
+    for (i, e) in pieces.iter().enumerate() {
+        let src = md.data(e)?;
+        let off = offs[i];
+        let end = off + src.len();
+        if end > host.len() {
+            return Err(Error::Format(format!(
+                "expert {layer}/{expert} piece {i} overflows its slot"
+            )));
+        }
+        host[off..end].copy_from_slice(src);
+    }
+    Ok(())
+}
+
+/// A raw destination pointer into a pinned ring block.
+///
+/// Send because the block's memory is owned by the caller's ring, which
+/// only recycles after the H2D copies enqueued below complete — and the
+/// writing threads join before those are enqueued.
+struct SlotDst(*mut u8);
+
+impl SlotDst {
+    /// The block's bytes, valid until the staging scope joins.
+    ///
+    /// # Safety
+    /// `len` must be the block's byte length and no other thread may alias
+    /// the block while the slice is live.
+    unsafe fn bytes_of(self, len: usize) -> &'static mut [u8] {
+        // SAFETY: see the type's doc comment; the caller upholds `len` and
+        // exclusivity.
+        unsafe { std::slice::from_raw_parts_mut(self.0, len) }
+    }
+}
+
+// SAFETY: see the type's doc comment; the pointer is never dereferenced
+// outside the writing threads' joined scope and the enqueued copies.
+unsafe impl Send for SlotDst {}
+
+/// Stage `fills` in parallel: allocate one pinned slot block per miss, copy
+/// the nine mmap pieces into the blocks on a small thread pool (the copies
+/// are disjoint and dominate warm-cache fill latency), then enqueue the H2D
+/// copies in fill order.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one batch's staging needs the full (weight, source, bank, geometry) bundle"
+)]
+fn stage_fills(
+    w: &Weights,
+    sources: &ExpertSources,
+    bank: &DeviceSlice,
+    slot_bytes: usize,
+    geom: &ExpertGeom,
+    layer: u32,
+    fills: &[(u32, u32, u32)],
+    ring: &mut PinnedRing,
+    h2d: &CudaStream,
+) -> Result<()> {
+    if fills.is_empty() {
+        return Ok(());
+    }
+    let mut blocks: Vec<PinnedBlock> = Vec::with_capacity(fills.len());
+    for _ in fills {
+        blocks.push(ring.alloc(slot_bytes)?);
+    }
+    // the copies are disjoint and host-bandwidth-bound; a layer visit has
+    // only a handful of misses, so stay single-threaded below a batch whose
+    // memcpy time beats the thread-spawn tax
+    let threads = if fills.len() >= 8 {
+        std::thread::available_parallelism()
+            .map_or(2, std::num::NonZero::get)
+            .min(4)
+    } else {
+        1
+    };
+    let per = fills.len().div_ceil(threads);
+    let md = &w.dir;
+    let first_err: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
+    std::thread::scope(|s| {
+        let mut at = 0usize;
+        for chunk in blocks.chunks_mut(per) {
+            let n = chunk.len();
+            let chunk_fills = &fills[at..at + n];
+            at += n;
+            for (block, &(_, fe, _)) in chunk.iter_mut().zip(chunk_fills) {
+                // SAFETY: `block`'s memory is ring-owned (see `SlotDst`);
+                // the thread dereferences only it and the mmap slices.
+                let dst = SlotDst(block.ptr());
+                let len = block.len();
+                let err = &first_err;
+                s.spawn(move || {
+                    // SAFETY: dst is a live, exclusively-owned pinned block
+                    // of `len` bytes until the scope joins.
+                    let host = unsafe { dst.bytes_of(len) };
+                    if let Err(e) = fill_block(md, sources, geom, layer, fe, host) {
+                        *err.lock().expect("staging error mutex") = Some(e);
+                    }
+                });
+            }
+        }
+    });
+    if let Some(e) = first_err.into_inner().expect("staging error mutex") {
+        return Err(e);
+    }
+    for (&(_, _, slot), block) in fills.iter().zip(&blocks) {
+        debug_assert_eq!(slot_bytes, block.len());
+        // SAFETY: the bank is a live device buffer with room for every
+        // slot; the pinned block outlives the copy until the next ring
+        // recycle (the caller's event/sync discipline bounds it).
+        unsafe {
+            sys::memcpy_async(
+                bank.as_ptr().add(slot as usize * slot_bytes).cast(),
+                block.ptr().cast(),
+                slot_bytes,
+                sys::MEMCPY_H2D,
+                h2d.raw(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Stage one expert's nine pieces into pinned memory in slot layout and
 /// enqueue one async H2D into its bank slot.
 #[expect(
@@ -639,31 +781,8 @@ fn stage_expert(
     ring: &mut PinnedRing,
     h2d: &CudaStream,
 ) -> Result<()> {
-    let pieces = sources.get(layer, expert);
     let mut block = ring.alloc(slot_bytes)?;
-    let host = block.as_mut_slice();
-    let offs = [
-        geom.gate.trel_off,
-        geom.up.trel_off,
-        geom.down.trel_off,
-        geom.gate.suh_off,
-        geom.gate.svh_off,
-        geom.up.suh_off,
-        geom.up.svh_off,
-        geom.down.suh_off,
-        geom.down.svh_off,
-    ];
-    for (i, e) in pieces.iter().enumerate() {
-        let src = w.dir.data(e)?;
-        let off = offs[i];
-        let end = off + src.len();
-        if end > slot_bytes {
-            return Err(Error::Format(format!(
-                "expert {layer}/{expert} piece {i} overflows its slot"
-            )));
-        }
-        host[off..end].copy_from_slice(src);
-    }
+    fill_block(&w.dir, sources, geom, layer, expert, block.as_mut_slice())?;
     // SAFETY: the bank is a live device buffer with room for every slot; the
     // pinned block outlives the copy until the next ring recycle.
     unsafe {

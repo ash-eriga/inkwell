@@ -19,7 +19,7 @@ pub mod step;
 pub mod weights;
 
 use inkwell_core::{Error, Result};
-use inkwell_cuda::arena::{DeviceSlice, PinnedRing, VramArena};
+use inkwell_cuda::arena::{mib, DeviceSlice, PinnedRing, VramArena};
 use inkwell_cuda::qwen4 as k;
 use inkwell_cuda::stream::CudaEvent;
 use inkwell_cuda::{GpuContext, StreamPool};
@@ -39,7 +39,7 @@ const VRAM_MARGIN: usize = 384 * 1024 * 1024;
 
 /// Per-step scratch arena budget. The planes need ~20 MB at `MAX_ROWS=4`;
 /// the arena reserves its cap eagerly, so the cap itself is VRAM.
-const SCRATCH_CAP: usize = 64 * 1024 * 1024;
+const SCRATCH_CAP: usize = 40 * 1024 * 1024;
 
 /// Headroom carved off the persistent arena: it reserves its whole cap
 /// eagerly and the trunk bank takes only what it caps at, so the unspent
@@ -268,6 +268,23 @@ impl Engine {
             ring.reset();
         }
         let scratch = Scratch::new(&mut scratch_a, MAX_ROWS)?;
+        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+            let (free, total) = inkwell_cuda::sys::mem_info()?;
+            eprintln!(
+                "memdbg: perm cap {} MiB used {} free {}, bank {} MiB ({} slots x {} KiB), \
+                 mtp_bank {} MiB, scratch {} MiB, device free {} of {} MiB",
+                perm_cap / mib(1),
+                perm.used() / mib(1),
+                perm.free() / mib(1),
+                plan.bank.len() / mib(1),
+                plan.bank.len() / plan.slot_bytes.max(1),
+                plan.slot_bytes / 1024,
+                plan.mtp_bank.len() / mib(1),
+                SCRATCH_CAP / mib(1),
+                free / mib(1),
+                total / mib(1),
+            );
+        }
         let drafts = std::env::var("INKWELL_MTP_DRAFTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())

@@ -145,8 +145,11 @@ pub fn run_layers(
     with_head: bool,
 ) -> Result<()> {
     // graphs pay off at decode row counts only: a prefill chunk's launch
-    // overhead is already amortized over its rows
-    let segs_on = plan.graphs.on() && rows <= 4;
+    // overhead is already amortized over its rows. Single-row passes only:
+    // the M=4 verify enqueues a cross-stream `h2d_ev` wait right before the
+    // first segment-4 capture, and a capture that inherits the unrecorded
+    // dependency crashes on replay (CUDA 700, deterministic at M=4).
+    let segs_on = plan.graphs.on() && rows == 1;
     for il in 0..ctx.w.config.n_layer {
         let l = &ctx.w.layers[il as usize];
         if plan.ple.is_some() && il == 1 {

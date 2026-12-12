@@ -2,12 +2,13 @@
 //! owns (`gemv_f16`, `kv_pack_f16`, `f32_to_f16`, `gate_mul_f32`,
 //! `argmax_rows`).
 //!
-//! Until that pass merges onto `v02/exl3-first`, the `host-glue` feature
-//! swaps every call site for a slow host implementation (D2H the input,
-//! compute on the CPU from the checkpoint's own mmap, H2D the result). It
-//! exists so the engine compiles and can be correctness-brought-up before
-//! the kernels land; the device path is the only supported configuration
-//! for the benchmark gates.
+//! The device path (default features) is the only supported configuration:
+//! the kernels live in `kernels/shared/elementwise.cu` and run entirely in
+//! VRAM. The `host-glue` feature swaps every call site for a slow host
+//! implementation (D2H the input, compute on the CPU from the checkpoint's
+//! own mmap, H2D the result — two stream syncs per call). It exists so the
+//! engine compiles and can be correctness-brought-up before the kernels
+//! land; do not benchmark or ship it.
 
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing};
