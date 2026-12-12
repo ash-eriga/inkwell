@@ -309,31 +309,58 @@ __global__ void __launch_bounds__(256) moe_gemv_s_kernel(
 // reaches the host. `rtab`/`ttab` are the per-layer tables (8 experts x
 // 9 offsets / 8 rate bytes); `rows` is the 72-entry u64 table the gemv
 // launch ABI expects, `rates` the 48-byte side table.
+//
+// Row layout (gate/up de-interleaved so the patched-cubin gemv can read the
+// had_in outputs as two slot-major planes): rows 0..7 gate trel, 8..15 up
+// trel, 16..23 gate suh, 24..31 up suh, 32..39 gate svh, 40..47 up svh,
+// 48..55 down trel, 56..63 down suh, 64..71 down svh. Rates: rows 0..15 as
+// (ka, hk) pairs in row order, 32..47 the down pairs.
+//
+// `mdescs` (when non-null) receives master's per-expert descriptor tables
+// ([128][4] u64 each: trel, suh, svh, ka|hk<<8) for the patched-cubin gemv,
+// gate | up | down; only the 8 selected experts' entries are written.
 __global__ void ink_moe_gather(const int* __restrict__ ids,
                                const unsigned long long* __restrict__ rtab,
                                unsigned long long* rows,
                                const unsigned char* __restrict__ ttab,
-                               unsigned char* rates) {
+                               unsigned char* rates,
+                               unsigned long long* mdescs) {
     const int i = static_cast<int>(threadIdx.x);
     if (i >= 8) return;
     const int e = ids[i];
     const unsigned long long* t = rtab + static_cast<size_t>(e) * 9;
-    rows[2 * i] = t[0];
-    rows[2 * i + 1] = t[3];
-    rows[16 + 2 * i] = t[1];
-    rows[16 + 2 * i + 1] = t[4];
-    rows[32 + 2 * i] = t[2];
-    rows[32 + 2 * i + 1] = t[5];
+    rows[i] = t[0];
+    rows[8 + i] = t[3];
+    rows[16 + i] = t[1];
+    rows[24 + i] = t[4];
+    rows[32 + i] = t[2];
+    rows[40 + i] = t[5];
     rows[48 + i] = t[6];
     rows[56 + i] = t[7];
     rows[64 + i] = t[8];
     const unsigned char* r = ttab + static_cast<size_t>(e) * 8;
-    rates[4 * i] = r[0];
-    rates[4 * i + 1] = r[1];
-    rates[4 * i + 2] = r[2];
-    rates[4 * i + 3] = r[3];
+    rates[2 * i] = r[0];
+    rates[2 * i + 1] = r[1];
+    rates[2 * (8 + i)] = r[2];
+    rates[2 * (8 + i) + 1] = r[3];
     rates[32 + 2 * i] = r[4];
     rates[32 + 2 * i + 1] = r[5];
+    if (mdescs == nullptr) return;
+    unsigned long long* mg = mdescs;
+    unsigned long long* mu = mdescs + 128 * 4;
+    unsigned long long* md = mdescs + 2 * 128 * 4;
+    mg[static_cast<size_t>(e) * 4 + 0] = t[0];
+    mg[static_cast<size_t>(e) * 4 + 1] = t[1];
+    mg[static_cast<size_t>(e) * 4 + 2] = t[2];
+    mg[static_cast<size_t>(e) * 4 + 3] = static_cast<unsigned long long>(r[0]) | (static_cast<unsigned long long>(r[1]) << 8);
+    mu[static_cast<size_t>(e) * 4 + 0] = t[3];
+    mu[static_cast<size_t>(e) * 4 + 1] = t[4];
+    mu[static_cast<size_t>(e) * 4 + 2] = t[5];
+    mu[static_cast<size_t>(e) * 4 + 3] = static_cast<unsigned long long>(r[2]) | (static_cast<unsigned long long>(r[3]) << 8);
+    md[static_cast<size_t>(e) * 4 + 0] = t[6];
+    md[static_cast<size_t>(e) * 4 + 1] = t[7];
+    md[static_cast<size_t>(e) * 4 + 2] = t[8];
+    md[static_cast<size_t>(e) * 4 + 3] = static_cast<unsigned long long>(r[4]) | (static_cast<unsigned long long>(r[5]) << 8);
 }
 
 extern "C" void inkwell_moe_gather(const void* ids, const void* rtab, void* rows,
@@ -341,7 +368,16 @@ extern "C" void inkwell_moe_gather(const void* ids, const void* rtab, void* rows
     ink_moe_gather<<<1, 8, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const int*>(ids), static_cast<const unsigned long long*>(rtab),
         static_cast<unsigned long long*>(rows), static_cast<const unsigned char*>(ttab),
-        static_cast<unsigned char*>(rates));
+        static_cast<unsigned char*>(rates), nullptr);
+}
+
+extern "C" void inkwell_moe_gather2(const void* ids, const void* rtab, void* rows,
+                                    const void* ttab, void* rates, void* mdescs,
+                                    void* stream) {
+    ink_moe_gather<<<1, 8, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int*>(ids), static_cast<const unsigned long long*>(rtab),
+        static_cast<unsigned long long*>(rows), static_cast<const unsigned char*>(ttab),
+        static_cast<unsigned char*>(rates), static_cast<unsigned long long*>(mdescs));
 }
 
 extern "C" void inkwell_inkling_moe_had_in(const void* x, long long xrstride,
@@ -360,6 +396,52 @@ extern "C" void inkwell_inkling_moe_had_out(const void* t, const void* svh_rows,
     moe_had_out_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const float*>(t), static_cast<const uint64_t*>(svh_rows),
         static_cast<float*>(y), yrstride, n, nky, n_rows);
+}
+
+// Had-out with the z-plane stride decoupled from the launched row count: the
+// de-interleaved gate/up split reads 8 rows each out of the 16-row plane
+// layout the gemv wrote.
+extern "C" void inkwell_inkling_moe_had_out_zs(const void* t, const void* svh_rows,
+                                               void* y, long long yrstride, int n,
+                                               int nky, int zrows, int n_rows,
+                                               void* stream) {
+    const dim3 grid(static_cast<unsigned>((n + 511) / 512), static_cast<unsigned>(n_rows));
+    moe_had_out_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const float*>(t), static_cast<const uint64_t*>(svh_rows),
+        static_cast<float*>(y), yrstride, n, nky, zrows);
+}
+
+// Patched-cubin stages (master 2127b21's CH2 nopless inkwell_exl3_gemv_moe_s,
+// built by build.rs). Each returns 1 when the stage ran through the module;
+// the caller then skips the runtime-linked gemv and its had_out (the cubin
+// writes its outputs directly, nky=1). Returns 0 to fall back.
+
+extern "C" int inkwell_moe_ch2_launch(const unsigned long long*, const unsigned long long*,
+                                      const int*, const float*, const float*, int, float*,
+                                      int, int, int, int, int, int, int, unsigned int,
+                                      unsigned int, unsigned int, void*);
+
+extern "C" int inkwell_inkling_moe_gemv_ch2_gu(const void* mdescs, const void* ids,
+                                               const void* xh, void* t, void* stream) {
+    const unsigned long long* mg = static_cast<const unsigned long long*>(mdescs);
+    // gate: xh[slot*2304]; up: xh2 base xh+8 rows, stride 2304. Raw gemv
+    // results land in the t-plane layout the had-out fold consumes: the
+    // gu-stage planes are n=NG=1152 wide, gate slot s -> t[s*1152], up
+    // slot s -> t[(8+s)*1152] (zsel offset 8*1152 = 9216).
+    return inkwell_moe_ch2_launch(
+        mg, mg + 128 * 4, static_cast<const int*>(ids),
+        static_cast<const float*>(xh), static_cast<const float*>(xh) + 8 * 2304, 2304,
+        static_cast<float*>(t), 1152, 9216, 144, 72, 2304, 1152, 1, 9, 8, 2, stream);
+}
+
+extern "C" int inkwell_inkling_moe_gemv_ch2_dn(const void* mdescs, const void* ids,
+                                               const void* hid, void* t, void* stream) {
+    const unsigned long long* md = static_cast<const unsigned long long*>(mdescs) + 2 * 128 * 4;
+    // down raw results -> t[slot*2304] planes (rows 0..7), then had_out.
+    return inkwell_moe_ch2_launch(
+        md, nullptr, static_cast<const int*>(ids),
+        static_cast<const float*>(hid), nullptr, 0,
+        static_cast<float*>(t), 2304, 0, 72, 144, 1152, 2304, 1, 18, 8, 1, stream);
 }
 
 extern "C" void inkwell_inkling_moe_gemv_s(const void* trel_rows, const void* xh, void* t,

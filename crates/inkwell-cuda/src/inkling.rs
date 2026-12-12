@@ -1421,6 +1421,7 @@ pub fn gf_apply(
 /// One controller in the fused rms2down + gain/forget launches (port of
 /// master's controller triad): the down projection folds the two RMS norms,
 /// the gain/forget dots fold the ctrl apply. All views are device buffers.
+#[derive(Debug)]
 pub struct CtrlTriadIo<'a> {
     /// Attention input the controller gates (rms-normed on the fly).
     pub cur: &'a DeviceSlice,

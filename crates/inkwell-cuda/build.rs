@@ -307,7 +307,7 @@ fn main() {
         let next = Arc::new(AtomicUsize::new(0));
         let failed = Arc::new(AtomicUsize::new(0));
         let cc = Arc::new(cc);
-        let cuda_home = Arc::new(cuda_home);
+        let cuda_home = Arc::new(cuda_home.clone());
         let include = Arc::new(include);
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -360,9 +360,105 @@ fn main() {
         }
     }
     let archive = cache.join("libinkwell_cuda.a");
+
+    // ---- CH2 nopless cubin (master 2127b21's patched-SASS MoE gemv) ----
+    // The nvcc TU + CuAssembler patcher produce a cubin whose CH2 loops keep
+    // only the high-half XMAD; the runtime module is bit-validated by a
+    // selftest before use. Every step is fail-closed: a missing tool leaves
+    // an empty payload and the engine falls back to the clang-built kernel.
+    let cubin_src = manifest.join("cubin/exl3_moe_cubin.cu");
+    println!("cargo:rerun-if-changed={}", cubin_src.display());
+    println!("cargo:rerun-if-changed={}", manifest.join("ch2/build_nopless.py").display());
+    let nvcc = cuda_home.join("bin/nvcc");
+    let gxx = PathBuf::from(
+        "/home/ash/.local/share/mise/installs/conda-gxx-linux-64/13.4.0/bin/x86_64-conda-linux-gnu-g++",
+    );
+    let cuasm_root = PathBuf::from("/home/ash/.cache/inkwell-sass-reasm/CuAssembler");
+    let cuasm_py = PathBuf::from("/home/ash/.cache/inkwell-sass-reasm/cuasm-venv/bin/python");
+    let cubin_obj = cache.join("exl3_moe_cubin.o");
+    let real_cubin = cache.join("ch2nopless.real.cubin");
+    let mut extra_objects: Vec<PathBuf> = Vec::new();
+    if nvcc.is_file() && gxx.is_file() && cubin_src.is_file() {
+        let obj_stale = match (mtime(&cubin_obj), mtime(&cubin_src)) {
+            (Some(o), Some(s)) => s > o,
+            _ => true,
+        };
+        if obj_stale {
+            let status = Command::new(&nvcc)
+                .args([
+                    "-O3",
+                    "-std=c++17",
+                    "--use_fast_math",
+                    "-gencode",
+                    "arch=compute_61,code=sm_61",
+                    "-ccbin",
+                ])
+                .arg(&gxx)
+                .arg("-c")
+                .arg(&cubin_src)
+                .arg("-o")
+                .arg(&cubin_obj)
+                .status();
+            assert!(
+                status.is_ok_and(|s| s.success()),
+                "nvcc failed for {}",
+                cubin_src.display()
+            );
+        }
+        extra_objects.push(cubin_obj.clone());
+        let payload = cache.join("ch2nopless.payload");
+        let mut have_cubin = false;
+        if cuasm_root.join("bin/cuasm.py").is_file() && cuasm_py.is_file() {
+            let work = cache.join("ch2nopless-work");
+            let r = Command::new(&cuasm_py)
+                .arg(manifest.join("ch2/build_nopless.py"))
+                .arg(&cubin_obj)
+                .arg(&real_cubin)
+                .arg(&work)
+                .arg(&cuda_home)
+                .output()
+                .expect("ch2nopless generator");
+            have_cubin = r.status.success() && real_cubin.is_file();
+            if !have_cubin {
+                let _ = fs::remove_file(&real_cubin);
+                let note = String::from_utf8_lossy(&r.stdout);
+                println!("cargo:warning=ch2nopless: {}", note.lines().next().unwrap_or("failed"));
+            }
+        } else {
+            println!("cargo:warning=ch2nopless: CuAssembler unavailable; MoE gemv uses the clang-built kernel");
+        }
+        // Fail-closed embed: a real cubin only when every structural check
+        // passed; an empty payload disables the runtime module path.
+        if have_cubin {
+            fs::copy(&real_cubin, &payload).expect("copy ch2nopless payload");
+        } else {
+            fs::write(&payload, []).expect("write empty ch2nopless payload");
+        }
+        let asm = cache.join("ch2nopless_embed.s");
+        let payload_escaped = payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        fs::write(
+            &asm,
+            format!(
+                ".section .rodata\n.global ink_ch2nopless_cubin_start\nink_ch2nopless_cubin_start:\n.incbin \"{payload_escaped}\"\n.global ink_ch2nopless_cubin_end\nink_ch2nopless_cubin_end:\n"
+            ),
+        )
+        .expect("write ch2nopless assembly");
+        let embed_obj = cache.join("ch2nopless_embed.o");
+        let status = Command::new(&gxx)
+            .args(["-x", "assembler", "-c"])
+            .arg(&asm)
+            .arg("-o")
+            .arg(&embed_obj)
+            .status()
+            .expect("assemble ch2nopless embed");
+        assert!(status.success(), "ch2nopless embed assembly failed");
+        extra_objects.push(embed_obj);
+    }
+
     let arch_stale = pruned
         || objects
             .iter()
+            .chain(extra_objects.iter())
             .any(|o| match (mtime(o), mtime(&archive)) {
                 (Some(o), Some(a)) => o > a,
                 _ => true,
@@ -374,6 +470,9 @@ fn main() {
         for o in &objects {
             ar.arg(o);
         }
+        for o in &extra_objects {
+            ar.arg(o);
+        }
         let status = ar.status().expect("failed to spawn ar");
         assert!(status.success(), "ar failed for {}", archive.display());
     }
@@ -382,6 +481,8 @@ fn main() {
     println!("cargo:rustc-link-lib=static=inkwell_cuda");
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
+    // the CH2 nopless module (nvcc TU) loads its cubin through the driver API
+    println!("cargo:rustc-link-lib=dylib=cuda");
     // cargo run / cargo test must work without LD_LIBRARY_PATH, including
     // from `target/`.
     println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());

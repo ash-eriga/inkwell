@@ -226,6 +226,7 @@ unsafe extern "C" {
     );
     fn inkwell_dense_gemv_batchf(args: *const DenseGemvBatchArgs, stream: crate::sys::cudaStream_t);
     fn inkwell_dense_sgemv_tgt() -> i32;
+    fn inkwell_dense_batchf_launch(args: *const DenseGemvBatchArgs, total: u32, stream: crate::sys::cudaStream_t) -> i32;
 }
 
 /// Trellis rate: `K = ka + 0.5 * halfk` bits per weight, ka in 1..=6.
@@ -402,27 +403,44 @@ pub fn gemv_batched(
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct DenseGemvProj {
+    /// expert trellis words, `[tk][tn][nw]`
     pub trel: *const u32,
+    /// had-transformed input, `[k]`
     pub xh: *const f32,
+    /// output scale bits, `[n]` f16
     pub svh: *const u16,
+    /// scaled output, `[n]`
     pub y: *mut f32,
+    /// split-K partial planes, `[nky][n]`
     pub t: *mut f32,
+    /// split-K arrival counters, `[nb]`
     pub ctr: *mut i32,
+    /// input rows (k = tk * 16)
     pub tk: i32,
+    /// output tiles (n = tn * 16)
     pub tn: i32,
+    /// trellis K high bits
     pub ka: i32,
+    /// trellis K half bit
     pub halfk: i32,
+    /// split-K planes
     pub nky: i32,
+    /// launch blocks for this projection
     pub nb: i32,
 }
 
 /// Launch block of the fused dense batch (mirrors master's `GemvSfBatchArgs`):
 /// `map[b] = proj<<20 | ky<<16 | local_bx`.
 #[repr(C)]
+#[derive(Debug)]
 pub struct DenseGemvBatchArgs {
+    /// member projections (up to [`GEMV_SF_BATCH_MAXP`])
     pub p: [DenseGemvProj; 8],
+    /// block map: projection id, k slice, local block
     pub map: [u32; 512],
+    /// member projection count
     pub np: i32,
+    /// total launch blocks across all projections and k slices
     pub total: i32,
 }
 
@@ -461,7 +479,7 @@ impl DenseGemvBatchArgs {
 
     /// Pack `projs` (each with its `nb` block count) into the interleaved
     /// ky-major launch map, mirroring master's `exl3_mz` builder. Returns
-    /// `None` when the batch exceeds the 512-block ABI bound.
+    /// `None` when the batch exceeds the `512`-block ABI bound.
     #[must_use]
     pub fn build(projs: &[DenseGemvProj]) -> Option<Self> {
         if projs.is_empty() || projs.len() > 8 {
@@ -482,7 +500,13 @@ impl DenseGemvBatchArgs {
                         if total >= 512 {
                             return None;
                         }
-                        args.map[total] = ((z as u32) << 20) | ((ky as u32) << 16) | (bx as u32);
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "projection id, k slice and block are small non-negative ints"
+                        )]
+                        let map = ((z as u32) << 20) | ((ky as u32) << 16) | (bx as u32);
+                        args.map[total] = map;
                         total += 1;
                         any = true;
                     }
@@ -492,14 +516,20 @@ impl DenseGemvBatchArgs {
                 break 'outer;
             }
         }
-        args.np = projs.len() as i32;
-        args.total = total as i32;
+        args.np = i32::try_from(projs.len()).unwrap_or(0);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_possible_wrap,
+            reason = "total is bounded by the 512-block ABI"
+        )]
+        let total_i32 = total as i32;
+        args.total = total_i32;
         Some(args)
     }
 }
 
-/// Merged multi-member had_in: `xh[z] = H128 * (suh[z] .* x[z]) / sqrt(128)`
-/// for up to 8 members in one launch.
+/// Merged multi-member `had_in`: `xh[z] = H128 * (suh[z] .* x[z]) / sqrt(128)`
+/// for up to `8` members in one launch.
 ///
 /// # Errors
 /// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
@@ -542,7 +572,7 @@ pub fn dense_had_in_n(
     check(ctx)
 }
 
-/// Dense fused GEMV + had_out for one projection (master's `gemv_sf_ch2`):
+/// Dense fused GEMV + `had_out` for one projection (master's `gemv_sf_ch2`):
 /// `y = svh .* (H128 * affine(xh @ dec(W)))`, split-K partials in `t`, strip
 /// counters in `ctr` (pre-zeroed once; the kernel self-resets them).
 ///
@@ -553,17 +583,17 @@ pub fn dense_gemv_sf_ch2(
     trel: &DeviceSlice,
     xh: &DeviceSlice,
     svh: &DeviceSlice,
-    y: &DeviceSlice,
-    t: &DeviceSlice,
+    y_out: &DeviceSlice,
+    t_part: &DeviceSlice,
     ctr: &DeviceSlice,
-    k: usize,
-    n: usize,
+    k_in: usize,
+    n_out: usize,
     rate: Rate,
     nky: usize,
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "exl3_dense_gemv_sf_ch2";
-    let s = shape(ctx, k, n, rate)?;
+    let shp = shape(ctx, k_in, n_out, rate)?;
     let nky = dim(ctx, "nky", nky)?;
     // SAFETY: slices are live device buffers sized by the caller for the
     // validated shape; t holds nky*n floats and ctr at least tn/8 ints.
@@ -572,11 +602,11 @@ pub fn dense_gemv_sf_ch2(
             trel.as_const_ptr().cast(),
             xh.as_f32(),
             svh.as_const_ptr().cast(),
-            y.as_f32(),
-            t.as_f32(),
+            y_out.as_f32(),
+            t_part.as_f32(),
             ctr.as_ptr().cast(),
-            s.tk,
-            s.tn,
+            shp.tk,
+            shp.tn,
             i32::from(rate.ka),
             i32::from(rate.halfk),
             nky,
@@ -594,13 +624,23 @@ pub fn dense_gemv_sf_ch2(
 /// [`Error::Invalid`] on a malformed batch, [`Error::Cuda`] on launch failure.
 pub fn dense_gemv_batchf(args: &DenseGemvBatchArgs, stream: &CudaStream) -> Result<()> {
     let ctx = "exl3_dense_gemv_batchf";
-    if args.total <= 0 || args.total as usize > args.map.len() {
+    let total = usize::try_from(args.total).unwrap_or(0);
+    if total == 0 || total > args.map.len() {
         return Err(Error::Invalid(format!("{ctx}: total {}", args.total)));
     }
     // SAFETY: args' pointers are live device buffers sized by the caller;
-    // the struct is copied into the launch's parameter buffer.
+    // the struct is copied into the launch's parameter buffer. The module
+    // (nvcc-compiled) kernel is tried first; 0 falls back to the
+    // runtime-linked kernel.
     unsafe {
-        inkwell_dense_gemv_batchf(std::ptr::from_ref(args).cast(), stream.raw());
+        if inkwell_dense_batchf_launch(
+            std::ptr::from_ref(args).cast(),
+            u32::try_from(args.total).unwrap_or(0),
+            stream.raw(),
+        ) == 0
+        {
+            inkwell_dense_gemv_batchf(std::ptr::from_ref(args).cast(), stream.raw());
+        }
     }
     check(ctx)
 }

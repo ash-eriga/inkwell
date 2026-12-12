@@ -45,6 +45,8 @@ static PROF_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 // them without touching the shared launcher crates. `INKWELL_NO_FUSED=1`
 // falls back to the per-expert chain.
 static FUSED_MOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// master 2127b21's CH2 nopless cubin module is loaded and self-tested
+static CH2_MOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe extern "C" {
     fn inkwell_rms2cat(
@@ -64,12 +66,13 @@ unsafe extern "C" {
         n: i32,
         stream: sys::cudaStream_t,
     );
-    fn inkwell_moe_gather(
+    fn inkwell_moe_gather2(
         ids: *const i32,
         rows_tab: *const u64,
         rows: *mut u64,
         rates_tab: *const u8,
         rates: *mut u8,
+        mdescs: *mut u64,
         stream: sys::cudaStream_t,
     );
     fn inkwell_inkling_moe_had_in(
@@ -91,6 +94,32 @@ unsafe extern "C" {
         n_rows: i32,
         stream: sys::cudaStream_t,
     );
+    fn inkwell_inkling_moe_had_out_zs(
+        t: *const f32,
+        svh_rows: *const u64,
+        y: *mut f32,
+        yrstride: i64,
+        n: i32,
+        nky: i32,
+        zrows: i32,
+        n_rows: i32,
+        stream: sys::cudaStream_t,
+    );
+    fn inkwell_inkling_moe_gemv_ch2_gu(
+        mdescs: *const u64,
+        ids: *const i32,
+        xh: *const f32,
+        gu: *mut f32,
+        stream: sys::cudaStream_t,
+    ) -> i32;
+    fn inkwell_inkling_moe_gemv_ch2_dn(
+        mdescs: *const u64,
+        ids: *const i32,
+        hid: *const f32,
+        dn: *mut f32,
+        stream: sys::cudaStream_t,
+    ) -> i32;
+    fn inkwell_moe_ch2_init() -> i32;
     fn inkwell_inkling_moe_gemv(
         trel_rows: *const u64,
         xh: *const f32,
@@ -800,6 +829,7 @@ struct Scratch {
     xh_me: DeviceSlice,    // [16][2304] fused MoE had_in outputs
     slots_dev: DeviceSlice, // [72] u64 fused MoE per-row weight/scale pointers
     rates_dev: DeviceSlice, // [24] (u8 ka, u8 halfk) fused MoE per-row rates
+    moe_descs: DeviceSlice, // [3][128][4] u64 master-format expert desc tables (gate|up|down)
     cur: DeviceSlice,       // [2304] device residual state
     fcur: DeviceSlice,      // [2304] FFN mix / ctrl target
     prelude: DeviceSlice,   // [2304] residual snapshot at loop entry
@@ -949,6 +979,9 @@ impl InklingEngine {
         );
         sys::init(0)?;
         let stream = CudaStream::new()?;
+        // eager CH2 module init: the selftest allocates and synchronizes,
+        // which is illegal inside the per-visit graph captures later
+        CH2_MOE.store(unsafe { inkwell_moe_ch2_init() } == 1, std::sync::atomic::Ordering::Relaxed);
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;
         if md.experts.is_empty() {
@@ -1661,6 +1694,7 @@ impl InklingEngine {
             xh_me: alloc_f32(16 * 2304)?,
             slots_dev: alloc_bytes(576)?,
             rates_dev: alloc_bytes(48)?,
+            moe_descs: alloc_bytes(3 * 128 * 4 * 8)?,
             cur: alloc_f32(2304)?,
             fcur: alloc_f32(2304)?,
             prelude: alloc_f32(2304)?,
@@ -1790,6 +1824,7 @@ impl InklingEngine {
     /// gain/forget kernel applies the tanh gain itself, and every pointer is
     /// a stable scratch buffer, so the segment stays graph-capturable.
     #[allow(clippy::fn_params_excessive_bools)]
+    #[expect(clippy::too_many_lines, reason = "one linear controller pipeline; splitting it would hide the data flow")]
     fn seg_ctrl_build(&mut self, layer_ix: usize, wide: bool) -> Result<()> {
         let stream = &self.stream;
         let li = layer_ix - 6;
@@ -1802,7 +1837,7 @@ impl InklingEngine {
         // chain below): the down projection folds both RMS norms, the
         // gain/forget dots fold the tanh-gain apply. Two launches per
         // controller group, fixed grids, stable scratch pointers.
-        if !std::env::var_os("INKWELL_NO_CTRL_FUSE").is_some() {
+        if std::env::var_os("INKWELL_NO_CTRL_FUSE").is_none() {
             if wide {
                 let m0 = erng(&self.sc.msgs, 0, 2304);
                 let m1 = erng(&self.sc.msgs, 2304, 2304);
@@ -1961,6 +1996,7 @@ impl InklingEngine {
         clippy::fn_params_excessive_bools,
         clippy::too_many_arguments
     )]
+    #[expect(clippy::too_many_lines, reason = "one linear attention pipeline; splitting it would hide the data flow")]
     fn seg_attn_build(
         &mut self,
         v: usize,
@@ -2182,17 +2218,21 @@ impl InklingEngine {
         // fused gemv + had_out (master's gemv_sf_ch2); the ctr region is the
         // wo slot of `dense_ws` (pre-zeroed once, kernel self-resets)
         let wo_kk = i32::from(wo.rate.ka) * 2 + i32::from(wo.rate.halfk);
-        const WO_OFF: usize = 82_688;
         if std::env::var_os("INKWELL_NO_DENSE_FUSE").is_none()
             && ((3..=8).contains(&wo_kk) || wo_kk == 10)
         {
             let (tk, tn) = exl3::proj_shape(wo.k, wo.n)?;
             let nb = (tn + 7) / 8;
             let tgt = i64::from(exl3::DenseGemvBatchArgs::split_k_target());
+            #[expect(
+                clippy::cast_sign_loss,
+                reason = "proj shapes are positive kernel dims"
+            )]
+            let tk_us = tk as usize;
             let mut nky = 1usize;
             while i64::from(nb) * i64::try_from(nky).unwrap_or(i64::MAX) < tgt
                 && nky < 8
-                && nky * 2 <= tk as usize
+                && nky * 2 <= tk_us
             {
                 nky *= 2;
             }
@@ -2201,8 +2241,8 @@ impl InklingEngine {
                 &self.sc.xh,
                 &wo.svh,
                 &self.sc.wo_out,
-                &erng(&self.sc.dense_ws, WO_OFF + 3072, 8 * wo.n),
-                &erng(&self.sc.dense_ws, WO_OFF + 3072 + 8 * wo.n, 512),
+                &erng(&self.sc.dense_ws, 82_688 + 3072, 8 * wo.n),
+                &erng(&self.sc.dense_ws, 82_688 + 3072 + 8 * wo.n, 512),
                 wo.k,
                 wo.n,
                 wo.rate,
@@ -2723,6 +2763,7 @@ impl InklingEngine {
     /// stream events (no-ops in resident mode, where nothing is staged).
     #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
     #[expect(clippy::fn_params_excessive_bools, reason = "the wait gate mirrors the fill-path mode")]
+    #[expect(clippy::too_many_lines, reason = "one linear expert pipeline; the args are the pipeline's stages")]
     fn moe_fused_launch(
         sc: &Scratch,
         g0: &ExpertGeom,
@@ -2747,30 +2788,68 @@ impl InklingEngine {
         let rates_ptr = sc.rates_dev.as_ptr();
         let xh = sc.xh_me.as_f32();
         let t = sc.t.as_f32();
-        // gate+up: 16 rows (expert*2 + proj) in one launch per stage
+        // gate+up: 16 rows (gates 0..7, ups 8..15) in one launch per stage
         // the stream-decode core beats the ring pipeline on these
         // batched narrow shapes; `INKWELL_FUSED_RING=1` opts back out
         let use_sgemv = std::env::var_os("INKWELL_FUSED_RING").is_none();
+        // the router segment wrote this visit's 8 expert ids to
+        // route_out[8..16] on device; the patched-cubin gemv indexes its
+        // descriptor tables by them
+        // SAFETY: route_out holds 16 f32; the id half starts at element 8.
+        let ids_dev = unsafe { sc.route_out.as_f32().add(8).cast::<i32>() };
+        #[expect(clippy::cast_ptr_alignment, reason = "table allocs are 256-byte aligned")]
+        let mdescs = sc.moe_descs.as_f32().cast::<u64>();
         unsafe {
             #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
             {
                 inkwell_inkling_moe_had_in(
                     sc.fcur_n.as_f32(), 0, base.add(16), xh, kg as i32, 16, stream.raw(),
                 );
-                if use_sgemv {
-                    inkwell_inkling_moe_gemv_s(
-                        base, xh, t, (kg / 16) as i32, (ng / 16) as i32,
-                        rates_ptr, g0.gate.nky as i32, 16, stream.raw(),
-                    );
-                } else {
-                    inkwell_inkling_moe_gemv(
-                        base, xh, t, (kg / 16) as i32, (ng / 16) as i32,
-                        rates_ptr, g0.gate.nky as i32, 16, 2, stream.raw(),
-                    );
+            }
+        }
+        // The patched-cubin gemv (master's CH2 nopless kernel) writes raw
+        // gemv results into the same t-plane layout the runtime gemv uses,
+        // so the de-interleaved had-out fold runs after it exactly as in
+        // the fallback (with nky=1: the cubin covers the full k range in
+        // one pass, single plane).
+        let ch2_gu = CH2_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && std::env::var_os("INKWELL_CH2_NOGU").is_none()
+            && unsafe {
+                inkwell_inkling_moe_gemv_ch2_gu(mdescs, ids_dev, xh, t, stream.raw()) == 1
+            };
+        if !ch2_gu {
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    if use_sgemv {
+                        inkwell_inkling_moe_gemv_s(
+                            base, xh, t, (kg / 16) as i32, (ng / 16) as i32,
+                            rates_ptr, g0.gate.nky as i32, 16, stream.raw(),
+                        );
+                    } else {
+                        inkwell_inkling_moe_gemv(
+                            base, xh, t, (kg / 16) as i32, (ng / 16) as i32,
+                            rates_ptr, g0.gate.nky as i32, 16, 2, stream.raw(),
+                        );
+                    }
                 }
-                inkwell_inkling_moe_had_out(
-                    t, base.add(32), sc.gu.as_f32(), 1152,
-                    ng as i32, g0.gate.nky as i32, 16, stream.raw(),
+            }
+        }
+        unsafe {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+            {
+                // gates: planes ky*16 + row (row 0..7); ups: planes
+                // ky*16 + 8 + row; both fold into gu[slot*2304 | +1152].
+                // The cubin path wrote single planes (nky=1).
+                let nky_g = if ch2_gu { 1 } else { g0.gate.nky as i32 };
+                inkwell_inkling_moe_had_out_zs(
+                    t, base.add(32), sc.gu.as_f32(), 2304,
+                    ng as i32, nky_g, 16, 8, stream.raw(),
+                );
+                inkwell_inkling_moe_had_out_zs(
+                    t.add(8 * ng), base.add(40),
+                    sc.gu.as_f32().add(1152), 2304,
+                    ng as i32, nky_g, 16, 8, stream.raw(),
                 );
             }
         }
@@ -2788,17 +2867,35 @@ impl InklingEngine {
                 inkwell_inkling_moe_had_in(
                     sc.hid.as_f32(), kd as i64, base.add(56), xh, kd as i32, 8, stream.raw(),
                 );
-                if use_sgemv {
-                    inkwell_inkling_moe_gemv_s(
-                        base.add(48), xh, t, (kd / 16) as i32, (nd / 16) as i32,
-                        rates_ptr.add(32), g0.down.nky as i32, 8, stream.raw(),
-                    );
-                } else {
-                    inkwell_inkling_moe_gemv(
-                        base.add(48), xh, t, (kd / 16) as i32, (nd / 16) as i32,
-                        rates_ptr.add(32), g0.down.nky as i32, 8, 1, stream.raw(),
-                    );
+            }
+        }
+        let ch2_dn = CH2_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && std::env::var_os("INKWELL_CH2_NODN").is_none()
+            && unsafe {
+                inkwell_inkling_moe_gemv_ch2_dn(mdescs, ids_dev, xh, t, stream.raw())
+                    == 1
+            };
+        if !ch2_dn {
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    if use_sgemv {
+                        inkwell_inkling_moe_gemv_s(
+                            base.add(48), xh, t, (kd / 16) as i32, (nd / 16) as i32,
+                            rates_ptr.add(32), g0.down.nky as i32, 8, stream.raw(),
+                        );
+                    } else {
+                        inkwell_inkling_moe_gemv(
+                            base.add(48), xh, t, (kd / 16) as i32, (nd / 16) as i32,
+                            rates_ptr.add(32), g0.down.nky as i32, 8, 1, stream.raw(),
+                        );
+                    }
                 }
+            }
+        }
+        unsafe {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+            {
                 inkwell_inkling_moe_had_out(
                     t, base.add(64), sc.dn.as_f32(), 2304,
                     nd as i32, g0.down.nky as i32, 8, stream.raw(),
@@ -2974,15 +3071,17 @@ impl InklingEngine {
         let ttab = pool.desc_rates.as_ptr();
         // SAFETY: the id table holds 8 valid expert indices for this layer;
         // the descriptor tables cover all 128 experts of every layer and the
-        // scratch buffers are the 576 B / 48 B tables the gemv ABI expects.
+        // scratch buffers are the 576 B / 48 B / 12 KiB tables the gemv ABI
+        // expects.
         unsafe {
             #[expect(clippy::cast_ptr_alignment, reason = "table allocs are 256-byte aligned")]
-            inkwell_moe_gather(
+            inkwell_moe_gather2(
                 ids_dev.as_const_ptr().cast(),
                 rtab.add(layer_ix * 128 * 9),
                 sc.slots_dev.as_f32().cast::<u64>(),
                 ttab.add(layer_ix * 128 * 8),
                 sc.rates_dev.as_f32().cast::<u8>(),
+                sc.moe_descs.as_f32().cast::<u64>(),
                 stream.raw(),
             );
         }
@@ -3081,19 +3180,30 @@ impl InklingEngine {
                     }
                 };
                 let mut rows = [0u64; 72];
+                let mut rates = [0u8; 48];
                 for (i, &eid) in ids.iter().enumerate() {
                     let g = &pool.geom[layer_ix][usize::try_from(eid).unwrap_or(0)];
                     let eb = expert_base(i);
-                    // GU rows alternate gate (even) / up (odd) per expert
-                    rows[2 * i] = (eb + g.off[0]) as u64;
-                    rows[2 * i + 1] = (eb + g.off[3]) as u64;
-                    rows[16 + 2 * i] = (eb + g.off[1]) as u64;
-                    rows[16 + 2 * i + 1] = (eb + g.off[4]) as u64;
-                    rows[32 + 2 * i] = (eb + g.off[2]) as u64;
-                    rows[32 + 2 * i + 1] = (eb + g.off[5]) as u64;
+                    // De-interleaved row layout (gates 0..7, ups 8..15; suh /
+                    // svh / rate tables in the same order) so the fused
+                    // gemv's had_in outputs read as two slot-major planes —
+                    // the layout the patched-cubin gemv consumes. Row r's
+                    // rate pair lives at rates[2 * r].
+                    rows[i] = (eb + g.off[0]) as u64;
+                    rows[8 + i] = (eb + g.off[3]) as u64;
+                    rows[16 + i] = (eb + g.off[1]) as u64;
+                    rows[24 + i] = (eb + g.off[4]) as u64;
+                    rows[32 + i] = (eb + g.off[2]) as u64;
+                    rows[40 + i] = (eb + g.off[5]) as u64;
                     rows[48 + i] = (eb + g.off[6]) as u64;
                     rows[56 + i] = (eb + g.off[7]) as u64;
                     rows[64 + i] = (eb + g.off[8]) as u64;
+                    rates[2 * i] = g.gate.rate.ka;
+                    rates[2 * i + 1] = u8::from(g.gate.rate.halfk);
+                    rates[2 * (8 + i)] = g.up.rate.ka;
+                    rates[2 * (8 + i) + 1] = u8::from(g.up.rate.halfk);
+                    rates[32 + 2 * i] = g.down.rate.ka;
+                    rates[32 + 2 * i + 1] = u8::from(g.down.rate.halfk);
                 }
                 stage.write_u64s(ST_SLOTS, &rows);
                 sys::memcpy_async(
@@ -3103,19 +3213,6 @@ impl InklingEngine {
                     sys::MEMCPY_H2D,
                     stream.raw(),
                 )?;
-                // per-gemv-row rates: GU rows are expert*2 + proj (gate, up),
-                // down rows are experts; (ka, halfk) byte pairs. The down
-                // pairs start at row 16 of the same 48 B table.
-                let mut rates = [0u8; 48];
-                for (i, &eid) in ids.iter().enumerate() {
-                    let g = &pool.geom[layer_ix][usize::try_from(eid).unwrap_or(0)];
-                    rates[i * 4] = g.gate.rate.ka;
-                    rates[i * 4 + 1] = u8::from(g.gate.rate.halfk);
-                    rates[i * 4 + 2] = g.up.rate.ka;
-                    rates[i * 4 + 3] = u8::from(g.up.rate.halfk);
-                    rates[32 + i * 2] = g.down.rate.ka;
-                    rates[32 + i * 2 + 1] = u8::from(g.down.rate.halfk);
-                }
                 stage.write_bytes(ST_RATES, &rates);
                 sys::memcpy_async(
                     sc.rates_dev.as_ptr().cast(),
@@ -3124,6 +3221,23 @@ impl InklingEngine {
                     sys::MEMCPY_H2D,
                     stream.raw(),
                 )?;
+                // The patched-cubin gemv stages index the master-format desc
+                // tables by expert id (route_out[8..16]); build them on
+                // device from the pool's per-layer tables like the resident
+                // path does (this also rewrites slots_dev/rates_dev with
+                // the same pointers the host build above produced).
+                #[expect(clippy::cast_ptr_alignment, reason = "table allocs are 256-byte aligned")]
+                unsafe {
+                    inkwell_moe_gather2(
+                        sc.route_out.as_f32().add(8).cast::<i32>(),
+                        pool.desc_rows.as_ptr().cast::<u64>().add(layer_ix * 128 * 9),
+                        sc.slots_dev.as_f32().cast::<u64>(),
+                        pool.desc_rates.as_ptr().add(layer_ix * 128 * 8),
+                        sc.rates_dev.as_f32().cast::<u8>(),
+                        sc.moe_descs.as_f32().cast::<u64>(),
+                        stream.raw(),
+                    );
+                }
                 Self::moe_fused_launch(sc, g0, w8, situ_beta, situ_linear_beta, stream, ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, true, true, true)?;
                 return Ok(());
             }
