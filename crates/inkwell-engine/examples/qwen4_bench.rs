@@ -49,9 +49,12 @@ fn top8(logits: &[f32]) -> Vec<(usize, f32)> {
 fn prefill_bench(engine: &mut inkwell_engine::qwen4::Engine, n: usize) -> Result<()> {
     let seeds: [u32; 8] = [760, 6511, 314, 9338, 279, 1919, 5515, 6924];
     let ids: Vec<u32> = (0..n).map(|i| seeds[i % seeds.len()]).collect();
+    inkwell_engine::qwen4::profile::start();
     let t = std::time::Instant::now();
     engine.prefill(&ids)?;
     let dt = t.elapsed();
+    inkwell_engine::qwen4::profile::tokens(n as u64);
+    inkwell_engine::qwen4::profile::dump();
     eprintln!(
         "prefill {n} in {:.3}s ({:.1} tok/s)",
         dt.as_secs_f64(),

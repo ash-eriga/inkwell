@@ -21,6 +21,7 @@ pub mod weights;
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing, VramArena};
 use inkwell_cuda::qwen4 as k;
+use inkwell_cuda::stream::CudaEvent;
 use inkwell_cuda::{GpuContext, StreamPool};
 use inkwell_pager::Pager;
 use inkwell_sampler::{Penalties, Rng, Sampler, SamplerScratch};
@@ -86,6 +87,8 @@ pub struct Engine {
     pub drafts: usize,
     /// force every draft to be rejected (the exactness gate)
     pub force_reject: bool,
+    /// the h2d-completion event the `MoE` miss copies are ordered by
+    pub h2d_ev: CudaEvent,
 }
 
 impl std::fmt::Debug for Engine {
@@ -139,6 +142,8 @@ pub struct Plan {
     pub ple_snaps: Vec<DeviceSlice>,
     /// the drafter's compacted head prefix (`None` scores the whole head)
     pub draft_head: Option<weights::Exl3W>,
+    /// the per-layer static segments' CUDA graph cache
+    pub graphs: step::GraphCache,
 }
 
 /// Session state.
@@ -268,7 +273,7 @@ impl Engine {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(3)
             .clamp(0, 3);
-        Ok(Self {
+        let engine = Self {
             w,
             gpu,
             perm,
@@ -287,7 +292,11 @@ impl Engine {
             samp_scratch: SamplerScratch::new(64),
             drafts,
             force_reject: std::env::var_os("INKWELL_FORCE_REJECT").is_some(),
-        })
+            h2d_ev: CudaEvent::dependency()?,
+        };
+        // The staging stream must be quiet before the event sees first use.
+        engine.gpu.streams.h2d.synchronize()?;
+        Ok(engine)
     }
 
     /// Reset to an empty sequence: every piece of recurrent state returns to
@@ -449,6 +458,7 @@ impl Engine {
             ring: &mut self.ring,
             compute: &self.gpu.streams.compute,
             h2d: &self.gpu.streams.h2d,
+            h2d_ev: &self.h2d_ev,
         };
         step::run_layers(
             &mut ctx,
@@ -477,6 +487,7 @@ impl Engine {
             ring: &mut self.ring,
             compute: &self.gpu.streams.compute,
             h2d: &self.gpu.streams.h2d,
+            h2d_ev: &self.h2d_ev,
         };
         step::run_layers(
             &mut ctx,
@@ -502,6 +513,13 @@ impl Engine {
                 tokens.len()
             )));
         }
+        let res = self.scratch.all("res");
+        self.place_embeddings_into(tokens, &res)
+    }
+
+    /// [`Self::place_embeddings`] into an arbitrary residual plane (the
+    /// tiled prefill's wide scratch).
+    fn place_embeddings_into(&mut self, tokens: &[u32], res: &DeviceSlice) -> Result<()> {
         if tokens.is_empty() {
             return Ok(());
         }
@@ -524,8 +542,7 @@ impl Engine {
                 }
             }
         }
-        let res = self.scratch.all("res");
-        // The res plane holds MAX_ROWS * 8192 f32. The sync below bounds the
+        // The res plane holds the batch's rows. The sync below bounds the
         // copy before the ring rewinds: a later refill of the same pinned
         // bytes must not race the transfer still in flight.
         inkwell_cuda::sys::memcpy_async(
@@ -659,6 +676,7 @@ fn build_plan(
         ple,
         ple_snaps,
         draft_head,
+        graphs: step::GraphCache::from_env(),
     })
 }
 

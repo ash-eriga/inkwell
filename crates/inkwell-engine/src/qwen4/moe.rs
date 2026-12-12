@@ -11,7 +11,7 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing};
 use inkwell_cuda::exl3;
 use inkwell_cuda::qwen4 as k;
-use inkwell_cuda::stream::CudaStream;
+use inkwell_cuda::stream::{CudaEvent, CudaStream};
 use inkwell_cuda::sys;
 use inkwell_pager::Pager;
 use inkwell_st::{ModelDir, TensorEntry};
@@ -95,42 +95,36 @@ impl ExpertSources {
     }
 }
 
-/// The routed half of one `MoE` layer for `rows` tokens.
-///
-/// `ids`/`wts` are the router's device outputs (`rows * n_use`); the pager
-/// resolves slots host-side, misses are staged and copied into the bank, and
-/// the decode chain runs off the bank's device addresses into `dn`
-/// (`rows * n_use * n_embd`, unweighted; the caller combines).
+/// The host-resolved router draws one `experts_forward` runs against.
+#[derive(Debug)]
+pub struct Route {
+    /// the deduped expert ids in draw order
+    pub ids: Vec<u32>,
+    /// the pager slot per draw
+    pub slots: Vec<u32>,
+    /// `(layer, expert, slot)` misses to stage
+    pub fills: Vec<(u32, u32, u32)>,
+}
+
+/// The router's draws to the host: one D2H sync plus the pager's slot
+/// resolution. Called before the layer's shared-expert enqueue so the miss
+/// staging in [`experts_forward`] overlaps that compute instead of running
+/// after it.
 ///
 /// # Errors
-/// [`Error::Invalid`] for a negative expert id, [`Error::Format`] when a
-/// staged piece overflows its slot, [`Error::Cuda`] on a copy failure.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the engine context (weights, pager, bank, sources) is one coherent bundle"
-)]
-pub fn experts_forward(
+/// [`Error::Invalid`] for a negative expert id.
+pub fn route_ids(
     pager: &mut Pager,
-    sources: &ExpertSources,
-    w: &Weights,
-    bank: &DeviceSlice,
     layer: u32,
-    geom: &ExpertGeom,
     ids_dev: &DeviceSlice,
-    _wts_dev: &DeviceSlice,
-    x: &DeviceSlice,
-    dn: &DeviceSlice,
     rows: usize,
     n_use: usize,
     ring: &mut PinnedRing,
-    h2d: &CudaStream,
     compute: &CudaStream,
-    scratch: &Scratch,
-) -> Result<()> {
-    // 1. ids to host (one tiny sync; goes away with the fused kernel path).
+) -> Result<Route> {
+    // 1. ids to host (one tiny sync on the route kernels alone).
     let ids_h = d2h_i32(ids_dev, rows * n_use, ring, compute)?;
     profile::mark("moe_ids_d2h", compute)?;
-    // 2. resolve slots, collect fills.
     let mut ids_u32 = Vec::with_capacity(ids_h.len());
     for v in ids_h {
         ids_u32.push(u32::try_from(v).map_err(|_| Error::Invalid("expert id < 0".to_owned()))?);
@@ -141,13 +135,57 @@ pub fn experts_forward(
     pager.drain_fills(&mut fills);
     profile::count("moe_fills", fills.len() as u64);
     profile::mark("moe_pager", compute)?;
+    Ok(Route {
+        ids: ids_u32,
+        slots,
+        fills,
+    })
+}
+
+/// The routed half of one `MoE` layer for `rows` tokens.
+///
+/// `route` is the pre-resolved router output ([`route_ids`]); the misses are
+/// staged and copied into the bank on the `h2d` stream, and the decode chain
+/// runs off the bank's device addresses into `dn`
+/// (`rows * n_use * n_embd`, unweighted; the caller combines). The chain is
+/// ordered against the copies by a `h2d` event the compute stream waits on,
+/// so the host never blocks on the transfers — the staged pinned blocks
+/// stay live until the next compute-stream sync rewinds the ring, which
+/// every caller reaches only after the event wait is enqueued.
+///
+/// # Errors
+/// [`Error::Format`] when a staged piece overflows its slot, [`Error::Cuda`]
+/// on a copy failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the engine context (weights, pager, bank, sources) is one coherent bundle"
+)]
+pub fn experts_forward(
+    route: &Route,
+    sources: &ExpertSources,
+    w: &Weights,
+    bank: &DeviceSlice,
+    layer: u32,
+    geom: &ExpertGeom,
+    x: &DeviceSlice,
+    dn: &DeviceSlice,
+    rows: usize,
+    n_use: usize,
+    ring: &mut PinnedRing,
+    h2d: &CudaStream,
+    compute: &CudaStream,
+    ev: &CudaEvent,
+    scratch: &Scratch,
+) -> Result<()> {
+    let slots = &route.slots;
+    let fills = &route.fills;
     let slot_bytes = geom.total;
     let fused = fused_supported(geom)
         && !*NO_FUSED.get_or_init(|| std::env::var("INKWELL_Q4_NOFUSED").is_ok());
     if fused {
         run_fused(
-            w, sources, bank, layer, geom, &ids_u32, &slots, &fills, x, dn, rows, n_use, ring,
-            h2d, compute, scratch,
+            w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev,
+            scratch,
         )?;
         profile::mark("moe_chain", compute)?;
         return Ok(());
@@ -156,7 +194,7 @@ pub fn experts_forward(
     // away (their kernels queue behind this layer's glue and run while the
     // host stages the misses below); miss items wait for the fill sync.
     let mut item_is_fill = vec![false; slots.len()];
-    for (_, _, slot) in &fills {
+    for (_, _, slot) in fills {
         for (i, s) in slots.iter().enumerate() {
             if *s == *slot {
                 item_is_fill[i] = true;
@@ -201,22 +239,25 @@ pub fn experts_forward(
         Ok(())
     };
     // hits first (their banks are already resident)
-    run_chain(false, &slots, dn, x, scratch, compute)?;
+    run_chain(false, slots, dn, x, scratch, compute)?;
     profile::mark("moe_hits", compute)?;
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream).
-    for (fl, fe, slot) in &fills {
+    for (fl, fe, slot) in fills {
         debug_assert_eq!(*fl, layer, "fill from another layer");
         stage_expert(w, sources, bank, slot_bytes, geom, *fl, *fe, *slot, ring, h2d)?;
     }
-    // The bank writes land on the h2d stream while the miss decodes below
-    // read the bank on the compute stream: sync orders them, bounds the
-    // staged pinned blocks before the ring rewinds, and (when the hit
-    // chains are still running) overlaps the copy wait with compute.
-    h2d.synchronize()?;
-    ring.reset();
+    // The bank writes land on the h2d stream; the event the compute stream
+    // waits on orders them before the miss decodes below read the bank, and
+    // bounds the staged pinned blocks before the ring rewinds. The host
+    // moves on immediately: the copy tail overlaps the hit chains still
+    // running on the compute stream.
+    if !fills.is_empty() {
+        ev.record(h2d)?;
+        compute.wait_event(ev)?;
+    }
     profile::mark("moe_fill", compute)?;
     // 4. the miss items, off the filled slots.
-    run_chain(true, &slots, dn, x, scratch, compute)?;
+    run_chain(true, slots, dn, x, scratch, compute)?;
     profile::mark("moe_chain", compute)?;
     Ok(())
 }
@@ -274,9 +315,7 @@ fn run_fused(
     bank: &DeviceSlice,
     layer: u32,
     geom: &ExpertGeom,
-    ids_u32: &[u32],
-    slots: &[u32],
-    fills: &[(u32, u32, u32)],
+    route: &Route,
     x: &DeviceSlice,
     dn: &DeviceSlice,
     rows: usize,
@@ -284,8 +323,12 @@ fn run_fused(
     ring: &mut PinnedRing,
     h2d: &CudaStream,
     compute: &CudaStream,
+    ev: &CudaEvent,
     scratch: &Scratch,
 ) -> Result<()> {
+    let ids_u32 = &route.ids;
+    let slots = &route.slots;
+    let fills = &route.fills;
     let slot_bytes = geom.total;
     // items: unique experts in draw order; pair ids are r*n_use + s (the
     // row-major layout of the dn/act/gu planes). An expert drawn by more
@@ -395,10 +438,15 @@ fn run_fused(
         }
     }
     // The bank writes and the descriptor copies land on the h2d stream; the
-    // sync orders them before the fused launches read the bank, and bounds
-    // the staged pinned blocks before the ring rewinds.
-    h2d.synchronize()?;
-    ring.reset();
+    // event the compute stream waits on orders them before the fused
+    // launches read the bank, and bounds the staged pinned blocks before
+    // the ring rewinds. The host does not wait for the copies: it proceeds
+    // to enqueue the launches, and the copy tail overlaps the shared-expert
+    // compute ahead of them on the compute stream.
+    if !fills.is_empty() || !blob.is_empty() {
+        ev.record(h2d)?;
+        compute.wait_event(ev)?;
+    }
     profile::mark("moe_fill", compute)?;
 
     let _ = n_items;

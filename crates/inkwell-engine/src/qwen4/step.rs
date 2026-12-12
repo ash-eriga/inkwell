@@ -13,8 +13,9 @@
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing};
 use inkwell_cuda::exl3;
+use inkwell_cuda::graph::Graph;
 use inkwell_cuda::qwen4 as k;
-use inkwell_cuda::stream::CudaStream;
+use inkwell_cuda::stream::{CudaEvent, CudaStream};
 use inkwell_cuda::sys;
 use inkwell_pager::Pager;
 
@@ -24,6 +25,68 @@ use super::ple;
 use super::profile;
 use super::state::{nky_of, SSM_D_INNER as SDI, Scratch};
 use super::weights::{u32n, Exl3W, F16W, F32W, Weights};
+
+/// Per-layer static segments captured as CUDA graphs (`INKWELL_Q4_GRAPHS=1`).
+///
+/// A segment's kernels are pointer-stable across passes (scratch planes,
+/// weights and per-layer state live at fixed addresses), so a capture taken
+/// on a segment's first use replays for every later pass of the same row
+/// count: one graph launch replaces ~10-20 host-side kernel launches per
+/// segment. Everything input-dependent — positions, router draws, the pager
+/// fills, the attention indexer's host round trips — stays outside the
+/// segments, between them, in stream order.
+#[derive(Debug, Default)]
+pub struct GraphCache {
+    /// graphs on?
+    on: bool,
+    /// `(layer, segment, rows)` -> captured segment
+    map: std::collections::HashMap<(u32, u8, usize), Graph>,
+}
+
+impl GraphCache {
+    /// Arm from the environment (off under the profiler: a stream sync
+    /// inside a capture is illegal, and the marks sync).
+    #[must_use]
+    pub fn from_env() -> Self {
+        let on = std::env::var_os("INKWELL_Q4_GRAPHS").is_some() && !profile::on();
+        Self {
+            on,
+            map: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Graphs active?
+    #[must_use]
+    pub fn on(&self) -> bool {
+        self.on
+    }
+}
+
+/// Run one static segment: replay its graph when one exists, capture +
+/// launch on first use, or run bare when graphs are off (or the batch is a
+/// prefill chunk, whose launch overhead the row count already amortizes).
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`active` is the prefill-vs-decode arm, one call site per segment"
+)]
+fn run_seg(
+    cache: &mut GraphCache,
+    key: (u32, u8, usize),
+    stream: &CudaStream,
+    active: bool,
+    seg: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if !cache.on || !active {
+        return seg();
+    }
+    if let Some(g) = cache.map.get(&key) {
+        return g.launch(stream);
+    }
+    let g = Graph::capture(stream, seg)?;
+    g.launch(stream)?;
+    cache.map.insert(key, g);
+    Ok(())
+}
 
 /// The scratch bundle one pass runs against.
 pub struct Ctx<'a> {
@@ -37,6 +100,9 @@ pub struct Ctx<'a> {
     pub compute: &'a CudaStream,
     /// staging stream (the pager's bank fills)
     pub h2d: &'a CudaStream,
+    /// the h2d-completion event the compute stream waits on (the `MoE` miss
+    /// copies' ordering point)
+    pub h2d_ev: &'a CudaEvent,
 }
 
 impl std::fmt::Debug for Ctx<'_> {
@@ -62,7 +128,8 @@ impl std::fmt::Debug for Ctx<'_> {
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
-    reason = "the engine pass's full context; `with_head` selects the final head"
+    clippy::too_many_lines,
+    reason = "the engine pass's full context; `with_head` selects the final head; one coherent layer sequence of segments and dynamic stops"
 )]
 pub fn run_layers(
     ctx: &mut Ctx<'_>,
@@ -77,6 +144,9 @@ pub fn run_layers(
     mut marks: Option<&mut super::state::RowMarks>,
     with_head: bool,
 ) -> Result<()> {
+    // graphs pay off at decode row counts only: a prefill chunk's launch
+    // overhead is already amortized over its rows
+    let segs_on = plan.graphs.on() && rows <= 4;
     for il in 0..ctx.w.config.n_layer {
         let l = &ctx.w.layers[il as usize];
         if plan.ple.is_some() && il == 1 {
@@ -92,40 +162,117 @@ pub fn run_layers(
                 ple_snaps,
             )?;
         }
-        // ---- attention half: one mixer for every row ----
-        hc_mix(ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
+        let rec = ctx.w.config.is_recurrent(il);
+        // ---- segment 0: attention mixer + the half's input projections ----
+        run_seg(&mut plan.graphs, (il, 0, rows), ctx.compute, segs_on, || {
+            hc_mix(ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
+            if rec {
+                deltanet_proj(ctx, l, rows)
+            } else {
+                attn_proj(ctx, l, rows)
+            }
+        })?;
         profile::mark("hc_mix", ctx.compute)?;
-        if ctx.w.config.is_recurrent(il) {
-            deltanet_half(ctx, plan, l, il, rows, pos0)?;
+        // ---- the position- and host-dependent middle: never captured ----
+        if rec {
+            let Some(st) = plan.rec[il as usize].as_ref() else {
+                return Err(Error::Invalid("plan missing the layer's state".to_owned()));
+            };
+            deltanet_conv(ctx, l, st, rows, pos0)?;
+            run_seg(&mut plan.graphs, (il, 1, rows), ctx.compute, segs_on, || {
+                deltanet_delta(ctx, st, l, rows)
+            })?;
         } else {
-            full_attn_half(ctx, plan, l, il, rows, pos0, marks.as_deref_mut())?;
+            full_attn_rows(ctx, plan, l, il, rows, pos0, marks.as_deref_mut())?;
+            let o_proj = need(&l.o_proj, "o_proj")?;
+            let attn_out = ctx.scratch.all("attn_out");
+            let xh = ctx.scratch.all("xh");
+            let t2 = ctx.scratch.all("t2");
+            let y = ctx.scratch.all("y");
+            run_seg(&mut plan.graphs, (il, 1, rows), ctx.compute, segs_on, || {
+                exl3_proj(o_proj, &attn_out, &xh, &t2, &y, rows, ctx.compute)
+            })?;
         }
         profile::mark("attn", ctx.compute)?;
-        k::hc_post(
-            &ctx.scratch.all("res"),
-            &ctx.scratch.all("y"),
-            &ctx.scratch.all("li_inj"),
-            rows,
-            k::N_EMBD,
-            k::HC_MULT,
-            0.25,
-            ctx.compute,
-        )?;
+        // ---- segment 2: block epilogue, FFN mixer, router, route ----
+        let res = ctx.scratch.all("res");
+        let y = ctx.scratch.all("y");
+        let li_inj = ctx.scratch.all("li_inj");
+        run_seg(&mut plan.graphs, (il, 2, rows), ctx.compute, segs_on, || {
+            k::hc_post(
+                &res,
+                &y,
+                &li_inj,
+                rows,
+                k::N_EMBD,
+                k::HC_MULT,
+                0.25,
+                ctx.compute,
+            )?;
+            hc_mix(ctx, &l.hc_norm[1], &l.hc_down[1], &l.hc_up[1], &l.inject[1], rows)?;
+            ffn_route(ctx, l, rows)
+        })?;
         profile::mark("hc_post", ctx.compute)?;
-        // ---- FFN half ----
-        hc_mix(ctx, &l.hc_norm[1], &l.hc_down[1], &l.hc_up[1], &l.inject[1], rows)?;
-        profile::mark("hc_mix", ctx.compute)?;
-        ffn_half(ctx, plan, pager, sources, l, il, rows)?;
-        k::hc_post(
-            &ctx.scratch.all("res"),
-            &ctx.scratch.all("y"),
-            &ctx.scratch.all("li_inj"),
+        // ---- the router's draws to the host (pager resolve) ----
+        let ids = ctx.scratch.all("moe_ids");
+        let route = moe::route_ids(
+            pager,
+            il,
+            &ids,
             rows,
-            k::N_EMBD,
-            k::HC_MULT,
-            0.25,
+            k::N_EXPERT_USE,
+            ctx.ring,
             ctx.compute,
         )?;
+        // ---- segment 3: the shared expert ----
+        run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || {
+            ffn_shared(ctx, l, rows)
+        })?;
+        profile::mark("moe_shared", ctx.compute)?;
+        // ---- the miss fills + the fused routed-expert launches ----
+        let dn = ctx.scratch.all("moe_dn");
+        let bank = plan.bank;
+        moe::experts_forward(
+            &route,
+            sources,
+            ctx.w,
+            &bank,
+            il,
+            &ctx.w.expert_geom[il as usize],
+            &ctx.scratch.all("mixed"),
+            &dn,
+            rows,
+            k::N_EXPERT_USE,
+            ctx.ring,
+            ctx.h2d,
+            ctx.compute,
+            ctx.h2d_ev,
+            ctx.scratch,
+        )?;
+        // ---- segment 4: combine + block epilogue ----
+        let wts = ctx.scratch.all("moe_w");
+        run_seg(&mut plan.graphs, (il, 4, rows), ctx.compute, segs_on, || {
+            k::moe_combine(
+                &dn,
+                &wts,
+                Some(&ctx.scratch.all("sh_y")),
+                &ctx.scratch.all("y"),
+                k::N_EMBD,
+                k::N_EXPERT_USE,
+                rows,
+                ctx.compute,
+            )?;
+            k::hc_post(
+                &ctx.scratch.all("res"),
+                &ctx.scratch.all("y"),
+                &ctx.scratch.all("li_inj"),
+                rows,
+                k::N_EMBD,
+                k::HC_MULT,
+                0.25,
+                ctx.compute,
+            )
+        })?;
         profile::mark("ffn", ctx.compute)?;
     }
     if with_head {
@@ -216,7 +363,9 @@ fn hc_mix(
 /// `had_out`.
 ///
 /// `x` is `rows * w.k` f32, `y` `rows * w.n`; `t` must hold
-/// `nky(w.k) * rows * w.n` f32 and `xh` `rows * w.k`.
+/// `nky(w.k) * rows * w.n` f32 and `xh` `rows * w.k`. Rows past the batched
+/// GEMV's 4-row arms take the tiled prefill GEMM (`t` then only needs
+/// `rows * w.n`, which every caller's plane covers).
 ///
 /// # Errors
 /// Any kernel failure surfaces as [`Error`].
@@ -234,39 +383,37 @@ pub fn exl3_proj(
         exl3::had_in(x, &w.suh, xh, w.k, stream)?;
         exl3::gemv_m1(&w.trel, xh, t, w.k, w.n, w.rate, nky, stream)?;
         exl3::had_out(t, &w.svh, y, w.n, nky, w.n, stream)?;
-    } else {
+    } else if rows <= 4 {
         exl3::had_in_b(x, &w.suh, xh, w.k, rows, stream)?;
         exl3::gemv_batched(&w.trel, xh, t, rows, w.k, w.n, w.rate, nky, stream)?;
         exl3::had_out_b(t, &w.svh, y, w.n, nky, rows * w.n, rows, stream)?;
+    } else {
+        exl3::had_in_pf(x, &w.suh, xh, rows, w.k, stream)?;
+        exl3::gemm_pf(&w.trel, xh, t, rows, w.k, w.n, w.rate, stream)?;
+        exl3::had_out_pf(t, &w.svh, y, rows, w.n, stream)?;
     }
     Ok(())
 }
 
-/// The recurrent half for all rows: projections, conv, gate, the chained
-/// multi-row delta step, the gated norm and the output projection.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one recurrent half in the order the kernels must launch"
-)]
-fn deltanet_half(
+/// The recurrent half's input projections and gate (static segment tail):
+/// `qkv`/`z` EXL3 projections, the `beta`/`alpha` f16 GEMV, and the gate
+/// kernel that folds `dt_bias` and `A_log` in.
+///
+/// Writes `qkv`, `z`, and `bg` (beta at `bg[r][0..32]`, gate at
+/// `bg[r][32..64]`).
+///
+/// # Errors
+/// Any kernel failure surfaces as [`Error`].
+fn deltanet_proj(
     ctx: &mut Ctx<'_>,
-    plan: &mut super::Plan,
     l: &super::weights::LayerW,
-    il: u32,
     rows: usize,
-    pos0: usize,
 ) -> Result<()> {
     let in_qkv = need(&l.in_qkv, "in_proj_qkv")?;
     let in_z = need(&l.in_z, "in_proj_z")?;
     let in_ab = need(&l.in_ab, "in_proj_a/b")?;
     let dt = need(&l.dt_bias, "dt_bias")?;
     let av = need(&l.a_vec, "A_log")?;
-    let conv_w = need(&l.conv_w, "conv1d")?;
-    let ssm_norm = need(&l.ssm_norm, "norm")?;
-    let out_proj = need(&l.out_proj, "out_proj")?;
-    let Some(st) = plan.rec[il as usize].as_ref() else {
-        return Err(Error::Invalid("plan missing the layer's state".to_owned()));
-    };
 
     let mixed = ctx.scratch.all("mixed");
     let qkv = ctx.scratch.all("qkv");
@@ -274,12 +421,8 @@ fn deltanet_half(
     let xh = ctx.scratch.all("xh");
     let t_wide = ctx.scratch.all("t_wide");
     let t_z = ctx.scratch.all("t_z");
-    let t2 = ctx.scratch.all("t2");
     let ba = ctx.scratch.all("ba");
     let bg = ctx.scratch.all("bg");
-    let conv_out = ctx.scratch.all("conv_out");
-    let dn_norm = ctx.scratch.all("dn_norm");
-    let y = ctx.scratch.all("y");
 
     exl3_proj(in_qkv, &mixed, &xh, &t_wide, &qkv, rows, ctx.compute)?;
     exl3_proj(in_z, &mixed, &xh, &t_z, &z, rows, ctx.compute)?;
@@ -306,14 +449,32 @@ fn deltanet_half(
         2 * k::SSM_N_V_HEAD,
         2 * k::SSM_N_V_HEAD,
         ctx.compute,
-    )?;
-    // conv over q|k|v, one launch per row: row `r >= 1` snapshots the ring
-    // first (the rollback target after `a` accepted rows is the ring before
-    // row `a + 1`), and the single-row launches advance the ring in row
-    // order exactly as the batched kernel would.
+    )
+}
+
+/// The conv pass over `q|k|v`, one launch per row (positions change every
+/// pass, so this stays outside the graphs): row `r >= 1` snapshots the ring
+/// first (the rollback target after `a` accepted rows is the ring before
+/// row `a + 1`), and the single-row launches advance the ring in row order
+/// exactly as the batched kernel would.
+///
+/// # Errors
+/// Any kernel failure surfaces as [`Error`].
+fn deltanet_conv(
+    ctx: &mut Ctx<'_>,
+    l: &super::weights::LayerW,
+    st: &super::state::RecState,
+    rows: usize,
+    pos0: usize,
+) -> Result<()> {
+    let conv_w = need(&l.conv_w, "conv1d")?;
+    let qkv = ctx.scratch.all("qkv");
+    let conv_out = ctx.scratch.all("conv_out");
     let conv_f = (k::SSM_CONV_K - 1) * k::SSM_CONV_CHANNELS;
     for r in 0..rows {
-        if r > 0 {
+        // snapshot only the verify batch's rows: `snaps` holds MAX_ROWS - 1
+        // rollback points and nothing rolls a prefill chunk back
+        if r > 0 && r - 1 < st.snaps.len() {
             k::conv_copy(&st.snaps[r - 1], &st.conv, conv_f, ctx.compute)?;
         }
         k::conv1d_ring(
@@ -327,7 +488,32 @@ fn deltanet_half(
             ctx.compute,
         )?;
     }
+    Ok(())
+}
+
+/// The recurrent half's delta step, gated norm and output projection
+/// (static segment): the chained multi-row step (4-row groups with an
+/// ascending fold past four rows, every row committing), then `out_proj`.
+///
+/// # Errors
+/// Any kernel failure surfaces as [`Error`].
+fn deltanet_delta(
+    ctx: &mut Ctx<'_>,
+    st: &super::state::RecState,
+    l: &super::weights::LayerW,
+    rows: usize,
+) -> Result<()> {
+    let ssm_norm = need(&l.ssm_norm, "norm")?;
+    let out_proj = need(&l.out_proj, "out_proj")?;
+
+    let bg = ctx.scratch.all("bg");
+    let conv_out = ctx.scratch.all("conv_out");
+    let dn_norm = ctx.scratch.all("dn_norm");
     let dn_out = ctx.scratch.all("dn_out");
+    let xh = ctx.scratch.all("xh");
+    let t2 = ctx.scratch.all("t2");
+    let y = ctx.scratch.all("y");
+
     let qk = k::SSM_N_K_HEAD * k::SSM_D_STATE;
     let co = |r: usize| conv_out.range(r * k::SSM_CONV_CHANNELS * 4, k::SSM_CONV_CHANNELS * 4);
     let qs: Vec<DeviceSlice> = (0..rows).map(|r| co(r).range(0, qk * 4)).collect();
@@ -351,18 +537,61 @@ fn deltanet_half(
         beta: &bs,
         out: &outs,
     };
-    // the chained delta step: row 0 commits, rows 1.. withhold per slot
-    k::deltanet_step_multi(
-        &st.state,
-        &rows_abi,
-        &st.pending,
-        k::DELTANET_PENDING,
-        k::SSM_N_K_HEAD,
-        k::SSM_N_V_HEAD,
-        ctx.w.config.rms_eps,
-        ctx.compute,
-    )?;
+    // The chained delta step caps at 4 rows: within a group, row 0 commits
+    // and rows 1.. withhold into the pending slots, which the caller folds
+    // (the verify's rollback semantics). A wider batch — prefill — runs
+    // 4-row groups and folds each group's withheld updates right after it,
+    // in ascending order, so every row commits exactly as a serial pass
+    // would.
+    if rows <= 4 {
+        k::deltanet_step_multi(
+            &st.state,
+            &rows_abi,
+            &st.pending,
+            k::DELTANET_PENDING,
+            k::SSM_N_K_HEAD,
+            k::SSM_N_V_HEAD,
+            ctx.w.config.rms_eps,
+            ctx.compute,
+        )?;
+    } else {
+        for g in 0..rows.div_ceil(4) {
+            let at = g * 4;
+            let m = (rows - at).min(4);
+            let group = k::DeltaRows {
+                q: &qs[at..at + m],
+                k: &ks[at..at + m],
+                v: &vs[at..at + m],
+                gate: &gs[at..at + m],
+                beta: &bs[at..at + m],
+                out: &outs[at..at + m],
+            };
+            k::deltanet_step_multi(
+                &st.state,
+                &group,
+                &st.pending,
+                k::DELTANET_PENDING,
+                k::SSM_N_K_HEAD,
+                k::SSM_N_V_HEAD,
+                ctx.w.config.rms_eps,
+                ctx.compute,
+            )?;
+            for slot in 0..m - 1 {
+                k::deltanet_fold(
+                    &st.state,
+                    &st.pending.range(
+                        slot * k::DELTANET_PENDING * 4,
+                        k::DELTANET_PENDING * 4,
+                    ),
+                    k::SSM_N_K_HEAD,
+                    k::SSM_N_V_HEAD,
+                    ctx.compute,
+                )?;
+            }
+        }
+    }
     // gated norm of the delta-rule output against the z gate, then out_proj
+    let z = ctx.scratch.all("z");
     k::gated_rmsnorm(
         &dn_out,
         &z,
@@ -377,49 +606,19 @@ fn deltanet_half(
         [SDI, SDI, SDI],
         ctx.compute,
     )?;
-    exl3_proj(out_proj, &dn_norm, &xh, &t2, &y, rows, ctx.compute)?;
-    Ok(())
+    exl3_proj(out_proj, &dn_norm, &xh, &t2, &y, rows, ctx.compute)
 }
 
-/// The full-attention half for all rows: batched projections, then per-row
-/// prep, KV append, indexer bookkeeping, selection and attend; one batched
-/// output projection.
+/// The full-attention half's input projections (static segment tail):
+/// `q`/`k`/`v` and the indexer's `qk` projection.
 ///
-/// The indexer's pooled keys are quantized on the host (the `Q8_0` block math
-/// is host-exact by construction, and the device scores read that store), so
-/// this half is the one place a pass stops for the compute stream.
-#[expect(
-    clippy::too_many_lines,
-    clippy::similar_names,
-    reason = "one per-row attention pipeline; `idx_qn`/`idx_kn` are the checkpoint's norm names"
-)]
-fn full_attn_half(
-    ctx: &mut Ctx<'_>,
-    plan: &mut super::Plan,
-    l: &super::weights::LayerW,
-    il: u32,
-    rows: usize,
-    pos0: usize,
-    mut marks: Option<&mut super::state::RowMarks>,
-) -> Result<()> {
+/// # Errors
+/// Any kernel failure surfaces as [`Error`].
+fn attn_proj(ctx: &mut Ctx<'_>, l: &super::weights::LayerW, rows: usize) -> Result<()> {
     let q_proj = need(&l.q_proj, "q_proj")?;
     let k_proj = need(&l.k_proj, "k_proj")?;
     let v_proj = need(&l.v_proj, "v_proj")?;
-    let o_proj = need(&l.o_proj, "o_proj")?;
     let idx_qk = need(&l.idx_qk, "index_qk_proj")?;
-    let q_norm = need(&l.q_norm, "q_norm")?;
-    let k_norm = need(&l.k_norm, "k_norm")?;
-    let idx_qn = l
-        .idx_qn_host
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("attention layer without indexer q norm".to_owned()))?;
-    let idx_kn = l
-        .idx_kn_host
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("attention layer without indexer k norm".to_owned()))?;
-    let Some(_st) = plan.attn[il as usize].as_ref() else {
-        return Err(Error::Invalid("plan missing the layer's attention".to_owned()));
-    };
 
     let mixed = ctx.scratch.all("mixed");
     let qfull = ctx.scratch.all("qfull");
@@ -430,16 +629,52 @@ fn full_attn_half(
     let t_wide = ctx.scratch.all("t_wide");
     let t1 = ctx.scratch.all("t1");
     let t_idx = ctx.scratch.all("t_idx");
-    let q = ctx.scratch.all("q");
-    let gsig = ctx.scratch.all("gsig");
-    let attn_out = ctx.scratch.all("attn_out");
-    let t2 = ctx.scratch.all("t2");
-    let y = ctx.scratch.all("y");
 
     exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, rows, ctx.compute)?;
     exl3_proj(k_proj, &mixed, &xh, &t1, &kk, rows, ctx.compute)?;
     exl3_proj(v_proj, &mixed, &xh, &t1, &vv, rows, ctx.compute)?;
-    exl3_proj(idx_qk, &mixed, &xh, &t_idx, &idx, rows, ctx.compute)?;
+    exl3_proj(idx_qk, &mixed, &xh, &t_idx, &idx, rows, ctx.compute)
+}
+
+/// The full-attention half's per-row pipeline: the indexer D2H, then per-row
+/// prep, KV append, indexer bookkeeping, selection and attend. The output
+/// projection runs in the caller's next static segment.
+///
+/// The indexer's pooled keys are quantized on the host (the `Q8_0` block math
+/// is host-exact by construction, and the device scores read that store), so
+/// this half is the one place a pass stops for the compute stream.
+#[expect(
+    clippy::too_many_lines,
+    clippy::similar_names,
+    reason = "one per-row attention pipeline; `idx_qn`/`idx_kn` are the checkpoint's norm names"
+)]
+fn full_attn_rows(
+    ctx: &mut Ctx<'_>,
+    plan: &mut super::Plan,
+    l: &super::weights::LayerW,
+    il: u32,
+    rows: usize,
+    pos0: usize,
+    mut marks: Option<&mut super::state::RowMarks>,
+) -> Result<()> {
+    let q_norm = need(&l.q_norm, "q_norm")?;
+    let k_norm = need(&l.k_norm, "k_norm")?;
+    let idx_qn = l
+        .idx_qn_host
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("attention layer without indexer q norm".to_owned()))?;
+    let idx_kn = l
+        .idx_kn_host
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("attention layer without indexer k norm".to_owned()))?;
+
+    let qfull = ctx.scratch.all("qfull");
+    let kk = ctx.scratch.all("kk");
+    let vv = ctx.scratch.all("vv");
+    let idx = ctx.scratch.all("idx");
+    let q = ctx.scratch.all("q");
+    let gsig = ctx.scratch.all("gsig");
+    let attn_out = ctx.scratch.all("attn_out");
 
     // The indexer outputs come back to the host once per pass: the pooled
     // keys and their Q8_0 quantization are host-exact by construction.
@@ -553,7 +788,6 @@ fn full_attn_half(
             ctx.compute,
         )?;
     }
-    exl3_proj(o_proj, &attn_out, &xh, &t2, &y, rows, ctx.compute)?;
     Ok(())
 }
 
@@ -625,17 +859,12 @@ fn select_cells(
     Ok((sel, n_ids))
 }
 
-/// The FFN half for all rows: router, routed experts through the pager
-/// banks, shared expert, one combine per row.
-fn ffn_half(
-    ctx: &mut Ctx<'_>,
-    plan: &mut super::Plan,
-    pager: &mut Pager,
-    sources: &ExpertSources,
-    l: &super::weights::LayerW,
-    il: u32,
-    rows: usize,
-) -> Result<()> {
+/// The FFN half's router (static segment tail): the router GEMV and the
+/// top-k route into `moe_ids`/`moe_w`.
+///
+/// # Errors
+/// Any kernel failure surfaces as [`Error`].
+fn ffn_route(ctx: &mut Ctx<'_>, l: &super::weights::LayerW, rows: usize) -> Result<()> {
     let mixed = ctx.scratch.all("mixed");
     let router = ctx.scratch.all("router");
     let ids = ctx.scratch.all("moe_ids");
@@ -661,11 +890,17 @@ fn ffn_half(
         k::RouterGate::Softmax,
         None,
         ctx.compute,
-    )?;
-    profile::mark("moe_route", ctx.compute)?;
-    // shared expert: two batched gate/up projections into contiguous
-    // blocks (one launch each over all rows), one split swiglu, one
-    // batched down chain
+    )
+}
+
+/// The shared expert chain (static segment): two batched gate/up
+/// projections into contiguous blocks, one split swiglu, one batched down
+/// chain, then the sigmoid shared gate and its multiply.
+///
+/// # Errors
+/// Any kernel failure surfaces as [`Error`].
+fn ffn_shared(ctx: &mut Ctx<'_>, l: &super::weights::LayerW, rows: usize) -> Result<()> {
+    let mixed = ctx.scratch.all("mixed");
     let sh_gu = ctx.scratch.all("sh_gu");
     let sh_act = ctx.scratch.all("sh_act");
     let sh_y = ctx.scratch.all("sh_y");
@@ -698,43 +933,7 @@ fn ffn_half(
         ctx.ring,
         ctx.compute,
     )?;
-    super::glue::gate_mul_f32(&sg, &sh_y, &sh_y, rows, k::N_EMBD, ctx.ring, ctx.compute)?;
-    profile::mark("moe_shared", ctx.compute)?;
-    // routed experts through the bank
-    let dn = ctx.scratch.all("moe_dn");
-    let bank = plan.bank;
-    moe::experts_forward(
-        pager,
-        sources,
-        ctx.w,
-        &bank,
-        il,
-        &ctx.w.expert_geom[il as usize],
-        &ids,
-        &wts,
-        &mixed,
-        &dn,
-        rows,
-        k::N_EXPERT_USE,
-        ctx.ring,
-        ctx.h2d,
-        ctx.compute,
-        ctx.scratch,
-    )?;
-    // combine: routed weighted sum + the gated shared expert, all rows in
-    // one launch
-    let y = ctx.scratch.all("y");
-    k::moe_combine(
-        &dn,
-        &wts,
-        Some(&sh_y),
-        &y,
-        k::N_EMBD,
-        k::N_EXPERT_USE,
-        rows,
-        ctx.compute,
-    )?;
-    Ok(())
+    super::glue::gate_mul_f32(&sg, &sh_y, &sh_y, rows, k::N_EMBD, ctx.ring, ctx.compute)
 }
 
 /// The head: mixer, `lm_head` chain, argmax per row.

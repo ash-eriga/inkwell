@@ -388,6 +388,16 @@ fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
         None,
         s,
     )?;
+    // resolve early: the staging below overlaps the shared expert's compute
+    let route = super::moe::route_ids(
+        &mut e.mtp_pager,
+        0,
+        &ids,
+        1,
+        k::N_EXPERT_USE,
+        &mut e.ring,
+        s,
+    )?;
     // shared expert
     let sh_gu = e.scratch.row("sh_gu", 0);
     let sh_act = e.scratch.row("sh_act", 0);
@@ -415,14 +425,12 @@ fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
     // routed experts through the drafter's own bank
     let dn = e.scratch.all("moe_dn");
     super::moe::experts_forward(
-        &mut e.mtp_pager,
+        &route,
         &e.mtp_sources,
         &e.w,
         &e.plan.mtp_bank,
         0,
         &e.w.mtp_expert_geom,
-        &ids,
-        &wts,
         &mixed,
         &dn,
         1,
@@ -430,6 +438,7 @@ fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
         &mut e.ring,
         &e.gpu.streams.h2d,
         s,
+        &e.h2d_ev,
         &e.scratch,
     )?;
     let y = e.scratch.row("y", 0);
@@ -520,7 +529,8 @@ fn head_one(e: &mut Engine) -> Result<u32> {
     }
     let argmax_val = e.scratch.row("argmax_val", 0);
     super::glue::argmax_rows(&logits_dv, &argmax_p, &argmax_val, dv, 1, &mut e.ring, s)?;
-    e.ring.reset();
+    // (no ring rewind here: a pending MoE fill copy may still be in flight;
+    // the copy_to_host sync below is the safe drain point)
     let v = e.copy_to_host(&argmax_p, 4)?;
     let bits = v[0].to_bits();
     Ok(u32::from_le_bytes(bits.to_le_bytes()))

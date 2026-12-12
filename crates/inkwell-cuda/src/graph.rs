@@ -16,10 +16,13 @@ pub struct Graph {
 impl Graph {
     /// Capture a closure's stream work into a graph and instantiate it.
     ///
-    /// The closure runs immediately (its side effects on device memory are
-    /// real); capture records the launches instead of executing them. Only
-    /// work enqueued on `stream` (and streams that join it via events) is
-    /// captured.
+    /// The closure's launches are RECORDED, not executed: stream capture
+    /// enqueues nothing. The caller must launch the returned graph to run
+    /// the work (the cache helper captures and immediately launches, so the
+    /// first use executes exactly once).
+    ///
+    /// Only work enqueued on `stream` (and streams that join it via events)
+    /// is captured.
     ///
     /// # Errors
     /// [`inkwell_core::Error::Cuda`] on capture or instantiate failure.
