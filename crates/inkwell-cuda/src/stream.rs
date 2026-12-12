@@ -152,6 +152,14 @@ impl CudaEvent {
         sys::event_sync(self.raw)
     }
 
+    /// Non-blocking poll: `Ok(true)` once the event has completed.
+    ///
+    /// # Errors
+    /// [`crate::Error::Cuda`] on a failed query.
+    pub fn query(&self) -> Result<bool> {
+        sys::event_query(self.raw)
+    }
+
     /// Make a stream wait on this event.
     pub fn wait(&self, stream: &CudaStream) -> Result<()> {
         sys::stream_wait_event(stream.raw(), self.raw)

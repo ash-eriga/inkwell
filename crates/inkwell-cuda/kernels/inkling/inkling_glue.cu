@@ -671,6 +671,57 @@ __global__ void __launch_bounds__(256) ink_gate_router_fused(
     ink_router_par_128_body(s_log, bias, out, k, wscale, wfloor);
 }
 
+// Pack builder for the loop controllers: pack[row] = rmsnorm(row) for the
+// 2*npairs pointered rows (x_j then m_j per pair), one 256-thread block per
+// output row. Same rsqrtf form as the shared rmsnorm kernel.
+struct InkRms2CatRows {
+    const float* p[8];
+};
+
+__global__ void ink_rms2cat(InkRms2CatRows rows,
+                            float* __restrict__ pack, int n) {
+    __shared__ float sh[8];
+    const int row = blockIdx.x;
+    const float* xr = rows.p[row];
+    float* yr = pack + static_cast<size_t>(row) * n;
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) acc += xr[i] * xr[i];
+    for (int off = 16; off; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.f;
+        for (int j = 0; j < blockDim.x / 32; ++j) total += sh[j];
+        sh[0] = rsqrtf(total / static_cast<float>(n) + 1e-6f);
+    }
+    __syncthreads();
+    const float inv = sh[0];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) yr[i] = xr[i] * inv;
+}
+
+// Post-projection 4-tap short-conv step for the attn-post / ffn-post regions:
+// per channel shift the device state triplets, convolve, scale, add the
+// optional residual (res == out is supported: elementwise, read before
+// write). One block per 256 channels.
+__global__ void ink_conv_post(const float* __restrict__ x_in,
+                              float* __restrict__ state, const float* __restrict__ w,
+                              const float* __restrict__ res, float scale,
+                              float* __restrict__ out, int n) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    float* st = state + 3 * static_cast<size_t>(c);
+    const float x0 = st[0], x1 = st[1], x2 = st[2];
+    const float x3 = x_in[c];
+    st[0] = x1;
+    st[1] = x2;
+    st[2] = x3;
+    const float acc = w[4 * c] * x0 + w[4 * c + 1] * x1 + w[4 * c + 2] * x2
+                    + w[4 * c + 3] * x3;
+    float v = (x3 + acc) * scale;
+    if (res) v = __fadd_rn(v, res[c]);
+    out[c] = v;
+}
+
 }  // namespace
 
 extern "C" {
@@ -770,6 +821,22 @@ void inkwell_gate_router_fused(const void* w, const float* x, const void* bias,
             (const unsigned short*)w, x, (const float*)bias, (float*)out,
             ncols2, k, wscale, wfloor);
     }
+}
+
+void inkwell_rms2cat(const float* const* rows, float* pack, int npairs2,
+                     int n, void* stream) {
+    InkRms2CatRows p;
+    for (int i = 0; i < 8; ++i) p.p[i] = nullptr;
+    for (int i = 0; i < npairs2 && i < 8; ++i) p.p[i] = rows[i];
+    ink_rms2cat<<<dim3(static_cast<unsigned>(npairs2)), 256, 0,
+                  (cudaStream_t)stream>>>(p, pack, n);
+}
+
+void inkwell_conv_post(const float* x_in, float* state, const float* w,
+                       const float* res, float scale, float* out, int n,
+                       void* stream) {
+    ink_conv_post<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
+        x_in, state, w, res, scale, out, n);
 }
 
 }  // extern "C"

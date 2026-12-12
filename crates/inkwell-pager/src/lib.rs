@@ -71,6 +71,9 @@ pub struct Pager {
     /// flattened `slot_map[layer * n_expert + expert]` -> slot or NONE,
     /// one contiguous allocation so a lookup is a single indexed load
     slot_map: Vec<u32>,
+    /// (layer, expert) pairs whose slot was taken by a later eviction or
+    /// prefetch; the pool resets their dispatch-table entries on drain
+    evictions: Vec<(u32, u32)>,
     /// resident slots per class
     class_len: [u32; N_CLASS],
     /// resident slots per `(class, layer)`, indexed `class * n_layers + layer`
@@ -139,6 +142,7 @@ impl Pager {
             n_expert: layout.n_expert as u32,
             layout,
             fills: Vec::new(),
+            evictions: Vec::new(),
             pending_fill: vec![NONE; n_slots],
             hits: 0,
             misses: 0,
@@ -273,6 +277,7 @@ impl Pager {
         let old_layer = self.slots[slot as usize].layer;
         let old_expert = self.slots[slot as usize].expert;
         if old_layer != NONE {
+            self.evictions.push((old_layer, old_expert));
             self.slot_map[old_layer as usize * n_e + old_expert as usize] = NONE;
             let c = class_of(self.slots[slot as usize].uses);
             self.unlink(slot, c);
@@ -388,6 +393,13 @@ impl Pager {
     #[must_use]
     pub fn fills_len(&self) -> usize {
         self.fills.len()
+    }
+
+    /// Drains the eviction log: `(layer, expert)` pairs that lost their
+    /// slot since the last drain. Their dispatch-table entries must be
+    /// reset to a stable address (the pinned host blob).
+    pub fn take_evictions(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.evictions)
     }
 
     /// Consume the fill plan: one `(layer, expert, slot)` entry per pending

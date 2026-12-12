@@ -61,6 +61,7 @@ unsafe extern "C" {
     fn cudaMalloc(ptr: *mut *mut c_void, size: usize) -> c_int;
     fn cudaFree(ptr: *mut c_void) -> c_int;
     fn cudaMallocHost(ptr: *mut *mut c_void, size: usize) -> c_int;
+    fn cudaEventQuery(event: cudaEvent_t) -> c_int;
     fn cudaFreeHost(ptr: *mut c_void) -> c_int;
     fn cudaStreamCreateWithPriority(stream: *mut cudaStream_t, flags: u32, priority: c_int) -> c_int;
     fn cudaStreamDestroy(stream: cudaStream_t) -> c_int;
@@ -263,6 +264,25 @@ pub fn malloc_host(size: usize) -> Result<*mut c_void> {
     let mut ptr = std::ptr::null_mut();
     check(unsafe { cudaMallocHost(&mut ptr, size) }, "cudaMallocHost")?;
     Ok(ptr)
+}
+
+/// Non-blocking event poll: `Ok(true)` when the event has completed,
+/// `Ok(false)` while it is still pending.
+///
+/// # Errors
+/// [`Error::Cuda`] for anything other than success or not-ready.
+pub fn event_query(event: cudaEvent_t) -> Result<bool> {
+    // SAFETY: valid event handle.
+    let rc = unsafe { cudaEventQuery(event) };
+    match rc {
+        0 => Ok(true),
+        600 => Ok(false), // cudaErrorNotReady
+        _ => Err(Error::Cuda {
+            code: rc,
+            context: "cudaEventQuery",
+            message: String::new(),
+        }),
+    }
 }
 
 /// Free pinned host memory.

@@ -45,20 +45,20 @@ __device__ __forceinline__ void had128_warp(float* __restrict__ v, int ebase) {
     }
 }
 
-// xh[row] = H128 * (suh_row .* x_row) / sqrt(128). Row r covers expert
-// e = r/np, projection p = r%np: x_row = x + e*xstride + p*xpoff, suh =
-// base[e] + (p ? off_hi : off_lo). One warp per 128-block, grid.y = n_rows.
-__global__ void moe_had_in_kernel(const float* __restrict__ x, const uint64_t* __restrict__ base,
-                                  long long xstride, long long xpoff, long long off_lo,
-                                  long long off_hi, float* __restrict__ xh, int k, int np) {
+// xh[row] = H128 * (suh_row .* x_row) / sqrt(128), where suh_rows[row] points
+// at the row's fp16 in-Hadamard scales and x_row = x + row*xrstride (xrstride
+// 0 when every row shares one input vector, row*128-element slices otherwise).
+// One warp per 128-block, grid.y = n_rows.
+__global__ void moe_had_in_kernel(const float* __restrict__ x, long long xrstride,
+                                  const uint64_t* __restrict__ suh_rows,
+                                  float* __restrict__ xh, int k) {
     const int seg = blockIdx.x * (blockDim.x >> 5) + static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = blockIdx.y;
-    const int e = row / np, p = row % np;
     const int bse = seg * 128;
     if (bse >= k) return;
-    const auto* suh = reinterpret_cast<const uint16_t*>(base[e] + (p ? off_hi : off_lo));
-    const float* xr = x + static_cast<size_t>(e) * xstride + static_cast<size_t>(p) * xpoff;
+    const auto* suh = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(suh_rows[row]));
+    const float* xr = x + static_cast<size_t>(row) * xrstride;
     const int e0 = bse + lane * 4;
     float v[4];
 #pragma unroll
@@ -74,16 +74,16 @@ __global__ void moe_had_in_kernel(const float* __restrict__ x, const uint64_t* _
     }
 }
 
-// y[row] = svh_row .* (H128 * (sum_z t[z][row])) / sqrt(128); t partials are
-// [(nky*n_rows)][n] (z-major, row within z), y_row = y + e*ystride + p*ypoff.
-__global__ void moe_had_out_kernel(const float* __restrict__ t, const uint64_t* __restrict__ base,
-                                   long long ystride, long long ypoff, long long off_lo,
-                                   long long off_hi, float* __restrict__ y, int n, int nky,
-                                   int n_rows, int np) {
+// y_row = svh_rows[row] .* (H128 * (sum_z t[z][row])) / sqrt(128), with
+// y_row = y + row*yrstride; t partials are [(nky*n_rows)][n] (z-major, row
+// within z).
+__global__ void moe_had_out_kernel(const float* __restrict__ t,
+                                   const uint64_t* __restrict__ svh_rows,
+                                   float* __restrict__ y, long long yrstride, int n, int nky,
+                                   int n_rows) {
     const int seg = blockIdx.x * (blockDim.x >> 5) + static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int row = blockIdx.y;
-    const int e = row / np, p = row % np;
     const int bse = seg * 128;
     if (bse >= n) return;
     const int e0 = bse + lane * 4;
@@ -99,7 +99,7 @@ __global__ void moe_had_out_kernel(const float* __restrict__ t, const uint64_t* 
         v[i] = a;
     }
     had128_warp(v, lane * 4);
-    const auto* svh = reinterpret_cast<const uint16_t*>(base[e] + (p ? off_hi : off_lo));
+    const auto* svh = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(svh_rows[row]));
     const uint2 sv = *reinterpret_cast<const uint2*>(svh + e0);
     const float hs[4] = {
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu))),
@@ -107,7 +107,7 @@ __global__ void moe_had_out_kernel(const float* __restrict__ t, const uint64_t* 
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu))),
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16))),
     };
-    float* yr = y + static_cast<size_t>(e) * ystride + static_cast<size_t>(p) * ypoff;
+    float* yr = y + static_cast<size_t>(row) * yrstride;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int ei = e0 + i;
@@ -119,13 +119,14 @@ __global__ void moe_had_out_kernel(const float* __restrict__ t, const uint64_t* 
 
 // Multi-expert copy of `gemv_batch<1, PAIRED>`: identical math and FFMA
 // order, plus an expert/projection row dimension (blockIdx.z). t partials
-// are [(nky*n_rows)][n].
-template <int NP, bool PAIRED>
-__global__ void __launch_bounds__(256) moe_gemv_kernel(const uint64_t* __restrict__ base,
-                                                       long long off_lo, long long off_hi,
+// are [(nky*n_rows)][n]. `trel_rows[row]` points at the row's trellis words;
+// `rates` holds one (ka, halfk) byte pair per row (UD checkpoints mix rates
+// across experts and projections).
+template <bool PAIRED>
+__global__ void __launch_bounds__(256) moe_gemv_kernel(const uint64_t* __restrict__ trel_rows,
                                                        const float* __restrict__ xh,
                                                        float* __restrict__ t, int tk, int tn,
-                                                       int ka, int halfk) {
+                                                       const unsigned char* __restrict__ rates) {
     constexpr int TB = 8, WM = 48, DEPTH = 2;
     constexpr int XSTRIDE = TB * 16;
     using SL = exl3::Slots<TB, WM>;
@@ -136,14 +137,14 @@ __global__ void __launch_bounds__(256) moe_gemv_kernel(const uint64_t* __restric
     const int g = tid >> 6, c = (tid & 63) >> 2, m = tid & 3;
     const int tile = blockIdx.x * 4 + g;
     const bool live = tile < tn;
-    const int w = exl3::words_of(ka, halfk);
     const int tkc = (tk + gridDim.y - 1) / gridDim.y;
     const int tk_lo = blockIdx.y * tkc, tk_hi = min(tk_lo + tkc, tk);
     const int row = blockIdx.z;
-    const int e = row / NP, p = row % NP;
-    const auto* trel = reinterpret_cast<const uint32_t*>(base[e] + (p ? off_hi : off_lo));
+    const int kk = rates[row * 2] * 2 + rates[row * 2 + 1];
+    const int w = exl3::words_of(kk >> 1, kk & 1);
+    const auto* trel = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(trel_rows[row]));
     const float* xrow = xh + static_cast<size_t>(row) * tk * 16;
-    const exl3::WinGeo geo = exl3::win_geo(c, m, ka, halfk);
+    const exl3::WinGeo geo = exl3::win_geo(c, m, kk >> 1, kk & 1);
     float kinv, koff;
     exl3::affine_consts(kinv, koff);
     SL sl;
@@ -214,23 +215,23 @@ __global__ void __launch_bounds__(256) moe_gemv_kernel(const uint64_t* __restric
 // Multi-expert copy of `sgemv::gemv_s<1>` (stream-decode core): same affine
 // epilogue per z slice, plus an expert/projection row dimension. t partials
 // are [(nky*n_rows)][n]. Grid (ceil(tn/8), nky, n_rows); one warp per tile
-// column, x planes staged in dynamic smem.
+// column, x planes staged in dynamic smem. `rates` holds one (ka, halfk)
+// byte pair per row.
 __global__ void __launch_bounds__(256) moe_gemv_s_kernel(
-    const uint64_t* __restrict__ base, long long off_lo, long long off_hi,
-    const float* __restrict__ xh, float* __restrict__ t, int tk, int tn, int ka,
-    int halfk, int np) {
+    const uint64_t* __restrict__ trel_rows,
+    const float* __restrict__ xh, float* __restrict__ t, int tk, int tn,
+    const unsigned char* __restrict__ rates) {
     extern __shared__ __align__(16) float xs[];
     __shared__ float red[8];
     const int n = tn * 16;
     const int tkc = (tk + gridDim.y - 1) / gridDim.y;
     const int tk_lo = blockIdx.y * tkc;
     const int tk_hi = min(tk_lo + tkc, tk);
-    const int kk = ka * 2 + halfk;
+    const int row = blockIdx.z;
+    const int kk = rates[row * 2] * 2 + rates[row * 2 + 1];
     const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
     const int span = e_hi - e_lo;
-    const int row = blockIdx.z;
-    const int e = row / np, p = row % np;
-    const auto* trel = reinterpret_cast<const uint32_t*>(base[e] + (p ? off_hi : off_lo));
+    const auto* trel = reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(trel_rows[row]));
     const float* xrow = xh + static_cast<size_t>(row) * tk * 16;
     float sx = 0.f;
     for (int ei = e_lo + static_cast<int>(threadIdx.x); ei < e_hi; ei += 256) {
@@ -278,59 +279,89 @@ __global__ void __launch_bounds__(256) moe_gemv_s_kernel(
 
 }  // namespace
 
-extern "C" void inkwell_inkling_moe_had_in(const void* x, const void* base, long long xstride,
-                                           long long xpoff, long long off_lo, long long off_hi,
-                                           void* xh, int k, int n_rows, int np, void* stream) {
+// Resident-dispatch gather: build the fused kernels' per-row base pointer
+// and rate tables on device from the router's top-8 ids, so no id ever
+// reaches the host. `rtab`/`ttab` are the per-layer tables (8 experts x
+// 9 offsets / 8 rate bytes); `rows` is the 72-entry u64 table the gemv
+// launch ABI expects, `rates` the 48-byte side table.
+__global__ void ink_moe_gather(const int* __restrict__ ids,
+                               const unsigned long long* __restrict__ rtab,
+                               unsigned long long* rows,
+                               const unsigned char* __restrict__ ttab,
+                               unsigned char* rates) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i >= 8) return;
+    const int e = ids[i];
+    const unsigned long long* t = rtab + static_cast<size_t>(e) * 9;
+    rows[2 * i] = t[0];
+    rows[2 * i + 1] = t[3];
+    rows[16 + 2 * i] = t[1];
+    rows[16 + 2 * i + 1] = t[4];
+    rows[32 + 2 * i] = t[2];
+    rows[32 + 2 * i + 1] = t[5];
+    rows[48 + i] = t[6];
+    rows[56 + i] = t[7];
+    rows[64 + i] = t[8];
+    const unsigned char* r = ttab + static_cast<size_t>(e) * 8;
+    rates[4 * i] = r[0];
+    rates[4 * i + 1] = r[1];
+    rates[4 * i + 2] = r[2];
+    rates[4 * i + 3] = r[3];
+    rates[32 + 2 * i] = r[4];
+    rates[32 + 2 * i + 1] = r[5];
+}
+
+extern "C" void inkwell_moe_gather(const void* ids, const void* rtab, void* rows,
+                                   const void* ttab, void* rates, void* stream) {
+    ink_moe_gather<<<1, 8, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int*>(ids), static_cast<const unsigned long long*>(rtab),
+        static_cast<unsigned long long*>(rows), static_cast<const unsigned char*>(ttab),
+        static_cast<unsigned char*>(rates));
+}
+
+extern "C" void inkwell_inkling_moe_had_in(const void* x, long long xrstride,
+                                           const void* suh_rows, void* xh, int k, int n_rows,
+                                           void* stream) {
     const dim3 grid(static_cast<unsigned>((k + 511) / 512), static_cast<unsigned>(n_rows));
     moe_had_in_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const float*>(x), static_cast<const uint64_t*>(base), xstride, xpoff,
-        off_lo, off_hi, static_cast<float*>(xh), k, np);
+        static_cast<const float*>(x), xrstride, static_cast<const uint64_t*>(suh_rows),
+        static_cast<float*>(xh), k);
 }
 
-extern "C" void inkwell_inkling_moe_had_out(const void* t, const void* base, long long ystride,
-                                            long long ypoff, long long off_lo, long long off_hi,
-                                            void* y, int n, int nky, int n_rows, int np,
-                                            void* stream) {
+extern "C" void inkwell_inkling_moe_had_out(const void* t, const void* svh_rows,
+                                            void* y, long long yrstride, int n, int nky,
+                                            int n_rows, void* stream) {
     const dim3 grid(static_cast<unsigned>((n + 511) / 512), static_cast<unsigned>(n_rows));
     moe_had_out_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const float*>(t), static_cast<const uint64_t*>(base), ystride, ypoff,
-        off_lo, off_hi, static_cast<float*>(y), n, nky, n_rows, np);
+        static_cast<const float*>(t), static_cast<const uint64_t*>(svh_rows),
+        static_cast<float*>(y), yrstride, n, nky, n_rows);
 }
 
-extern "C" void inkwell_inkling_moe_gemv_s(const void* base, long long off_lo, long long off_hi,
-                                           const void* xh, void* t, int tk, int tn, int ka,
-                                           int halfk, int nky, int n_rows, int np, void* stream) {
+extern "C" void inkwell_inkling_moe_gemv_s(const void* trel_rows, const void* xh, void* t,
+                                           int tk, int tn, const void* rates, int nky,
+                                           int n_rows, void* stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int tkc = (tk + nky - 1) / nky;
     const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky),
                     static_cast<unsigned>(n_rows));
     moe_gemv_s_kernel<<<grid, 256, static_cast<size_t>(tkc) * 64, st>>>(
-        static_cast<const uint64_t*>(base), off_lo, off_hi, static_cast<const float*>(xh),
-        static_cast<float*>(t), tk, tn, ka, halfk, np);
+        static_cast<const uint64_t*>(trel_rows), static_cast<const float*>(xh),
+        static_cast<float*>(t), tk, tn, static_cast<const unsigned char*>(rates));
 }
 
-extern "C" void inkwell_inkling_moe_gemv(const void* base, long long off_lo, long long off_hi,
-                                         const void* xh, void* t, int tk, int tn, int ka,
-                                         int halfk, int nky, int n_rows, int np, int paired,
-                                         void* stream) {
+extern "C" void inkwell_inkling_moe_gemv(const void* trel_rows, const void* xh, void* t,
+                                         int tk, int tn, const void* rates, int nky,
+                                         int n_rows, int np, void* stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const dim3 grid(static_cast<unsigned>(tn + 3) / 4, static_cast<unsigned>(nky),
                     static_cast<unsigned>(n_rows));
     if (np == 2) {
-        if (paired) {
-            moe_gemv_kernel<2, true><<<grid, 256, 0, st>>>(static_cast<const uint64_t*>(base),
-                off_lo, off_hi, static_cast<const float*>(xh), static_cast<float*>(t), tk, tn, ka, halfk);
-        } else {
-            moe_gemv_kernel<2, false><<<grid, 256, 0, st>>>(static_cast<const uint64_t*>(base),
-                off_lo, off_hi, static_cast<const float*>(xh), static_cast<float*>(t), tk, tn, ka, halfk);
-        }
+        moe_gemv_kernel<true><<<grid, 256, 0, st>>>(static_cast<const uint64_t*>(trel_rows),
+            static_cast<const float*>(xh), static_cast<float*>(t), tk, tn,
+            static_cast<const unsigned char*>(rates));
     } else {
-        if (paired) {
-            moe_gemv_kernel<1, true><<<grid, 256, 0, st>>>(static_cast<const uint64_t*>(base),
-                off_lo, off_hi, static_cast<const float*>(xh), static_cast<float*>(t), tk, tn, ka, halfk);
-        } else {
-            moe_gemv_kernel<1, false><<<grid, 256, 0, st>>>(static_cast<const uint64_t*>(base),
-                off_lo, off_hi, static_cast<const float*>(xh), static_cast<float*>(t), tk, tn, ka, halfk);
-        }
+        moe_gemv_kernel<true><<<grid, 256, 0, st>>>(static_cast<const uint64_t*>(trel_rows),
+            static_cast<const float*>(xh), static_cast<float*>(t), tk, tn,
+            static_cast<const unsigned char*>(rates));
     }
 }

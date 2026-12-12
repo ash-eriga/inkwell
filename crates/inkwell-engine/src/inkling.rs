@@ -47,62 +47,71 @@ static PROF_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static FUSED_MOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 unsafe extern "C" {
+    fn inkwell_rms2cat(
+        rows: *const *const f32,
+        pack: *mut f32,
+        npairs2: i32,
+        n: i32,
+        stream: sys::cudaStream_t,
+    );
+    fn inkwell_conv_post(
+        x_in: *const f32,
+        state: *mut f32,
+        w: *const f32,
+        res: *const f32,
+        scale: f32,
+        out: *mut f32,
+        n: i32,
+        stream: sys::cudaStream_t,
+    );
+    fn inkwell_moe_gather(
+        ids: *const i32,
+        rows_tab: *const u64,
+        rows: *mut u64,
+        rates_tab: *const u8,
+        rates: *mut u8,
+        stream: sys::cudaStream_t,
+    );
     fn inkwell_inkling_moe_had_in(
         x: *const f32,
-        base: *const u64,
-        xstride: i64,
-        xpoff: i64,
-        off_lo: i64,
-        off_hi: i64,
+        xrstride: i64,
+        suh_rows: *const u64,
         xh: *mut f32,
         k: i32,
         n_rows: i32,
-        np: i32,
         stream: sys::cudaStream_t,
     );
     fn inkwell_inkling_moe_had_out(
         t: *const f32,
-        base: *const u64,
-        ystride: i64,
-        ypoff: i64,
-        off_lo: i64,
-        off_hi: i64,
+        svh_rows: *const u64,
         y: *mut f32,
+        yrstride: i64,
         n: i32,
         nky: i32,
         n_rows: i32,
-        np: i32,
         stream: sys::cudaStream_t,
     );
     fn inkwell_inkling_moe_gemv(
-        base: *const u64,
-        off_lo: i64,
-        off_hi: i64,
+        trel_rows: *const u64,
         xh: *const f32,
         t: *mut f32,
         tk: i32,
         tn: i32,
-        ka: i32,
-        halfk: i32,
+        rates: *const u8,
         nky: i32,
         n_rows: i32,
         np: i32,
-        paired: i32,
         stream: sys::cudaStream_t,
     );
     fn inkwell_inkling_moe_gemv_s(
-        base: *const u64,
-        off_lo: i64,
-        off_hi: i64,
+        trel_rows: *const u64,
         xh: *const f32,
         t: *mut f32,
         tk: i32,
         tn: i32,
-        ka: i32,
-        halfk: i32,
+        rates: *const u8,
         nky: i32,
         n_rows: i32,
-        np: i32,
         stream: sys::cudaStream_t,
     );
 }
@@ -113,6 +122,8 @@ static G_MOE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 static G_MOE_GU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static G_MOE_DN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static G_MOE_WS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static G_FUSED_VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static G_CHAIN_VISITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// GPU-event milliseconds to accumulated microseconds, saturating.
 #[expect(
@@ -558,6 +569,61 @@ struct Ws {
     msg_query: Vec<f32>, // [2304][48]: col j of col j
     kconv_proj: Vec<Option<PackedW>>, // conv layers only, [32][1152 pairs] ×2
     vconv_proj: Vec<Option<PackedW>>,
+    /// One packed f32 device blob of the host-side glue weights the decode
+    /// chain reads per visit (device-resident norms, conv taps, mix queries).
+    /// Layout, in f32 units: per layer `l` at `l * LAYER_STRIDE`:
+    /// `[attn_post 4*2304 | ffn_post 4*2304 | ffn_norm | q_inp_norm |
+    /// k_inp_norm | v_inp_norm | attn_norm | attn_query 3*2304 | ffn_query]`,
+    /// then the tail at `NL * LAYER_STRIDE`: `[out_norm | output_query |
+    /// tok_norm | msg_query 4*NL']` (NL' = 48 msg rows).
+    glue_dev: DeviceSlice,
+}
+
+/// f32 stride of one layer's block in [`Ws::glue_dev`].
+const GLUE_LAYER_STRIDE: usize = 2304 * 17;
+/// Inkling-2-Mini layer count (the visit count is 2x this).
+const GLUE_N_LAYER: usize = 24;
+/// f32 offset of the tail block in [`Ws::glue_dev`].
+const GLUE_TAIL: usize = GLUE_N_LAYER * GLUE_LAYER_STRIDE;
+
+#[allow(clippy::unused_self, reason = "the glue accessors read as methods at every call site")]
+impl Ws {
+    fn g_attn_post(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE, 4 * 2304)
+    }
+    fn g_ffn_post(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE + 4 * 2304, 4 * 2304)
+    }
+    fn g_ffn_norm(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE + 8 * 2304, 2304)
+    }
+    fn g_q_inp(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE + 9 * 2304, 2304)
+    }
+    fn g_k_inp(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE + 10 * 2304, 2304)
+    }
+    fn g_v_inp(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE + 11 * 2304, 2304)
+    }
+    fn g_attn_norm(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE + 12 * 2304, 2304)
+    }
+    fn g_attn_query(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE + 13 * 2304, 3 * 2304)
+    }
+    fn g_ffn_query(&self, l: usize) -> (usize, usize) {
+        (l * GLUE_LAYER_STRIDE + 16 * 2304, 2304)
+    }
+    fn g_out_norm(&self) -> (usize, usize) {
+        (GLUE_TAIL, 2304)
+    }
+    fn g_output_query(&self) -> (usize, usize) {
+        (GLUE_TAIL + 2304, 2304)
+    }
+    fn g_msg_query(&self, row: usize) -> (usize, usize) {
+        (GLUE_TAIL + 3 * 2304 + row * 2304, 2304)
+    }
 }
 
 fn rd_bf16(md: &ModelDir, name: &str) -> Result<Vec<f32>> {
@@ -591,71 +657,6 @@ fn rd_packed(md: &ModelDir, name: &str, up: &mut Up, rows: usize, cols2: usize) 
 // conv state (host)
 // ---------------------------------------------------------------------------
 
-/// 4-tap short-conv history for one visit slot: four regions (K, V,
-/// attn-post, ffn-post), three rolling planes each, independent rotations.
-struct ConvState {
-    k: Box<[f32]>, // [3][1024]
-    v: Box<[f32]>, // [3][1024]
-    a: Box<[f32]>, // [3][2304]
-    f: Box<[f32]>, // [3][2304]
-    rot: [usize; 4],
-}
-
-impl ConvState {
-    fn new() -> Self {
-        Self {
-            k: vec![0.0; 3072].into_boxed_slice(),
-            v: vec![0.0; 3072].into_boxed_slice(),
-            a: vec![0.0; 6912].into_boxed_slice(),
-            f: vec![0.0; 6912].into_boxed_slice(),
-            rot: [0; 4],
-        }
-    }
-
-    fn reset(&mut self) {
-        self.k.fill(0.0);
-        self.v.fill(0.0);
-        self.a.fill(0.0);
-        self.f.fill(0.0);
-        self.rot = [0; 4];
-    }
-}
-
-/// One conv step over one region. `w` is tap-fastest `[ch][4]`; taps come
-/// from the three rolling planes, `x3 = x` becomes the newest.
-#[allow(clippy::too_many_arguments)]
-fn conv_step(
-    hist: &mut [f32],
-    rot: &mut usize,
-    w: &[f32],
-    x: &[f32],
-    dyn4: Option<(&[f32], usize)>, // (dyn taps [4*n_heads], channels per head)
-    scale: f32,
-    residual: Option<&[f32]>,
-    out: &mut [f32],
-) {
-    let ch = x.len();
-    let (r0, r1, r2) = (*rot, (*rot + 1) % 3, (*rot + 2) % 3);
-    for c in 0..ch {
-        let x0 = hist[r0 * ch + c];
-        let x1 = hist[r1 * ch + c];
-        let x2 = hist[r2 * ch + c];
-        let x3 = x[c];
-        let mut acc = w[c * 4] * x0 + w[c * 4 + 1] * x1 + w[c * 4 + 2] * x2 + w[c * 4 + 3] * x3;
-        if let Some((dynv, chph)) = dyn4 {
-            let h = c / chph;
-            acc += dynv[4 * h] * x3 + dynv[4 * h + 1] * x2 + dynv[4 * h + 2] * x1 + dynv[4 * h + 3] * x0;
-        }
-        let mut v = (x3 + acc) * scale;
-        if let Some(res) = residual {
-            v += res[c];
-        }
-        out[c] = v;
-        hist[r0 * ch + c] = x3;
-    }
-    *rot = r1;
-}
-
 /// Fixed pinned staging offsets (bytes). Per-visit host->device values are
 /// written here before a segment graph launches; the graphs' memcpy nodes
 /// read these fixed addresses, so captured work never bakes per-token
@@ -677,7 +678,8 @@ const ST_ROUTE: usize = ST_G3F + 4608 * 4;
 const ST_ARG: usize = ST_ROUTE + 64;
 const ST_HIN: usize = ST_ARG + 8;
 const ST_SLOTS: usize = ST_HIN + 9216;
-const ST_SIZE: usize = ST_SLOTS + 64;
+const ST_RATES: usize = ST_SLOTS + 576;
+const ST_SIZE: usize = ST_RATES + 48;
 
 /// The fixed pinned staging buffer behind [`ST_SIZE`].
 struct Stage {
@@ -711,6 +713,14 @@ impl Stage {
         // SAFETY: fixed offset inside ST_SIZE; the region is 8*v.len() bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), self.ptr.add(off), v.len() * 8);
+        }
+    }
+
+    /// Write raw bytes (the fused per-row rate pairs).
+    fn write_bytes(&self, off: usize, v: &[u8]) {
+        // SAFETY: fixed offset inside ST_SIZE; ST_RATES reserves v.len() bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr(), self.ptr.add(off), v.len());
         }
     }
 
@@ -780,7 +790,14 @@ struct Scratch {
     arg_id: DeviceSlice,   // [1] head argmax id
     arg_val: DeviceSlice,  // [1] head argmax value
     xh_me: DeviceSlice,    // [16][2304] fused MoE had_in outputs
-    slots_dev: DeviceSlice, // [8] u64 fused MoE expert base pointers
+    slots_dev: DeviceSlice, // [72] u64 fused MoE per-row weight/scale pointers
+    rates_dev: DeviceSlice, // [24] (u8 ka, u8 halfk) fused MoE per-row rates
+    cur: DeviceSlice,       // [2304] device residual state
+    fcur: DeviceSlice,      // [2304] FFN mix / ctrl target
+    prelude: DeviceSlice,   // [2304] residual snapshot at loop entry
+    bank: DeviceSlice,      // [32][2304] device block ring
+    bank_outs: DeviceSlice, // [6][2304] per-loop-pass frozen residual
+    msgs: DeviceSlice,      // [4][2304] loop-pass mixed messages
 }
 
 /// The Inkling-2-Mini engine: one session, host-resident residual state,
@@ -806,19 +823,29 @@ pub struct InklingEngine {
     /// V triplets at 3*1024 (channel-major oldest/mid/newest)
     kv_conv: Vec<DeviceSlice>,
     sc: Box<Scratch>,
-    conv: Vec<ConvState>,
+    /// per-slot device conv triplets for the attn-post / ffn-post regions
+    conv_a: Vec<DeviceSlice>,
+    conv_f: Vec<DeviceSlice>,
     tokenizer: Tokenizer,
     eos: u32,
     pos: u32,
     /// device argmax of the last greedy step
     greedy_id: u32,
-    cur: Vec<f32>,
-    blocks: Vec<Vec<f32>>,
-    prelude: Vec<f32>,
-    prelude_blocks: Vec<Vec<f32>>,
-    bank: Vec<Vec<f32>>,
-    bank_out: Vec<f32>,
-    mix_xn: Vec<f32>,
+    /// route-id readback ring: 128 pinned 64 B slots + events, indexed by
+    /// a global visit counter so a slot is never reused while its readback
+    /// is still pending (a token holds at most ~49 pending entries); the
+    /// pump consumes them so the pipeline never blocks on the router
+    route_pin: DeviceSlice,
+    route_ev: Vec<CudaEvent>,
+    /// (visit layer, ring slot) pairs awaiting the pump
+    route_q: std::collections::VecDeque<(u32, usize)>,
+    /// device block-ring slot per pushed block (host-side bookkeeping only)
+    block_slots: Vec<usize>,
+    prelude_slots: Vec<usize>,
+    bank_slots: Vec<usize>,
+    bank_out_ix: usize,
+    bank_out_active: Option<usize>,
+    bank_next: usize,
     visits: Vec<(u32, u32)>,
     /// bytes allocated on the device (weights + scratch + KV)
     pub vram_bytes: usize,
@@ -1116,7 +1143,34 @@ impl InklingEngine {
             msg_query,
             kconv_proj,
             vconv_proj,
+            glue_dev: unsafe { DeviceSlice::from_raw(std::ptr::null_mut(), 0) },
         };
+        // pack the decode-chain glue weights into one device blob (every
+        // field padded to its documented slot, empty host vecs included)
+        let mut blob = Vec::<f32>::with_capacity(GLUE_TAIL + 3 * 2304 + 48 * 4 * 2304);
+        for g in &ws.glue {
+            for (v, slot) in [
+                (&g.attn_post, 4 * 2304),
+                (&g.ffn_post, 4 * 2304),
+                (&g.ffn_norm, 2304),
+                (&g.q_inp_norm, 2304),
+                (&g.k_inp_norm, 2304),
+                (&g.v_inp_norm, 2304),
+                (&g.attn_norm, 2304),
+                (&g.attn_query, 3 * 2304),
+                (&g.ffn_query, 2304),
+            ] {
+                debug_assert!(v.len() <= slot, "glue field exceeds its blob slot");
+                blob.extend_from_slice(v);
+                blob.resize(blob.len() + slot - v.len(), 0.0);
+            }
+        }
+        blob.extend_from_slice(&ws.out_norm);
+        blob.extend_from_slice(&ws.output_query);
+        blob.extend_from_slice(&ws.tok_norm);
+        blob.extend_from_slice(&ws.msg_query);
+        let glue_dev = up.upload(&f32_bytes(&blob))?;
+        let ws = Box::new(Ws { glue_dev, ..ws });
 
         let sc = Self::alloc_scratch(max_ctx.max(cfg.swa as usize))?;
         let scratch_bytes = sc.1;
@@ -1135,7 +1189,12 @@ impl InklingEngine {
         let pool_cache_bytes = pool.cache.len();
         let pool_host_bytes = pool.total_host_bytes();
 
-        let conv = (0..cfg.n_visits() as usize).map(|_| ConvState::new()).collect();
+        let conv_a = (0..cfg.n_visits() as usize)
+            .map(|_| alloc_f32(3 * 2304))
+            .collect::<Result<Vec<_>>>()?;
+        let conv_f = (0..cfg.n_visits() as usize)
+            .map(|_| alloc_f32(3 * 2304))
+            .collect::<Result<Vec<_>>>()?;
         let visits_vec: Vec<(u32, u32)> = cfg.visits().collect();
 
         let tokenizer = load_tokenizer(dir)?;
@@ -1145,7 +1204,7 @@ impl InklingEngine {
             stream,
             up,
             down: PinnedRing::new(64 << 20, 8 << 20)?,
-            ws: Box::new(ws),
+            ws,
             pool,
             stage: unsafe { Stage::new(sys::malloc_host(ST_SIZE)?.cast::<u8>()) },
             segs: std::collections::HashMap::new(),
@@ -1155,18 +1214,21 @@ impl InklingEngine {
             kv_v,
             kv_conv,
             sc,
-            conv,
+            conv_a,
+            conv_f,
             tokenizer,
             eos,
             pos: 0,
             greedy_id: 0,
-            cur: Vec::new(),
-            blocks: Vec::new(),
-            prelude: Vec::new(),
-            prelude_blocks: Vec::new(),
-            bank: Vec::new(),
-            bank_out: Vec::new(),
-            mix_xn: Vec::new(),
+            route_pin: pin_host_uninit(128 * 64)?,
+            route_ev: (0..128).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>()?,
+            route_q: std::collections::VecDeque::new(),
+            block_slots: Vec::new(),
+            prelude_slots: Vec::new(),
+            bank_slots: Vec::new(),
+            bank_out_ix: 0,
+            bank_out_active: None,
+            bank_next: 0,
             visits: visits_vec,
             vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes,
             pinned_bytes: pool_host_bytes,
@@ -1258,6 +1320,18 @@ struct ExpertPool {
     slot_stride: usize,
     n_slots: usize,
     pager: Pager,
+    /// device dispatch tables indexed by expert id: per layer, 128 experts
+    /// x 9 blob-offset pointers (gate trel/suh/svh, up trel/suh/svh, down
+    /// trel/suh/svh) and 8 rate bytes. Entries point at the pinned host
+    /// blob (zero-copy) until the pager stages the expert into a VRAM slot,
+    /// then at the slot. The fused kernels read them through the gather
+    /// kernel, so router ids never reach the host.
+    desc_rows: DeviceSlice,
+    desc_rates: DeviceSlice,
+    /// pinned bump buffer for async descriptor entry updates
+    desc_pin: DeviceSlice,
+    /// bump offset into `desc_pin` (bytes)
+    desc_off: usize,
     /// per-layer pinned host blobs: 128 expert blobs back to back
     host: Vec<DeviceSlice>,
     geom: Vec<Box<[ExpertGeom]>>,
@@ -1279,6 +1353,7 @@ impl ExpertPool {
     ///
     /// # Errors
     /// Missing tensors, unsupported shapes, or CUDA failures.
+    #[expect(clippy::too_many_lines, reason = "one linear load pipeline: classify, pin, table, upload")]
     fn load(md: &ModelDir) -> Result<Self> {
         let n_layers = 24usize;
         let mut geom: Vec<Vec<Option<ExpertGeom>>> =
@@ -1330,17 +1405,74 @@ impl ExpertPool {
             }
             host.push(buf);
         }
+        let h2d = CudaStream::with_priority(-1)?;
+        let ev_gu = CudaEvent::dependency()?;
+        let ev_dn = CudaEvent::dependency()?;
+        let ev_cd = CudaEvent::dependency()?;
+        // dispatch tables: every expert starts addressed at its pinned host
+        // blob (zero-copy reads inside the gemv); the pump rewrites entries
+        // to VRAM slots as the pager stages them. Rates are static.
+        let desc_rows = alloc_bytes(n_layers * 128 * 9 * 8)?;
+        let desc_rates = alloc_bytes(n_layers * 128 * 8)?;
+        let desc_pin = pin_host_uninit(4 << 20)?;
+        let mut rows_h = vec![0u64; n_layers * 128 * 9];
+        let mut rates_h = vec![0u8; n_layers * 128 * 8];
+        for (l, lgeom) in geom.iter().enumerate() {
+            let hb = host[l].as_ptr() as usize;
+            for (x, g) in lgeom.iter().enumerate() {
+                let eb = hb + g.host_off;
+                let t = &mut rows_h[(l * 128 + x) * 9..(l * 128 + x) * 9 + 9];
+                for (k, slot) in t.iter_mut().enumerate() {
+                    *slot = (eb + g.off[k]) as u64;
+                }
+                let r = &mut rates_h[(l * 128 + x) * 8..(l * 128 + x) * 8 + 6];
+                r[0] = g.gate.rate.ka;
+                r[1] = u8::from(g.gate.rate.halfk);
+                r[2] = g.up.rate.ka;
+                r[3] = u8::from(g.up.rate.halfk);
+                r[4] = g.down.rate.ka;
+                r[5] = u8::from(g.down.rate.halfk);
+            }
+        }
+        let pin = pin_host_uninit(rows_h.len() * 8 + rates_h.len())?;
+        // SAFETY: the pinned block holds exactly rows + rates bytes and is
+        // exclusively owned here until the uploads drain below.
+        let base = pin.as_ptr();
+        unsafe {
+            base.copy_from_nonoverlapping(rows_h.as_ptr().cast::<u8>(), rows_h.len() * 8);
+            #[expect(clippy::arithmetic_side_effects, reason = "allocation is exactly rows + rates bytes")]
+            base.add(rows_h.len() * 8).copy_from_nonoverlapping(rates_h.as_ptr(), rates_h.len());
+        }
+        sys::memcpy_async(
+            desc_rows.as_ptr().cast(),
+            base.cast(),
+            rows_h.len() * 8,
+            sys::MEMCPY_H2D,
+            h2d.raw(),
+        )?;
+        sys::memcpy_async(
+            desc_rates.as_ptr().cast(),
+            unsafe { base.add(rows_h.len() * 8) }.cast(),
+            rates_h.len(),
+            sys::MEMCPY_H2D,
+            h2d.raw(),
+        )?;
+        h2d.synchronize()?;
         Ok(Self {
             cache,
             slot_stride,
             n_slots,
             pager,
+            desc_rows,
+            desc_rates,
+            desc_pin,
+            desc_off: 0,
             host,
             geom,
-            h2d: CudaStream::with_priority(-1)?,
-            ev_gu: CudaEvent::dependency()?,
-            ev_dn: CudaEvent::dependency()?,
-            ev_cd: CudaEvent::dependency()?,
+            h2d,
+            ev_gu,
+            ev_dn,
+            ev_cd,
             staged_bytes: 0,
         })
     }
@@ -1506,7 +1638,14 @@ impl InklingEngine {
             arg_id: alloc_i32(1)?,
             arg_val: alloc_f32(1)?,
             xh_me: alloc_f32(16 * 2304)?,
-            slots_dev: alloc_bytes(64)?,
+            slots_dev: alloc_bytes(576)?,
+            rates_dev: alloc_bytes(48)?,
+            cur: alloc_f32(2304)?,
+            fcur: alloc_f32(2304)?,
+            prelude: alloc_f32(2304)?,
+            bank: alloc_f32(32 * 2304)?,
+            bank_outs: alloc_f32(6 * 2304)?,
+            msgs: alloc_f32(4 * 2304)?,
         };
         let bytes = Self::sc_total(&sc);
         Ok((sc, bytes))
@@ -1523,7 +1662,8 @@ impl InklingEngine {
             sc.ctrl_pack.len(), sc.gu.len(), sc.hid.len(), sc.dn.len(), sc.ids8.len(),
             sc.w8.len(), sc.moe_out.len(), sc.part.len(), sc.cur_h.len(), sc.logits.len(),
             sc.gate_all.len(), sc.g3.len(), sc.route_out.len(), sc.arg_id.len(),
-            sc.arg_val.len(),
+            sc.arg_val.len(), sc.cur.len(), sc.fcur.len(), sc.prelude.len(),
+            sc.bank.len(), sc.bank_outs.len(), sc.msgs.len(),
         ]
         .iter()
         .sum()
@@ -1611,26 +1751,48 @@ impl InklingEngine {
         Ok(())
     }
 
-    /// Loop-controller segment: staged pack -> ctrl gemv chain -> softcap ->
-    /// staged g3 readback. `wide` selects the 3-column (attention) or
-    /// 1-column (ffn) controller pack.
+    /// Loop-controller segment: device pack (rms2cat) -> ctrl gemv chain ->
+    /// tanh-gain apply straight into the inputs. `wide` selects the
+    /// 3-column (attention) or 1-column (ffn) controller pack. The apply
+    /// kernel reads the raw chain output (it applies the tanh gain itself,
+    /// so the old softcap launch is gone) and every pointer is a stable
+    /// scratch buffer, so the segment stays graph-capturable.
     #[allow(clippy::fn_params_excessive_bools)]
     fn seg_ctrl_build(&mut self, layer_ix: usize, wide: bool) -> Result<()> {
         let stream = &self.stream;
         let li = layer_ix - 6;
-        let (src_off, pack_n, gate_base, g3_off, g3_stage) = if wide {
-            (ST_PACK1, 3 * 4608, 0usize, 0usize, ST_G3)
+        let (pack_n, gate_base, g3_off) = if wide {
+            (3 * 4608, 0usize, 0usize)
         } else {
-            (ST_PACK2, 4608, 192, 3 * 4608, ST_G3F)
+            (4608, 192, 3 * 4608)
         };
         let pb = erng(&self.sc.ctrl_pack, if wide { 0 } else { 3 * 4608 }, pack_n);
-        sys::memcpy_async(
-            pb.as_ptr().cast(),
-            self.stage.src(src_off).cast(),
-            pack_n * 4,
-            sys::MEMCPY_H2D,
-            stream.raw(),
-        )?;
+        // pack rows: wide = [in0, msg0, in1, msg1, in2, msg2];
+        // narrow = [fcur, msg3]
+        let mut rows: [*const f32; 6] =
+            [std::ptr::null(); 6];
+        if wide {
+            for (j, (inp, msg)) in [
+                (&self.sc.in0, 0usize),
+                (&self.sc.in1, 1usize),
+                (&self.sc.in2, 2usize),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                rows[2 * j] = inp.as_f32();
+                rows[2 * j + 1] = unsafe { self.sc.msgs.as_f32().add(msg * 2304) };
+            }
+        } else {
+            rows[0] = self.sc.fcur.as_f32();
+            rows[1] = unsafe { self.sc.msgs.as_f32().add(3 * 2304) };
+        }
+        let npairs2 = if wide { 6 } else { 2 };
+        // SAFETY: the row pointers are live device buffers of 2304 f32; the
+        // pack holds npairs2 * 2304 f32.
+        unsafe {
+            inkwell_rms2cat(rows.as_ptr(), pb.as_f32(), npairs2, 2304, stream.raw());
+        }
         let ctrl = |s: &Self, ci: usize, gate: &DeviceSlice| {
             let (gain, forget) = (&s.ws.ctrl_gf[li][ci].0.dev, &s.ws.ctrl_gf[li][ci].1.dev);
             // the ffn controller's gain/forget land at g3[3*4608..]; the
@@ -1664,26 +1826,40 @@ impl InklingEngine {
                 let gate = erng(&self.sc.gate_all, j * 64, 64);
                 ctrl(self, j, &gate)?;
             }
+            for j in 0..3 {
+                let msg = erng(&self.sc.msgs, j * 2304, 2304);
+                let inp = [&self.sc.in0, &self.sc.in1, &self.sc.in2][j];
+                ink::ctrl_apply(
+                    &erng(&self.sc.g3, j * 4608, 4608),
+                    inp,
+                    &msg,
+                    inp,
+                    2304,
+                    2304,
+                    stream,
+                )?;
+            }
         } else {
             let dd = self.ws.ctrl_down[li][3].dev;
             let gate = erng(&self.sc.gate_all, gate_base, 64);
             ink::kv_sconv(&dd, &dd, &pb, &pb, &gate, &gate, 64, 2304, stream)?;
             ctrl(self, 3, &gate)?;
+            ink::ctrl_apply(
+                &erng(&self.sc.g3, 3 * 4608, 4608),
+                &self.sc.fcur,
+                &erng(&self.sc.msgs, 3 * 2304, 2304),
+                &self.sc.fcur,
+                2304,
+                2304,
+                stream,
+            )?;
         }
-        ink::softcap(&erng(&self.sc.g3, g3_off, pack_n), pack_n, 1.0, stream)?;
-        sys::memcpy_async(
-            self.stage.dst(g3_stage).cast(),
-            erng(&self.sc.g3, g3_off, pack_n).as_const_ptr().cast(),
-            pack_n * 4,
-            sys::MEMCPY_D2H,
-            stream.raw(),
-        )?;
         Ok(())
     }
 
     /// Attention segment: staged inputs (+tau) -> five projections -> dynamic
     /// taps -> fused prep -> split attention (live `n_kv` through `nkv_dev`)
-    /// -> wo projection -> staged wo readback.
+    /// -> wo projection -> post-conv into the device residual.
     ///
     /// `use_dnk` selects the graph-stable form (capacity grid, live `n_kv`
     /// through `nkv_dev`, K/V from row 0); the SWA path runs directly with
@@ -1706,19 +1882,6 @@ impl InklingEngine {
         kv_off: usize,
     ) -> Result<()> {
         let stream = &self.stream;
-        for (dev, off) in [
-            (&self.sc.in0, ST_IN0),
-            (&self.sc.in1, ST_IN1),
-            (&self.sc.in2, ST_IN2),
-        ] {
-            sys::memcpy_async(
-                dev.as_ptr().cast(),
-                self.stage.src(off).cast(),
-                9216,
-                sys::MEMCPY_H2D,
-                stream.raw(),
-            )?;
-        }
         if !is_swa {
             sys::memcpy_async(
                 self.sc.tau_dev.as_ptr().cast(),
@@ -1834,26 +1997,39 @@ impl InklingEngine {
         exl3::had_in_gated(&self.sc.attn_out, &self.sc.gate_lin, &wo.suh, &self.sc.xh, 3072, stream)?;
         exl3::gemv_m1(&wo.trel, &self.sc.xh, &self.sc.t, wo.k, wo.n, wo.rate, wo.nky, stream)?;
         exl3::had_out(&self.sc.t, &wo.svh, &self.sc.wo_out, wo.n, wo.nky, wo.n, stream)?;
-        sys::memcpy_async(
-            self.stage.dst(ST_WO).cast(),
-            self.sc.wo_out.as_const_ptr().cast(),
-            9216,
-            sys::MEMCPY_D2H,
-            stream.raw(),
-        )?;
+        // post-conv straight into the device residual; boundary layers take
+        // no residual (their block push already captured the pre-attention
+        // value). Each visit captures its own graph, so the branch bakes in.
+        let (ap_off, ap_len) = self.ws.g_attn_post(layer_ix);
+        let boundary = layer_ix.is_multiple_of(self.cfg.attn_res_block_size as usize);
+        unsafe {
+            inkwell_conv_post(
+                self.sc.wo_out.as_f32(),
+                self.conv_a[v].as_f32(),
+                erng(&self.ws.glue_dev, ap_off, ap_len).as_f32(),
+                if boundary { std::ptr::null() } else { self.sc.cur.as_f32() },
+                1.0 / 5.0f32.sqrt(),
+                self.sc.cur.as_f32(),
+                2304,
+                stream.raw(),
+            );
+        }
         Ok(())
     }
 
-    /// Router segment: staged `fcur_n` -> fused gate GEMV + top-8 router ->
+    /// Router segment: device FFN norm -> fused gate GEMV + top-8 router ->
     /// staged weights|ids readback.
-    fn seg_route_build(&mut self, layer_ix: usize, k: usize, wscale: f32) -> Result<()> {
+    fn seg_route_build(&mut self, layer_ix: usize, k: usize, wscale: f32, ring_ix: usize) -> Result<()> {
         let stream = &self.stream;
-        sys::memcpy_async(
-            self.sc.fcur_n.as_ptr().cast(),
-            self.stage.src(ST_FCUR).cast(),
-            9216,
-            sys::MEMCPY_H2D,
-            stream.raw(),
+        let (fn_off, _) = self.ws.g_ffn_norm(layer_ix);
+        kernels::rmsnorm_f32(
+            &self.sc.fcur,
+            &erng(&self.ws.glue_dev, fn_off, 2304),
+            &self.sc.fcur_n,
+            1,
+            2304,
+            1e-6,
+            stream,
         )?;
         ink::gate_router_fused(
             &self.ws.glue[layer_ix].gate_inp.dev,
@@ -1867,8 +2043,10 @@ impl InklingEngine {
             6.103_515_6e-5,
             stream,
         )?;
+        // into the visit's readback ring slot; the slot index is a function
+        // of the visit index, so it stays stable across graph replays
         sys::memcpy_async(
-            self.stage.dst(ST_ROUTE).cast(),
+            self.route_pin.as_ptr().wrapping_add(ring_ix * 64).cast(),
             self.sc.route_out.as_const_ptr().cast(),
             64,
             sys::MEMCPY_D2H,
@@ -1877,17 +2055,10 @@ impl InklingEngine {
         Ok(())
     }
 
-    /// Head segment: staged head input -> unembed -> softcap -> device argmax
+    /// Head segment: device head input -> unembed -> softcap -> device argmax
     /// -> staged id|value readback.
     fn seg_head_build(&mut self, k_log: usize) -> Result<()> {
         let stream = &self.stream;
-        sys::memcpy_async(
-            self.sc.cur_h.as_ptr().cast(),
-            self.stage.src(ST_HIN).cast(),
-            9216,
-            sys::MEMCPY_H2D,
-            stream.raw(),
-        )?;
         self.ws
             .unembed
             .forward(&self.sc.cur_h, &self.sc.xh, &self.sc.t, &self.sc.logits, stream)?;
@@ -1909,121 +2080,164 @@ impl InklingEngine {
     ///
     /// # Errors
     /// CUDA failures or a corrupted scratch layout.
-    fn visit(&mut self, layer: u32, kv_slot: usize, conv_slot: usize, msgs: Option<&[Vec<f32>; 4]>) -> Result<()> {
+    #[expect(clippy::fn_params_excessive_bools, reason = "the visit flags mirror the visit table")]
+    fn visit(&mut self, layer: u32, kv_slot: usize, conv_slot: usize, msgs: bool) -> Result<()> {
         self.visit_inner(layer, kv_slot, conv_slot, msgs)
     }
 
+    /// Device rows mixed by the residual-stack softmax mix: the pushed
+    /// block ring slots plus the live residual.
+    fn mix_rows(&self) -> Vec<*const f32> {
+        let mut rows: Vec<*const f32> = self
+            .block_slots
+            .iter()
+            .map(|&s| unsafe { self.sc.bank.as_f32().add(s * 2304).cast_const() })
+            .collect();
+        rows.push(self.sc.cur.as_f32());
+        rows
+    }
+
+    /// One device-to-device copy queued on the compute stream.
+    fn d2d(&self, dst: &DeviceSlice, src: &DeviceSlice, n: usize) -> Result<()> {
+        // SAFETY: both slices are live device buffers of at least n f32; the
+        // memcpy itself is memory-safe on live device allocations.
+        sys::memcpy_async(
+            dst.as_ptr().cast(),
+            src.as_const_ptr().cast(),
+            n * 4,
+            sys::MEMCPY_D2D,
+            self.stream.raw(),
+        )
+    }
+
     #[expect(clippy::too_many_lines, reason = "one linear per-visit pipeline; splitting it would hide the data flow")]
-    fn visit_inner(&mut self, layer: u32, kv_slot: usize, conv_slot: usize, msgs: Option<&[Vec<f32>; 4]>) -> Result<()> {
+    #[expect(clippy::fn_params_excessive_bools, reason = "the visit flags mirror the visit table")]
+    fn visit_inner(&mut self, layer: u32, kv_slot: usize, conv_slot: usize, msgs: bool) -> Result<()> {
         let layer_ix = usize::try_from(layer).unwrap_or(0);
         let is_swa = !self.cfg.is_full_attn(layer);
         let pos = self.pos;
         let dim = 2304usize;
+        #[expect(clippy::cast_precision_loss, reason = "fixed 2304 lanes, exact in f32")]
+        let mix_scale = 1.0 / (dim as f32).sqrt();
 
         let tp = Instant::now();
-        let inp_sa = self.cur.clone();
+        // boundary layers push the pre-attention residual onto the block
+        // ring; queue the device copy before the attention segment overwrites
+        // the residual
+        let boundary = layer_ix.is_multiple_of(self.cfg.attn_res_block_size as usize);
+        let push_slot = if boundary {
+            let slot = self.bank_next % 32;
+            self.bank_next += 1;
+            self.d2d(
+                &erng(&self.sc.bank, slot * 2304, 2304),
+                &self.sc.cur,
+                2304,
+            )?;
+            Some(slot)
+        } else {
+            None
+        };
 
         // 1. attention input mix (layers >= 1 mix the residual stack)
-        let mut inputs = [vec![0f32; dim], vec![0f32; dim], vec![0f32; dim]];
         if layer_ix >= 1 {
-            let states: Vec<&[f32]> = self
-                .blocks
-                .iter()
-                .map(Vec::as_slice)
-                .chain(std::iter::once(self.cur.as_slice()))
-                .collect();
-            let mut scratch = std::mem::take(&mut self.mix_xn);
+            let (qoff, _) = self.ws.g_attn_query(layer_ix);
+            let rows = self.mix_rows();
+            let nrows = rows.len();
             if is_swa {
-                let mut m = vec![vec![0f32; dim]];
-                mix(&mut scratch, &states, &[&self.ws.glue[layer_ix].attn_query], &mut m);
-                inputs = [m[0].clone(), m[0].clone(), m[0].clone()];
+                ink::mix_ptrs(
+                    &rows,
+                    &erng(&self.ws.glue_dev, qoff, 2304),
+                    &self.sc.in0,
+                    dim,
+                    nrows,
+                    1,
+                    mix_scale,
+                    &self.stream,
+                )?;
+                self.d2d(&self.sc.in1, &self.sc.in0, 2304)?;
+                self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
             } else {
-                let gq = &self.ws.glue[layer_ix].attn_query;
-                let qs: Vec<&[f32]> = (0..3).map(|j| &gq[j * dim..(j + 1) * dim]).collect();
-                mix(&mut scratch, &states, &qs, &mut inputs);
+                for (j, dst) in [&self.sc.in0, &self.sc.in1, &self.sc.in2].into_iter().enumerate() {
+                    ink::mix_ptrs(
+                        &rows,
+                        &erng(&self.ws.glue_dev, qoff + j * 2304, 2304),
+                        dst,
+                        dim,
+                        nrows,
+                        1,
+                        mix_scale,
+                        &self.stream,
+                    )?;
+                }
             }
-            self.mix_xn = scratch;
         } else {
-            for inp in &mut inputs {
-                inp.clone_from(&self.cur);
-            }
+            self.d2d(&self.sc.in0, &self.sc.cur, 2304)?;
+            self.d2d(&self.sc.in1, &self.sc.cur, 2304)?;
+            self.d2d(&self.sc.in2, &self.sc.cur, 2304)?;
         }
 
         acc(&T_MIX, tp);
-        // 2. loop controllers q/k/v (segment graph + host tail)
+        // 2. loop controllers q/k/v (segment graph + device apply)
         let tp = Instant::now();
-        if let Some(m) = msgs {
-            let mut pack = vec![0f32; 3 * 4608];
-            for j in 0..3 {
-                rms_ng(&inputs[j], &mut pack[j * 4608..j * 4608 + 2304]);
-                rms_ng(&m[j], &mut pack[j * 4608 + 2304..(j + 1) * 4608]);
-            }
-            self.stage.write_f32(ST_PACK1, &pack);
-            let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
-            if gpu {
-                self.ev_t0.record(&self.stream)?;
-            }
+        if msgs {
             self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4, |s| {
                 s.seg_ctrl_build(layer_ix, true)
             })?;
-            self.stream.synchronize()?;
-            if gpu {
-                self.ev_t1.record(&self.stream)?;
-                self.stream.synchronize()?;
-                let ms = sys::event_elapsed_ms(self.ev_t0.raw(), self.ev_t1.raw()).unwrap_or(0.0);
-                G_CTRL.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
-            }
-            let g3 = self.stage.read_f32(ST_G3, 3 * 4608);
-            for j in 0..3 {
-                let gn = &g3[j * 4608..j * 4608 + 2304];
-                let fg = &g3[j * 4608 + 2304..(j + 1) * 4608];
-                for i in 0..dim {
-                    let cur = inputs[j][i];
-                    inputs[j][i] = (cur - fg[i] * cur) + gn[i] * m[j][i];
-                }
-            }
         }
 
         acc(&T_CTRL, tp);
         let tp = Instant::now();
-        // 3. input norms
+        // 3. input norms (device)
+        let (aw_off, _) = self.ws.g_attn_norm(layer_ix);
         if is_swa {
-            if msgs.is_some() {
-                for inp in &mut inputs {
-                    *inp = rms_w(inp, &self.ws.glue[layer_ix].attn_norm);
+            if msgs {
+                // each ctrl-modified input carries a different mix, so all
+                // three are normed with the shared attention weight
+                for dev in [&self.sc.in0, &self.sc.in1, &self.sc.in2] {
+                    kernels::rmsnorm_f32(
+                        dev,
+                        &erng(&self.ws.glue_dev, aw_off, 2304),
+                        dev,
+                        1,
+                        2304,
+                        1e-6,
+                        &self.stream,
+                    )?;
                 }
             } else {
-                let t = rms_w(&inputs[0], &self.ws.glue[layer_ix].attn_norm);
-                inputs[1].clone_from(&t);
-                inputs[2].clone_from(&t);
-                inputs[0] = t;
+                kernels::rmsnorm_f32(
+                    &self.sc.in0,
+                    &erng(&self.ws.glue_dev, aw_off, 2304),
+                    &self.sc.in0,
+                    1,
+                    2304,
+                    1e-6,
+                    &self.stream,
+                )?;
+                self.d2d(&self.sc.in1, &self.sc.in0, 2304)?;
+                self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
             }
         } else {
-            for (j, wgt) in [
-                &self.ws.glue[layer_ix].q_inp_norm,
-                &self.ws.glue[layer_ix].k_inp_norm,
-                &self.ws.glue[layer_ix].v_inp_norm,
-            ]
-            .into_iter()
-            .enumerate()
-        {
-                inputs[j] = rms_w(&inputs[j], wgt);
+            for (dev, off) in [
+                (&self.sc.in0, self.ws.g_q_inp(layer_ix).0),
+                (&self.sc.in1, self.ws.g_k_inp(layer_ix).0),
+                (&self.sc.in2, self.ws.g_v_inp(layer_ix).0),
+            ] {
+                kernels::rmsnorm_f32(
+                    dev,
+                    &erng(&self.ws.glue_dev, off, 2304),
+                    dev,
+                    1,
+                    2304,
+                    1e-6,
+                    &self.stream,
+                )?;
             }
         }
 
-        // 4-9. stage the normed inputs (+tau), then the attention segment
-        // graph: five projections, dynamic taps, fused prep (live n_kv
-        // through the device scalar), split attention, wo projection, staged
-        // wo readback
-        self.stage.write_f32(ST_IN0, &inputs[0]);
-        self.stage.write_f32(ST_IN1, &inputs[1]);
-        self.stage.write_f32(ST_IN2, &inputs[2]);
-        if !is_swa {
-            #[expect(clippy::cast_precision_loss, reason = "positions stay below 2^24, exact in f32")]
-            let p = pos.max(8192) as f32;
-            let tau = 1.0 + 0.1 * (p / 8192.0).ln();
-            self.stage.write_f32(ST_TAU, &[tau]);
-        }
+        // 4. attention segment graph: five projections, dynamic taps, fused
+        // prep (live n_kv through the device scalar), split attention, wo
+        // projection, post-conv into the device residual
         let n_kv: usize = if is_swa {
             ((pos as usize) + 1).min(self.cfg.swa as usize)
         } else {
@@ -2031,6 +2245,12 @@ impl InklingEngine {
         };
         let cap = self.kv_cap[kv_slot];
         let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
+        if !is_swa {
+            #[expect(clippy::cast_precision_loss, reason = "positions stay below 2^24, exact in f32")]
+            let p = pos.max(8192) as f32;
+            let tau = 1.0 + 0.1 * (p / 8192.0).ln();
+            self.stage.write_f32(ST_TAU, &[tau]);
+        }
         let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
         if gpu {
             self.ev_t0.record(&self.stream)?;
@@ -2051,103 +2271,102 @@ impl InklingEngine {
         if gpu {
             self.ev_t1.record(&self.stream)?;
         }
-        self.stream.synchronize()?;
-        if gpu {
-            let ms = sys::event_elapsed_ms(self.ev_t0.raw(), self.ev_t1.raw()).unwrap_or(0.0);
-            G_ATTN.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
-        }
         acc(&T_ATTN, tp);
         let tp = Instant::now();
-        let woh = self.stage.read_f32(ST_WO, 2304);
-
-        // 10. wo output -> host post-conv (+ residual / block push)
-        let boundary = layer_ix.is_multiple_of(self.cfg.attn_res_block_size as usize);
-        let post_scale = 1.0 / 5.0f32.sqrt();
-        let mut cur_new = vec![0f32; dim];
-        {
-            let cs = &mut self.conv[conv_slot];
-            let res = if boundary { None } else { Some(&inp_sa[..]) };
-            conv_step(&mut cs.a, &mut cs.rot[2], &self.ws.glue[layer_ix].attn_post, &woh, None, post_scale, res, &mut cur_new);
-        }
-        if boundary {
-            self.blocks.push(inp_sa);
-        }
-        let ffn_inp = cur_new.clone();
-        self.cur = cur_new;
-
-        acc(&T_WO, tp);
-        // 11. FFN: mix, ctrl, norm, router, experts, post-conv
-        let tp = Instant::now();
-        let states: Vec<&[f32]> = self
-            .blocks
-            .iter()
-            .map(Vec::as_slice)
-            .chain(std::iter::once(self.cur.as_slice()))
-            .collect();
-        let mut fcur = vec![0f32; dim];
-        {
-            let mut scratch = std::mem::take(&mut self.mix_xn);
-            mix(&mut scratch, &states, &[&self.ws.glue[layer_ix].ffn_query], std::slice::from_mut(&mut fcur));
-            self.mix_xn = scratch;
+        // the boundary block push registered the pre-attention residual slot
+        if let Some(slot) = push_slot {
+            self.block_slots.push(slot);
         }
 
-        if let Some(m) = msgs {
-            let mut pack = vec![0f32; 4608];
-            rms_ng(&fcur, &mut pack[..2304]);
-            rms_ng(&m[3], &mut pack[2304..]);
-            self.stage.write_f32(ST_PACK2, &pack);
+        // 5. FFN: mix, ctrl, norm, router, experts, post-conv
+        let rows = self.mix_rows();
+        let nrows = rows.len();
+        let (fq_off, _) = self.ws.g_ffn_query(layer_ix);
+        ink::mix_ptrs(
+            &rows,
+            &erng(&self.ws.glue_dev, fq_off, 2304),
+            &self.sc.fcur,
+            dim,
+            nrows,
+            1,
+            mix_scale,
+            &self.stream,
+        )?;
+
+        if msgs {
             self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 2, |s| {
                 s.seg_ctrl_build(layer_ix, false)
             })?;
-            self.stream.synchronize()?;
-            let g3 = self.stage.read_f32(ST_G3F, 4608);
-            for i in 0..dim {
-                let cur = fcur[i];
-                fcur[i] = (cur - g3[2304 + i] * cur) + g3[i] * m[3][i];
-            }
         }
-        let fcur_n = rms_w(&fcur, &self.ws.glue[layer_ix].ffn_norm);
-        self.stage.write_f32(ST_FCUR, &fcur_n);
-
         acc(&T_FFN, tp);
         let tp = Instant::now();
-        // fused router segment: gate GEMV + sigmoid/bias top-k + weight
-        // normalization in one launch; the pager needs the 8 ids on the host,
-        // so one 64 B readback (weights stay on device for expert_wsum)
+        // fused router segment: FFN norm, gate GEMV + sigmoid/bias top-k +
+        // weight normalization in one launch; the pager needs the 8 ids on
+        // the host, so one 64 B readback (weights stay on device)
         let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
         if gpu {
             self.ev_t0.record(&self.stream)?;
         }
+        let ring_ix = kv_slot % 128;
         self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 3, |s| {
             s.seg_route_build(
                 layer_ix,
                 s.cfg.n_expert_used as usize,
                 s.cfg.expert_weights_scale,
+                ring_ix,
             )
         })?;
-        self.stream.synchronize()?;
-        if gpu {
-            self.ev_t1.record(&self.stream)?;
-            let ms = sys::event_elapsed_ms(self.ev_t0.raw(), self.ev_t1.raw()).unwrap_or(0.0);
-            G_ROUTE.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
+        // descriptor dispatch keeps the ids on device: no sync, no readback,
+        // and the visit pipeline never drains here. Completed readbacks are
+        // pumped asynchronously (LFU fills + descriptor updates). The event
+        // is recorded outside the graph: an event record captured into a
+        // graph makes cudaEventQuery on the handle fail (cudaError 1).
+        let desc_mode = FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed);
+        if desc_mode {
+            self.route_ev[ring_ix].record(&self.stream)?;
+            if self.route_q.len() >= 128 {
+                self.route_q.pop_front();
+            }
+            self.route_q.push_back((layer, ring_ix));
+            self.drain_route_pump()?;
+        } else {
+            self.stream.synchronize()?;
+            if gpu {
+                self.ev_t1.record(&self.stream)?;
+                let ms = sys::event_elapsed_ms(self.ev_t0.raw(), self.ev_t1.raw()).unwrap_or(0.0);
+                G_ROUTE.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        let rb = self.stage.read_f32(ST_ROUTE, 16);
-        let ids: Vec<i32> = rb[8..16]
-            .iter()
-            .map(|f| f32::to_bits(*f).cast_signed())
-            .collect();
+        let ids: Option<Vec<i32>> = if desc_mode {
+            None
+        } else {
+            // the route readback landed in this visit's ring slot (the
+            // legacy path synchronizes just above, so it is complete)
+            let mut rb = [0f32; 16];
+            // SAFETY: the ring slot holds this visit's 64 B readback.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.route_pin.as_f32().add(ring_ix * 16),
+                    rb.as_mut_ptr(),
+                    16,
+                );
+            }
+            Some(rb[8..16].iter().map(|f| f32::to_bits(*f).cast_signed()).collect())
+        };
 
         acc(&T_ROUTE, tp);
         let tp = Instant::now();
         if gpu {
             self.ev_t0.record(&self.stream)?;
         }
-        Self::moe_forward(&mut self.pool, &self.sc, &self.stage, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), &self.stream, &self.ev_t2, &self.ev_t3)?;
+        if desc_mode {
+            Self::moe_forward_desc(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &erng(&self.sc.route_out, 8, 8), &erng(&self.sc.route_out, 0, 8), &self.stream, &self.ev_t2, &self.ev_t3)?;
+        } else {
+            let ids = ids.unwrap_or_default();
+            Self::moe_forward(&mut self.pool, &self.sc, &self.stage, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), &self.stream, &self.ev_t2, &self.ev_t3)?;
+        }
         if gpu {
             self.ev_t1.record(&self.stream)?;
-        }
-        let pin5 = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.moe_out, 2304)])?;
-        if gpu {
             let ms = |a: &CudaEvent, b: &CudaEvent| sys::event_elapsed_ms(a.raw(), b.raw()).unwrap_or(0.0);
             G_MOE.fetch_add(ms_us(ms(&self.ev_t0, &self.ev_t1)), std::sync::atomic::Ordering::Relaxed);
             G_MOE_GU.fetch_add(ms_us(ms(&self.ev_t0, &self.ev_t2)), std::sync::atomic::Ordering::Relaxed);
@@ -2155,14 +2374,271 @@ impl InklingEngine {
             G_MOE_WS.fetch_add(ms_us(ms(&self.ev_t3, &self.ev_t1)), std::sync::atomic::Ordering::Relaxed);
         }
         acc(&T_MOE, tp);
-        let moeh = f32s(&pin5.as_slice()[..9216]);
-        let mut cur_new = vec![0f32; dim];
-        {
-            let cs = &mut self.conv[conv_slot];
-            conv_step(&mut cs.f, &mut cs.rot[3], &self.ws.glue[layer_ix].ffn_post, &moeh, None, post_scale, Some(&ffn_inp), &mut cur_new);
+        // FFN post-conv straight into the device residual (the residual is
+        // the attention block's output, still untouched in `cur`)
+        let (ffn_post_off, ffn_post_len) = self.ws.g_ffn_post(layer_ix);
+        let post_scale = 1.0 / 5.0f32.sqrt();
+        unsafe {
+            inkwell_conv_post(
+                self.sc.moe_out.as_f32(),
+                self.conv_f[conv_slot].as_f32(),
+                erng(&self.ws.glue_dev, ffn_post_off, ffn_post_len).as_f32(),
+                self.sc.cur.as_f32(),
+                post_scale,
+                self.sc.cur.as_f32(),
+                2304,
+                self.stream.raw(),
+            );
         }
-        self.cur = cur_new;
         Ok(())
+    }
+
+    /// The fused multi-expert launch sequence, shared by the host-dispatch
+    /// and resident-dispatch paths: gate/up had-in + gemv + had-out, situ,
+    /// down had-in + gemv + had-out, weighted sum. `waits` gates the fill
+    /// stream events (no-ops in resident mode, where nothing is staged).
+    #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
+    #[expect(clippy::fn_params_excessive_bools, reason = "the wait gate mirrors the fill-path mode")]
+    fn moe_fused_launch(
+        sc: &Scratch,
+        g0: &ExpertGeom,
+        w8: &DeviceSlice,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+        stream: &CudaStream,
+        ev_gu_t: &CudaEvent,
+        ev_dn_t: &CudaEvent,
+        ev_dn: &CudaEvent,
+        ev_cd: &CudaEvent,
+        waits: bool,
+    ) -> Result<()> {
+        let (kg, ng) = (g0.gate.k, g0.gate.n);
+        let (kd, nd) = (g0.down.k, g0.down.n);
+        // SAFETY/ABI: the kernels read the u64 row pointers from this
+        // device buffer; the allocation is at least 8-byte aligned
+        #[expect(clippy::cast_ptr_alignment, reason = "576 B alloc holds 8-byte row pointers")]
+        let base = sc.slots_dev.as_ptr().cast::<u64>();
+        let rates_ptr = sc.rates_dev.as_ptr();
+        let xh = sc.xh_me.as_f32();
+        let t = sc.t.as_f32();
+        // gate+up: 16 rows (expert*2 + proj) in one launch per stage
+        // the stream-decode core beats the ring pipeline on these
+        // batched narrow shapes; `INKWELL_FUSED_RING=1` opts back out
+        let use_sgemv = std::env::var_os("INKWELL_FUSED_RING").is_none();
+        unsafe {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+            {
+                inkwell_inkling_moe_had_in(
+                    sc.fcur_n.as_f32(), 0, base.add(16), xh, kg as i32, 16, stream.raw(),
+                );
+                if use_sgemv {
+                    inkwell_inkling_moe_gemv_s(
+                        base, xh, t, (kg / 16) as i32, (ng / 16) as i32,
+                        rates_ptr, g0.gate.nky as i32, 16, stream.raw(),
+                    );
+                } else {
+                    inkwell_inkling_moe_gemv(
+                        base, xh, t, (kg / 16) as i32, (ng / 16) as i32,
+                        rates_ptr, g0.gate.nky as i32, 16, 2, stream.raw(),
+                    );
+                }
+                inkwell_inkling_moe_had_out(
+                    t, base.add(32), sc.gu.as_f32(), 1152,
+                    ng as i32, g0.gate.nky as i32, 16, stream.raw(),
+                );
+            }
+        }
+        if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+            ev_gu_t.record(stream)?;
+        }
+        // hidden = situ(gate, up) for all 8 slots, then the down projections
+        exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
+        if waits {
+            stream.wait_event(ev_dn)?;
+        }
+        unsafe {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+            {
+                inkwell_inkling_moe_had_in(
+                    sc.hid.as_f32(), kd as i64, base.add(56), xh, kd as i32, 8, stream.raw(),
+                );
+                if use_sgemv {
+                    inkwell_inkling_moe_gemv_s(
+                        base.add(48), xh, t, (kd / 16) as i32, (nd / 16) as i32,
+                        rates_ptr.add(32), g0.down.nky as i32, 8, stream.raw(),
+                    );
+                } else {
+                    inkwell_inkling_moe_gemv(
+                        base.add(48), xh, t, (kd / 16) as i32, (nd / 16) as i32,
+                        rates_ptr.add(32), g0.down.nky as i32, 8, 1, stream.raw(),
+                    );
+                }
+                inkwell_inkling_moe_had_out(
+                    t, base.add(64), sc.dn.as_f32(), 2304,
+                    nd as i32, g0.down.nky as i32, 8, stream.raw(),
+                );
+            }
+        }
+        if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+            ev_dn_t.record(stream)?;
+        }
+        exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
+        ev_cd.record(stream)?;
+        Ok(())
+    }
+
+    /// Drain completed route readbacks: process every pending visit whose
+    /// ring event has fired, in order. Called from the visit loop (cheap
+    /// polls) and once per token after the head sync (full drain, before
+    /// the next token's readbacks reuse the ring slots).
+    fn drain_route_pump(&mut self) -> Result<()> {
+        while let Some(&(pl, ix)) = self.route_q.front() {
+            if !self.route_ev[ix].query()? {
+                break;
+            }
+            self.route_q.pop_front();
+            let pin = self.route_pin.as_f32();
+            let mut rb = [0f32; 16];
+            // SAFETY: the ring slot holds 64 B written by the visit's
+            // readback, which the event above guarantees is complete.
+            unsafe { std::ptr::copy_nonoverlapping(pin.add(ix * 16), rb.as_mut_ptr(), 16) };
+            let ids: Vec<u32> = rb[8..16].iter().map(|f| f32::to_bits(*f)).collect();
+            self.pump_experts(pl, &ids)?;
+        }
+        Ok(())
+    }
+
+    /// Async expert pump: resolve the given visit's ids in the LFU pager,
+    /// queue fills on the staging stream, and rewrite the dispatch-table
+    /// entries of filled (slot address) and evicted (host blob) experts.
+    /// Everything is stream-ordered on the staging stream; the compute
+    /// stream is never blocked. Correctness never depends on this: an
+    /// unstaged expert's table entry simply still points at its zero-copy
+    /// host blob.
+    fn pump_experts(&mut self, layer: u32, ids: &[u32]) -> Result<()> {
+        let layer_ix = usize::try_from(layer).unwrap_or(0);
+        // resolve also refreshes the LFU state for the next visit
+        let _slots = self.pool.pager.resolve(layer, ids);
+        let fills = self.pool.pager.take_fills();
+        let evictions = self.pool.pager.take_evictions();
+        if fills.is_empty() && evictions.is_empty() {
+            return Ok(());
+        }
+        let stride = self.pool.slot_stride;
+        let cache_ptr = self.pool.cache.as_ptr() as usize;
+        let h2d = self.pool.h2d.raw();
+        if !fills.is_empty() {
+            // a refill must not overwrite a slot a queued gemv still reads
+            self.pool.h2d.wait_event(&self.pool.ev_cd)?;
+            for &(_, e, s) in &fills {
+                let eix = usize::try_from(e).unwrap_or(0);
+                let g = &self.pool.geom[layer_ix][eix];
+                let src = self.pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[0]);
+                let dst = (cache_ptr + usize::try_from(s).unwrap_or(0) * stride + g.off[0]) as *mut u8;
+                sys::memcpy_async(dst.cast(), src.cast(), g.down_off, sys::MEMCPY_H2D, h2d)?;
+            }
+            self.pool.ev_gu.record(&self.pool.h2d)?;
+            for &(_, e, s) in &fills {
+                let eix = usize::try_from(e).unwrap_or(0);
+                let g = &self.pool.geom[layer_ix][eix];
+                let src = self.pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[6]);
+                let dst = (cache_ptr + usize::try_from(s).unwrap_or(0) * stride + g.off[6]) as *mut u8;
+                sys::memcpy_async(dst.cast(), src.cast(), g.bytes - g.down_off, sys::MEMCPY_H2D, h2d)?;
+                self.pool.staged_bytes += u64::try_from(g.bytes).unwrap_or(0);
+            }
+            self.pool.ev_dn.record(&self.pool.h2d)?;
+        }
+        // descriptor entry updates: 9 u64 per expert, bump-allocated in the
+        // pinned ring and copied H2D behind the fills (same stream order)
+        let n_entries = fills.len() + evictions.len();
+        if n_entries > 0 {
+            let bytes = n_entries * 9 * 8;
+            if self.pool.desc_off + bytes > self.pool.desc_pin.len() {
+                self.pool.h2d.synchronize()?;
+                self.pool.desc_off = 0;
+            }
+            let base = self.pool.desc_pin.as_ptr();
+            let mut off = self.pool.desc_off;
+            let mut updates: Vec<(usize, [u64; 9])> = Vec::with_capacity(n_entries);
+            for &(_, e, s) in &fills {
+                let eix = usize::try_from(e).unwrap_or(0);
+                let g = &self.pool.geom[layer_ix][eix];
+                let eb = cache_ptr + usize::try_from(s).unwrap_or(0) * stride;
+                let mut row = [0u64; 9];
+                for (k, slot) in row.iter_mut().enumerate() {
+                    *slot = (eb + g.off[k]) as u64;
+                }
+                updates.push(((layer_ix * 128 + eix) * 9, row));
+            }
+            for &(el, ee) in &evictions {
+                let eix = usize::try_from(ee).unwrap_or(0);
+                let lix = usize::try_from(el).unwrap_or(0);
+                let g = &self.pool.geom[lix][eix];
+                let eb = self.pool.host[lix].as_ptr() as usize + g.host_off;
+                let mut row = [0u64; 9];
+                for (k, slot) in row.iter_mut().enumerate() {
+                    *slot = (eb + g.off[k]) as u64;
+                }
+                updates.push(((lix * 128 + eix) * 9, row));
+            }
+            for (dest_idx, row) in &updates {
+                // SAFETY: the pinned ring has room for `bytes` (checked above)
+                // and each write stays within the bumped region.
+                unsafe {
+                    base.add(off)
+                        .copy_from_nonoverlapping(row.as_ptr().cast::<u8>(), 9 * 8);
+                }
+                sys::memcpy_async(
+                    self.pool.desc_rows.as_ptr().wrapping_add(dest_idx * 8).cast(),
+                    unsafe { base.add(off) }.cast(),
+                    9 * 8,
+                    sys::MEMCPY_H2D,
+                    h2d,
+                )?;
+                off += 9 * 8;
+            }
+            self.pool.desc_off = off;
+        }
+        Ok(())
+    }
+
+    /// Descriptor-dispatch experts: the router ids never leave the device;
+    /// a gather kernel builds the fused kernels' row/rate tables from the
+    /// per-layer descriptor tables (VRAM slot or zero-copy host blob), then
+    /// the shared launch sequence runs.
+    #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
+    fn moe_forward_desc(
+        pool: &mut ExpertPool,
+        sc: &Scratch,
+        layer_ix: usize,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+        ids_dev: &DeviceSlice,
+        w8: &DeviceSlice,
+        stream: &CudaStream,
+        ev_gu_t: &CudaEvent,
+        ev_dn_t: &CudaEvent,
+    ) -> Result<()> {
+        G_FUSED_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let g0 = &pool.geom[layer_ix][0];
+        #[expect(clippy::cast_ptr_alignment, reason = "table allocs are 256-byte aligned")]
+        let rtab = pool.desc_rows.as_ptr().cast::<u64>();
+        let ttab = pool.desc_rates.as_ptr();
+        // SAFETY: the id table holds 8 valid expert indices for this layer;
+        // the descriptor tables cover all 128 experts of every layer and the
+        // scratch buffers are the 576 B / 48 B tables the gemv ABI expects.
+        unsafe {
+            #[expect(clippy::cast_ptr_alignment, reason = "table allocs are 256-byte aligned")]
+            inkwell_moe_gather(
+                ids_dev.as_const_ptr().cast(),
+                rtab.add(layer_ix * 128 * 9),
+                sc.slots_dev.as_f32().cast::<u64>(),
+                ttab.add(layer_ix * 128 * 8),
+                sc.rates_dev.as_f32().cast::<u8>(),
+                stream.raw(),
+            );
+        }
+        Self::moe_fused_launch(sc, g0, w8, situ_beta, situ_linear_beta, stream, ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, false)
     }
 
     /// Router output -> experts: pool stage (LFU resolve + H2D fills on the
@@ -2224,134 +2700,90 @@ impl InklingEngine {
         // per-expert base pointers (pool slot, or the pinned host blob for
         // an expert the pager could not slot), so a miss reads zero-copy
         // inside the gemv instead of gating the visit on its staging copy.
-        let fused = FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
-            && ids.len() == 8
-            && {
-                let g0 = &pool.geom[layer_ix][usize::try_from(ids[0]).unwrap_or(0)];
-                let same = |a: &ProjGeom, b: &ProjGeom| {
-                    a.k == b.k && a.n == b.n && a.rate.ka == b.rate.ka && a.rate.halfk == b.rate.halfk
-                };
-                ids.iter().all(|&eid| {
-                    let g = &pool.geom[layer_ix][usize::try_from(eid).unwrap_or(0)];
-                    g.off == g0.off && same(&g.gate, &g0.gate) && same(&g.up, &g0.up) && same(&g.down, &g0.down)
-                })
-            };
+        // Per-expert quant rates ride in a side table, so mixed-rate UD
+        // experts take the fused launches too.
+        let fused = FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) && ids.len() == 8;
         if fused {
             // chain semantics: the gate/up fills complete before the kernels
-            // read their slots, and the down fills before the down kernels;
-            // an expert the pager could not slot falls back to the per-expert
-            // chain (its zero-copy host path stays chain-only)
-            let all_slotted = slots.iter().all(|&s| s != inkwell_pager::NONE);
-            if all_slotted {
+            // read pool slots; an expert the pager could not slot reads its
+            // weights zero-copy from the pinned host blob, so the fills no
+            // longer gate the launches. `INKWELL_FUSED_HOST=0` opts back out.
+            let host_fallback =
+                !std::env::var("INKWELL_FUSED_HOST").is_ok_and(|v| v == "0");
+            if host_fallback {
+                G_FUSED_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 stream.wait_event(&pool.ev_gu)?;
                 let g0 = &pool.geom[layer_ix][usize::try_from(ids[0]).unwrap_or(0)];
                 let cache_base = pool.cache.as_ptr() as usize;
-                let mut bases = [0u64; 8];
-                for (i, s) in slots.iter().enumerate() {
-                    bases[i] = (cache_base + usize::try_from(*s).unwrap_or(0) * stride) as u64;
+                // Per-row weight/scale pointers: row = expert*2 + proj for
+                // gate/up (16 rows), expert for down (8 rows). An expert the
+                // pager could not slot reads its weights zero-copy from the
+                // pinned host blob inside the gemv (the chain path's
+                // fallback), so the fused launches run every visit while the
+                // copy engine stages its slot for later ones. The blob layout
+                // offsets differ per rate, so each row carries its own
+                // pointers instead of a shared expert base + offsets.
+                let expert_base = |i: usize| -> usize {
+                    let s = slots[i];
+                    let g = &pool.geom[layer_ix][usize::try_from(ids[i]).unwrap_or(0)];
+                    if s == inkwell_pager::NONE {
+                        pool.host[layer_ix].as_const_ptr() as usize + g.host_off
+                    } else {
+                        cache_base + usize::try_from(s).unwrap_or(0) * stride
+                    }
+                };
+                let mut rows = [0u64; 72];
+                for (i, &eid) in ids.iter().enumerate() {
+                    let g = &pool.geom[layer_ix][usize::try_from(eid).unwrap_or(0)];
+                    let eb = expert_base(i);
+                    // GU rows alternate gate (even) / up (odd) per expert
+                    rows[2 * i] = (eb + g.off[0]) as u64;
+                    rows[2 * i + 1] = (eb + g.off[3]) as u64;
+                    rows[16 + 2 * i] = (eb + g.off[1]) as u64;
+                    rows[16 + 2 * i + 1] = (eb + g.off[4]) as u64;
+                    rows[32 + 2 * i] = (eb + g.off[2]) as u64;
+                    rows[32 + 2 * i + 1] = (eb + g.off[5]) as u64;
+                    rows[48 + i] = (eb + g.off[6]) as u64;
+                    rows[56 + i] = (eb + g.off[7]) as u64;
+                    rows[64 + i] = (eb + g.off[8]) as u64;
                 }
-                stage.write_u64s(ST_SLOTS, &bases);
+                stage.write_u64s(ST_SLOTS, &rows);
                 sys::memcpy_async(
                     sc.slots_dev.as_ptr().cast(),
                     stage.src(ST_SLOTS).cast(),
-                    64,
+                    576,
                     sys::MEMCPY_H2D,
                     stream.raw(),
                 )?;
-                let pairable = |ka: u8, halfk: bool| {
-                    let w =
-                        (if halfk { 256 * usize::from(ka) + 128 } else { 256 * usize::from(ka) }) / 32;
-                    3 * usize::from(ka) + usize::from(halfk) + 16 <= 32 && w % 4 == 0
-                };
-                let (kg, ng) = (g0.gate.k, g0.gate.n);
-                let (kd, nd) = (g0.down.k, g0.down.n);
-                // SAFETY/ABI: the kernels read the u64 base pointers from this
-                // 64 B device buffer; the allocation is at least 8-byte aligned
-                #[expect(clippy::cast_ptr_alignment, reason = "64 B alloc holds 8-byte base pointers")]
-                let base = sc.slots_dev.as_ptr().cast::<u64>();
-                let xh = sc.xh_me.as_f32();
-                let t = sc.t.as_f32();
-                // gate+up: 16 rows (expert*2 + proj) in one launch per stage
-                // the stream-decode core beats the ring pipeline on these
-                // batched narrow shapes; `INKWELL_FUSED_RING=1` opts back out
-                let use_sgemv = std::env::var_os("INKWELL_FUSED_RING").is_none();
-                unsafe {
-                    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 base pointers")]
-                    {
-                        inkwell_inkling_moe_had_in(
-                            sc.fcur_n.as_f32(), base, 0, 0,
-                            g0.off[1] as i64, g0.off[4] as i64, xh, kg as i32, 16, 2, stream.raw(),
-                        );
-                        if use_sgemv {
-                            inkwell_inkling_moe_gemv_s(
-                                base, g0.off[0] as i64, g0.off[3] as i64, xh, t,
-                                (kg / 16) as i32, (ng / 16) as i32,
-                                i32::from(g0.gate.rate.ka), i32::from(g0.gate.rate.halfk),
-                                g0.gate.nky as i32, 16, 2, stream.raw(),
-                            );
-                        } else {
-                            inkwell_inkling_moe_gemv(
-                                base, g0.off[0] as i64, g0.off[3] as i64, xh, t,
-                                (kg / 16) as i32, (ng / 16) as i32,
-                                i32::from(g0.gate.rate.ka), i32::from(g0.gate.rate.halfk),
-                                g0.gate.nky as i32, 16, 2,
-                                i32::from(pairable(g0.gate.rate.ka, g0.gate.rate.halfk)), stream.raw(),
-                            );
-                        }
-                        inkwell_inkling_moe_had_out(
-                            t, base, 2304, 1152,
-                            g0.off[2] as i64, g0.off[5] as i64, sc.gu.as_f32(),
-                            ng as i32, g0.gate.nky as i32, 16, 2, stream.raw(),
-                        );
-                    }
+                // per-gemv-row rates: GU rows are expert*2 + proj (gate, up),
+                // down rows are experts; (ka, halfk) byte pairs. The down
+                // pairs start at row 16 of the same 48 B table.
+                let mut rates = [0u8; 48];
+                for (i, &eid) in ids.iter().enumerate() {
+                    let g = &pool.geom[layer_ix][usize::try_from(eid).unwrap_or(0)];
+                    rates[i * 4] = g.gate.rate.ka;
+                    rates[i * 4 + 1] = u8::from(g.gate.rate.halfk);
+                    rates[i * 4 + 2] = g.up.rate.ka;
+                    rates[i * 4 + 3] = u8::from(g.up.rate.halfk);
+                    rates[32 + i * 2] = g.down.rate.ka;
+                    rates[32 + i * 2 + 1] = u8::from(g.down.rate.halfk);
                 }
-                if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
-                    ev_gu_t.record(stream)?;
-                }
-                // hidden = situ(gate, up) for all 8 slots, then the down projections
-                exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
-                stream.wait_event(&pool.ev_dn)?;
-                unsafe {
-                    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 base pointers")]
-                    {
-                        inkwell_inkling_moe_had_in(
-                            sc.hid.as_f32(), base, kd as i64, 0,
-                            g0.off[7] as i64, g0.off[7] as i64, xh, kd as i32, 8, 1, stream.raw(),
-                        );
-                        if use_sgemv {
-                            inkwell_inkling_moe_gemv_s(
-                                base, g0.off[6] as i64, g0.off[6] as i64, xh, t,
-                                (kd / 16) as i32, (nd / 16) as i32,
-                                i32::from(g0.down.rate.ka), i32::from(g0.down.rate.halfk),
-                                g0.down.nky as i32, 8, 1, stream.raw(),
-                            );
-                        } else {
-                            inkwell_inkling_moe_gemv(
-                                base, g0.off[6] as i64, g0.off[6] as i64, xh, t,
-                                (kd / 16) as i32, (nd / 16) as i32,
-                                i32::from(g0.down.rate.ka), i32::from(g0.down.rate.halfk),
-                                g0.down.nky as i32, 8, 1,
-                                i32::from(pairable(g0.down.rate.ka, g0.down.rate.halfk)), stream.raw(),
-                            );
-                        }
-                        inkwell_inkling_moe_had_out(
-                            t, base, 2304, 0,
-                            g0.off[8] as i64, g0.off[8] as i64, sc.dn.as_f32(),
-                            nd as i32, g0.down.nky as i32, 8, 1, stream.raw(),
-                        );
-                    }
-                }
-                if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
-                    ev_dn_t.record(stream)?;
-                }
-                exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
-                pool.ev_cd.record(stream)?;
+                stage.write_bytes(ST_RATES, &rates);
+                sys::memcpy_async(
+                    sc.rates_dev.as_ptr().cast(),
+                    stage.src(ST_RATES).cast(),
+                    48,
+                    sys::MEMCPY_H2D,
+                    stream.raw(),
+                )?;
+                Self::moe_fused_launch(sc, g0, w8, situ_beta, situ_linear_beta, stream, ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, true)?;
                 return Ok(());
             }
         }
         // hit experts first: their weights are already resident, so their
         // gemvs run while the copy engine fills the misses; only a missing
         // expert's own kernels queue behind its fill
+        G_CHAIN_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let miss_ids: Vec<u32> = fills.iter().map(|&(_, e, _)| e).collect();
         for wait in [false, true] {
             if wait {
@@ -2430,7 +2862,7 @@ impl InklingEngine {
         if self.pos as usize + 1 > self.cfg.ctx_train as usize {
             return Err(Error::Invalid("context exhausted".into()));
         }
-        // embedding row -> f32 -> rms x tok_norm
+        // embedding row -> f32 -> rms x tok_norm (host, once per token)
         let off = self.ws.embed_off + id as usize * 4608;
         let row = self
             .ws
@@ -2445,8 +2877,10 @@ impl InklingEngine {
                 cur[i] = normed[i] * self.ws.tok_norm[i];
             }
         }
-        self.cur = cur;
-        self.blocks.clear();
+        Self::h2d(&mut self.up, &self.stream, &[(self.sc.cur, f32_bytes(&cur))])?;
+        self.block_slots.clear();
+        self.bank_next = 0;
+        self.bank_out_ix = 0;
 
         // position scalar for the KV appends
         let ipos = self.pos.to_le_bytes().to_vec();
@@ -2457,45 +2891,54 @@ impl InklingEngine {
             if pass >= 1 && layer == self.cfg.loop_start {
                 if !loop_entered {
                     // snapshot taken after the pre-loop layers, before loop pass 1
-                    self.prelude = self.cur.clone();
-                    self.prelude_blocks = self.blocks.clone();
+                    self.d2d(&self.sc.prelude, &self.sc.cur, 2304)?;
+                    self.prelude_slots = self.block_slots.clone();
                     loop_entered = true;
                 }
                 if pass >= 2 {
                     // later loop passes restart from the prelude and mix in the
                     // blocks the previous pass pushed past this layer
-                    self.bank = self.blocks[self.prelude_blocks.len() + 1..].to_vec();
-                    self.bank_out = std::mem::take(&mut self.cur);
-                    self.cur = self.prelude.clone();
-                    self.blocks = self.prelude_blocks.clone();
+                    let k = self.bank_out_ix % 6;
+                    self.bank_out_ix += 1;
+                    self.bank_slots = self.block_slots[self.prelude_slots.len() + 1..].to_vec();
+                    self.d2d(&erng(&self.sc.bank_outs, k * 2304, 2304), &self.sc.cur, 2304)?;
+                    self.d2d(&self.sc.cur, &self.sc.prelude, 2304)?;
+                    self.block_slots = self.prelude_slots.clone();
+                    self.bank_out_active = Some(k);
                 }
             }
             let msgs = if pass >= 2 {
                 let i = (layer - self.cfg.loop_start) as usize;
-                let mq = &self.ws.msg_query;
                 // packed layout: layer i owns columns [4i, 4i+4)
-                let base = 4 * i * 2304;
-                let cols = [
-                    &mq[base..base + 2304],
-                    &mq[base + 2304..base + 2 * 2304],
-                    &mq[base + 2 * 2304..base + 3 * 2304],
-                    &mq[base + 3 * 2304..base + 4 * 2304],
-                ];
-                let states: Vec<&[f32]> = self
-                    .bank
+                let rows: Vec<*const f32> = self
+                    .bank_slots
                     .iter()
-                    .map(Vec::as_slice)
-                    .chain(std::iter::once(self.bank_out.as_slice()))
+                    .map(|&s| unsafe { self.sc.bank.as_f32().add(s * 2304).cast_const() })
+                    .chain(std::iter::once(unsafe {
+                        self.sc.bank_outs
+                            .as_f32()
+                            .add(self.bank_out_active.unwrap_or(0) * 2304)
+                            .cast_const()
+                    }))
                     .collect();
-                let mut m = [vec![0f32; 2304], vec![0f32; 2304], vec![0f32; 2304], vec![0f32; 2304]];
-                let mut scratch = std::mem::take(&mut self.mix_xn);
-                mix(&mut scratch, &states, &cols, &mut m);
-                self.mix_xn = scratch;
-                Some(m)
+                for j in 0..4 {
+                    let (qoff, _) = self.ws.g_msg_query(4 * i + j);
+                    ink::mix_ptrs(
+                        &rows,
+                        &erng(&self.ws.glue_dev, qoff, 2304),
+                        &erng(&self.sc.msgs, j * 2304, 2304),
+                        2304,
+                        rows.len(),
+                        1,
+                        1.0 / (2304f32).sqrt(),
+                        &self.stream,
+                    )?;
+                }
+                true
             } else {
-                None
+                false
             };
-            self.visit(layer, v, v, msgs.as_ref())?;
+            self.visit(layer, v, v, msgs)?;
         }
 
         let logits = match head {
@@ -2506,6 +2949,16 @@ impl InklingEngine {
             }
             Head::No => None,
         };
+        // drain the pump before the next token reuses the ring slots: the
+        // head paths synchronized the stream, so every pending readback has
+        // fired; stateless feeds synchronize here instead (prefill is a few
+        // tokens, so the syncs are noise)
+        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+            if head == Head::No {
+                self.stream.synchronize()?;
+            }
+            self.drain_route_pump()?;
+        }
         self.pos += 1;
         self.up.ring.reset();
         self.down.reset();
@@ -2522,22 +2975,7 @@ impl InklingEngine {
     /// Output head up to the softcapped logits on device.
     fn head_logits(&mut self) -> Result<()> {
         let tp = Instant::now();
-        let n = 2304usize;
-        let states: Vec<&[f32]> = self
-            .blocks
-            .iter()
-            .map(Vec::as_slice)
-            .chain(std::iter::once(self.cur.as_slice()))
-            .collect();
-        let mut out = vec![0f32; n];
-        {
-            let oq = self.ws.output_query.clone();
-            let mut scratch = std::mem::take(&mut self.mix_xn);
-            mix(&mut scratch, &states, &[&oq], std::slice::from_mut(&mut out));
-            self.mix_xn = scratch;
-        }
-        let out = rms_w(&out, &self.ws.out_norm);
-        Self::h2d(&mut self.up, &self.stream, &[(self.sc.cur_h, f32_bytes(&out))])?;
+        self.head_mix_norm()?;
         self.ws
             .unembed
             .forward(&self.sc.cur_h, &self.sc.xh, &self.sc.t, &self.sc.logits, &self.stream)?;
@@ -2546,29 +2984,39 @@ impl InklingEngine {
         Ok(())
     }
 
+    /// Output mix over the block ring + residual, then the final norm, into
+    /// `cur_h` on device.
+    fn head_mix_norm(&mut self) -> Result<()> {
+        let rows = self.mix_rows();
+        let (out_query_off, _) = self.ws.g_output_query();
+        let (out_norm_off, _) = self.ws.g_out_norm();
+        ink::mix_ptrs(
+            &rows,
+            &erng(&self.ws.glue_dev, out_query_off, 2304),
+            &self.sc.cur_h,
+            2304,
+            rows.len(),
+            1,
+            1.0 / (2304f32).sqrt(),
+            &self.stream,
+        )?;
+        kernels::rmsnorm_f32(
+            &self.sc.cur_h,
+            &erng(&self.ws.glue_dev, out_norm_off, 2304),
+            &self.sc.cur_h,
+            1,
+            2304,
+            1e-6,
+            &self.stream,
+        )
+    }
+
     /// Output head with the argmax taken on device (one 8 B readback instead
     /// of the 782 KB logits download). Ties go to the lowest index, the
     /// `argmax_f32` kernel contract.
     fn head_argmax(&mut self) -> Result<u32> {
         let tp = Instant::now();
-        // output mix + final norm on the host (the residual stack is
-        // host-resident), then the head segment graph
-        let n = 2304usize;
-        let states: Vec<&[f32]> = self
-            .blocks
-            .iter()
-            .map(Vec::as_slice)
-            .chain(std::iter::once(self.cur.as_slice()))
-            .collect();
-        let mut out = vec![0f32; n];
-        {
-            let oq = self.ws.output_query.clone();
-            let mut scratch = std::mem::take(&mut self.mix_xn);
-            mix(&mut scratch, &states, &[&oq], std::slice::from_mut(&mut out));
-            self.mix_xn = scratch;
-        }
-        let out = rms_w(&out, &self.ws.out_norm);
-        self.stage.write_f32(ST_HIN, &out);
+        self.head_mix_norm()?;
         self.run_seg(u32::MAX, |s| s.seg_head_build(200_058))?;
         self.stream.synchronize()?;
         let arg = self.stage.read_f32(ST_ARG, 1);
@@ -2632,16 +3080,17 @@ impl InklingEngine {
     /// On a CUDA failure while zeroing the device conv states.
     pub fn reset(&mut self) {
         self.pos = 0;
-        self.cur.clear();
-        self.blocks.clear();
-        for c in &mut self.conv {
-            c.reset();
-        }
-        for d in &self.kv_conv {
+        self.block_slots.clear();
+        self.prelude_slots.clear();
+        self.bank_slots.clear();
+        self.bank_out_ix = 0;
+        self.bank_out_active = None;
+        self.bank_next = 0;
+        for d in self.conv_a.iter().chain(&self.conv_f).chain(&self.kv_conv) {
             sys::memset_async(d.as_ptr().cast(), 0, d.len(), self.stream.raw())
-                .expect("kv_conv state memset");
+                .expect("conv state memset");
         }
-        self.stream.synchronize().expect("kv_conv memset sync");
+        self.stream.synchronize().expect("conv state memset sync");
     }
 
     /// The tokenizer (GGUF tables, no BOS for this model).
@@ -2689,6 +3138,11 @@ impl InklingEngine {
         );
         if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
             eprintln!(
+                "  moe visits: fused {} chain {}",
+                G_FUSED_VISITS.load(std::sync::atomic::Ordering::Relaxed),
+                G_CHAIN_VISITS.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            eprintln!(
                 "gpu ms: ctrl {:.1} attn {:.1} route {:.1} moe {:.1} (gu {:.1} dn {:.1} ws {:.1})",
                 g(&G_CTRL), g(&G_ATTN), g(&G_ROUTE), g(&G_MOE),
                 g(&G_MOE_GU), g(&G_MOE_DN), g(&G_MOE_WS)
@@ -2719,52 +3173,4 @@ fn rms_ng(x: &[f32], out: &mut [f32]) {
     }
 }
 
-/// rms norm with weight: `rms_ng(x) * w`, returned fresh.
-#[expect(clippy::cast_precision_loss, reason = "vector lengths stay below 2^24, exact in f32")]
-fn rms_w(x: &[f32], w: &[f32]) -> Vec<f32> {
-    let n = x.len();
-    let sum: f32 = x.iter().map(|v| v * v).sum();
-    let inv = 1.0 / (sum / n as f32 + 1e-6).sqrt();
-    x.iter().zip(w.iter()).map(|(v, wi)| v * inv * wi).collect()
-}
-
-/// Free-function mix (engine method delegates; scratch passed explicitly).
-#[expect(clippy::cast_precision_loss, reason = "vector lengths stay below 2^24, exact in f32")]
-fn mix(scratch: &mut Vec<f32>, states: &[&[f32]], queries: &[&[f32]], outs: &mut [Vec<f32>]) {
-    let dim = states[0].len();
-    let scale = 1.0 / (dim as f32).sqrt();
-    scratch.clear();
-    let mut inv = [0f32; 8];
-    for (si, st) in states.iter().enumerate() {
-        let sum: f32 = st.iter().map(|v| v * v).sum();
-        inv[si] = 1.0 / (sum / dim as f32 + 1e-6).sqrt();
-        scratch.extend(st.iter().map(|v| v * inv[si]));
-    }
-    let n_states = states.len();
-    let mut dp = [0f32; 8];
-    for (qi, query) in queries.iter().enumerate() {
-        for si in 0..n_states {
-            let dot: f32 = scratch[si * dim..(si + 1) * dim]
-                .iter()
-                .zip(query.iter())
-                .map(|(a, b)| a * b)
-                .sum();
-            dp[si] = dot * scale;
-        }
-        let mx = dp[..n_states].iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut z = 0f32;
-        for dp_si in &mut dp[..n_states] {
-            *dp_si = (*dp_si - mx).exp();
-            z += *dp_si;
-        }
-        let out = &mut outs[qi];
-        out.fill(0.0);
-        for (si, dp_si) in dp[..n_states].iter().enumerate() {
-            let w = dp_si / z;
-            for (i, oi) in out.iter_mut().enumerate() {
-                *oi += scratch[si * dim + i] * w;
-            }
-        }
-    }
-}
 
