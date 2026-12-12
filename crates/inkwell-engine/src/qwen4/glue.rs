@@ -211,6 +211,7 @@ pub fn kv_pack_f16(
     ring: &mut PinnedRing,
     stream: &CudaStream,
 ) -> Result<()> {
+    let _ = (k_stride, v_stride);
     if cells == 0 {
         return Ok(());
     }
@@ -326,6 +327,7 @@ pub fn argmax_rows(
     ring: &mut PinnedRing,
     stream: &CudaStream,
 ) -> Result<()> {
+    let _ = out_val;
     if rows == 0 {
         return Ok(());
     }

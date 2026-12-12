@@ -727,6 +727,12 @@ pub struct InklingEngine {
     pub pinned_bytes: usize,
 }
 
+// SAFETY: the engine owns every raw resource it touches (CUDA stream, device
+// slices, captured graph execs, pinned host rings) and is driven from a single
+// thread at a time; nothing is shared across threads, so moving it between
+// threads is sound.
+unsafe impl Send for InklingEngine {}
+
 impl std::fmt::Debug for InklingEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("InklingEngine")

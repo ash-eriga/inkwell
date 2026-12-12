@@ -254,6 +254,7 @@ fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Result<CliRun
                     .map_err(|error| CliError::Usage(error.to_string()))?;
             }
             "--system" => opts.system = Some(next_val(args, &mut index, arg)?),
+            "--prompt" | "-p" => *prompt = Some(next_val(args, &mut index, arg)?),
             "--no-stats" => opts.show_stats = false,
             other => {
                 if is_sampling_flag(other) {

@@ -2551,10 +2551,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::float_cmp,
-        reason = "the levels are exact literals from parse_effort"
-    )]
     fn effort_values_and_content_parts_are_validated() {
         assert_eq!(parse_effort_value(None, 0.7).expect("default"), 0.7);
         assert_eq!(
@@ -2602,10 +2598,11 @@ mod tests {
         assert_eq!(tools[0].name, "get_weather");
         assert_eq!(tools[0].parameters, json!({"type":"object"}));
         assert!(parse_chat_tools(Some(&json!([{"type":"weird"}])), None).is_err());
-        assert!(
+        assert_eq!(
             parse_chat_tools(Some(&json!([])), Some(&json!("none")))
                 .expect("tool_choice none")
-                .is_empty()
+                .len(),
+            0
         );
         assert!(parse_chat_tools(None, Some(&json!("bogus"))).is_err());
 

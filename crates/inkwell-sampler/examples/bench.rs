@@ -50,7 +50,11 @@ fn run_floor(logits: &[f32]) {
 }
 
 fn main() {
-    let n = 248_320;
+    let n = std::env::var("BENCH_VOCAB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(248_320);
+    let label = format!("{}k", n / 1000);
     let mut logits: Vec<f32> = (0..n)
         .map(|i| {
             #[expect(clippy::cast_precision_loss, reason = "bench data")]
@@ -107,18 +111,18 @@ fn main() {
         temperature: 1.0,
     };
     if only.is_empty() || only == "greedy" {
-        bench("greedy 248k", &greedy, &mut logits, 200);
+        bench(&format!("greedy {label}"), &greedy, &mut logits, 200);
     }
     if only.is_empty() || only == "topk" {
-        bench("topk40+p 248k", &full, &mut logits, 200);
+        bench(&format!("topk40+p {label}"), &full, &mut logits, 200);
     }
     if only.is_empty() || only == "full" {
-        bench("full-vocab 248k", &full_vocab, &mut logits, 50);
+        bench(&format!("full-vocab {label}"), &full_vocab, &mut logits, 50);
     }
 
     // With penalties, as the engine runs the chain.
     if only.is_empty() || only == "pen" {
-        let recent: Vec<u32> = (0..64u32).map(|i| (i * 7) % 248_320).collect();
+        let recent: Vec<u32> = (0..64u32).map(|i| (i * 7) % n as u32).collect();
         let mut rng = Rng::new(42);
         let mut scratch = SamplerScratch::new(64);
         let t0 = std::time::Instant::now();
@@ -133,6 +137,6 @@ fn main() {
             logits[(i % 64) as usize] += 0.001;
             let _ = full.sample_into(&logits, &mut rng, &mut scratch);
         }
-        println!("penalties+topk40+p 248k: {:?}/sample", t0.elapsed() / iters);
+        println!("penalties+topk40+p {}: {:?}/sample", label, t0.elapsed() / iters);
     }
 }

@@ -14,7 +14,10 @@ use std::time::Instant;
 
 use inkwell_core::ModelKind;
 
-use crate::chat_template::{self, ToolCall};
+use crate::chat_template::ToolCall;
+// `chat_template::` paths appear only in the `cuda`-gated engine backend.
+#[cfg(feature = "cuda")]
+use crate::chat_template::{self};
 
 /// Everything a backend can fail on, with the HTTP status it must surface as.
 #[derive(Debug, Clone, PartialEq, Eq)]
