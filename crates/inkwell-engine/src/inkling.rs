@@ -137,9 +137,18 @@ impl Exl3W {
             .ok_or_else(|| Error::Format(format!("{base}: unsupported EXL3 rate {k16}")))?;
         let rate = rate_of(ek);
         let nky = nky_of(k);
-        let trel = up.upload(md.data(t)?)?;
-        let suh = up.upload(md.data_by_name(&format!("{base}.suh"))?)?;
-        let svh = up.upload(md.data_by_name(&format!("{base}.svh"))?)?;
+        let suh_t = md
+            .tensor(&format!("{base}.suh"))
+            .ok_or_else(|| Error::Format(format!("missing tensor {base}.suh")))?;
+        let svh_t = md
+            .tensor(&format!("{base}.svh"))
+            .ok_or_else(|| Error::Format(format!("missing tensor {base}.svh")))?;
+        let b = md.data(t)?;
+        let trel = up.upload(b)?;
+        let b = md.data(suh_t)?;
+        let suh = up.upload(b)?;
+        let b = md.data(svh_t)?;
+        let svh = up.upload(b)?;
         Ok(Self { trel, suh, svh, k, n, rate, nky })
     }
 
@@ -162,6 +171,33 @@ impl Exl3W {
 // ---------------------------------------------------------------------------
 // pinned transfer helpers
 // ---------------------------------------------------------------------------
+
+/// Free the page-cache pages of the checkpoint shards immediately. The
+/// checkpoint is read through mmaps; under a tight cgroup `memory.high` the
+/// mapped shards fill the cap, the reclaimer swaps out the loader's own heap,
+/// and the run livelocks in swap-in/reclaim storms (kernel time ~1.4 cores,
+/// disk reads ~2 MB/min). `madvise(DONTNEED)` only zaps our PTEs — the pages
+/// stay charged until the reclaimer runs, which never happens fast enough.
+/// `POSIX_FADV_DONTNEED` on a fresh fd drops the clean pages right away, so
+/// the mapped footprint stays near zero throughout the load.
+fn drop_shard_cache(dir: &Path) {
+    const POSIX_FADV_DONTNEED: i32 = 4;
+    unsafe extern "C" {
+        fn posix_fadvise(fd: i32, off: i64, len: i64, advice: i32) -> i32;
+    }
+    use std::os::unix::io::AsRawFd;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().is_some_and(|x| x == "safetensors") {
+            if let Ok(f) = std::fs::File::open(&p) {
+                unsafe { posix_fadvise(f.as_raw_fd(), 0, 0, POSIX_FADV_DONTNEED) };
+            }
+        }
+    }
+}
 
 /// Pinned-ring upload / synchronized-download helper.
 struct Up {
@@ -457,7 +493,8 @@ fn rd_packed(md: &ModelDir, name: &str, up: &mut Up, rows: usize, cols2: usize) 
     let t = md
         .tensor(name)
         .ok_or_else(|| Error::Format(format!("missing tensor {name}")))?;
-    let packed = pack_bf16_words(md.data(t)?);
+    let d = md.data(t)?;
+    let packed = pack_bf16_words(d);
     Ok(PackedW { dev: up.upload(&packed)?, rows, cols2 })
 }
 
@@ -641,6 +678,7 @@ impl InklingEngine {
         let stream = CudaStream::new()?;
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;
+        eprintln!("[load] dir parsed, {} experts", md.experts.len());
         if md.experts.is_empty() {
             return Err(Error::Format("no EXL3 experts classified in model dir".into()));
         }
@@ -648,6 +686,8 @@ impl InklingEngine {
         // ---- dense EXL3 weights
         let mut exl3 = Vec::with_capacity(cfg.n_layer as usize);
         for il in 0..cfg.n_layer {
+            eprintln!("[load] dense exl3 {il}/24");
+            drop_shard_cache(dir);
             let lp = format!("model.llm.layers.{il}.attn.");
             let wq = Exl3W::load(&md, &format!("{lp}wq_du"), &mut up)?;
             let wk = Exl3W::load(&md, &format!("{lp}wk_dv"), &mut up)?;
@@ -808,7 +848,7 @@ impl InklingEngine {
 
         // ---- experts: resident layers on device, the rest host-mapped pinned
         let resident = resident_layers(max_ctx);
-        let experts = load_experts(&md, &mut up, resident)?;
+        let experts = load_experts(&md, dir, &mut up, resident)?;
 
         // ---- KV caches (F16): one slot per visit
         let (kv, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx)?;
@@ -905,9 +945,17 @@ fn resident_layers(max_ctx: usize) -> usize {
 
 /// Load all 24×128 experts. Layers `< resident` go to VRAM; the rest are
 /// copied into pinned host memory (zero-copy reads from the kernels).
-fn load_experts(md: &ModelDir, up: &mut Up, resident: usize) -> Result<Vec<[Expert; 128]>> {
+fn load_experts(md: &ModelDir, dir: &Path, up: &mut Up, resident: usize) -> Result<Vec<[Expert; 128]>> {
     let mut out: Vec<Vec<Expert>> = (0..24).map(|_| Vec::with_capacity(128)).collect();
+    let mut last_layer = 0u32;
     for e in &md.experts {
+        if e.layer != last_layer {
+            eprintln!("[load] experts layer {}/24", e.layer);
+            // one page-cache drop per layer keeps the mapped footprint at
+            // ~one layer of weights without an fadvise walk per tensor
+            drop_shard_cache(dir);
+            last_layer = e.layer;
+        }
         let mut proj = |t: &inkwell_st::Exl3Tensor| -> Result<ExpProj> {
             let base = &*t.base;
             let k = t.rows as usize;
@@ -925,17 +973,21 @@ fn load_experts(md: &ModelDir, up: &mut Up, resident: usize) -> Result<Vec<[Expe
                 .ok_or_else(|| Error::Format(format!("missing {base}.svh")))?;
             let resident_here = usize::try_from(e.layer).unwrap_or(24) < resident;
             let (trel, hin, hout) = if resident_here {
-                (
-                    up.upload(md.data(ten_trel)?)?,
-                    up.upload(md.data(ten_hin)?)?,
-                    up.upload(md.data(ten_hout)?)?,
-                )
+                let b = md.data(ten_trel)?;
+                let t = up.upload(b)?;
+                let b = md.data(ten_hin)?;
+                let h = up.upload(b)?;
+                let b = md.data(ten_hout)?;
+                let o = up.upload(b)?;
+                (t, h, o)
             } else {
-                (
-                    pin_host(md.data(ten_trel)?)?,
-                    pin_host(md.data(ten_hin)?)?,
-                    pin_host(md.data(ten_hout)?)?,
-                )
+                let b = md.data(ten_trel)?;
+                let t = pin_host(b)?;
+                let b = md.data(ten_hin)?;
+                let h = pin_host(b)?;
+                let b = md.data(ten_hout)?;
+                let o = pin_host(b)?;
+                (t, h, o)
             };
             Ok(ExpProj { trel, suh: hin, svh: hout, k, n, rate, nky })
         };
@@ -1124,12 +1176,22 @@ impl InklingEngine {
         let stream = &self.stream;
 
         let inp_sa = self.cur.clone();
-        let dbg_layer = layer_ix == 0 || layer_ix == 1 || layer_ix == 5;
+        let dbg_layer =
+            layer_ix == 0 || layer_ix == 1 || layer_ix == 5 || (layer_ix == 6 && kv_slot == 18);
         if dbg_layer {
             dbg(&format!("ENTER_L{layer_ix}_pos{}", self.pos), &self.cur);
         }
+        if layer_ix == 6 && kv_slot == 18 && std::env::var_os("INKWELL_TRACE_LOOP").is_some() {
+            eprintln!(
+                "VISIT6p2 inp_sa_sum={:.4} blocks={} b0={:.4} b1={:.4}",
+                inp_sa.iter().sum::<f32>(),
+                self.blocks.len(),
+                self.blocks.first().map_or(0.0, |b| b.iter().sum::<f32>()),
+                self.blocks.get(1).map_or(0.0, |b| b.iter().sum::<f32>())
+            );
+        }
         let dump_this = dbg_layer
-            && self.dumped <= layer_ix
+            && (self.dumped <= layer_ix || (kv_slot == 18 && self.pos == 0))
             && std::env::var_os("INKWELL_DUMP_FILES").is_some();
         set_dump_active(dump_this);
 
@@ -1245,26 +1307,27 @@ impl InklingEngine {
                 }
             }
         }
-        // 4. upload the (at most three distinct) normed inputs
+        // 4. upload the (at most three distinct) normed inputs; with loop msgs
+        // even SWA layers carry three distinct ctrl-corrected columns
         let in0b = f32_bytes(&inputs[0]);
-        let in1b = if is_swa { in0b.clone() } else { f32_bytes(&inputs[1]) };
-        let in2b = if is_swa { in0b.clone() } else { f32_bytes(&inputs[2]) };
+        let in1b = if is_swa && msgs.is_none() { in0b.clone() } else { f32_bytes(&inputs[1]) };
+        let in2b = if is_swa && msgs.is_none() { in0b.clone() } else { f32_bytes(&inputs[2]) };
         Self::h2d(&mut self.up, stream, &[
             (self.sc.in0, in0b),
             (self.sc.in1, in1b),
             (self.sc.in2, in2b),
         ])?;
 
-        // 5. the five projections (wq/wk/wv/rel/gate)
+        // 5. the five projections (wq/wk/wv/rel/gate); K/V always consume the
+        // k/v input columns (== in0 on SWA layers without loop msgs)
         let wq = &self.ws.exl3[layer_ix][0];
         let wk = &self.ws.exl3[layer_ix][1];
         let wv = &self.ws.exl3[layer_ix][2];
         let wr = &self.ws.exl3[layer_ix][3];
         let wg = &self.ws.exl3[layer_ix][5];
-        let (xi1, xi2) = if is_swa { (self.sc.in0, self.sc.in0) } else { (self.sc.in1, self.sc.in2) };
         wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.q_out, stream)?;
-        wk.forward(&xi1, &self.sc.xh, &self.sc.t, &self.sc.k_out, stream)?;
-        wv.forward(&xi2, &self.sc.xh, &self.sc.t, &self.sc.v_out, stream)?;
+        wk.forward(&self.sc.in1, &self.sc.xh, &self.sc.t, &self.sc.k_out, stream)?;
+        wv.forward(&self.sc.in2, &self.sc.xh, &self.sc.t, &self.sc.v_out, stream)?;
         wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.r_out, stream)?;
         wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)?;
 
@@ -1295,6 +1358,8 @@ impl InklingEngine {
                 dbg_file(&format!("qraw_L{layer_ix}"), &qh);
                 dbg_file(&format!("kraw_L{layer_ix}"), &kh);
                 dbg_file(&format!("vraw_L{layer_ix}"), &vh);
+                dbg_file(&format!("rraw_L{layer_ix}"), &rh);
+                dbg_file(&format!("dynkv_L{layer_ix}"), &dynh);
             }
             dbg("Rcur-0", &rh);
         }
@@ -1309,9 +1374,20 @@ impl InklingEngine {
         };
         let cs = &mut self.conv[conv_slot];
         let full = !is_swa;
-        let kv_scale = if full { 1.0 / 3.0f32.sqrt() } else { 1.0 / 5.0f32.sqrt() };
+        // k/v convs are dynamic sites at full layers: scale = 1/sqrt((2*4+1)) = 1/3;
+        // the post-attention and post-ffn convs are always static (1/sqrt(5)).
+        let kv_scale = if full { 1.0 / 3.0 } else { 1.0 / 5.0f32.sqrt() };
+        let post_scale = 1.0 / 5.0f32.sqrt();
         let mut kpost = vec![0f32; 1024];
         let mut vpost = vec![0f32; 1024];
+        if dump_this {
+            dbg_file(&format!("kring_L{layer_ix}"), &cs.k);
+            dbg_file(&format!("vring_L{layer_ix}"), &cs.v);
+            dbg_file(
+                &format!("krot_L{layer_ix}"),
+                &[cs.rot[0] as f32, cs.rot[1] as f32],
+            );
+        }
         {
             let dyn_k = if full { Some((&dynh[..32], 128)) } else { None };
             let dyn_v = if full { Some((&dynh[32..], 128)) } else { None };
@@ -1401,7 +1477,7 @@ impl InklingEngine {
         }
         Self::h2d(&mut self.up, stream, &[(self.sc.kq_b, f32_bytes(&kqb))])?;
         let kq_host: Vec<f32> = (0..24).map(|h| kqb[h * n_kv]).collect();
-        if layer_ix <= 1 {
+        if dbg_layer {
             dbg(&format!("kqb-{layer_ix}"), &kqb);
             if dump_this { dbg_file(&format!("kqb_L{layer_ix}"), &kqb); }
         }
@@ -1479,7 +1555,7 @@ impl InklingEngine {
                 dbg_file(&format!("ataps_L{layer_ix}"), &g.attn_post);
                 dbg_file(&format!("inpsa_L{layer_ix}"), &inp_sa);
             }
-            conv_step(&mut cs.a, &mut cs.rot[2], &g.attn_post, &woh, None, kv_scale, res, &mut cur_new);
+            conv_step(&mut cs.a, &mut cs.rot[2], &g.attn_post, &woh, None, post_scale, res, &mut cur_new);
             if dump_this {
                 dbg_file(&format!("csa_after_L{layer_ix}"), &cs.a);
             }
@@ -1555,6 +1631,7 @@ impl InklingEngine {
             let idf: Vec<f32> = ids.iter().map(|i| f32::from_bits(u32::from_ne_bytes(i.to_ne_bytes()))).collect();
             dbg(&format!("moe_ids-{layer_ix}"), &idf);
             dbg(&format!("moe_w-{layer_ix}"), &wts);
+            dbg_file(&format!("moe_ids_L{layer_ix}"), &idf);
         }
         Self::h2d(&mut self.up, stream, &[(self.sc.ids8, i32_bytes(&ids)), (self.sc.w8, f32_bytes(&wts))])?;
 
@@ -1601,7 +1678,7 @@ impl InklingEngine {
         let mut cur_new = vec![0f32; dim];
         {
             let cs = &mut self.conv[conv_slot];
-            conv_step(&mut cs.f, &mut cs.rot[3], &g.ffn_post, &moeh, None, kv_scale, Some(&ffn_inp), &mut cur_new);
+            conv_step(&mut cs.f, &mut cs.rot[3], &g.ffn_post, &moeh, None, post_scale, Some(&ffn_inp), &mut cur_new);
         }
         self.cur = cur_new;
         if dbg_layer {
@@ -1612,6 +1689,9 @@ impl InklingEngine {
             set_dump_active(false);
         }
         dbg(&format!("s_lout{kv_slot}"), &self.cur);
+        if std::env::var_os("INKWELL_LAYER_SUMS").is_some() && pos == 0 {
+            eprintln!("LSUM L{layer_ix} sum={:.6} first3={:?}", self.cur.iter().sum::<f32>(), &self.cur[..3]);
+        }
         Ok(())
     }
 
@@ -1652,6 +1732,14 @@ impl InklingEngine {
         let mut loop_entered = false;
         for (v, (layer, pass)) in self.visits.clone().into_iter().enumerate() {
             if pass >= 1 && layer == self.cfg.loop_start {
+                if std::env::var_os("INKWELL_TRACE_LOOP").is_some() {
+                    eprintln!(
+                        "TRACE v={v} layer={layer} pass={pass} cur_sum={:.4} prelude={:.4} blocks={}",
+                        self.cur.iter().sum::<f32>(),
+                        self.prelude.iter().sum::<f32>(),
+                        self.blocks.len()
+                    );
+                }
                 if !loop_entered {
                     // snapshot taken after the pre-loop layers, before loop pass 1
                     self.prelude = self.cur.clone();
@@ -1670,11 +1758,13 @@ impl InklingEngine {
             let msgs = if pass >= 2 {
                 let i = (layer - self.cfg.loop_start) as usize;
                 let mq = &self.ws.msg_query;
+                // packed layout: layer i owns columns [4i, 4i+4)
+                let base = 4 * i * 2304;
                 let cols = [
-                    &mq[(2 * i) * 2304..(2 * i + 1) * 2304],
-                    &mq[(2 * i + 1) * 2304..(2 * i + 2) * 2304],
-                    &mq[(2 * i + 2) * 2304..(2 * i + 3) * 2304],
-                    &mq[(2 * i + 3) * 2304..(2 * i + 4) * 2304],
+                    &mq[base..base + 2304],
+                    &mq[base + 2304..base + 2 * 2304],
+                    &mq[base + 2 * 2304..base + 3 * 2304],
+                    &mq[base + 3 * 2304..base + 4 * 2304],
                 ];
                 let states: Vec<&[f32]> = self
                     .bank
@@ -1686,6 +1776,14 @@ impl InklingEngine {
                 let mut scratch = std::mem::take(&mut self.mix_xn);
                 mix(&mut scratch, &states, &cols, &mut m);
                 self.mix_xn = scratch;
+                if layer == 6 && v == 18 && self.pos == 0 {
+                    if std::env::var_os("INKWELL_DUMP_FILES").is_some() {
+                        let _ = std::fs::write(
+                            "/tmp/p2-mine/msgs_L6.f32",
+                            m.iter().flatten().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(),
+                        );
+                    }
+                }
                 Some(m)
             } else {
                 None
