@@ -36,6 +36,94 @@ static T_ROUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static T_MOE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static T_HEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+// GPU-timeline counters (INKWELL_GPU_PROF=1): event-elapsed microseconds per
+// segment, including stream-idle gaps, accumulated since process start.
+static PROF_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// Fused multi-expert MoE decode kernels (kernels/inkling/inkling_moe.cu).
+// Linked from the kernel static lib; declared here so the engine can launch
+// them without touching the shared launcher crates. `INKWELL_NO_FUSED=1`
+// falls back to the per-expert chain.
+static FUSED_MOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+unsafe extern "C" {
+    fn inkwell_inkling_moe_had_in(
+        x: *const f32,
+        base: *const u64,
+        xstride: i64,
+        xpoff: i64,
+        off_lo: i64,
+        off_hi: i64,
+        xh: *mut f32,
+        k: i32,
+        n_rows: i32,
+        np: i32,
+        stream: sys::cudaStream_t,
+    );
+    fn inkwell_inkling_moe_had_out(
+        t: *const f32,
+        base: *const u64,
+        ystride: i64,
+        ypoff: i64,
+        off_lo: i64,
+        off_hi: i64,
+        y: *mut f32,
+        n: i32,
+        nky: i32,
+        n_rows: i32,
+        np: i32,
+        stream: sys::cudaStream_t,
+    );
+    fn inkwell_inkling_moe_gemv(
+        base: *const u64,
+        off_lo: i64,
+        off_hi: i64,
+        xh: *const f32,
+        t: *mut f32,
+        tk: i32,
+        tn: i32,
+        ka: i32,
+        halfk: i32,
+        nky: i32,
+        n_rows: i32,
+        np: i32,
+        paired: i32,
+        stream: sys::cudaStream_t,
+    );
+    fn inkwell_inkling_moe_gemv_s(
+        base: *const u64,
+        off_lo: i64,
+        off_hi: i64,
+        xh: *const f32,
+        t: *mut f32,
+        tk: i32,
+        tn: i32,
+        ka: i32,
+        halfk: i32,
+        nky: i32,
+        n_rows: i32,
+        np: i32,
+        stream: sys::cudaStream_t,
+    );
+}
+static G_CTRL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static G_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static G_ROUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static G_MOE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static G_MOE_GU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static G_MOE_DN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static G_MOE_WS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// GPU-event milliseconds to accumulated microseconds, saturating.
+#[expect(
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation,
+    reason = "CUDA elapsed times are finite, non-negative, and far below 2^53"
+)]
+fn ms_us(ms: f32) -> u64 {
+    (ms.max(0.0) * 1000.0) as u64
+}
+
 fn acc(c: &std::sync::atomic::AtomicU64, start: Instant) {
     if PROF.load(std::sync::atomic::Ordering::Relaxed) {
         let us = u64::try_from(start.elapsed().as_nanos() / 1_000).unwrap_or(u64::MAX);
@@ -588,7 +676,8 @@ const ST_G3F: usize = ST_G3 + 3 * 4608 * 4;
 const ST_ROUTE: usize = ST_G3F + 4608 * 4;
 const ST_ARG: usize = ST_ROUTE + 64;
 const ST_HIN: usize = ST_ARG + 8;
-const ST_SIZE: usize = ST_HIN + 9216;
+const ST_SLOTS: usize = ST_HIN + 9216;
+const ST_SIZE: usize = ST_SLOTS + 64;
 
 /// The fixed pinned staging buffer behind [`ST_SIZE`].
 struct Stage {
@@ -614,6 +703,14 @@ impl Stage {
         // SAFETY: fixed offset inside ST_SIZE.
         unsafe {
             (self.ptr.add(off)).cast::<u32>().write_unaligned(v);
+        }
+    }
+
+    /// Write the fused expert base pointers (`u64` per expert).
+    fn write_u64s(&self, off: usize, v: &[u64]) {
+        // SAFETY: fixed offset inside ST_SIZE; the region is 8*v.len() bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), self.ptr.add(off), v.len() * 8);
         }
     }
 
@@ -682,6 +779,8 @@ struct Scratch {
     route_out: DeviceSlice, // [16] router: 8 weights | 8 ids (i32 bits)
     arg_id: DeviceSlice,   // [1] head argmax id
     arg_val: DeviceSlice,  // [1] head argmax value
+    xh_me: DeviceSlice,    // [16][2304] fused MoE had_in outputs
+    slots_dev: DeviceSlice, // [8] u64 fused MoE expert base pointers
 }
 
 /// The Inkling-2-Mini engine: one session, host-resident residual state,
@@ -725,6 +824,11 @@ pub struct InklingEngine {
     pub vram_bytes: usize,
     /// bytes pinned on the host for zero-copy expert weights
     pub pinned_bytes: usize,
+    /// reusable GPU-timeline timing events (`INKWELL_GPU_PROF=1`)
+    ev_t0: CudaEvent,
+    ev_t1: CudaEvent,
+    ev_t2: CudaEvent,
+    ev_t3: CudaEvent,
 }
 
 // SAFETY: the engine owns every raw resource it touches (CUDA stream, device
@@ -788,6 +892,14 @@ impl InklingEngine {
         }
         PROF.store(
             std::env::var_os("INKWELL_HOST_PROF").is_some(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        PROF_GPU.store(
+            std::env::var_os("INKWELL_GPU_PROF").is_some(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        FUSED_MOE.store(
+            std::env::var_os("INKWELL_NO_FUSED").is_none(),
             std::sync::atomic::Ordering::Relaxed,
         );
         sys::init(0)?;
@@ -1058,6 +1170,10 @@ impl InklingEngine {
             visits: visits_vec,
             vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes,
             pinned_bytes: pool_host_bytes,
+            ev_t0: CudaEvent::timing()?,
+            ev_t1: CudaEvent::timing()?,
+            ev_t2: CudaEvent::timing()?,
+            ev_t3: CudaEvent::timing()?,
         };
         Ok(eng)
     }
@@ -1389,6 +1505,8 @@ impl InklingEngine {
             route_out: alloc_f32(16)?,
             arg_id: alloc_i32(1)?,
             arg_val: alloc_f32(1)?,
+            xh_me: alloc_f32(16 * 2304)?,
+            slots_dev: alloc_bytes(64)?,
         };
         let bytes = Self::sc_total(&sc);
         Ok((sc, bytes))
@@ -1841,10 +1959,20 @@ impl InklingEngine {
                 rms_ng(&m[j], &mut pack[j * 4608 + 2304..(j + 1) * 4608]);
             }
             self.stage.write_f32(ST_PACK1, &pack);
+            let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
+            if gpu {
+                self.ev_t0.record(&self.stream)?;
+            }
             self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4, |s| {
                 s.seg_ctrl_build(layer_ix, true)
             })?;
             self.stream.synchronize()?;
+            if gpu {
+                self.ev_t1.record(&self.stream)?;
+                self.stream.synchronize()?;
+                let ms = sys::event_elapsed_ms(self.ev_t0.raw(), self.ev_t1.raw()).unwrap_or(0.0);
+                G_CTRL.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
+            }
             let g3 = self.stage.read_f32(ST_G3, 3 * 4608);
             for j in 0..3 {
                 let gn = &g3[j * 4608..j * 4608 + 2304];
@@ -1903,6 +2031,10 @@ impl InklingEngine {
         };
         let cap = self.kv_cap[kv_slot];
         let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
+        let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
+        if gpu {
+            self.ev_t0.record(&self.stream)?;
+        }
         if is_swa {
             // compact SWA window: the attention reads the last n_kv rows
             // through a row-offset view, so this segment cannot be captured
@@ -1916,7 +2048,14 @@ impl InklingEngine {
                 s.seg_attn_build(kv_slot, layer_ix, false, cap, bstride, n_kv, true, 0)
             })?;
         }
+        if gpu {
+            self.ev_t1.record(&self.stream)?;
+        }
         self.stream.synchronize()?;
+        if gpu {
+            let ms = sys::event_elapsed_ms(self.ev_t0.raw(), self.ev_t1.raw()).unwrap_or(0.0);
+            G_ATTN.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
+        }
         acc(&T_ATTN, tp);
         let tp = Instant::now();
         let woh = self.stage.read_f32(ST_WO, 2304);
@@ -1975,6 +2114,10 @@ impl InklingEngine {
         // fused router segment: gate GEMV + sigmoid/bias top-k + weight
         // normalization in one launch; the pager needs the 8 ids on the host,
         // so one 64 B readback (weights stay on device for expert_wsum)
+        let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
+        if gpu {
+            self.ev_t0.record(&self.stream)?;
+        }
         self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 3, |s| {
             s.seg_route_build(
                 layer_ix,
@@ -1983,6 +2126,11 @@ impl InklingEngine {
             )
         })?;
         self.stream.synchronize()?;
+        if gpu {
+            self.ev_t1.record(&self.stream)?;
+            let ms = sys::event_elapsed_ms(self.ev_t0.raw(), self.ev_t1.raw()).unwrap_or(0.0);
+            G_ROUTE.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
+        }
         let rb = self.stage.read_f32(ST_ROUTE, 16);
         let ids: Vec<i32> = rb[8..16]
             .iter()
@@ -1991,8 +2139,21 @@ impl InklingEngine {
 
         acc(&T_ROUTE, tp);
         let tp = Instant::now();
-        Self::moe_forward(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), &self.stream)?;
+        if gpu {
+            self.ev_t0.record(&self.stream)?;
+        }
+        Self::moe_forward(&mut self.pool, &self.sc, &self.stage, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), &self.stream, &self.ev_t2, &self.ev_t3)?;
+        if gpu {
+            self.ev_t1.record(&self.stream)?;
+        }
         let pin5 = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.moe_out, 2304)])?;
+        if gpu {
+            let ms = |a: &CudaEvent, b: &CudaEvent| sys::event_elapsed_ms(a.raw(), b.raw()).unwrap_or(0.0);
+            G_MOE.fetch_add(ms_us(ms(&self.ev_t0, &self.ev_t1)), std::sync::atomic::Ordering::Relaxed);
+            G_MOE_GU.fetch_add(ms_us(ms(&self.ev_t0, &self.ev_t2)), std::sync::atomic::Ordering::Relaxed);
+            G_MOE_DN.fetch_add(ms_us(ms(&self.ev_t2, &self.ev_t3)), std::sync::atomic::Ordering::Relaxed);
+            G_MOE_WS.fetch_add(ms_us(ms(&self.ev_t3, &self.ev_t1)), std::sync::atomic::Ordering::Relaxed);
+        }
         acc(&T_MOE, tp);
         let moeh = f32s(&pin5.as_slice()[..9216]);
         let mut cur_new = vec![0f32; dim];
@@ -2009,15 +2170,19 @@ impl InklingEngine {
     /// Weights are read from VRAM pool slots; an expert the pager could not
     /// slot falls back to its pinned host blob (zero-copy, the pre-pool path).
     #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
+    #[expect(clippy::too_many_lines, reason = "one linear expert pipeline; splitting it would hide the data flow")]
     fn moe_forward(
         pool: &mut ExpertPool,
         sc: &Scratch,
+        stage: &Stage,
         layer_ix: usize,
         situ_beta: f32,
         situ_linear_beta: f32,
         ids: &[i32],
         w8: &DeviceSlice,
         stream: &CudaStream,
+        ev_gu_t: &CudaEvent,
+        ev_dn_t: &CudaEvent,
     ) -> Result<()> {
         let ids_u: Vec<u32> = ids.iter().map(|&e| u32::try_from(e).unwrap_or(0)).collect();
         let layer_u = u32::try_from(layer_ix).unwrap_or(0);
@@ -2055,45 +2220,199 @@ impl InklingEngine {
             pool.staged_bytes += u64::try_from(g.bytes).unwrap_or(0);
         }
         pool.ev_dn.record(&pool.h2d)?;
-        stream.wait_event(&pool.ev_gu)?;
-        for (sl, &eid) in ids.iter().enumerate() {
-            let eix = usize::try_from(eid).unwrap_or(0);
-            let g = pool.geom[layer_ix][eix];
-            // cache slot, or the pinned host blob when the pager ran dry
-            let host = slots[sl] == inkwell_pager::NONE;
-            let x_off = if host { g.host_off } else { slots[sl] as usize * stride };
-            let blob = if host { &pool.host[layer_ix] } else { &pool.cache };
-            let gu_g = erng(&sc.gu, sl * 2304, 1152);
-            let suh = blob.range(x_off + g.off[1], ExpertGeom::suh_bytes(&g.gate));
-            exl3::had_in(&sc.fcur_n, &suh, &sc.xh, g.gate.k, stream)?;
-            let trel = blob.range(x_off + g.off[0], g.gate.trel_bytes());
-            exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.gate.k, g.gate.n, g.gate.rate, g.gate.nky, stream)?;
-            let svh = blob.range(x_off + g.off[2], ExpertGeom::svh_bytes(&g.gate));
-            exl3::had_out(&sc.t, &svh, &gu_g, g.gate.n, g.gate.nky, g.gate.n, stream)?;
-            let gu_u = erng(&sc.gu, sl * 2304 + 1152, 1152);
-            let suh = blob.range(x_off + g.off[4], ExpertGeom::suh_bytes(&g.up));
-            exl3::had_in(&sc.fcur_n, &suh, &sc.xh, g.up.k, stream)?;
-            let trel = blob.range(x_off + g.off[3], g.up.trel_bytes());
-            exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.up.k, g.up.n, g.up.rate, g.up.nky, stream)?;
-            let svh = blob.range(x_off + g.off[5], ExpertGeom::svh_bytes(&g.up));
-            exl3::had_out(&sc.t, &svh, &gu_u, g.up.n, g.up.nky, g.up.n, stream)?;
+        // Fused path: the multi-expert kernels address weights through
+        // per-expert base pointers (pool slot, or the pinned host blob for
+        // an expert the pager could not slot), so a miss reads zero-copy
+        // inside the gemv instead of gating the visit on its staging copy.
+        let fused = FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && ids.len() == 8
+            && {
+                let g0 = &pool.geom[layer_ix][usize::try_from(ids[0]).unwrap_or(0)];
+                let same = |a: &ProjGeom, b: &ProjGeom| {
+                    a.k == b.k && a.n == b.n && a.rate.ka == b.rate.ka && a.rate.halfk == b.rate.halfk
+                };
+                ids.iter().all(|&eid| {
+                    let g = &pool.geom[layer_ix][usize::try_from(eid).unwrap_or(0)];
+                    g.off == g0.off && same(&g.gate, &g0.gate) && same(&g.up, &g0.up) && same(&g.down, &g0.down)
+                })
+            };
+        if fused {
+            // chain semantics: the gate/up fills complete before the kernels
+            // read their slots, and the down fills before the down kernels;
+            // an expert the pager could not slot falls back to the per-expert
+            // chain (its zero-copy host path stays chain-only)
+            let all_slotted = slots.iter().all(|&s| s != inkwell_pager::NONE);
+            if all_slotted {
+                stream.wait_event(&pool.ev_gu)?;
+                let g0 = &pool.geom[layer_ix][usize::try_from(ids[0]).unwrap_or(0)];
+                let cache_base = pool.cache.as_ptr() as usize;
+                let mut bases = [0u64; 8];
+                for (i, s) in slots.iter().enumerate() {
+                    bases[i] = (cache_base + usize::try_from(*s).unwrap_or(0) * stride) as u64;
+                }
+                stage.write_u64s(ST_SLOTS, &bases);
+                sys::memcpy_async(
+                    sc.slots_dev.as_ptr().cast(),
+                    stage.src(ST_SLOTS).cast(),
+                    64,
+                    sys::MEMCPY_H2D,
+                    stream.raw(),
+                )?;
+                let pairable = |ka: u8, halfk: bool| {
+                    let w =
+                        (if halfk { 256 * usize::from(ka) + 128 } else { 256 * usize::from(ka) }) / 32;
+                    3 * usize::from(ka) + usize::from(halfk) + 16 <= 32 && w % 4 == 0
+                };
+                let (kg, ng) = (g0.gate.k, g0.gate.n);
+                let (kd, nd) = (g0.down.k, g0.down.n);
+                // SAFETY/ABI: the kernels read the u64 base pointers from this
+                // 64 B device buffer; the allocation is at least 8-byte aligned
+                #[expect(clippy::cast_ptr_alignment, reason = "64 B alloc holds 8-byte base pointers")]
+                let base = sc.slots_dev.as_ptr().cast::<u64>();
+                let xh = sc.xh_me.as_f32();
+                let t = sc.t.as_f32();
+                // gate+up: 16 rows (expert*2 + proj) in one launch per stage
+                // the stream-decode core beats the ring pipeline on these
+                // batched narrow shapes; `INKWELL_FUSED_RING=1` opts back out
+                let use_sgemv = std::env::var_os("INKWELL_FUSED_RING").is_none();
+                unsafe {
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 base pointers")]
+                    {
+                        inkwell_inkling_moe_had_in(
+                            sc.fcur_n.as_f32(), base, 0, 0,
+                            g0.off[1] as i64, g0.off[4] as i64, xh, kg as i32, 16, 2, stream.raw(),
+                        );
+                        if use_sgemv {
+                            inkwell_inkling_moe_gemv_s(
+                                base, g0.off[0] as i64, g0.off[3] as i64, xh, t,
+                                (kg / 16) as i32, (ng / 16) as i32,
+                                i32::from(g0.gate.rate.ka), i32::from(g0.gate.rate.halfk),
+                                g0.gate.nky as i32, 16, 2, stream.raw(),
+                            );
+                        } else {
+                            inkwell_inkling_moe_gemv(
+                                base, g0.off[0] as i64, g0.off[3] as i64, xh, t,
+                                (kg / 16) as i32, (ng / 16) as i32,
+                                i32::from(g0.gate.rate.ka), i32::from(g0.gate.rate.halfk),
+                                g0.gate.nky as i32, 16, 2,
+                                i32::from(pairable(g0.gate.rate.ka, g0.gate.rate.halfk)), stream.raw(),
+                            );
+                        }
+                        inkwell_inkling_moe_had_out(
+                            t, base, 2304, 1152,
+                            g0.off[2] as i64, g0.off[5] as i64, sc.gu.as_f32(),
+                            ng as i32, g0.gate.nky as i32, 16, 2, stream.raw(),
+                        );
+                    }
+                }
+                if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+                    ev_gu_t.record(stream)?;
+                }
+                // hidden = situ(gate, up) for all 8 slots, then the down projections
+                exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
+                stream.wait_event(&pool.ev_dn)?;
+                unsafe {
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 base pointers")]
+                    {
+                        inkwell_inkling_moe_had_in(
+                            sc.hid.as_f32(), base, kd as i64, 0,
+                            g0.off[7] as i64, g0.off[7] as i64, xh, kd as i32, 8, 1, stream.raw(),
+                        );
+                        if use_sgemv {
+                            inkwell_inkling_moe_gemv_s(
+                                base, g0.off[6] as i64, g0.off[6] as i64, xh, t,
+                                (kd / 16) as i32, (nd / 16) as i32,
+                                i32::from(g0.down.rate.ka), i32::from(g0.down.rate.halfk),
+                                g0.down.nky as i32, 8, 1, stream.raw(),
+                            );
+                        } else {
+                            inkwell_inkling_moe_gemv(
+                                base, g0.off[6] as i64, g0.off[6] as i64, xh, t,
+                                (kd / 16) as i32, (nd / 16) as i32,
+                                i32::from(g0.down.rate.ka), i32::from(g0.down.rate.halfk),
+                                g0.down.nky as i32, 8, 1,
+                                i32::from(pairable(g0.down.rate.ka, g0.down.rate.halfk)), stream.raw(),
+                            );
+                        }
+                        inkwell_inkling_moe_had_out(
+                            t, base, 2304, 0,
+                            g0.off[8] as i64, g0.off[8] as i64, sc.dn.as_f32(),
+                            nd as i32, g0.down.nky as i32, 8, 1, stream.raw(),
+                        );
+                    }
+                }
+                if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+                    ev_dn_t.record(stream)?;
+                }
+                exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
+                pool.ev_cd.record(stream)?;
+                return Ok(());
+            }
+        }
+        // hit experts first: their weights are already resident, so their
+        // gemvs run while the copy engine fills the misses; only a missing
+        // expert's own kernels queue behind its fill
+        let miss_ids: Vec<u32> = fills.iter().map(|&(_, e, _)| e).collect();
+        for wait in [false, true] {
+            if wait {
+                stream.wait_event(&pool.ev_gu)?;
+            }
+            for (sl, &eid) in ids.iter().enumerate() {
+                let eix = usize::try_from(eid).unwrap_or(0);
+                if miss_ids.contains(&(u32::try_from(eix).unwrap_or(u32::MAX))) != wait {
+                    continue;
+                }
+                let g = pool.geom[layer_ix][eix];
+                // cache slot, or the pinned host blob when the pager ran dry
+                let host = slots[sl] == inkwell_pager::NONE;
+                let x_off = if host { g.host_off } else { slots[sl] as usize * stride };
+                let blob = if host { &pool.host[layer_ix] } else { &pool.cache };
+                let gu_g = erng(&sc.gu, sl * 2304, 1152);
+                let suh = blob.range(x_off + g.off[1], ExpertGeom::suh_bytes(&g.gate));
+                exl3::had_in(&sc.fcur_n, &suh, &sc.xh, g.gate.k, stream)?;
+                let trel = blob.range(x_off + g.off[0], g.gate.trel_bytes());
+                exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.gate.k, g.gate.n, g.gate.rate, g.gate.nky, stream)?;
+                let svh = blob.range(x_off + g.off[2], ExpertGeom::svh_bytes(&g.gate));
+                exl3::had_out(&sc.t, &svh, &gu_g, g.gate.n, g.gate.nky, g.gate.n, stream)?;
+                let gu_u = erng(&sc.gu, sl * 2304 + 1152, 1152);
+                let suh = blob.range(x_off + g.off[4], ExpertGeom::suh_bytes(&g.up));
+                exl3::had_in(&sc.fcur_n, &suh, &sc.xh, g.up.k, stream)?;
+                let trel = blob.range(x_off + g.off[3], g.up.trel_bytes());
+                exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.up.k, g.up.n, g.up.rate, g.up.nky, stream)?;
+                let svh = blob.range(x_off + g.off[5], ExpertGeom::svh_bytes(&g.up));
+                exl3::had_out(&sc.t, &svh, &gu_u, g.up.n, g.up.nky, g.up.n, stream)?;
+            }
+        }
+        let gpu = PROF_GPU.load(std::sync::atomic::Ordering::Relaxed);
+        if gpu {
+            ev_gu_t.record(stream)?;
         }
         // hidden = situ(gate, up) for all 8 slots, then the down projections
         exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
-        stream.wait_event(&pool.ev_dn)?;
-        for (sl, &eid) in ids.iter().enumerate() {
-            let eix = usize::try_from(eid).unwrap_or(0);
-            let g = pool.geom[layer_ix][eix];
-            let host = slots[sl] == inkwell_pager::NONE;
-            let x_off = if host { g.host_off } else { slots[sl] as usize * stride };
-            let blob = if host { &pool.host[layer_ix] } else { &pool.cache };
-            let hid_s = erng(&sc.hid, sl * 1152, 1152);
-            let suh = blob.range(x_off + g.off[7], ExpertGeom::suh_bytes(&g.down));
-            exl3::had_in(&hid_s, &suh, &sc.xh, g.down.k, stream)?;
-            let trel = blob.range(x_off + g.off[6], g.down.trel_bytes());
-            exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.down.k, g.down.n, g.down.rate, g.down.nky, stream)?;
-            let svh = blob.range(x_off + g.off[8], ExpertGeom::svh_bytes(&g.down));
-            exl3::had_out(&sc.t, &svh, &erng(&sc.dn, sl * 2304, 2304), 2304, g.down.nky, 2304, stream)?;
+        for wait in [false, true] {
+            if wait {
+                stream.wait_event(&pool.ev_dn)?;
+            }
+            for (sl, &eid) in ids.iter().enumerate() {
+                let eix = usize::try_from(eid).unwrap_or(0);
+                if miss_ids.contains(&(u32::try_from(eix).unwrap_or(u32::MAX))) != wait {
+                    continue;
+                }
+                let g = pool.geom[layer_ix][eix];
+                let host = slots[sl] == inkwell_pager::NONE;
+                let x_off = if host { g.host_off } else { slots[sl] as usize * stride };
+                let blob = if host { &pool.host[layer_ix] } else { &pool.cache };
+                let hid_s = erng(&sc.hid, sl * 1152, 1152);
+                let suh = blob.range(x_off + g.off[7], ExpertGeom::suh_bytes(&g.down));
+                exl3::had_in(&hid_s, &suh, &sc.xh, g.down.k, stream)?;
+                let trel = blob.range(x_off + g.off[6], g.down.trel_bytes());
+                exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.down.k, g.down.n, g.down.rate, g.down.nky, stream)?;
+                let svh = blob.range(x_off + g.off[8], ExpertGeom::svh_bytes(&g.down));
+                exl3::had_out(&sc.t, &svh, &erng(&sc.dn, sl * 2304, 2304), 2304, g.down.nky, 2304, stream)?;
+            }
+        }
+        if gpu {
+            ev_dn_t.record(stream)?;
         }
         exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
         pool.ev_cd.record(stream)?;
@@ -2368,6 +2687,13 @@ impl InklingEngine {
             "prof ms: mix {:.1} ctrl {:.1} attn {:.1} wo {:.1} ffn {:.1} route {:.1} moe {:.1} head {:.1}",
             g(&T_MIX), g(&T_CTRL), g(&T_ATTN), g(&T_WO), g(&T_FFN), g(&T_ROUTE), g(&T_MOE), g(&T_HEAD)
         );
+        if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "gpu ms: ctrl {:.1} attn {:.1} route {:.1} moe {:.1} (gu {:.1} dn {:.1} ws {:.1})",
+                g(&G_CTRL), g(&G_ATTN), g(&G_ROUTE), g(&G_MOE),
+                g(&G_MOE_GU), g(&G_MOE_DN), g(&G_MOE_WS)
+            );
+        }
     }
 }
 
