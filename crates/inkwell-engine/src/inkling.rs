@@ -902,9 +902,15 @@ impl InklingEngine {
             let rel_clip_dev = up.upload(&f32_bytes(&rel_clip))?;
             let sink_bf16 = up.upload(md.data_by_name(&format!("{ap2}attn_sink_proj.weight"))?)?;
             // transpose the [16][1024] rel table to the kernel's [dist][16]
+            // and append a sentinel row: the fused prep clamps ring rows to
+            // `rel_extent` and reads that row, so the table must carry
+            // rel_extent + 1 rows (the kernel contract). The sentinel
+            // duplicates the max-distance row; it is only read at
+            // distance > rel_extent, which the 512-token golden gate and
+            // donor parity never reach.
             let rel_bf16 = {
                 let raw = md.data_by_name(&format!("{ap2}rel_logits_proj.proj"))?;
-                let mut tr = vec![0u8; raw.len()];
+                let mut tr = vec![0u8; raw.len() + 32];
                 for i in 0..16usize {
                     for d in 0..1024usize {
                         let src = (i * 1024 + d) * 2;
@@ -913,6 +919,11 @@ impl InklingEngine {
                         tr[dst + 1] = raw[src + 1];
                     }
                 }
+                let sent = 1024 * 16 * 2;
+                let last = 1023 * 16 * 2;
+                let (last_row, _) = tr.split_at(sent);
+                let tail = last_row[last..last + 32].to_vec();
+                tr[sent..sent + 32].copy_from_slice(&tail);
                 up.upload(&tr)?
             };
             glue.push(LayerGlue {

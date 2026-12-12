@@ -51,7 +51,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run = |eng: &mut InklingEngine, warm: bool| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
         let t0 = Instant::now();
         eng.reset();
+        let t_pf = Instant::now();
         eng.prefill(&prompt[..prompt.len() - 1])?;
+        let pf_s = t_pf.elapsed().as_secs_f64();
+        let pf_n = (prompt.len() - 1).max(1);
+        eprintln!(
+            "{}prefill {pf_n} tok in {pf_s:.2}s = {:.1} tok/s ({:.2} ms/tok)",
+            if warm { "[warm] " } else { "" },
+            pf_n as f64 / pf_s,
+            pf_s * 1000.0 / pf_n as f64
+        );
         let mut id = prompt[prompt.len() - 1];
         let mut gen: Vec<u32> = Vec::with_capacity(gens);
         let first = eng.step_greedy(id)?;
