@@ -349,13 +349,15 @@ fn moe_fused_matches_chain() {
                 let act = refops::swiglu_ref(&gu, 1, FF);
                 let want_dn = chain_ref(&bank, *slot, &x[row * K..(row + 1) * K]);
                 let rel = |md: f64, r: &[f32]| md / r.iter().fold(1e-30f64, |a, &v| a.max(f64::from(v).abs()));
-                for (md, r, st) in [
-                    (maxdiff(&y_g, &got_gu[p * 2 * FF..p * 2 * FF + FF]), &y_g, "gate"),
-                    (maxdiff(&y_u, &got_gu[p * 2 * FF + FF..(p + 1) * 2 * FF]), &y_u, "up"),
-                    (maxdiff(&act, &got_act[p * FF..(p + 1) * FF]), &act, "act"),
-                    (maxdiff(&want_dn, &got_dn[p]), &want_dn, "down"),
-                ] {
-                    let r = rel(md, r);
+                let stages = [
+                    (&y_g[..], &got_gu[p * 2 * FF..p * 2 * FF + FF], "gate"),
+                    (&y_u[..], &got_gu[p * 2 * FF + FF..(p + 1) * 2 * FF], "up"),
+                    (&act[..], &got_act[p * FF..(p + 1) * FF], "act"),
+                    (&want_dn[..], &got_dn[p][..], "down"),
+                ];
+                for (want, got, st) in stages {
+                    let md = maxdiff(want, got);
+                    let r = rel(md, want);
                     if r > worst_rel {
                         worst_rel = r;
                         worst_pair = p;

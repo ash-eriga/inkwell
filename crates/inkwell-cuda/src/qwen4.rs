@@ -1865,6 +1865,12 @@ pub fn moe_gate_up(
     if !(1..=4).contains(&np) || n_items == 0 {
         return Err(Error::Invalid(format!("{ctx}: np {np} / items {n_items}")));
     }
+    // the fused kernels stage np activation planes in 48 KB of smem
+    if np * k * 4 > 48 * 1024 {
+        return Err(Error::Invalid(format!(
+            "{ctx}: np {np} x k {k} exceeds the 48 KB staged-plane budget"
+        )));
+    }
     let o = |v: usize| -> Result<i64> {
         i64::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: offset {v}")))
     };
@@ -1928,6 +1934,12 @@ pub fn moe_down(
     let ctx = "q4_moe_down";
     if !(1..=4).contains(&np) || n_items == 0 {
         return Err(Error::Invalid(format!("{ctx}: np {np} / items {n_items}")));
+    }
+    // the fused kernels stage np activation planes in 48 KB of smem
+    if np * k * 4 > 48 * 1024 {
+        return Err(Error::Invalid(format!(
+            "{ctx}: np {np} x k {k} exceeds the 48 KB staged-plane budget"
+        )));
     }
     let o = |v: usize| -> Result<i64> {
         i64::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: offset {v}")))
