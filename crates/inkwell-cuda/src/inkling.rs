@@ -434,6 +434,36 @@ unsafe extern "C" {
         fo: i32,
         stream: crate::sys::cudaStream_t,
     );
+    #[allow(clippy::too_many_arguments)]
+    fn inkwell_ctrl_triad(
+        x0: *const *const f32,
+        x1: *const *const f32,
+        down: *const *const u8,
+        gates: *const *mut f32,
+        wg: *const *const u8,
+        wf: *const *const u8,
+        cur: *const *const f32,
+        msg: *const *const f32,
+        dst: *const *mut f32,
+        n: i32,
+        eps: f32,
+        stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    fn inkwell_ctrl_one(
+        x0: *const f32,
+        x1: *const f32,
+        down: *const u8,
+        gate: *mut f32,
+        wg: *const u8,
+        wf: *const u8,
+        cur: *const f32,
+        msg: *const f32,
+        dst: *mut f32,
+        n: i32,
+        eps: f32,
+        stream: crate::sys::cudaStream_t,
+    );
     fn inkwell_gate_router_fused(
         w: *const u8,
         x: *const f32,
@@ -1374,6 +1404,127 @@ pub fn gf_apply(
             dst.as_f32(),
             n_i,
             fo_i,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// One controller in the fused rms2down + gain/forget launches (port of
+/// master's controller triad): the down projection folds the two RMS norms,
+/// the gain/forget dots fold the ctrl apply. All views are device buffers.
+pub struct CtrlTriadIo<'a> {
+    /// Attention input the controller gates (rms-normed on the fly).
+    pub cur: &'a DeviceSlice,
+    /// Message the controller mixes in.
+    pub msg: &'a DeviceSlice,
+    /// Down projection, `[64][2n]` bf16 packed pairs.
+    pub down: &'a DeviceSlice,
+    /// 64 f32 gate: written by the down projection, read by the gain/forget
+    /// dots.
+    pub gate: &'a DeviceSlice,
+    /// Gain weights, `[n][64]` bf16 packed pairs.
+    pub gain: &'a DeviceSlice,
+    /// Forget weights, `[n][64]` bf16 packed pairs.
+    pub forget: &'a DeviceSlice,
+    /// Output, `n` f32 (usually `cur`, in place).
+    pub dst: &'a DeviceSlice,
+}
+
+const CTRL_EPS: f32 = 1e-6;
+
+/// Three controllers in two launches: `rms2down` over the triad (one block
+/// column each), then the gain/forget dots + ctrl apply (one warp per
+/// element). Mirrors master's `ink_launch_ctrl_triad`.
+///
+/// # Errors
+/// [`Error::Invalid`] on a zero extent, [`Error::Cuda`] when the launch fails.
+pub fn ctrl_triad(ios: &[CtrlTriadIo<'_>; 3], n: usize, stream: &CudaStream) -> Result<()> {
+    let ctx = "ctrl_triad";
+    if n == 0 {
+        return Err(invalid(ctx, "n must be positive"));
+    }
+    let n_i = dim(ctx, "n", n)?;
+    let mut x0 = [std::ptr::null(); 3];
+    let mut x1 = [std::ptr::null(); 3];
+    let mut down = [std::ptr::null(); 3];
+    let mut gates = [std::ptr::null_mut(); 3];
+    let mut wg = [std::ptr::null(); 3];
+    let mut wf = [std::ptr::null(); 3];
+    let mut cur = [std::ptr::null(); 3];
+    let mut msg = [std::ptr::null(); 3];
+    let mut dst = [std::ptr::null_mut(); 3];
+    for (i, io) in ios.iter().enumerate() {
+        x0[i] = io.cur.as_f32();
+        x1[i] = io.msg.as_f32();
+        down[i] = io.down.as_const_ptr();
+        gates[i] = io.gate.as_f32();
+        wg[i] = io.gain.as_const_ptr();
+        wf[i] = io.forget.as_const_ptr();
+        cur[i] = io.cur.as_f32();
+        msg[i] = io.msg.as_f32();
+        dst[i] = io.dst.as_f32();
+    }
+    // SAFETY: each `down` holds 64 * 2n bf16 pairs, each `gain`/`forget` n
+    // rows of 64 pairs, each `gate` 64 f32, and each of `cur`/`msg`/`dst` n
+    // f32; all are live device buffers for the duration of the launches.
+    unsafe {
+        inkwell_ctrl_triad(
+            x0.as_ptr(),
+            x1.as_ptr(),
+            down.as_ptr(),
+            gates.as_ptr(),
+            wg.as_ptr(),
+            wf.as_ptr(),
+            cur.as_ptr(),
+            msg.as_ptr(),
+            dst.as_ptr(),
+            n_i,
+            CTRL_EPS,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Single controller (the FFN one) in the same two fused launches.
+///
+/// # Errors
+/// [`Error::Invalid`] on a zero extent, [`Error::Cuda`] when the launch fails.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "launch ABI mirrors the C signature"
+)]
+pub fn ctrl_one(
+    cur: &DeviceSlice,
+    msg: &DeviceSlice,
+    down: &DeviceSlice,
+    gate: &DeviceSlice,
+    gain: &DeviceSlice,
+    forget: &DeviceSlice,
+    dst: &DeviceSlice,
+    n: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "ctrl_one";
+    if n == 0 {
+        return Err(invalid(ctx, "n must be positive"));
+    }
+    let n_i = dim(ctx, "n", n)?;
+    // SAFETY: same buffer contracts as `ctrl_triad`, for the single member.
+    unsafe {
+        inkwell_ctrl_one(
+            cur.as_f32(),
+            msg.as_f32(),
+            down.as_const_ptr(),
+            gate.as_f32(),
+            gain.as_const_ptr(),
+            forget.as_const_ptr(),
+            cur.as_f32(),
+            msg.as_f32(),
+            dst.as_f32(),
+            n_i,
+            CTRL_EPS,
             stream.raw(),
         );
     }

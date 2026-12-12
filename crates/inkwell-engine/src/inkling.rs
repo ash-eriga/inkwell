@@ -806,6 +806,8 @@ struct Scratch {
     bank: DeviceSlice,      // [32][2304] device block ring
     bank_outs: DeviceSlice, // [6][2304] per-loop-pass frozen residual
     msgs: DeviceSlice,      // [4][2304] loop-pass mixed messages
+    dense_ws: DeviceSlice,  // fused dense-projection scratch: per projection
+                            // [xh: k][t: 8n][ctr: 512] (5 attn + wo)
 }
 
 /// The Inkling-2-Mini engine: one session, host-resident residual state,
@@ -1665,8 +1667,15 @@ impl InklingEngine {
             bank: alloc_f32(32 * 2304)?,
             bank_outs: alloc_f32(6 * 2304)?,
             msgs: alloc_f32(4 * 2304)?,
+            // wq|wg (n 3072): 2304+24576+512, wk|wv (1024): 11008,
+            // wr (384): 5888, wo (k 3072, n 2304): 22016
+            dense_ws: alloc_f32(2 * 27_392 + 2 * 11_008 + 5_888 + 22_016)?,
         };
         let bytes = Self::sc_total(&sc);
+        // the fused dense GEMVs' strip counters must start at zero (the
+        // kernels self-reset them after every launch)
+        sys::memset_async(sc.dense_ws.as_ptr().cast(), 0, sc.dense_ws.len(), null_stream)?;
+        sys::stream_sync(null_stream)?;
         Ok((sc, bytes))
     }
 
@@ -1682,7 +1691,7 @@ impl InklingEngine {
             sc.w8.len(), sc.moe_out.len(), sc.part.len(), sc.cur_h.len(), sc.logits.len(),
             sc.gate_all.len(), sc.g3.len(), sc.route_out.len(), sc.arg_id.len(),
             sc.arg_val.len(), sc.cur.len(), sc.fcur.len(), sc.prelude.len(),
-            sc.bank.len(), sc.bank_outs.len(), sc.msgs.len(),
+            sc.bank.len(), sc.bank_outs.len(), sc.msgs.len(), sc.dense_ws.len(),
         ]
         .iter()
         .sum()
@@ -1774,12 +1783,12 @@ impl InklingEngine {
         Ok(())
     }
 
-    /// Loop-controller segment: device pack (rms2cat) -> ctrl gemv chain ->
-    /// tanh-gain apply straight into the inputs. `wide` selects the
-    /// 3-column (attention) or 1-column (ffn) controller pack. The apply
-    /// kernel reads the raw chain output (it applies the tanh gain itself,
-    /// so the old softcap launch is gone) and every pointer is a stable
-    /// scratch buffer, so the segment stays graph-capturable.
+    /// Loop-controller segment: fused rms2down + gain/forget launches (the
+    /// legacy rms2cat -> ctrl gemv chain -> tanh-gain apply survives behind
+    /// `INKWELL_NO_CTRL_FUSE=1`) straight into the inputs. `wide` selects the
+    /// 3-column (attention) or 1-column (ffn) controller pack. The fused
+    /// gain/forget kernel applies the tanh gain itself, and every pointer is
+    /// a stable scratch buffer, so the segment stays graph-capturable.
     #[allow(clippy::fn_params_excessive_bools)]
     fn seg_ctrl_build(&mut self, layer_ix: usize, wide: bool) -> Result<()> {
         let stream = &self.stream;
@@ -1789,6 +1798,65 @@ impl InklingEngine {
         } else {
             (4608, 192, 3 * 4608)
         };
+        // Fused path (INKWELL_NO_CTRL_FUSE=1 restores the rms2cat + matvec
+        // chain below): the down projection folds both RMS norms, the
+        // gain/forget dots fold the tanh-gain apply. Two launches per
+        // controller group, fixed grids, stable scratch pointers.
+        if !std::env::var_os("INKWELL_NO_CTRL_FUSE").is_some() {
+            if wide {
+                let m0 = erng(&self.sc.msgs, 0, 2304);
+                let m1 = erng(&self.sc.msgs, 2304, 2304);
+                let m2 = erng(&self.sc.msgs, 2 * 2304, 2304);
+                let gq = erng(&self.sc.gate_all, 0, 64);
+                let gk = erng(&self.sc.gate_all, 64, 64);
+                let gv = erng(&self.sc.gate_all, 128, 64);
+                let ios = [
+                    ink::CtrlTriadIo {
+                        cur: &self.sc.in0,
+                        msg: &m0,
+                        down: &self.ws.ctrl_down[li][0].dev,
+                        gate: &gq,
+                        gain: &self.ws.ctrl_gf[li][0].0.dev,
+                        forget: &self.ws.ctrl_gf[li][0].1.dev,
+                        dst: &self.sc.in0,
+                    },
+                    ink::CtrlTriadIo {
+                        cur: &self.sc.in1,
+                        msg: &m1,
+                        down: &self.ws.ctrl_down[li][1].dev,
+                        gate: &gk,
+                        gain: &self.ws.ctrl_gf[li][1].0.dev,
+                        forget: &self.ws.ctrl_gf[li][1].1.dev,
+                        dst: &self.sc.in1,
+                    },
+                    ink::CtrlTriadIo {
+                        cur: &self.sc.in2,
+                        msg: &m2,
+                        down: &self.ws.ctrl_down[li][2].dev,
+                        gate: &gv,
+                        gain: &self.ws.ctrl_gf[li][2].0.dev,
+                        forget: &self.ws.ctrl_gf[li][2].1.dev,
+                        dst: &self.sc.in2,
+                    },
+                ];
+                ink::ctrl_triad(&ios, 2304, stream)?;
+            } else {
+                let msg3 = erng(&self.sc.msgs, 3 * 2304, 2304);
+                let gate = erng(&self.sc.gate_all, gate_base, 64);
+                ink::ctrl_one(
+                    &self.sc.fcur,
+                    &msg3,
+                    &self.ws.ctrl_down[li][3].dev,
+                    &gate,
+                    &self.ws.ctrl_gf[li][3].0.dev,
+                    &self.ws.ctrl_gf[li][3].1.dev,
+                    &self.sc.fcur,
+                    2304,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
         let pb = erng(&self.sc.ctrl_pack, if wide { 0 } else { 3 * 4608 }, pack_n);
         // pack rows: wide = [in0, msg0, in1, msg1, in2, msg2];
         // narrow = [fcur, msg3]
@@ -1938,11 +2006,73 @@ impl InklingEngine {
         let wv = &self.ws.exl3[layer_ix][2];
         let wr = &self.ws.exl3[layer_ix][3];
         let wg = &self.ws.exl3[layer_ix][5];
-        wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 0, 3072), stream)?;
-        wk.forward(&self.sc.in1, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
-        wv.forward(&self.sc.in2, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 4 * 3072, 1024), stream)?;
-        wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 2 * 3072, 384), stream)?;
-        wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)?;
+        // fused dense path (origin/master's batchf): one merged had_in and one
+        // batched gemv+had_out launch for the five same-K projections; every
+        // output stays bit-identical to the per-projection chain below.
+        // The CH2/stream cores cover kk = ka*2+halfk in 3..=8 and 10 only.
+        let dense_kk_ok = [wq, wk, wv, wr, wg].iter().all(|w| {
+            let kk = i32::from(w.rate.ka) * 2 + i32::from(w.rate.halfk);
+            (3..=8).contains(&kk) || kk == 10
+        });
+        if std::env::var_os("INKWELL_NO_DENSE_FUSE").is_none() && dense_kk_ok {
+            const WQ: usize = 0;
+            const WK: usize = 27_392;
+            const WV: usize = 38_400;
+            const WR: usize = 49_408;
+            const WG: usize = 55_296;
+            let weights = [wq, wk, wv, wr, wg];
+            let inputs = [&self.sc.in0, &self.sc.in1, &self.sc.in2, &self.sc.in0, &self.sc.in0];
+            let outs = [
+                erng(&self.sc.qkvr_proj, 0, 3072),
+                erng(&self.sc.qkvr_proj, 3 * 3072, 1024),
+                erng(&self.sc.qkvr_proj, 4 * 3072, 1024),
+                erng(&self.sc.qkvr_proj, 2 * 3072, 384),
+                self.sc.gate_lin.range(0, self.sc.gate_lin.len()),
+            ];
+            let offs = [WQ, WK, WV, WR, WG];
+            let xs: Vec<&DeviceSlice> = inputs.to_vec();
+            let suhs: Vec<&DeviceSlice> = weights.iter().map(|w| &w.suh).collect();
+            let xhs: Vec<DeviceSlice> = offs
+                .iter()
+                .map(|&off| erng(&self.sc.dense_ws, off, 2304))
+                .collect();
+            let xhs: Vec<&DeviceSlice> = xhs.iter().collect();
+            exl3::dense_had_in_n(&xs, &suhs, &xhs, 2304, stream)?;
+            let tgt = i64::from(exl3::DenseGemvBatchArgs::split_k_target());
+            let mut projs: Vec<exl3::DenseGemvProj> = Vec::with_capacity(5);
+            for (z, w) in weights.iter().enumerate() {
+                let (tk, tn) = exl3::proj_shape(w.k, w.n)?;
+                let nb = (tn + 7) / 8;
+                let mut nky = 1i32;
+                while i64::from(nb) * i64::from(nky) < tgt && nky < 8 && nky * 2 <= tk {
+                    nky *= 2;
+                }
+                let base = self.sc.dense_ws.as_f32();
+                projs.push(exl3::DenseGemvProj {
+                    trel: w.trel.as_const_ptr().cast(),
+                    xh: unsafe { base.add(offs[z]) },
+                    svh: w.svh.as_const_ptr().cast(),
+                    y: outs[z].as_f32(),
+                    t: unsafe { base.add(offs[z] + 2304) },
+                    ctr: unsafe { base.add(offs[z] + 2304 + 8 * w.n).cast::<i32>() },
+                    tk,
+                    tn,
+                    ka: i32::from(w.rate.ka),
+                    halfk: i32::from(w.rate.halfk),
+                    nky,
+                    nb,
+                });
+            }
+            let args = exl3::DenseGemvBatchArgs::build(&projs)
+                .ok_or_else(|| Error::Invalid("dense gemv batch exceeds 512 blocks".into()))?;
+            exl3::dense_gemv_batchf(&args, stream)?;
+        } else {
+            wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 0, 3072), stream)?;
+            wk.forward(&self.sc.in1, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
+            wv.forward(&self.sc.in2, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 4 * 3072, 1024), stream)?;
+            wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 2 * 3072, 384), stream)?;
+            wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)?;
+        }
         if let (Some(kp), Some(vp)) = (&self.ws.kconv_proj[layer_ix], &self.ws.vconv_proj[layer_ix]) {
             ink::kv_sconv(&kp.dev, &vp.dev, &self.sc.in1, &self.sc.in2, &erng(&self.sc.dynkv, 0, 32), &erng(&self.sc.dynkv, 32, 32), 32, 1152, stream)?;
         }
@@ -2005,31 +2135,84 @@ impl InklingEngine {
             q_s2: 128,
             b_s2: bstride,
         };
-        // always the split path: the exact kernel has no device-n_kv override,
-        // and the graph must stay shape-stable while n_kv grows
-        ink::attn_decode_split(
-            &k_view,
-            &v_view,
-            &q_dev,
-            &bias,
-            &self.sc.zeros,
-            &self.sc.part,
-            &self.sc.attn_out,
-            24,
-            8,
-            if use_dnk { cap } else { nkv_live },
-            if use_dnk { Some(&self.nkv_dev) } else { None },
-            if use_dnk && is_swa { Some(&self.kvoff_dev) } else { None },
-            st,
-            ink::KvFormat::F16,
-            512,
-            ATTN_SCALE,
-            stream,
-        )?;
+        // exact single-block GQA3 attention with the live length behind
+        // `nkv_dev`: the SWA ring *is* the window (cap == swa), so rows
+        // [0, live) of the row-0 view are contiguous at every position, and
+        // the grid (8 CTAs) is shape-stable for graph capture. This is
+        // origin/master's `attn_decode_gqa3_exact_dyn` path; the splitw
+        // chain below remains as the fallback.
+        if std::env::var_os("INKWELL_ATTN_SPLIT").is_some() {
+            ink::attn_decode_split(
+                &k_view,
+                &v_view,
+                &q_dev,
+                &bias,
+                &self.sc.zeros,
+                &self.sc.part,
+                &self.sc.attn_out,
+                24,
+                8,
+                if use_dnk { cap } else { nkv_live },
+                if use_dnk { Some(&self.nkv_dev) } else { None },
+                if use_dnk && is_swa { Some(&self.kvoff_dev) } else { None },
+                st,
+                ink::KvFormat::F16,
+                512,
+                ATTN_SCALE,
+                stream,
+            )?;
+        } else {
+            ink::attn_decode_exact(
+                &k_view,
+                &v_view,
+                &q_dev,
+                &bias,
+                &self.sc.zeros,
+                &self.sc.attn_out,
+                8,
+                if use_dnk { cap } else { nkv_live },
+                if use_dnk { Some(&self.nkv_dev) } else { None },
+                st,
+                ATTN_SCALE,
+                stream,
+            )?;
+        }
         let wo = &self.ws.exl3[layer_ix][4];
         exl3::had_in_gated(&self.sc.attn_out, &self.sc.gate_lin, &wo.suh, &self.sc.xh, 3072, stream)?;
-        exl3::gemv_m1(&wo.trel, &self.sc.xh, &self.sc.t, wo.k, wo.n, wo.rate, wo.nky, stream)?;
-        exl3::had_out(&self.sc.t, &wo.svh, &self.sc.wo_out, wo.n, wo.nky, wo.n, stream)?;
+        // fused gemv + had_out (master's gemv_sf_ch2); the ctr region is the
+        // wo slot of `dense_ws` (pre-zeroed once, kernel self-resets)
+        let wo_kk = i32::from(wo.rate.ka) * 2 + i32::from(wo.rate.halfk);
+        const WO_OFF: usize = 82_688;
+        if std::env::var_os("INKWELL_NO_DENSE_FUSE").is_none()
+            && ((3..=8).contains(&wo_kk) || wo_kk == 10)
+        {
+            let (tk, tn) = exl3::proj_shape(wo.k, wo.n)?;
+            let nb = (tn + 7) / 8;
+            let tgt = i64::from(exl3::DenseGemvBatchArgs::split_k_target());
+            let mut nky = 1usize;
+            while i64::from(nb) * i64::try_from(nky).unwrap_or(i64::MAX) < tgt
+                && nky < 8
+                && nky * 2 <= tk as usize
+            {
+                nky *= 2;
+            }
+            exl3::dense_gemv_sf_ch2(
+                &wo.trel,
+                &self.sc.xh,
+                &wo.svh,
+                &self.sc.wo_out,
+                &erng(&self.sc.dense_ws, WO_OFF + 3072, 8 * wo.n),
+                &erng(&self.sc.dense_ws, WO_OFF + 3072 + 8 * wo.n, 512),
+                wo.k,
+                wo.n,
+                wo.rate,
+                nky,
+                stream,
+            )?;
+        } else {
+            exl3::gemv_m1(&wo.trel, &self.sc.xh, &self.sc.t, wo.k, wo.n, wo.rate, wo.nky, stream)?;
+            exl3::had_out(&self.sc.t, &wo.svh, &self.sc.wo_out, wo.n, wo.nky, wo.n, stream)?;
+        }
         // post-conv straight into the device residual; boundary layers take
         // no residual (their block push already captured the pre-attention
         // value). Each visit captures its own graph, so the branch bakes in.
