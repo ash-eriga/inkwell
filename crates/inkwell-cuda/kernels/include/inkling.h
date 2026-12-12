@@ -135,4 +135,49 @@ void inkwell_kv_sconv(const void* wk, const void* wv, const float* xk,
                       const float* xv, float* dk, float* dv, int nrows,
                       int ncols2, void* stream);
 
+// Residual-stack softmax mix over pointer-tabled state columns:
+// out[:,qc] = sum_j normed(col_j) * softmax(scale * normed(col_j) . q[:,qc])[j].
+// `rowptr` is a HOST array of up to 9 device column pointers; `q` is
+// [qcols][embd] f32, `out` [qcols][embd]. The Inkling 2304 embedding takes a
+// spill-free shared-memory variant; other sizes the generic kernel.
+void inkwell_mix_ptrs(const float* const* rowptr, const float* q, float* out,
+                      int embd, int rows, int qcols, float scale, void* stream);
+
+// One-launch decode pre-projection: per Q head a scaled clip, per K/V head a
+// 4-tap conv step (state ring updated in place) with K clipped and V
+// per-head RMS-normalized, both appended to the FP16 ring at kvpos[0], per R
+// head a scaled clip, plus an optional fused sink projection + relative-bias
+// gather (sink_w null skips it) into out + sink_bias_off. Grid is
+// 2*nh + 2*hkv blocks of 256 threads; `out` holds
+// [(nh + 2*hkv) * hd + nh * nrel] f32.
+void inkwell_attn_qkvr_prep(
+        const float* proj, int nmax, const float* dynkv,
+        const float* kw, const float* vw, const float* qw, const float* rw,
+        const float* tau, float* state, int k_region_off, int v_region_off,
+        float* out, const int* kvpos, void* kdst, void* vdst, int kvcap,
+        int hd, int nh, int hkv, int nrel,
+        float conv_scale, float qk_thr, float rel_thr,
+        const void* sink_w, const float* sink_inp, const void* sink_rel_bias,
+        const void* sink_pos, const int* sink_dnkv,
+        int sink_bias_off, int sink_ystride, int sink_nkv_static, int sink_ncols2,
+        int sink_mode, int sink_swa, int sink_rel_extent, void* stream);
+
+// Loop controller: y[i] = (cur[i] - tanh(g3[ng+i]) * cur[i]) + tanh(g3[i]) * msg[i].
+void inkwell_ctrl_apply(const float* g3, const float* cur, const float* msg,
+                        float* y, int n, int ng, void* stream);
+
+// Loop controller with the gate GEMV folded in: x holds 2n rows of 64
+// columns (gain rows 0..n, forget rows fo..fo+n); y is the 64-wide gate
+// vector. `x_is_bf16` selects bf16 (top-16-bits) or f32 weights.
+void inkwell_gf_apply(const void* x, int x_is_bf16, const float* y,
+                      const float* cur, const float* msg, float* dst, int n,
+                      int fo, void* stream);
+
+// Fused mlp.gate: 128 bf16 rows dotted against the f32 gate vector and the
+// 128-expert top-k router in one launch. out[0..k) = normalized weights,
+// out[k..2k) = selected ids as i32 bit patterns. `nrows` must be 128.
+void inkwell_gate_router_fused(const void* w, const float* x, const void* bias,
+                               void* out, int nrows, int ncols2, int k,
+                               float wscale, float wfloor, void* stream);
+
 }  // extern "C"
