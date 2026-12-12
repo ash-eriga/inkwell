@@ -45,37 +45,9 @@ fn pack_bf16_words(src: &[u8]) -> Vec<u8> {
     out
 }
 
-static DUMP_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn dbg_file(name: &str, v: &[f32]) {
-    use std::sync::atomic::Ordering;
-    // gated by visit(): first layer-0 visit only (later visits carry conv
-    // history the f64 checker can't reproduce)
-    if std::env::var_os("INKWELL_DUMP_FILES").is_some() && DUMP_ACTIVE.load(Ordering::Relaxed) {
-        let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
-        let _ = std::fs::write(format!("/tmp/p2-mine/{name}.f32"), bytes);
-    }
-}
-
-fn set_dump_active(on: bool) {
-    DUMP_ACTIVE.store(on, std::sync::atomic::Ordering::Relaxed);
-}
-
 /// Element-based sub-range (`DeviceSlice::range` takes bytes).
 fn erng(d: &DeviceSlice, elem_off: usize, elems: usize) -> DeviceSlice {
     d.range(elem_off * 4, elems * 4)
-}
-
-fn dbg(name: &str, v: &[f32]) {
-
-    if std::env::var_os("INKWELL_DUMP").is_some() {
-        eprintln!(
-            "DBG {name} ne={} sum={:.6} first3={:?}",
-            v.len(),
-            v.iter().sum::<f32>(),
-            &v[..v.len().min(8)]
-        );
-    }
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -137,17 +109,17 @@ impl Exl3W {
             .ok_or_else(|| Error::Format(format!("{base}: unsupported EXL3 rate {k16}")))?;
         let rate = rate_of(ek);
         let nky = nky_of(k);
-        let suh_t = md
+        let hin_t = md
             .tensor(&format!("{base}.suh"))
             .ok_or_else(|| Error::Format(format!("missing tensor {base}.suh")))?;
-        let svh_t = md
+        let hout_t = md
             .tensor(&format!("{base}.svh"))
             .ok_or_else(|| Error::Format(format!("missing tensor {base}.svh")))?;
         let b = md.data(t)?;
         let trel = up.upload(b)?;
-        let b = md.data(suh_t)?;
+        let b = md.data(hin_t)?;
         let suh = up.upload(b)?;
-        let b = md.data(svh_t)?;
+        let b = md.data(hout_t)?;
         let svh = up.upload(b)?;
         Ok(Self { trel, suh, svh, k, n, rate, nky })
     }
@@ -438,20 +410,18 @@ struct LayerGlue {
     attn_query: Vec<f32>,
     /// `attn_res.mlp_queries.{il}`.
     ffn_query: Vec<f32>,
-    q_clip: Vec<f32>,
-    rel_clip: Vec<f32>,
-    /// per-layer `attn.rel_logits_proj.proj` as f32 [16 lanes][1024 dists]
-    rel_proj: Vec<f32>,
-    /// per-layer negated `attn.attn_sink_proj.weight` as f32 [24][2304]
-    sink_neg: Vec<f32>,
     /// per-layer router gate, packed [128][1152 pairs]
     gate_inp: PackedW,
-    /// static conv weights [tap][ch]: 0 = K region, 1 = V region.
-    k_conv: Vec<f32>,
-    v_conv: Vec<f32>,
     attn_post: Vec<f32>,
     ffn_post: Vec<f32>,
     gate_bias: Vec<f32>,
+    /// device copies for the fused `attn_qkvr_prep` kernel
+    k_conv_dev: DeviceSlice,   // [4096] taps
+    v_conv_dev: DeviceSlice,   // [4096]
+    q_clip_dev: DeviceSlice,   // [3072] per-channel clip scales
+    rel_clip_dev: DeviceSlice, // [384]
+    sink_bf16: DeviceSlice,    // [24][2304] raw bf16 sink weights
+    rel_bf16: DeviceSlice,     // [1024][16] raw bf16, dist-major
 }
 
 /// All model weights.
@@ -586,10 +556,9 @@ struct Scratch {
     gate_lin: DeviceSlice,
     wo_out: DeviceSlice,
     dynkv: DeviceSlice, // [64]
-    kq_b: DeviceSlice,
-    k_ready: DeviceSlice,
-    v_ready: DeviceSlice,
-    q_ready: DeviceSlice,
+    qkvr_proj: DeviceSlice, // [5*3072]: Q | pad | R | K | V raw gemv outputs
+    qkvr_out: DeviceSlice,  // [5504 + 24*nkv]: clipped q/k/v/r + score bias
+    tau_dev: DeviceSlice,   // [1] f32
     pos_dev: DeviceSlice,
     zeros: DeviceSlice, // max_ctx+1 f32, all zero (mask)
     attn_out: DeviceSlice,
@@ -617,10 +586,12 @@ pub struct InklingEngine {
     up: Up,
     down: PinnedRing,
     ws: Box<Ws>,
-    kv: Vec<ink::InkKvSlot>,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
+    /// per-slot device conv state for the fused prep: K triplets at 0,
+    /// V triplets at 3*1024 (channel-major oldest/mid/newest)
+    kv_conv: Vec<DeviceSlice>,
     sc: Box<Scratch>,
     conv: Vec<ConvState>,
     tokenizer: Tokenizer,
@@ -634,7 +605,6 @@ pub struct InklingEngine {
     bank_out: Vec<f32>,
     mix_xn: Vec<f32>,
     visits: Vec<(u32, u32)>,
-    dumped: usize,
     /// bytes allocated on the device (weights + scratch + KV)
     pub vram_bytes: usize,
     /// bytes pinned on the host for zero-copy expert weights
@@ -678,7 +648,6 @@ impl InklingEngine {
         let stream = CudaStream::new()?;
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;
-        eprintln!("[load] dir parsed, {} experts", md.experts.len());
         if md.experts.is_empty() {
             return Err(Error::Format("no EXL3 experts classified in model dir".into()));
         }
@@ -686,8 +655,6 @@ impl InklingEngine {
         // ---- dense EXL3 weights
         let mut exl3 = Vec::with_capacity(cfg.n_layer as usize);
         for il in 0..cfg.n_layer {
-            eprintln!("[load] dense exl3 {il}/24");
-            drop_shard_cache(dir);
             let lp = format!("model.llm.layers.{il}.attn.");
             let wq = Exl3W::load(&md, &format!("{lp}wq_du"), &mut up)?;
             let wk = Exl3W::load(&md, &format!("{lp}wk_dv"), &mut up)?;
@@ -780,20 +747,31 @@ impl InklingEngine {
             let attn_post = bf16_to_f32(md.data_by_name(&format!("{lp}attn_sconv.weight"))?);
             // rel-bias projection and sink projection are PER LAYER (the donor
             // loads them per layer; sharing layer 0's broke every later layer)
-            let rel_proj = {
-                let ap2 = format!("model.llm.layers.{il}.attn.");
-                bf16_to_f32(md.data_by_name(&format!("{ap2}rel_logits_proj.proj"))?)
-            };
+            let ap2 = format!("model.llm.layers.{il}.attn.");
             let gate_inp = rd_packed(&md, &format!("{lp}mlp.gate.weight"), &mut up, 128, 1152)?;
-            let sink_neg: Vec<f32> = {
-                let ap2 = format!("model.llm.layers.{il}.attn.");
-                bf16_to_f32(md.data_by_name(&format!("{ap2}attn_sink_proj.weight"))?)
-                    .into_iter()
-                    .map(|v| -v)
-                    .collect()
-            };
             let ffn_post = bf16_to_f32(md.data_by_name(&format!("{lp}mlp_sconv.weight"))?);
             let gate_bias = rd_f32(&md, &format!("{lp}mlp.gate.bias"))?;
+            // fused-prep device tensors (taps [ch][4], clip scales, raw bf16
+            // sink weights and the dist-major rel table)
+            let k_conv_dev = up.upload(&f32_bytes(&k_conv))?;
+            let v_conv_dev = up.upload(&f32_bytes(&v_conv))?;
+            let q_clip_dev = up.upload(&f32_bytes(&q_clip))?;
+            let rel_clip_dev = up.upload(&f32_bytes(&rel_clip))?;
+            let sink_bf16 = up.upload(md.data_by_name(&format!("{ap2}attn_sink_proj.weight"))?)?;
+            // transpose the [16][1024] rel table to the kernel's [dist][16]
+            let rel_bf16 = {
+                let raw = md.data_by_name(&format!("{ap2}rel_logits_proj.proj"))?;
+                let mut tr = vec![0u8; raw.len()];
+                for i in 0..16usize {
+                    for d in 0..1024usize {
+                        let src = (i * 1024 + d) * 2;
+                        let dst = (d * 16 + i) * 2;
+                        tr[dst] = raw[src];
+                        tr[dst + 1] = raw[src + 1];
+                    }
+                }
+                up.upload(&tr)?
+            };
             glue.push(LayerGlue {
                 attn_norm,
                 q_inp_norm: q_inp,
@@ -802,16 +780,16 @@ impl InklingEngine {
                 ffn_norm: rd_bf16(&md, &format!("{lp}mlp_norm.weight"))?,
                 attn_query,
                 ffn_query,
-                q_clip,
-                rel_clip,
-                rel_proj,
-                sink_neg,
                 gate_inp,
-                k_conv,
-                v_conv,
                 attn_post,
                 ffn_post,
                 gate_bias,
+                k_conv_dev,
+                v_conv_dev,
+                q_clip_dev,
+                rel_clip_dev,
+                sink_bf16,
+                rel_bf16,
             });
         }
 
@@ -849,9 +827,15 @@ impl InklingEngine {
         // ---- experts: resident layers on device, the rest host-mapped pinned
         let resident = resident_layers(max_ctx);
         let experts = load_experts(&md, dir, &mut up, resident)?;
+        // everything is copied into pinned/device memory now; drop the mmap
+        // page cache in one pass so decode never reclaims against it
+        drop_shard_cache(dir);
 
         // ---- KV caches (F16): one slot per visit
-        let (kv, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx)?;
+        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx)?;
+        let kv_conv = (0..kv_k.len())
+            .map(|_| alloc_f32(6 * 1024))
+            .collect::<Result<Vec<_>>>()?;
 
         let ws = Ws {
             exl3,
@@ -889,10 +873,10 @@ impl InklingEngine {
             up,
             down: PinnedRing::new(64 << 20, 8 << 20)?,
             ws: Box::new(ws),
-            kv,
             kv_cap,
             kv_k,
             kv_v,
+            kv_conv,
             sc,
             conv,
             tokenizer,
@@ -906,7 +890,6 @@ impl InklingEngine {
             bank_out: Vec::new(),
             mix_xn: Vec::new(),
             visits: visits_vec,
-            dumped: 0,
             vram_bytes: kv_bytes + scratch_bytes,
             pinned_bytes: pinned,
         };
@@ -945,23 +928,15 @@ fn resident_layers(max_ctx: usize) -> usize {
 
 /// Load all 24×128 experts. Layers `< resident` go to VRAM; the rest are
 /// copied into pinned host memory (zero-copy reads from the kernels).
-fn load_experts(md: &ModelDir, dir: &Path, up: &mut Up, resident: usize) -> Result<Vec<[Expert; 128]>> {
+fn load_experts(md: &ModelDir, _dir: &Path, up: &mut Up, resident: usize) -> Result<Vec<[Expert; 128]>> {
     let mut out: Vec<Vec<Expert>> = (0..24).map(|_| Vec::with_capacity(128)).collect();
-    let mut last_layer = 0u32;
     for e in &md.experts {
-        if e.layer != last_layer {
-            eprintln!("[load] experts layer {}/24", e.layer);
-            // one page-cache drop per layer keeps the mapped footprint at
-            // ~one layer of weights without an fadvise walk per tensor
-            drop_shard_cache(dir);
-            last_layer = e.layer;
-        }
-        let mut proj = |t: &inkwell_st::Exl3Tensor| -> Result<ExpProj> {
+    let mut proj = |t: &inkwell_st::Exl3Tensor| -> Result<ExpProj> {
             let base = &*t.base;
-            let k = t.rows as usize;
-            let n = t.cols as usize;
+            let rows = t.rows as usize;
+            let cols = t.cols as usize;
             let rate = rate_of(t.k);
-            let nky = nky_of(k);
+            let nky = nky_of(rows);
             let ten_trel = md
                 .tensor(&format!("{base}.trellis"))
                 .ok_or_else(|| Error::Format(format!("missing {base}.trellis")))?;
@@ -989,7 +964,7 @@ fn load_experts(md: &ModelDir, dir: &Path, up: &mut Up, resident: usize) -> Resu
                 let o = pin_host(b)?;
                 (t, h, o)
             };
-            Ok(ExpProj { trel, suh: hin, svh: hout, k, n, rate, nky })
+            Ok(ExpProj { trel, suh: hin, svh: hout, k: rows, n: cols, rate, nky })
         };
         let gate = proj(&e.gate)?;
         let up_w = proj(&e.up)?;
@@ -1074,10 +1049,9 @@ impl InklingEngine {
             gate_lin: alloc_f32(3072)?,
             wo_out: alloc_f32(2304)?,
             dynkv: alloc_f32(64)?,
-            kq_b: alloc_f32((max_ctx + 1) * 24)?,
-            k_ready: alloc_f32(1024)?,
-            v_ready: alloc_f32(1024)?,
-            q_ready: alloc_f32(3072)?,
+            qkvr_proj: alloc_f32(5 * 3072)?,
+            qkvr_out: alloc_f32(5504 + 24 * (max_ctx + 1))?,
+            tau_dev: alloc_f32(1)?,
             pos_dev: alloc_i32(1)?,
             zeros,
             attn_out: alloc_f32(3072)?,
@@ -1106,8 +1080,7 @@ impl InklingEngine {
             sc.in0.len(), sc.in1.len(), sc.in2.len(), sc.xh.len(), sc.t.len(), sc.q_out.len(),
             sc.k_out.len(), sc.v_out.len(), sc.r_out.len(), sc.gate_lin.len(), sc.wo_out.len(),
             sc.dynkv.len(),
-            sc.kq_b.len(), sc.k_ready.len(),
-            sc.v_ready.len(), sc.q_ready.len(), sc.pos_dev.len(),
+            sc.qkvr_proj.len(), sc.qkvr_out.len(), sc.tau_dev.len(), sc.pos_dev.len(),
             sc.zeros.len(), sc.attn_out.len(), sc.fcur_n.len(), sc.rlogits.len(),
             sc.ctrl_pack.len(), sc.gu.len(), sc.hid.len(), sc.dn.len(), sc.ids8.len(),
             sc.w8.len(), sc.moe_out.len(), sc.part.len(), sc.cur_h.len(), sc.logits.len(),
@@ -1167,8 +1140,12 @@ impl InklingEngine {
     ///
     /// # Errors
     /// CUDA failures or a corrupted scratch layout.
-    #[expect(clippy::too_many_lines, reason = "one linear per-visit pipeline; splitting it would hide the data flow")]
     fn visit(&mut self, layer: u32, kv_slot: usize, conv_slot: usize, msgs: Option<&[Vec<f32>; 4]>) -> Result<()> {
+        self.visit_inner(layer, kv_slot, conv_slot, msgs)
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one linear per-visit pipeline; splitting it would hide the data flow")]
+    fn visit_inner(&mut self, layer: u32, kv_slot: usize, conv_slot: usize, msgs: Option<&[Vec<f32>; 4]>) -> Result<()> {
         let layer_ix = usize::try_from(layer).unwrap_or(0);
         let is_swa = !self.cfg.is_full_attn(layer);
         let pos = self.pos;
@@ -1176,24 +1153,6 @@ impl InklingEngine {
         let stream = &self.stream;
 
         let inp_sa = self.cur.clone();
-        let dbg_layer =
-            layer_ix == 0 || layer_ix == 1 || layer_ix == 5 || (layer_ix == 6 && kv_slot == 18);
-        if dbg_layer {
-            dbg(&format!("ENTER_L{layer_ix}_pos{}", self.pos), &self.cur);
-        }
-        if layer_ix == 6 && kv_slot == 18 && std::env::var_os("INKWELL_TRACE_LOOP").is_some() {
-            eprintln!(
-                "VISIT6p2 inp_sa_sum={:.4} blocks={} b0={:.4} b1={:.4}",
-                inp_sa.iter().sum::<f32>(),
-                self.blocks.len(),
-                self.blocks.first().map_or(0.0, |b| b.iter().sum::<f32>()),
-                self.blocks.get(1).map_or(0.0, |b| b.iter().sum::<f32>())
-            );
-        }
-        let dump_this = dbg_layer
-            && (self.dumped <= layer_ix || (kv_slot == 18 && self.pos == 0))
-            && std::env::var_os("INKWELL_DUMP_FILES").is_some();
-        set_dump_active(dump_this);
 
         // 1. attention input mix (layers >= 1 mix the residual stack)
         let mut inputs = [vec![0f32; dim], vec![0f32; dim], vec![0f32; dim]];
@@ -1209,24 +1168,10 @@ impl InklingEngine {
                 let mut m = vec![vec![0f32; dim]];
                 mix(&mut scratch, &states, &[&self.ws.glue[layer_ix].attn_query], &mut m);
                 inputs = [m[0].clone(), m[0].clone(), m[0].clone()];
-                if dump_this {
-                    let mut flat: Vec<f32> = Vec::new();
-                    for st in &states { flat.extend_from_slice(st); }
-                    dbg_file(&format!("states_L{layer_ix}"), &flat);
-                    dbg_file(&format!("amix_L{layer_ix}"), &m[0]);
-                }
             } else {
                 let gq = &self.ws.glue[layer_ix].attn_query;
                 let qs: Vec<&[f32]> = (0..3).map(|j| &gq[j * dim..(j + 1) * dim]).collect();
                 mix(&mut scratch, &states, &qs, &mut inputs);
-                if dump_this {
-                    let mut flat: Vec<f32> = Vec::new();
-                    for st in &states { flat.extend_from_slice(st); }
-                    dbg_file(&format!("states_L{layer_ix}"), &flat);
-                    for (j, inp) in inputs.iter().enumerate() {
-                        dbg_file(&format!("amix{j}_L{layer_ix}"), inp);
-                    }
-                }
             }
             self.mix_xn = scratch;
         } else {
@@ -1297,16 +1242,6 @@ impl InklingEngine {
             }
         }
 
-        if dbg_layer {
-            dbg(&format!("inputs{layer_ix}"), &inputs[0]);
-            if dump_this {
-                dbg_file(&format!("inpn_L{layer_ix}"), &inputs[0]);
-                if layer_ix >= 1 {
-                    dbg_file(&format!("inpn1_L{layer_ix}"), &inputs[1]);
-                    dbg_file(&format!("inpn2_L{layer_ix}"), &inputs[2]);
-                }
-            }
-        }
         // 4. upload the (at most three distinct) normed inputs; with loop msgs
         // even SWA layers carry three distinct ctrl-corrected columns
         let in0b = f32_bytes(&inputs[0]);
@@ -1319,170 +1254,92 @@ impl InklingEngine {
         ])?;
 
         // 5. the five projections (wq/wk/wv/rel/gate); K/V always consume the
-        // k/v input columns (== in0 on SWA layers without loop msgs)
+        // k/v input columns (== in0 on SWA layers without loop msgs). The
+        // qkvr outputs land in the fused-prep packed layout
+        // [Q | pad | R | K | V] so the prep kernel can consume them directly.
         let wq = &self.ws.exl3[layer_ix][0];
         let wk = &self.ws.exl3[layer_ix][1];
         let wv = &self.ws.exl3[layer_ix][2];
         let wr = &self.ws.exl3[layer_ix][3];
         let wg = &self.ws.exl3[layer_ix][5];
-        wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.q_out, stream)?;
-        wk.forward(&self.sc.in1, &self.sc.xh, &self.sc.t, &self.sc.k_out, stream)?;
-        wv.forward(&self.sc.in2, &self.sc.xh, &self.sc.t, &self.sc.v_out, stream)?;
-        wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.r_out, stream)?;
+        wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 0, 3072), stream)?;
+        wk.forward(&self.sc.in1, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
+        wv.forward(&self.sc.in2, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 4 * 3072, 1024), stream)?;
+        wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 2 * 3072, 384), stream)?;
         wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)?;
 
-        // 6. dynamic taps (sinks are folded into the host-built bias)
+        // 6. dynamic taps (full layers only; the prep kernel consumes them)
         if let (Some(kp), Some(vp)) = (&self.ws.kconv_proj[layer_ix], &self.ws.vconv_proj[layer_ix]) {
             ink::kv_sconv(&kp.dev, &vp.dev, &self.sc.in1, &self.sc.in2, &erng(&self.sc.dynkv, 0, 32), &erng(&self.sc.dynkv, 32, 32), 32, 1152, stream)?;
         }
 
-        // 7. packet 1: qkvr outputs + dyn taps -> host
-        let pin = Self::d2h(&mut self.down, stream, &[
-            (&self.sc.k_out, 1024),
-            (&self.sc.v_out, 1024),
-            (&self.sc.q_out, 3072),
-            (&self.sc.r_out, 384),
-            (&self.sc.dynkv, 64),
-        ])?;
-        let rd = pin.as_slice();
-        let kh: Vec<f32> = f32s(&rd[0..4096]);
-        let vh: Vec<f32> = f32s(&rd[4096..8192]);
-        let qh: Vec<f32> = f32s(&rd[8192..20480]);
-        let rh: Vec<f32> = f32s(&rd[20480..22016]);
-        let dynh: Vec<f32> = f32s(&rd[22016..22272]);
-        if dbg_layer {
-            dbg(&format!("Qcur-{layer_ix}"), &qh);
-            dbg(&format!("Kcur-{layer_ix}"), &kh);
-            dbg(&format!("Vcur-{layer_ix}"), &vh);
-            if dump_this {
-                dbg_file(&format!("qraw_L{layer_ix}"), &qh);
-                dbg_file(&format!("kraw_L{layer_ix}"), &kh);
-                dbg_file(&format!("vraw_L{layer_ix}"), &vh);
-                dbg_file(&format!("rraw_L{layer_ix}"), &rh);
-                dbg_file(&format!("dynkv_L{layer_ix}"), &dynh);
-            }
-            dbg("Rcur-0", &rh);
-        }
-
-        // 8. host: convs, clips, tau, rel-pos
-        let tau = if is_swa {
-            1.0
-        } else {
-            #[expect(clippy::cast_precision_loss, reason = "positions stay below 2^24, exact in f32")]
-            let p = pos.max(8192) as f32;
-            1.0 + 0.1 * (p / 8192.0).ln()
-        };
-        let cs = &mut self.conv[conv_slot];
-        let full = !is_swa;
-        // k/v convs are dynamic sites at full layers: scale = 1/sqrt((2*4+1)) = 1/3;
-        // the post-attention and post-ffn convs are always static (1/sqrt(5)).
-        let kv_scale = if full { 1.0 / 3.0 } else { 1.0 / 5.0f32.sqrt() };
-        let post_scale = 1.0 / 5.0f32.sqrt();
-        let mut kpost = vec![0f32; 1024];
-        let mut vpost = vec![0f32; 1024];
-        if dump_this {
-            dbg_file(&format!("kring_L{layer_ix}"), &cs.k);
-            dbg_file(&format!("vring_L{layer_ix}"), &cs.v);
-            dbg_file(
-                &format!("krot_L{layer_ix}"),
-                &[cs.rot[0] as f32, cs.rot[1] as f32],
-            );
-        }
-        {
-            let dyn_k = if full { Some((&dynh[..32], 128)) } else { None };
-            let dyn_v = if full { Some((&dynh[32..], 128)) } else { None };
-            conv_step(&mut cs.k, &mut cs.rot[0], &g.k_conv, &kh, dyn_k, kv_scale, None, &mut kpost);
-            conv_step(&mut cs.v, &mut cs.rot[1], &g.v_conv, &vh, dyn_v, kv_scale, None, &mut vpost);
-        }
-        let mut k_ready = vec![0f32; 1024];
-        for h in 0..8 {
-            let n2: f32 = kpost[h * 128..(h + 1) * 128].iter().map(|v| v * v).sum();
-            let f = (self.cfg.qk_clip / (n2.sqrt() + 1e-6)).min(1.0);
-            for d in 0..128 {
-                k_ready[h * 128 + d] = kpost[h * 128 + d] * f;
-            }
-        }
-        let mut v_ready = vec![0f32; 1024];
-        for h in 0..8 {
-            let n2: f32 = vpost[h * 128..(h + 1) * 128].iter().map(|v| v * v).sum();
-            let inv = 1.0 / (n2 / 128.0 + 1e-6).sqrt();
-            for d in 0..128 {
-                v_ready[h * 128 + d] = vpost[h * 128 + d] * inv;
-            }
-        }
-        let mut q_ready = vec![0f32; 3072];
-        clip_tau(24, 128, &qh, &g.q_clip, self.cfg.qk_clip, tau, &mut q_ready);
-        let mut r_ready = vec![0f32; 384];
-        clip_tau(24, 16, &rh, &g.rel_clip, self.cfg.rel_clip, tau, &mut r_ready);
-
+        // 6b. visit extents for the fused prep and the attention
         let n_kv: usize = if is_swa {
             ((pos as usize) + 1).min(self.cfg.swa as usize)
         } else {
             pos as usize + 1
         };
-        let relpos: Vec<i32> = (0..n_kv)
-            .map(|j| {
-                let jj = i64::try_from(j).unwrap_or(0);
-                let p = i64::from(pos);
-                let ext = i64::from(self.cfg.rel_extent);
-                if is_swa {
-                    let d = (p - jj).rem_euclid(i64::from(self.cfg.swa));
-                    i32::try_from(d.min(ext)).unwrap_or(0)
-                } else {
-                    i32::try_from((p - jj).clamp(0, ext)).unwrap_or(0)
-                }
-            })
-            .collect();
-        if dbg_layer {
-            dbg(&format!("Qclip-{layer_ix}"), &q_ready);
-            dbg(&format!("Kclip-{layer_ix}"), &k_ready);
-            dbg(&format!("Vclip-{layer_ix}"), &v_ready);
-            if dump_this {
-                dbg_file(&format!("qclip_L{layer_ix}"), &q_ready);
-                dbg_file(&format!("kclip_L{layer_ix}"), &k_ready);
-                dbg_file(&format!("vclip_L{layer_ix}"), &v_ready);
-            }
-        }
-        Self::h2d(&mut self.up, stream, &[
-            (self.sc.k_ready, f32_bytes(&k_ready)),
-            (self.sc.v_ready, f32_bytes(&v_ready)),
-            (self.sc.q_ready, f32_bytes(&q_ready)),
-        ])?;
+        // k/v convs are dynamic sites at full layers: scale = 1/3; the SWA
+        // sites are static (1/sqrt(5)) — matching the donor's rule.
+        let kv_scale = if is_swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 };
 
-        // 9. device: KV append, rel-bias build, attention, wo
-        ink::kv_append(&self.kv[kv_slot], &self.sc.k_ready, &self.sc.v_ready, &self.sc.pos_dev, None, stream)?;
-        // bias is head-major [h][j] (the kernel reads bias[j + h*b_s2]):
-        // element (h, j) = table_l[dist_j][h] - sinks_l[h], with
-        // table_l[dist][h] = sum_i proj_l[i][dist] * r_ready[h*16+i] and
-        // sinks_l[h] = dot(sink_proj_l[h], in0). All per-layer tensors are
-        // tiny ([16][1024] and [24][2304] bf16), so this runs on the host.
-        let nb = n_kv * 24;
-        let in0f = &inputs[0];
-        let mut kqb = vec![0f32; nb];
-        for h in 0..24usize {
-            let srow = &g.sink_neg[h * 2304..(h + 1) * 2304];
-            let mut sn = 0f32;
-            for (c, &sv) in srow.iter().enumerate() {
-                sn += sv * in0f[c];
-            }
-            let rr = &r_ready[h * 16..(h + 1) * 16];
-            for (j, rowj) in kqb[h * n_kv..(h + 1) * n_kv].iter_mut().enumerate() {
-                let d = usize::try_from(relpos[j]).unwrap_or(0);
-                let mut acc = sn;
-                for (i, &rv) in rr.iter().enumerate() {
-                    acc += g.rel_proj[i * 1024 + d] * rv;
-                }
-                *rowj = acc;
-            }
-        }
-        Self::h2d(&mut self.up, stream, &[(self.sc.kq_b, f32_bytes(&kqb))])?;
-        let kq_host: Vec<f32> = (0..24).map(|h| kqb[h * n_kv]).collect();
-        if dbg_layer {
-            dbg(&format!("kqb-{layer_ix}"), &kqb);
-            if dump_this { dbg_file(&format!("kqb_L{layer_ix}"), &kqb); }
-        }
-
+        // 7. fused prep: conv + clip + arena append + sink/rel bias on device
+        // (the kernel owns the K/V conv ring state in kv_conv[slot])
+        let tau_opt = if is_swa {
+            None
+        } else {
+            #[expect(clippy::cast_precision_loss, reason = "positions stay below 2^24, exact in f32")]
+            let p = pos.max(8192) as f32;
+            let tau = 1.0 + 0.1 * (p / 8192.0).ln();
+            Self::h2d(&mut self.up, stream, &[(self.sc.tau_dev, f32_bytes(&[tau]))])?;
+            Some(&self.sc.tau_dev)
+        };
         let cap = self.kv_cap[kv_slot];
+        let sink = ink::SinkGather {
+            w: Some(&g.sink_bf16),
+            inp: Some(&self.sc.in0),
+            rel_bias: Some(&g.rel_bf16),
+            pos: Some(&self.sc.pos_dev),
+            dnkv: None,
+            bias_off: 5504,
+            ystride: n_kv,
+            nkv_static: n_kv,
+            ncols2: 1152,
+            mode: i32::from(is_swa),
+            swa: i32::try_from(self.cfg.swa).unwrap_or(0),
+            rel_extent: usize::try_from(self.cfg.rel_extent).unwrap_or(0),
+        };
+        ink::attn_qkvr_prep(
+            &self.sc.qkvr_proj,
+            3072,
+            if is_swa { None } else { Some(&self.sc.dynkv) },
+            Some(&g.k_conv_dev),
+            Some(&g.v_conv_dev),
+            Some(&g.q_clip_dev),
+            Some(&g.rel_clip_dev),
+            tau_opt,
+            &self.kv_conv[conv_slot],
+            0,
+            1024,
+            &self.sc.qkvr_out,
+            &self.sc.pos_dev,
+            Some(&self.kv_k[kv_slot]),
+            Some(&self.kv_v[kv_slot]),
+            cap,
+            128,
+            24,
+            8,
+            16,
+            kv_scale,
+            self.cfg.qk_clip,
+            self.cfg.rel_clip,
+            Some(sink),
+            stream,
+        )?;
+
+        // 8. attention reads the clipped q and the fused score bias
+        let q_dev = erng(&self.sc.qkvr_out, 0, 3072);
+        let bias = erng(&self.sc.qkvr_out, 5504, 24 * n_kv);
         let st = ink::AttnStrides {
             k_s1: 256,
             k_s2: cap * 256,
@@ -1492,42 +1349,13 @@ impl InklingEngine {
             b_s2: n_kv,
         };
         if n_kv <= ink::EXACT_MAX_NKV {
-            ink::attn_decode_exact(&self.kv_k[kv_slot], &self.kv_v[kv_slot], &self.sc.q_ready, &self.sc.kq_b, &self.sc.zeros, &self.sc.attn_out, 8, n_kv, None, st, ATTN_SCALE, stream)?;
+            ink::attn_decode_exact(&self.kv_k[kv_slot], &self.kv_v[kv_slot], &q_dev, &bias, &self.sc.zeros, &self.sc.attn_out, 8, n_kv, None, st, ATTN_SCALE, stream)?;
         } else {
             let chunk = 512usize;
-            ink::attn_decode_split(&self.kv_k[kv_slot], &self.kv_v[kv_slot], &self.sc.q_ready, &self.sc.kq_b, &self.sc.zeros, &self.sc.part, &self.sc.attn_out, 24, 8, n_kv, None, st, ink::KvFormat::F16, chunk, ATTN_SCALE, stream)?;
+            ink::attn_decode_split(&self.kv_k[kv_slot], &self.kv_v[kv_slot], &q_dev, &bias, &self.sc.zeros, &self.sc.part, &self.sc.attn_out, 24, 8, n_kv, None, st, ink::KvFormat::F16, chunk, ATTN_SCALE, stream)?;
         }
 
         let wo = &self.ws.exl3[layer_ix][4];
-        if dbg_layer {
-            let pino = Self::d2h(&mut self.down, stream, &[(&self.sc.attn_out, 3072), (&self.sc.gate_lin, 3072)])?;
-            let ao = f32s(&pino.as_slice()[..3072 * 4]);
-            dbg(&format!("kqv_out-{layer_ix}"), &ao);
-            if dump_this {
-                dbg_file(&format!("kqv_L{layer_ix}"), &ao);
-                dbg_file(&format!("gate_L{layer_ix}"), &f32s(&pino.as_slice()[3072 * 4..6144 * 4]));
-            }
-            dbg("gate_lin-0", &f32s(&pino.as_slice()[3072 * 4..6144 * 4]));
-            // f64 self-check: out[h][d] = v[hk][d] * sigmoid(score + bias)
-            let nh = 24usize;
-            let mut worst = 0f64;
-            for h in 0..nh {
-                let hk = h / 3;
-                let mut dot = 0f64;
-                for d in 0..128 {
-                    dot += f64::from(q_ready[h * 128 + d]) * f64::from(k_ready[hk * 128 + d]);
-                }
-                let s = 0.088_388_35 * dot + f64::from(kq_host[h]); // kq_b[h][j=0]
-                let p = 1.0 / (1.0 + (-s).exp());
-                for d in 0..128 {
-                    let want = f64::from(v_ready[hk * 128 + d]) * p;
-                    worst = worst.max((f64::from(ao[h * 128 + d]) - want).abs());
-                }
-            }
-            if std::env::var_os("INKWELL_DUMP").is_some() {
-                eprintln!("DBG attn-selfcheck maxdiff={worst:.3e}");
-            }
-        }
         exl3::had_in_gated(&self.sc.attn_out, &self.sc.gate_lin, &wo.suh, &self.sc.xh, 3072, stream)?;
         exl3::gemv_m1(&wo.trel, &self.sc.xh, &self.sc.t, wo.k, wo.n, wo.rate, wo.nky, stream)?;
         exl3::had_out(&self.sc.t, &wo.svh, &self.sc.wo_out, wo.n, wo.nky, wo.n, stream)?;
@@ -1535,39 +1363,17 @@ impl InklingEngine {
         // 10. packet 2: wo output -> host post-conv (+ residual / block push)
         let pin2 = Self::d2h(&mut self.down, stream, &[(&self.sc.wo_out, 2304)])?;
         let woh = f32s(&pin2.as_slice()[..9216]);
-        if dbg_layer {
-            dbg_file(&format!("wo_L{layer_ix}"), &woh);
-            dbg_file("attn_out_host", &{
-                let pino = Self::d2h(&mut self.down, stream, &[(&self.sc.attn_out, 3072), (&self.sc.gate_lin, 3072)])?;
-                let mut v = f32s(&pino.as_slice()[..3072 * 4]);
-                v.extend_from_slice(&f32s(&pino.as_slice()[3072 * 4..6144 * 4]));
-                v
-            });
-        }
         let boundary = layer_ix.is_multiple_of(self.cfg.attn_res_block_size as usize);
+        let post_scale = 1.0 / 5.0f32.sqrt();
         let mut cur_new = vec![0f32; dim];
         {
             let cs = &mut self.conv[conv_slot];
             let res = if boundary { None } else { Some(&inp_sa[..]) };
-            if dump_this {
-                dbg_file(&format!("csa_before_L{layer_ix}"), &cs.a);
-                dbg_file(&format!("csrot_L{layer_ix}"), &[cs.rot[0] as f32, cs.rot[1] as f32, cs.rot[2] as f32, cs.rot[3] as f32]);
-                dbg_file(&format!("ataps_L{layer_ix}"), &g.attn_post);
-                dbg_file(&format!("inpsa_L{layer_ix}"), &inp_sa);
-            }
             conv_step(&mut cs.a, &mut cs.rot[2], &g.attn_post, &woh, None, post_scale, res, &mut cur_new);
-            if dump_this {
-                dbg_file(&format!("csa_after_L{layer_ix}"), &cs.a);
-            }
         }
         if boundary {
             self.blocks.push(inp_sa);
         }
-        if layer_ix == 0 && std::env::var_os("INKWELL_DUMP_FILES").is_some() {
-            dbg_file("attn_taps", &g.attn_post);
-            dbg_file("kv_scale_probe", &[kv_scale]);
-        }
-        let _ = dump_this;
         let ffn_inp = cur_new.clone();
         self.cur = cur_new;
 
@@ -1583,15 +1389,6 @@ impl InklingEngine {
             let mut scratch = std::mem::take(&mut self.mix_xn);
             mix(&mut scratch, &states, &[&g.ffn_query], std::slice::from_mut(&mut fcur));
             self.mix_xn = scratch;
-        }
-        if dbg_layer {
-            dbg(&format!("moe_in-{layer_ix}"), &fcur);
-            if dump_this {
-                let mut fst: Vec<f32> = Vec::new();
-                for st in &states { fst.extend_from_slice(st); }
-                dbg_file(&format!("fstates_L{layer_ix}"), &fst);
-                dbg_file(&format!("fmix_L{layer_ix}"), &fcur);
-            }
         }
 
         if let Some(m) = msgs {
@@ -1616,10 +1413,6 @@ impl InklingEngine {
             }
         }
         let fcur_n = rms_w(&fcur, &g.ffn_norm);
-        if dbg_layer {
-            dbg_file(&format!("ffn_inp_L{layer_ix}"), &ffn_inp);
-            dbg_file(&format!("fcur_n_L{layer_ix}"), &fcur_n);
-        }
         Self::h2d(&mut self.up, stream, &[(self.sc.fcur_n, f32_bytes(&fcur_n))])?;
 
         let gi = &g.gate_inp.dev;
@@ -1627,12 +1420,6 @@ impl InklingEngine {
         let pin4 = Self::d2h(&mut self.down, stream, &[(&self.sc.rlogits, 128)])?;
         let logits = f32s(&pin4.as_slice()[..512]);
         let (ids, wts) = route(&logits, &g.gate_bias, self.cfg.n_expert_used as usize, self.cfg.expert_weights_scale);
-        if dbg_layer {
-            let idf: Vec<f32> = ids.iter().map(|i| f32::from_bits(u32::from_ne_bytes(i.to_ne_bytes()))).collect();
-            dbg(&format!("moe_ids-{layer_ix}"), &idf);
-            dbg(&format!("moe_w-{layer_ix}"), &wts);
-            dbg_file(&format!("moe_ids_L{layer_ix}"), &idf);
-        }
         Self::h2d(&mut self.up, stream, &[(self.sc.ids8, i32_bytes(&ids)), (self.sc.w8, f32_bytes(&wts))])?;
 
         for (sl, eid) in ids.iter().enumerate() {
@@ -1644,15 +1431,6 @@ impl InklingEngine {
         }
         // hidden = situ(gate, up) for all 8 slots, then the down projections
         exl3::situ_pair(&self.sc.gu, None, &self.sc.hid, self.cfg.situ_beta, self.cfg.situ_linear_beta, 1152, 8, stream)?;
-        if layer_ix == 0 && std::env::var_os("INKWELL_DUMP_FILES").is_some() {
-            let pinx = Self::d2h(&mut self.down, stream, &[(&self.sc.gu, 8 * 2304), (&self.sc.hid, 8 * 1152), (&self.sc.dn, 8 * 2304)])?;
-            let guh = f32s(&pinx.as_slice()[..8 * 2304 * 4]);
-            let hidh = f32s(&pinx.as_slice()[8 * 2304 * 4..8 * 2304 * 4 + 8 * 1152 * 4]);
-            let dnh = f32s(&pinx.as_slice()[8 * 2304 * 4 + 8 * 1152 * 4..]);
-            dbg_file("gu", &guh);
-            dbg_file("hid", &hidh);
-            dbg_file("dn", &dnh);
-        }
         for (sl, eid) in ids.iter().enumerate() {
             let e = &self.ws.experts[layer_ix][usize::try_from(*eid).unwrap_or(0)];
             let hid_s = erng(&self.sc.hid, sl * 1152, 1152);
@@ -1663,35 +1441,12 @@ impl InklingEngine {
         exl3::expert_wsum(&self.sc.dn, &self.sc.w8, None, &self.sc.moe_out, 2304, 8, stream)?;
         let pin5 = Self::d2h(&mut self.down, stream, &[(&self.sc.moe_out, 2304)])?;
         let moeh = f32s(&pin5.as_slice()[..9216]);
-        if dbg_layer {
-            dbg_file(&format!("moe_L{layer_ix}"), &moeh);
-            let (ids_f, wts_f) = (ids.clone(), wts.clone());
-            let mut rec = Vec::new();
-            for i in &ids_f {
-                rec.extend_from_slice(&i.to_le_bytes());
-            }
-            for w in &wts_f {
-                rec.extend_from_slice(&w.to_le_bytes());
-            }
-            let _ = std::fs::write("/tmp/p2-mine/route.bin", rec);
-        }
         let mut cur_new = vec![0f32; dim];
         {
             let cs = &mut self.conv[conv_slot];
             conv_step(&mut cs.f, &mut cs.rot[3], &g.ffn_post, &moeh, None, post_scale, Some(&ffn_inp), &mut cur_new);
         }
         self.cur = cur_new;
-        if dbg_layer {
-            dbg_file(&format!("lout_L{layer_ix}"), &self.cur);
-            if self.dumped <= layer_ix {
-                self.dumped = layer_ix + 1;
-            }
-            set_dump_active(false);
-        }
-        dbg(&format!("s_lout{kv_slot}"), &self.cur);
-        if std::env::var_os("INKWELL_LAYER_SUMS").is_some() && pos == 0 {
-            eprintln!("LSUM L{layer_ix} sum={:.6} first3={:?}", self.cur.iter().sum::<f32>(), &self.cur[..3]);
-        }
         Ok(())
     }
 
@@ -1722,7 +1477,6 @@ impl InklingEngine {
             }
         }
         self.cur = cur;
-        dbg("embd0", &self.cur);
         self.blocks.clear();
 
         // position scalar for the KV appends
@@ -1732,14 +1486,6 @@ impl InklingEngine {
         let mut loop_entered = false;
         for (v, (layer, pass)) in self.visits.clone().into_iter().enumerate() {
             if pass >= 1 && layer == self.cfg.loop_start {
-                if std::env::var_os("INKWELL_TRACE_LOOP").is_some() {
-                    eprintln!(
-                        "TRACE v={v} layer={layer} pass={pass} cur_sum={:.4} prelude={:.4} blocks={}",
-                        self.cur.iter().sum::<f32>(),
-                        self.prelude.iter().sum::<f32>(),
-                        self.blocks.len()
-                    );
-                }
                 if !loop_entered {
                     // snapshot taken after the pre-loop layers, before loop pass 1
                     self.prelude = self.cur.clone();
@@ -1776,14 +1522,6 @@ impl InklingEngine {
                 let mut scratch = std::mem::take(&mut self.mix_xn);
                 mix(&mut scratch, &states, &cols, &mut m);
                 self.mix_xn = scratch;
-                if layer == 6 && v == 18 && self.pos == 0 {
-                    if std::env::var_os("INKWELL_DUMP_FILES").is_some() {
-                        let _ = std::fs::write(
-                            "/tmp/p2-mine/msgs_L6.f32",
-                            m.iter().flatten().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>(),
-                        );
-                    }
-                }
                 Some(m)
             } else {
                 None
@@ -1804,6 +1542,10 @@ impl InklingEngine {
 
     /// Output head: output mix, final norm, unembed gemv, softcap, D2H.
     fn head(&mut self) -> Result<Vec<f32>> {
+        self.head_inner()
+    }
+
+    fn head_inner(&mut self) -> Result<Vec<f32>> {
         let n = 2304usize;
         let states: Vec<&[f32]> = self
             .blocks
@@ -1819,7 +1561,6 @@ impl InklingEngine {
             self.mix_xn = scratch;
         }
         let out = rms_w(&out, &self.ws.out_norm);
-        dbg("result_norm", &out);
         Self::h2d(&mut self.up, &self.stream, &[(self.sc.cur_h, f32_bytes(&out))])?;
         self.ws
             .unembed
@@ -1880,6 +1621,9 @@ impl InklingEngine {
     }
 
     /// Reset session state (positions, residual stack, conv histories).
+    ///
+    /// # Panics
+    /// On a CUDA failure while zeroing the device conv states.
     pub fn reset(&mut self) {
         self.pos = 0;
         self.cur.clear();
@@ -1887,6 +1631,11 @@ impl InklingEngine {
         for c in &mut self.conv {
             c.reset();
         }
+        for d in &self.kv_conv {
+            sys::memset_async(d.as_ptr().cast(), 0, d.len(), self.stream.raw())
+                .expect("kv_conv state memset");
+        }
+        self.stream.synchronize().expect("kv_conv memset sync");
     }
 
     /// The tokenizer (GGUF tables, no BOS for this model).
@@ -1975,20 +1724,6 @@ fn mix(scratch: &mut Vec<f32>, states: &[&[f32]], queries: &[&[f32]], outs: &mut
             for (i, oi) in out.iter_mut().enumerate() {
                 *oi += scratch[si * dim + i] * w;
             }
-        }
-    }
-}
-
-/// Per-head L2 clip with a per-(head,dim) scale and a post-clip scalar.
-fn clip_tau(rows: usize, dim: usize, x: &[f32], scale: &[f32], thr: f32, tau: f32, out: &mut [f32]) {
-    for h in 0..rows {
-        let n2: f32 = (0..dim)
-            .map(|d| x[h * dim + d] * scale[h * dim + d])
-            .map(|v| v * v)
-            .sum();
-        let f = (thr / (n2.sqrt() + 1e-6)).min(1.0) * tau;
-        for d in 0..dim {
-            out[h * dim + d] = x[h * dim + d] * scale[h * dim + d] * f;
         }
     }
 }

@@ -31,7 +31,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "The capital of France is".to_owned());
 
     let t_load = Instant::now();
-    eprintln!("[t] loading…");
     let mut eng = InklingEngine::load(&dir, max_ctx)?;
     let load_s = t_load.elapsed().as_secs_f64();
     let tok = eng.tokenizer();
@@ -45,10 +44,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // startup gate: load -> first generated token
     let t0 = Instant::now();
-    eprintln!("[t] prefill {} tokens", prompt.len() - 1);
     eng.reset();
     eng.prefill(&prompt[..prompt.len() - 1])?;
-    eprintln!("[t] prefill done, stepping…");
     let mut id = prompt[prompt.len() - 1];
     let mut gen: Vec<u32> = Vec::with_capacity(gens);
     let first = eng.step_greedy(id)?;
