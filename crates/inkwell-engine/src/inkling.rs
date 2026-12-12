@@ -1144,6 +1144,10 @@ struct ExpertPool {
     /// compute-stream gates: gate/up pieces staged, all pieces staged
     ev_gu: CudaEvent,
     ev_dn: CudaEvent,
+    /// compute-stream progress gate: the fill stream waits this before
+    /// overwriting slots, so a refill can never race a still-queued gemv
+    /// that reads the slot it evicts (the pager has no GPU-side occupancy)
+    ev_cd: CudaEvent,
     /// bytes staged H2D since load
     pub staged_bytes: u64,
 }
@@ -1214,6 +1218,7 @@ impl ExpertPool {
             h2d: CudaStream::with_priority(-1)?,
             ev_gu: CudaEvent::dependency()?,
             ev_dn: CudaEvent::dependency()?,
+            ev_cd: CudaEvent::dependency()?,
             staged_bytes: 0,
         })
     }
@@ -1279,8 +1284,8 @@ fn copy_expert(
 }
 
 /// KV arenas per visit slot: F16, head-major `[8][cap][128]`.
-/// The per-visit KV arenas: slot handles, K/V device buffers, per-slot caps,
-/// total allocated bytes.
+/// The per-visit KV arenas: K/V device buffers, per-slot caps, total
+/// allocated bytes.
 type KvArenas = (Vec<ink::InkKvSlot>, Vec<DeviceSlice>, Vec<DeviceSlice>, Vec<usize>, usize);
 
 fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> {
@@ -1291,8 +1296,13 @@ fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> {
     let mut total = 0usize;
     for (layer, _pass) in cfg.visits() {
         let swa = !cfg.is_full_attn(layer);
-        let cap = if swa { cfg.swa as usize } else { max_ctx };
-        let floats = cap * 8 * 128;
+        // SWA windows are stored compactly at absolute rows (the fused prep
+        // appends at row = pos), so SWA slots need full-context rows too and
+        // the attention reads the live window through a row-offset view.
+        let cap = max_ctx;
+        // the f16 KV data occupies the first half of the f32 arena; the 64
+        // f32 of slack keep the h=7 sink row (row nkv) inside the allocation
+        let floats = cap * if swa { 4 } else { 8 } * 128 + if swa { 64 } else { 0 };
         let k = alloc_f32(floats)?;
         let v = alloc_f32(floats)?;
         // the attention sink reads the row just past n_kv; cudaMalloc memory is
@@ -1550,7 +1560,16 @@ impl InklingEngine {
     /// Attention segment: staged inputs (+tau) -> five projections -> dynamic
     /// taps -> fused prep -> split attention (live `n_kv` through `nkv_dev`)
     /// -> wo projection -> staged wo readback.
-    #[allow(clippy::too_many_lines, clippy::fn_params_excessive_bools)]
+    ///
+    /// `use_dnk` selects the graph-stable form (capacity grid, live `n_kv`
+    /// through `nkv_dev`, K/V from row 0); the SWA path runs directly with
+    /// the live length and a K/V view offset by the window start, because
+    /// the offset changes every token and would freeze into a capture.
+    #[allow(
+        clippy::too_many_lines,
+        clippy::fn_params_excessive_bools,
+        clippy::too_many_arguments
+    )]
     fn seg_attn_build(
         &mut self,
         v: usize,
@@ -1558,6 +1577,9 @@ impl InklingEngine {
         is_swa: bool,
         cap: usize,
         bstride: usize,
+        nkv_live: usize,
+        use_dnk: bool,
+        kv_off: usize,
     ) -> Result<()> {
         let stream = &self.stream;
         for (dev, off) in [
@@ -1582,13 +1604,15 @@ impl InklingEngine {
                 stream.raw(),
             )?;
         }
-        sys::memcpy_async(
-            self.nkv_dev.as_ptr().cast(),
-            self.stage.src(ST_NKV).cast(),
-            4,
-            sys::MEMCPY_H2D,
-            stream.raw(),
-        )?;
+        if use_dnk {
+            sys::memcpy_async(
+                self.nkv_dev.as_ptr().cast(),
+                self.stage.src(ST_NKV).cast(),
+                4,
+                sys::MEMCPY_H2D,
+                stream.raw(),
+            )?;
+        }
         let g = &self.ws.glue[layer_ix];
         let wq = &self.ws.exl3[layer_ix][0];
         let wk = &self.ws.exl3[layer_ix][1];
@@ -1604,17 +1628,20 @@ impl InklingEngine {
             ink::kv_sconv(&kp.dev, &vp.dev, &self.sc.in1, &self.sc.in2, &erng(&self.sc.dynkv, 0, 32), &erng(&self.sc.dynkv, 32, 32), 32, 1152, stream)?;
         }
         let kv_scale = if is_swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 };
+        // mode 2 recomputes the ring distance as `nkv-1-j`, the true distance
+        // of window row `j` under the compact offset view; identical to the
+        // linear clamp while the window has not wrapped.
         let sink = ink::SinkGather {
             w: Some(&g.sink_bf16),
             inp: Some(&self.sc.in0),
             rel_bias: Some(&g.rel_bf16),
             pos: Some(&self.sc.pos_dev),
-            dnkv: Some(&self.nkv_dev),
+            dnkv: if use_dnk { Some(&self.nkv_dev) } else { None },
             bias_off: 5504,
             ystride: bstride,
-            nkv_static: bstride,
+            nkv_static: if use_dnk { bstride } else { nkv_live },
             ncols2: 1152,
-            mode: i32::from(is_swa),
+            mode: if is_swa { 2 } else { 0 },
             swa: i32::try_from(self.cfg.swa).unwrap_or(0),
             rel_extent: usize::try_from(self.cfg.rel_extent).unwrap_or(0),
         };
@@ -1647,6 +1674,10 @@ impl InklingEngine {
         )?;
         let q_dev = erng(&self.sc.qkvr_out, 0, 3072);
         let bias = erng(&self.sc.qkvr_out, 5504, 24 * bstride);
+        // SWA reads the live window through a row-offset view; full slots
+        // read from row 0 with the live length behind `nkv_dev`
+        let k_view = self.kv_k[v].range(kv_off, self.kv_k[v].len() - kv_off);
+        let v_view = self.kv_v[v].range(kv_off, self.kv_v[v].len() - kv_off);
         let st = ink::AttnStrides {
             k_s1: 256,
             k_s2: cap * 256,
@@ -1658,8 +1689,8 @@ impl InklingEngine {
         // always the split path: the exact kernel has no device-n_kv override,
         // and the graph must stay shape-stable while n_kv grows
         ink::attn_decode_split(
-            &self.kv_k[v],
-            &self.kv_v[v],
+            &k_view,
+            &v_view,
             &q_dev,
             &bias,
             &self.sc.zeros,
@@ -1667,8 +1698,8 @@ impl InklingEngine {
             &self.sc.attn_out,
             24,
             8,
-            cap,
-            Some(&self.nkv_dev),
+            if use_dnk { cap } else { nkv_live },
+            if use_dnk { Some(&self.nkv_dev) } else { None },
             st,
             ink::KvFormat::F16,
             512,
@@ -1864,13 +1895,21 @@ impl InklingEngine {
         } else {
             pos as usize + 1
         };
-        self.stage
-            .write_u32(ST_NKV, u32::try_from(n_kv).unwrap_or(u32::MAX));
         let cap = self.kv_cap[kv_slot];
         let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
-        self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 1, |s| {
-            s.seg_attn_build(kv_slot, layer_ix, is_swa, cap, bstride)
-        })?;
+        if is_swa {
+            // compact SWA window: the attention reads the last n_kv rows
+            // through a row-offset view, so this segment cannot be captured
+            // (the offset changes per token) and runs on the launch path
+            let kv_off = (pos as usize + 1 - n_kv) * 256;
+            self.seg_attn_build(kv_slot, layer_ix, true, cap, bstride, n_kv, false, kv_off)?;
+        } else {
+            self.stage
+                .write_u32(ST_NKV, u32::try_from(n_kv).unwrap_or(u32::MAX));
+            self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 1, |s| {
+                s.seg_attn_build(kv_slot, layer_ix, false, cap, bstride, n_kv, true, 0)
+            })?;
+        }
         self.stream.synchronize()?;
         acc(&T_ATTN, tp);
         let tp = Instant::now();
@@ -1981,6 +2020,10 @@ impl InklingEngine {
         let stride = pool.slot_stride;
         let cache_ptr = pool.cache.as_ptr();
         let h2d = pool.h2d.raw();
+        // the fill stream must not lap the compute stream: a refill that
+        // reuses a slot has to wait until every gemv queued behind the last
+        // pool visit has read it
+        pool.h2d.wait_event(&pool.ev_cd)?;
         // gate/up pieces first (the gemvs need them), down pieces behind so
         // their copies overlap the gate/up math
         for &(_, e, s) in &fills {
@@ -2047,6 +2090,7 @@ impl InklingEngine {
             exl3::had_out(&sc.t, &svh, &erng(&sc.dn, sl * 2304, 2304), 2304, g.down.nky, 2304, stream)?;
         }
         exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
+        pool.ev_cd.record(stream)?;
         Ok(())
     }
 

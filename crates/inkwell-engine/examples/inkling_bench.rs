@@ -35,8 +35,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let load_s = t_load.elapsed().as_secs_f64();
     let tok = eng.tokenizer();
     let mut prompt: Vec<u32> = tok.encode(&prompt_text);
-    if prompt.len() > max_ctx - 8 {
-        prompt.truncate(max_ctx - 8);
+    if prompt.len() > max_ctx.saturating_sub(gens + 8) {
+        prompt.truncate(max_ctx.saturating_sub(gens + 8));
         eprintln!("prompt truncated to {} tokens (max_ctx {max_ctx})", prompt.len());
     }
     eprintln!("prompt {prompt_text:?} -> {prompt:?}");
@@ -52,7 +52,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let t0 = Instant::now();
         eng.reset();
         let t_pf = Instant::now();
-        eng.prefill(&prompt[..prompt.len() - 1])?;
+        // feed in slices so a mid-prefill failure reports the position range
+        for chunk in prompt[..prompt.len() - 1].chunks(256) {
+            eng.prefill(chunk)?;
+            eprintln!("prefill pos {}", eng.pos());
+        }
         let pf_s = t_pf.elapsed().as_secs_f64();
         let pf_n = (prompt.len() - 1).max(1);
         eprintln!(
