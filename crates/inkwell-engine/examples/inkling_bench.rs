@@ -99,9 +99,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(gen)
     };
     let gen = run(&mut eng, false)?;
-    if gens >= 8 {
+    if gens >= 8 && prompt.len() <= 4096 {
         // the pool keeps its LFU state across reset(): a second identical
-        // generation runs with a warm expert cache
+        // generation runs with a warm expert cache. Skipped for long prompts,
+        // where a second full prefill dwarfs the decode it measures.
         let _ = run(&mut eng, true)?;
     }
     let _ = gen;
