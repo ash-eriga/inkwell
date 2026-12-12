@@ -88,6 +88,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _ = run(&mut eng, true)?;
     }
     let _ = gen;
+    inkwell_engine::inkling::InklingEngine::prof_report();
 
     if prompt_text == "The capital of France is" && gens >= 8 {
         let text = eng.tokenizer().decode(&gen)?;

@@ -14,7 +14,7 @@ use std::path::Path;
 
 use inkwell_core::{Error, InklingConfig, Result};
 use inkwell_cuda::{
-    exl3, inkling as ink, sys, CudaEvent, CudaStream, DeviceSlice, PinnedBlock, PinnedRing,
+    exl3, inkling as ink, kernels, sys, CudaEvent, CudaStream, DeviceSlice, PinnedBlock, PinnedRing,
 };
 use inkwell_pager::{ExpertLayout, Pager};
 use inkwell_st::ModelDir;
@@ -22,6 +22,26 @@ use inkwell_tokenizer::{PreTok, Tokenizer};
 
 /// Greedy decode attention scale: 1/sqrt(128).
 const ATTN_SCALE: f32 = 0.088_388_35;
+
+// -- temporary host-side profile counters (INKWELL_HOST_PROF=1) ------------
+use std::time::Instant;
+
+static PROF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static T_MIX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_CTRL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_ATTN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_WO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_FFN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_ROUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_MOE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static T_HEAD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn acc(c: &std::sync::atomic::AtomicU64, start: Instant) {
+    if PROF.load(std::sync::atomic::Ordering::Relaxed) {
+        let us = u64::try_from(start.elapsed().as_nanos() / 1_000).unwrap_or(u64::MAX);
+        c.fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // bf16 helpers
@@ -54,10 +74,6 @@ fn erng(d: &DeviceSlice, elem_off: usize, elems: usize) -> DeviceSlice {
 }
 
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|f| f.to_le_bytes()).collect()
-}
-
-fn i32_bytes(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
@@ -428,7 +444,8 @@ struct LayerGlue {
     gate_inp: PackedW,
     attn_post: Vec<f32>,
     ffn_post: Vec<f32>,
-    gate_bias: Vec<f32>,
+    /// device copy of `gate_bias` for the fused router
+    gate_bias_dev: DeviceSlice,
     /// device copies for the fused `attn_qkvr_prep` kernel
     k_conv_dev: DeviceSlice,   // [4096] taps
     v_conv_dev: DeviceSlice,   // [4096]
@@ -589,6 +606,9 @@ struct Scratch {
     logits: DeviceSlice,
     gate_all: DeviceSlice, // [192] ctrl gates
     g3: DeviceSlice,       // [6912] gain/forget raw
+    route_out: DeviceSlice, // [16] router: 8 weights | 8 ids (i32 bits)
+    arg_id: DeviceSlice,   // [1] head argmax id
+    arg_val: DeviceSlice,  // [1] head argmax value
 }
 
 /// The Inkling-2-Mini engine: one session, host-resident residual state,
@@ -612,6 +632,8 @@ pub struct InklingEngine {
     tokenizer: Tokenizer,
     eos: u32,
     pos: u32,
+    /// device argmax of the last greedy step
+    greedy_id: u32,
     cur: Vec<f32>,
     blocks: Vec<Vec<f32>>,
     prelude: Vec<f32>,
@@ -641,8 +663,10 @@ impl std::fmt::Debug for InklingEngine {
 enum Head {
     /// Skip the head (prefill and non-final visits).
     No,
-    /// Run the head and return the logits.
+    /// Run the head and return the full logits.
     Yes,
+    /// Run the head and keep only the device argmax (greedy decode).
+    Greedy,
 }
 
 impl InklingEngine {
@@ -666,6 +690,10 @@ impl InklingEngine {
         if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
             std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
         }
+        PROF.store(
+            std::env::var_os("INKWELL_HOST_PROF").is_some(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         sys::init(0)?;
         let stream = CudaStream::new()?;
         let mut up = Up::new(CudaStream::new()?)?;
@@ -772,7 +800,10 @@ impl InklingEngine {
             let ap2 = format!("model.llm.layers.{il}.attn.");
             let gate_inp = rd_packed(&md, &format!("{lp}mlp.gate.weight"), &mut up, 128, 1152)?;
             let ffn_post = bf16_to_f32(md.data_by_name(&format!("{lp}mlp_sconv.weight"))?);
-            let gate_bias = rd_f32(&md, &format!("{lp}mlp.gate.bias"))?;
+            let gate_bias_dev = up.upload(&f32_bytes(&rd_f32(
+                &md,
+                &format!("{lp}mlp.gate.bias"),
+            )?))?;
             // fused-prep device tensors (taps [ch][4], clip scales, raw bf16
             // sink weights and the dist-major rel table)
             let k_conv_dev = up.upload(&f32_bytes(&k_conv))?;
@@ -805,7 +836,7 @@ impl InklingEngine {
                 gate_inp,
                 attn_post,
                 ffn_post,
-                gate_bias,
+                gate_bias_dev,
                 k_conv_dev,
                 v_conv_dev,
                 q_clip_dev,
@@ -906,6 +937,7 @@ impl InklingEngine {
             tokenizer,
             eos,
             pos: 0,
+            greedy_id: 0,
             cur: Vec::new(),
             blocks: Vec::new(),
             prelude: Vec::new(),
@@ -1232,6 +1264,9 @@ impl InklingEngine {
             logits: alloc_f32(201_088)?,
             gate_all: alloc_f32(256)?,
             g3: alloc_f32(4 * 4608)?,
+            route_out: alloc_f32(16)?,
+            arg_id: alloc_i32(1)?,
+            arg_val: alloc_f32(1)?,
         };
         let bytes = Self::sc_total(&sc);
         Ok((sc, bytes))
@@ -1247,7 +1282,8 @@ impl InklingEngine {
             sc.zeros.len(), sc.attn_out.len(), sc.fcur_n.len(), sc.rlogits.len(),
             sc.ctrl_pack.len(), sc.gu.len(), sc.hid.len(), sc.dn.len(), sc.ids8.len(),
             sc.w8.len(), sc.moe_out.len(), sc.part.len(), sc.cur_h.len(), sc.logits.len(),
-            sc.gate_all.len(), sc.g3.len(),
+            sc.gate_all.len(), sc.g3.len(), sc.route_out.len(), sc.arg_id.len(),
+            sc.arg_val.len(),
         ]
         .iter()
         .sum()
@@ -1315,6 +1351,7 @@ impl InklingEngine {
         let dim = 2304usize;
         let stream = &self.stream;
 
+        let tp = Instant::now();
         let inp_sa = self.cur.clone();
 
         // 1. attention input mix (layers >= 1 mix the residual stack)
@@ -1343,7 +1380,9 @@ impl InklingEngine {
             }
         }
 
+        acc(&T_MIX, tp);
         // 2. loop controllers q/k/v (device gemvs + host tail)
+        let tp = Instant::now();
         if let Some(m) = msgs {
             let li = layer_ix - 6;
             let mut pack = vec![0f32; 3 * 4608];
@@ -1386,6 +1425,8 @@ impl InklingEngine {
             }
         }
 
+        acc(&T_CTRL, tp);
+        let tp = Instant::now();
         // 3. input norms
         let g = &self.ws.glue[layer_ix];
         if is_swa {
@@ -1518,6 +1559,8 @@ impl InklingEngine {
             ink::attn_decode_split(&self.kv_k[kv_slot], &self.kv_v[kv_slot], &q_dev, &bias, &self.sc.zeros, &self.sc.part, &self.sc.attn_out, 24, 8, n_kv, None, st, ink::KvFormat::F16, chunk, ATTN_SCALE, stream)?;
         }
 
+        acc(&T_ATTN, tp);
+        let tp = Instant::now();
         let wo = &self.ws.exl3[layer_ix][4];
         exl3::had_in_gated(&self.sc.attn_out, &self.sc.gate_lin, &wo.suh, &self.sc.xh, 3072, stream)?;
         exl3::gemv_m1(&wo.trel, &self.sc.xh, &self.sc.t, wo.k, wo.n, wo.rate, wo.nky, stream)?;
@@ -1540,7 +1583,9 @@ impl InklingEngine {
         let ffn_inp = cur_new.clone();
         self.cur = cur_new;
 
+        acc(&T_WO, tp);
         // 11. FFN: mix, ctrl, norm, router, experts, post-conv
+        let tp = Instant::now();
         let states: Vec<&[f32]> = self
             .blocks
             .iter()
@@ -1578,15 +1623,35 @@ impl InklingEngine {
         let fcur_n = rms_w(&fcur, &g.ffn_norm);
         Self::h2d(&mut self.up, stream, &[(self.sc.fcur_n, f32_bytes(&fcur_n))])?;
 
-        let gi = &g.gate_inp.dev;
-        ink::kv_sconv(gi, gi, &self.sc.fcur_n, &self.sc.fcur_n, &self.sc.rlogits, &self.sc.rlogits, 128, 1152, stream)?;
-        let pin4 = Self::d2h(&mut self.down, stream, &[(&self.sc.rlogits, 128)])?;
-        let logits = f32s(&pin4.as_slice()[..512]);
-        let (ids, wts) = route(&logits, &g.gate_bias, self.cfg.n_expert_used as usize, self.cfg.expert_weights_scale);
-        Self::h2d(&mut self.up, stream, &[(self.sc.ids8, i32_bytes(&ids)), (self.sc.w8, f32_bytes(&wts))])?;
+        acc(&T_FFN, tp);
+        let tp = Instant::now();
+        // fused router: gate GEMV + sigmoid/bias top-k + weight normalization
+        // in one launch; the pager needs the 8 ids on the host, so one 64 B
+        // readback (weights stay on device for expert_wsum)
+        ink::gate_router_fused(
+            &g.gate_inp.dev,
+            &self.sc.fcur_n,
+            &g.gate_bias_dev,
+            &self.sc.route_out,
+            128,
+            1152,
+            self.cfg.n_expert_used as usize,
+            self.cfg.expert_weights_scale,
+            6.103_515_6e-5,
+            stream,
+        )?;
+        let pin4 = Self::d2h(&mut self.down, stream, &[(&self.sc.route_out, 16)])?;
+        let rb = f32s(&pin4.as_slice()[..64]);
+        let ids: Vec<i32> = rb[8..16]
+            .iter()
+            .map(|f| f32::to_bits(*f).cast_signed())
+            .collect();
 
-        Self::moe_forward(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, stream)?;
+        acc(&T_ROUTE, tp);
+        let tp = Instant::now();
+        Self::moe_forward(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), stream)?;
         let pin5 = Self::d2h(&mut self.down, stream, &[(&self.sc.moe_out, 2304)])?;
+        acc(&T_MOE, tp);
         let moeh = f32s(&pin5.as_slice()[..9216]);
         let mut cur_new = vec![0f32; dim];
         {
@@ -1601,6 +1666,7 @@ impl InklingEngine {
     /// high-priority stream), gate/up gemvs, situ, down gemvs, weighted sum.
     /// Weights are read from VRAM pool slots; an expert the pager could not
     /// slot falls back to its pinned host blob (zero-copy, the pre-pool path).
+    #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
     fn moe_forward(
         pool: &mut ExpertPool,
         sc: &Scratch,
@@ -1608,6 +1674,7 @@ impl InklingEngine {
         situ_beta: f32,
         situ_linear_beta: f32,
         ids: &[i32],
+        w8: &DeviceSlice,
         stream: &CudaStream,
     ) -> Result<()> {
         let ids_u: Vec<u32> = ids.iter().map(|&e| u32::try_from(e).unwrap_or(0)).collect();
@@ -1682,7 +1749,7 @@ impl InklingEngine {
             let svh = blob.range(x_off + g.off[8], ExpertGeom::svh_bytes(&g.down));
             exl3::had_out(&sc.t, &svh, &erng(&sc.dn, sl * 2304, 2304), 2304, g.down.nky, 2304, stream)?;
         }
-        exl3::expert_wsum(&sc.dn, &sc.w8, None, &sc.moe_out, 2304, 8, stream)?;
+        exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
         Ok(())
     }
 
@@ -1765,10 +1832,13 @@ impl InklingEngine {
             self.visit(layer, v, v, msgs.as_ref())?;
         }
 
-        let logits = if head == Head::Yes {
-            Some(self.head()?)
-        } else {
-            None
+        let logits = match head {
+            Head::Yes => Some(self.head()?),
+            Head::Greedy => {
+                self.greedy_id = self.head_argmax()?;
+                None
+            }
+            Head::No => None,
         };
         self.pos += 1;
         self.up.ring.reset();
@@ -1778,10 +1848,14 @@ impl InklingEngine {
 
     /// Output head: output mix, final norm, unembed gemv, softcap, D2H.
     fn head(&mut self) -> Result<Vec<f32>> {
-        self.head_inner()
+        self.head_logits()?;
+        let pin = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.logits, 200_058)])?;
+        Ok(f32s(&pin.as_slice()[..200_058 * 4]))
     }
 
-    fn head_inner(&mut self) -> Result<Vec<f32>> {
+    /// Output head up to the softcapped logits on device.
+    fn head_logits(&mut self) -> Result<()> {
+        let tp = Instant::now();
         let n = 2304usize;
         let states: Vec<&[f32]> = self
             .blocks
@@ -1802,8 +1876,21 @@ impl InklingEngine {
             .unembed
             .forward(&self.sc.cur_h, &self.sc.xh, &self.sc.t, &self.sc.logits, &self.stream)?;
         ink::softcap(&self.sc.logits, 201_088, self.cfg.softcap, &self.stream)?;
-        let pin = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.logits, 200_058)])?;
-        Ok(f32s(&pin.as_slice()[..200_058 * 4]))
+        acc(&T_HEAD, tp);
+        Ok(())
+    }
+
+    /// Output head with the argmax taken on device (one 4 B readback instead
+    /// of the 782 KB logits download). Ties go to the lowest index, the
+    /// `argmax_f32` kernel contract.
+    fn head_argmax(&mut self) -> Result<u32> {
+        self.head_logits()?;
+        let tp = Instant::now();
+        kernels::argmax_f32(&self.sc.logits, &self.sc.arg_id, &self.sc.arg_val, 200_058, 1, &self.stream)?;
+        let pin = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.arg_id, 1)])?;
+        let b = pin.as_slice();
+        acc(&T_HEAD, tp);
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
     /// Prefill prompt tokens (state only, no head) starting at the current pos.
@@ -1818,13 +1905,13 @@ impl InklingEngine {
     }
 
     /// One greedy step: feed `id` at the current position, return the argmax
-    /// token (ties to the highest index, matching the donor's device argmax).
+    /// token (device `argmax_f32`: ties to the lowest index).
     ///
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn step_greedy(&mut self, id: u32) -> Result<u32> {
-        let logits = self.feed(id, Head::Yes)?.unwrap_or_default();
-        Ok(argmax_last(&logits))
+        self.feed(id, Head::Greedy)?;
+        Ok(self.greedy_id)
     }
 
     /// Full-precision logits for one step (for the CPU sampler).
@@ -1904,6 +1991,20 @@ impl InklingEngine {
             self.pool.staged_bytes,
         )
     }
+
+    /// Print the host-side profile counters (`INKWELL_HOST_PROF=1`), in
+    /// milliseconds accumulated since process start.
+    #[expect(clippy::cast_precision_loss, reason = "microsecond counters, exact well below 2^53")]
+    pub fn prof_report() {
+        if !PROF.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let g = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+        eprintln!(
+            "prof ms: mix {:.1} ctrl {:.1} attn {:.1} wo {:.1} ffn {:.1} route {:.1} moe {:.1} head {:.1}",
+            g(&T_MIX), g(&T_CTRL), g(&T_ATTN), g(&T_WO), g(&T_FFN), g(&T_ROUTE), g(&T_MOE), g(&T_HEAD)
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1977,51 +2078,3 @@ fn mix(scratch: &mut Vec<f32>, states: &[&[f32]], queries: &[&[f32]], outs: &mut
     }
 }
 
-/// Inkling router: sigmoid probs + bias select, top-8, weights
-/// `p * wscale / clamp(sum, 2^-14, inf)`.
-fn route(logits: &[f32], bias: &[f32], k: usize, wscale: f32) -> (Vec<i32>, Vec<f32>) {
-    let n = logits.len();
-    let mut p = vec![0f32; n];
-    for (i, l) in logits.iter().enumerate() {
-        p[i] = 1.0 / (1.0 + (-l).exp());
-    }
-    let mut used = vec![false; n];
-    let mut sel = vec![0f32; n];
-    for (i, s) in sel.iter_mut().enumerate() {
-        *s = p[i] + bias[i];
-    }
-    let mut picks: Vec<usize> = Vec::with_capacity(k);
-    for _ in 0..k {
-        let mut best = usize::MAX;
-        let mut bv = f32::NEG_INFINITY;
-        for (i, s) in sel.iter().enumerate() {
-            if !used[i] && *s > bv {
-                bv = *s;
-                best = i;
-            }
-        }
-        used[best] = true;
-        picks.push(best);
-    }
-    let wsum: f32 = picks.iter().map(|b| p[*b]).sum();
-    let inv = wscale / wsum.max(6.103_515_6e-5);
-    let wts: Vec<f32> = picks.iter().map(|b| p[*b] * inv).collect();
-    let ids = picks
-        .iter()
-        .map(|b| i32::try_from(*b).unwrap_or(0))
-        .collect();
-    (ids, wts)
-}
-
-/// Greedy argmax, ties to the highest index (donor `max_by(total_cmp)`).
-fn argmax_last(logits: &[f32]) -> u32 {
-    let mut best = 0usize;
-    let mut bv = f32::NEG_INFINITY;
-    for (i, v) in logits.iter().enumerate() {
-        if *v >= bv {
-            bv = *v;
-            best = i;
-        }
-    }
-    u32::try_from(best).unwrap_or(0)
-}
