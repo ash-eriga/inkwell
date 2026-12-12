@@ -13,7 +13,10 @@
 use std::path::Path;
 
 use inkwell_core::{Error, InklingConfig, Result};
-use inkwell_cuda::{exl3, inkling as ink, sys, CudaStream, DeviceSlice, PinnedBlock, PinnedRing};
+use inkwell_cuda::{
+    exl3, inkling as ink, sys, CudaEvent, CudaStream, DeviceSlice, PinnedBlock, PinnedRing,
+};
+use inkwell_pager::{ExpertLayout, Pager};
 use inkwell_st::ModelDir;
 use inkwell_tokenizer::{PreTok, Tokenizer};
 
@@ -353,38 +356,49 @@ fn load_tokenizer(dir: &Path) -> Result<Tokenizer> {
 // weights
 // ---------------------------------------------------------------------------
 
-/// Pointers to one expert projection's blob (device or host-mapped pinned).
+/// One expert projection's shape: `k` inputs, `n` outputs, trellis rate and
+/// the gemv k-split.
 #[derive(Debug, Clone, Copy)]
-struct ExpProj {
-    trel: DeviceSlice,
-    suh: DeviceSlice,
-    svh: DeviceSlice,
+struct ProjGeom {
     k: usize,
     n: usize,
     rate: exl3::Rate,
     nky: usize,
 }
 
-impl ExpProj {
-    fn forward(
-        &self,
-        x: &DeviceSlice,
-        xh: &DeviceSlice,
-        t: &DeviceSlice,
-        y: &DeviceSlice,
-        s: &CudaStream,
-    ) -> Result<()> {
-        exl3::had_in(x, &self.suh, xh, self.k, s)?;
-        exl3::gemv_m1(&self.trel, xh, t, self.k, self.n, self.rate, self.nky, s)?;
-        exl3::had_out(t, &self.svh, y, self.n, self.nky, self.n, s)
+impl ProjGeom {
+    fn trel_bytes(&self) -> usize {
+        (self.k / 16) * (self.n / 16) * self.rate.words() * 4
     }
 }
 
+/// Byte layout of one expert blob, identical in the pinned host copy and in
+/// a pool slot: `[gate.trel|gate.suh|gate.svh|up.trel|up.suh|up.svh|down.…]`.
+/// Rates can differ per expert within a layer (mixed-bitrate down proj), so
+/// geometry is per expert, not per layer.
 #[derive(Debug, Clone, Copy)]
-struct Expert {
-    gate: ExpProj,
-    up: ExpProj,
-    down: ExpProj,
+struct ExpertGeom {
+    gate: ProjGeom,
+    up: ProjGeom,
+    down: ProjGeom,
+    /// byte offsets of `[gate.trel, gate.suh, gate.svh, up.trel, up.suh,
+    /// up.svh, down.trel, down.suh, down.svh]`
+    off: [usize; 9],
+    /// byte offset of the down projection (gate|up prefix length)
+    down_off: usize,
+    /// byte offset of this expert's blob inside its layer's pinned host blob
+    host_off: usize,
+    /// total blob bytes
+    bytes: usize,
+}
+
+impl ExpertGeom {
+    fn suh_bytes(p: &ProjGeom) -> usize {
+        p.k * 2
+    }
+    fn svh_bytes(p: &ProjGeom) -> usize {
+        p.n * 2
+    }
 }
 
 /// A bf16 weight kept in the packed-pair layout `kv_sconv` reads.
@@ -427,7 +441,6 @@ struct LayerGlue {
 /// All model weights.
 struct Ws {
     exl3: Vec<[Exl3W; 6]>, // per layer: wq wk wv rel wo gate
-    experts: Vec<[Expert; 128]>,
     glue: Vec<LayerGlue>,
     ctrl_down: Vec<[PackedW; 4]>,           // loop layer (0..12), ctrl q/k/v/ffn
     ctrl_gf: Vec<[(PackedW, PackedW); 4]>,  // (gain, forget) packed [2304][32 pairs] each
@@ -586,6 +599,8 @@ pub struct InklingEngine {
     up: Up,
     down: PinnedRing,
     ws: Box<Ws>,
+    /// VRAM LFU expert pool (pager + pinned host blobs + staging stream)
+    pool: ExpertPool,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
@@ -644,6 +659,13 @@ impl InklingEngine {
     pub fn load(dir: &Path, max_ctx: usize) -> Result<Self> {
         let cfg = InklingConfig::inkling2_mini();
         cfg.validate()?;
+        // The expert pool below claims nearly all free VRAM. With lazy module
+        // loading the kernels page in lazily AFTER that, and the first big
+        // launch OOMs on a full card; load everything up front so the pool
+        // sizing sees the real headroom.
+        if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+            std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
+        }
         sys::init(0)?;
         let stream = CudaStream::new()?;
         let mut up = Up::new(CudaStream::new()?)?;
@@ -824,13 +846,6 @@ impl InklingEngine {
         let embed_off = 8 + hdr_len
             + usize::try_from(emb_t.offset).map_err(|_| Error::Format("embed tensor offset".into()))?;
 
-        // ---- experts: resident layers on device, the rest host-mapped pinned
-        let resident = resident_layers(max_ctx);
-        let experts = load_experts(&md, dir, &mut up, resident)?;
-        // everything is copied into pinned/device memory now; drop the mmap
-        // page cache in one pass so decode never reclaims against it
-        drop_shard_cache(dir);
-
         // ---- KV caches (F16): one slot per visit
         let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx)?;
         let kv_conv = (0..kv_k.len())
@@ -839,7 +854,6 @@ impl InklingEngine {
 
         let ws = Ws {
             exl3,
-            experts,
             glue,
             ctrl_down,
             ctrl_gf,
@@ -858,21 +872,31 @@ impl InklingEngine {
         let scratch_bytes = sc.1;
         let sc = sc.0;
         let sc = Box::new(sc);
+
+        // ---- expert pool: pinned host blobs + VRAM LFU slots. Queried after
+        // every fixed allocation so the pool takes exactly the free VRAM that
+        // is left. Pinned blobs replace the per-projection zero-copy reads:
+        // misses stage through one bulk H2D per projection instead of the
+        // gemv streaming its weights over PCIe.
+        let pool = ExpertPool::load(&md)?;
+        // everything is copied into pinned/device memory now; drop the mmap
+        // page cache in one pass so decode never reclaims against it
+        drop_shard_cache(dir);
+        let pool_cache_bytes = pool.cache.len();
+        let pool_host_bytes = pool.total_host_bytes();
+
         let conv = (0..cfg.n_visits() as usize).map(|_| ConvState::new()).collect();
         let visits_vec: Vec<(u32, u32)> = cfg.visits().collect();
 
         let tokenizer = load_tokenizer(dir)?;
         let eos = tokenizer.eos_id().unwrap_or(200_006);
-        let pinned: usize = ws.experts.iter().flat_map(|l| l.iter()).map(|e| {
-            [e.gate.trel.len(), e.gate.suh.len(), e.gate.svh.len(), e.up.trel.len(), e.up.suh.len(), e.up.svh.len(), e.down.trel.len(), e.down.suh.len(), e.down.svh.len()].iter().sum::<usize>()
-        }).sum();
-
         let eng = Self {
             cfg,
             stream,
             up,
             down: PinnedRing::new(64 << 20, 8 << 20)?,
             ws: Box::new(ws),
+            pool,
             kv_cap,
             kv_k,
             kv_v,
@@ -890,8 +914,8 @@ impl InklingEngine {
             bank_out: Vec::new(),
             mix_xn: Vec::new(),
             visits: visits_vec,
-            vram_bytes: kv_bytes + scratch_bytes,
-            pinned_bytes: pinned,
+            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes,
+            pinned_bytes: pool_host_bytes,
         };
         Ok(eng)
     }
@@ -912,77 +936,210 @@ fn transpose_taps(v: &[f32], ch: usize) -> Vec<f32> {
     out
 }
 
-/// How many layers' experts live in VRAM (env override, else free-VRAM fit).
-fn resident_layers(max_ctx: usize) -> usize {
-    if let Ok(v) = std::env::var("INKWELL_RESIDENT_LAYERS") {
-        if let Ok(n) = v.parse::<usize>() {
-            return n.min(24);
+/// How many pool slots to allocate. Env override `INKWELL_POOL_MB` (absolute)
+/// else free VRAM after the fixed allocations minus `INKWELL_POOL_RESERVE_MB`
+/// (desktop margin), capped at one slot per expert.
+fn pool_bytes(slot_stride: usize) -> usize {
+    let n_experts: usize = 24 * 128;
+    let cap = n_experts.saturating_mul(slot_stride);
+    if let Ok(v) = std::env::var("INKWELL_POOL_MB") {
+        if let Ok(mb) = v.parse::<usize>() {
+            return mb.saturating_mul(1 << 20).min(cap);
         }
     }
+    let reserve = std::env::var("INKWELL_POOL_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(768, |mb| mb.saturating_mul(1 << 20));
     let free = sys::device_info(0).map_or(0, |i| i.free_mem);
-    let kv = 8 * max_ctx * 4096 + 40 * 1024 * 4096;
-    let fixed = 700 << 20; // dense + unembed + scratch + margin
-    let layer_bytes = 128 * 2_004_480;
-    (free.saturating_sub(kv).saturating_sub(fixed) / layer_bytes).min(24)
+    // 90% cap: free_mem drifts (desktop spikes, internal driver pools) and a
+    // failed pool alloc aborts the load
+    free.saturating_sub(reserve).min(free / 10 * 9).min(cap).max(slot_stride)
 }
 
-/// Load all 24×128 experts. Layers `< resident` go to VRAM; the rest are
-/// copied into pinned host memory (zero-copy reads from the kernels).
-fn load_experts(md: &ModelDir, _dir: &Path, up: &mut Up, resident: usize) -> Result<Vec<[Expert; 128]>> {
-    let mut out: Vec<Vec<Expert>> = (0..24).map(|_| Vec::with_capacity(128)).collect();
-    for e in &md.experts {
-    let mut proj = |t: &inkwell_st::Exl3Tensor| -> Result<ExpProj> {
-            let base = &*t.base;
-            let rows = t.rows as usize;
-            let cols = t.cols as usize;
-            let rate = rate_of(t.k);
-            let nky = nky_of(rows);
-            let ten_trel = md
-                .tensor(&format!("{base}.trellis"))
-                .ok_or_else(|| Error::Format(format!("missing {base}.trellis")))?;
-            let ten_hin = md
-                .tensor(&format!("{base}.suh"))
-                .ok_or_else(|| Error::Format(format!("missing {base}.suh")))?;
-            let ten_hout = md
-                .tensor(&format!("{base}.svh"))
-                .ok_or_else(|| Error::Format(format!("missing {base}.svh")))?;
-            let resident_here = usize::try_from(e.layer).unwrap_or(24) < resident;
-            let (trel, hin, hout) = if resident_here {
-                let b = md.data(ten_trel)?;
-                let t = up.upload(b)?;
-                let b = md.data(ten_hin)?;
-                let h = up.upload(b)?;
-                let b = md.data(ten_hout)?;
-                let o = up.upload(b)?;
-                (t, h, o)
-            } else {
-                let b = md.data(ten_trel)?;
-                let t = pin_host(b)?;
-                let b = md.data(ten_hin)?;
-                let h = pin_host(b)?;
-                let b = md.data(ten_hout)?;
-                let o = pin_host(b)?;
-                (t, h, o)
+/// Allocate `bytes` of pinned host memory without copying (filled in place).
+fn pin_host_uninit(bytes: usize) -> Result<DeviceSlice> {
+    let ptr = sys::malloc_host(bytes.max(256))?;
+    Ok(unsafe { DeviceSlice::from_raw(ptr.cast(), bytes.max(256)) })
+}
+
+/// Expert blob geometry for one expert, from its classified tensors.
+fn expert_geom(e: &inkwell_st::ExpertDesc, host_off: usize) -> Result<ExpertGeom> {
+    let proj = |t: &inkwell_st::Exl3Tensor| -> Result<ProjGeom> {
+        let k = t.rows as usize;
+        let n = t.cols as usize;
+        let rate = rate_of(t.k);
+        Ok(ProjGeom { k, n, rate, nky: nky_of(k) })
+    };
+    let gate = proj(&e.gate)?;
+    let up = proj(&e.up)?;
+    let down = proj(&e.down)?;
+    let mut off = [0usize; 9];
+    let mut cur = 0usize;
+    for (i, p) in [&gate, &up, &down].into_iter().enumerate() {
+        for j in 0..3 {
+            off[i * 3 + j] = cur;
+            cur += match j {
+                0 => p.trel_bytes(),
+                1 => ExpertGeom::suh_bytes(p),
+                _ => ExpertGeom::svh_bytes(p),
             };
-            Ok(ExpProj { trel, suh: hin, svh: hout, k: rows, n: cols, rate, nky })
-        };
-        let gate = proj(&e.gate)?;
-        let up_w = proj(&e.up)?;
-        let down = proj(&e.down)?;
-        out[e.layer as usize].push(Expert { gate, up: up_w, down });
+        }
     }
-    out.into_iter()
-        .map(|l| l.try_into().map_err(|_| Error::Format("expert count != 128".into())))
-        .collect()
+    let down_off = off[6];
+    Ok(ExpertGeom { gate, up, down, off, down_off, host_off, bytes: cur })
 }
 
-/// Copy bytes into freshly pinned host memory, device-accessible via UVA.
-fn pin_host(bytes: &[u8]) -> Result<DeviceSlice> {
-    let ptr = sys::malloc_host(bytes.len().max(256))?;
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
-        Ok(DeviceSlice::from_raw(ptr.cast(), bytes.len().max(256)))
+/// The VRAM LFU expert pool: one device arena of fixed-stride slots, pinned
+/// host copies of every expert blob, `inkwell-pager` bookkeeping, and a
+/// high-priority H2D stream that stages misses while the compute stream
+/// works. Slots are addressed `cache + slot * slot_stride`; a slot holds one
+/// expert blob laid out exactly like its host copy.
+struct ExpertPool {
+    cache: DeviceSlice,
+    slot_stride: usize,
+    n_slots: usize,
+    pager: Pager,
+    /// per-layer pinned host blobs: 128 expert blobs back to back
+    host: Vec<DeviceSlice>,
+    geom: Vec<Box<[ExpertGeom]>>,
+    /// high-priority H2D staging stream
+    h2d: CudaStream,
+    /// compute-stream gates: gate/up pieces staged, all pieces staged
+    ev_gu: CudaEvent,
+    ev_dn: CudaEvent,
+    /// bytes staged H2D since load
+    pub staged_bytes: u64,
+}
+
+impl ExpertPool {
+    /// Pin every expert blob on the host and allocate the slot arena.
+    ///
+    /// # Errors
+    /// Missing tensors, unsupported shapes, or CUDA failures.
+    fn load(md: &ModelDir) -> Result<Self> {
+        let n_layers = 24usize;
+        let mut geom: Vec<Vec<Option<ExpertGeom>>> =
+            (0..n_layers).map(|_| (0..128).map(|_| None).collect()).collect();
+        let mut layer_bytes = vec![0usize; n_layers];
+        let mut layer_used = vec![0usize; n_layers];
+        for e in &md.experts {
+            let l = usize::try_from(e.layer).map_err(|_| Error::Format("expert layer".into()))?;
+            let x = usize::try_from(e.expert).map_err(|_| Error::Format("expert index".into()))?;
+            if l >= n_layers || x >= 128 {
+                return Err(Error::Format(format!("expert {l}.{x} out of range")));
+            }
+            let g = expert_geom(e, layer_used[l])?;
+            layer_used[l] += g.bytes;
+            layer_bytes[l] = layer_bytes[l].max(g.bytes);
+            geom[l][x] = Some(g);
+        }
+        let geom: Vec<Box<[ExpertGeom]>> = geom
+            .into_iter()
+            .map(|v| {
+                v.into_iter()
+                    .map(|g| g.ok_or_else(|| Error::Format("expert slot missing".into())))
+                    .collect::<Result<Vec<_>>>()
+                    .map(Vec::into_boxed_slice)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let slot_stride = layer_bytes.iter().copied().max().unwrap_or(1).div_ceil(256) * 256;
+        let budget = pool_bytes(slot_stride);
+        let n_slots = (budget / slot_stride).clamp(1, n_layers * 128);
+        let cache = alloc_bytes(n_slots * slot_stride)?;
+        let pager = Pager::new(
+            ExpertLayout {
+                bytes_per_expert: layer_bytes.clone(),
+                n_expert: 128,
+                n_expert_used: 8,
+            },
+            n_layers,
+            n_slots * slot_stride,
+        );
+        // pin the host copies, then fill them in place from the mmaps
+        let mut host = Vec::with_capacity(n_layers);
+        for (l, lgeom) in geom.iter().enumerate() {
+            let buf = pin_host_uninit(layer_used[l])?;
+            let ptr = buf.as_ptr();
+            for (x, g) in lgeom.iter().enumerate() {
+                copy_expert(md, &geom_proj_base(&md.experts, l, x, 0)?, ptr, g.host_off + g.off[0], g.gate.trel_bytes())?;
+                copy_expert(md, &geom_proj_base(&md.experts, l, x, 1)?, ptr, g.host_off + g.off[3], g.up.trel_bytes())?;
+                copy_expert(md, &geom_proj_base(&md.experts, l, x, 2)?, ptr, g.host_off + g.off[6], g.down.trel_bytes())?;
+            }
+            host.push(buf);
+        }
+        Ok(Self {
+            cache,
+            slot_stride,
+            n_slots,
+            pager,
+            host,
+            geom,
+            h2d: CudaStream::with_priority(-1)?,
+            ev_gu: CudaEvent::dependency()?,
+            ev_dn: CudaEvent::dependency()?,
+            staged_bytes: 0,
+        })
     }
+
+    fn total_host_bytes(&self) -> usize {
+        self.host.iter().map(DeviceSlice::len).sum()
+    }
+}
+
+/// The classified base name of expert `(l, x)`'s projection `p`
+/// (0 gate, 1 up, 2 down).
+fn geom_proj_base(
+    experts: &[inkwell_st::ExpertDesc],
+    l: usize,
+    x: usize,
+    p: usize,
+) -> Result<String> {
+    let e = experts
+        .iter()
+        .find(|e| e.layer as usize == l && e.expert as usize == x)
+        .ok_or_else(|| Error::Format(format!("expert {l}.{x} not classified")))?;
+    Ok(match p {
+        0 => e.gate.base.to_string(),
+        1 => e.up.base.to_string(),
+        _ => e.down.base.to_string(),
+    })
+}
+
+/// Copy one expert projection's trellis+suh+svh into the pinned layer blob at
+/// absolute offset `off`: trellis first, then suh, svh.
+fn copy_expert(
+    md: &ModelDir,
+    proj_base: &str,
+    dst: *mut u8,
+    off: usize,
+    trel_b: usize,
+) -> Result<()> {
+    let trel = md
+        .tensor(&format!("{proj_base}.trellis"))
+        .ok_or_else(|| Error::Format(format!("missing tensor {proj_base}.trellis")))?;
+    let suh = md
+        .tensor(&format!("{proj_base}.suh"))
+        .ok_or_else(|| Error::Format(format!("missing tensor {proj_base}.suh")))?;
+    let svh = md
+        .tensor(&format!("{proj_base}.svh"))
+        .ok_or_else(|| Error::Format(format!("missing tensor {proj_base}.svh")))?;
+    let tb = md.data(trel)?;
+    if tb.len() != trel_b {
+        return Err(Error::Format(format!("{proj_base}.trellis: {} bytes", tb.len())));
+    }
+    let sb = md.data(suh)?;
+    let vb = md.data(svh)?;
+    // SAFETY: dst is the pinned layer blob, sized to the layer's summed
+    // expert bytes; the offsets come from the geometry pass and never
+    // overlap.
+    unsafe {
+        let base = dst.add(off);
+        std::ptr::copy_nonoverlapping(tb.as_ptr(), base, tb.len());
+        std::ptr::copy_nonoverlapping(sb.as_ptr(), base.add(trel_b), sb.len());
+        std::ptr::copy_nonoverlapping(vb.as_ptr(), base.add(trel_b + sb.len()), vb.len());
+    }
+    Ok(())
 }
 
 /// KV arenas per visit slot: F16, head-major `[8][cap][128]`.
@@ -1023,6 +1180,12 @@ fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> {
 fn alloc_f32(n: usize) -> Result<DeviceSlice> {
     let ptr = sys::malloc(n.max(1) * 4)?;
     Ok(unsafe { DeviceSlice::from_raw(ptr.cast(), n.max(1) * 4) })
+}
+
+/// Raw device byte allocation (pool arenas).
+fn alloc_bytes(n: usize) -> Result<DeviceSlice> {
+    let ptr = sys::malloc(n.max(256))?;
+    Ok(unsafe { DeviceSlice::from_raw(ptr.cast(), n.max(256)) })
 }
 
 fn alloc_i32(n: usize) -> Result<DeviceSlice> {
@@ -1422,23 +1585,7 @@ impl InklingEngine {
         let (ids, wts) = route(&logits, &g.gate_bias, self.cfg.n_expert_used as usize, self.cfg.expert_weights_scale);
         Self::h2d(&mut self.up, stream, &[(self.sc.ids8, i32_bytes(&ids)), (self.sc.w8, f32_bytes(&wts))])?;
 
-        for (sl, eid) in ids.iter().enumerate() {
-            let e = &self.ws.experts[layer_ix][usize::try_from(*eid).unwrap_or(0)];
-            let gu_g = erng(&self.sc.gu, sl * 2304, 1152);
-            e.gate.forward(&self.sc.fcur_n, &self.sc.xh, &self.sc.t, &gu_g, stream)?;
-            let gu_u = erng(&self.sc.gu, sl * 2304 + 1152, 1152);
-            e.up.forward(&self.sc.fcur_n, &self.sc.xh, &self.sc.t, &gu_u, stream)?;
-        }
-        // hidden = situ(gate, up) for all 8 slots, then the down projections
-        exl3::situ_pair(&self.sc.gu, None, &self.sc.hid, self.cfg.situ_beta, self.cfg.situ_linear_beta, 1152, 8, stream)?;
-        for (sl, eid) in ids.iter().enumerate() {
-            let e = &self.ws.experts[layer_ix][usize::try_from(*eid).unwrap_or(0)];
-            let hid_s = erng(&self.sc.hid, sl * 1152, 1152);
-            exl3::had_in(&hid_s, &e.down.suh, &self.sc.xh, 1152, stream)?;
-            exl3::gemv_m1(&e.down.trel, &self.sc.xh, &self.sc.t, 1152, 2304, e.down.rate, e.down.nky, stream)?;
-            exl3::had_out(&self.sc.t, &e.down.svh, &erng(&self.sc.dn, sl * 2304, 2304), 2304, e.down.nky, 2304, stream)?;
-        }
-        exl3::expert_wsum(&self.sc.dn, &self.sc.w8, None, &self.sc.moe_out, 2304, 8, stream)?;
+        Self::moe_forward(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, stream)?;
         let pin5 = Self::d2h(&mut self.down, stream, &[(&self.sc.moe_out, 2304)])?;
         let moeh = f32s(&pin5.as_slice()[..9216]);
         let mut cur_new = vec![0f32; dim];
@@ -1447,6 +1594,95 @@ impl InklingEngine {
             conv_step(&mut cs.f, &mut cs.rot[3], &g.ffn_post, &moeh, None, post_scale, Some(&ffn_inp), &mut cur_new);
         }
         self.cur = cur_new;
+        Ok(())
+    }
+
+    /// Router output -> experts: pool stage (LFU resolve + H2D fills on the
+    /// high-priority stream), gate/up gemvs, situ, down gemvs, weighted sum.
+    /// Weights are read from VRAM pool slots; an expert the pager could not
+    /// slot falls back to its pinned host blob (zero-copy, the pre-pool path).
+    fn moe_forward(
+        pool: &mut ExpertPool,
+        sc: &Scratch,
+        layer_ix: usize,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+        ids: &[i32],
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let ids_u: Vec<u32> = ids.iter().map(|&e| u32::try_from(e).unwrap_or(0)).collect();
+        let layer_u = u32::try_from(layer_ix).unwrap_or(0);
+        let slots = pool.pager.resolve(layer_u, &ids_u);
+        let fills = pool.pager.take_fills();
+        let stride = pool.slot_stride;
+        let cache_ptr = pool.cache.as_ptr();
+        let h2d = pool.h2d.raw();
+        // gate/up pieces first (the gemvs need them), down pieces behind so
+        // their copies overlap the gate/up math
+        for &(_, e, s) in &fills {
+            let (eix, s_base) = (e as usize, s as usize * stride);
+            let g = pool.geom[layer_ix][eix];
+            let src = pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[0]);
+            let dst = cache_ptr.wrapping_add(s_base + g.off[0]);
+            sys::memcpy_async(dst.cast(), src.cast(), g.down_off, sys::MEMCPY_H2D, h2d)?;
+        }
+        pool.ev_gu.record(&pool.h2d)?;
+        for &(_, e, s) in &fills {
+            let (eix, s_base) = (e as usize, s as usize * stride);
+            let g = pool.geom[layer_ix][eix];
+            let src = pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[6]);
+            let dst = cache_ptr.wrapping_add(s_base + g.off[6]);
+            sys::memcpy_async(
+                dst.cast(),
+                src.cast(),
+                g.bytes - g.down_off,
+                sys::MEMCPY_H2D,
+                h2d,
+            )?;
+            pool.staged_bytes += u64::try_from(g.bytes).unwrap_or(0);
+        }
+        pool.ev_dn.record(&pool.h2d)?;
+        stream.wait_event(&pool.ev_gu)?;
+        for (sl, &eid) in ids.iter().enumerate() {
+            let eix = usize::try_from(eid).unwrap_or(0);
+            let g = pool.geom[layer_ix][eix];
+            // cache slot, or the pinned host blob when the pager ran dry
+            let host = slots[sl] == inkwell_pager::NONE;
+            let x_off = if host { g.host_off } else { slots[sl] as usize * stride };
+            let blob = if host { &pool.host[layer_ix] } else { &pool.cache };
+            let gu_g = erng(&sc.gu, sl * 2304, 1152);
+            let suh = blob.range(x_off + g.off[1], ExpertGeom::suh_bytes(&g.gate));
+            exl3::had_in(&sc.fcur_n, &suh, &sc.xh, g.gate.k, stream)?;
+            let trel = blob.range(x_off + g.off[0], g.gate.trel_bytes());
+            exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.gate.k, g.gate.n, g.gate.rate, g.gate.nky, stream)?;
+            let svh = blob.range(x_off + g.off[2], ExpertGeom::svh_bytes(&g.gate));
+            exl3::had_out(&sc.t, &svh, &gu_g, g.gate.n, g.gate.nky, g.gate.n, stream)?;
+            let gu_u = erng(&sc.gu, sl * 2304 + 1152, 1152);
+            let suh = blob.range(x_off + g.off[4], ExpertGeom::suh_bytes(&g.up));
+            exl3::had_in(&sc.fcur_n, &suh, &sc.xh, g.up.k, stream)?;
+            let trel = blob.range(x_off + g.off[3], g.up.trel_bytes());
+            exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.up.k, g.up.n, g.up.rate, g.up.nky, stream)?;
+            let svh = blob.range(x_off + g.off[5], ExpertGeom::svh_bytes(&g.up));
+            exl3::had_out(&sc.t, &svh, &gu_u, g.up.n, g.up.nky, g.up.n, stream)?;
+        }
+        // hidden = situ(gate, up) for all 8 slots, then the down projections
+        exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
+        stream.wait_event(&pool.ev_dn)?;
+        for (sl, &eid) in ids.iter().enumerate() {
+            let eix = usize::try_from(eid).unwrap_or(0);
+            let g = pool.geom[layer_ix][eix];
+            let host = slots[sl] == inkwell_pager::NONE;
+            let x_off = if host { g.host_off } else { slots[sl] as usize * stride };
+            let blob = if host { &pool.host[layer_ix] } else { &pool.cache };
+            let hid_s = erng(&sc.hid, sl * 1152, 1152);
+            let suh = blob.range(x_off + g.off[7], ExpertGeom::suh_bytes(&g.down));
+            exl3::had_in(&hid_s, &suh, &sc.xh, g.down.k, stream)?;
+            let trel = blob.range(x_off + g.off[6], g.down.trel_bytes());
+            exl3::gemv_m1(&trel, &sc.xh, &sc.t, g.down.k, g.down.n, g.down.rate, g.down.nky, stream)?;
+            let svh = blob.range(x_off + g.off[8], ExpertGeom::svh_bytes(&g.down));
+            exl3::had_out(&sc.t, &svh, &erng(&sc.dn, sl * 2304, 2304), 2304, g.down.nky, 2304, stream)?;
+        }
+        exl3::expert_wsum(&sc.dn, &sc.w8, None, &sc.moe_out, 2304, 8, stream)?;
         Ok(())
     }
 
@@ -1654,6 +1890,19 @@ impl InklingEngine {
     #[must_use]
     pub fn pos(&self) -> u32 {
         self.pos
+    }
+
+    /// Expert-pool diagnostics: `(slots, slot_stride bytes, hits, misses,
+    /// H2D bytes staged since load)`.
+    #[must_use]
+    pub fn pool_stats(&self) -> (usize, usize, u64, u64, u64) {
+        (
+            self.pool.n_slots,
+            self.pool.slot_stride,
+            self.pool.pager.hits,
+            self.pool.pager.misses,
+            self.pool.staged_bytes,
+        )
     }
 }
 

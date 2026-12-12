@@ -36,38 +36,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tok = eng.tokenizer();
     let prompt: Vec<u32> = tok.encode(&prompt_text);
     eprintln!("prompt {prompt_text:?} -> {prompt:?}");
+    let (slots, stride, _, _, _) = eng.pool_stats();
     eprintln!(
-        "load {load_s:.1}s, vram {:.0} MiB, pinned {:.0} MiB",
+        "load {load_s:.1}s, vram {:.0} MiB, pinned {:.0} MiB, pool {slots} x {:.1} MiB",
         eng.vram_bytes as f64 / 1024.0 / 1024.0,
-        eng.pinned_bytes as f64 / 1024.0 / 1024.0
+        eng.pinned_bytes as f64 / 1024.0 / 1024.0,
+        stride as f64 / 1024.0 / 1024.0
     );
 
-    // startup gate: load -> first generated token
-    let t0 = Instant::now();
-    eng.reset();
-    eng.prefill(&prompt[..prompt.len() - 1])?;
-    let mut id = prompt[prompt.len() - 1];
-    let mut gen: Vec<u32> = Vec::with_capacity(gens);
-    let first = eng.step_greedy(id)?;
-    gen.push(first);
-    id = first;
-    let startup_s = t0.elapsed().as_secs_f64();
-
-    // timed decode
-    let t1 = Instant::now();
-    for _ in 1..gens {
-        let next = eng.step_greedy(id)?;
-        gen.push(next);
-        id = next;
+    let run = |eng: &mut InklingEngine, warm: bool| -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let t0 = Instant::now();
+        eng.reset();
+        eng.prefill(&prompt[..prompt.len() - 1])?;
+        let mut id = prompt[prompt.len() - 1];
+        let mut gen: Vec<u32> = Vec::with_capacity(gens);
+        let first = eng.step_greedy(id)?;
+        gen.push(first);
+        id = first;
+        let startup_s = t0.elapsed().as_secs_f64();
+        let t1 = Instant::now();
+        for _ in 1..gens {
+            let next = eng.step_greedy(id)?;
+            gen.push(next);
+            id = next;
+        }
+        let dec_s = t1.elapsed().as_secs_f64() / (gens - 1).max(1) as f64;
+        let text = eng.tokenizer().decode(&gen)?;
+        let (_, _, hits, misses, staged) = eng.pool_stats();
+        eprintln!(
+            "{}startup (load->first token) {startup_s:.2}s",
+            if warm { "[warm] " } else { "" }
+        );
+        eprintln!(
+            "{}decode {gens} tok in {:.3}s = {:.1} tok/s ({:.1} ms/tok), pool hits {hits} misses {misses} staged {:.0} MiB",
+            if warm { "[warm] " } else { "" },
+            dec_s * f64::from(gens as u32),
+            1.0 / dec_s,
+            dec_s * 1000.0,
+            staged as f64 / 1024.0 / 1024.0
+        );
+        println!(
+            "{}generated text: {text:?}",
+            if warm { "[warm] " } else { "" }
+        );
+        Ok(gen)
+    };
+    let gen = run(&mut eng, false)?;
+    if gens >= 8 {
+        // the pool keeps its LFU state across reset(): a second identical
+        // generation runs with a warm expert cache
+        let _ = run(&mut eng, true)?;
     }
-    let dec_s = t1.elapsed().as_secs_f64() / (gens - 1).max(1) as f64;
-
-    let text = eng.tokenizer().decode(&gen)?;
-    eprintln!("startup (load->first token) {startup_s:.2}s");
-    eprintln!("decode {gens} tok in {:.3}s = {:.1} tok/s ({:.1} ms/tok)", dec_s * f64::from(gens as u32), 1.0 / dec_s, dec_s * 1000.0);
-    println!("generated text: {text:?}");
+    let _ = gen;
 
     if prompt_text == "The capital of France is" && gens >= 8 {
+        let text = eng.tokenizer().decode(&gen)?;
         let ok = text.starts_with(" Paris. The capital of the United States is Washington, D.C.");
         eprintln!("golden gate: {}", if ok { "PASS" } else { "FAIL" });
     }
