@@ -132,7 +132,12 @@ pub fn init() -> bool {
 }
 
 /// M=1 decode GEMV through the module.
-pub fn gemv_m1(
+///
+/// # Safety
+/// All pointers must be live device buffers sized for the caller-validated
+/// shape (`tk`/`tn`/`nky`), as [`crate::exl3::gemv_m1`] checks.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub unsafe fn gemv_m1(
     trel: *const u32,
     xh: *const f32,
     t: *mut f32,
@@ -150,8 +155,12 @@ pub fn gemv_m1(
 }
 
 /// Batched verify GEMV (`nm` in 2..=4) through the module.
+///
+/// # Safety
+/// All pointers must be live device buffers sized for the caller-validated
+/// shape, as [`crate::exl3::gemv_batched`] checks.
 #[allow(clippy::too_many_arguments)]
-pub fn gemv_mb(
+pub unsafe fn gemv_mb(
     trel: *const u32,
     xh: *const f32,
     t: *mut f32,
@@ -170,12 +179,12 @@ pub fn gemv_mb(
 }
 
 /// Fused routed-expert gate/up chain through the module.
-#[allow(clippy::too_many_arguments)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "argument names mirror the C ABI"
-)]
-pub fn moe_gu(
+///
+/// # Safety
+/// All pointers must be live device buffers laid out per the pager slot
+/// contract, as [`crate::qwen4::moe_gate_up`] checks.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub unsafe fn moe_gu(
     bank: *const u8,
     slot_bytes: i64,
     item_slot: *const i32,
@@ -207,8 +216,12 @@ pub fn moe_gu(
 }
 
 /// Fused routed-expert down chain through the module.
+///
+/// # Safety
+/// All pointers must be live device buffers laid out per the pager slot
+/// contract, as [`crate::qwen4::moe_down`] checks.
 #[allow(clippy::too_many_arguments)]
-pub fn moe_dn(
+pub unsafe fn moe_dn(
     bank: *const u8,
     slot_bytes: i64,
     item_slot: *const i32,
@@ -239,7 +252,11 @@ pub fn moe_dn(
 }
 
 /// Batched hc f16 GEMV through the module.
-pub fn gemv_f16_b(
+///
+/// # Safety
+/// `w`/`x`/`y` must be live device buffers of n*k*2 / m*k / m*n elements.
+#[allow(clippy::many_single_char_names, reason = "m/n/k are the GEMV's own dimension names")]
+pub unsafe fn gemv_f16_b(
     w: *const u16,
     x: *const f32,
     y: *mut f32,
@@ -253,7 +270,10 @@ pub fn gemv_f16_b(
 }
 
 /// Prefill input Hadamard through the module.
-pub fn had_in_pf(
+///
+/// # Safety
+/// `x`/`suh`/`xh` must be live device buffers of m*k / k / m*k elements.
+pub unsafe fn had_in_pf(
     x: *const f32,
     suh: *const u16,
     xh: *mut f32,
@@ -266,7 +286,10 @@ pub fn had_in_pf(
 }
 
 /// Prefill output Hadamard through the module.
-pub fn had_out_pf(
+///
+/// # Safety
+/// `t`/`svh`/`y` must be live device buffers of m*n / n / m*n elements.
+pub unsafe fn had_out_pf(
     t: *const f32,
     svh: *const u16,
     y: *mut f32,
@@ -279,8 +302,13 @@ pub fn had_out_pf(
 }
 
 /// Prefill tiled GEMM through the module.
-#[allow(clippy::too_many_arguments)]
-pub fn gemm_pf(
+///
+/// # Safety
+/// All pointers must be live device buffers sized for the caller-validated
+/// shape, as [`crate::exl3::gemm_pf`] checks.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+#[allow(clippy::many_single_char_names, reason = "t/m/k/n are the GEMM's own dimension names")]
+pub unsafe fn gemm_pf(
     trel: *const u32,
     xh: *const f32,
     t: *mut f32,

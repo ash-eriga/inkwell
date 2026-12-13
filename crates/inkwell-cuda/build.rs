@@ -569,8 +569,8 @@ fn main() {
                 (vec!["-c"], q4c_obj.clone()),
             ] {
                 let status = Command::new(&nvcc)
-                    .args(&common)
-                    .arg(&gxx)
+                    .args(common.iter())
+                    .arg(gxx.clone())
                     .args(&flags)
                     .arg("-I")
                     .arg(manifest.join("kernels/include"))
