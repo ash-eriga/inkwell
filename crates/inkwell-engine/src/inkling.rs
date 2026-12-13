@@ -120,6 +120,7 @@ unsafe extern "C" {
         stream: sys::cudaStream_t,
     ) -> i32;
     fn inkwell_moe_ch2_init() -> i32;
+    fn inkwell_aux_init() -> i32;
     fn inkwell_inkling_moe_gemv(
         trel_rows: *const u64,
         xh: *const f32,
@@ -982,6 +983,8 @@ impl InklingEngine {
         // eager CH2 module init: the selftest allocates and synchronizes,
         // which is illegal inside the per-visit graph captures later
         CH2_MOE.store(unsafe { inkwell_moe_ch2_init() } == 1, std::sync::atomic::Ordering::Relaxed);
+        // eager aux module init (decode mix + rmsnorm_mul3 nvcc kernels)
+        unsafe { inkwell_aux_init() };
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;
         if md.experts.is_empty() {

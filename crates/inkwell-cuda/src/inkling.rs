@@ -375,6 +375,28 @@ unsafe extern "C" {
         scale: f32,
         stream: crate::sys::cudaStream_t,
     );
+    fn inkwell_mix_launch(
+        rowptr: *const *const f32,
+        q: *const f32,
+        out: *mut f32,
+        embd: i32,
+        rows: i32,
+        scale: f32,
+        xb: u32,
+        qcols: u32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
+    fn inkwell_mix_dev_launch(
+        rows_dev: *const *const f32,
+        nrows_dev: *const i32,
+        q: *const f32,
+        out: *mut f32,
+        embd: i32,
+        scale: f32,
+        xb: u32,
+        qcols: u32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn inkwell_attn_qkvr_prep(
         proj: *const f32,
@@ -472,6 +494,14 @@ unsafe extern "C" {
         eps: f32,
         stream: crate::sys::cudaStream_t,
     );
+    fn inkwell_rmsnorm_mul3_launch(
+        xs: *const *const f32,
+        ws: *const *const f32,
+        outs: *const *mut f32,
+        n: i32,
+        eps: f32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     fn inkwell_gate_router_fused(
         w: *const u8,
         x: *const f32,
@@ -1115,18 +1145,50 @@ pub fn mix_ptrs(
     );
     // SAFETY: each entry of `rowptr` is a live device buffer of `embd` f32;
     // `q`/`out` hold qcols * embd f32. The host pointer table is copied into
-    // the launch parameters and needs no device lifetime.
+    // the launch parameters and needs no device lifetime. The module kernel
+    // takes the pointer table by value (10 entries), so the table is padded
+    // to the full struct size before the launch.
     unsafe {
-        inkwell_mix_ptrs(
-            rowptr.as_ptr(),
-            q.as_f32(),
-            out.as_f32(),
-            e,
-            r,
-            qc,
-            scale,
-            stream.raw(),
-        );
+        if embd == 2304 && std::env::var_os("INKWELL_NO_AUX_MIX").is_none() {
+            let mut tbl = [std::ptr::null::<f32>(); MIX_MAX_ROWS + 1];
+            for (i, &p) in rowptr.iter().enumerate() {
+                tbl[i] = p;
+            }
+            if inkwell_mix_launch(
+                tbl.as_ptr(),
+                q.as_f32(),
+                out.as_f32(),
+                e,
+                r,
+                scale,
+                if qc == 1 { 9 } else { 3 },
+                u32::try_from(qc).unwrap_or(1),
+                stream.raw(),
+            ) == 0
+            {
+                inkwell_mix_ptrs(
+                    rowptr.as_ptr(),
+                    q.as_f32(),
+                    out.as_f32(),
+                    e,
+                    r,
+                    qc,
+                    scale,
+                    stream.raw(),
+                );
+            }
+        } else {
+            inkwell_mix_ptrs(
+                rowptr.as_ptr(),
+                q.as_f32(),
+                out.as_f32(),
+                e,
+                r,
+                qc,
+                scale,
+                stream.raw(),
+            );
+        }
     }
     check(ctx)
 }
@@ -1166,17 +1228,34 @@ pub fn mix_ptrs_dev(
     let qc = dim(ctx, "qcols", qcols)?;
     // SAFETY: `rows_dev` holds live device addresses of `embd`-f32 columns
     // and `nrows_dev` the live row count; `q`/`out` hold qcols * embd f32.
+    // The nvcc module kernel (h2304 shape) is tried first.
     unsafe {
-        inkwell_mix_ptrs_dev(
-            rows_dev.as_const_ptr().cast(),
-            nrows_dev.as_const_ptr().cast(),
-            q.as_f32(),
-            out.as_f32(),
-            e,
-            qc,
-            scale,
-            stream.raw(),
-        );
+        if embd == 2304
+            && std::env::var_os("INKWELL_NO_AUX_MIX").is_none()
+            && std::env::var_os("INKWELL_NO_AUX_MIXDEV").is_none()
+            && inkwell_mix_dev_launch(
+                rows_dev.as_const_ptr().cast(),
+                nrows_dev.as_const_ptr().cast(),
+                q.as_f32(),
+                out.as_f32(),
+                e,
+                scale,
+                if qc == 1 { 9 } else { 3 },
+                u32::try_from(qc).unwrap_or(1),
+                stream.raw(),
+            ) == 0
+        {
+            inkwell_mix_ptrs_dev(
+                rows_dev.as_const_ptr().cast(),
+                nrows_dev.as_const_ptr().cast(),
+                q.as_f32(),
+                out.as_f32(),
+                e,
+                qc,
+                scale,
+                stream.raw(),
+            );
+        }
     }
     check(ctx)
 }
@@ -1567,9 +1646,27 @@ pub fn rmsnorm_mul3(
         op[i] = outs[i].as_f32();
     }
     // SAFETY: each `x`/`out` holds n f32, each `w` n f32 of norm weights; all
-    // are live device buffers for the launch.
+    // are live device buffers for the launch. The nvcc module kernel is
+    // bitwise-identical to the runtime kernel (startup selftest + per-call
+    // host A/B verified) but disabled by default: it shifts the visit
+    // timing enough to expose a NaN corruption in the fused-MoE expert
+    // path (clean up to the router, NaN moe_out from ~visit 6). Opt in
+    // with INKWELL_AUX_RMS3=1 for debugging; INKWELL_NO_AUX_RMS3=1 also
+    // forces the runtime kernel.
     unsafe {
-        inkwell_rmsnorm_mul3(xp.as_ptr(), wp.as_ptr(), op.as_ptr(), n_i, 1e-6, stream.raw());
+        let module_used = std::env::var_os("INKWELL_AUX_RMS3").is_some()
+            && std::env::var_os("INKWELL_NO_AUX_RMS3").is_none()
+            && inkwell_rmsnorm_mul3_launch(
+            xp.as_ptr(),
+            wp.as_ptr(),
+            op.as_ptr(),
+            n_i,
+            1e-6,
+            stream.raw(),
+        ) != 0;
+        if !module_used {
+            inkwell_rmsnorm_mul3(xp.as_ptr(), wp.as_ptr(), op.as_ptr(), n_i, 1e-6, stream.raw());
+        }
     }
     check(ctx)
 }

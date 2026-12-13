@@ -1251,3 +1251,4 @@ extern "C" int inkwell_dense_batchf_launch(const void* args, unsigned int total,
     }
     return 0;
 }
+

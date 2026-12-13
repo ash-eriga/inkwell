@@ -455,10 +455,85 @@ fn main() {
         extra_objects.push(embed_obj);
     }
 
+    // ---- Auxiliary nvcc module (decode mix + rmsnorm_mul3) ----
+    // Unpatched nvcc cubin, loaded through the driver API; the nvcc codegen
+    // of these kernels runs ~2x faster than the clang-built copies on sm_61.
+    // Fail-closed: an empty payload disables the module and the launchers
+    // fall back to the runtime-linked kernels.
+    let aux_src = manifest.join("cubin/exl3_aux_cubin.cu");
+    println!("cargo:rerun-if-changed={}", aux_src.display());
+    let aux_obj = cache.join("exl3_aux_cubin.o");
+    let aux_host = cache.join("exl3_aux_host.o");
+    let mut aux_objects: Vec<PathBuf> = Vec::new();
+    if nvcc.is_file() && gxx.is_file() && aux_src.is_file() {
+        let obj_stale = match (mtime(&aux_obj), mtime(&aux_src)) {
+            (Some(o), Some(s)) => s > o,
+            _ => true,
+        };
+        if obj_stale {
+            let status = Command::new(&nvcc)
+                .args([
+                    "-O3",
+                    "-std=c++17",
+                    "--use_fast_math",
+                    "-gencode",
+                    "arch=compute_61,code=sm_61",
+                    "-ccbin",
+                ])
+                .arg(&gxx)
+                .arg("-cubin")
+                .arg(&aux_src)
+                .arg("-o")
+                .arg(&aux_obj)
+                .status();
+            assert!(status.is_ok_and(|s| s.success()), "nvcc failed for {}", aux_src.display());
+            // host entry points live only in the -c object (-cubin strips them)
+            let status = Command::new(&nvcc)
+                .args([
+                    "-O3",
+                    "-std=c++17",
+                    "--use_fast_math",
+                    "-gencode",
+                    "arch=compute_61,code=sm_61",
+                    "-ccbin",
+                ])
+                .arg(&gxx)
+                .arg("-c")
+                .arg(&aux_src)
+                .arg("-o")
+                .arg(&aux_host)
+                .status();
+            assert!(status.is_ok_and(|s| s.success()), "nvcc host failed for {}", aux_src.display());
+        }
+        aux_objects.push(aux_host);
+        let aux_payload = cache.join("ch2aux.payload");
+        fs::copy(&aux_obj, &aux_payload).expect("copy ch2aux payload");
+        let aux_asm = cache.join("ch2aux_embed.s");
+        let aux_escaped = aux_payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        fs::write(
+            &aux_asm,
+            format!(
+                ".section .rodata\n.global ink_ch2aux_cubin_start\nink_ch2aux_cubin_start:\n.incbin \"{aux_escaped}\"\n.global ink_ch2aux_cubin_end\nink_ch2aux_cubin_end:\n"
+            ),
+        )
+        .expect("write ch2aux assembly");
+        let aux_embed = cache.join("ch2aux_embed.o");
+        let status = Command::new(&gxx)
+            .args(["-x", "assembler", "-c"])
+            .arg(&aux_asm)
+            .arg("-o")
+            .arg(&aux_embed)
+            .status()
+            .expect("assemble ch2aux embed");
+        assert!(status.success(), "ch2aux embed assembly failed");
+        aux_objects.push(aux_embed);
+    }
+
     let arch_stale = pruned
         || objects
             .iter()
             .chain(extra_objects.iter())
+            .chain(aux_objects.iter())
             .any(|o| match (mtime(o), mtime(&archive)) {
                 (Some(o), Some(a)) => o > a,
                 _ => true,
@@ -470,7 +545,7 @@ fn main() {
         for o in &objects {
             ar.arg(o);
         }
-        for o in &extra_objects {
+        for o in extra_objects.iter().chain(aux_objects.iter()) {
             ar.arg(o);
         }
         let status = ar.status().expect("failed to spawn ar");

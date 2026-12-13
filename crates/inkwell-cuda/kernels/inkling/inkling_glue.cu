@@ -215,6 +215,13 @@ __global__ void __launch_bounds__(256) ink_mix_fused_ptrs_h2304_dev(
     __shared__ float s_q[2304];
     __shared__ float s_rms[64];
     __shared__ float s_p[64];
+    // stage the row pointer table once per block: the output loop below
+    // touches every row pointer per element, and repeated global
+    // indirections dominate the launch otherwise
+    __shared__ const float* s_rows[kMixMaxRows];
+    for (int j = threadIdx.x; j < kMixMaxRows; j += (int)blockDim.x)
+        s_rows[j] = rows_dev[j];
+    __syncthreads();
     const int nrows = min(*nrows_dev, kMixMaxRows);
     const int qc = blockIdx.y;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
@@ -222,7 +229,7 @@ __global__ void __launch_bounds__(256) ink_mix_fused_ptrs_h2304_dev(
         s_q[i] = q[(size_t)qc * embd + i];
     __syncthreads();
     for (int j = w; j < nrows; j += nw) {
-        const float* col = rows_dev[j];
+        const float* col = s_rows[j];
         float c[kMixNpl];
 #pragma unroll
         for (int t = 0; t < kMixNpl; ++t) c[t] = col[lane + 32 * t];
@@ -251,7 +258,7 @@ __global__ void __launch_bounds__(256) ink_mix_fused_ptrs_h2304_dev(
         for (int j0 = 0; j0 < nrows; j0 += 8) {
             float v[8];
 #pragma unroll
-            for (int u = 0; u < 8; ++u) v[u] = (j0 + u < nrows) ? rows_dev[j0 + u][e] : 0.f;
+            for (int u = 0; u < 8; ++u) v[u] = (j0 + u < nrows) ? s_rows[j0 + u][e] : 0.f;
 #pragma unroll
             for (int u = 0; u < 8; ++u) if (j0 + u < nrows) a += v[u] / s_rms[j0 + u] * s_p[j0 + u];
         }
