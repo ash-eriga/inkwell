@@ -1,6 +1,6 @@
 //! Microbench: tokenizer throughput on the Inkling-2-Mini 200,058-token
 //! vocabulary, same protocol as `bench.rs` but loading GGUF-style tables.
-//! Run: cargo run --release -p inkwell-tokenizer --example inkling_bench -- \
+//! Run: cargo run --release -p inkwell-tokenizer --example `inkling_bench` -- \
 //!          <tokens.txt> <merges.txt>
 
 use inkwell_tokenizer::{PreTok, Tokenizer};

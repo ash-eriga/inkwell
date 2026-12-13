@@ -122,7 +122,7 @@ fn main() {
 
     // With penalties, as the engine runs the chain.
     if only.is_empty() || only == "pen" {
-        let recent: Vec<u32> = (0..64u32).map(|i| (i * 7) % n as u32).collect();
+        let recent: Vec<u32> = (0..64u32).map(|i| (i * 7) % u32::try_from(n).unwrap_or(1)).collect();
         let mut rng = Rng::new(42);
         let mut scratch = SamplerScratch::new(64);
         let t0 = std::time::Instant::now();

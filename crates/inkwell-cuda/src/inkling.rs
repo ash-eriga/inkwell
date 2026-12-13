@@ -1648,14 +1648,12 @@ pub fn rmsnorm_mul3(
     // SAFETY: each `x`/`out` holds n f32, each `w` n f32 of norm weights; all
     // are live device buffers for the launch. The nvcc module kernel is
     // bitwise-identical to the runtime kernel (startup selftest + per-call
-    // host A/B verified) but disabled by default: it shifts the visit
-    // timing enough to expose a NaN corruption in the fused-MoE expert
-    // path (clean up to the router, NaN moe_out from ~visit 6). Opt in
-    // with INKWELL_AUX_RMS3=1 for debugging; INKWELL_NO_AUX_RMS3=1 also
-    // forces the runtime kernel.
+    // host A/B verified) and used by default: one launch covers the three
+    // attention input norms. `INKWELL_NO_AUX_RMS3=1` forces the runtime
+    // kernel (the old host-pump NaN corruption it used to expose is gone
+    // with the device pager's stream-ordered tables).
     unsafe {
-        let module_used = std::env::var_os("INKWELL_AUX_RMS3").is_some()
-            && std::env::var_os("INKWELL_NO_AUX_RMS3").is_none()
+        let module_used = std::env::var_os("INKWELL_NO_AUX_RMS3").is_none()
             && inkwell_rmsnorm_mul3_launch(
             xp.as_ptr(),
             wp.as_ptr(),

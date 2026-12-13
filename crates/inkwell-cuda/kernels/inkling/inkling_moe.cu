@@ -472,3 +472,182 @@ extern "C" void inkwell_inkling_moe_gemv(const void* trel_rows, const void* xh, 
             static_cast<const unsigned char*>(rates));
     }
 }
+
+// ---- device pager: resident slot resolve + async fill (INKWELL_DEV_PAGER) ----
+//
+// The resolve runs on the compute stream inside the visit graph: hits (a
+// slot already holds the expert, filled by an earlier visit) are claimed for
+// the repoint; every miss gets a free or least-recently-used slot whose tag
+// flips to PENDING. The visit itself keeps the miss's zero-copy host blob
+// pointers, and the host pump (route readback) later fills pending slots on
+// the side stream, flipping the tag to valid only after the copy — so no
+// visit ever reads a half-filled slot, no table write ever crosses streams,
+// and the fills overlap compute instead of gating it.
+
+#define DP_NS_MAX 2048
+// tag encodings: -1 free, >= 0 valid (layer*128+expert key), <= -2 pending
+// (the fill is queued; -tag - 2 is the key)
+__global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
+        const int* __restrict__ ids, int* __restrict__ tag, int* __restrict__ cnt,
+        int* map, int* miss, int nslots, int key_base,
+        int ring) {
+    const int lane = threadIdx.x & 31;
+    __shared__ int s_tag[DP_NS_MAX];
+    __shared__ unsigned s_claim[DP_NS_MAX / 32];
+    __shared__ int s_map[8];
+    __shared__ int s_miss[8];
+    for (int j = lane; j < nslots; j += 32) s_tag[j] = tag[j];
+    for (int j = lane; j < (nslots + 31) / 32; j += 32) s_claim[j] = 0u;
+    __syncthreads();
+    // pass 1: hits (slot already holds the expert); count uses for LFU
+    for (int s = 0; s < 8; ++s) {
+        const int e = ids[s] + key_base;
+        int v = -1;
+        for (int c = 0; c < nslots && v < 0; c += 32) {
+            const int j = c + lane;
+            const unsigned m = __ballot_sync(0xffffffffu, j < nslots && s_tag[j] == e);
+            if (m) v = c + __ffs(m) - 1;
+        }
+        if (lane == 0) cnt[e] += 1;
+        if (v >= 0) {
+            if (lane == 0) { s_map[s] = v; s_miss[s] = 0; }
+            atomicOr(&s_claim[v >> 5], 1u << (v & 31));
+        } else if (lane == 0) {
+            s_map[s] = -1;
+            s_miss[s] = 1;
+        }
+    }
+    __syncthreads();
+    // pass 2: assign a pending slot to every miss: first free slot, else
+    // evict the globally least-used unclaimed resident
+    for (int s = 0; s < 8; ++s) {
+        if (!s_miss[s]) continue;
+        const int e = ids[s] + key_base;
+        // a fill for this expert may already be in flight (the side stream
+        // is backlogged, so its flip lags); re-assigning would queue a
+        // duplicate 2 MB fill every visit — read zero-copy instead, the
+        // flip publishes the slot for later visits
+        int pv = -1;
+        for (int c = 0; c < nslots && pv < 0; c += 32) {
+            const int j = c + lane;
+            const unsigned m = __ballot_sync(0xffffffffu, j < nslots && s_tag[j] == -e - 2);
+            if (m) pv = c + __ffs(m) - 1;
+        }
+        if (pv >= 0) {
+            if (lane == 0) s_map[s] = -1;
+            continue;
+        }
+        int v = -1;
+        for (int c = 0; c < nslots && v < 0; c += 32) {
+            const int j = c + lane;
+            const bool freej = j < nslots && s_tag[j] == -1
+                && !(s_claim[j >> 5] & (1u << (j & 31)));
+            const unsigned m = __ballot_sync(0xffffffffu, freej);
+            if (m) v = c + __ffs(m) - 1;
+        }
+        if (v < 0) {
+            int best = -1;
+            int bestc = 0x7fffffff;
+            for (int c = 0; c < nslots; c += 32) {
+                const int j = c + lane;
+                int jc = 0x7fffffff;
+                int jj = -1;
+                if (j < nslots && !(s_claim[j >> 5] & (1u << (j & 31)))) {
+                    const int t2 = s_tag[j];
+                    if (t2 >= 0) { jj = j; jc = cnt[t2]; }
+                }
+                // total order (count, then slot): a plain count comparison
+                // leaves equal-count lanes with different winners, and the
+                // divergent s_tag writes would key two slots to one expert
+                for (int off = 16; off > 0; off >>= 1) {
+                    const int oc = __shfl_xor_sync(0xffffffffu, jc, off);
+                    const int oj = __shfl_xor_sync(0xffffffffu, jj, off);
+                    if (oc < jc || (oc == jc && oj < jj)) { jc = oc; jj = oj; }
+                }
+                if (jj >= 0 && jc < bestc) { bestc = jc; best = jj; }
+            }
+            if (best >= 0) { s_tag[best] = -1; v = best; }
+        }
+        if (v < 0) {
+            // pool exhausted: read the blob zero-copy (pointer stays as-is)
+            if (lane == 0) s_map[s] = -1;
+            continue;
+        }
+        // pending: the fill flips this to `e` once the copy is done
+        s_tag[v] = -e - 2;
+        if (lane == 0) { s_map[s] = v; s_miss[s] = 1; }
+        s_claim[v >> 5] |= 1u << (v & 31);
+        __syncwarp();
+    }
+    __syncthreads();
+    for (int j = lane; j < nslots; j += 32) tag[j] = s_tag[j];
+    if (lane < 8) {
+        // per-visit ring slot: map at [ring*16, +8), miss at [+8, +16) — one
+        // contiguous 64 B block the visit's D2H readback copies for the pump
+        map += ring * 16;
+        miss = map + 8;
+        map[lane] = s_map[lane];
+        miss[lane] = s_miss[lane];
+    }
+}
+
+// One block per routed expert. Repoints the per-visit row/desc tables of
+// RESIDENT experts (hit: the slot already holds this expert's weights) at
+// the slot; misses keep the blob pointers gather wrote (zero-copy read).
+// All writes land on the compute stream the tables are read on.
+__global__ void __launch_bounds__(8) ink_exl3_dp_stage(
+        const unsigned long long* __restrict__ rtab,
+        const int* __restrict__ ids, const int* __restrict__ mm,
+        unsigned long long* rows, unsigned long long* mdescs,
+        unsigned char* __restrict__ cache, unsigned long long slot_stride,
+        int ring) {
+    const int s = blockIdx.x;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int e = ids[s];
+    const int mslot = mm[ring * 16 + s];
+    // misses (and an exhausted pool's -1) keep the blob pointers: zero-copy
+    if (mslot < 0 || mm[ring * 16 + 8 + s] != 0) return;
+    const unsigned long long* t = rtab + static_cast<size_t>(e) * 9;
+    const unsigned long long d0 = reinterpret_cast<unsigned long long>(
+        cache + static_cast<unsigned long long>(mslot) * slot_stride);
+    // per-projection blob offsets from the descriptor gaps (the gate trel
+    // pointer is the blob base); the slot mirrors the blob layout
+    const unsigned long long d[3] = {
+        d0 + (t[0] - t[0]), d0 + (t[3] - t[0]), d0 + (t[6] - t[0]),
+    };
+    if (tid < 3) {
+        // gate: rows[s]=trel, 16+s=suh, 32+s=svh; up: 8/24/40; down: 48/56/64
+        const int rbase = tid == 0 ? s : (tid == 1 ? 8 + s : 48 + s);
+        const int suh_off = tid == 2 ? 8 : 16;
+        const int svh_off = tid == 2 ? 16 : 32;
+        rows[rbase] = d[tid];
+        rows[rbase + suh_off] = d[tid] + (t[3 * tid + 1] - t[3 * tid]);
+        rows[rbase + svh_off] = d[tid] + (t[3 * tid + 2] - t[3 * tid]);
+        unsigned long long* md = mdescs + static_cast<size_t>(tid) * 128 * 4
+            + static_cast<size_t>(e) * 4;
+        md[0] = d[tid];
+        md[1] = d[tid] + (t[3 * tid + 1] - t[3 * tid]);
+        md[2] = d[tid] + (t[3 * tid + 2] - t[3 * tid]);
+        // md[3] (rate meta) stays as gather wrote it
+    }
+}
+
+extern "C" void inkwell_exl3_dp_resolve(const void* ids, void* tag, void* cnt,
+                                        void* map, void* miss, int nslots,
+                                        int key_base, int ring, void* stream) {
+    ink_exl3_dp_resolve<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int*>(ids), static_cast<int*>(tag), static_cast<int*>(cnt),
+        static_cast<int*>(map), static_cast<int*>(miss), nslots, key_base, ring);
+}
+
+extern "C" void inkwell_exl3_dp_stage(const void* rtab,
+                                      const void* ids, const void* mm,
+                                      void* rows, void* mdescs, void* cache,
+                                      unsigned long long slot_stride,
+                                      int ring, void* stream) {
+    ink_exl3_dp_stage<<<8, 8, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const unsigned long long*>(rtab), static_cast<const int*>(ids),
+        static_cast<const int*>(mm),
+        static_cast<unsigned long long*>(rows), static_cast<unsigned long long*>(mdescs),
+        static_cast<unsigned char*>(cache), slot_stride, ring);
+}
