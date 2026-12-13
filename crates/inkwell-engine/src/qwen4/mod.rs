@@ -196,6 +196,10 @@ impl Engine {
         };
         check_geometry(cfg)?;
         let gpu = GpuContext::open(0)?;
+        // Load the Qwen4 nvcc module once the context exists (fail-closed:
+        // the launchers fall back to the runtime-linked kernels when the
+        // module is unavailable or disabled via INKWELL_NO_Q4_CUBIN).
+        let _q4c = inkwell_cuda::q4cubin::init();
         let free = gpu.info.free_mem.saturating_sub(VRAM_MARGIN);
         let perm_cap = free
             .saturating_sub(SCRATCH_CAP)

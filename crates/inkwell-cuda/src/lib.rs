@@ -6,6 +6,7 @@ pub mod exl3;
 pub mod graph;
 pub mod inkling;
 pub mod kernels;
+pub mod q4cubin;
 pub mod qwen4;
 pub mod refops;
 pub mod stream;

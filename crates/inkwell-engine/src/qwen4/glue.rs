@@ -156,8 +156,20 @@ pub fn gemv_f16(
     #[cfg(not(feature = "host-glue"))]
     {
         let ctx = "glue_gemv_f16";
-        // SAFETY: live device buffers sized m*k, n*k*2, m*n.
+        // SAFETY: live device buffers sized m*k, n*k*2, m*n. The nvcc module
+        // copy is tried first (fail-closed).
         unsafe {
+            if inkwell_cuda::q4cubin::gemv_f16_b(
+                wf.w.as_const_ptr().cast(),
+                x.as_f32(),
+                y.as_f32(),
+                n32(m),
+                n32(n),
+                n32(k),
+                stream,
+            ) {
+                return Ok(());
+            }
             if m == 1 {
                 dev::inkwell_gemv_f16(
                     wf.w.as_const_ptr().cast(),

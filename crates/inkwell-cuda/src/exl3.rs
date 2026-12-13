@@ -340,8 +340,21 @@ pub fn gemv_m1(
     let s = shape(ctx, k, n, rate)?;
     let nky = dim(ctx, "nky", nky)?;
     // SAFETY: slices are live device buffers sized by the caller for the
-    // validated shape.
+    // validated shape. The nvcc module copy is tried first (fail-closed).
     unsafe {
+        if super::q4cubin::gemv_m1(
+            trel.as_const_ptr().cast(),
+            xh.as_f32(),
+            t.as_f32(),
+            s.tk,
+            s.tn,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            nky,
+            stream,
+        ) {
+            return Ok(());
+        }
         inkwell_exl3_gemv_m1(
             trel.as_const_ptr().cast(),
             xh.as_f32(),
@@ -380,8 +393,22 @@ pub fn gemv_batched(
     let s = shape(ctx, k, n, rate)?;
     let (nm, nky) = (dim(ctx, "nm", nm)?, dim(ctx, "nky", nky)?);
     // SAFETY: slices are live device buffers sized by the caller for the
-    // validated shape.
+    // validated shape. The nvcc module copy is tried first (fail-closed).
     unsafe {
+        if super::q4cubin::gemv_mb(
+            trel.as_const_ptr().cast(),
+            xh.as_f32(),
+            t.as_f32(),
+            nm,
+            s.tk,
+            s.tn,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            nky,
+            stream,
+        ) {
+            return Ok(());
+        }
         inkwell_exl3_gemv_mb(
             trel.as_const_ptr().cast(),
             xh.as_f32(),
@@ -1157,8 +1184,19 @@ pub fn had_in_pf(
         return Err(Error::Invalid(format!("{ctx}: k {k} must be a positive multiple of 128")));
     }
     let (k, m) = (dim(ctx, "k", k)?, dim(ctx, "m", m)?);
-    // SAFETY: slices are live device buffers of m*k / k elements.
+    // SAFETY: slices are live device buffers of m*k / k elements. The nvcc
+    // module copy is tried first (fail-closed).
     unsafe {
+        if super::q4cubin::had_in_pf(
+            x.as_f32(),
+            suh.as_const_ptr().cast(),
+            xh.as_f32(),
+            m,
+            k,
+            stream,
+        ) {
+            return Ok(());
+        }
         inkwell_exl3_had_in_pf(x.as_f32(), suh.as_const_ptr().cast(), xh.as_f32(), m, k, stream.raw());
     }
     check(ctx)
@@ -1181,8 +1219,19 @@ pub fn had_out_pf(
         return Err(Error::Invalid(format!("{ctx}: n {n} must be a positive multiple of 128")));
     }
     let (n, m) = (dim(ctx, "n", n)?, dim(ctx, "m", m)?);
-    // SAFETY: slices are live device buffers of m*n elements.
+    // SAFETY: slices are live device buffers of m*n elements. The nvcc
+    // module copy is tried first (fail-closed).
     unsafe {
+        if super::q4cubin::had_out_pf(
+            t.as_f32(),
+            svh.as_const_ptr().cast(),
+            y.as_f32(),
+            m,
+            n,
+            stream,
+        ) {
+            return Ok(());
+        }
         inkwell_exl3_had_out_pf(
             t.as_f32(),
             svh.as_const_ptr().cast(),
@@ -1216,7 +1265,21 @@ pub fn gemm_pf(
     let s = shape(ctx, k, n, rate)?;
     let m = dim(ctx, "m", m)?;
     // SAFETY: slices are live device buffers sized for the validated shape.
+    // The nvcc module copy is tried first (fail-closed).
     unsafe {
+        if super::q4cubin::gemm_pf(
+            trel.as_const_ptr().cast(),
+            xh.as_f32(),
+            t.as_f32(),
+            m,
+            s.tk,
+            s.tn,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            stream,
+        ) {
+            return Ok(());
+        }
         inkwell_exl3_gemm_pf(
             trel.as_const_ptr().cast(),
             xh.as_f32(),

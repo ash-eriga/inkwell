@@ -1911,7 +1911,39 @@ pub fn moe_gate_up(
         i64::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: offset {v}")))
     };
     // SAFETY: live device buffers laid out per the pager slot contract.
+    // The nvcc module copy is tried first (fail-closed).
     unsafe {
+        if super::q4cubin::moe_gu(
+            bank.as_const_ptr().cast(),
+            i64::try_from(slot_bytes)
+                .map_err(|_| Error::Invalid(format!("{ctx}: slot_bytes {slot_bytes}")))?,
+            item_slot.as_const_ptr().cast(),
+            item_pairs.as_const_ptr().cast(),
+            item_np.as_const_ptr().cast(),
+            seg.as_const_ptr().cast(),
+            i32::try_from(np).map_err(|_| Error::Invalid(format!("{ctx}: np {np}")))?,
+            x.as_f32(),
+            gu.as_f32(),
+            xh.as_f32(),
+            i32::try_from(n_items).map_err(|_| Error::Invalid(format!("{ctx}: items")))?,
+            i32::try_from(rows).map_err(|_| Error::Invalid(format!("{ctx}: rows")))?,
+            i32::try_from(n_use).map_err(|_| Error::Invalid(format!("{ctx}: n_use")))?,
+            i32::try_from(k).map_err(|_| Error::Invalid(format!("{ctx}: k")))?,
+            i32::try_from(n).map_err(|_| Error::Invalid(format!("{ctx}: n")))?,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            [
+                o(offs[0])?,
+                o(offs[1])?,
+                o(offs[2])?,
+                o(offs[3])?,
+                o(offs[4])?,
+                o(offs[5])?,
+            ],
+            stream,
+        ) {
+            return Ok(());
+        }
         inkwell_q4_moe_gate_up(
             bank.as_const_ptr().cast(),
             i64::try_from(slot_bytes)
@@ -1983,7 +2015,31 @@ pub fn moe_down(
         i64::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: offset {v}")))
     };
     // SAFETY: live device buffers laid out per the pager slot contract.
+    // The nvcc module copy is tried first (fail-closed).
     unsafe {
+        if super::q4cubin::moe_dn(
+            bank.as_const_ptr().cast(),
+            i64::try_from(slot_bytes)
+                .map_err(|_| Error::Invalid(format!("{ctx}: slot_bytes {slot_bytes}")))?,
+            item_slot.as_const_ptr().cast(),
+            item_pairs.as_const_ptr().cast(),
+            item_np.as_const_ptr().cast(),
+            seg.as_const_ptr().cast(),
+            i32::try_from(np).map_err(|_| Error::Invalid(format!("{ctx}: np {np}")))?,
+            act.as_f32(),
+            dn.as_f32(),
+            i32::try_from(n_items).map_err(|_| Error::Invalid(format!("{ctx}: items")))?,
+            i32::try_from(rows).map_err(|_| Error::Invalid(format!("{ctx}: rows")))?,
+            i32::try_from(n_use).map_err(|_| Error::Invalid(format!("{ctx}: n_use")))?,
+            i32::try_from(k).map_err(|_| Error::Invalid(format!("{ctx}: k")))?,
+            i32::try_from(n).map_err(|_| Error::Invalid(format!("{ctx}: n")))?,
+            i32::from(rate.ka),
+            i32::from(rate.halfk),
+            [o(offs[0])?, o(offs[1])?, o(offs[2])?],
+            stream,
+        ) {
+            return Ok(());
+        }
         inkwell_q4_moe_down(
             bank.as_const_ptr().cast(),
             i64::try_from(slot_bytes)

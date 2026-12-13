@@ -529,11 +529,95 @@ fn main() {
         aux_objects.push(aux_embed);
     }
 
+    // ---- Qwen4 hot-path nvcc module (decode GEMV, fused MoE, hc f16
+    // GEMV, prefill GEMM) ----
+    // Unpatched nvcc cubin through the driver API, same fail-closed pattern
+    // as the aux module. Compiled WITHOUT --use_fast_math: the module copies
+    // keep the exact f32/f64 contract (DESIGN §6). Includes the kernels/
+    // headers so the module copies share one source with the clang TUs.
+    let q4c_src = manifest.join("cubin/exl3_q4_cubin.cu");
+    println!("cargo:rerun-if-changed={}", q4c_src.display());
+    let q4c_obj = cache.join("exl3_q4_cubin.o");
+    let q4c_cubin = cache.join("exl3_q4_cubin.real.cubin");
+    let mut q4c_objects: Vec<PathBuf> = Vec::new();
+    if nvcc.is_file() && gxx.is_file() && q4c_src.is_file() {
+        // the kernels/ headers are part of the module's TU
+        let mut q4c_dep_mtime = mtime(&q4c_src);
+        for dir in ["kernels/exl3", "kernels/include"] {
+            if let Ok(rd) = fs::read_dir(manifest.join(dir)) {
+                for e in rd.flatten() {
+                    if let Some(t) = mtime(&e.path()) {
+                        q4c_dep_mtime = q4c_dep_mtime.max(Some(t));
+                    }
+                }
+            }
+        }
+        let obj_stale = match (q4c_dep_mtime, mtime(&q4c_obj)) {
+            (Some(d), Some(o)) => d > o,
+            _ => true,
+        };
+        if obj_stale {
+            let common: [&str; 5] = [
+                "-O3",
+                "-std=c++17",
+                "-gencode",
+                "arch=compute_61,code=sm_61",
+                "-ccbin",
+            ];
+            for (flags, out) in [
+                (vec!["-cubin"], q4c_cubin.clone()),
+                (vec!["-c"], q4c_obj.clone()),
+            ] {
+                let status = Command::new(&nvcc)
+                    .args(&common)
+                    .arg(&gxx)
+                    .args(&flags)
+                    .arg("-I")
+                    .arg(manifest.join("kernels/include"))
+                    .arg("-I")
+                    .arg(manifest.join("kernels"))
+                    .arg(&q4c_src)
+                    .arg("-o")
+                    .arg(&out)
+                    .status();
+                assert!(
+                    status.is_ok_and(|s| s.success()),
+                    "nvcc failed for {} ({})",
+                    q4c_src.display(),
+                    out.display()
+                );
+            }
+        }
+        q4c_objects.push(q4c_obj.clone());
+        let q4c_payload = cache.join("q4c.payload");
+        fs::copy(&q4c_cubin, &q4c_payload).expect("copy q4c payload");
+        let q4c_asm = cache.join("q4c_embed.s");
+        let q4c_escaped = q4c_payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        fs::write(
+            &q4c_asm,
+            format!(
+                ".section .rodata\n.global ink_q4c_cubin_start\nink_q4c_cubin_start:\n.incbin \"{q4c_escaped}\"\n.global ink_q4c_cubin_end\nink_q4c_cubin_end:\n"
+            ),
+        )
+        .expect("write q4c assembly");
+        let q4c_embed = cache.join("q4c_embed.o");
+        let status = Command::new(&gxx)
+            .args(["-x", "assembler", "-c"])
+            .arg(&q4c_asm)
+            .arg("-o")
+            .arg(&q4c_embed)
+            .status()
+            .expect("assemble q4c embed");
+        assert!(status.success(), "q4c embed assembly failed");
+        q4c_objects.push(q4c_embed);
+    }
+
     let arch_stale = pruned
         || objects
             .iter()
             .chain(extra_objects.iter())
             .chain(aux_objects.iter())
+            .chain(q4c_objects.iter())
             .any(|o| match (mtime(o), mtime(&archive)) {
                 (Some(o), Some(a)) => o > a,
                 _ => true,
@@ -545,7 +629,7 @@ fn main() {
         for o in &objects {
             ar.arg(o);
         }
-        for o in extra_objects.iter().chain(aux_objects.iter()) {
+        for o in extra_objects.iter().chain(aux_objects.iter()).chain(q4c_objects.iter()) {
             ar.arg(o);
         }
         let status = ar.status().expect("failed to spawn ar");
