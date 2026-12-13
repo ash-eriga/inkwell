@@ -489,8 +489,8 @@ extern "C" void inkwell_inkling_moe_gemv(const void* trel_rows, const void* xh, 
 // (the fill is queued; -tag - 2 is the key)
 __global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
         const int* __restrict__ ids, int* __restrict__ tag, int* __restrict__ cnt,
-        int* map, int* miss, int nslots, int key_base,
-        int ring) {
+        int* map, int* miss, int nslots, int slot_base, int key_base,
+        int ring, int* __restrict__ pctl, unsigned long long* __restrict__ hm) {
     const int lane = threadIdx.x & 31;
     __shared__ int s_tag[DP_NS_MAX];
     __shared__ unsigned s_claim[DP_NS_MAX / 32];
@@ -499,6 +499,7 @@ __global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
     for (int j = lane; j < nslots; j += 32) s_tag[j] = tag[j];
     for (int j = lane; j < (nslots + 31) / 32; j += 32) s_claim[j] = 0u;
     __syncthreads();
+    int nhits = 0;
     // pass 1: hits (slot already holds the expert); count uses for LFU
     for (int s = 0; s < 8; ++s) {
         const int e = ids[s] + key_base;
@@ -510,7 +511,7 @@ __global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
         }
         if (lane == 0) cnt[e] += 1;
         if (v >= 0) {
-            if (lane == 0) { s_map[s] = v; s_miss[s] = 0; }
+            if (lane == 0) { s_map[s] = slot_base + v; s_miss[s] = 0; nhits += 1; }
             atomicOr(&s_claim[v >> 5], 1u << (v & 31));
         } else if (lane == 0) {
             s_map[s] = -1;
@@ -573,14 +574,20 @@ __global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
             if (lane == 0) s_map[s] = -1;
             continue;
         }
-        // pending: the fill flips this to `e` once the copy is done
+        // pending: the in-stream fill kernel flips this to `e` once its
+        // copy parts complete
         s_tag[v] = -e - 2;
-        if (lane == 0) { s_map[s] = v; s_miss[s] = 1; }
+        pctl[slot_base + v] = 0;
+        if (lane == 0) { s_map[s] = slot_base + v; s_miss[s] = 1; }
         s_claim[v >> 5] |= 1u << (v & 31);
         __syncwarp();
     }
     __syncthreads();
     for (int j = lane; j < nslots; j += 32) tag[j] = s_tag[j];
+    if (lane == 0) {
+        atomicAdd(hm + 0, static_cast<unsigned long long>(nhits));
+        atomicAdd(hm + 1, 8u - static_cast<unsigned int>(nhits));
+    }
     if (lane < 8) {
         // per-visit ring slot: map at [ring*16, +8), miss at [+8, +16) — one
         // contiguous 64 B block the visit's D2H readback copies for the pump
@@ -592,24 +599,26 @@ __global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
 }
 
 // One block per routed expert. Repoints the per-visit row/desc tables of
-// RESIDENT experts (hit: the slot already holds this expert's weights) at
-// the slot; misses keep the blob pointers gather wrote (zero-copy read).
+// every slotted expert (hit: the slot already holds the expert's weights;
+// miss: the slot is pending and the fill kernel stages it later on this
+// same stream, before the gemv reads it) at the slot. Only a pool-
+// exhausted miss (mslot < 0) keeps the blob pointers (zero-copy read).
 // All writes land on the compute stream the tables are read on.
 __global__ void __launch_bounds__(8) ink_exl3_dp_stage(
         const unsigned long long* __restrict__ rtab,
         const int* __restrict__ ids, const int* __restrict__ mm,
         unsigned long long* rows, unsigned long long* mdescs,
-        unsigned char* __restrict__ cache, unsigned long long slot_stride,
-        int ring) {
+        unsigned char* __restrict__ cache, unsigned long long region_off,
+        unsigned long long slot_stride, int slot_base, int ring) {
     const int s = blockIdx.x;
     const int tid = static_cast<int>(threadIdx.x);
     const int e = ids[s];
     const int mslot = mm[ring * 16 + s];
-    // misses (and an exhausted pool's -1) keep the blob pointers: zero-copy
-    if (mslot < 0 || mm[ring * 16 + 8 + s] != 0) return;
+    if (mslot < 0) return;  // pool exhausted: keep the zero-copy blob pointers
     const unsigned long long* t = rtab + static_cast<size_t>(e) * 9;
     const unsigned long long d0 = reinterpret_cast<unsigned long long>(
-        cache + static_cast<unsigned long long>(mslot) * slot_stride);
+        cache + region_off
+        + static_cast<unsigned long long>(mslot - slot_base) * slot_stride);
     // per-projection blob offsets from the descriptor gaps (the gate trel
     // pointer is the blob base); the slot mirrors the blob layout
     const unsigned long long d[3] = {
@@ -632,22 +641,99 @@ __global__ void __launch_bounds__(8) ink_exl3_dp_stage(
     }
 }
 
+// In-stream miss fill: one block per (routed expert, part). Copies the
+// missed expert's contiguous pinned host blob into its pending pool slot
+// with coalesced 4 B loads (near-peak H2D bandwidth, unlike the scattered
+// zero-copy trellis reads a gemv would pull), then the last part to finish
+// publishes the slot by flipping its tag to the expert key. Everything
+// runs on the compute stream inside the visit graph: the visit's own gemv
+// is stream-ordered behind every fill, and future visits' resolves only
+// see the tag after the whole kernel retires — no cross-stream events, no
+// host pump, no way to read a half-filled slot.
+__global__ void __launch_bounds__(256) ink_exl3_dp_fill(
+        const unsigned long long* __restrict__ rtab,
+        const int* __restrict__ ids, const int* __restrict__ mm,
+        int* __restrict__ tag, int* __restrict__ pctl,
+        unsigned char* __restrict__ cache, unsigned long long region_off,
+        unsigned long long slot_stride,
+        const unsigned long long* __restrict__ bytes_tab,
+        unsigned long long* __restrict__ fill_bytes,
+        int key_base, int slot_base, int parts, int ring) {
+    const int s = blockIdx.x;
+    const int part = blockIdx.y;
+    const int mslot = mm[ring * 16 + s];
+    if (mslot < 0 || mm[ring * 16 + 8 + s] != 1) return;
+    const int e = ids[s];
+    const unsigned long long src =
+        rtab[static_cast<size_t>(e) * 9];  // blob base (gate trel) on host
+    const size_t n = static_cast<size_t>(bytes_tab[key_base + e]);
+    unsigned char* dst = cache + region_off
+        + static_cast<unsigned long long>(mslot - slot_base) * static_cast<unsigned long long>(slot_stride);
+    // 4-byte-aligned contiguous chunk for this part. Measured on this card
+    // (GP106): 4 B kernel reads of pinned host memory saturate the PCIe link
+    // (~12.5 GB/s) while 16 B uint4 reads halve it (~6 GB/s, four times
+    // fewer but four times larger read completions), so keep the narrow
+    // loads. Blob bases are pinned 256 B aligned and dst is region base +
+    // a 256-multiple stride; a blob's byte count is only 4 B aligned, hence
+    // the scalar tail on the last part.
+    size_t chunk = (n + static_cast<size_t>(parts) * 4 - 1) / (static_cast<size_t>(parts) * 4) * 4;
+    const size_t b0 = static_cast<size_t>(part) * chunk;
+    if (b0 < n) {
+        const size_t b1 = b0 + chunk > n ? n : b0 + chunk;
+        const uint32_t* s4 = reinterpret_cast<const uint32_t*>(src + b0);
+        uint32_t* d4 = reinterpret_cast<uint32_t*>(dst + b0);
+        const size_t wcnt = (b1 - b0) >> 2;
+        for (size_t w = threadIdx.x; w < wcnt; w += blockDim.x) d4[w] = s4[w];
+    }
+    // publish: the last part to arrive flips the tag; the threadfence makes
+    // this part's copies visible before the counter bump, so the winner
+    // (and any later kernel) sees every part's bytes
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int done = atomicAdd(&pctl[mslot], 1) + 1;
+        if (done == parts) {
+            tag[mslot] = key_base + e;
+            atomicAdd(fill_bytes, static_cast<unsigned long long>(n));
+        }
+    }
+}
+
 extern "C" void inkwell_exl3_dp_resolve(const void* ids, void* tag, void* cnt,
                                         void* map, void* miss, int nslots,
-                                        int key_base, int ring, void* stream) {
+                                        int slot_base, int key_base, int ring,
+                                        void* pctl, void* hm, void* stream) {
     ink_exl3_dp_resolve<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const int*>(ids), static_cast<int*>(tag), static_cast<int*>(cnt),
-        static_cast<int*>(map), static_cast<int*>(miss), nslots, key_base, ring);
+        static_cast<int*>(map), static_cast<int*>(miss), nslots, slot_base, key_base, ring,
+        static_cast<int*>(pctl), static_cast<unsigned long long*>(hm));
 }
 
 extern "C" void inkwell_exl3_dp_stage(const void* rtab,
                                       const void* ids, const void* mm,
                                       void* rows, void* mdescs, void* cache,
+                                      unsigned long long region_off,
                                       unsigned long long slot_stride,
-                                      int ring, void* stream) {
+                                      int slot_base, int ring, void* stream) {
     ink_exl3_dp_stage<<<8, 8, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const unsigned long long*>(rtab), static_cast<const int*>(ids),
         static_cast<const int*>(mm),
         static_cast<unsigned long long*>(rows), static_cast<unsigned long long*>(mdescs),
-        static_cast<unsigned char*>(cache), slot_stride, ring);
+        static_cast<unsigned char*>(cache), region_off, slot_stride, slot_base, ring);
+}
+
+extern "C" void inkwell_exl3_dp_fill(const void* rtab, const void* ids,
+                                     const void* mm, void* tag, void* pctl,
+                                     void* cache, unsigned long long region_off,
+                                     unsigned long long slot_stride,
+                                     const void* bytes_tab, void* fill_bytes,
+                                     int key_base, int slot_base, int parts,
+                                     int ring, void* stream) {
+    ink_exl3_dp_fill<<<dim3(8, static_cast<unsigned>(parts)), 256, 0,
+                       static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const unsigned long long*>(rtab), static_cast<const int*>(ids),
+        static_cast<const int*>(mm), static_cast<int*>(tag), static_cast<int*>(pctl),
+        static_cast<unsigned char*>(cache), region_off, slot_stride,
+        static_cast<const unsigned long long*>(bytes_tab),
+        static_cast<unsigned long long*>(fill_bytes), key_base, slot_base, parts, ring);
 }

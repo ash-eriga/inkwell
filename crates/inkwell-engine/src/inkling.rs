@@ -55,6 +55,14 @@ fn dev_pager() -> bool {
     *DEV_PAGER.get_or_init(|| std::env::var_os("INKWELL_NO_DEV_PAGER").is_none())
 }
 
+/// True when the fused device-pager path owns the pool: per-layer regions,
+/// in-stream fill kernels, no host pump. The legacy chain (`INKWELL_NO_FUSED`
+/// =1) keeps the uniform global pool and the host pump, which address slots
+/// globally with the uniform stride.
+fn fused_dev_pager() -> bool {
+    dev_pager() && FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 static FUSED_MOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// master 2127b21's CH2 nopless cubin module is loaded and self-tested
 static CH2_MOE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -93,7 +101,27 @@ unsafe extern "C" {
         map: *mut i32,
         miss: *mut i32,
         nslots: i32,
+        slot_base: i32,
         key_base: i32,
+        ring: i32,
+        pctl: *mut i32,
+        hm: *mut u64,
+        stream: sys::cudaStream_t,
+    );
+    fn inkwell_exl3_dp_fill(
+        rtab: *const u64,
+        ids: *const i32,
+        mm: *const i32,
+        tag: *mut i32,
+        pctl: *mut i32,
+        cache: *mut u8,
+        region_off: u64,
+        slot_stride: u64,
+        bytes_tab: *const u64,
+        fill_bytes: *mut u64,
+        key_base: i32,
+        slot_base: i32,
+        parts: i32,
         ring: i32,
         stream: sys::cudaStream_t,
     );
@@ -104,7 +132,9 @@ unsafe extern "C" {
         rows: *mut u64,
         mdescs: *mut u64,
         cache: *mut u8,
+        region_off: u64,
         slot_stride: u64,
+        slot_base: i32,
         ring: i32,
         stream: sys::cudaStream_t,
     );
@@ -1367,6 +1397,19 @@ fn pool_bytes(slot_stride: usize) -> usize {
     free.saturating_sub(reserve).min(free / 10 * 9).min(cap).max(slot_stride)
 }
 
+/// Exclusive prefix sums of `v` (region base slot ids; totals stay <= 2048,
+/// far below u32 wrap).
+#[expect(clippy::cast_possible_truncation, reason = "slot totals <= 2048")]
+fn prefix_sums(v: &[usize]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(v.len());
+    let mut acc = 0u32;
+    for &x in v {
+        out.push(acc);
+        acc += x as u32;
+    }
+    out
+}
+
 /// Allocate `bytes` of pinned host memory without copying (filled in place).
 fn pin_host_uninit(bytes: usize) -> Result<DeviceSlice> {
     let ptr = sys::malloc_host(bytes.max(256))?;
@@ -1400,15 +1443,29 @@ fn expert_geom(e: &inkwell_st::ExpertDesc, host_off: usize) -> Result<ExpertGeom
     Ok(ExpertGeom { gate, up, down, off, down_off, host_off, bytes: cur })
 }
 
-/// The VRAM LFU expert pool: one device arena of fixed-stride slots, pinned
-/// host copies of every expert blob, `inkwell-pager` bookkeeping, and a
-/// high-priority H2D stream that stages misses while the compute stream
-/// works. Slots are addressed `cache + slot * slot_stride`; a slot holds one
-/// expert blob laid out exactly like its host copy.
+/// The VRAM expert pool: one device arena split into per-layer regions of
+/// per-layer-stride slots (a layer's slots only hold its own experts, and
+/// each region's stride fits that layer's largest blob instead of the
+/// global worst case), pinned host copies of every expert blob, and the
+/// device pager state. In the default device-pager path, a slot is a
+/// layer-private resource: the resolve kernel only searches and evicts
+/// inside the routed layer's region, so hot experts of one layer can never
+/// thrash another layer's residents. `INKWELL_NO_DEV_PAGER=1` (legacy host
+/// pump) keeps the old uniform-stride global pool.
 struct ExpertPool {
     cache: DeviceSlice,
+    /// max slot stride across layers (legacy uniform stride; stats)
     slot_stride: usize,
+    /// total slots across all layer regions
     n_slots: usize,
+    /// per-layer region base (global slot id offset)
+    base: Vec<u32>,
+    /// per-layer slot count
+    nsl: Vec<usize>,
+    /// per-layer slot stride (bytes)
+    strides: Vec<usize>,
+    /// per-layer region byte offset inside `cache`
+    reg_off: Vec<u64>,
     pager: Pager,
     /// device dispatch tables indexed by expert id: per layer, 128 experts
     /// x 9 blob-offset pointers (gate trel/suh/svh, up trel/suh/svh, down
@@ -1426,17 +1483,19 @@ struct ExpertPool {
     /// <= -2 pending fill), `n_keys` LFU counter i32, then 128 per-visit
     /// rings of 8 map i32 followed by 8 miss i32
     dp: DeviceSlice,
-    /// pinned per-visit ring the visit graph's D2H copy lands the resolve's
-    /// map/miss in, indexed like `route_pin`
-    dp_rb: DeviceSlice,
-    /// pinned bump ring for the device tag flips that follow each fill
-    flip_pin: DeviceSlice,
-    /// bump offset into `flip_pin` (bytes)
-    flip_off: usize,
+    /// per-slot pending-fill part counters (i32): the fill kernel's last
+    /// part to finish flips the slot's tag
+    pctl: DeviceSlice,
+    /// hit/miss counters (u64[2]) maintained by the resolve kernel
+    hm: DeviceSlice,
+    /// blob bytes per (layer, expert) (u64), read by the fill kernel
+    bytes_tab: DeviceSlice,
+    /// H2D fill bytes staged by the fill kernel since load (u64)
+    fill_bytes: DeviceSlice,
     /// per-layer pinned host blobs: 128 expert blobs back to back
     host: Vec<DeviceSlice>,
     geom: Vec<Box<[ExpertGeom]>>,
-    /// high-priority H2D staging stream
+    /// high-priority H2D staging stream (legacy host-pump path)
     h2d: CudaStream,
     /// compute-stream gates: gate/up pieces staged, all pieces staged
     ev_gu: CudaEvent,
@@ -1445,7 +1504,7 @@ struct ExpertPool {
     /// overwriting slots, so a refill can never race a still-queued gemv
     /// that reads the slot it evicts (the pager has no GPU-side occupancy)
     ev_cd: CudaEvent,
-    /// bytes staged H2D since load
+    /// bytes staged H2D since load (legacy host-pump path)
     pub staged_bytes: u64,
 }
 
@@ -1467,7 +1526,7 @@ impl ExpertPool {
             if l >= n_layers || x >= 128 {
                 return Err(Error::Format(format!("expert {l}.{x} out of range")));
             }
-            let g = expert_geom(e, layer_used[l])?;
+            let g = expert_geom(e, layer_used[l].div_ceil(256) * 256)?;
             layer_used[l] += g.bytes;
             layer_bytes[l] = layer_bytes[l].max(g.bytes);
             geom[l][x] = Some(g);
@@ -1482,9 +1541,61 @@ impl ExpertPool {
             })
             .collect::<Result<Vec<_>>>()?;
         let slot_stride = layer_bytes.iter().copied().max().unwrap_or(1).div_ceil(256) * 256;
-        let budget = pool_bytes(slot_stride);
-        let n_slots = (budget / slot_stride).clamp(1, n_layers * 128);
-        let cache = alloc_bytes(n_slots * slot_stride)?;
+        // per-layer regions: each layer gets a private slot set whose
+        // stride fits its own largest blob; coverage is proportional to the
+        // layer's total expert bytes. The device pager (default) resolves,
+        // evicts and fills strictly inside the routed layer's region, so a
+        // layer's hot experts can never be evicted by another layer's
+        // traffic and no slot wastes space on a stride it never needs.
+        // INKWELL_NO_DEV_PAGER=1 keeps the uniform global pool the legacy
+        // host pump was built on.
+        let (bases, nsl, strides, cache_bytes) = if fused_dev_pager() {
+            let strides: Vec<usize> = layer_bytes
+                .iter()
+                .map(|b| b.div_ceil(256) * 256)
+                .collect();
+            let used_total: usize = layer_used.iter().sum::<usize>().max(1);
+            let avg = strides.iter().sum::<usize>() / n_layers;
+            let budget = pool_bytes(avg);
+            let t_slots = budget / avg.max(1);
+            let mut nsl: Vec<usize> = (0..n_layers)
+                .map(|l| ((t_slots * layer_used[l]) / used_total).clamp(8, 128))
+                .collect();
+            // fit the budget (and the resolve kernel's shared tag array):
+            // shrink the regions whose bytes dominate until it fits
+            loop {
+                let total: usize = nsl.iter().sum();
+                let bytes: usize = nsl.iter().zip(&strides).map(|(n, s)| n * s).sum();
+                if (total <= 2048 && bytes <= budget) || nsl.iter().all(|&n| n <= 8) {
+                    break (prefix_sums(&nsl), nsl, strides.clone(), bytes);
+                }
+                // drop one slot from the region with the largest footprint
+                let worst = (0..n_layers)
+                    .filter(|&l| nsl[l] > 8)
+                    .max_by_key(|&l| nsl[l] * strides[l])
+                    .unwrap_or(0);
+                nsl[worst] -= 1;
+            }
+        } else {
+            let budget = pool_bytes(slot_stride);
+            let n = (budget / slot_stride).clamp(1, n_layers * 128);
+            // legacy uniform pool: one global slot set; nsl only feeds the
+            // n_slots total the stats and pager gate read
+            let mut nsl = vec![0usize; n_layers];
+            nsl[0] = n;
+            (vec![0u32; n_layers], nsl, vec![slot_stride; n_layers], n * slot_stride)
+        };
+        let n_slots: usize = nsl.iter().sum();
+        let reg_off: Vec<u64> = nsl
+            .iter()
+            .zip(&strides)
+            .scan(0u64, |acc, (n, s)| {
+                let o = *acc;
+                *acc += u64::try_from(*n).unwrap_or(0) * u64::try_from(*s).unwrap_or(0);
+                Some(o)
+            })
+            .collect();
+        let cache = alloc_bytes(cache_bytes)?;
         let pager = Pager::new(
             ExpertLayout {
                 bytes_per_expert: layer_bytes.clone(),
@@ -1519,8 +1630,15 @@ impl ExpertPool {
         let n_keys = n_layers * 128;
         // tags + LFU counters + 128 per-visit rings of 8 map/miss entries
         let dp = alloc_bytes(n_slots * 4 + n_keys * 4 + 2 * 128 * 8 * 4)?;
+        // pending-fill part counters (one per slot), resolve hit/miss stats,
+        // per-expert blob sizes for the fill kernel, and its H2D byte total
+        let pctl = alloc_bytes(n_slots * 4)?;
+        let hm = alloc_bytes(16)?;
+        let fill_bytes = alloc_bytes(8)?;
+        let bytes_tab = alloc_bytes(n_layers * 128 * 8)?;
         let mut rows_h = vec![0u64; n_layers * 128 * 9];
         let mut rates_h = vec![0u8; n_layers * 128 * 8];
+        let mut bytes_h = vec![0u64; n_layers * 128];
         for (l, lgeom) in geom.iter().enumerate() {
             let hb = host[l].as_ptr() as usize;
             for (x, g) in lgeom.iter().enumerate() {
@@ -1529,6 +1647,7 @@ impl ExpertPool {
                 for (k, slot) in t.iter_mut().enumerate() {
                     *slot = (eb + g.off[k]) as u64;
                 }
+                bytes_h[l * 128 + x] = g.bytes as u64;
                 let r = &mut rates_h[(l * 128 + x) * 8..(l * 128 + x) * 8 + 6];
                 r[0] = g.gate.rate.ka;
                 r[1] = u8::from(g.gate.rate.halfk);
@@ -1575,22 +1694,58 @@ impl ExpertPool {
             }
         }
         sys::memcpy_async(dp.as_ptr().cast(), dp_pin.as_ptr().cast(), dp_seed_len, sys::MEMCPY_H2D, h2d.raw())?;
+        // pending part counters, stats counters and the fill kernel's byte
+        // table start zeroed; one pinned seed image covers all of them. The
+        // byte table lands at its upload offset FIRST, before any of the
+        // async copies are queued: the copies read the pinned block on the
+        // h2d stream, so a later host write could race an earlier queued
+        // copy and seed a counter with blob bytes.
+        let tab_off = n_slots * 4 + 16 + 8;
+        let zero_len = tab_off + n_layers * 128 * 8;
+        let zero_pin = pin_host_uninit(zero_len)?;
+        // SAFETY: the pinned block is exclusively owned here until the
+        // upload drains below.
+        unsafe {
+            std::ptr::write_bytes(zero_pin.as_ptr(), 0, tab_off);
+            std::ptr::copy_nonoverlapping(
+                bytes_h.as_ptr().cast::<u8>(),
+                zero_pin.as_ptr().add(tab_off),
+                n_layers * 128 * 8,
+            );
+        }
+        sys::memcpy_async(pctl.as_ptr().cast(), zero_pin.as_ptr().cast(), n_slots * 4, sys::MEMCPY_H2D, h2d.raw())?;
+        sys::memcpy_async(hm.as_ptr().cast(), zero_pin.as_ptr().cast(), 16, sys::MEMCPY_H2D, h2d.raw())?;
+        sys::memcpy_async(fill_bytes.as_ptr().cast(), zero_pin.as_ptr().cast(), 8, sys::MEMCPY_H2D, h2d.raw())?;
+        // SAFETY: the pinned block is exclusively owned here until the
+        // upload drains below.
+        unsafe {
+            sys::memcpy_async(
+                bytes_tab.as_ptr().cast(),
+                zero_pin.as_ptr().add(tab_off).cast(),
+                n_layers * 128 * 8,
+                sys::MEMCPY_H2D,
+                h2d.raw(),
+            )?;
+        }
         h2d.synchronize()?;
         Ok(Self {
             cache,
             slot_stride,
             n_slots,
+            base: bases,
+            nsl,
+            strides,
+            reg_off,
             pager,
             desc_rows,
             desc_rates,
             desc_pin,
             desc_off: 0,
             dp,
-            dp_rb: pin_host_uninit(128 * 64)?,
-            // 1 MiB of 4-byte tag flips: ~262k fills before the wrap drain,
-            // far beyond a generation's ~3k misses
-            flip_pin: pin_host_uninit(1 << 20)?,
-            flip_off: 0,
+            pctl,
+            hm,
+            bytes_tab,
+            fill_bytes,
             host,
             geom,
             h2d,
@@ -3006,76 +3161,19 @@ impl InklingEngine {
         Ok(())
     }
 
-    /// Async expert pump. Device pager: fill the visit's pending slots on
-    /// the side stream, flipping each slot's tag to valid only after its
-    /// copy completes, so no visit ever reads a half-filled slot. Legacy:
-    /// resolve the given visit's ids in the LFU pager, queue fills on the
-    /// staging stream, and rewrite the dispatch-table entries of filled
-    /// (slot address) and evicted (host blob) experts. Everything is
-    /// stream-ordered on the staging stream; the compute stream is never
-    /// blocked. Correctness never depends on this: an unstaged expert's
-    /// table entry simply still points at its zero-copy host blob.
-    #[expect(clippy::too_many_lines, reason = "one linear fill pipeline: readback, fills, flips")]
-    fn pump_experts(&mut self, layer: u32, ids: &[u32], ring_ix: usize) -> Result<()> {
+    /// Async expert pump. Device pager: a no-op — the resolve/stage/fill
+    /// kernels own slot placement, staging and tag flips on the compute
+    /// stream inside the visit graph (see `moe_forward_desc`), so the host
+    /// has nothing to drain per visit. Legacy: resolve the given visit's
+    /// ids in the LFU pager, queue fills on the staging stream, and rewrite
+    /// the dispatch-table entries of filled (slot address) and evicted
+    /// (host blob) experts. Everything is stream-ordered on the staging
+    /// stream; the compute stream is never blocked. Correctness never
+    /// depends on this: an unstaged expert's table entry simply still
+    /// points at its zero-copy host blob.
+    fn pump_experts(&mut self, layer: u32, ids: &[u32], _ring_ix: usize) -> Result<()> {
         let layer_ix = usize::try_from(layer).unwrap_or(0);
-        if dev_pager() && self.pool.n_slots <= 2048 {
-            // the visit's resolve left its map/miss ring in `dp_rb` (the
-            // readback event above guarantees the copy landed); each miss
-            // with an assigned slot gets one async fill plus the tag flip
-            // that publishes it, both stream-ordered on the side stream.
-            // The fill targets a pending slot no visit reads (misses run
-            // zero-copy, hits were complete before their tag went valid),
-            // so no cross-stream wait is needed.
-            let mut mm = [0i32; 16];
-            // SAFETY: the ring slot holds 64 B written by the visit's
-            // readback, which the event above guarantees is complete.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    self.pool.dp_rb.as_f32().add(ring_ix * 16).cast::<i32>().cast_const(),
-                    mm.as_mut_ptr(),
-                    16,
-                );
-            }
-            let (map, miss) = mm.split_at(8);
-            let stride = self.pool.slot_stride;
-            let cache_ptr = self.pool.cache.as_ptr() as usize;
-            let h2d = self.pool.h2d.raw();
-            let key_base = u32::try_from(layer_ix * 128).unwrap_or(0);
-            for (s, &m) in map.iter().enumerate() {
-                if miss[s] != 1 || m < 0 {
-                    continue;
-                }
-                let slot = usize::try_from(m).unwrap_or(0);
-                let e = usize::try_from(ids[s]).unwrap_or(0);
-                let g = &self.pool.geom[layer_ix][e];
-                let src = self.pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off);
-                let dst = (cache_ptr + slot * stride) as *mut u8;
-                sys::memcpy_async(dst.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, h2d)?;
-                // publish: the 4-byte tag flip rides the same stream behind
-                // the fill; the value comes from a pinned bump ring
-                if self.pool.flip_off + 4 > self.pool.flip_pin.len() {
-                    // the ring wraps: drain the side stream before the host
-                    // rewrites the space
-                    self.pool.h2d.synchronize()?;
-                    self.pool.flip_off = 0;
-                }
-                let off = self.pool.flip_off;
-                // SAFETY: the ring has room for 4 bytes (checked above).
-                unsafe {
-                    self.pool.flip_pin.as_f32().cast::<i32>().add(off / 4).write(
-                        i32::try_from(key_base + u32::try_from(e).unwrap_or(0)).unwrap_or(-1),
-                    );
-                    sys::memcpy_async(
-                        self.pool.dp.as_ptr().wrapping_add(slot * 4).cast(),
-                        self.pool.flip_pin.as_ptr().add(off).cast(),
-                        4,
-                        sys::MEMCPY_H2D,
-                        h2d,
-                    )?;
-                }
-                self.pool.flip_off = off + 4;
-                self.pool.staged_bytes += u64::try_from(g.bytes).unwrap_or(0);
-            }
+        if fused_dev_pager() && self.pool.n_slots <= 2048 {
             return Ok(());
         }
         // resolve also refreshes the LFU state for the next visit
@@ -3217,38 +3315,47 @@ impl InklingEngine {
                 stream.raw(),
             );
         }
-        if dev_pager()
+        if fused_dev_pager()
             // the resolve kernel's shared tag array covers DP_NS_MAX slots;
             // a larger pool simply stays on the zero-copy blob path
             && pool.n_slots <= 2048
         {
-            // device pager: the resolve claims resident slots for hits and
-            // marks misses' fill slots pending (all on the compute stream,
-            // inside the visit graph); the stage kernel repoints the
-            // per-visit tables at the resident slots, misses keep their
-            // zero-copy blob pointers. The host pump later fills pending
-            // slots on the side stream (see `pump_experts`).
-            let nslots = i32::try_from(pool.n_slots).unwrap_or(1);
+            // device pager, all on the compute stream inside the visit
+            // graph: the resolve claims slots (hits) or marks a pending
+            // slot per miss, the stage kernel repoints the per-visit tables
+            // at every slotted expert (hits AND pending misses), and the
+            // fill kernel bulk-copies each miss's pinned host blob into its
+            // pending slot before flipping its tag — stream order puts the
+            // gemv behind every fill it depends on, so a miss costs one
+            // fast contiguous DMA instead of a scattered zero-copy read
+            // plus the host pump's duplicate fill.
+            let nslots = i32::try_from(pool.nsl[layer_ix]).unwrap_or(1);
+            let slot_base = i32::try_from(pool.base[layer_ix]).unwrap_or(0);
             let key_base = i32::try_from(layer_ix * 128).unwrap_or(0);
             let ring_i = i32::try_from(ring).unwrap_or(0);
+            let stride_l = pool.strides[layer_ix] as u64;
             let cnt_off = pool.n_slots * 4;
             let n_keys = pool.geom.len() * 128;
             let mm_off = cnt_off + n_keys * 4;
             // SAFETY: the pager state covers n_slots tags + n_keys counters
-            // + 128 rings of 8 map/miss entries; the descriptor tables cover
-            // every (layer, expert); all pointers are live for the launch,
-            // and the ring index is the visit's kv ring slot, unique among
-            // queued visits.
+            // + 128 rings of 8 map/miss entries, plus the per-slot fill
+            // counters and stats; the descriptor tables cover every (layer,
+            // expert); all pointers are live for the launch, and the ring
+            // index is the visit's kv ring slot, unique among queued visits.
             unsafe {
                 inkwell_exl3_dp_resolve(
                     ids_dev.as_const_ptr().cast(),
-                    pool.dp.as_f32().cast::<i32>(),
+                    pool.dp.as_f32().add(pool.base[layer_ix] as usize).cast::<i32>(),
                     pool.dp.as_f32().add(cnt_off / 4).cast::<i32>(),
                     pool.dp.as_f32().add(mm_off / 4).cast::<i32>(),
                     pool.dp.as_f32().add(mm_off / 4).cast::<i32>(),
                     nslots,
+                    slot_base,
                     key_base,
                     ring_i,
+                    pool.pctl.as_f32().cast::<i32>(),
+                    #[expect(clippy::cast_ptr_alignment, reason = "counter allocs are 256-byte aligned")]
+                    pool.hm.as_f32().cast::<u64>(),
                     stream.raw(),
                 );
                 inkwell_exl3_dp_stage(
@@ -3260,20 +3367,31 @@ impl InklingEngine {
                     #[expect(clippy::cast_ptr_alignment, reason = "table allocs are 256-byte aligned")]
                     sc.moe_descs.as_f32().cast::<u64>(),
                     pool.cache.as_ptr(),
-                    pool.slot_stride as u64,
+                    pool.reg_off[layer_ix],
+                    stride_l,
+                    slot_base,
                     ring_i,
                     stream.raw(),
                 );
-                // the pump reads this visit's map/miss after the visit's
-                // readback event fires; the ring slot is unique among the
-                // queued visits the pump can still owe a drain
-                sys::memcpy_async(
-                    pool.dp_rb.as_ptr().wrapping_add(ring * 64).cast(),
-                    pool.dp.as_f32().add((mm_off + ring * 64) / 4).cast::<core::ffi::c_void>(),
-                    64,
-                    sys::MEMCPY_D2H,
+                inkwell_exl3_dp_fill(
+                    rtab.add(layer_ix * 128 * 9),
+                    ids_dev.as_const_ptr().cast(),
+                    pool.dp.as_f32().add(mm_off / 4).cast::<i32>(),
+                    pool.dp.as_f32().cast::<i32>(),
+                    pool.pctl.as_f32().cast::<i32>(),
+                    pool.cache.as_ptr(),
+                    pool.reg_off[layer_ix],
+                    stride_l,
+                    #[expect(clippy::cast_ptr_alignment, reason = "counter allocs are 256-byte aligned")]
+                    pool.bytes_tab.as_f32().cast::<u64>(),
+                    #[expect(clippy::cast_ptr_alignment, reason = "counter allocs are 256-byte aligned")]
+                    pool.fill_bytes.as_f32().cast::<u64>(),
+                    key_base,
+                    slot_base,
+                    16,
+                    ring_i,
                     stream.raw(),
-                )?;
+                );
             }
         }
         Self::moe_fused_launch(sc, g0, w8, situ_beta, situ_linear_beta, stream, ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, false, false, timing)
@@ -3765,9 +3883,35 @@ impl InklingEngine {
     }
 
     /// Expert-pool diagnostics: `(slots, slot_stride bytes, hits, misses,
-    /// H2D bytes staged since load)`.
+    /// H2D bytes staged since load)`. The device pager keeps hits/misses and
+    /// fill bytes in device counters, read synchronously here.
     #[must_use]
     pub fn pool_stats(&self) -> (usize, usize, u64, u64, u64) {
+        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+            let mut hm = [0u8; 16];
+            let mut fb = [0u8; 8];
+            // the copies block until the device counters land
+            let _ = sys::memcpy(
+                hm.as_mut_ptr().cast(),
+                self.pool.hm.as_ptr().cast(),
+                16,
+                sys::MEMCPY_D2H,
+            );
+            let _ = sys::memcpy(
+                fb.as_mut_ptr().cast(),
+                self.pool.fill_bytes.as_ptr().cast(),
+                8,
+                sys::MEMCPY_D2H,
+            );
+            let rd = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+            return (
+                self.pool.n_slots,
+                self.pool.slot_stride,
+                rd(&hm[..8]),
+                rd(&hm[8..]),
+                rd(&fb),
+            );
+        }
         (
             self.pool.n_slots,
             self.pool.slot_stride,
