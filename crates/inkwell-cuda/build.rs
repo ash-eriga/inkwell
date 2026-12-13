@@ -539,8 +539,34 @@ fn main() {
     println!("cargo:rerun-if-changed={}", q4c_src.display());
     let q4c_obj = cache.join("exl3_q4_cubin.o");
     let q4c_cubin = cache.join("exl3_q4_cubin.real.cubin");
+    // The module's anonymous-namespace kernels mangle their host source path
+    // into the symbol name, and `exl3_q4_cubin.cu` looks its kernels up by
+    // those literal names. Compiling from the checkout's own path therefore
+    // breaks the lookup on every fresh worktree (the module fails closed and
+    // the engine silently loses the fast kernels). Mirror the TU into a
+    // fixed canonical path and always compile from there, so the mangled
+    // names (captured at `/home/ash/.cache/inkwell-q4c-build`) never move.
+    const Q4C_FIXED_ROOT: &str = "/home/ash/.cache/inkwell-q4c-build";
+    let q4c_build_src = PathBuf::from(Q4C_FIXED_ROOT).join("cubin/exl3_q4_cubin.cu");
+    let q4c_src_fixed = if q4c_src.is_file() {
+        let mut ok = fs::create_dir_all(PathBuf::from(Q4C_FIXED_ROOT).join("cubin")).is_ok();
+        for dir in ["kernels/exl3", "kernels/include"] {
+            let src_dir = manifest.join(dir);
+            let dst_dir = PathBuf::from(Q4C_FIXED_ROOT).join(dir);
+            ok &= fs::create_dir_all(&dst_dir).is_ok();
+            if let Ok(rd) = fs::read_dir(&src_dir) {
+                for e in rd.flatten() {
+                    ok &= fs::copy(e.path(), dst_dir.join(e.file_name())).is_ok();
+                }
+            }
+        }
+        ok &= fs::copy(&q4c_src, &q4c_build_src).is_ok();
+        if ok { q4c_build_src } else { q4c_src.clone() }
+    } else {
+        q4c_src.clone()
+    };
     let mut q4c_objects: Vec<PathBuf> = Vec::new();
-    if nvcc.is_file() && gxx.is_file() && q4c_src.is_file() {
+    if nvcc.is_file() && gxx.is_file() && q4c_src_fixed.is_file() {
         // the kernels/ headers are part of the module's TU
         let mut q4c_dep_mtime = mtime(&q4c_src);
         for dir in ["kernels/exl3", "kernels/include"] {
@@ -576,14 +602,14 @@ fn main() {
                     .arg(manifest.join("kernels/include"))
                     .arg("-I")
                     .arg(manifest.join("kernels"))
-                    .arg(&q4c_src)
+                    .arg(&q4c_src_fixed)
                     .arg("-o")
                     .arg(&out)
                     .status();
                 assert!(
                     status.is_ok_and(|s| s.success()),
                     "nvcc failed for {} ({})",
-                    q4c_src.display(),
+                    q4c_src_fixed.display(),
                     out.display()
                 );
             }

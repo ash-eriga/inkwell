@@ -174,20 +174,20 @@ extern "C" int inkwell_q4c_init() {
     ok &= (g_q4c.gemv_m1_bp = find(g_q4c.mod, "_ZN4exl310gemv_batchILi1ELb1EEEvPKjPKfPfiiii")) != nullptr;
     ok &= (g_q4c.gemv_m1_bu = find(g_q4c.mod, "_ZN4exl310gemv_batchILi1ELb0EEEvPKjPKfPfiiii")) != nullptr;
     ok &= (g_q4c.f16 = find(g_q4c.mod, "_Z15gemv_f16_kernelPKtPKfPfiii")) != nullptr;
-    ok &= (g_q4c.had_in_pf = find(g_q4c.mod, "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1216had_in_pf_kernelEPKfPKtPfii")) != nullptr;
-    ok &= (g_q4c.had_out_pf = find(g_q4c.mod, "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1217had_out_pf_kernelEPKfPKtPfii")) != nullptr;
-    ok &= (g_q4c.gemm_narrow = find(g_q4c.mod, "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1218gemm_narrow_kernelEPKjPKfPfiiiii")) != nullptr;
-    ok &= (g_q4c.gemm_wide = find(g_q4c.mod, "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1216gemm_wide_kernelEPKjPKfPfiiiii")) != nullptr;
+    ok &= (g_q4c.had_in_pf = find(g_q4c.mod, "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1216had_in_pf_kernelEPKfPKtPfii")) != nullptr;
+    ok &= (g_q4c.had_out_pf = find(g_q4c.mod, "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1217had_out_pf_kernelEPKfPKtPfii")) != nullptr;
+    ok &= (g_q4c.gemm_narrow = find(g_q4c.mod, "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218gemm_narrow_kernelEPKjPKfPfiiiii")) != nullptr;
+    ok &= (g_q4c.gemm_wide = find(g_q4c.mod, "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1216gemm_wide_kernelEPKjPKfPfiiiii")) != nullptr;
     static const char* gu_names[4] = {
-        "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"};
+        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
+        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
+        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
+        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"};
     static const char* dn_names[4] = {
-        "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "_ZN49_GLOBAL__N__d1286eb0_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx"};
+        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
+        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
+        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
+        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx"};
     static const char* mb_s_names[3] = {
         "_ZN4exl35sgemv6gemv_sILi2EEEvPKjPKfPfiiii",
         "_ZN4exl35sgemv6gemv_sILi3EEEvPKjPKfPfiiii",

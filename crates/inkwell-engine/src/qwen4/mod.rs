@@ -65,6 +65,10 @@ pub struct Engine {
     pub scratch: Scratch,
     /// pinned staging ring
     pub ring: PinnedRing,
+    /// pinned staging for the MTP draft chain: slot-based H2D uploads and
+    /// spin-read token readbacks that never drain the compute stream
+    /// mid-chain. Reset once per verify group, after its verdict sync.
+    pub chain_ring: PinnedRing,
     /// device state slices
     pub plan: Plan,
     /// routed-expert pager (trunk)
@@ -206,6 +210,10 @@ impl Engine {
             .saturating_sub(PERM_TRIM)
             .min(5 * 1024 * 1024 * 1024);
         let mut ring = PinnedRing::standard()?;
+        // one group's worst case: 3 draft nodes x (32 KiB embedding + ids +
+        // token slot) plus the batched verdict readback, and the accepted
+        // re-appends stay on `ring`
+        let chain_ring = PinnedRing::new(512 * 1024, 512 * 1024)?;
         let mut perm = VramArena::with_capacity(gpu.device, perm_cap)?;
         let mut scratch_a = VramArena::with_capacity(gpu.device, SCRATCH_CAP)?;
         let w = Weights::load(
@@ -330,6 +338,7 @@ impl Engine {
             scratch_a,
             scratch,
             ring,
+            chain_ring,
             plan,
             pager,
             sources,

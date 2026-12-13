@@ -14,9 +14,12 @@
 //! write).
 
 use inkwell_core::{Error, Result};
-use inkwell_cuda::arena::DeviceSlice;
+use inkwell_cuda::arena::{DeviceSlice, PinnedBlock};
 use inkwell_cuda::qwen4 as k;
+use inkwell_cuda::stream::CudaStream;
 use inkwell_cuda::sys;
+
+use std::time::{Duration, Instant};
 
 use super::profile;
 use super::state::{MTP_KV_POS, RowMarks};
@@ -70,25 +73,7 @@ pub(crate) fn set_res_in(e: &mut Engine, res: &DeviceSlice) -> Result<()> {
 
 /// Upload one token's embedding row (broadcast over the four streams).
 pub(crate) fn upload_emb(e: &mut Engine, token: u32) -> Result<()> {
-    let emb = e.w.global.embed.clone();
-    let data = e.w.dir.data(&emb)?;
-    let row_b = e.w.config.n_embd as usize * 2;
-    let at = token as usize * row_b;
-    if at + row_b > data.len() {
-        return Err(Error::Format(format!("token {token} past the embedding table")));
-    }
-    let mut vals = [0.0f32; 2048];
-    for (i, c) in data[at..at + row_b].as_chunks::<2>().0.iter().enumerate() {
-        vals[i] = super::bf16_to_f32(u16::from_le_bytes(*c));
-    }
-    let mut block = e.ring.alloc(8192 * 4)?;
-    let host = block.as_mut_slice();
-    for s in 0..k::HC_MULT {
-        for (i, v) in vals.iter().enumerate() {
-            let at = (s * 2048 + i) * 4;
-            host[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        }
-    }
+    let block = emb_host_block(e, token, false)?;
     let dst = e.scratch.row("m_emb", 0);
     // The m_emb row is a live device buffer of 8192 f32. The sync bounds the
     // transfer before the ring rewinds: a later refill of the same pinned
@@ -103,6 +88,57 @@ pub(crate) fn upload_emb(e: &mut Engine, token: u32) -> Result<()> {
     e.gpu.streams.compute.synchronize()?;
     e.ring.reset();
     Ok(())
+}
+
+/// [`upload_emb`] for the draft chain: the same fill and copy, staged in a
+/// `chain_ring` slot that is not reused before the group's verdict sync, so
+/// no stream drain is needed. The copy is in-stream ordered ahead of the
+/// entry kernels that read `m_emb`.
+fn upload_emb_async(e: &mut Engine, token: u32) -> Result<()> {
+    let block = emb_host_block(e, token, true)?;
+    let dst = e.scratch.row("m_emb", 0);
+    sys::memcpy_async(
+        dst.as_ptr().cast(),
+        block.ptr().cast(),
+        8192 * 4,
+        sys::MEMCPY_H2D,
+        e.gpu.streams.compute.raw(),
+    )
+}
+
+/// Fill a freshly staged pinned block with `token`'s embedding row
+/// (broadcast over the four streams). `chain` stages in the draft chain's
+/// own ring (reset once per verify group); otherwise the staging goes
+/// through the main ring and the caller synchronizes before rewinding.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`chain` splits the draft chain's wait-free staging from the synced main-ring path, one call site each"
+)]
+fn emb_host_block(e: &mut Engine, token: u32, chain: bool) -> Result<PinnedBlock> {
+    let emb = e.w.global.embed.clone();
+    let data = e.w.dir.data(&emb)?;
+    let row_b = e.w.config.n_embd as usize * 2;
+    let at = token as usize * row_b;
+    if at + row_b > data.len() {
+        return Err(Error::Format(format!("token {token} past the embedding table")));
+    }
+    let mut vals = [0.0f32; 2048];
+    for (i, c) in data[at..at + row_b].as_chunks::<2>().0.iter().enumerate() {
+        vals[i] = super::bf16_to_f32(u16::from_le_bytes(*c));
+    }
+    let mut block = if chain {
+        e.chain_ring.alloc(8192 * 4)?
+    } else {
+        e.ring.alloc(8192 * 4)?
+    };
+    let host = block.as_mut_slice();
+    for s in 0..k::HC_MULT {
+        for (i, v) in vals.iter().enumerate() {
+            let at = (s * 2048 + i) * 4;
+            host[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    Ok(block)
 }
 
 /// The drafter's entry: `[enorm(e) ; hnorm(res)_s]` through the two entry
@@ -288,21 +324,36 @@ fn attn_prefix(e: &mut Engine, pos: usize, slot: usize) -> Result<()> {
 }
 
 /// The node's attention output half: attend over the ring, `out_proj`, post.
-fn attend(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
-    let o_proj = e
-        .w
-        .mtp
-        .layer
-        .o_proj
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("mtp node without o_proj".to_owned()))?;
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`chain` is the draft chain's wait-free ids staging, one call site each"
+)]
+fn attend(e: &mut Engine, inj: &DeviceSlice, chain: bool) -> Result<()> {
     let len = e.sess.mtp_len + 1;
     // the ring in chronological order; page_tokens = 1 maps a page id to a slot
     let mut cells = Vec::with_capacity(len);
     for j in 0..len {
         cells.push(i32::try_from((e.sess.mtp_head + j) % MTP_KV_POS).unwrap_or(0));
     }
-    let mut block = e.ring.alloc(cells.len() * 4)?;
+    let mut block = if chain {
+        // Draft-chain staging: the ids slot is not reused before the group's
+        // verdict sync, and the copy is in-stream ordered ahead of the
+        // `attn_fp16` that reads it, so no drain is needed.
+        let mut ids = e.chain_ring.alloc(cells.len() * 4)?;
+        for (v, c) in ids.as_mut_slice().as_chunks_mut::<4>().0.iter_mut().zip(&cells) {
+            *v = c.to_le_bytes();
+        }
+        sys::memcpy_async(
+            e.scratch.row("sel_ids", 0).as_ptr().cast(),
+            ids.ptr().cast(),
+            cells.len() * 4,
+            sys::MEMCPY_H2D,
+            e.gpu.streams.compute.raw(),
+        )?;
+        return attend_body(e, inj, &e.scratch.row("sel_ids", 0), len);
+    } else {
+        e.ring.alloc(cells.len() * 4)?
+    };
     for (v, c) in block.as_mut_slice().as_chunks_mut::<4>().0.iter_mut().zip(&cells) {
         *v = c.to_le_bytes();
     }
@@ -319,6 +370,19 @@ fn attend(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
     )?;
     e.gpu.streams.compute.synchronize()?;
     e.ring.reset();
+    attend_body(e, inj, &ids, len)
+}
+
+/// The attention read and output projection, after `attend` placed the
+/// selected cell ids.
+fn attend_body(e: &mut Engine, inj: &DeviceSlice, ids: &DeviceSlice, len: usize) -> Result<()> {
+    let o_proj = e
+        .w
+        .mtp
+        .layer
+        .o_proj
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("mtp node without o_proj".to_owned()))?;
     let q = e.scratch.row("q", 0);
     let gsig = e.scratch.row("gsig", 0);
     let attn_out = e.scratch.row("attn_out", 0);
@@ -331,7 +395,7 @@ fn attend(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
         &e.plan.mtp_kv,
         &e.plan.mtp_bt,
         1,
-        &ids,
+        ids,
         len,
         MTP_KV_POS,
         &q,
@@ -467,7 +531,7 @@ fn exl3_swiglu(e: &Engine, act: &DeviceSlice, gu: &DeviceSlice) -> Result<()> {
     clippy::many_single_char_names,
     reason = "e/m/s/g/v are the engine, node, stream, head mixer and logits"
 )]
-fn head_one(e: &mut Engine) -> Result<u32> {
+fn head_one(e: &mut Engine) -> Result<DraftToken> {
     let m = &e.w.mtp;
     let res_a = e.scratch.all("m_res_a");
     let xn = e.scratch.row("m_xn", 0);
@@ -531,18 +595,68 @@ fn head_one(e: &mut Engine) -> Result<u32> {
     let argmax_val = e.scratch.row("argmax_val", 0);
     super::glue::argmax_rows(&logits_dv, &argmax_p, &argmax_val, dv, 1, &mut e.ring, s)?;
     // (no ring rewind here: a pending MoE fill copy may still be in flight;
-    // the copy_to_host sync below is the safe drain point)
-    let v = e.copy_to_host(&argmax_p, 4)?;
-    let bits = v[0].to_bits();
-    Ok(u32::from_le_bytes(bits.to_le_bytes()))
+    // the group's verdict sync below is the safe drain point)
+    issue_token_readback(e, &argmax_p)
+}
+
+/// A draft token still in flight: the 4-byte readback is armed and issued;
+/// [`DraftToken::take`] spins until it lands.
+struct DraftToken {
+    slot: PinnedBlock,
+}
+
+impl DraftToken {
+    /// Spin until the drafter's argmax reaches the host. A token id can
+    /// never be `u32::MAX`, so the sentinel proves the copy landed; after
+    /// 50 ms one full-stream drain guards against a wedged copy.
+    fn take(self, s: &CudaStream) -> u32 {
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the slot is a 256-byte aligned ring block; the 4-byte word is aligned"
+        )]
+        let p = self.slot.ptr().cast::<u32>();
+        let deadline = Instant::now() + Duration::from_millis(50);
+        loop {
+            // SAFETY: a live pinned 4-byte slot; device writes to pinned
+            // host memory are cache-coherent on x86.
+            let v = unsafe { p.read_volatile() };
+            if v != u32::MAX {
+                return u32::from_le(v);
+            }
+            if Instant::now() >= deadline {
+                let _ = s.synchronize();
+                // SAFETY: as above.
+                return u32::from_le(unsafe { p.read_volatile() });
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Arm a `chain_ring` slot and issue the argmax word's D2H into it. The
+/// slot is not reused before the group's verdict sync, so the caller may
+/// keep enqueueing work and collect the value with [`DraftToken::take`].
+fn issue_token_readback(e: &mut Engine, plane: &DeviceSlice) -> Result<DraftToken> {
+    let mut slot = e.chain_ring.alloc(4)?;
+    slot.as_mut_slice()[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+    sys::memcpy_async(
+        slot.ptr().cast(),
+        plane.as_const_ptr().cast(),
+        4,
+        sys::MEMCPY_D2H,
+        e.gpu.streams.compute.raw(),
+    )?;
+    Ok(DraftToken { slot })
 }
 
 /// One draft node: the entry, the attention half (its own ring append), the
-/// `MoE` half and the head; returns the proposed token.
+/// `MoE` half and the head; the proposal lands in the returned
+/// [`DraftToken`] (the next link's residual hand-off is enqueued first, so
+/// only the 4-byte argmax copy separates the nodes).
 ///
 /// # Errors
 /// Any kernel failure.
-pub fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<u32> {
+fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<DraftToken> {
     // ring bookkeeping: the node appends at `base + len`
     if e.sess.mtp_len == 0 {
         e.sess.mtp_base = pos;
@@ -553,23 +667,27 @@ pub fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<u32> {
         e.sess.mtp_base += 1;
     }
     let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
-    upload_emb(e, token)?;
+    upload_emb_async(e, token)?;
     entry(e)?;
     profile::mark("d_entry", &e.gpu.streams.compute)?;
     let inj = hc_mix_one(e, 0, &e.scratch.all("m_res_a"))?;
     attn_prefix(e, pos, slot)?;
     profile::mark("d_qkv", &e.gpu.streams.compute)?;
-    attend(e, &inj)?;
+    attend(e, &inj, true)?;
     profile::mark("d_attend", &e.gpu.streams.compute)?;
     // hc_post wrote the attention half in place, so the FFN half mixes the
     // same plane.
     let inj2 = hc_mix_one(e, 1, &e.scratch.all("m_res_a"))?;
     moe_half(e, &inj2)?;
     profile::mark("d_moe", &e.gpu.streams.compute)?;
-    let out = head_one(e)?;
+    let pending = head_one(e)?;
+    // The link's residual hand-off needs no token: enqueue the D2D while the
+    // argmax copy is in flight, then spin for the proposal.
+    let res_a = e.scratch.all("m_res_a");
+    set_res_in(e, &res_a)?;
     profile::mark("d_head", &e.gpu.streams.compute)?;
     e.sess.mtp_len += 1;
-    Ok(out)
+    Ok(pending)
 }
 
 /// `k` proposals ahead of `pos`, one node pass each. Link 0 conditions on
@@ -581,13 +699,9 @@ pub fn draft_chain(e: &mut Engine, token: u32, pos: usize, k: usize, out: &mut V
     out.clear();
     let mut tok = token;
     for j in 0..k {
-        let d = draft_next(e, tok, pos + j)?;
+        let pending = draft_next(e, tok, pos + j)?;
+        let d = pending.take(&e.gpu.streams.compute);
         out.push(d);
-        if j + 1 == k {
-            break;
-        }
-        let res_a = e.scratch.all("m_res_a");
-        set_res_in(e, &res_a)?;
         tok = d;
     }
     Ok(())
@@ -710,12 +824,30 @@ pub fn group(e: &mut Engine, t0: u32) -> Result<GroupOut> {
     let rows = rows_tokens.len();
     let mut marks = RowMarks::new(rows);
     step_forward_marked(e, &rows_tokens, pos, &mut marks)?;
-    // verdicts: the trunk's own argmax per row
-    let mut verdict: Vec<u32> = Vec::with_capacity(rows);
+    // verdicts: the trunk's own argmax per row, in one batched readback —
+    // this sync is the group's single full-stream drain, and it retires
+    // every chain_ring transfer staged by the draft chain before the rewind.
+    let vb = e.chain_ring.alloc(rows * 4)?;
     for r in 0..rows {
-        let v = e.copy_to_host(&e.scratch.row("argmax", r), 4)?;
-        verdict.push(u32::from_le_bytes(v[0].to_bits().to_le_bytes()));
+        // SAFETY: row `r`'s 4 bytes land inside the `rows * 4` block.
+        unsafe {
+            sys::memcpy_async(
+                vb.ptr().add(r * 4).cast(),
+                e.scratch.row("argmax", r).as_const_ptr().cast(),
+                4,
+                sys::MEMCPY_D2H,
+                e.gpu.streams.compute.raw(),
+            )?;
+        }
     }
+    e.gpu.streams.compute.synchronize()?;
+    let verdict: Vec<u32> = vb.as_slice()[..rows * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    e.chain_ring.reset();
     let mut hits = 0usize;
     while hits < kd && verdict[hits] == drafts[hits] {
         hits += 1;
