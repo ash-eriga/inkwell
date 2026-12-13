@@ -2448,8 +2448,12 @@ impl InklingEngine {
         // [0, live) of the row-0 view are contiguous at every position, and
         // the grid (8 CTAs) is shape-stable for graph capture. This is
         // origin/master's `attn_decode_gqa3_exact_dyn` path; the splitw
-        // chain below remains as the fallback.
-        if std::env::var_os("INKWELL_ATTN_SPLIT").is_some() {
+        // chain below remains as the fallback. With `use_dnk` the host
+        // length is the capacity the shared-memory block is sized from, so
+        // a capacity past `EXACT_MAX_NKV` (48 KiB block limit on sm_61)
+        // must take the splitw chain.
+        let nkv_arg = if use_dnk { cap } else { nkv_live };
+        if std::env::var_os("INKWELL_ATTN_SPLIT").is_some() || nkv_arg > ink::EXACT_MAX_NKV {
             ink::attn_decode_split(
                 &k_view,
                 &v_view,
@@ -2460,7 +2464,7 @@ impl InklingEngine {
                 &self.sc.attn_out,
                 24,
                 8,
-                if use_dnk { cap } else { nkv_live },
+                nkv_arg,
                 if use_dnk { Some(nkv_ref) } else { None },
                 if use_dnk && is_swa { Some(kvoff_ref) } else { None },
                 st,
@@ -2478,7 +2482,7 @@ impl InklingEngine {
                 &self.sc.zeros,
                 &self.sc.attn_out,
                 8,
-                if use_dnk { cap } else { nkv_live },
+                nkv_arg,
                 if use_dnk { Some(nkv_ref) } else { None },
                 st,
                 ATTN_SCALE,

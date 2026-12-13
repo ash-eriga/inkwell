@@ -612,7 +612,10 @@ pub fn attn_decode_exact(
     if n_kv == 0 || n_kv_head == 0 {
         return Err(invalid(ctx, "n_kv and n_kv_head must be positive"));
     }
-    if d_nkv.is_none() && n_kv > EXACT_MAX_NKV {
+    // The dynamic shared memory is sized from the *host* `n_kv` even when a
+    // device scalar supplies the live length, so the capacity itself must fit
+    // the block limit.
+    if n_kv > EXACT_MAX_NKV {
         return Err(invalid(
             ctx,
             "n_kv past the single-block shared-memory limit",
