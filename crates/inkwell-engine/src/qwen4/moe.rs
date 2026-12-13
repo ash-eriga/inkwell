@@ -16,6 +16,7 @@ use inkwell_cuda::sys;
 use inkwell_pager::Pager;
 use inkwell_st::{ModelDir, TensorEntry};
 
+use super::dp::Dp;
 use super::profile;
 use super::state::{nky_of, Scratch};
 use super::weights::{ExpertGeom, Weights};
@@ -176,6 +177,7 @@ pub fn experts_forward(
     compute: &CudaStream,
     ev: &CudaEvent,
     scratch: &Scratch,
+    dp: Option<&Dp>,
 ) -> Result<()> {
     let slots = &route.slots;
     let fills = &route.fills;
@@ -185,7 +187,7 @@ pub fn experts_forward(
     if fused {
         run_fused(
             w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev,
-            scratch,
+            scratch, dp,
         )?;
         profile::mark("moe_chain", compute)?;
         return Ok(());
@@ -244,7 +246,7 @@ pub fn experts_forward(
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream,
     // host copies in parallel).
     stage_fills(
-        w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d,
+        w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp,
     )?;
     // The bank writes land on the h2d stream; the event the compute stream
     // waits on orders them before the miss decodes below read the bank, and
@@ -325,6 +327,7 @@ fn run_fused(
     compute: &CudaStream,
     ev: &CudaEvent,
     scratch: &Scratch,
+    dp: Option<&Dp>,
 ) -> Result<()> {
     let ids_u32 = &route.ids;
     let slots = &route.slots;
@@ -353,7 +356,7 @@ fn run_fused(
     }
     // stage the misses on the h2d stream (parallel host copies)
     stage_fills(
-        w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d,
+        w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp,
     )?;
     // item descriptors: per group, compacted [slot | pairs | np] arrays at
     // group bases inside the descriptor planes; one pinned upload, three
@@ -363,15 +366,18 @@ fn run_fused(
     let ipairs = scratch.all("moe_ipairs");
     let inp = scratch.all("moe_inp");
     let mut group_spans: Vec<(usize, usize)> = Vec::new();
-    // one pinned upload, laid out per group as [slot | pairs | np]; the
-    // plane destinations follow the same order.
+    // one pinned upload, laid out per group as [slot | pairs | np | seg];
+    // the plane destinations follow the same order.
     let mut blob: Vec<u8> = Vec::new();
+    let mut items_so_far = 0usize;
     for (npg, group) in groups.iter().enumerate() {
         let np = npg + 1;
         if group.is_empty() {
             continue;
         }
         group_spans.push((group.len(), np));
+        let seg_base = items_so_far;
+        items_so_far += group.len();
         for &idx in group {
             #[expect(clippy::cast_possible_wrap, reason = "slots fit i32")]
             blob.extend_from_slice(&(items[idx].1 as i32).to_le_bytes());
@@ -390,8 +396,17 @@ fn run_fused(
             #[expect(clippy::cast_possible_wrap, reason = "np <= 4")]
             blob.extend_from_slice(&(np as i32).to_le_bytes());
         }
+        // the launch's [segment base, count] pair (the kernel maps its
+        // block index through it)
+        #[expect(clippy::cast_possible_truncation, reason = "item count <= 32")]
+        #[expect(clippy::cast_possible_wrap, reason = "item count <= 32")]
+        blob.extend_from_slice(&(seg_base as i32).to_le_bytes());
+        #[expect(clippy::cast_possible_truncation, reason = "group size <= 32")]
+        #[expect(clippy::cast_possible_wrap, reason = "group size <= 32")]
+        blob.extend_from_slice(&(group.len() as i32).to_le_bytes());
     }
-    // upload the blob through the pinned ring, then the three plane copies
+    // upload the blob through the pinned ring, then the four plane copies
+    let seg = scratch.all("moe_seg");
     if !blob.is_empty() {
         let mut block = ring.alloc(blob.len())?;
         block.as_mut_slice()[..blob.len()].copy_from_slice(&blob);
@@ -399,7 +414,7 @@ fn run_fused(
         let mut islot_at = 0usize;
         let mut pairs_at = 0usize;
         let mut inp_at = 0usize;
-        for (n_g, _np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
+        for (n_g, np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
             let n_i32 = n_g * 4;
             let pairs_i32 = n_g * 4 * 4; // 4 pair slots per item
             // SAFETY: the descriptor planes are live device buffers sized
@@ -430,6 +445,16 @@ fn run_fused(
                     h2d.raw(),
                 )?;
                 at += n_i32;
+                // the seg pair lands at its class slot: the kernels index
+                // `seg` by their template np
+                sys::memcpy_async(
+                    seg.range((np - 1) * 8, 8).as_ptr().cast(),
+                    block.ptr().add(at).cast(),
+                    8,
+                    sys::MEMCPY_H2D,
+                    h2d.raw(),
+                )?;
+                at += 8;
             }
             islot_at += n_i32;
             pairs_at += pairs_i32;
@@ -459,22 +484,18 @@ fn run_fused(
     let d_offs = [d.trel_off, d.suh_off, d.svh_off];
     // per row-count group: gate/up (both projections, decode amortized over
     // the group's rows), then one swiglu over every pair, then down.
-    let mut islot_at = 0usize;
-    let mut pairs_at = 0usize;
-    let mut inp_at = 0usize;
     let mut launched = false;
+    // the kernels index the descriptor planes absolutely (item = seg base +
+    // block) and read their class's seg pair from the full plane
     for (n_g, np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
-        let n_i32 = n_g * 4;
-        let pairs_i32 = n_g * 4 * 4; // 4 pair slots per item (kernel indexes item*4)
-        let slot_v = islot.range(islot_at * 4, n_i32);
-        let pairs_v = ipairs.range(pairs_at * 4, pairs_i32);
-        let np_v = inp.range(inp_at * 4, n_i32);
+        let _ = np;
         k::moe_gate_up(
             bank,
             slot_bytes,
-            &slot_v,
-            &pairs_v,
-            &np_v,
+            &islot,
+            &ipairs,
+            &inp,
+            &seg,
             np,
             x,
             &gu,
@@ -488,29 +509,19 @@ fn run_fused(
             gu_offs,
             compute,
         )?;
-        islot_at += n_g;
-        pairs_at += n_g * 4;
-        inp_at += n_g;
         launched = true;
     }
     if launched {
         exl3::swiglu_pair(&act, &gu, rows * n_use, g.n, compute)?;
     }
-    islot_at = 0;
-    pairs_at = 0;
-    inp_at = 0;
     for (n_g, np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
-        let n_i32 = n_g * 4;
-        let pairs_i32 = n_g * 4 * 4; // 4 pair slots per item (kernel indexes item*4)
-        let slot_v = islot.range(islot_at * 4, n_i32);
-        let pairs_v = ipairs.range(pairs_at * 4, pairs_i32);
-        let np_v = inp.range(inp_at * 4, n_i32);
         k::moe_down(
             bank,
             slot_bytes,
-            &slot_v,
-            &pairs_v,
-            &np_v,
+            &islot,
+            &ipairs,
+            &inp,
+            &seg,
             np,
             &act,
             dn,
@@ -523,9 +534,7 @@ fn run_fused(
             d_offs,
             compute,
         )?;
-        islot_at += n_g;
-        pairs_at += n_g * 4;
-        inp_at += n_g;
+
     }
     Ok(())
 }
@@ -600,7 +609,7 @@ fn d2h_i32(
 
 /// Copy one expert's nine pieces from the checkpoint mmaps into a pinned
 /// slot-sized block (pure host bandwidth; the piece layout is the slot's).
-fn fill_block(
+pub(crate) fn fill_block(
     md: &ModelDir,
     sources: &ExpertSources,
     geom: &ExpertGeom,
@@ -666,7 +675,7 @@ unsafe impl Send for SlotDst {}
     clippy::too_many_arguments,
     reason = "one batch's staging needs the full (weight, source, bank, geometry) bundle"
 )]
-fn stage_fills(
+pub(crate) fn stage_fills(
     w: &Weights,
     sources: &ExpertSources,
     bank: &DeviceSlice,
@@ -676,8 +685,29 @@ fn stage_fills(
     fills: &[(u32, u32, u32)],
     ring: &mut PinnedRing,
     h2d: &CudaStream,
+    dp: Option<&Dp>,
 ) -> Result<()> {
     if fills.is_empty() {
+        return Ok(());
+    }
+    // With the device pager's pinned pool resident, a miss is one DMA from
+    // the pool (pinned, slot-laid-out) into its bank slot: no staging
+    // threads, no page-cache dependence.
+    if let Some(d) = dp {
+        for &(_, fe, slot) in fills {
+            let src = d.pool_region(layer, fe)?;
+            // SAFETY: the bank is a live device buffer with room for every
+            // slot; the pool region outlives the copy (engine-owned).
+            unsafe {
+                sys::memcpy_async(
+                    bank.as_ptr().add(slot as usize * slot_bytes).cast(),
+                    src.as_const_ptr().cast(),
+                    slot_bytes,
+                    sys::MEMCPY_H2D,
+                    h2d.raw(),
+                )?;
+            }
+        }
         return Ok(());
     }
     let mut blocks: Vec<PinnedBlock> = Vec::with_capacity(fills.len());
@@ -792,6 +822,137 @@ fn stage_expert(
             slot_bytes,
             sys::MEMCPY_H2D,
             h2d.raw(),
+        )?;
+    }
+    Ok(())
+}
+
+/// The routed half of one `MoE` layer on the device pager: the route kernel
+/// dedupes the draws into items, resolves a bank slot per item (LFU over
+/// the layer's region) and marks pending slots; the fill kernel copies each
+/// miss's pinned pool blob into its slot in-stream; the fused launches then
+/// run straight off the device-built descriptor planes. No host sync, no
+/// host staging: the host only enqueues.
+///
+/// # Errors
+/// [`Error::Cuda`] on a launch failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the engine context (pager, bank, geometry, scratch) is one coherent bundle"
+)]
+pub fn experts_forward_dp(
+    dp: &Dp,
+    bank: &DeviceSlice,
+    layer: u32,
+    geom: &ExpertGeom,
+    ids: &DeviceSlice,
+    x: &DeviceSlice,
+    dn: &DeviceSlice,
+    rows: usize,
+    n_use: usize,
+    scratch: &Scratch,
+    compute: &CudaStream,
+) -> Result<()> {
+    let d = rows * n_use;
+    let islot = scratch.all("moe_islot");
+    let ipairs = scratch.all("moe_ipairs");
+    let inp = scratch.all("moe_inp");
+    let iexp = scratch.all("moe_iexp");
+    let imiss = scratch.all("moe_imiss");
+    let seg = scratch.all("moe_seg");
+    let per_layer = dp.per_layer();
+    let slot_base = layer as usize * per_layer;
+    let key_base = layer as usize * dp.n_expert();
+    k::dp_route(
+        ids,
+        &dp.tag_region(layer),
+        &dp.cnt(),
+        &dp.pctl(),
+        &islot,
+        &ipairs,
+        &inp,
+        &iexp,
+        &imiss,
+        &seg,
+        d,
+        n_use,
+        per_layer,
+        slot_base,
+        key_base,
+        compute,
+    )?;
+    k::dp_fill(
+        &dp.blob_tab(),
+        &iexp,
+        &imiss,
+        &inp,
+        &islot,
+        &dp.tags(),
+        &dp.pctl(),
+        bank,
+        dp.slot_bytes(),
+        key_base,
+        Dp::parts(),
+        d,
+        compute,
+    )?;
+    profile::mark("moe_fill", compute)?;
+    let gu = scratch.all("moe_gu");
+    let xh = scratch.all("moe_xh");
+    let act = scratch.all("moe_act");
+    let (g, u, dwn) = (&geom.gate, &geom.up, &geom.down);
+    let gu_offs = [
+        g.trel_off, g.suh_off, g.svh_off, u.trel_off, u.suh_off, u.svh_off,
+    ];
+    let d_offs = [dwn.trel_off, dwn.suh_off, dwn.svh_off];
+    // one launch per np class (the device scatter's segments); the grid
+    // covers the draw upper bound and the kernel's segment count gates the
+    // overshoot blocks. M=1 draws 8 distinct experts, so the np>1 classes
+    // are always empty there.
+    let np_max = if rows == 1 { 1 } else { 4 };
+    for np in 1..=np_max {
+        k::moe_gate_up(
+            bank,
+            dp.slot_bytes(),
+            &islot,
+            &ipairs,
+            &inp,
+            &seg,
+            np,
+            x,
+            &gu,
+            &xh,
+            d,
+            rows,
+            n_use,
+            g.k,
+            g.n,
+            g.rate,
+            gu_offs,
+            compute,
+        )?;
+    }
+    exl3::swiglu_pair(&act, &gu, d, g.n, compute)?;
+    profile::mark("moe_gu", compute)?;
+    for np in 1..=np_max {
+        k::moe_down(
+            bank,
+            dp.slot_bytes(),
+            &islot,
+            &ipairs,
+            &inp,
+            &seg,
+            np,
+            &act,
+            dn,
+            d,
+            rows,
+            n_use,
+            dwn.k,
+            dwn.n,
+            dwn.rate,
+            d_offs,
+            compute,
         )?;
     }
     Ok(())

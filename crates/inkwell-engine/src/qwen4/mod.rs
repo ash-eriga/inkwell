@@ -18,6 +18,8 @@ pub mod state;
 pub mod step;
 pub mod weights;
 
+mod dp;
+
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{mib, DeviceSlice, PinnedRing, VramArena};
 use inkwell_cuda::qwen4 as k;
@@ -69,6 +71,9 @@ pub struct Engine {
     pub pager: Pager,
     /// trunk experts' cached tensor entries
     pub sources: ExpertSources,
+    /// the trunk device pager (pinned expert pool + device tables);
+    /// `None` keeps the host pager everywhere
+    pub(crate) dp: Option<dp::Dp>,
     /// MTP drafter's pager
     pub mtp_pager: Pager,
     /// MTP node experts' cached tensor entries
@@ -218,8 +223,32 @@ impl Engine {
         plan.mtp_slot_bytes = mtp_geom.total;
         plan.mtp_bank = perm.alloc(mtp_pool)?;
         plan.mtp_kv = perm.alloc(MTP_KV_POS * MTP_CELL)?;
-        let pool = perm.free().min(1960 * 1024 * 1024);
+        // The trunk device pager: its device tables come out of `perm`
+        // first (the bank takes what remains), then the pinned expert pool
+        // is filled so every miss fills in-stream from pinned memory.
+        let bank_budget = perm.free().min(1960 * 1024 * 1024);
+        let (dp, bank_budget) = dp::Dp::build(
+            &mut perm,
+            w.config.n_layer as usize,
+            w.config.n_expert as usize,
+            w.pager_layout().slot_bytes(),
+            bank_budget,
+        )?;
+        if let Some(d) = &dp {
+            d.fill_pool(&w, &sources)?;
+            if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+                eprintln!("dpdbg: after fill_pool free {}", perm.free());
+            }
+            d.upload_tables()?;
+            if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+                eprintln!("dpdbg: after upload free {}, pool {}", perm.free(), bank_budget);
+            }
+        }
+        let pool = bank_budget;
         plan.slot_bytes = w.pager_layout().slot_bytes();
+        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+            eprintln!("dpdbg: pre-bank free {} need {}", perm.free(), pool);
+        }
         plan.bank = perm.alloc(pool)?;
         let pager = Pager::new(
             w.pager_layout(),
@@ -300,6 +329,7 @@ impl Engine {
             plan,
             pager,
             sources,
+            dp,
             mtp_pager,
             mtp_sources,
             sess: Sess::default(),
@@ -482,6 +512,7 @@ impl Engine {
             &mut self.plan,
             &mut self.pager,
             &self.sources,
+            self.dp.as_ref(),
             rows,
             pos0,
             &self.sess.tokens,
@@ -511,6 +542,7 @@ impl Engine {
             &mut self.plan,
             &mut self.pager,
             &self.sources,
+            self.dp.as_ref(),
             rows,
             pos0,
             &self.sess.tokens,

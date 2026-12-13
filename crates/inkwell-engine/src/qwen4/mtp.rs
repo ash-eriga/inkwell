@@ -440,6 +440,7 @@ fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
         s,
         &e.h2d_ev,
         &e.scratch,
+        None,
     )?;
     let y = e.scratch.row("y", 0);
     k::moe_combine(

@@ -195,6 +195,7 @@ fn le(v: &[i32]) -> Vec<u8> {
 
 /// The fused path for the same batch: `gate_up` -> `swiglu` -> `down`.
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines, reason = "one fused staging + launch sequence over the test's span list")]
 fn run_fused(
     c: &mut common::Ctx,
     bank: &[u8],
@@ -246,14 +247,23 @@ fn run_fused(
     let d_act = c.arena.alloc(n_pairs * FF * 4).expect("act");
     let d_dn = c.arena.alloc(n_pairs * K * 4).expect("dn");
     let d_xh = c.arena.alloc(items.len() * 2 * 4 * K * 4).expect("xh");
+    // the kernels index the planes absolutely through the seg pairs
+    let mut seg_h = vec![0u8; 32];
+    for (base_i, _base_p, _np_n, np, n_g) in &spans {
+        let at = (np - 1) * 8;
+        seg_h[at..at + 4].copy_from_slice(&(*base_i as i32).to_le_bytes());
+        seg_h[at + 4..at + 8].copy_from_slice(&(*n_g as i32).to_le_bytes());
+    }
+    let d_seg = c.upload_bytes(&seg_h);
     let s = &c.gpu.streams.compute;
-    for (base_i, base_p, np_n, np, n_g) in &spans {
+    for (_base_i, _base_p, _np_n, np, n_g) in &spans {
         q::moe_gate_up(
             &d_bank,
             total_slot_bytes(),
-            &d_islot.range(base_i * 4, n_g * 4),
-            &d_ipairs.range(base_p * 4, n_g * 4 * 4),
-            &d_inp.range(base_i * 4, np_n * 4),
+            &d_islot,
+            &d_ipairs,
+            &d_inp,
+            &d_seg,
             *np,
             &d_x,
             &d_gu,
@@ -272,13 +282,14 @@ fn run_fused(
     exl3::swiglu_pair(&d_act, &d_gu, n_pairs, FF, s).expect("swiglu");
     let gu_host = c.download_f32(d_gu, n_pairs * 2 * FF, s);
     let act_host = c.download_f32(d_act, n_pairs * FF, s);
-    for (base_i, base_p, np_n, np, n_g) in &spans {
+    for (_base_i, _base_p, _np_n, np, n_g) in &spans {
         q::moe_down(
             &d_bank,
             total_slot_bytes(),
-            &d_islot.range(base_i * 4, n_g * 4),
-            &d_ipairs.range(base_p * 4, n_g * 4 * 4),
-            &d_inp.range(base_i * 4, np_n * 4),
+            &d_islot,
+            &d_ipairs,
+            &d_inp,
+            &d_seg,
             *np,
             &d_act,
             &d_dn,
@@ -389,6 +400,7 @@ fn moe_fused_gold_oracle_gate() {
         let islot = c.upload_bytes(&le(&[0]));
         let pairs = c.upload_bytes(&le(&[0, 1]));
         let inp = c.upload_bytes(&le(&[2]));
+        let seg = c.upload_bytes(&le(&[0i32, 0i32, 0i32, 1i32, 0i32, 0i32, 0i32, 0i32]));
         let d_gu = c.arena.alloc(2 * 2 * FF * 4).expect("gu");
         let d_xh = c.arena.alloc(2 * 4 * K * 4).expect("xh");
         let s = &c.gpu.streams.compute;
@@ -398,6 +410,7 @@ fn moe_fused_gold_oracle_gate() {
             &islot,
             &pairs,
             &inp,
+            &seg,
             2,
             &d_x,
             &d_gu,

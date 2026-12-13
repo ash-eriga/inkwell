@@ -14,6 +14,7 @@
 use inkwell_core::Result;
 use inkwell_cuda::arena::VramArena;
 use inkwell_cuda::qwen4 as k;
+use inkwell_pager::Pager;
 
 use super::mtp;
 use super::state::Scratch;
@@ -88,6 +89,17 @@ fn run_tiled(
     rows: usize,
     pos0: usize,
 ) -> Result<Vec<f32>> {
+    // The trunk slots are device-pager-managed between prefills (its tags
+    // and the host pager's slot map have drifted apart): reset the host
+    // pager so this pass re-fills what it routes, and drop the device tags
+    // afterwards so the next decode re-fills too.
+    if e.dp.is_some() {
+        e.pager = Pager::new(
+            e.w.pager_layout(),
+            e.w.config.n_layer as usize,
+            e.plan.bank.len(),
+        );
+    }
     let mut pf_arena = VramArena::with_capacity(e.gpu.device, PF_SCRATCH_CAP)?;
     let pf_scratch = Scratch::new(&mut pf_arena, rows)?;
     let mut i = 0usize;
@@ -109,6 +121,7 @@ fn run_tiled(
                 &mut e.plan,
                 &mut e.pager,
                 &e.sources,
+                e.dp.as_ref(),
                 b,
                 pos0 + i,
                 &e.sess.tokens,
@@ -132,6 +145,9 @@ fn run_tiled(
     let last = pf_scratch.row("res", last_at);
     let res0 = e.scratch.row("res", 0);
     k::conv_copy(&res0, &last, 8192, &e.gpu.streams.compute)?;
+    if let Some(d) = &e.dp {
+        d.invalidate(&e.gpu.streams.compute)?;
+    }
     finish_head(e, tokens)
 }
 

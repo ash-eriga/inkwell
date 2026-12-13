@@ -22,6 +22,7 @@ use inkwell_pager::Pager;
 use super::glue;
 use super::moe::{self, ExpertSources};
 use super::ple;
+use super::dp::Dp;
 use super::profile;
 use super::state::{nky_of, SSM_D_INNER as SDI, Scratch};
 use super::weights::{u32n, Exl3W, F16W, F32W, Weights};
@@ -136,6 +137,7 @@ pub fn run_layers(
     plan: &mut super::Plan,
     pager: &mut Pager,
     sources: &ExpertSources,
+    dp: Option<&Dp>,
     rows: usize,
     pos0: usize,
     committed: &[u32],
@@ -216,17 +218,23 @@ pub fn run_layers(
             ffn_route(ctx, l, rows)
         })?;
         profile::mark("hc_post", ctx.compute)?;
-        // ---- the router's draws to the host (pager resolve) ----
+        // ---- the router's draws: device pager on the decode path (no host
+        // sync), else the host pager resolve ----
         let ids = ctx.scratch.all("moe_ids");
-        let route = moe::route_ids(
-            pager,
-            il,
-            &ids,
-            rows,
-            k::N_EXPERT_USE,
-            ctx.ring,
-            ctx.compute,
-        )?;
+        let dp_on = dp.is_some() && rows <= super::MAX_ROWS;
+        let route = if dp_on {
+            None
+        } else {
+            Some(moe::route_ids(
+                pager,
+                il,
+                &ids,
+                rows,
+                k::N_EXPERT_USE,
+                ctx.ring,
+                ctx.compute,
+            )?)
+        };
         // ---- segment 3: the shared expert ----
         run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || {
             ffn_shared(ctx, l, rows)
@@ -235,23 +243,40 @@ pub fn run_layers(
         // ---- the miss fills + the fused routed-expert launches ----
         let dn = ctx.scratch.all("moe_dn");
         let bank = plan.bank;
-        moe::experts_forward(
-            &route,
-            sources,
-            ctx.w,
-            &bank,
-            il,
-            &ctx.w.expert_geom[il as usize],
-            &ctx.scratch.all("mixed"),
-            &dn,
-            rows,
-            k::N_EXPERT_USE,
-            ctx.ring,
-            ctx.h2d,
-            ctx.compute,
-            ctx.h2d_ev,
-            ctx.scratch,
-        )?;
+        if let (Some(d), true) = (dp, dp_on) {
+            moe::experts_forward_dp(
+                d,
+                &bank,
+                il,
+                &ctx.w.expert_geom[il as usize],
+                &ids,
+                &ctx.scratch.all("mixed"),
+                &dn,
+                rows,
+                k::N_EXPERT_USE,
+                ctx.scratch,
+                ctx.compute,
+            )?;
+        } else if let Some(route) = &route {
+            moe::experts_forward(
+                route,
+                sources,
+                ctx.w,
+                &bank,
+                il,
+                &ctx.w.expert_geom[il as usize],
+                &ctx.scratch.all("mixed"),
+                &dn,
+                rows,
+                k::N_EXPERT_USE,
+                ctx.ring,
+                ctx.h2d,
+                ctx.compute,
+                ctx.h2d_ev,
+                ctx.scratch,
+                dp,
+            )?;
+        }
         // ---- segment 4: combine + block epilogue ----
         let wts = ctx.scratch.all("moe_w");
         run_seg(&mut plan.graphs, (il, 4, rows), ctx.compute, segs_on, || {
@@ -277,6 +302,14 @@ pub fn run_layers(
             )
         })?;
         profile::mark("ffn", ctx.compute)?;
+    }
+    // The host pager path may have evicted or refilled bank slots the
+    // device pager believed it owned: drop every tag so the next dp visit
+    // re-fills from the pool instead of trusting stale slot contents.
+    if let Some(d) = dp {
+        if rows > super::MAX_ROWS {
+            d.invalidate(ctx.compute)?;
+        }
     }
     if with_head {
         head(ctx, rows)?;

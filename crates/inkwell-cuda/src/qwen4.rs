@@ -476,6 +476,7 @@ unsafe extern "C" {
         item_slot: *const i32,
         item_pairs: *const i32,
         item_np: *const i32,
+        seg: *const i32,
         np: i32,
         x: *const f32,
         gu: *mut f32,
@@ -501,6 +502,7 @@ unsafe extern "C" {
         item_slot: *const i32,
         item_pairs: *const i32,
         item_np: *const i32,
+        seg: *const i32,
         np: i32,
         act: *const f32,
         dn: *mut f32,
@@ -514,6 +516,39 @@ unsafe extern "C" {
         off_t: i64,
         off_suh: i64,
         off_svh: i64,
+        stream: cudaStream_t,
+    );
+    fn inkwell_q4_dp_route(
+        ids: *const i32,
+        tag: *const i32,
+        cnt: *const i32,
+        pctl: *const i32,
+        islot: *const i32,
+        ipairs: *const i32,
+        inp: *const i32,
+        iexp: *const i32,
+        imiss: *const i32,
+        seg: *const i32,
+        d: i32,
+        n_use: i32,
+        nslots: i32,
+        slot_base: i32,
+        key_base: i32,
+        stream: cudaStream_t,
+    );
+    fn inkwell_q4_dp_fill(
+        blob_tab: *const u64,
+        iexp: *const i32,
+        imiss: *const i32,
+        inp: *const i32,
+        islot: *const i32,
+        tag: *const i32,
+        pctl: *const i32,
+        bank: *const c_void,
+        slot_bytes: i64,
+        key_base: i32,
+        parts: i32,
+        d: i32,
         stream: cudaStream_t,
     );
 
@@ -1848,6 +1883,7 @@ pub fn moe_gate_up(
     item_slot: &DeviceSlice,
     item_pairs: &DeviceSlice,
     item_np: &DeviceSlice,
+    seg: &DeviceSlice,
     np: usize,
     x: &DeviceSlice,
     gu: &DeviceSlice,
@@ -1883,6 +1919,7 @@ pub fn moe_gate_up(
             item_slot.as_const_ptr().cast(),
             item_pairs.as_const_ptr().cast(),
             item_np.as_const_ptr().cast(),
+            seg.as_const_ptr().cast(),
             i32::try_from(np).map_err(|_| Error::Invalid(format!("{ctx}: np {np}")))?,
             x.as_f32(),
             gu.as_f32(),
@@ -1919,6 +1956,7 @@ pub fn moe_down(
     item_slot: &DeviceSlice,
     item_pairs: &DeviceSlice,
     item_np: &DeviceSlice,
+    seg: &DeviceSlice,
     np: usize,
     act: &DeviceSlice,
     dn: &DeviceSlice,
@@ -1953,6 +1991,7 @@ pub fn moe_down(
             item_slot.as_const_ptr().cast(),
             item_pairs.as_const_ptr().cast(),
             item_np.as_const_ptr().cast(),
+            seg.as_const_ptr().cast(),
             i32::try_from(np).map_err(|_| Error::Invalid(format!("{ctx}: np {np}")))?,
             act.as_f32(),
             dn.as_f32(),
@@ -1966,6 +2005,113 @@ pub fn moe_down(
             o(offs[0])?,
             o(offs[1])?,
             o(offs[2])?,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Device-pager route for one layer visit: resolves a bank slot per deduped
+/// item (LFU over the layer's region), dedupes the batch's draws into the
+/// class-segmented item descriptor planes the fused kernels read, and marks
+/// pending slots for [`dp_fill`]. All on the compute stream, in visit order.
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn dp_route(
+    ids: &DeviceSlice,
+    tag: &DeviceSlice,
+    cnt: &DeviceSlice,
+    pctl: &DeviceSlice,
+    islot: &DeviceSlice,
+    ipairs: &DeviceSlice,
+    inp: &DeviceSlice,
+    iexp: &DeviceSlice,
+    imiss: &DeviceSlice,
+    seg: &DeviceSlice,
+    d: usize,
+    n_use: usize,
+    nslots: usize,
+    slot_base: usize,
+    key_base: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "q4_dp_route";
+    let i = |v: usize, name: &str| -> Result<i32> {
+        i32::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: {name} {v}")))
+    };
+    // SAFETY: the ids plane holds `d` live draws and every pager/scratch
+    // plane is a live device buffer sized for the pass (the launcher checks
+    // `d <= rows * n_use <= 32`).
+    unsafe {
+        inkwell_q4_dp_route(
+            ids.as_const_ptr().cast(),
+            tag.as_const_ptr().cast(),
+            cnt.as_const_ptr().cast(),
+            pctl.as_const_ptr().cast(),
+            islot.as_ptr().cast(),
+            ipairs.as_ptr().cast(),
+            inp.as_ptr().cast(),
+            iexp.as_ptr().cast(),
+            imiss.as_ptr().cast(),
+            seg.as_ptr().cast(),
+            i(d, "d")?,
+            i(n_use, "n_use")?,
+            i(nslots, "nslots")?,
+            i(slot_base, "slot_base")?,
+            i(key_base, "key_base")?,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// In-stream fill of the route's pending slots: copies each missed expert's
+/// pinned host blob into its bank slot (narrow 4-byte loads, near-peak `PCIe`)
+/// and publishes the slot's tag on the last part. Stream-ordered before the
+/// fused launches that read the slot.
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn dp_fill(
+    blob_tab: &DeviceSlice,
+    iexp: &DeviceSlice,
+    imiss: &DeviceSlice,
+    inp: &DeviceSlice,
+    islot: &DeviceSlice,
+    tag: &DeviceSlice,
+    pctl: &DeviceSlice,
+    bank: &DeviceSlice,
+    slot_bytes: usize,
+    key_base: usize,
+    parts: usize,
+    d: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "q4_dp_fill";
+    let i = |v: usize, name: &str| -> Result<i32> {
+        i32::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: {name} {v}")))
+    };
+    // SAFETY: the tables are live device buffers (route wrote them on the
+    // same stream), the bank holds every slot, and the blob table's host
+    // pointers are pinned pool regions of `slot_bytes` bytes.
+    unsafe {
+        inkwell_q4_dp_fill(
+            blob_tab.as_const_ptr().cast(),
+            iexp.as_const_ptr().cast(),
+            imiss.as_const_ptr().cast(),
+            inp.as_const_ptr().cast(),
+            islot.as_const_ptr().cast(),
+            tag.as_const_ptr().cast(),
+            pctl.as_const_ptr().cast(),
+            bank.as_const_ptr().cast(),
+            i64::try_from(slot_bytes)
+                .map_err(|_| Error::Invalid(format!("{ctx}: slot_bytes {slot_bytes}")))?,
+            i(key_base, "key_base")?,
+            i(parts, "parts")?,
+            i(d, "d")?,
             stream.raw(),
         );
     }

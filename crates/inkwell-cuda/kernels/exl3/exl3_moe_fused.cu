@@ -149,7 +149,8 @@ template <int NP>
 __global__ void __launch_bounds__(256) q4_moe_gate_up_kernel(
     const uint8_t* __restrict__ bank, long long slot_bytes,
     const int* __restrict__ item_slot, const int* __restrict__ item_pairs,
-    const int* __restrict__ item_np, const float* __restrict__ x,
+    const int* __restrict__ item_np, const int* __restrict__ seg,
+    const float* __restrict__ x,
     float* __restrict__ gu, float* __restrict__ xh_buf, int rows, int n_use,
     int k, int n, int ka, int halfk, long long off_gt, long long off_gs,
     long long off_gv, long long off_ut, long long off_us, long long off_uv) {
@@ -158,10 +159,15 @@ __global__ void __launch_bounds__(256) q4_moe_gate_up_kernel(
     __shared__ float sm2[2][128];
     __shared__ float tstage[NP][512];
 
-    const int item = blockIdx.x;
+    // device-pager launch: this class's items occupy [base, base+count); the
+    // grid covers the draw upper bound, so blocks past the count exit before
+    // touching the trellis
+    const int item = seg[2 * (NP - 1)] + static_cast<int>(blockIdx.x);
+    if (static_cast<int>(blockIdx.x) >= seg[2 * (NP - 1) + 1]) return;
     const int proj = blockIdx.y;
     const int tid = static_cast<int>(threadIdx.x);
     const int np = item_np[item];
+    if (np == 0) return;
     const int* pairs = item_pairs + item * 4;
     const long long off_t = proj ? off_ut : off_gt;
     const long long off_s = proj ? off_us : off_gs;
@@ -237,7 +243,8 @@ template <int NP>
 __global__ void __launch_bounds__(256) q4_moe_down_kernel(
     const uint8_t* __restrict__ bank, long long slot_bytes,
     const int* __restrict__ item_slot, const int* __restrict__ item_pairs,
-    const int* __restrict__ item_np, const float* __restrict__ act,
+    const int* __restrict__ item_np, const int* __restrict__ seg,
+    const float* __restrict__ act,
     float* __restrict__ dn, int rows, int n_use, int k, int n, int ka,
     int halfk, long long off_t, long long off_suh, long long off_svh) {
     extern __shared__ __align__(16) float xs[];  // NP planes of k floats
@@ -245,10 +252,12 @@ __global__ void __launch_bounds__(256) q4_moe_down_kernel(
     __shared__ float sm2[2][128];
     __shared__ float tstage[NP][128];
 
-    const int item = blockIdx.x;
+    const int item = seg[2 * (NP - 1)] + static_cast<int>(blockIdx.x);
+    if (static_cast<int>(blockIdx.x) >= seg[2 * (NP - 1) + 1]) return;
     const int chunk = blockIdx.y;
     const int tid = static_cast<int>(threadIdx.x);
     const int np = item_np[item];
+    if (np == 0) return;
     const int* pairs = item_pairs + item * 4;
     const uint8_t* slot_base =
         bank + static_cast<long long>(item_slot[item]) * slot_bytes;
@@ -318,26 +327,27 @@ namespace {
 template <int NP>
 void launch_gu(const void* bank, long long slot_bytes,
                const int* item_slot, const int* item_pairs, const int* item_np,
-               const float* x, float* gu, float* xh, int n_items, int rows,
+               const int* seg, const float* x, float* gu, float* xh,
+               int n_items, int rows,
                int n_use, int k, int n, int ka, int halfk, long long ogt,
                long long ogs, long long ogv, long long out, long long ous,
                long long ouv, cudaStream_t st) {
     const dim3 grid(static_cast<unsigned>(n_items), 2);
     q4_moe_gate_up_kernel<NP><<<grid, 256, static_cast<size_t>(NP) * k * 4, st>>>(
-        (const uint8_t*)bank, slot_bytes, item_slot, item_pairs, item_np, x,
+        (const uint8_t*)bank, slot_bytes, item_slot, item_pairs, item_np, seg, x,
         gu, xh, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous, ouv);
 }
 
 template <int NP>
 void launch_dn(const void* bank, long long slot_bytes,
                const int* item_slot, const int* item_pairs, const int* item_np,
-               const float* act, float* dn, int n_items, int rows, int n_use,
+               const int* seg, const float* act, float* dn, int n_items, int rows, int n_use,
                int k, int n, int ka, int halfk, long long ot, long long os,
                long long ov, cudaStream_t st) {
     const dim3 grid(static_cast<unsigned>(n_items),
                     static_cast<unsigned>(n >> 7));
     q4_moe_down_kernel<NP><<<grid, 256, static_cast<size_t>(NP) * k * 4, st>>>(
-        (const uint8_t*)bank, slot_bytes, item_slot, item_pairs, item_np, act,
+        (const uint8_t*)bank, slot_bytes, item_slot, item_pairs, item_np, seg, act,
         dn, rows, n_use, k, n, ka, halfk, ot, os, ov);
 }
 
@@ -346,7 +356,8 @@ void launch_dn(const void* bank, long long slot_bytes,
 extern "C" void inkwell_q4_moe_gate_up(const void* bank, long long slot_bytes,
                                        const int* item_slot,
                                        const int* item_pairs, const int* item_np,
-                                       int np, const float* x, float* gu,
+                                       const int* seg, int np, const float* x,
+                                       float* gu,
                                        float* xh, int n_items, int rows,
                                        int n_use, int k, int n, int ka,
                                        int halfk, long long ogt, long long ogs,
@@ -355,19 +366,19 @@ extern "C" void inkwell_q4_moe_gate_up(const void* bank, long long slot_bytes,
                                        void* stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     switch (np) {
-        case 1: launch_gu<1>(bank, slot_bytes, item_slot, item_pairs, item_np, x, gu, xh,
+        case 1: launch_gu<1>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh,
                              n_items, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous,
                              ouv, st);
             break;
-        case 2: launch_gu<2>(bank, slot_bytes, item_slot, item_pairs, item_np, x, gu, xh,
+        case 2: launch_gu<2>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh,
                              n_items, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous,
                              ouv, st);
             break;
-        case 3: launch_gu<3>(bank, slot_bytes, item_slot, item_pairs, item_np, x, gu, xh,
+        case 3: launch_gu<3>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh,
                              n_items, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous,
                              ouv, st);
             break;
-        default: launch_gu<4>(bank, slot_bytes, item_slot, item_pairs, item_np, x, gu, xh,
+        default: launch_gu<4>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh,
                               n_items, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous,
                               ouv, st);
             break;
@@ -376,23 +387,24 @@ extern "C" void inkwell_q4_moe_gate_up(const void* bank, long long slot_bytes,
 
 extern "C" void inkwell_q4_moe_down(const void* bank, long long slot_bytes,
                                     const int* item_slot, const int* item_pairs,
-                                    const int* item_np, int np, const float* act,
+                                    const int* item_np, const int* seg, int np,
+                                    const float* act,
                                     float* dn, int n_items, int rows, int n_use,
                                     int k, int n, int ka, int halfk,
                                     long long ot, long long os, long long ov,
                                     void* stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     switch (np) {
-        case 1: launch_dn<1>(bank, slot_bytes, item_slot, item_pairs, item_np, act, dn,
+        case 1: launch_dn<1>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act, dn,
                              n_items, rows, n_use, k, n, ka, halfk, ot, os, ov, st);
             break;
-        case 2: launch_dn<2>(bank, slot_bytes, item_slot, item_pairs, item_np, act, dn,
+        case 2: launch_dn<2>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act, dn,
                              n_items, rows, n_use, k, n, ka, halfk, ot, os, ov, st);
             break;
-        case 3: launch_dn<3>(bank, slot_bytes, item_slot, item_pairs, item_np, act, dn,
+        case 3: launch_dn<3>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act, dn,
                              n_items, rows, n_use, k, n, ka, halfk, ot, os, ov, st);
             break;
-        default: launch_dn<4>(bank, slot_bytes, item_slot, item_pairs, item_np, act, dn,
+        default: launch_dn<4>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act, dn,
                               n_items, rows, n_use, k, n, ka, halfk, ot, os, ov, st);
             break;
     }
