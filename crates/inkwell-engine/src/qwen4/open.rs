@@ -225,6 +225,7 @@ impl Engine {
             mtp_embed_cache: vec![None; 2048],
             samp_scratch: SamplerScratch::new(64),
             drafts,
+            min_draft_prob: runtime.qwen4().mtp_policy.min_draft_prob,
             reclaim_mtp,
             prefill_rows,
             force_reject: inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.force_reject),

@@ -1,4 +1,5 @@
 use std::{collections::HashMap, time::{Duration, Instant}};
+pub(crate) mod fill;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sample { Immediate, Throttled }

@@ -49,6 +49,14 @@ impl Inputs {
         self.0.contains_key(OsStr::new(key))
     }
 
+    fn probability(&self, key: &str) -> Result<f64> {
+        self.0.get(OsStr::new(key)).map_or(Ok(0.0), |raw| {
+            raw.to_str().and_then(|s| s.parse::<f64>().ok())
+                .filter(|value| (0.0..=1.0).contains(value))
+                .ok_or_else(|| invalid_setting(&self.0, key, "a finite probability in 0..=1"))
+        })
+    }
+
     fn bounded(&self, key: &str, range: std::ops::RangeInclusive<usize>) -> Result<Option<usize>> {
         self.0.get(OsStr::new(key)).map(|raw| {
             raw.to_str().and_then(|s| s.parse::<usize>().ok()).filter(|value| range.contains(value))

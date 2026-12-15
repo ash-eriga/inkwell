@@ -91,8 +91,11 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                 })?;
                 e.chain_ring.reset();
                 tok = q.sample(s.rng);
+                let stop = e.min_draft_prob > 0.0 && q.prob(tok) < e.min_draft_prob;
                 proposals.push(q);
                 drafts.push(tok);
+                // Keep the triggering token in verification; only its successors are optional.
+                if stop { break; }
                 if let Some(recent) = &mut recent { recent.push(tok); }
             }
         } else {
@@ -101,6 +104,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     }
     let mut rows_tokens = vec![t0];
     rows_tokens.extend_from_slice(&drafts);
+    let actual_kd = drafts.len();
     let rows = rows_tokens.len();
     let mut marks = RowMarks::new(rows);
     let head_mode = if sampling.is_some() { crate::qwen4::step::HeadMode::Logits }
@@ -133,18 +137,18 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             .collect();
         e.chain_ring.reset();
         let mut hits = 0usize;
-        while hits < kd && verdict[hits] == drafts[hits] {
+        while hits < actual_kd && verdict[hits] == drafts[hits] {
             hits += 1;
         }
         let accepted = if e.force_reject { 0 } else { hits };
         (hits, accepted, verdict[accepted])
     };
     profile::count("groups", 1);
-    profile::count("drafts_proposed", kd as u64);
+    profile::count("drafts_proposed", actual_kd as u64);
     profile::count("tokens_emitted", (a + 1) as u64);
     for (j, name) in ALPHA.iter().enumerate().take(kd) {
         // alpha_j = P(the trunk reproduces draft j); the denominator is
-        // `groups` (the chain always proposes all kd drafts), so the dump's
+        // `groups` (including groups that stop before draft j), so the dump's
         // alpha_j = hits_j / groups.
         profile::count(name, 0);
         if j < hits {
@@ -156,10 +160,10 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     }
     fold(e, a)?;
     e.sess.tokens.extend_from_slice(&rows_tokens[..=a]);
-    if kd > 0 {
+    if actual_kd > 0 {
         // Link zero already used the trunk residual. Later links write
         // distinct cells, so rewind around it rather than rebuilding it.
-        for j in skip_victims..victims {
+        for j in skip_victims..victim_count(original.2, actual_kd) {
             let slot = (original.1 + j) % MTP_KV_POS;
             k::conv_copy(&e.plan.mtp_kv.range(slot * cell, cell), &backup.range(j * cell, cell),
                 cell / 4, &e.gpu.streams.compute)?;
@@ -263,38 +267,43 @@ fn retained_anchor_matches_replay() {
     for head in 0..CAP {
         for len in 0..=CAP {
             for kd in 1..=4 {
-                for accepted in 0..=kd {
-                    let original = (POS - len, head, len);
-                    let mut cells = [0; CAP];
-                    for j in 0..len {
-                        cells[(head + j) % CAP] = j + 1;
-                    }
-                    let before = cells;
-                    let mut index = (head + len) % CAP;
-                    for j in 0..kd {
-                        cells[index] = if j == 0 { 100 } else { 200 + j };
-                        index = (index + 1) % CAP;
-                    }
-                    let ((mut base, mut first, mut live), skip) = after_anchor(original, POS, CAP);
-                    for j in skip..(len + kd).saturating_sub(CAP) {
-                        let slot = (head + j) % CAP;
-                        cells[slot] = before[slot];
-                    }
-                    for j in 0..accepted {
-                        if live == CAP {
-                            first = (first + 1) % CAP;
-                            base += 1;
-                            live -= 1;
+                for actual_kd in 1..=kd {
+                    for accepted in 0..=actual_kd {
+                        let original = (POS - len, head, len);
+                        let mut cells = [0; CAP];
+                        for j in 0..len {
+                            cells[(head + j) % CAP] = j + 1;
                         }
-                        cells[(first + live) % CAP] = 101 + j;
-                        live += 1;
+                        let mut backup = [0; 4];
+                        let ((mut base, mut first, mut live), skip) = after_anchor(original, POS, CAP);
+                        for (j, entry) in backup.iter_mut().enumerate().take((len + kd).saturating_sub(CAP)).skip(skip) {
+                            *entry = cells[(head + j) % CAP];
+                        }
+                        let mut index = (head + len) % CAP;
+                        for j in 0..actual_kd {
+                            cells[index] = if j == 0 { 100 } else { 200 + j };
+                            index = (index + 1) % CAP;
+                        }
+                        for (j, entry) in backup.iter().enumerate().take((len + actual_kd).saturating_sub(CAP)).skip(skip) {
+                            let slot = (head + j) % CAP;
+                            cells[slot] = *entry;
+                        }
+                        for j in 0..accepted {
+                            if live == CAP {
+                                first = (first + 1) % CAP;
+                                base += 1;
+                                live -= 1;
+                            }
+                            cells[(first + live) % CAP] = 101 + j;
+                            live += 1;
+                        }
+                        let mut expected: VecDeque<_> = (1..=len).collect();
+                        expected.extend(100..=100 + accepted);
+                        while expected.len() > CAP { expected.pop_front(); }
+                        assert_eq!(base + live, POS + accepted + 1);
+                        assert_eq!(live, expected.len());
+                        assert!((0..live).map(|j| cells[(first + j) % CAP]).eq(expected));
                     }
-                    let mut expected: VecDeque<_> = (1..=len).collect();
-                    expected.extend(100..=100 + accepted);
-                    while expected.len() > CAP { expected.pop_front(); }
-                    assert_eq!(base + live, POS + accepted + 1);
-                    assert_eq!(live, expected.len());
-                    assert!((0..live).map(|j| cells[(first + j) % CAP]).eq(expected));
                 }
             }
         }

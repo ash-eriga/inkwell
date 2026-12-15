@@ -126,6 +126,7 @@ pub struct Engine {
     pub samp_scratch: SamplerScratch,
     /// speculative drafts per group (1..=3)
     pub drafts: usize,
+    min_draft_prob: f64,
     reclaim_mtp: bool,
     prefill_rows: usize,
     /// force every draft to be rejected (the exactness gate)

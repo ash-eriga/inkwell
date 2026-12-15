@@ -33,6 +33,48 @@ impl SampleDist {
     }
 }
 
+#[test]
+fn confidence_gate_preserves_two_token_joint() {
+    let p = SampleDist(vec![(0, 0.375), (1, 0.625)]);
+    let q = SampleDist(vec![(0, 0.75), (1, 0.25)]);
+    let verify = |token, rng: &mut Rng| p.verify(&q, token, rng).err().unwrap_or(token);
+    let expected = [0.140_625, 0.234_375, 0.234_375, 0.390_625];
+    let mut observed = [[0.0; 4]; 2];
+    for (arm, tau) in [0.0, 0.5].into_iter().enumerate() {
+        for x in 0..2 {
+            for y in 0..2 {
+                let accepted = p.prob(x).min(q.prob(x));
+                let rejected_into_x = (p.prob(x) - q.prob(x)).max(0.0);
+                let continuation_mass = if q.prob(x) < tau { p.prob(y) } else {
+                    p.prob(y).min(q.prob(y)) + (p.prob(y) - q.prob(y)).max(0.0)
+                };
+                let joint = accepted * continuation_mass + rejected_into_x * p.prob(y);
+                assert!((joint - expected[(2*x+y) as usize]).abs() < f64::EPSILON);
+            }
+        }
+        let mut rng = Rng::new(137);
+        let mut stops = 0;
+        for _ in 0..200_000 {
+            let draft = q.sample(&mut rng);
+            let stop = q.prob(draft) < tau;
+            stops += u32::from(stop);
+            let second = (!stop).then(|| q.sample(&mut rng));
+            let (x, y) = match p.verify(&q, draft, &mut rng) {
+                Ok(()) => (draft, second.unwrap_or(2)),
+                Err(token) => (token, 2),
+            };
+            let y = if y == 2 { p.sample(&mut rng) } else { verify(y, &mut rng) };
+            observed[arm][(2*x+y) as usize] += 1.0 / 200_000.0;
+        }
+        if arm == 0 { assert_eq!(stops, 0); } else { assert!((48_000..52_000).contains(&stops)); }
+        for (actual, expected) in observed[arm].into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 0.004);
+        }
+    }
+    let tvd = observed[0].into_iter().zip(observed[1]).map(|(a,b)| (a-b).abs()).sum::<f64>() / 2.0;
+    assert!(tvd < 0.007);
+}
+
 pub(super) fn draw_mass(weights: impl Iterator<Item = (u32, f64)>, sum: f64, rng: &mut Rng) -> u32 {
     let mut threshold = f64::from(rng.uniform()) * sum;
     let mut last = 0;

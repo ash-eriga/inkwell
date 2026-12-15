@@ -7,6 +7,22 @@ pub struct Qwen4MtpPolicy {
     pub reclaim_mtp: bool,
     /// Enabled when `INKWELL_FORCE_REJECT` is set.
     pub force_reject: bool,
+    /// Stop sampled drafting after a proposal below this probability; zero disables it.
+    pub min_draft_prob: f64,
+}
+
+#[test]
+fn draft_probability_bounds() {
+    use super::RuntimeConfig;
+    let key = "INKWELL_Q4_MTP_MIN_PROB";
+    assert!(RuntimeConfig::from_pairs([] as [(&str, &str); 0]).unwrap().qwen4().mtp_policy.min_draft_prob.abs() < f64::EPSILON);
+    for raw in ["0", "0.5", "1"] {
+        let value = RuntimeConfig::from_pairs([(key, raw)]).unwrap().qwen4().mtp_policy.min_draft_prob;
+        assert!((value - raw.parse::<f64>().unwrap()).abs() < f64::EPSILON);
+    }
+    for raw in ["NaN", "inf", "-inf", "-0.1", "1.1", "", "bad"] {
+        assert!(RuntimeConfig::from_pairs([(key, raw)]).is_err());
+    }
 }
 
 /// Residency switches.
@@ -31,6 +47,8 @@ pub struct Qwen4TelemetryPolicy {
 #[expect(clippy::struct_excessive_bools, reason = "Independent kernel opt-ins combine without creating mutually exclusive states")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Qwen4MoePolicy {
+    /// Maximum CPU threads for resident expert fills.
+    pub fill_threads: usize,
     /// Minimum rows for the panel path, if enabled.
     pub panel_min: Option<usize>,
     /// Enable narrow DP4A groups.
@@ -76,6 +94,7 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
     let narrow_max = count("INKWELL_Q4_MOE_NARROW_MAX")?.unwrap_or(15).clamp(narrow_min, 63);
     Ok(Qwen4ConfigPolicy {
                 moe_policy: Qwen4MoePolicy {
+                    fill_threads: bounded("INKWELL_Q4_FILL_THREADS", 1..=4, 1)?,
                     panel_min: count("INKWELL_Q4_MOE_PANEL_MIN")?.filter(|&value| value >= 16),
                     narrow_dp4a: input.switch("INKWELL_Q4_MOE_NARROW_DP4A")?,
                     narrow_range: (narrow_min, narrow_max),
@@ -98,6 +117,7 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                 mtp_policy: Qwen4MtpPolicy {
                     reclaim_mtp: present("INKWELL_Q4_RECLAIM_MTP"),
                     force_reject: present("INKWELL_FORCE_REJECT"),
+                    min_draft_prob: input.probability("INKWELL_Q4_MTP_MIN_PROB")?,
                 },
                 mtp_drafts: bounded("INKWELL_MTP_DRAFTS", 0..=4, 4)?,
                 prefill_rows: bounded("INKWELL_Q4_PF_ROWS", 1..=256, 64)?,

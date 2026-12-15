@@ -4,6 +4,8 @@ use super::{TensorEntry, Weights, Result, fill_block, ModelDir, Error};
 #[derive(Debug)]
 pub struct ExpertSources {
     pub(super) smart: Option<std::sync::Mutex<crate::smart_mem::SmartMemory>>,
+    pub(super) fill_threads: usize,
+    pub(super) fill_pool: Option<std::sync::Mutex<crate::smart_mem::fill::CopyPool>>,
     pub(in crate::qwen4) ssd_expert_reads: std::sync::atomic::AtomicU64,
     pub(super) preload_enabled: bool,
     pub(super) preloaded: Vec<Box<[u8]>>,
@@ -86,6 +88,8 @@ mod host_ram_tests {
     fn partial_prefix_returns_exact_bytes_or_misses() {
         let sources = ExpertSources {
             smart: None,
+            fill_threads: 1,
+            fill_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: true,
             preloaded: vec![Box::new([1, 2]), Box::new([3, 4]), Box::new([5, 6])],
             hot: None,
@@ -145,6 +149,12 @@ impl ExpertSources {
                         cache.admit((l, e), &image);
                         for piece in self.get(l, e) { w.dir.advise_dontneed_range(piece); }
                     }
+                }
+                self.fill_threads = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.fill_threads;
+                if self.fill_threads > 1 {
+                    self.fill_pool = crate::smart_mem::fill::CopyPool::new(self.fill_threads)
+                        .ok().map(std::sync::Mutex::new);
+                    if self.fill_pool.is_none() { self.fill_threads = 1; }
                 }
                 self.smart = Some(std::sync::Mutex::new(cache));
             }
@@ -236,6 +246,8 @@ impl ExpertSources {
         }
         Ok(Self {
             smart: None,
+            fill_threads: 1,
+            fill_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: false,
             preloaded: Vec::new(),
             hot: None,
@@ -256,6 +268,8 @@ impl ExpertSources {
         }
         Ok(Self {
             smart: None,
+            fill_threads: 1,
+            fill_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: false,
             preloaded: Vec::new(),
             hot: None,
