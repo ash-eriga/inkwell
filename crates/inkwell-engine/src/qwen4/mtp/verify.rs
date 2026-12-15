@@ -212,8 +212,8 @@ fn readback_matches_owned_distributions_and_verdicts() {
         let mut staging = vec![0_u8; 1 + row.len() * 4];
         assert_eq!(staging.as_ptr().align_offset(4), 0);
         let bytes = &mut staging[offset..offset + row.len() * 4];
-        for (dst, &value) in bytes.chunks_exact_mut(4).zip(&row) {
-            dst.copy_from_slice(&value.to_le_bytes());
+        for (dst, &value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&row) {
+            *dst = value.to_le_bytes();
         }
         let mut rng = Rng::new(2781);
         let mut oracle_rng = Rng::new(2781);
