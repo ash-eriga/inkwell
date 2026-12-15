@@ -101,3 +101,7 @@
   - Byte-exact greedy CLI parity (`4e71c6da...` M4 & M0).
   - `Desk32` (`<= 5,100 MiB`, `0` SSD reads): **`16.9 -> 18.8 tok/s` median (`18.2/18.8/18.9`, `+1.9 tok/s` / `+11.2%`, prefill `41.9 tok/s`, `4,942 MiB` VRAM)!**
   - `D32` (`--profile dedicated`, `0` SSD reads): **new peak `24.8 tok/s`** (`15.2/23.8/24.8`, pass 0 jittered by external load, `5,678 MiB` VRAM).
+
+- `2026-12-15T04:15-03:00` — **`TASK-19` Step 10 (`H12` NP=5 native fused MoE) DISCARDED (honest regression on `Desk32`, confirmed `40 B` stack/`LDL` cost):**
+  - Greedy parity `4e71c6da...` exact on M4 & M0, **but** regressed `Desk32` by `-1.1 tok/s` (`18.8 -> 17.7 tok/s`, `17.2/17.7/18.0`, `0` SSD reads, `+15 MiB` VRAM `4,957 MiB`) and `D32` (`24.2/24.6/24.8`, `0` SSD reads, `5,678 MiB`) did not beat Stage 1 (`24.8`). Reverted cleanly.
+  - Note: Stage 2 (`H17 + H19`) hit a new `D32` peak of **`25.5 tok/s`** even with `618` SSD reads, while `Desk32` was `18.2`; bisecting `H17` alone next on the clean `6.9 GiB` RAM / `806 MiB` VRAM window, followed by `H20 + H22` zero-rebuild env sweeps (`FILL_THREADS`, `HC_NORM_F32`, `MTP_DRAFTS`, `MTP_MIN_PROB`).
