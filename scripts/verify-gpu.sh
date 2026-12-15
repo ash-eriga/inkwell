@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# A synchronous first sample makes missing telemetry a hard failure.
+vram_sample() {
+    nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits |
+        awk 'NF != 1 || $1 !~ /^[0-9]+$/ {bad=1} {v=$1} END {if(NR!=1 || bad) exit 1; print v}'
+}
+start_monitor() {
+    local initial
+    initial=$(vram_sample) || return 1
+    printf '%s\n' "$initial" > "$1"
+    (
+        while :; do
+            vram_sample || { echo error; exit 1; }
+            sleep .05
+        done
+    ) >> "$1" &
+    monitor=$!
+}
+stop_monitor() {
+    kill "$monitor" 2>/dev/null || :
+    wait "$monitor" 2>/dev/null || :
+    monitor=
+    vram_sample >> "$1" || return 1
+    sampled_peak=$(awk '/^[0-9]+$/ {if($1>max) max=$1; next} {bad=1} END {if(bad || !max || NR<3) exit 1; print max}' "$1")
+}
+[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+export LC_ALL=C
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
+model=/home/ash/models/qwen4-35b-a3b-exl3-v2-12gb
+bin=
+op=
+skip=0
+out=
+jobs=1
+target=()
+while (($#)); do
+    case $1 in
+        --skip-cli-parity) skip=1; shift; continue ;;
+        --model|--inkwell-bin|--op|--out|--target-dir|--jobs)
+            [[ $# -ge 2 && -n $2 && $2 != --* ]] || { echo "Missing value for $1" >&2; exit 2; }
+            case $1 in
+                --model) model=$2 ;;
+                --inkwell-bin) bin=$2 ;;
+                --op) op=$2 ;;
+                --out) out=$2 ;;
+                --target-dir) target=(--target-dir "$(realpath -m -- "$2")") ;;
+                --jobs) jobs=$2 ;;
+            esac ;;
+        *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+    shift 2
+done
+[[ $jobs =~ ^[1-9][0-9]*$ && ( $skip == 0 || -n $op ) ]] ||
+    { echo "Use positive --jobs; --skip-cli-parity requires --op" >&2; exit 2; }
+[[ -z $op || $op =~ ^[a-zA-Z0-9_:]+$ ]] || { echo "Invalid --op filter" >&2; exit 2; }
+model=$(realpath -m -- "$model")
+if [[ -z $bin ]]; then
+    bin=$HOME/.local/bin/inkwell
+    [[ -x $bin ]] || bin=$root/target/release/inkwell
+fi
+bin=$(realpath -m -- "$bin")
+out=${out:+$(realpath -m -- "$out")}
+cd "$root"
+head=$(git rev-parse HEAD)
+out=${out:-/tmp/inkwell-gpu-receipt-${head:0:12}.json}
+work=$(mktemp -d)
+monitor=
+cleanup() {
+    if [[ -n $monitor ]]; then kill "$monitor" 2>/dev/null || :; wait "$monitor" 2>/dev/null || :; fi
+    rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+git status --porcelain > "$work/git-status"
+dirty=false
+[[ ! -s $work/git-status ]] || dirty=true
+wall=0
+parity=not_run
+peak=
+finish() {
+    local rc=$1 reason=$2
+    if [[ $rc != 0 ]]; then printf 'GPU verification failed: %s\n' "$reason" >&2; fi
+    if ! python3 scripts/parse_receipt.py gpu "$work" --out "$out" --commit "$head" --dirty "$dirty" \
+        --op "$op" --wall "$wall" --parity "$parity" --peak "$peak" --reason "$reason"; then
+        ((rc != 0)) || rc=1
+    fi
+    exit "$rc"
+}
+if ! command -v nvcc >/dev/null; then
+    for d in "${INKWELL_CUDA_HOME:-}" "${CUDA_HOME:-}" /opt/cuda /usr/local/cuda; do
+        if [[ -n $d && -x $d/bin/nvcc ]]; then
+            PATH="$d/bin:$PATH"
+            break
+        fi
+    done
+fi
+for tool in nvcc nvidia-smi cargo; do
+    command -v "$tool" >/dev/null || finish 3 "missing $tool"
+done
+[[ -d $model && -r $model/config.json ]] || finish 4 "checkpoint missing or unreadable: $model"
+[[ -f $bin && -x $bin ]] || finish 5 "binary missing or not executable: $bin"
+cp /proc/meminfo "$work/mem"
+nvcc --version > "$work/nvcc" || finish 3 "nvcc --version failed"
+nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits > "$work/gpu-raw" ||
+    finish 3 "nvidia-smi GPU query failed"
+awk -F, 'NF<3 || $(NF-1)!~/^ *[0-9]+ *$/ || $NF!~/^ *[0-9]+ *$/ {bad=1} END {exit (bad || NR!=1)}' \
+    "$work/gpu-raw" || finish 3 "expected exactly one GPU with numeric VRAM telemetry"
+mv "$work/gpu-raw" "$work/gpu"
+test_args=(-- --test-threads=1)
+[[ -z $op ]] || test_args+=("$op")
+TIMEFORMAT=%3R
+rc=0
+{ time cargo test --locked --release "-j$jobs" -p inkwell-cuda "${target[@]}" "${test_args[@]}" >"$work/cuda" 2>&1; } 2>"$work/time" || rc=$?
+wall=$(<"$work/time")
+cat "$work/cuda"
+((rc == 0)) || finish 6 "native CUDA tests failed"
+if ((skip)); then
+    parity=skipped
+else
+    parity=failed
+    echo "Greedy CLI parity only, not a speed benchmark."
+    start_monitor "$work/peak" || finish 3 "VRAM sampling unavailable"
+    for m in 4 0; do
+        if ! INKWELL_MTP_DRAFTS=$m "$bin" run --model "$model" --temperature 0 --ctx 4096 \
+            --max-tokens 24 "The capital of France is" >"$work/out-$m" 2>"$work/err-$m"; then
+            cat "$work/err-$m" >&2
+            finish 7 "CLI parity arm M=$m failed"
+        fi
+    done
+    stop_monitor "$work/peak" || finish 3 "incomplete VRAM samples"
+    peak=$sampled_peak
+    if grep -Eq '^[[:space:]]*q4c:' "$work"/{out,err}-{4,0}; then
+        finish 7 "unexpected q4c diagnostics"
+    fi
+    [[ -s $work/out-4 ]] && cmp -s "$work/out-4" "$work/out-0" || finish 7 "parity stdout differs or is empty"
+    ((peak <= 5200)) || finish 7 "peak sampled VRAM exceeds 5200 MiB"
+    sha256sum "$work/out-4" | awk '{print $1}' > "$work/hash"
+    parity=passed
+fi
+[[ $(git rev-parse HEAD) == "$head" ]] &&
+    git status --porcelain | cmp -s "$work/git-status" - || finish 8 "Git identity changed during verification"
+finish 0 ok
