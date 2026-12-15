@@ -32,11 +32,13 @@ model=/home/ash/models/qwen4-35b-a3b-exl3-v2-12gb
 bin=
 op=
 skip=0
+external=0
 out=
 jobs=1
 target=()
 while (($#)); do
     case $1 in
+        --allow-external-binary) external=1; shift; continue ;;
         --skip-cli-parity) skip=1; shift; continue ;;
         --model|--inkwell-bin|--op|--out|--target-dir|--jobs)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || { echo "Missing value for $1" >&2; exit 2; }
@@ -97,11 +99,23 @@ if ! command -v nvcc >/dev/null; then
         fi
     done
 fi
+printf '%s\n' "$bin" > "$work/binary-path"
+[[ -f $bin && -x $bin ]] || finish 5 "binary missing or not executable: $bin"
+binary_version=$("$bin" --version) || finish 5 "CLI binary version unavailable"
+printf '%s\n' "$binary_version" > "$work/binary-version"
+binary_digest=$(sha256sum < "$bin") || finish 5 "CLI binary digest unavailable"
+printf '%s\n' "${binary_digest%% *}" > "$work/binary-sha256"
+if ((external)); then
+    echo external > "$work/binary-provenance"
+else
+    [[ $binary_version =~ ^inkwell\ [^[:space:]]+\ \(${head:0:12}(-dirty)?\)$ ]] ||
+        finish 5 "CLI binary commit does not match checkout HEAD"
+    echo head_matched > "$work/binary-provenance"
+fi
 for tool in nvcc nvidia-smi cargo; do
     command -v "$tool" >/dev/null || finish 3 "missing $tool"
 done
 [[ -d $model && -r $model/config.json ]] || finish 4 "checkpoint missing or unreadable: $model"
-[[ -f $bin && -x $bin ]] || finish 5 "binary missing or not executable: $bin"
 cp /proc/meminfo "$work/mem"
 nvcc --version > "$work/nvcc" || finish 3 "nvcc --version failed"
 nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits > "$work/gpu-raw" ||

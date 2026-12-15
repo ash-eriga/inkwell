@@ -30,8 +30,8 @@ def bench(source):
             source, re.M,
         )
     ]
-    pf, low, mid, high, measured = unique(
-        rf"^prefill {NUM} tok/s \| decode min {NUM} / median {NUM} / max {NUM} tok/s over (\d+) passes$", source
+    pf, low, mid, high, measured, ssd_reads = unique(
+        rf"^prefill {NUM} tok/s \| decode min {NUM} / median {NUM} / max {NUM} tok/s over (\d+) passes \| ssd_reads=(\d+)$", source
     )
     if not passes or int(count) != int(measured) or [p["index"] for p in passes] != list(range(int(count))):
         raise ValueError("incomplete measured pass sequence")
@@ -48,7 +48,7 @@ def bench(source):
                   min_p=float(minimum), seed=int(seed), mtp=int(mtp), graphs=graphs, kv=kv,
                   ram_resident=int(resident), ram_total=int(total), host_ram_mode=mode,
                   passes=passes, decode_min=float(low), decode_median=float(mid),
-                  decode_max=float(high), prefill=float(pf))
+                  decode_max=float(high), prefill=float(pf), ssd_reads=int(ssd_reads))
     if not all(math.isfinite(v) for v in [result["temp"], result["top_p"], result["min_p"], *rates,
                                         *(p["prefill_tps"] for p in passes), float(pf)]):
         raise ValueError("non-finite benchmark value")
@@ -107,7 +107,7 @@ def gate(r, cap):
         return "REJECT (VRAM_CAP)"
     if r["temp"] <= 0 or r["kv"] == "unknown":
         return "REJECT (NON_STANDARD_BENCH)"
-    if r["ram_mode"] == "all-in-ram" and r["ram_resident"] != r["ram_total"]:
+    if r["ram_mode"] == "all-in-ram" and (r["ram_total"] <= 0 or r["ram_resident"] != r["ram_total"] or r.get("ssd_reads") != 0):
         return "REJECT (RAM_RESIDENCY)"
     if any(not math.isfinite(r[k]) or r[k] <= 0 for k in ("decode_median", "prefill")):
         return "REJECT (INVALID_RATES)"
@@ -171,7 +171,11 @@ def gpu_receipt(a):
                   nvcc=read("nvcc").strip(), mem_available_kib=int(memory[1]) if memory else None,
                   cuda_tests=dict(**counts, wall_s=float(a.wall), filter=a.op or None),
                   cli_parity=a.parity, parity_stdout_sha256=read("hash").strip() or None,
-                  peak_vram_mib=int(a.peak) if a.peak else None, status=status, reason=a.reason)
+                  peak_vram_mib=int(a.peak) if a.peak else None, status=status, reason=a.reason,
+                  binary_path=read("binary-path").strip() or None,
+                  binary_sha256=read("binary-sha256").strip() or None,
+                  binary_version=read("binary-version").strip() or None,
+                  binary_provenance=read("binary-provenance").strip() or None)
     if status == "fail" and a.reason == "ok":
         result["reason"] = "missing GPU metadata or no passing native CUDA tests"
     write(a.out, result)
@@ -229,7 +233,7 @@ def hill_receipt(a):
             result.update(error=str(exc), status="fail", verdict="REJECT (BASELINE_WRITE)")
     write(a.out, result)
     verdict_table(result)
-    return 0 if result["status"] == "pass" else 1
+    return 0 if result["status"] == "pass" else 10
 
 
 def main():

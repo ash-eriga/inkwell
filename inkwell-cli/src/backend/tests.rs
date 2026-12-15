@@ -3,7 +3,7 @@ use inkwell_core::ModelKind;
 use super::types::{EngineError, GenParams, GenChunk, GenStats};
 use super::mock::MockBackend;
 use super::{Backend, boundary::stream_boundary};
-use super::budget::completion_budget;
+use super::completion_budget;
 
 #[cfg(test)]
 #[test]

@@ -19,7 +19,7 @@ source = """bench qwen4: 128 prompt tokens, 1 warmup + 2 passes of <= 128 tokens
   warmup 0: 999.0 tok/s decode | 999.0 tok/s prefill
   pass 0: 128 tok out | 40.0 tok/s decode | 220.0 tok/s prefill | length
   pass 1: 128 tok out | 41.0 tok/s decode | 230.0 tok/s prefill | length
-prefill 225.0 tok/s | decode min 40.0 / median 41.0 / max 41.0 tok/s over 2 passes
+prefill 225.0 tok/s | decode min 40.0 / median 41.0 / max 41.0 tok/s over 2 passes | ssd_reads=0
 """
 parsed = bench(source)
 assert parsed["prefill"] == 225 and parsed["decode_median"] == 41 and parsed["temp"] == 0.7
@@ -56,6 +56,8 @@ for changes, verdict in [
     ({"mtp": 0}, "REJECT (CONTRACT_MISMATCH: mtp)"),
     ({"ram_mode": "desktop-offload"}, "REJECT (CONTRACT_MISMATCH: ram_mode)"),
     ({"ram_resident": 255}, "REJECT (RAM_RESIDENCY)"),
+    ({"ram_resident": 0, "ram_total": 0}, "REJECT (RAM_RESIDENCY)"),
+    ({"ssd_reads": 1}, "REJECT (RAM_RESIDENCY)"),
     ({"verification": {"status": "fail"}}, "REJECT (PARITY_FAIL)"),
     ({"verification": {"status": "pass", "cli_parity": "skipped"}}, "REJECT (PARITY_FAIL)"),
 ]:
@@ -63,14 +65,24 @@ for changes, verdict in [
     print("PASS " + verdict)
 PY
 mkdir -p "$work/repo/scripts" "$work/bin" "$work/model"
-cp "$scripts"/{verify-gpu.sh,parse_receipt.py} "$work/repo/scripts/"
+cp "$scripts"/{verify-gpu.sh,hillclimb.sh,parse_receipt.py} "$work/repo/scripts/"
 git -C "$work/repo" init -q
 # Construct a fixture HEAD without relying on a local Git identity.
 tree=$(git -C "$work/repo" mktree </dev/null)
 head=$(printf 'tree %s\nauthor Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\nFixture\n' "$tree" |
     git -C "$work/repo" hash-object -t commit -w --stdin)
 git -C "$work/repo" update-ref HEAD "$head"
-for tool in bash git realpath mktemp python3 rm awk cp mv cat dirname; do
+rc=0
+bash "$work/repo/scripts/hillclimb.sh" --record-baseline "$work/baseline.json" \
+    --out "$work/hill.json" --model "$work/model" >"$work/hill.log" 2>&1 || rc=$?
+[[ $rc == 10 && ! -e $work/baseline.json ]]
+grep -Fxq 'REJECT (BASELINE_REQUIRES_CLEAN_RAM_RUN)' "$work/hill.log"
+python3 - "$work/hill.json" <<'PY'
+import json, sys
+assert json.load(open(sys.argv[1]))["verdict"] == "REJECT (BASELINE_REQUIRES_CLEAN_RAM_RUN)"
+PY
+echo "PASS hillclimb writes and prints rejection before returning 10"
+for tool in bash git realpath mktemp python3 rm awk cp mv cat dirname grep sha256sum; do
     ln -s "$(command -v "$tool")" "$work/bin/$tool"
 done
 verify="$work/repo/scripts/verify-gpu.sh"
@@ -88,6 +100,11 @@ assert r["cli_parity"] == "not_run" and r["cuda_tests"]["passed"] == 0
 print(f"PASS HEAD-bound failure receipt: {sys.argv[3]}")
 PY
 }
+run_fail 5 "binary missing"
+printf '#!/bin/bash\necho "inkwell 0.0.0 (000000000000)"\n' > "$work/missing"
+chmod +x "$work/missing"
+run_fail 5 "CLI binary commit does not match checkout HEAD"
+printf '#!/bin/bash\necho "inkwell 0.0.0 (%s)"\n' "${head:0:12}" > "$work/missing"
 run_fail 3 "missing nvcc"
 for tool in nvcc nvidia-smi cargo; do
     printf '#!/bin/bash\nexit 0\n' > "$work/bin/$tool"
@@ -95,9 +112,6 @@ for tool in nvcc nvidia-smi cargo; do
 done
 run_fail 4 "checkpoint missing"
 touch "$work/model/config.json"
-run_fail 5 "binary missing"
-printf '#!/bin/bash\nexit 0\n' > "$work/missing"
-chmod +x "$work/missing"
 run_fail 3 "expected exactly one GPU"
 printf '#!/bin/bash\nprintf "GTX 1060, 6144, 6000\\n"\n' > "$work/bin/nvidia-smi"
 printf '#!/bin/bash\nprintf "test result: ok. 3 passed; 0 failed; 1 ignored; 9 filtered out; finished in 0.02s\\n"\n' > "$work/bin/cargo"
@@ -108,12 +122,13 @@ python3 - "$work/gpu.json" "$head" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
 assert r["commit"] == sys.argv[2] and r["status"] == "pass"
+assert r["binary_provenance"] == "head_matched" and len(r["binary_sha256"]) == 64
 assert r["cli_parity"] == "skipped" and r["peak_vram_mib"] is None
 assert r["cuda_tests"]["passed"] == 3 and r["cuda_tests"]["ignored"] == 1
 print("PASS targeted receipt records parity skipped, never passed")
 PY
 
-for tool in sleep grep sha256sum; do
+for tool in sleep; do
     ln -s "$(command -v "$tool")" "$work/bin/$tool"
 done
 cat > "$work/bin/nvidia-smi" <<'SH'
@@ -123,8 +138,10 @@ case "$1" in
     *) echo "GTX 1060, 6144, 6000" ;;
 esac
 SH
+export FIXTURE_SHA=${head:0:12}
 cat > "$work/missing" <<'SH'
 #!/bin/bash
+if [[ $1 == --version ]]; then echo "inkwell 0.0.0 ($FIXTURE_SHA)"; exit 0; fi
 [[ $1 == run && $* == *"--temperature 0"* ]] || exit 2
 sleep 0.2
 echo Paris
@@ -151,3 +168,32 @@ assert r["status"] == "fail" and r["cli_parity"] == "failed"
 assert "stdout differs" in r["reason"]
 print("PASS divergent greedy stdout rejects")
 PY
+
+# Keep all generated evidence outside the fixture checkout.
+mkdir -p "$work/target/release"
+cp "$work/missing" "$work/target/release/inkwell"
+printf '#!/bin/bash\nexit 0\n' > "$work/repo/scripts/check-baseline-isa.sh"
+printf 'pass\n' > "$work/repo/scripts/check_no_fast_math.py"
+cat > "$work/repo/scripts/official-bench.sh" <<'SH'
+sleep .2
+cat <<'BENCH'
+bench qwen4: 128 prompt tokens, 1 warmup + 1 passes of <= 128 tokens | temp=0.7 top_k=40 top_p=0.95 min_p=0.05 seed=Some(42) | mtp=4 graphs=on kv=nvfp4_ram ram=256/256 (all)
+  warmup 0: 999.0 tok/s decode | 999.0 tok/s prefill
+  pass 0: 128 tok out | 40.0 tok/s decode | 220.0 tok/s prefill | length
+prefill 220.0 tok/s | decode min 40.0 / median 40.0 / max 40.0 tok/s over 1 passes | ssd_reads=0
+BENCH
+SH
+chmod +x "$work/repo/scripts/verify-gpu.sh"
+printf '/scripts/\n' >> "$work/repo/.git/info/exclude"
+ln -s "$(command -v tail)" "$work/bin/tail"
+PATH="$work/bin" bash "$work/repo/scripts/hillclimb.sh" --record-baseline "$work/baseline.json" \
+    --out "$work/hill.json" --model "$work/model" --target-dir "$work/target" --passes 1 >"$work/hill.log" 2>&1 ||
+    { cat "$work/hill.log"; exit 1; }
+grep -Fxq 'ACCEPT (BASELINE)' "$work/hill.log"
+python3 - "$work/hill.json" "$work/baseline.json" <<'PY'
+import json, sys
+result, baseline = (json.load(open(path)) for path in sys.argv[1:])
+assert result["verdict"] == "ACCEPT (BASELINE)" and result["status"] == "pass"
+assert baseline["kind"] == "frozen-baseline" and baseline["ssd_reads"] == 0
+PY
+echo "PASS hillclimb records and prints acceptance before returning 0"

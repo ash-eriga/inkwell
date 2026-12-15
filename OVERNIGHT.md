@@ -33,3 +33,9 @@
   - `[profile.hillclimb]` (`lto = false, codegen-units = 16`): 1-kernel `.cu` edit `33.766s`, cache-hit restore `33.131s` (`0.635s` CUDA delta!).
   - `bash scripts/verify-gpu.sh`: **rc=0** (`72/72` native CUDA tests, byte-exact greedy CLI parity, peak VRAM `4,948 MiB`, `status=pass`).
   - `v0.2.0-dev15` installed atomically (`previous -> v0.1.5` intact).
+- `2026-12-14T23:57-03:00` — **Wave 4+5 (`TASK-18` Final Splits + Empty Allowlist + All 6 Adversarial Audit Fixes) verified & committed:**
+  - `scripts/check-module-budget.py`: **PASS** with **empty allowlist** (`max 460` LOC across all production `.rs`).
+  - `sh scripts/verify-cpu.sh`: **rc=0** (`33.094s` on Desktop — 134 tests, 25 hillclimb/provenance/exit-0/10 fixtures, both ISA checks).
+  - Native strict all-crates CUDA Clippy (Rust 1.99): **0 warnings** (`27.321s`).
+  - Standalone `inkwell-cuda/build.rs` strict Clippy + SDK cache fixtures: **2/2 rc=0** (`0.554s`).
+  - Ash added **`TASK-19`**: hillclimb real default-temperature (`temp=1.0, top_k=20, top_p=0.95`) all-in-RAM decode speed toward the earlier synthetic/greedy benchmark (`~31–32 tok/s`).

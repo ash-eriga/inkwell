@@ -1,20 +1,15 @@
 //! Model configs for the two EXL3 checkpoints V0.2 serves. Both are plain
 //! data: the loader fills them from the checkpoint's metadata, and everything
 //! downstream reads fields instead of re-parsing files.
-
 use crate::error::ConfigError;
-
 /// Passes the loop region may repeat. `n_loop` multiplies the layer count, so
 /// an unbounded value makes [`InklingConfig::n_visits`] saturate and the
 /// schedule reserve hundreds of gigabytes.
 const MAX_LOOP_PASSES: u32 = 64;
-
 /// Layer visits per token the scheduler accepts.
 const MAX_VISITS: u32 = 1024;
-
 /// Longest shortconv tap cache a checkpoint may declare.
 const MAX_SCONV_L_CACHE: u32 = 64;
-
 /// Which checkpoint family a run serves; picks the block kinds and KV plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelKind {
@@ -23,7 +18,6 @@ pub enum ModelKind {
     /// Qwen4-35B-A3B EXL3 (deltanet/QSA/HC blocks, 256-expert `MoE`, MTP head).
     Qwen4_35BA3B,
 }
-
 /// Static config of an Inkling-2-Mini EXL3 checkpoint.
 #[derive(Debug, Clone)]
 pub struct InklingConfig {
@@ -86,7 +80,6 @@ pub struct InklingConfig {
     /// rms norm epsilon (1e-6)
     pub rms_eps: f32,
 }
-
 impl InklingConfig {
     /// Config of the Inkling-2-Mini EXL3 checkpoint. Every EXL3 repack of this
     /// model fixes the same hyper-parameters, so the config is a constant and
@@ -125,7 +118,6 @@ impl InklingConfig {
             rms_eps: 1e-6,
         }
     }
-
     /// Check that every field is inside the range the scheduler and kernels
     /// rely on.
     ///
@@ -134,8 +126,6 @@ impl InklingConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         for (name, v) in [
             ("n_layer", self.n_layer),
-            // `n_loop == 0` silently empties the loop region in `visits`, so
-            // the model would run with the middle layers dropped.
             ("n_loop", self.n_loop),
             ("n_head", self.n_head),
             ("n_head_kv", self.n_head_kv),
@@ -147,7 +137,6 @@ impl InklingConfig {
             ("n_rel", self.n_rel),
             ("loop_gate_rank", self.loop_gate_rank),
             ("attn_res_block_size", self.attn_res_block_size),
-            // Kernels divide by these or use them as a window/vocab/log bound.
             ("swa", self.swa),
             ("rel_extent", self.rel_extent),
             ("vocab", self.vocab),
@@ -160,8 +149,6 @@ impl InklingConfig {
                 return Err(ConfigError::Invalid(format!("{name} must be > 0")));
             }
         }
-        // `n_loop` repeats the loop region: unbounded it saturates `n_visits`
-        // and sizes a multi-hundred-GB visit vector downstream.
         if self.n_loop > MAX_LOOP_PASSES {
             return Err(ConfigError::Invalid(format!(
                 "n_loop {} exceeds {MAX_LOOP_PASSES} passes",
@@ -174,8 +161,6 @@ impl InklingConfig {
                 self.sconv_l_cache
             )));
         }
-        // A NaN/inf scale or clip would propagate into every kernel that
-        // multiplies by it.
         for (name, v) in [
             ("qk_clip", self.qk_clip),
             ("rel_clip", self.rel_clip),
@@ -238,7 +223,6 @@ impl InklingConfig {
         }
         Ok(())
     }
-
     /// Every `(layer, pass)` of the execution schedule, in order.
     ///
     /// Pre-loop layers run once with pass 0, the middle region runs `n_loop`
@@ -252,7 +236,6 @@ impl InklingConfig {
             .chain((1..=loop_passes).flat_map(move |pass| (start..end).map(move |layer| (layer, pass))))
             .chain((end..layers).map(|layer| (layer, 0)))
     }
-
     /// Layer-visits per token; saturates instead of wrapping at `u32::MAX`.
     #[must_use]
     pub fn n_visits(&self) -> u32 {
@@ -264,7 +247,6 @@ impl InklingConfig {
             .saturating_add(looped)
             .saturating_add(self.n_layer.saturating_sub(self.loop_end))
     }
-
     /// Whether `layer` is conv-gated and runs full (indexed rel-bias)
     /// attention instead of the sliding window: every
     /// `attn_res_block_size`-th layer (`% 6 == 5` on the shipped checkpoint).
@@ -274,7 +256,6 @@ impl InklingConfig {
             && layer % self.attn_res_block_size == self.attn_res_block_size - 1
     }
 }
-
 /// Static config of a Qwen4-35B-A3B EXL3 checkpoint (v2-12GB/16GB/24GB differ
 /// only in per-tensor bpw, which the loader reads from the shard map).
 ///
@@ -333,7 +314,6 @@ pub struct Qwen4Config {
     /// vocab size
     pub vocab: u32,
 }
-
 impl Qwen4Config {
     /// Config of the Qwen4-35B-A3B EXL3 checkpoints; the v2-12GB/16GB/24GB
     /// variants share every shape.
@@ -366,20 +346,17 @@ impl Qwen4Config {
             vocab: 0,
         }
     }
-
     /// Whether `layer` is a gated-delta-net block (`true`) or a
     /// full-attention block with the QSA sparse tier.
     #[must_use]
     pub fn is_recurrent(&self, layer: u32) -> bool {
         self.full_attn_interval != 0 && !(layer + 1).is_multiple_of(self.full_attn_interval)
     }
-
     /// Value width of one recurrent state: `n_vh * d_state^2`.
     #[must_use]
     pub fn ssm_state_len(&self) -> u64 {
         u64::from(self.ssm_n_v_head) * u64::from(self.ssm_d_state) * u64::from(self.ssm_d_state)
     }
-
     /// Check the fields downstream sizing depends on.
     ///
     /// # Errors
@@ -420,11 +397,9 @@ impl Qwen4Config {
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn inkling2_mini_visits_and_full_attn() {
         let cfg = InklingConfig::inkling2_mini();
@@ -445,7 +420,6 @@ mod tests {
         }
         assert!(!cfg.is_full_attn(4));
     }
-
     #[test]
     fn inkling2_mini_rejects_bad_loop_and_experts() {
         let mut cfg = InklingConfig::inkling2_mini();
@@ -458,7 +432,6 @@ mod tests {
         cfg.log_scale_alpha = 4.0;
         assert!(cfg.validate().is_err());
     }
-
     #[test]
     fn qwen4_35b_a3b_layout() {
         let cfg = Qwen4Config::qwen4_35b_a3b();
@@ -468,7 +441,6 @@ mod tests {
         assert!(!cfg.is_recurrent(3), "every 4th layer is full attention");
         assert!(!cfg.is_recurrent(39));
     }
-
     #[test]
     fn qwen4_rejects_zero_layers() {
         let mut cfg = Qwen4Config::qwen4_35b_a3b();

@@ -94,7 +94,9 @@ pub(crate) fn stage_fills(
                 profile::count("ram_hits", 1);
             } else {
                 host.fill(0);
-                fill_block(md, sources, geom, layer, expert, host)?;
+                if fill_block(md, sources, geom, layer, expert, host)? {
+                    sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 cache.admit(key, host);
                 for piece in sources.get(layer, expert) {
                     md.advise_dontneed_range(piece);
@@ -119,7 +121,9 @@ pub(crate) fn stage_fills(
             if hits.as_ref().is_some_and(|h| h[i]) { continue; }
             let host = block.as_mut_slice();
             if hits.is_some() { host.fill(0); }
-            fill_block(md, sources, geom, layer, expert, host)?;
+            if fill_block(md, sources, geom, layer, expert, host)? {
+                sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     } else {
         let per = fills.len().div_ceil(threads);
@@ -141,7 +145,9 @@ pub(crate) fn stage_fills(
                         // The ring is not reused until the scope joins and DMA retires.
                         let host = unsafe { dst.bytes_of(len) };
                         if cache_enabled { host.fill(0); }
-                        fill_block(md, sources, geom, layer, expert, host)?;
+                        if fill_block(md, sources, geom, layer, expert, host)? {
+                            sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                     Ok(())
                 }));
@@ -224,7 +230,9 @@ pub(super) fn stage_expert(
     h2d: &CudaStream,
 ) -> Result<()> {
     let mut block = ring.alloc(slot_bytes)?;
-    fill_block(&w.dir, sources, geom, layer, expert, block.as_mut_slice())?;
+    if fill_block(&w.dir, sources, geom, layer, expert, block.as_mut_slice())? {
+        sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     // SAFETY: the bank is a live device buffer with room for every slot; the
     // pinned block outlives the copy until the next ring recycle.
     unsafe {

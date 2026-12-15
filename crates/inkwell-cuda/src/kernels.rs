@@ -1,12 +1,9 @@
 //! Launch table for the `shared/` kernel group: one static `extern "C"`
 //! symbol per kernel, wrapped in typed launchers. No dynamic symbol lookup on
 //! the hot path (DESIGN §5).
-
 use inkwell_core::{Error, Result};
-
 use crate::arena::DeviceSlice;
 use crate::stream::CudaStream;
-
 unsafe extern "C" {
     fn inkwell_rmsnorm_f32(
         x: *const f32,
@@ -108,14 +105,12 @@ unsafe extern "C" {
         stream: crate::sys::cudaStream_t,
     );
 }
-
 /// Narrow a dimension to `i32` for the C launch ABI, rejecting out-of-range
 /// shapes instead of truncating.
 fn dim(context: &'static str, name: &str, v: usize) -> Result<i32> {
     i32::try_from(v)
         .map_err(|_| Error::Invalid(format!("{context}: {name} {v} exceeds i32 launch limits")))
 }
-
 /// `y[r] = rmsnorm(x[r]) * w`, one block per row. `x`/`y` hold `rows * n`
 /// elements; `w` holds `n`.
 ///
@@ -141,7 +136,6 @@ pub fn rmsnorm_f32(
     }
     crate::sys::check_launch("rmsnorm_f32")
 }
-
 /// `z = x + y` over `n` elements.
 ///
 /// # Errors
@@ -163,7 +157,6 @@ pub fn add_f32(
     }
     crate::sys::check_launch("add_f32")
 }
-
 /// `z = silu(x) * y` over `n` elements.
 ///
 /// # Errors
@@ -185,7 +178,6 @@ pub fn silu_mul_f32(
     }
     crate::sys::check_launch("silu_mul_f32")
 }
-
 /// Partial `RoPE` over `rows` rows of `2 * n_rot` interleaved values; row
 /// `r` gets position `pos_offset + r`.
 ///
@@ -218,7 +210,6 @@ pub fn rope_partial_f32(
     }
     crate::sys::check_launch("rope_partial_f32")
 }
-
 /// Vocab argmax over `rows` (M = 1..4) rows of `n` logits. `out_id`/`out_val`
 /// hold `rows` entries each.
 ///
@@ -264,7 +255,6 @@ pub fn argmax_f32(
     }
     crate::sys::check_launch("argmax_f32")
 }
-
 /// Gather rows `tokens[r]` of a `[vocab][n_embd]` embedding table into
 /// `out`, `rows` up to 4. `bf16_table` selects the table format; `out_f16`
 /// selects the output format (f32 when false). Removes the host round-trip
@@ -326,7 +316,6 @@ pub fn embed_gather(
     }
     crate::sys::check_launch("embed_gather")
 }
-
 /// Batched fp16-weight / f32-accumulate GEMV: `y[m][n] = w[n][k] @ x[m][k]`,
 /// `w` row-major IEEE fp16. `m` covers decode (1..4) through prefill (512);
 /// `n == 1` and non-multiple `k` tails are supported.
@@ -372,7 +361,6 @@ pub fn gemv_f16(
     }
     crate::sys::check_launch("gemv_f16")
 }
-
 /// Pack `cells` consecutive KV cells from pitched f32 K/V planes into the
 /// fp16 cell layout: cell `c` at `dst + c * (2 * n_kvh * dh)` halves, all K
 /// heads then all V heads. `k_stride`/`v_stride` are f32 per cell; the packed
@@ -426,7 +414,6 @@ pub fn kv_pack_f16(
     }
     crate::sys::check_launch("kv_pack_f16")
 }
-
 /// `out = fp16(src)` elementwise over `n` elements.
 ///
 /// # Errors
@@ -448,7 +435,6 @@ pub fn f32_to_f16(
     }
     crate::sys::check_launch("f32_to_f16")
 }
-
 /// Shared-expert sigmoid gate:
 /// `dst[r][c] = src[r][c] * sigmoid(gates[r])` for `r < m`, `c < n`.
 ///

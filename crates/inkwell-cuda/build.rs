@@ -1,23 +1,5 @@
-//! Build script: compiles `kernels/**/*.cu` for `sm_61` with a persistent
-//! per-TU object cache so incremental Rust edits never pay for a fatbin
-//! rebuild again.
-//!
-//! Why clang and not nvcc: this host ships GCC 16, which CUDA 12.6's
-//! `host_config.h` rejects outright ("gcc versions later than 13 are not
-//! supported"), and its C++ headers do not even parse in nvcc's front end.
-//! Clang compiles CUDA with the same libdevice and `--cuda-gpu-arch=sm_61`,
-//! so the toolkit stays unchanged and the device code is identical. Set
-//! `INKWELL_CUDA_CC` to override the compiler.
-//!
-//! Cache layout: immutable per-TU artifacts under the Cargo target root,
-//! with the final archive under `OUT_DIR`. Source/header bytes, compiler
-//! identity and flags select artifacts; timestamps do not.
+//! Builds CUDA kernels and caches compiled translation units.
 
-
-// A build script orchestrates a compiler, not shipped code: panics with a
-// message are the sanctioned failure mode here, and the function shapes
-// follow the compiler-invocation structure rather than lint-friendly
-// decompositions.
 #![allow(
     clippy::map_unwrap_or,
     clippy::manual_assert,
@@ -38,382 +20,20 @@ use std::time::SystemTime;
 const DEFAULT_CUDA_HOME: &str = "/home/ash/lfm-gtx1060-bench/cuda-12.6";
 const DEFAULT_CUDA_CC: &str = "/usr/bin/clang++";
 const ARCH: &str = "sm_61";
-const CLANG_FLAGS: &[&str] = &[
-    "-O3",
-    "-std=c++14",
-    "-fPIC",
-    "-fno-math-errno",
-    "-ffp-contract=fast",
-    // Keep NaN/Inf semantics exact: no finite-math-only, no --use_fast_math.
-    "-Wno-unused-value",
-];
 
-fn mtime(p: &Path) -> Option<SystemTime> {
-    fs::metadata(p).ok().and_then(|m| m.modified().ok())
-}
-
-fn compiler_version(tool: &Path) -> Vec<u8> {
-    let result = Command::new(tool).arg("--version").output().expect("query CUDA compiler version");
-    assert!(result.status.success(), "cannot query {}", tool.display());
-    [result.stdout, result.stderr].concat()
-}
-
-/// All local headers a TU transitively includes, resolved against the shared
-/// `kernels/include/` dir and the including file's own directory.
-/// Angle-bracket system includes are ignored: they live in the toolkit.
-fn local_deps(src: &Path, includes: &[PathBuf], headers: &[PathBuf]) -> Vec<PathBuf> {
-    fn scan(path: &Path, includes: &[PathBuf], seen: &mut HashSet<PathBuf>) -> Option<()> {
-        let text = fs::read_to_string(path).ok()?.replace("\\\n", "");
-        for line in text.lines() {
-            let Some(rest) = line.trim_start().strip_prefix('#') else { continue };
-            let rest = rest.trim_start();
-            if rest.starts_with("include_next") || rest.starts_with("import") {
-                return None;
-            }
-            let Some(rest) = rest.strip_prefix("include") else { continue };
-            let rest = rest.trim_start();
-            let (name, quoted) = if let Some(name) = rest.strip_prefix('"') {
-                (name.split_once('"')?.0, true)
-            } else {
-                (rest.strip_prefix('<')?.split_once('>')?.0, false)
-            };
-            let candidates = path.parent().filter(|_| quoted).into_iter().chain(includes.iter().map(PathBuf::as_path));
-            if let Some(dep) = candidates.map(|dir| dir.join(name)).find(|p| p.is_file()) {
-                let dep = dep.canonicalize().ok()?;
-                if seen.insert(dep.clone()) {
-                    scan(&dep, includes, seen)?;
-                }
-            } else if quoted {
-                return None;
-            }
-        }
-        Some(())
-    }
-    let mut seen = HashSet::new();
-    if scan(src, includes, &mut seen).is_none() {
-        seen.extend(headers.iter().cloned());
-    }
-    let mut deps = seen.into_iter().collect::<Vec<_>>();
-    deps.sort();
-    deps
-}
-
-fn collect_files(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        for entry in rd {
-            let entry = entry.expect("list CUDA sources");
-            let path = entry.path();
-            if entry.file_type().expect("CUDA source type").is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.contains(&e)) {
-                out.push(path);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-struct Job {
-    src: PathBuf,
-    obj: PathBuf,
-    tmp: PathBuf,
-
-}
-
-fn compile_one(job: &Job, cc: &Path, arch: &str, cuda_home: &Path, include: &Path) -> bool {
-    eprintln!("[inkwell build] clang CUDA {arch} {}", job.src.display());
-    let status = Command::new(cc)
-        .args(["-x", "cuda"])
-        .arg(format!("--cuda-path={}", cuda_home.display()))
-        .arg(format!("--cuda-gpu-arch={arch}"))
-        .args(CLANG_FLAGS.iter().copied())
-        .arg("-I")
-        .arg(include)
-        .arg("-c")
-        .arg(&job.src)
-        .arg("-o")
-        .arg(&job.tmp)
-        .status();
-    match status {
-        Ok(s) if s.success() => {
-            fs::rename(&job.tmp, &job.obj).expect("publish clang CUDA object");
-            true
-        }
-        _ => {
-            eprintln!(
-                "[inkwell build] clang CUDA FAILED for {}",
-                job.src.display()
-            );
-            let _ = fs::remove_file(&job.tmp);
-            false
-        }
-    }
-}
-
-fn lock(path: &Path) -> fs::File {
-    use std::os::fd::AsRawFd;
-    // File::lock requires Rust 1.89; the draft's integer APIs only require 1.87.
-    extern "C" {
-        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
-    }
-    const LOCK_EX: std::ffi::c_int = 2;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .expect("open CUDA cache lock");
-    // SAFETY: the descriptor belongs to an open file held until compilation ends.
-    while unsafe { flock(file.as_raw_fd(), LOCK_EX) } != 0 {
-        let error = std::io::Error::last_os_error();
-        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "lock CUDA cache: {error}");
-    }
-    file
-}
-
-const NVCC_FLAGS: &[&str] = &[
-    "-O3", "-std=c++17", "-gencode", "arch=compute_61,code=sm_61", "-ccbin",
-];
-
-const NVCC_ENV: &[&str] = &[
-    "PATH", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CPATH", "CPLUS_INCLUDE_PATH",
-    "COMPILER_PATH", "GCC_EXEC_PREFIX",
-];
-
-fn fingerprint(paths: &[&Path], flags: &[&str], seed: u64) -> Option<u64> {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    seed.hash(&mut h);
-    flags.hash(&mut h);
-    for path in paths {
-        path.hash(&mut h);
-        path.canonicalize().ok()?.hash(&mut h);
-        fs::read(path).ok()?.hash(&mut h);
-    }
-    Some(h.finish())
-}
-
-fn cached(output: &Path, key: Option<u64>, build: impl FnOnce()) {
-    let stamp = output.with_file_name(format!("{}.fingerprint", output.file_name().expect("output name").to_string_lossy()));
-    let key = key.map(|key| key.to_string());
-    if output.is_file() && key.is_some() && fs::read_to_string(&stamp).ok() == key {
-        return;
-    }
-    match fs::remove_file(&stamp) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!("remove stale CUDA fingerprint: {e}"),
-    }
-    build();
-    if let Some(key) = key {
-        fs::write(stamp, key).expect("record CUDA fingerprint");
-    }
-}
-
-fn materialize(src: &Path, dst: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    if fs::metadata(src).ok().zip(fs::metadata(dst).ok()).is_some_and(|(a, b)| a.dev() == b.dev() && a.ino() == b.ino()) {
-        return false;
-    }
-    let tmp = dst.with_extension("materialize-tmp");
-    if tmp.exists() {
-        fs::remove_file(&tmp).expect("remove interrupted CUDA materialization");
-    }
-    if fs::hard_link(src, &tmp).is_err() {
-        fs::copy(src, &tmp).expect("copy cached CUDA artifact");
-    }
-    fs::rename(tmp, dst).expect("publish CUDA artifact");
-    true
-}
-
-#[expect(clippy::too_many_arguments, reason = "Compiler invocation uses separate tool, input, output and cache paths")]
-fn nvcc_compile(cache: &Path, nvcc: &Path, gxx: &Path, src: &Path, mode: &str, out: &Path, includes: &[PathBuf], tools: Option<u64>) {
-    let root = src.parent().and_then(Path::parent).expect("CUDA source root");
-    let headers = ["kernels", "cubin"].iter().flat_map(|dir| collect_files(&root.join(dir), &["h", "cuh"])).collect::<Vec<_>>();
-    let deps = local_deps(src, includes, &headers);
-    let paths = std::iter::once(src).chain(deps.iter().map(PathBuf::as_path)).collect::<Vec<_>>();
-    let mut flags = NVCC_FLAGS.to_vec();
-    flags.extend([mode, "-o"]);
-    let include_text = includes.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
-    for include in &include_text {
-        flags.extend(["-I", include]);
-    }
-    let key = fingerprint(&paths, &flags, tools.expect("hash nvcc compiler")).expect("hash nvcc inputs");
-    let dir = cache.join(format!("{key:016x}"));
-    fs::create_dir_all(&dir).expect("create nvcc artifact directory");
-    let artifact = dir.join(out.file_name().expect("CUDA artifact name"));
-    if !artifact.is_file() {
-        let mut cmd = Command::new(nvcc);
-        cmd.args(NVCC_FLAGS).arg(gxx);
-        for include in includes {
-            cmd.arg("-I").arg(include);
-        }
-        let tmp = artifact.with_extension("tmp");
-        let status = cmd.arg(mode).arg(src).arg("-o").arg(&tmp).status();
-        assert!(status.is_ok_and(|s| s.success()), "nvcc failed for {}", src.display());
-        fs::rename(tmp, &artifact).expect("publish nvcc output");
-    }
-    materialize(&artifact, out);
-}
-
-fn write_if_changed(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
-    let contents = contents.as_ref();
-    if fs::read(path).as_deref().ok() == Some(contents) {
-        return Ok(());
-    }
-    fs::write(path, contents)
-}
-
-fn stale(output: &Path, inputs: &[&Path]) -> bool {
-    mtime(output).is_none_or(|built| inputs.iter().any(|input| mtime(input).is_none_or(|t| t > built)))
-}
-
-fn embed(gxx: &Path, cache: &Path, name: &str, payload: &Path, tools: Option<u64>) -> PathBuf {
-    let obj = cache.join(format!("{name}_embed.o"));
-    let flags = ["-x", "assembler", "-c"];
-    let key = tools.and_then(|seed| fingerprint(&[payload], &flags, seed));
-    cached(&obj, key, || {
-        let asm = cache.join(format!("{name}_embed.s"));
-        let escaped = payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        write_if_changed(
-            &asm,
-            format!(
-                ".section .rodata\n.global ink_{name}_cubin_start\nink_{name}_cubin_start:\n.incbin \"{escaped}\"\n.global ink_{name}_cubin_end\nink_{name}_cubin_end:\n"
-            ),
-        )
-        .expect("write cubin embed assembly");
-        let tmp = obj.with_extension("tmp");
-        let status = Command::new(gxx)
-            .args(flags)
-            .arg(asm)
-            .arg("-o")
-            .arg(&tmp)
-            .status()
-            .expect("assemble cubin embed");
-        assert!(status.success(), "cubin embed assembly failed for {name}");
-        fs::rename(tmp, &obj).expect("publish cubin embed");
-    });
-    obj
-}
-
-const Q4_ROOT: &str = "/home/ash/.cache/inkwell-q4c-build";
-
-fn mirror(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create canonical Q4 CUDA include directory");
-    for entry in fs::read_dir(src).expect("read Q4 CUDA includes") {
-        let entry = entry.expect("read Q4 CUDA include entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("read Q4 CUDA include type").is_dir() {
-            mirror(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).expect("stage Q4 CUDA include");
-        }
-    }
-}
-
-fn replace_mirror(src: &Path, dst: &Path) {
-    match fs::remove_dir_all(dst) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!("clear canonical Q4 mirror: {e}"),
-    }
-    mirror(src, dst);
-}
-
-fn q4_compile(cache: &Path, nvcc: &Path, gxx: &Path, manifest: &Path, src: &Path, outputs: &[(&str, &Path)], tools: Option<u64>) {
-    // nvcc's anonymous-namespace symbols include the source path. Keep the
-    // canonical spelling used by the driver lookups, but serialize staging
-    // and compilation even when the builds use different target directories.
-    let root = Path::new(Q4_ROOT);
-    if fs::create_dir_all(root.join("cubin")).is_err() {
-        println!("cargo:warning=Q4 CUDA staging unavailable; module lookup may fall back to clang kernels");
-        for &(mode, out) in outputs {
-            nvcc_compile(cache, nvcc, gxx, src, mode, out, &[manifest.join("kernels/include"), manifest.join("kernels")], tools);
-        }
-        return;
-    }
-    let _guard = lock(&root.join(".lock"));
-    for dir in ["kernels/exl3", "kernels/include"] {
-        replace_mirror(&manifest.join(dir), &root.join(dir));
-    }
-    let staged = root.join("cubin/exl3_q4_cubin.cu");
-    fs::copy(src, &staged).expect("stage Q4 CUDA source");
-    for &(mode, out) in outputs {
-        nvcc_compile(cache, nvcc, gxx, &staged, mode, out, &[root.join("kernels/include"), root.join("kernels")], tools);
-    }
-}
+#[path = "build_support/cache.rs"]
+mod cache;
+use cache::{fingerprint, lock, publish_archive};
+#[path = "build_support/compile.rs"]
+mod compile;
+use compile::{CLANG_FLAGS, Job, collect_files, compile_one, compiler_version, local_deps};
+#[path = "build_support/cubin.rs"]
+mod cubin;
+use cubin::{NVCC_ENV, embed, nvcc_compile, q4_compile};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn optional_artifact_invalidates_on_content_and_tool_path() {
-        let root = env::temp_dir().join(format!("inkwell-nvcc-test-{}", std::process::id()));
-        fs::create_dir(&root).expect("create fixture");
-        let src = root.join("unit.cu");
-        let other = root.join("other.cu");
-        fs::write(&other, "// independent TU").expect("independent fixture");
-        let outer = root.join("outer.h");
-        let inner = root.join("inner.h");
-        fs::write(&src, "#include \"outer.h\"").expect("source fixture");
-        fs::write(&outer, "#include \"inner.h\"").expect("outer header fixture");
-        fs::write(&inner, "123").expect("inner header fixture");
-        let modified = mtime(&inner).expect("header mtime");
-        let count = root.join("compiled");
-        let script = format!(
-            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in\n-M) printf 'unit.o: %s %s %s\\n' '{}' '{}' '{}'; exit;;\n-o) shift; printf x >> '{}'; printf artifact > \"$1\"; exit;;\nesac\nshift\ndone\nexit 1\n",
-            src.display(), outer.display(), inner.display(), count.display(),
-        );
-        let nvcc = root.join("nvcc");
-        let gxx_a = root.join("gxx-a");
-        let gxx_b = root.join("gxx-b");
-        fs::write(&nvcc, script).expect("compiler fixture");
-        fs::set_permissions(&nvcc, fs::Permissions::from_mode(0o700)).expect("make fixture executable");
-        fs::write(&gxx_a, "identical host compiler").expect("host compiler fixture");
-        fs::copy(&gxx_a, &gxx_b).expect("second host compiler fixture");
-        let obj = root.join("unit.o");
-        let run = |gxx: &Path, mode: &str| {
-            nvcc_compile(&root, &nvcc, gxx, &src, mode, &obj, &[], fingerprint(&[&nvcc, gxx], &[], 0));
-            fs::metadata(&count).expect("compilation count").len()
-        };
-        assert_eq!(run(&gxx_a, "-c"), 1);
-        assert_eq!(run(&gxx_a, "-c"), 1);
-        fs::write(&inner, "456").expect("modify only the transitive header");
-        fs::File::options().write(true).open(&inner).expect("open header").set_modified(modified).expect("restore mtime");
-        assert_eq!(mtime(&inner), Some(modified));
-        assert_eq!(run(&gxx_a, "-c"), 2);
-        assert_eq!(run(&gxx_b, "-c"), 3);
-        assert_eq!(run(&gxx_b, "-cubin"), 4);
-        let other_obj = root.join("other.o");
-        let run_other = || nvcc_compile(&root, &nvcc, &gxx_b, &other, "-c", &other_obj, &[], fingerprint(&[&nvcc, &gxx_b], &[], 0));
-        run_other();
-        let bytes = fs::read(&other_obj).expect("artifact bytes");
-        assert_eq!(bytes, b"artifact");
-        fs::write(&src, "// changed TU").expect("change source");
-        assert_eq!(run(&gxx_b, "-cubin"), 6);
-        fs::remove_file(&other_obj).expect("remove staged object only");
-        run_other();
-        assert_eq!(fs::metadata(&count).expect("compile count").len(), 6);
-        assert_eq!(fs::read(&other_obj).expect("cached bytes"), bytes);
-
-        let mirror_src = root.join("headers");
-        let mirror_dst = root.join("mirror");
-        fs::create_dir(&mirror_src).expect("create header source");
-        fs::write(mirror_src.join("removed.h"), "").expect("create obsolete header");
-        replace_mirror(&mirror_src, &mirror_dst);
-        assert!(mirror_dst.join("removed.h").is_file());
-        fs::remove_file(mirror_src.join("removed.h")).expect("remove obsolete header");
-        replace_mirror(&mirror_src, &mirror_dst);
-        assert!(!mirror_dst.join("removed.h").exists());
-        fs::remove_dir_all(root).expect("remove fixture");
-    }
-}
+#[path = "build_support/tests.rs"]
+mod tests;
 
 #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn main() {
@@ -432,6 +52,9 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed={}", manifest.join("build.rs").display());
+    for helper in ["cache", "compile", "cubin"] {
+        println!("cargo:rerun-if-changed={}", manifest.join(format!("build_support/{helper}.rs")).display());
+    }
     println!("cargo:rerun-if-changed={}", cc.display());
 
     let arch = env::var("INKWELL_CUDA_ARCH").unwrap_or_else(|_| ARCH.to_string());
@@ -466,7 +89,7 @@ fn main() {
     let cc_version = String::from_utf8_lossy(&cc_version);
     let mut flags = vec!["-x", "cuda", "-I", "-c", "-o", &arch, &cc_version];
     flags.extend(CLANG_FLAGS);
-    let tool_key = fingerprint(&[&cc], &flags, 0).expect("hash CUDA compiler");
+    let tool_key = fingerprint(&[&cc], &flags, cache::sdk_fingerprint(&cuda_home)).expect("hash CUDA compiler and SDK");
     let cuda_path = cuda_home.to_string_lossy();
     let include_path = include.to_string_lossy();
     let mut objects = Vec::new();
@@ -610,30 +233,7 @@ fn main() {
     }
 
     objects.extend(extra_objects);
-    let staged_objects = out_dir.join("cuda-objects");
-    fs::create_dir_all(&staged_objects).expect("create outgoing CUDA object directory");
-    let mut changed = false;
-    for object in &objects {
-        let staged = staged_objects.join(object.file_name().expect("CUDA object name"));
-        changed |= materialize(object, &staged);
-    }
-    let members = out_dir.join("archive-members-v2");
-    let manifest = format!("{objects:?}");
-    if changed || fs::read_to_string(&members).as_deref().ok() != Some(&manifest)
-        || stale(&archive, &objects.iter().map(PathBuf::as_path).collect::<Vec<_>>())
-    {
-        let tmp = archive.with_extension("tmp");
-        let _ = fs::remove_file(&tmp);
-        let status = Command::new("ar")
-            .arg("crs")
-            .arg(&tmp)
-            .args(objects.iter().map(|obj| staged_objects.join(obj.file_name().expect("CUDA object name"))))
-            .status()
-            .expect("failed to spawn ar");
-        assert!(status.success(), "ar failed for {}", archive.display());
-        fs::rename(tmp, &archive).expect("publish CUDA archive");
-        fs::write(members, manifest).expect("record CUDA archive members");
-    }
+    publish_archive(&out_dir, &archive, &objects);
 
 println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=inkwell_cuda");

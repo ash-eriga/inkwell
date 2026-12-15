@@ -15,7 +15,10 @@ mod engine;
 #[cfg(test)]
 mod tests;
 #[cfg(any(feature = "cuda", test))]
-mod budget;
+#[cfg(any(feature = "cuda", test))]
+fn completion_budget(ctx: usize, prompt: usize, requested: usize) -> usize {
+    requested.min(ctx.saturating_sub(prompt))
+}
 #[cfg(any(feature = "cuda", test))]
 mod boundary;
 

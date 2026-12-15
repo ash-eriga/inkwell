@@ -327,13 +327,15 @@ pub struct RuntimeSummary {
     pub experts_resident: usize,
     /// Number of checkpoint experts.
     pub experts_total: usize,
+    /// Forward expert reads from the checkpoint instead of the resident pool.
+    pub ssd_expert_reads: u64,
     /// Configured host RAM tier.
     pub host_ram_mode: String,
 }
 impl RuntimeSummary {
     /// Whether the complete expert set is resident.
     #[must_use]
-    pub fn all_experts_in_ram(&self) -> bool { self.experts_resident >= self.experts_total }
+    pub fn all_experts_in_ram(&self) -> bool { self.experts_total > 0 && self.experts_resident == self.experts_total }
 }
 impl Engine {
     /// Inspect the loaded engine, without inferring residency from environment settings.

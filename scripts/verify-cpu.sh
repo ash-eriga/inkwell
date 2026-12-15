@@ -7,6 +7,7 @@ stage() { printf '[%ss] %s\n' "$(( $(date +%s) - start ))" "$*"; }
 
 stage "Static CUDA invariants"
 python3 scripts/check_no_fast_math.py
+python3 scripts/check-module-budget.py
 python3 - <<'PY'
 from pathlib import Path
 import re

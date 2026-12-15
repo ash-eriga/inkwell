@@ -4,6 +4,7 @@ use super::{TensorEntry, Weights, Result, fill_block, ModelDir, Error};
 #[derive(Debug)]
 pub struct ExpertSources {
     pub(super) smart: Option<std::sync::Mutex<crate::smart_mem::SmartMemory>>,
+    pub(in crate::qwen4) ssd_expert_reads: std::sync::atomic::AtomicU64,
     pub(super) preload_enabled: bool,
     pub(super) preloaded: Vec<Box<[u8]>>,
     pub(super) hot: Option<std::sync::Mutex<HotRamPool>>,
@@ -85,7 +86,7 @@ mod host_ram_tests {
     fn partial_prefix_returns_exact_bytes_or_misses() {
         let sources = ExpertSources {
             smart: None,
-            preload_enabled: true,
+            ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: true,
             preloaded: vec![Box::new([1, 2]), Box::new([3, 4]), Box::new([5, 6])],
             hot: None,
             pieces: Vec::new(),
@@ -235,7 +236,7 @@ impl ExpertSources {
         }
         Ok(Self {
             smart: None,
-            preload_enabled: false,
+            ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: false,
             preloaded: Vec::new(),
             hot: None,
             pieces,
@@ -255,7 +256,7 @@ impl ExpertSources {
         }
         Ok(Self {
             smart: None,
-            preload_enabled: false,
+            ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: false,
             preloaded: Vec::new(),
             hot: None,
             pieces,

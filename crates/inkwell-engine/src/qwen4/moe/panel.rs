@@ -215,6 +215,8 @@ pub(super) fn d2h_i32(
 
 /// Copy one expert's nine pieces from the checkpoint mmaps into a pinned
 /// slot-sized block (pure host bandwidth; the piece layout is the slot's).
+/// Returns `Ok(true)` when read from checkpoint mmaps (SSD/page-cache),
+/// or `Ok(false)` when satisfied from the preloaded host-RAM copy.
 pub(crate) fn fill_block(
     md: &ModelDir,
     sources: &ExpertSources,
@@ -222,11 +224,11 @@ pub(crate) fn fill_block(
     layer: u32,
     expert: u32,
     host: &mut [u8],
-) -> Result<()> {
+) -> Result<bool> {
     let pieces = sources.get(layer, expert);
     if let Some(image) = sources.preloaded(layer, expert).filter(|image| image.len() == host.len()) {
         host.copy_from_slice(image);
-        return Ok(());
+        return Ok(false);
     }
     let offs = [
         geom.gate.trel_off,
@@ -250,5 +252,5 @@ pub(crate) fn fill_block(
         }
         host[off..end].copy_from_slice(src);
     }
-    Ok(())
+    Ok(true)
 }

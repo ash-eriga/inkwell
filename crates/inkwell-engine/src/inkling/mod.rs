@@ -326,6 +326,7 @@ impl InklingEngine {
             mtp_drafts: 0, graphs_enabled: self.token_graph_ok(), kv_mode: "swa_ring",
             experts_resident: self.pool.host.iter().zip(&self.pool.geom)
                 .filter(|(host, _)| !host.is_empty()).map(|(_, geom)| geom.len()).sum(),
+            ssd_expert_reads: 0,
             experts_total: self.pool.geom.iter().map(|geom| geom.len()).sum(),
             host_ram_mode: "pinned".into(),
         }

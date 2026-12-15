@@ -39,33 +39,24 @@ pub(super) fn run_fused(
     // row-major layout of the dn/act/gu planes). An expert drawn by more
     // than NP_MAX rows splits into several <=NP_MAX-pair items (same slot,
     // disjoint pairs) so every launch's NP covers all its rows.
-    let panel_min = (rows > NP_MAX).then(|| {
-        inkwell_core::runtime_config::startup_var("INKWELL_Q4_MOE_PANEL_MIN").ok()
-            .and_then(|v| v.parse::<usize>().ok()).filter(|&v| v >= 16)
-    }).flatten();
+    let policy = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy;
+    let panel_min = policy.panel_min.filter(|_| rows > NP_MAX);
     let gu = scratch.all("moe_gu");
     let xh = scratch.all("moe_xh");
     let raw = scratch.all("moe_act");
     let desc = scratch.all("moe_ipairs");
     let cap = grouped_cap_for::<16>(xh.len(), gu.len(), raw.len(), desc.len());
     let grouped_range = (cap != 0 && exl3::pf_dp4a_enabled()
-        && inkwell_core::runtime_config::startup_var("INKWELL_Q4_MOE_NARROW_DP4A").as_deref() == Ok("1")
+        && policy.narrow_dp4a
         && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
             == [(2048, 512), (2048, 512), (512, 2048)]
-        && exl3::grouped_supported()).then(|| {
-            let setting = |key, default| inkwell_core::runtime_config::startup_var(key).ok()
-                .and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
-            let min = setting("INKWELL_Q4_MOE_NARROW_MIN", 2).clamp(1, 15);
-            let max = setting("INKWELL_Q4_MOE_NARROW_MAX", 15).clamp(min, 63);
-            (min, max)
-        });
+        && exl3::grouped_supported()).then_some(policy.narrow_range);
     let wide_cap = grouped_cap_for::<64>(xh.len(), gu.len(), raw.len(), desc.len());
     let wide_max = (wide_cap != 0 && exl3::pf_dp4a_enabled()
-        && inkwell_core::runtime_config::startup_var("INKWELL_Q4_MOE_WIDE_GROUPED").as_deref() == Ok("1")
+        && policy.wide_grouped
         && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
             == [(2048, 512), (2048, 512), (512, 2048)]
-        && exl3::grouped_supported()).then(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_MOE_WIDE_GROUPED_MAX")
-            .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128).clamp(32, 128));
+        && exl3::grouped_supported()).then_some(policy.wide_max);
     let mut wide = Vec::<(u32, Vec<i32>)>::new();
     let mut grouped = Vec::<(u32, Vec<i32>)>::new();
     let mut panels = Vec::<(u32, Vec<i32>)>::new();

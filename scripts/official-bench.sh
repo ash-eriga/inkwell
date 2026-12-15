@@ -34,7 +34,8 @@ else
         [[ $header =~ temp=([^[:space:]]+) ]] || return 2
         awk -v t="${BASH_REMATCH[1]}" 'BEGIN { exit !(t+0>0) }' || return 2
         [[ $header =~ ram=([0-9]+)/([0-9]+) ]] || return 2
-        (( BASH_REMATCH[1] >= BASH_REMATCH[2] )) || return 2
+        (( BASH_REMATCH[2] > 0 && BASH_REMATCH[1] == BASH_REMATCH[2] )) || return 2
+        grep -Eq '^prefill .* \| ssd_reads=0$' <<< "$output" || return 2
         if ((ab)); then [[ " $header " == *" mtp=$1 "* ]] || return 2; fi
     }
     run 4

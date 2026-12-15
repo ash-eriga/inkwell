@@ -36,6 +36,7 @@
     "kv",
     "ram_resident",
     "ram_total",
+    "ssd_reads",
     "host_ram_mode",
     "passes",
     "decode_min",
@@ -107,6 +108,10 @@
         "cli_parity",
         "parity_stdout_sha256",
         "peak_vram_mib",
+        "binary_path",
+        "binary_sha256",
+        "binary_version",
+        "binary_provenance",
         "status",
         "reason"
       ],
@@ -209,6 +214,10 @@
           "type": "integer",
           "minimum": 1
         },
+        "binary_path": {"type": "string", "minLength": 1},
+        "binary_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "binary_version": {"type": "string", "pattern": "^inkwell \\S+ \\([a-f0-9]{12}\\)$"},
+        "binary_provenance": {"const": "head_matched"},
         "status": {
           "const": "pass"
         },
@@ -292,6 +301,7 @@
       "type": "integer",
       "minimum": 0
     },
+    "ssd_reads": {"const": 0},
     "ram_total": {
       "type": "integer",
       "minimum": 0

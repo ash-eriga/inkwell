@@ -3,7 +3,6 @@
 //! Only the calls the engine actually issues are bound. No `cudarc`, no
 //! bindgen: the whole surface is ~40 functions, which keeps clean builds in
 //! the seconds.
-
 #![allow(non_camel_case_types)]
 // Every `Result` in this module is the wrapped call's own `cudaError_t`, and
 // the `&mut` locals passed to the FFI are the documented out-parameters.
@@ -17,12 +16,9 @@
     clippy::ptr_as_ptr,
     clippy::fn_params_excessive_bools
 )]
-
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::sync::Once;
-
 use inkwell_core::{Error, Result};
-
 /// Opaque `cudaStream_t` handle.
 pub type cudaStream_t = *mut c_void;
 /// Opaque `cudaEvent_t` handle.
@@ -31,7 +27,6 @@ pub type cudaEvent_t = *mut c_void;
 pub type cudaGraph_t = *mut c_void;
 /// Opaque instantiated-graph handle.
 pub type cudaGraphExec_t = *mut c_void;
-
 /// `cudaMemcpyKind`: host to device.
 pub const MEMCPY_H2D: c_int = 1;
 /// `cudaMemcpyKind`: device to host.
@@ -47,11 +42,9 @@ pub mod attr {
     /// `cudaDevAttrMultiProcessorCount`
     pub const MULTIPROCESSOR_COUNT: i32 = 16;
 }
-
 /// `cudaGraphInstantiateFlagUseNodePriority` is optional; we instantiate with
 /// no flags and let stream priority order the launch.
 pub const GRAPH_INSTANTIATE_DEFAULT: u64 = 0;
-
 unsafe extern "C" {
     fn cudaGetDeviceCount(count: *mut c_int) -> c_int;
     fn cudaSetDevice(device: c_int) -> c_int;
@@ -84,15 +77,12 @@ unsafe extern "C" {
     fn cudaGetErrorString(err: c_int) -> *const c_char;
     fn cudaPeekAtLastError() -> c_int;
 }
-
 /// `cudaStreamCaptureModeThreadLocal`
 const CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
-
 // Void launchers report through CUDA's non-clearing, per-thread error slot.
 pub(crate) fn check_launch(context: &'static str) -> Result<()> {
     check(unsafe { cudaPeekAtLastError() }, context)
 }
-
 /// Map a CUDA return code to [`Error::Cuda`], resolving the message string.
 pub fn check(code: c_int, context: &'static str) -> Result<()> {
     if code == 0 {
@@ -105,7 +95,6 @@ pub fn check(code: c_int, context: &'static str) -> Result<()> {
         })
     }
 }
-
 /// `cudaGetErrorString` with a safe fallback for unknown codes.
 #[must_use]
 pub fn error_string(code: i32) -> String {
@@ -121,7 +110,6 @@ pub fn error_string(code: i32) -> String {
         }
     }
 }
-
 /// Free and total device memory in bytes (`cudaMemGetInfo`).
 ///
 /// # Errors
@@ -132,12 +120,10 @@ pub fn mem_info() -> Result<(usize, usize)> {
     check(unsafe { cudaMemGetInfo(&mut free, &mut total) }, "cudaMemGetInfo")?;
     Ok((free, total))
 }
-
 /// Process-wide CUDA context selection. The runtime API creates the primary
 /// context on first use; doing it once at startup keeps later calls
 /// allocation-free.
 static INIT: Once = Once::new();
-
 /// Select the device and create the primary context, once per process.
 ///
 /// # Errors
@@ -173,7 +159,6 @@ pub fn init(device: i32) -> Result<()> {
         check(result, "cuda init")
     }
 }
-
 /// Static facts about one device, read at startup.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -188,7 +173,6 @@ pub struct DeviceInfo {
     /// `(major, minor)` compute capability
     pub compute_capability: (i32, i32),
 }
-
 #[repr(C, align(8))]
 struct RawProps([u8; 4096]);
 
@@ -249,14 +233,12 @@ pub fn device_info(device: i32) -> Result<DeviceInfo> {
         compute_capability: (major, minor),
     })
 }
-
 /// Allocate device memory.
 pub fn malloc(size: usize) -> Result<*mut c_void> {
     let mut ptr = std::ptr::null_mut();
     check(unsafe { cudaMalloc(&mut ptr, size) }, "cudaMalloc")?;
     Ok(ptr)
 }
-
 /// Free device memory.
 ///
 /// # Safety
@@ -264,14 +246,12 @@ pub fn malloc(size: usize) -> Result<*mut c_void> {
 pub unsafe fn free(ptr: *mut c_void) {
     unsafe { cudaFree(ptr) };
 }
-
 /// Allocate pinned host memory (page-locked, DMA-able).
 pub fn malloc_host(size: usize) -> Result<*mut c_void> {
     let mut ptr = std::ptr::null_mut();
     check(unsafe { cudaMallocHost(&mut ptr, size) }, "cudaMallocHost")?;
     Ok(ptr)
 }
-
 /// Non-blocking event poll: `Ok(true)` when the event has completed,
 /// `Ok(false)` while it is still pending.
 ///
@@ -290,7 +270,6 @@ pub fn event_query(event: cudaEvent_t) -> Result<bool> {
         }),
     }
 }
-
 /// Free pinned host memory.
 ///
 /// # Safety
@@ -298,7 +277,6 @@ pub fn event_query(event: cudaEvent_t) -> Result<bool> {
 pub unsafe fn free_host(ptr: *mut c_void) {
     unsafe { cudaFreeHost(ptr) };
 }
-
 /// Synchronous copy; used by tests and one-time setup.
 ///
 /// # Errors
@@ -311,7 +289,6 @@ pub unsafe fn free_host(ptr: *mut c_void) {
 pub fn memcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> Result<()> {
     check(unsafe { cudaMemcpy(dst, src, n, kind) }, "cudaMemcpy")
 }
-
 /// Stream-ordered copy; the decode loop's only copy primitive.
 ///
 /// # Errors
@@ -333,7 +310,6 @@ pub fn memcpy_async(
         "cudaMemcpyAsync",
     )
 }
-
 /// Stream-ordered memset.
 ///
 /// # Errors
@@ -348,7 +324,6 @@ pub fn memset_async(ptr: *mut c_void, value: i32, n: usize, stream: cudaStream_t
         "cudaMemsetAsync",
     )
 }
-
 /// Create a non-blocking stream; `priority` follows CUDA semantics
 /// (lower number = higher priority).
 pub fn stream_create(priority: c_int) -> Result<cudaStream_t> {
@@ -359,7 +334,6 @@ pub fn stream_create(priority: c_int) -> Result<cudaStream_t> {
     )?;
     Ok(s)
 }
-
 /// Destroy a stream.
 ///
 /// # Safety
@@ -367,7 +341,6 @@ pub fn stream_create(priority: c_int) -> Result<cudaStream_t> {
 pub unsafe fn stream_destroy(s: cudaStream_t) {
     unsafe { cudaStreamDestroy(s) };
 }
-
 /// Block until `s` has drained.
 ///
 /// # Errors
@@ -375,7 +348,6 @@ pub unsafe fn stream_destroy(s: cudaStream_t) {
 pub fn stream_sync(s: cudaStream_t) -> Result<()> {
     check(unsafe { cudaStreamSynchronize(s) }, "cudaStreamSynchronize")
 }
-
 /// Make `s` wait on `e`.
 ///
 /// # Errors
@@ -386,7 +358,6 @@ pub fn stream_wait_event(s: cudaStream_t, e: cudaEvent_t) -> Result<()> {
         "cudaStreamWaitEvent",
     )
 }
-
 /// Create an event; `timing = false` skips the timestamp (cheaper).
 ///
 /// # Errors
@@ -400,7 +371,6 @@ pub fn event_create(timing: bool) -> Result<cudaEvent_t> {
     )?;
     Ok(e)
 }
-
 /// Destroy an event.
 ///
 /// # Safety
@@ -408,7 +378,6 @@ pub fn event_create(timing: bool) -> Result<cudaEvent_t> {
 pub unsafe fn event_destroy(e: cudaEvent_t) {
     unsafe { cudaEventDestroy(e) };
 }
-
 /// Record `e` on `s`.
 ///
 /// # Errors
@@ -416,7 +385,6 @@ pub unsafe fn event_destroy(e: cudaEvent_t) {
 pub fn event_record(e: cudaEvent_t, s: cudaStream_t) -> Result<()> {
     check(unsafe { cudaEventRecord(e, s) }, "cudaEventRecord")
 }
-
 /// Block until `e` completes.
 ///
 /// # Errors
@@ -424,7 +392,6 @@ pub fn event_record(e: cudaEvent_t, s: cudaStream_t) -> Result<()> {
 pub fn event_sync(e: cudaEvent_t) -> Result<()> {
     check(unsafe { cudaEventSynchronize(e) }, "cudaEventSynchronize")
 }
-
 /// Milliseconds between two timing events.
 ///
 /// # Errors
@@ -437,7 +404,6 @@ pub fn event_elapsed_ms(start: cudaEvent_t, end: cudaEvent_t) -> Result<f32> {
     )?;
     Ok(ms)
 }
-
 /// Begin graph capture on a stream (thread-local capture mode, so other
 /// threads' streams keep working).
 pub fn graph_begin_capture(s: cudaStream_t) -> Result<()> {
@@ -446,7 +412,6 @@ pub fn graph_begin_capture(s: cudaStream_t) -> Result<()> {
         "cudaStreamBeginCapture",
     )
 }
-
 /// End capture and return the owned graph.
 pub fn graph_end_capture(s: cudaStream_t) -> Result<cudaGraph_t> {
     let mut g = std::ptr::null_mut();
@@ -456,7 +421,6 @@ pub fn graph_end_capture(s: cudaStream_t) -> Result<cudaGraph_t> {
     )?;
     Ok(g)
 }
-
 /// Instantiate a captured graph for launch.
 pub fn graph_instantiate(g: cudaGraph_t) -> Result<cudaGraphExec_t> {
     let mut exec = std::ptr::null_mut();
@@ -466,12 +430,10 @@ pub fn graph_instantiate(g: cudaGraph_t) -> Result<cudaGraphExec_t> {
     )?;
     Ok(exec)
 }
-
 /// Launch an instantiated graph.
 pub fn graph_launch(exec: cudaGraphExec_t, s: cudaStream_t) -> Result<()> {
     check(unsafe { cudaGraphLaunch(exec, s) }, "cudaGraphLaunch")
 }
-
 /// Destroy a captured graph.
 ///
 /// # Safety
@@ -479,7 +441,6 @@ pub fn graph_launch(exec: cudaGraphExec_t, s: cudaStream_t) -> Result<()> {
 pub unsafe fn graph_destroy(g: cudaGraph_t) {
     unsafe { cudaGraphDestroy(g) };
 }
-
 /// Destroy an instantiated graph.
 ///
 /// # Safety

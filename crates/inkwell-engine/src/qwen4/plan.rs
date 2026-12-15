@@ -262,6 +262,7 @@ impl Engine {
             kv_mode: if self.plan.kv_ram_work.is_some() { "nvfp4_ram" } else { "fp16_vram" },
             experts_resident: if self.dp.is_some() { total } else { resident },
             experts_total: total,
+            ssd_expert_reads: self.sources.ssd_expert_reads.load(std::sync::atomic::Ordering::Relaxed),
             host_ram_mode: inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_else(|_| "off".into()),
         }
     }

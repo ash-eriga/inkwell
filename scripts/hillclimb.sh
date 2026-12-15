@@ -68,14 +68,15 @@ build_s=0
 bench_peak=0
 sass=()
 finish() {
+    local verdict_rc=0
     local extra=()
     [[ -z $baseline ]] || extra+=(--baseline "$baseline")
     [[ -z $record ]] || extra+=(--record "$record")
     python3 scripts/parse_receipt.py hill --out "$out" --commit "$head" --dirty "$dirty" \
         --reason "$1" --ram-mode "$ram" --checkpoint "$model" --ctx "$ctx" \
         --cap "$cap" --band "$band" --build-s "$build_s" --bench-peak "$bench_peak" \
-        --verify "$work/gpu.json" --bench "$work/bench" "${sass[@]}" "${extra[@]}"
-    exit 0
+        --verify "$work/gpu.json" --bench "$work/bench" "${sass[@]}" "${extra[@]}" || verdict_rc=$?
+    exit "$verdict_rc"
 }
 [[ -z $record || $dirty == false ]] || finish BASELINE_REQUIRES_CLEAN_RAM_RUN
 for tool in cargo nvcc nvidia-smi; do

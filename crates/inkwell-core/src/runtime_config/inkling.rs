@@ -1,0 +1,132 @@
+use super::Inputs;
+
+/// Graph switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InklingGraphPolicy {
+    /// Enabled unless `INKWELL_NO_GRAPHS` is set.
+    pub graphs: bool,
+    /// Enabled unless `INKWELL_NO_TOKEN_GRAPH` is set.
+    pub token_graph: bool,
+    /// Enabled unless `INKWELL_NO_VISIT_GRAPH` is set.
+    pub visit_graph: bool,
+}
+
+/// Profiler switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InklingProfilerPolicy {
+    /// Enabled when `INKWELL_GPU_PROF` is set.
+    pub gpu_prof: bool,
+    /// Enabled when `INKWELL_HOST_PROF` is set.
+    pub host_prof: bool,
+}
+
+/// Aux switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InklingAuxPolicy {
+    /// Enabled unless `INKWELL_NO_AUX_MIX` is set.
+    pub aux_mix: bool,
+    /// Enabled unless `INKWELL_NO_AUX_MIXDEV` is set.
+    pub aux_mixdev: bool,
+    /// Enabled unless `INKWELL_NO_AUX_RMS3` is set.
+    pub aux_rms3: bool,
+}
+
+/// Ch2 switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InklingCh2Policy {
+    /// Enabled when `INKWELL_CH2_NODN` is set.
+    pub ch2_nodn: bool,
+    /// Enabled when `INKWELL_CH2_NOGU` is set.
+    pub ch2_nogu: bool,
+}
+
+/// Attention switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InklingAttentionPolicy {
+    /// Enabled when `INKWELL_ATTN_SPLIT` is set.
+    pub attn_split: bool,
+    /// Enabled when `INKWELL_SWA_DNK` is set.
+    pub swa_dnk: bool,
+}
+
+/// Expert switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InklingExpertPolicy {
+    /// Enabled unless `INKWELL_NO_DEV_PAGER` is set.
+    pub dev_pager: bool,
+    /// Enabled unless `INKWELL_NO_FUSED` is set.
+    pub fused: bool,
+    /// Enabled when `INKWELL_FUSED_RING` is set.
+    pub fused_ring: bool,
+}
+
+/// Projection switches.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InklingProjectionPolicy {
+    /// Enabled unless `INKWELL_NO_CTRL_FUSE` is set.
+    pub ctrl_fuse: bool,
+    /// Enabled unless `INKWELL_NO_DENSE_FUSE` is set.
+    pub dense_fuse: bool,
+    /// Enabled unless `INKWELL_NO_HEAD_SF2` is set.
+    pub head_sf2: bool,
+}
+
+/// Startup switches for Inkling.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InklingConfigPolicy {
+    /// Projection switches.
+    pub projection_policy: InklingProjectionPolicy,
+    /// Expert switches.
+    pub expert_policy: InklingExpertPolicy,
+    /// Attention switches.
+    pub attention_policy: InklingAttentionPolicy,
+    /// Ch2 switches.
+    pub ch2_policy: InklingCh2Policy,
+    /// Aux switches.
+    pub aux_policy: InklingAuxPolicy,
+    /// Profiler switches.
+    pub profiler_policy: InklingProfilerPolicy,
+    /// Graph switches.
+    pub graph_policy: InklingGraphPolicy,
+    /// Enabled unless `INKWELL_NO_RMS_MUL3` is set.
+    pub rms_mul3: bool,
+}
+
+pub(super) fn parse(input: &Inputs) -> InklingConfigPolicy {
+    let present = |key| input.present(key);
+    InklingConfigPolicy {
+                projection_policy: InklingProjectionPolicy {
+                    ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
+                    dense_fuse: !present("INKWELL_NO_DENSE_FUSE"),
+                    head_sf2: !present("INKWELL_NO_HEAD_SF2"),
+                },
+                expert_policy: InklingExpertPolicy {
+                    dev_pager: !present("INKWELL_NO_DEV_PAGER"),
+                    fused: !present("INKWELL_NO_FUSED"),
+                    fused_ring: present("INKWELL_FUSED_RING"),
+                },
+                attention_policy: InklingAttentionPolicy {
+                    attn_split: present("INKWELL_ATTN_SPLIT"),
+                    swa_dnk: present("INKWELL_SWA_DNK"),
+                },
+                ch2_policy: InklingCh2Policy {
+                    ch2_nodn: present("INKWELL_CH2_NODN"),
+                    ch2_nogu: present("INKWELL_CH2_NOGU"),
+                },
+                aux_policy: InklingAuxPolicy {
+                    aux_mix: !present("INKWELL_NO_AUX_MIX"),
+                    aux_mixdev: !present("INKWELL_NO_AUX_MIXDEV"),
+                    aux_rms3: !present("INKWELL_NO_AUX_RMS3"),
+                },
+                profiler_policy: InklingProfilerPolicy {
+                    gpu_prof: present("INKWELL_GPU_PROF"),
+                    host_prof: present("INKWELL_HOST_PROF"),
+                },
+                graph_policy: InklingGraphPolicy {
+                    graphs: !present("INKWELL_NO_GRAPHS"),
+                    token_graph: !present("INKWELL_NO_TOKEN_GRAPH"),
+                    visit_graph: !present("INKWELL_NO_VISIT_GRAPH"),
+                },
+                rms_mul3: !present("INKWELL_NO_RMS_MUL3"),
+            }
+}

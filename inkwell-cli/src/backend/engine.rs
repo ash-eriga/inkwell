@@ -5,7 +5,7 @@ use inkwell_core::ModelKind;
 use crate::chat_template;
 use super::Backend;
 use super::types::{EngineError, GenParams, GenChunk, GenStats};
-use super::budget::completion_budget;
+use super::completion_budget;
 
 /// Map an engine failure onto the error the CLI and server surface. A family
 /// or checkpoint this build refuses stays `Unsupported`; everything else is a
