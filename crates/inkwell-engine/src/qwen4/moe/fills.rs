@@ -86,29 +86,33 @@ pub(crate) fn stage_fills(
     if let Some(cache) = &sources.smart {
         let mut cache = cache.lock().expect("smart cache poisoned");
         cache.sample(crate::smart_mem::Sample::Throttled);
-        for (&(_, expert, _), block) in fills.iter().zip(&mut blocks) {
-            let key = (layer, expert);
-            let host = block.as_mut_slice();
-            profile::count("ram_lookups", 1);
-            if cache.copy_hit(key, host) {
-                profile::count("ram_hits", 1);
-            } else {
-                host.fill(0);
-                if fill_block(md, sources, geom, layer, expert, host)? {
-                    sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut stage = || -> Result<()> {
+            for (&(_, expert, slot), block) in fills.iter().zip(&mut blocks) {
+                let key = (layer, expert);
+                let host = block.as_mut_slice();
+                profile::count("ram_lookups", 1);
+                if cache.copy_hit(key, host) {
+                    profile::count("ram_hits", 1);
+                } else {
+                    host.fill(0);
+                    if fill_block(md, sources, geom, layer, expert, host)? {
+                        sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    cache.admit(key, host);
+                    for piece in sources.get(layer, expert) {
+                        md.advise_dontneed_range(piece);
+                    }
                 }
-                cache.admit(key, host);
-                for piece in sources.get(layer, expert) {
-                    md.advise_dontneed_range(piece);
-                }
+                let dst = bank.range(slot as usize * slot_bytes, slot_bytes);
+                sys::memcpy_async(dst.as_ptr().cast(), block.ptr().cast(), slot_bytes,
+                    sys::MEMCPY_H2D, h2d.raw())?;
             }
-        }
-        for (&(_, _, slot), block) in fills.iter().zip(&blocks) {
-            let dst = bank.range(slot as usize * slot_bytes, slot_bytes);
-            sys::memcpy_async(dst.as_ptr().cast(), block.ptr().cast(), slot_bytes,
-                sys::MEMCPY_H2D, h2d.raw())?;
-        }
-        return Ok(());
+            Ok(())
+        };
+        return stage().inspect_err(|_| {
+            // Earlier fills may already be queued without the caller's event.
+            let _ = h2d.synchronize();
+        });
     }
     let mut pool = sources.hot.as_ref().map(|p| p.lock().expect("expert cache poisoned"));
     let hits = pool.as_mut().map(|pool| {
