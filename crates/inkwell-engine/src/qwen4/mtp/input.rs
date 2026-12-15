@@ -50,16 +50,22 @@ pub(super) fn upload_emb_async(e: &mut Engine, token: u32) -> Result<()> {
     reason = "`chain` splits the draft chain's wait-free staging from the synced main-ring path, one call site each"
 )]
 pub(super) fn emb_host_block(e: &mut Engine, token: u32, chain: bool) -> Result<PinnedBlock> {
-    let emb = e.w.global.embed.clone();
-    let data = e.w.dir.data(&emb)?;
     let row_b = e.w.config.n_embd as usize * 2;
-    let at = token as usize * row_b;
-    if at + row_b > data.len() {
-        return Err(Error::Format(format!("token {token} past the embedding table")));
+    let slot = token as usize % e.mtp_embed_cache.len();
+    let cached = &mut e.mtp_embed_cache[slot];
+    if cached.as_ref().is_none_or(|(key, _)| *key != token) {
+        let data = e.w.dir.data(&e.w.global.embed)?;
+        let at = token as usize * row_b;
+        let raw = data.get(at..at + row_b)
+            .and_then(|row| <&[u8; 4096]>::try_from(row).ok())
+            .ok_or_else(|| Error::Format(format!("token {token} past the embedding table")))?;
+        *cached = Some((token, Box::new(*raw)));
     }
     let mut vals = [0.0f32; 2048];
-    for (i, c) in data[at..at + row_b].as_chunks::<2>().0.iter().enumerate() {
-        vals[i] = crate::qwen4::bf16_to_f32(u16::from_le_bytes(*c));
+    if let Some((_, raw)) = cached {
+        for (v, c) in vals.iter_mut().zip(raw.as_chunks::<2>().0) {
+            *v = crate::qwen4::bf16_to_f32(u16::from_le_bytes(*c));
+        }
     }
     let mut block = if chain {
         e.chain_ring.alloc(8192 * 4)?
@@ -121,29 +127,17 @@ pub(super) fn entry(e: &mut Engine) -> Result<()> {
         None,
         &e.gpu.streams.compute,
     )?;
+    step::exl3_proj(
+        &m.fc_hidden,
+        &xn,
+        &e.scratch.all("xh"),
+        &e.scratch.all("t2"),
+        &res_a0,
+        k::HC_MULT,
+        None,
+        &e.gpu.streams.compute,
+    )?;
     for s in 0..k::HC_MULT {
-        // hidden half of cat = this stream's normalized residual
-        // SAFETY: both slices are live planes inside the same arena.
-        unsafe {
-            sys::memcpy_async(
-                cat.as_ptr().add(2048 * 4).cast(),
-                xn.as_ptr().add(s * 2048 * 4).cast(),
-                2048 * 4,
-                sys::MEMCPY_D2D,
-                e.gpu.streams.compute.raw(),
-            )?;
-        }
-        // res_a[s] = fc_hidden @ hidden + fc_embedding @ emb, one combine
-        step::exl3_proj(
-            &m.fc_hidden,
-            &cat.range(2048 * 4, 2048 * 4),
-            &xh,
-            &t2,
-            &res_a0.range(s * 2048 * 4, 2048 * 4),
-            1,
-            None,
-            &e.gpu.streams.compute,
-        )?;
         k::moe_combine(
             &res_a0.range(s * 2048 * 4, 2048 * 4),
             &one,

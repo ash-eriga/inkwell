@@ -83,6 +83,7 @@ pub const MAX_ROWS: usize = MAX_VERIFY_ROWS;
 
 /// The loaded Qwen4 engine.
 pub struct Engine {
+    mtp_embed_cache: Vec<Option<(u32, Box<[u8; 4096]>)>>,
     /// checkpoint weights (owns the directory mmap)
     pub w: Weights,
     /// device + the three streams

@@ -47,3 +47,7 @@
   - `Desk32` (`<= 5,100 MiB`, `0` SSD reads): **`12.4 -> 13.8 tok/s` median (`15.1` max, `+11.3%`)**.
   - `D32` (`--profile dedicated`, `0` SSD reads): **`22.5 -> 22.9 tok/s` median (`23.7` max, `0` SSD reads)**.
   - `sm_61` `cuobjdump` on `exl3_moe_fused`: `down` `80/80/103/122` regs (`0` spills), specialized `gate/up` `48/80-98/95-105/101-118` regs (`0` spills), `NP=4` dynamic+static shared mem `35,968 B` (1 block/SM!).
+- `2026-12-15T00:54-03:00` — **`TASK-19` Step 3 (`H2` `mtp/input.rs` batched `M=4` + 8 MiB embed cache) KEPT & COMMITTED:**
+  - Byte-exact greedy CLI parity (`4e71c6da...` M4 & M0), net `-4` LOC.
+  - `Desk32`: **`13.8 -> 16.7 tok/s` median (`17.1` max, `4,941 MiB` VRAM)**.
+  - `D32`: **`22.7 tok/s` median (`23.1` max, `0` SSD reads, `5,677 MiB` VRAM)**.

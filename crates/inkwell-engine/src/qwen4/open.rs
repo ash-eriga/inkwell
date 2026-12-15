@@ -221,6 +221,7 @@ impl Engine {
             sampler: Sampler::default(),
             penalties: Penalties::default(),
             rng: Rng::new(0x5154_4f4b_454e_3535),
+            mtp_embed_cache: vec![None; 2048],
             samp_scratch: SamplerScratch::new(64),
             drafts,
             reclaim_mtp,
