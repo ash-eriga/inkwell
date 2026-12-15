@@ -67,3 +67,14 @@
   - Dispatched d2c6de85 to extend stack check with H17 + overnight-polish-tests (CPU-only, UpCloud).
   - Queued Desktop screens (when RAM recovers): H10 matched zero-SSD re-check, then H15a -> H14 -> H9 -> H12 -> H17 -> polish-tests, each with hillclimb build + greedy parity `4e71c6da...` (M4 & M0) + D32/Desk32 arms; then MTP=2/3 sweep.
 
+
+- `2026-12-15T01:44-03:00` — **PSI hunk reconciliation (stack-check finding):**
+  - d2c6de85 found `h8-smartmem-constrained-replace.zip` lacked the PSI severity hunk; its reconstruction used the wrong threshold (`spare >= reserve`).
+  - Extracted the authoritative hunk verbatim from `97ea509` (`psi_some` only when `spare < 1024 * MIB`, `psi_full` unconditional) and published `integration/t19-psi-hunk-authoritative.zip`; agent swapping it in and re-verifying.
+
+
+- `2026-12-15T01:46-03:00` — **Stack check GREEN with authoritative PSI hunk:**
+  - Full composed stack `Wave45+H8+H1+H2+H6+H10+H15a+H14+H9+H12+H17+polish+PSI-authoritative` clean-replays exactly (tree `54be25255365270489a09441a733ebda1b413f3a`).
+  - Gates: CPU gate 11s rc=0; module budget empty allowlist; engine lib 38/38 (incl. `high_headroom_ignores_partial_stalls_but_not_full_stalls`); stubbed strict Clippy 0 warnings.
+  - `t19-stack-check.md` v3; reconcile zip marked superseded. Stack ready for Desktop GPU screens (queued behind RAM recovery).
+
