@@ -91,3 +91,7 @@
 - `2026-12-15T03:02-03:00` — **`TASK-19` Step 7 (`H10` async `ffn_shared` / `route_ids` overlap) DISCARDED (honest regression on real `sm_61`, `0` SSD reads):**
   - Greedy parity `4e71c6da...` exact, **but** extra event/H2D readback sync regressed both arms at `ssd_reads=0`: `D32` `23.8 -> 23.0 tok/s` (`22.6/23.0/23.1`, `5,678 MiB`), `Desk32` `16.9 -> 16.4 tok/s` (`16.3/16.4/16.6`, `4,942 MiB`). Reverted cleanly.
   - Cross-patch adversarial audit (`t19-adversarial-stack-audit.md`) found zero P0/P1 bugs across the full candidate stack; P2 polish packaged in `integration/t19-audit-p2-cleanup.zip`.
+
+- `2026-12-15T03:25-03:00` — **`TASK-19` Step 8 (`H15a` immediate H2D fills — Rank #1) KEPT & COMMITTED:**
+  - Byte-exact greedy CLI parity (`4e71c6da...` M4 & M0).
+  - `D32` (`--profile dedicated`, `0` SSD reads): **`23.8 -> 24.2 tok/s` median (`24.5` max, `+0.4` median / `+0.5` max, `5,679 MiB` VRAM)**! (Note: `Desk32` ran during an external `qemu` RAM/VRAM spike and hit SSD offload; `Desk32` zero-SSD will be re-confirmed on the next clean pass.)
