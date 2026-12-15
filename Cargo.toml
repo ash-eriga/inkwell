@@ -69,5 +69,5 @@ strip = "symbols"
 
 [profile.hillclimb]
 inherits = "release"
-lto = "thin"
-codegen-units = 8
+lto = false
+codegen-units = 16

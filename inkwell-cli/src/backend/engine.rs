@@ -1,0 +1,347 @@
+use super::boundary::stream_boundary;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use inkwell_core::ModelKind;
+use crate::chat_template;
+use super::Backend;
+use super::types::{EngineError, GenParams, GenChunk, GenStats};
+use super::budget::completion_budget;
+
+/// Map an engine failure onto the error the CLI and server surface. A family
+/// or checkpoint this build refuses stays `Unsupported`; everything else is a
+/// decode-time fault.
+#[cfg(feature = "cuda")]
+pub(super) fn engine_error(error: &inkwell_core::Error) -> EngineError {
+    match error {
+        inkwell_core::Error::Unsupported(message) => EngineError::Unsupported(message.clone()),
+        other => EngineError::Decode(other.to_string()),
+    }
+}
+
+/// How many recent tokens the repetition/frequency/presence window covers
+/// (the llama.cpp default window; the penalties default to off anyway).
+#[cfg(feature = "cuda")]
+pub(super) const PENALTY_WINDOW: usize = 64;
+
+/// Adapter over the real engine, available in `cuda` builds only: it drives
+/// either family through the engine facade's `prefill` / `step` logits, owns
+/// the sampling chain, and streams detokenized text through the chat-frame
+/// parser. Every request resets the session and prefills its full prompt, so
+/// the backend is stateless between calls.
+#[cfg(feature = "cuda")]
+#[derive(Debug)]
+pub struct EngineBackend {
+    pub(super) engine: inkwell_engine::Engine,
+    pub(super) sampling: GenParams,
+    pub(super) model_id: String,
+    pub(super) kind: ModelKind,
+    pub(super) ctx: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl EngineBackend {
+    /// Load a checkpoint directory as an engine-backed backend.
+    ///
+    /// # Errors
+    ///
+    /// [`EngineError::Unsupported`] when the directory is not a checkpoint this
+    /// build knows, or when the engine rejects the configuration.
+    pub fn load(model_path: &std::path::Path, max_ctx: usize) -> Result<Self, EngineError> {
+        use inkwell_core::{InklingConfig, Qwen4Config};
+        use inkwell_engine::ModelConfig;
+
+        let (kind, label) = crate::models::detect_model(model_path)?;
+        let config = match kind {
+            ModelKind::Inkling2Mini => ModelConfig::Inkling(InklingConfig::inkling2_mini()),
+            ModelKind::Qwen4_35BA3B => ModelConfig::Qwen4(Qwen4Config::qwen4_35b_a3b()),
+        };
+        // The Qwen4 plan sizes its KV from this env at load; `--ctx` is the
+        // documented context window, so it names the same number.
+        if kind == ModelKind::Qwen4_35BA3B {
+            std::env::set_var("INKWELL_QWEN4_CTX", max_ctx.to_string());
+        }
+        let engine =
+            inkwell_engine::Engine::open(&config, model_path, max_ctx).map_err(|ref e| {
+                match e {
+                    inkwell_core::Error::Unsupported(message) => {
+                        EngineError::Unsupported(message.clone())
+                    }
+                    other => EngineError::Unsupported(format!("engine load failed: {other}")),
+                }
+            })?;
+        Ok(Self {
+            engine,
+            sampling: std::fs::read(model_path.join("generation_config.json"))
+                .map_or_else(|_| GenParams::default(), |b| GenParams::from_generation_json(&b)),
+            model_id: label,
+            kind,
+            ctx: max_ctx,
+        })
+    }
+}
+
+/// Sample one token from `logits` with one request's knobs.
+#[cfg(feature = "cuda")]
+pub(super) fn sample_token(
+    mut logits: Vec<f32>,
+    recent: &[u32],
+    sampler: &inkwell_sampler::Sampler,
+    penalties: &inkwell_sampler::Penalties,
+    rng: &mut inkwell_sampler::Rng,
+    scratch: &mut inkwell_sampler::SamplerScratch,
+) -> u32 {
+    inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
+    sampler.sample_into(&logits, rng, scratch)
+}
+
+/// Route one piece of generated text through the chat-frame parser (or
+/// straight to content when `parser` is off), reporting `false` when the
+/// consumer is gone.
+#[cfg(feature = "cuda")]
+pub(super) fn route_text(
+    text: &str,
+    parser: Option<&mut chat_template::ChatStreamParser>,
+    sink: &mut dyn FnMut(GenChunk) -> bool,
+) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    match parser {
+        Some(parser) => {
+            for event in parser.push_text(text) {
+                if !route_event(event, sink) {
+                    return false;
+                }
+            }
+            true
+        }
+        None => sink(GenChunk::Content(text.to_owned())),
+    }
+}
+
+/// Route one parser event to its chunk; `false` when the consumer is gone.
+#[cfg(feature = "cuda")]
+pub(super) fn route_event(
+    event: chat_template::StreamEvent,
+    sink: &mut dyn FnMut(GenChunk) -> bool,
+) -> bool {
+    use chat_template::{StreamChannel, StreamEvent};
+    match event {
+        // A tool payload that failed to parse falls back to visible content.
+        StreamEvent::Text(StreamChannel::Content | StreamChannel::ToolJson, text) => {
+            sink(GenChunk::Content(text))
+        }
+        StreamEvent::Text(StreamChannel::Reasoning, text) => sink(GenChunk::Reasoning(text)),
+        // Tool-frame header text (the tool name) stays out of the reply.
+        StreamEvent::Text(StreamChannel::Header, _) | StreamEvent::Done => true,
+        StreamEvent::ToolCall(call) => sink(GenChunk::ToolCall(call)),
+    }
+}
+
+/// Drain `bytes` up to the last UTF-8 boundary into a fresh `String`, keeping
+/// any partial character buffered for the next token.
+#[cfg(feature = "cuda")]
+pub(super) fn utf8_take(bytes: &mut Vec<u8>) -> String {
+    let valid = str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len);
+    let piece = String::from_utf8_lossy(&bytes[..valid]).into_owned();
+    bytes.drain(..valid);
+    piece
+}
+
+/// A time-derived seed for unseeded requests.
+#[cfg(feature = "cuda")]
+#[expect(clippy::cast_possible_truncation, reason = "a 64-bit seed keeps the low nanos")]
+pub(super) fn seed_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9e37_79b9_7f4a_7c15, |d| d.as_nanos() as u64)
+}
+
+#[cfg(feature = "cuda")]
+impl Backend for EngineBackend {
+    fn sampling_defaults(&self) -> GenParams { self.sampling.clone() }
+    fn runtime_summary(&self) -> Option<inkwell_engine::RuntimeSummary> { Some(self.engine.runtime_summary()) }
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn max_ctx(&self) -> usize {
+        self.ctx
+    }
+
+    fn model_kind(&self) -> ModelKind {
+        self.kind
+    }
+
+    fn encode(&self, text: &str, special: bool) -> Result<Vec<u32>, EngineError> {
+        Ok(self.engine.tokenize(text, special))
+    }
+
+    fn eos_id(&self) -> u32 {
+        self.engine.eos_id()
+    }
+
+    fn token_id(&self, tok: &str) -> Option<u32> {
+        self.engine.token_id(tok)
+    }
+
+    fn memory_bytes(&self) -> Option<(usize, usize)> {
+        Some(self.engine.memory_bytes())
+    }
+
+    #[expect(clippy::too_many_lines, reason = "one prefill-then-stream decode loop")]
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        cancel: &AtomicBool,
+        sink: &mut dyn FnMut(GenChunk) -> bool,
+    ) -> Result<GenStats, EngineError> {
+        use inkwell_sampler::{Penalties, Rng, Sampler, SamplerScratch};
+        let params = params.with_model_defaults(&self.sampling);
+
+        if prompt.is_empty() {
+            return Err(EngineError::EmptyPrompt);
+        }
+        if prompt.len() > self.ctx {
+            return Err(EngineError::PromptTooLong {
+                len: prompt.len(),
+                max_ctx: self.ctx,
+            });
+        }
+        let max_completion = completion_budget(self.ctx, prompt.len(), params.max_tokens);
+        let sampler = Sampler {
+            top_k: params.top_k,
+            top_p: params.top_p,
+            min_p: params.min_p,
+            temperature: params.temperature,
+        };
+        let penalties = Penalties {
+            repeat: params.repeat_penalty,
+            frequency: params.frequency_penalty,
+            presence: params.presence_penalty,
+            last_n: PENALTY_WINDOW,
+        };
+        let mut rng = Rng::new(params.seed.unwrap_or_else(seed_now));
+        let mut scratch = SamplerScratch::new(sampler.top_k.max(64));
+
+        self.engine.reset();
+        let prefill_start = Instant::now();
+        let logits = self.engine.prefill(prompt).map_err(|ref e| engine_error(e))?;
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        if max_completion == 0 {
+            return Ok(GenStats {
+                prompt_tokens: prompt.len(),
+                prefilled_tokens: prompt.len(),
+                completion_tokens: 0,
+                prefill_ms,
+                decode_ms: 0.0,
+                finish_reason: "length",
+            });
+        }
+        let decode_start = Instant::now();
+
+        self.engine.profile_start();
+        let eos = self.engine.eos_id();
+        let holdback = params
+            .stop
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let mut parser = params
+            .chat_mode
+            .then(|| chat_template::ChatStreamParser::new(self.kind));
+        let mut recent: Vec<u32> = prompt.to_vec();
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut text = String::new();
+        let mut streamed = 0usize;
+        let mut completion_tokens = 0usize;
+        let mut finish_reason = "stop";
+        let mut next = sample_token(logits, &recent, &sampler, &penalties, &mut rng, &mut scratch);
+        let mut disconnected = false;
+        let greedy = params.temperature <= 0.0 && penalties.repeat.to_bits() == 1.0f32.to_bits()
+            && penalties.frequency == 0.0 && penalties.presence == 0.0;
+        let mut pending = Vec::new().into_iter();
+        loop {
+            if next == eos {
+                break;
+            }
+            if completion_tokens >= max_completion {
+                finish_reason = "length";
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            recent.push(next);
+            completion_tokens += 1;
+            if self.engine.detokenize_into(next, &mut bytes).is_err() {
+                return Err(EngineError::Internal(
+                    "generated token id is outside the vocabulary",
+                ));
+            }
+            let piece = utf8_take(&mut bytes);
+            if !piece.is_empty() {
+                text.push_str(&piece);
+                let (safe, stopped) = stream_boundary(&mut text, &params.stop, holdback);
+                if stopped {
+                    if !route_text(&text[streamed..safe], parser.as_mut(), sink) {
+                        disconnected = true;
+                    }
+                    streamed = safe;
+                    break;
+                }
+                if safe > streamed
+                    && !route_text(&text[streamed..safe], parser.as_mut(), sink)
+                {
+                    disconnected = true;
+                }
+                streamed = streamed.max(safe);
+            }
+            if disconnected {
+                break;
+            }
+            if completion_tokens == max_completion {
+                finish_reason = "length";
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            next = if let Some(id) = pending.next() {
+                id
+            } else if greedy {
+                pending = self.engine.step_speculative_greedy(next, max_completion - completion_tokens)
+                    .map_err(|ref e| engine_error(e))?.into_iter();
+                pending.next().ok_or(EngineError::Internal("missing greedy successor"))?
+            } else {
+                pending = self.engine.step_speculative_sampled(next, max_completion - completion_tokens,
+                    &sampler, &penalties, &mut rng, &mut scratch, &recent)
+                    .map_err(|ref e| engine_error(e))?.into_iter();
+                pending.next().ok_or(EngineError::Internal("missing sampled successor"))?
+            };
+        }
+        self.engine.profile_finish(completion_tokens as u64);
+        if !disconnected {
+            let rest = &text[streamed.min(text.len())..];
+            let _ = route_text(rest, parser.as_mut(), sink);
+            if let Some(parser) = parser.take() {
+                for event in parser.finish() {
+                    if !route_event(event, sink) {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(GenStats {
+            prompt_tokens: prompt.len(),
+            prefilled_tokens: prompt.len(),
+            completion_tokens,
+            prefill_ms,
+            decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
+            finish_reason,
+        })
+    }
+}

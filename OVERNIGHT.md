@@ -27,3 +27,9 @@
   - Live Inkling (`/home/ash/models/inkling`) pre-pin RAM guard: exited cleanly in `4.97s` at `167 MiB` RssAnon (`needed=6277 / available=4841 / reserve=3072 / budget=1769 MiB`), zero `ram_low` OOM.
   - `[profile.hillclimb]` with `lto="thin"` measured `48.8s` 1-kernel / `35.7s` restore (slower than `[profile.release]` `33.4s`/`28.6s` at `-j1` — will switch to `lto = false` in overnight polish pass and re-measure!).
   - `v0.2.0-dev14` installed atomically (`previous -> v0.1.5` intact).
+- `2026-12-14T23:54-03:00` — **Wave 3 (`TASK-18` 4C-1/4C-2/4C-3/4D) verified & committed:**
+  - `sh scripts/verify-cpu.sh`: **rc=0** (`57.185s` on Desktop).
+  - Native strict all-crates Clippy (`inkwell-cuda`, `inkwell-engine`, `inkwell-cli --features cuda,server`): **0 warnings** (`48.437s`).
+  - `[profile.hillclimb]` (`lto = false, codegen-units = 16`): 1-kernel `.cu` edit `33.766s`, cache-hit restore `33.131s` (`0.635s` CUDA delta!).
+  - `bash scripts/verify-gpu.sh`: **rc=0** (`72/72` native CUDA tests, byte-exact greedy CLI parity, peak VRAM `4,948 MiB`, `status=pass`).
+  - `v0.2.0-dev15` installed atomically (`previous -> v0.1.5` intact).

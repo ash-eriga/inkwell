@@ -1,0 +1,146 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+use inkwell_core::ModelKind;
+use super::Backend;
+use super::types::{EngineError, GenParams, GenChunk, GenStats};
+
+/// GPU-free backend with a deterministic toy tokenizer and a canned reply.
+///
+/// Encoding maps each byte to an id, offset by `1 << 20` with special tokens on
+/// and `1 << 21` with them off, so a test can tell a template run from a content
+/// run by looking at the ids alone.
+#[derive(Debug, Clone)]
+pub struct MockBackend {
+    pub(super) reply: Vec<GenChunk>,
+    pub(super) ctx: usize,
+}
+
+impl Default for MockBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[allow(dead_code)]
+impl MockBackend {
+    /// Mock backend with the default canned reply.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            reply: Vec::new(),
+            ctx: 4096,
+        }
+    }
+
+    /// Mock backend that streams `reply` instead of the canned text: this is how
+    /// the server tests drive a tool-call or reasoning stream.
+    #[must_use]
+    pub fn with_reply(reply: Vec<GenChunk>) -> Self {
+        Self { reply, ctx: 4096 }
+    }
+}
+
+impl Backend for MockBackend {
+    fn model_id(&self) -> &'static str {
+        "inkling-2-mini-mock"
+    }
+
+    fn max_ctx(&self) -> usize {
+        self.ctx
+    }
+
+    fn model_kind(&self) -> ModelKind {
+        ModelKind::Inkling2Mini
+    }
+
+    fn encode(&self, text: &str, special: bool) -> Result<Vec<u32>, EngineError> {
+        let base: u32 = if special { 1 << 20 } else { 1 << 21 };
+        Ok(text.bytes().map(|b| u32::from(b) + base).collect())
+    }
+
+    fn eos_id(&self) -> u32 {
+        0
+    }
+
+    fn token_id(&self, tok: &str) -> Option<u32> {
+        match tok {
+            "<|endoftext|>" => Some(1),
+            "<|message_model|>" => Some(3),
+            "<|content_text|>" => Some(4),
+            "<|content_thinking|>" => Some(5),
+            "<|content_invoke_tool_json|>" => Some(6),
+            "<|end_message|>" => Some(7),
+            _ => None,
+        }
+    }
+
+    fn generate(
+        &mut self,
+        prompt: &[u32],
+        params: &GenParams,
+        cancel: &AtomicBool,
+        sink: &mut dyn FnMut(GenChunk) -> bool,
+    ) -> Result<GenStats, EngineError> {
+        if prompt.is_empty() {
+            return Err(EngineError::EmptyPrompt);
+        }
+        if prompt.len() > self.ctx {
+            return Err(EngineError::PromptTooLong {
+                len: prompt.len(),
+                max_ctx: self.ctx,
+            });
+        }
+        let prefill_start = Instant::now();
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        let pieces = if self.reply.is_empty() {
+            vec![
+                GenChunk::Content("Mock reply: ".to_owned()),
+                GenChunk::Content(format!("{} prompt tokens", prompt.len())),
+                GenChunk::Content(".".to_owned()),
+            ]
+        } else {
+            self.reply.clone()
+        };
+        let decode_start = Instant::now();
+        let mut completion_tokens = 0usize;
+        let mut finish_reason = "stop";
+        for piece in pieces {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if completion_tokens >= params.max_tokens {
+                finish_reason = "length";
+                break;
+            }
+            if let GenChunk::Content(text) = &piece {
+                if let Some(stop) = stop_prefix(text, &params.stop) {
+                    if stop > 0 {
+                        let _ = sink(GenChunk::Content(text[..stop].to_owned()));
+                        completion_tokens += 1;
+                    }
+                    break;
+                }
+            }
+            if !sink(piece) {
+                break;
+            }
+            completion_tokens += 1;
+        }
+        Ok(GenStats {
+            prompt_tokens: prompt.len(),
+            prefilled_tokens: prompt.len(),
+            completion_tokens,
+            prefill_ms,
+            decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
+            finish_reason,
+        })
+    }
+}
+
+/// Byte offset where the first stop sequence starts in `text`.
+pub(super) fn stop_prefix(text: &str, stop: &[String]) -> Option<usize> {
+    stop.iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| text.find(s.as_str()))
+        .min()
+}

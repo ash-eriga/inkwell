@@ -1,0 +1,236 @@
+use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
+
+impl Engine {
+    /// Open the Qwen4 checkpoint named by `INKWELL_MODEL` (a directory).
+    ///
+    /// # Errors
+    /// Missing env, [`Error::Format`] on a checkpoint mismatch, or any CUDA
+    /// failure.
+    pub fn new(config: &ModelConfig) -> Result<Self> {
+        let dir = inkwell_core::runtime_config::startup_var_os("INKWELL_MODEL").ok_or_else(|| {
+            Error::Invalid("INKWELL_MODEL must name the checkpoint directory".to_owned())
+        })?;
+        Self::open(config, dir.as_os_str())
+    }
+
+    /// Open `dir` as a Qwen4-35B-A3B EXL3 checkpoint.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for a non-Qwen4 config; loader errors below.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one load-allocate-prime sequence over the checkpoint's subsystems"
+    )]
+    pub fn open(config: &ModelConfig, dir: &std::ffi::OsStr) -> Result<Self> {
+        let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
+        let ModelConfig::Qwen4(cfg) = config else {
+            return Err(Error::Unsupported(
+                "the qwen4 engine only serves Qwen4-35B-A3B checkpoints".to_owned(),
+            ));
+        };
+        check_geometry(cfg)?;
+        let drafts = runtime.qwen4().mtp_drafts;
+        let reclaim_mtp = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.reclaim_mtp);
+        if reclaim_mtp && drafts > 0 {
+            return Err(Error::Invalid(
+                "INKWELL_Q4_RECLAIM_MTP requires INKWELL_MTP_DRAFTS=0".to_owned(),
+            ));
+        }
+        let gpu = GpuContext::open(0)?;
+        // Load the Qwen4 nvcc module once the context exists (fail-closed:
+        // the launchers fall back to the runtime-linked kernels when the
+        // module is unavailable or disabled via INKWELL_NO_Q4_CUBIN).
+        let _q4c = inkwell_cuda::q4cubin::init();
+        let (free, total) = inkwell_cuda::sys::mem_info()?;
+        let prefill_rows = prefill::pf_rows();
+        let resources = runtime.resources();
+        let ceiling = vram_ceiling(total, resources.vram_cap_mib, resources.vram_reserve_mib);
+        let fixed_scratch = SCRATCH_CAP + prefill::scratch_budget(prefill_rows);
+        let perm_cap = perm_budget(free, total, ceiling, fixed_scratch);
+        if perm_cap == 0 {
+            let used_mib = total.saturating_sub(free) / mib(1);
+            let free_mib = free / mib(1);
+            let total_mib = total / mib(1);
+            let ceiling_mib = ceiling / mib(1);
+            return Err(Error::Invalid(format!(
+                "not enough free GPU memory for Qwen4 ({free_mib} MiB free of {total_mib} MiB; {used_mib} MiB already in use, ceiling {ceiling_mib} MiB). Close another Inkwell instance or GPU-heavy app, or adjust the reserve with `inkwell profile`."
+            )));
+        }
+        let mut ring = PinnedRing::standard()?;
+        // one group's worst case: 4 draft nodes x (32 KiB embedding + ids +
+        // token slot) plus the batched verdict readback, and the accepted
+        // re-appends stay on `ring`
+        let chain_ring = PinnedRing::new(512 * 1024, 512 * 1024)?;
+        let mut perm = VramArena::with_capacity(gpu.device, perm_cap)?;
+        let mut scratch_a = VramArena::with_capacity(gpu.device, SCRATCH_CAP)?;
+        let w = Weights::load(
+            std::path::Path::new(dir),
+            &mut ring,
+            &mut perm,
+            &gpu.streams.h2d,
+        )?;
+        let cap = ctx_capacity();
+        let nvfp4 = resources.kv_mode == inkwell_core::runtime_config::KvMode::Nvfp4Ram;
+        let mut plan = build_plan(&w, &mut perm, &mut ring, &gpu, cap, nvfp4, prefill_rows)?;
+        let mut sources = ExpertSources::build(&w.dir, w.config.n_layer, w.config.n_expert as usize)?;
+        let mtp_sources = ExpertSources::build_mtp(&w.dir, w.config.n_expert as usize)?;
+        let mtp_geom = w.mtp_expert_geom.clone();
+        // All MTP experts resident: the drafter's node routes 8 of 256 per
+        // call, and a single-layer pager cannot evict (every slot protects
+        // layer 0), so the bank holds the whole node's expert set. It is
+        // placed first; the trunk bank takes what remains.
+        let mtp_pool = mtp_geom.total * w.config.n_expert as usize;
+        plan.mtp_slot_bytes = mtp_geom.total;
+        if !reclaim_mtp {
+            plan.mtp_bank = perm.alloc(mtp_pool)?;
+        }
+        plan.mtp_kv = perm.alloc(MTP_KV_POS * MTP_CELL)?;
+        // The trunk device pager: its device tables come out of `perm`
+        // first (the bank takes what remains), then the pinned expert pool
+        // is filled so every miss fills in-stream from pinned memory.
+        let bank_budget = if nvfp4 {
+            perm.free().saturating_sub(perm.used().next_multiple_of(256) - perm.used())
+        } else {
+            perm.free().min(1960 * 1024 * 1024 + if reclaim_mtp { mtp_pool } else { 0 })
+        };
+        // Five verify rows use the host pager's NP4 + NP1 split.
+        // Do not switch pager owners between groups as context trims drafts.
+        let (dp, bank_budget) = if drafts == MAX_DRAFTS || inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HOST_RAM_MB").is_some() {
+            (None, bank_budget)
+        } else { dp::Dp::build(
+            &mut perm,
+            w.config.n_layer as usize,
+            w.config.n_expert as usize,
+            w.pager_layout().slot_bytes(),
+            bank_budget,
+        ) };
+        if let Some(d) = &dp {
+            d.fill_pool(&w, &sources)?;
+            if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
+                eprintln!("dpdbg: after fill_pool free {}", perm.free());
+            }
+            d.upload_tables()?;
+            if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
+                eprintln!("dpdbg: after upload free {}, pool {}", perm.free(), bank_budget);
+            }
+        }
+        if dp.is_none() {
+            sources.preload_host_ram(&w)?;
+        }
+        let pool = bank_budget;
+        plan.slot_bytes = w.pager_layout().slot_bytes();
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
+            eprintln!("dpdbg: pre-bank free {} need {}", perm.free(), pool);
+        }
+        plan.bank = perm.alloc(pool)?;
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
+            let layers = plan.attn.iter().flatten().count();
+            let slab_bytes: usize = plan.attn.iter().flatten().map(|a| a.kv.len()).sum();
+            let work_bytes = plan.kv_ram_work.as_ref().map_or(0, kv_ram::Work::bytes);
+            let ram = if nvfp4 { layers * cap * k::KV_NVFP4_CELL_BYTES } else { 0 };
+            let mode = if nvfp4 { "nvfp4_ram" } else { "fp16_vram" };
+            #[expect(clippy::cast_precision_loss, reason = "byte counters are rounded for informational MiB output")]
+            let mib_display = |bytes: usize| bytes as f64 / 1_048_576.0;
+            eprintln!("kv_mode={mode} kv_vram_mib={:.6} kv_ram_mib={:.6} bank_slots={}",
+                mib_display(slab_bytes + work_bytes), mib_display(ram),
+                plan.bank.len() / plan.slot_bytes);
+            eprintln!("vram_ceiling_mib={:.3} vram_used_now_mib={:.3} perm_cap_mib={:.3} bank_slots={}",
+                mib_display(ceiling),
+                mib_display(total.saturating_sub(free)), mib_display(perm_cap),
+                plan.bank.len() / plan.slot_bytes);
+        }
+        let pager = Pager::new(
+            w.pager_layout(),
+            w.config.n_layer as usize,
+            plan.bank.len(),
+        );
+        let mut mtp_pager = Pager::new(
+            inkwell_pager::ExpertLayout {
+                bytes_per_expert: vec![mtp_geom.total; 1],
+                n_expert: w.config.n_expert as usize,
+                n_expert_used: w.config.n_expert_used as usize,
+            },
+            1,
+            if reclaim_mtp { mtp_geom.total } else { plan.mtp_bank.len() },
+        );
+        // Prime the MTP pager: resolve every expert once (all hits after
+        // this), stage each into its slot, and clear the fill plan.
+        if !reclaim_mtp {
+            let n_exp = w.config.n_expert as usize;
+            let ids: Vec<u32> = (0..w.config.n_expert).collect();
+            let mut slots = Vec::with_capacity(n_exp);
+            mtp_pager.resolve_into(0, &ids, &mut slots);
+            let mut pending = 0usize;
+            for (&e, &slot) in ids.iter().zip(&slots) {
+                moe::stage_expert_pub(
+                    &w,
+                    &mtp_sources,
+                    &plan.mtp_bank,
+                    plan.mtp_slot_bytes,
+                    &mtp_geom,
+                    0,
+                    e,
+                    slot,
+                    &mut ring,
+                    &gpu.streams.h2d,
+                )?;
+                pending += mtp_geom.total;
+                if pending >= 160 * 1024 * 1024 {
+                    gpu.streams.h2d.synchronize()?;
+                    ring.reset();
+                    pending = 0;
+                }
+            }
+            mtp_pager.drain_fills(&mut Vec::new());
+            gpu.streams.h2d.synchronize()?;
+            ring.reset();
+        }
+        let scratch = Scratch::new(&mut scratch_a, MAX_ROWS)?;
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
+            let (free, total) = inkwell_cuda::sys::mem_info()?;
+            eprintln!(
+                "memdbg: perm cap {} MiB used {} free {}, bank {} MiB ({} slots x {} KiB), \
+                 mtp_bank {} MiB, scratch {} MiB, device free {} of {} MiB",
+                perm_cap / mib(1),
+                perm.used() / mib(1),
+                perm.free() / mib(1),
+                plan.bank.len() / mib(1),
+                plan.bank.len() / plan.slot_bytes.max(1),
+                plan.slot_bytes / 1024,
+                plan.mtp_bank.len() / mib(1),
+                SCRATCH_CAP / mib(1),
+                free / mib(1),
+                total / mib(1),
+            );
+        }
+        let mut engine = Self {
+            w,
+            gpu,
+            perm,
+            scratch_a,
+            scratch,
+            ring,
+            chain_ring,
+            plan,
+            pager,
+            sources,
+            dp,
+            mtp_pager,
+            mtp_sources,
+            sess: Sess::default(),
+            sampler: Sampler::default(),
+            penalties: Penalties::default(),
+            rng: Rng::new(0x5154_4f4b_454e_3535),
+            samp_scratch: SamplerScratch::new(64),
+            drafts,
+            reclaim_mtp,
+            prefill_rows,
+            force_reject: inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.force_reject),
+            h2d_ev: CudaEvent::dependency()?,
+        };
+        // The staging stream must be quiet before the event sees first use.
+        engine.gpu.streams.h2d.synchronize()?;
+        engine.clear_recurrent_state()?;
+        Ok(engine)
+    }
+}
