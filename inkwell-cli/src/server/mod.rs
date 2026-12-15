@@ -1,0 +1,210 @@
+//! OpenAI-compatible HTTP/1.1 + SSE inference server (`inkwell serve`).
+//!
+//! One inference worker thread owns the backend; connection threads only parse
+//! requests and write responses. SSE bytes are therefore never written while the
+//! generation lock is held.
+
+mod admission;
+mod http;
+mod sse;
+mod routes;
+mod types;
+mod validation;
+mod streaming;
+#[cfg(test)]
+mod tests;
+use std::io::ErrorKind;
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self};
+use std::sync::Arc;
+use std::time::Duration;
+use crate::backend::{Backend, EngineError};
+use crate::chat_template::parse_effort;
+use admission::{ServerInfo, InferJob, dispatch_job};
+use http::write_error;
+use routes::{ROUTES, handle_conn};
+use streaming::unix_secs;
+
+/// Set by the SIGINT handler; every loop checks it.
+static STOP_SERVER: AtomicBool = AtomicBool::new(false);
+/// Completion id sequence.
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Requests allowed to queue behind the single inference worker.
+const MAX_PENDING_JOBS: usize = 64;
+/// Concurrent connection cap; extra connections get a retryable 503.
+const MAX_ACTIVE_CONNS: u64 = 256;
+/// Header lines a request may carry before its blank terminator.
+const MAX_HEADERS: usize = 128;
+/// Largest body any endpoint accepts.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Largest body `/tokenize` accepts: bigger text only monopolizes the worker.
+const MAX_TOKENIZE_BYTES: usize = 1024 * 1024;
+/// How often a non-streaming reply checks whether its client is still there.
+const PEER_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// `/tokenize`'s wait for the shared worker.
+const TOKENIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// `max_tokens` a request gets when it names none.
+const DEFAULT_MAX_TOKENS: usize = 2048;
+/// The API caps `stop` at four sequences.
+const MAX_STOP_SEQUENCES: usize = 4;
+
+/// Server launch configuration.
+#[derive(Debug, Clone)]
+pub struct ServeOpts {
+    /// Checkpoint directory or label, echoed in the banner.
+    pub model: String,
+    /// Bind host (default `127.0.0.1`).
+    pub host: String,
+    /// Bind port (default `8080`); `0` lets the OS pick one.
+    pub port: u16,
+    /// Maximum context window.
+    pub ctx: usize,
+    /// Reasoning effort for requests that omit `reasoning_effort`.
+    pub default_effort: String,
+}
+
+/// Serve until SIGINT, loading nothing: the caller passes a ready backend.
+///
+/// # Errors
+///
+/// [`EngineError::Unsupported`] for an invalid default effort,
+/// [`EngineError::Internal`] when the listener cannot bind.
+pub fn run_server(opts: &ServeOpts, backend: Box<dyn Backend>) -> Result<(), EngineError> {
+    let default_effort = parse_effort(Some(&opts.default_effort))?;
+    let addr = format!("{}:{}", opts.host, opts.port);
+    let listener = TcpListener::bind(&addr).map_err(|e| {
+        eprintln!("inkwell serve: failed to bind {addr}: {e}");
+        EngineError::Internal("server bind failed")
+    })?;
+    listener.set_nonblocking(true).map_err(|e| {
+        eprintln!("inkwell serve: failed to configure the listener: {e}");
+        EngineError::Internal("server listener setup failed")
+    })?;
+    let bound = listener
+        .local_addr()
+        .map_err(|_| EngineError::Internal("server listener has no local address"))?;
+    eprintln!(
+        "\ninkwell server listening on http://{bound}\n  model:     {}\n  max_ctx:   {}\n  served as: {}\n  endpoints: {}\n",
+        opts.model,
+        opts.ctx,
+        backend.model_id(),
+        ROUTES
+            .iter()
+            .map(|(path, method)| format!("{method} {path}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    let info = ServerInfo {
+        model_id: backend.model_id().to_owned(),
+        max_ctx: backend.max_ctx(),
+        kind: backend.model_kind(),
+        default_effort,
+        created: unix_secs(),
+        jobs: None,
+        active_conns: AtomicU64::new(0),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let previous = install_sigint_handler();
+    serve_with(listener, backend, info, &stop);
+    #[cfg(unix)]
+    restore_sigint_handler(previous);
+    eprintln!("\ninkwell server stopped.");
+    Ok(())
+}
+
+#[cfg(unix)]
+extern "C" fn handle_sigint(_sig: libc::c_int) {
+    STOP_SERVER.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_sigint_handler() -> libc::sighandler_t {
+    STOP_SERVER.store(false, Ordering::SeqCst);
+    // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
+    unsafe { libc::signal(libc::SIGINT, handle_sigint as *const () as libc::sighandler_t) }
+}
+
+#[cfg(unix)]
+fn restore_sigint_handler(previous: libc::sighandler_t) {
+    // SAFETY: restoring the handler this process had before `install_sigint_handler`.
+    unsafe {
+        let _ = libc::signal(libc::SIGINT, previous);
+    }
+}
+
+/// `true` when the server should stop: caller-requested or SIGINT.
+fn stop_requested(stop: &AtomicBool) -> bool {
+    stop.load(Ordering::Relaxed) || STOP_SERVER.load(Ordering::Relaxed)
+}
+
+/// Serve a bound listener until `stop` is set. Split out so tests can bind an
+/// ephemeral port and stop the server deterministically.
+fn try_admit_connection(active: &AtomicU64) -> bool {
+    let mut count = active.load(Ordering::Relaxed);
+    while count < MAX_ACTIVE_CONNS {
+        match active.compare_exchange_weak(count, count + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(observed) => count = observed,
+        }
+    }
+    false
+}
+
+fn serve_with(
+    listener: TcpListener,
+    mut backend: Box<dyn Backend>,
+    info: ServerInfo,
+    stop: &Arc<AtomicBool>,
+) {
+    let (job_tx, job_rx) = mpsc::sync_channel::<InferJob>(MAX_PENDING_JOBS);
+    let info = Arc::new(info.with_jobs(job_tx));
+
+    let accept_info = Arc::clone(&info);
+    let accept_stop = Arc::clone(stop);
+    let accept = std::thread::spawn(move || {
+        while !stop_requested(&accept_stop) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    // Linux does not inherit O_NONBLOCK from the listener.
+                    let _ = stream.set_nonblocking(false);
+                    // A token is small and latency-critical: Nagle would hold it
+                    // back waiting for data the client already gave up on.
+                    let _ = stream.set_nodelay(true);
+                    if !try_admit_connection(&accept_info.active_conns) {
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = write_error(
+                            &mut stream,
+                            503,
+                            "service_unavailable",
+                            "too many active connections",
+                        );
+                        continue;
+                    }
+                    let conn_info = Arc::clone(&accept_info);
+                    std::thread::spawn(move || {
+                        let _ = handle_conn(stream, &conn_info);
+                        conn_info.active_conns.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    while !stop_requested(stop) {
+        match job_rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(job) => dispatch_job(backend.as_mut(), job),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(info);
+    let _ = accept.join();
+}

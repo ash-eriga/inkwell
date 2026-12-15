@@ -7,10 +7,10 @@
 - **Custom EXL3 CUDA kernels** (`crates/inkwell-cuda`):
   - Exact-track dense and 8-wide MoE GEMV kernels with fail-closed Pascal SASS NOP-stripping (`ch2nopless`), `ch2_mul16_lo` PRMT pairing, batched dense attention projections (`gemv_batchf`), fused attention gate/sink/relbias (`decode_fuse.cuh`), and vectorized Hadamard (`HADVEC`).
   - Adaptive chunked prefill engine (`chunk=1024` default, threshold 24 tokens in chat/serve) with dynamic arena allocation, active-expert H2D coalescing, cache-scratch overlap, and automatic per-architecture GEMM dispatch (`gpu_caps.cuh`):
-    - **Turing / Ampere / Ada / Hopper (`sm_75+` with Tensor Cores)**: INT8 Tensor Core `IMMA` dense and grouped MoE GEMMs (`prefill_tc_i8.cuh`, `mma.sync.aligned.m16n8k32` on `sm_80+` and `4× m8n8k16` on `sm_75`; override with `INKWELL_PF_TC=0|1`).
+    - **Turing / Ampere / Ada / Hopper (`sm_75+` with Tensor Cores)**: INT8 Tensor Core `IMMA` dense and grouped MoE GEMMs (`prefill_tc_i8.cuh`, `mma.sync.aligned.m16n8k32` on `sm_80+` and `4× m8n8k16` on `sm_75`).
     - **Pascal GP102/104/106 (`sm_61`) & non-TC Turing**: centered INT8 `dp4a` dense and grouped MoE GEMMs (`358.5 tok/s` @ 512, `354.5 tok/s` @ 4K on GTX 1060 6 GB).
-    - **Tesla P100 (`sm_60`)**: native `half2`/`__hfma2` FP16 EXL3 prefill kernels (`prefill_fp16.cuh`, `INKWELL_PF_FP16=0|1`) with software `dp4a` guards (`ink_bytesum_u32()`).
-    - **Fallback**: bit-exact FP32 (`INKWELL_PF_INT8=0`).
+    - **Tesla P100 (`sm_60`)**: native `half2`/`__hfma2` FP16 EXL3 prefill kernels (`prefill_fp16.cuh`) with software `dp4a` guards (`ink_bytesum_u32()`).
+    - **Fallback**: bit-exact FP32.
   - Quantized KV cache (`K8V4` + `INT8`/`FP8`/`K8V6`/`K4V2`) with single-pass GQA3 decode attention (`attn_kvq_gqa3.cuh`) and 16-row paired head-major `K8V4` layout across decode and flash prefill. Auto-defaults keep `F16` up to `8,192` tokens and switch to `K8V4` + `dp4a` above `8,192` tokens.
   - **Dynamic GPU-agnostic VRAM placement**: GPUs `> 6.5 GiB` automatically size resident expert layers and per-layer cache from free VRAM (placing all `24/24` MoE layers on GPU on 12/16/24 GB cards such as Tesla P100 16 GB), while GPUs `<= 6.5 GiB` preserve the exact tuned 6 GB GTX 1060 profile (`10/24` resident layers + DP-tuned `kslot` cache ladder up to `1,264 MiB`).
   - **7-arch CUDA fatbin**: native CUBINs for `sm_60, sm_61, sm_75, sm_80, sm_86, sm_89, sm_90` plus `compute_90` PTX forward compatibility (both `inkwell` and bundled `libggml-cuda.so`).
@@ -103,6 +103,29 @@ curl http://127.0.0.1:8080/v1/chat/completions \
     "max_tokens": 128
   }'
 ```
+
+## Verification and Benchmarks
+
+Run the CPU tests, strict Clippy, and baseline ISA checks without CUDA:
+
+```sh
+sh scripts/verify-cpu.sh
+```
+
+On a CUDA host, verify native tests and greedy CLI parity, then run a sampled official benchmark with full expert RAM residency:
+
+```sh
+scripts/verify-gpu.sh --model /path/to/checkpoint --inkwell-bin ./target/release/inkwell
+INKWELL_BIN=./target/release/inkwell bash scripts/official-bench.sh --model /path/to/checkpoint --ctx 65536
+```
+
+The GPU parity check is not a speed benchmark. Use the same checkpoint and workload when comparing changes to a frozen baseline:
+
+```sh
+scripts/hillclimb.sh --model /path/to/checkpoint --ctx 65536 --baseline benchmarks/baselines/gtx1060-qwen4-64k.json
+```
+
+See [the benchmark policy](docs/BENCHMARK_POLICY.md) and [baseline recording instructions](benchmarks/baselines/README.md).
 
 ## Workspace Layout
 
