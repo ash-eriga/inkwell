@@ -95,3 +95,9 @@
 - `2026-12-15T03:25-03:00` — **`TASK-19` Step 8 (`H15a` immediate H2D fills — Rank #1) KEPT & COMMITTED:**
   - Byte-exact greedy CLI parity (`4e71c6da...` M4 & M0).
   - `D32` (`--profile dedicated`, `0` SSD reads): **`23.8 -> 24.2 tok/s` median (`24.5` max, `+0.4` median / `+0.5` max, `5,679 MiB` VRAM)**! (Note: `Desk32` ran during an external `qemu` RAM/VRAM spike and hit SSD offload; `Desk32` zero-SSD will be re-confirmed on the next clean pass.)
+
+- `2026-12-15T03:58-03:00` — **`TASK-19` Step 9 (`H14 + H9 + H18` host/transfer dead-work stack) KEPT & COMMITTED:**
+  - `H14` (skip unread sampled verify argmax) + `H9` (packed single-upload MoE descriptors) + `H18` (in-place pinned logit borrow + 1× BF16 embedding broadcast).
+  - Byte-exact greedy CLI parity (`4e71c6da...` M4 & M0).
+  - `Desk32` (`<= 5,100 MiB`, `0` SSD reads): **`16.9 -> 18.8 tok/s` median (`18.2/18.8/18.9`, `+1.9 tok/s` / `+11.2%`, prefill `41.9 tok/s`, `4,942 MiB` VRAM)!**
+  - `D32` (`--profile dedicated`, `0` SSD reads): **new peak `24.8 tok/s`** (`15.2/23.8/24.8`, pass 0 jittered by external load, `5,678 MiB` VRAM).
