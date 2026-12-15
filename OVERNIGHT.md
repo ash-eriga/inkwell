@@ -55,3 +55,6 @@
   - Byte-exact greedy CLI parity (`4e71c6da...` M4 & M0), `retained_anchor_matches_replay` PASS.
   - `D32` (`--profile dedicated`, `0` SSD reads): **`22.7 -> 23.8 tok/s` median (`24.0` max, `+4.8%`)**.
   - `Desk32` (`<= 5,100 MiB`, `0` SSD reads): **`16.7 -> 16.9 tok/s` median (`17.0` max, `0` SSD reads, `4,941 MiB`)**.
+- `2026-12-15T01:02-03:00` — **`TASK-19` Step 5 (`H4` `qwen4_topk.cu`) DISCARDED (honest regression on real `sm_61`):**
+  - `topk_parity` 1/1 passed & greedy parity `4e71c6da...` exact, **but** two-pass GPU top-k tile sort regressed both arms (`D32: 23.8 -> 23.0 tok/s`, `Desk32: 16.9 -> 16.1 tok/s`, `+4 MiB` VRAM). Discarded cleanly.
+  - Kept the 4-line `crates/inkwell-cuda/build.rs` directory `rerun-if-changed` bugfix caught during H4 screening!

@@ -77,6 +77,10 @@ fn main() {
     let _cache_guard = lock(&cache.join(".lock"));
 
     let cubin = manifest.join("cubin");
+    // Cargo must also notice translation units added after the last scan.
+    for dir in [&kernels, &cubin] {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
     let sources = collect_files(&kernels, &["cu"]);
     assert!(!sources.is_empty(), "no .cu kernels found in {}", kernels.display());
     let headers = [kernels.as_path(), cubin.as_path()].into_iter()
