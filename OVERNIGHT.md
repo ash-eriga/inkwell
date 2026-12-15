@@ -83,3 +83,11 @@
   - `some_threshold_stays_one_gib_independent_of_reserve` pins authoritative semantics at reserve = 2 GiB (spare 1.5 GiB + some=25 stays RamActive; spare 0.5 GiB + some=25 trims; spare 1.5 GiB + full=25 trims). Test-only; engine lib green incl. new test.
   - Desktop RAM recovering (`3,715,056 kB` at 01:48) but still below 4,500 MiB full-arm threshold; Desktop agent continues self-poll.
 
+
+- `2026-12-15T02:39-03:00` — **Native GTX 1060 `sm_61` CUDA parity & `cuobjdump` SASS gates PASSED for `H12`, `H17`, and `H19`:**
+  - `H12` (NP=5 native fused MoE): `moe_fused_parity` `4/4` PASS (incl. NP5 vs NP4+NP1); NP5 `down` `115` regs, specialized rate `2/3/4` gate/up `78/80/80` regs, `3,744 B` static shared, `LOCAL:0` (`40 B` stack + `LDL` on gate/up noted for speed A/B).
+  - `H17` (`q4_fold_multi` + `q4_conv_verify`): `deltanet_verify_parity` `2/2` bitwise PASS; `fold` `56` regs / `2,048 B` static shared, `conv` `41` regs / `0 B` shared — zero stack/local, zero `LDL/STL`.
+  - `H19` (`gemv_f16_b` warp geometry): `1/1` (all 25 shape/row cases) bitwise PASS; scalar `18/24/28` regs, vec `1..5` `32/48/48/63/56` regs — zero shared/stack/local.
+- `2026-12-15T03:02-03:00` — **`TASK-19` Step 7 (`H10` async `ffn_shared` / `route_ids` overlap) DISCARDED (honest regression on real `sm_61`, `0` SSD reads):**
+  - Greedy parity `4e71c6da...` exact, **but** extra event/H2D readback sync regressed both arms at `ssd_reads=0`: `D32` `23.8 -> 23.0 tok/s` (`22.6/23.0/23.1`, `5,678 MiB`), `Desk32` `16.9 -> 16.4 tok/s` (`16.3/16.4/16.6`, `4,942 MiB`). Reverted cleanly.
+  - Cross-patch adversarial audit (`t19-adversarial-stack-audit.md`) found zero P0/P1 bugs across the full candidate stack; P2 polish packaged in `integration/t19-audit-p2-cleanup.zip`.
