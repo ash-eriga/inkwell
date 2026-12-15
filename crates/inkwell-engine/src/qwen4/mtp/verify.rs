@@ -25,6 +25,16 @@ pub(super) fn read_sample_logits(e: &mut Engine, src: &inkwell_cuda::DeviceSlice
     e.copy_to_host(src, n * 4)
 }
 
+fn after_anchor(
+    (base, head, len): (usize, usize, usize), pos: usize, cap: usize,
+) -> ((usize, usize, usize), usize) {
+    if len == cap {
+        ((base + 1, (head + 1) % cap, cap), 1)
+    } else {
+        ((if len == 0 { pos } else { base }, head, len + 1), 0)
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut sampling: Option<Sampling<'_>>) -> Result<GroupOut> {
     let pos = e.sess.tokens.len();
@@ -39,12 +49,11 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let mut drafts: Vec<u32> = Vec::with_capacity(kd);
     let original = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
     let victims = victim_count(original.2, kd);
-    let anchor = e.scratch.all("m_anchor");
+    let (anchored, skip_victims) = after_anchor(original, pos, MTP_KV_POS);
     let backup = e.scratch.all("m_victims");
     let cell = crate::qwen4::state::MTP_CELL;
     if kd > 0 {
-        k::conv_copy(&anchor, &e.scratch.row("m_res_in", 0), 8192, &e.gpu.streams.compute)?;
-        for j in 0..victims {
+        for j in skip_victims..victims {
             let slot = (original.1 + j) % MTP_KV_POS;
             k::conv_copy(&backup.range(j * cell, cell), &e.plan.mtp_kv.range(slot * cell, cell),
                 cell / 4, &e.gpu.streams.compute)?;
@@ -134,14 +143,14 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     fold(e, a)?;
     e.sess.tokens.extend_from_slice(&rows_tokens[..=a]);
     if kd > 0 {
-        for j in 0..victims {
+        // Link zero already used the trunk residual. Later links write
+        // distinct cells, so rewind around it rather than rebuilding it.
+        for j in skip_victims..victims {
             let slot = (original.1 + j) % MTP_KV_POS;
             k::conv_copy(&e.plan.mtp_kv.range(slot * cell, cell), &backup.range(j * cell, cell),
                 cell / 4, &e.gpu.streams.compute)?;
         }
-        (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = original;
-        set_res_in(e, &anchor)?;
-        push_cell_impl(e, t0, pos, CellInput::Chain)?;
+        (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = anchored;
         for (j, d) in drafts[..a].iter().enumerate() {
             let res = e.scratch.row("res", j);
             set_res_in(e, &res)?;
@@ -156,6 +165,52 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         emitted,
         next,
     })
+}
+
+#[test]
+fn retained_anchor_matches_replay() {
+    use std::collections::VecDeque;
+    const CAP: usize = 8;
+    const POS: usize = 100;
+    for head in 0..CAP {
+        for len in 0..=CAP {
+            for kd in 1..=4 {
+                for accepted in 0..=kd {
+                    let original = (POS - len, head, len);
+                    let mut cells = [0; CAP];
+                    for j in 0..len {
+                        cells[(head + j) % CAP] = j + 1;
+                    }
+                    let before = cells;
+                    let mut index = (head + len) % CAP;
+                    for j in 0..kd {
+                        cells[index] = if j == 0 { 100 } else { 200 + j };
+                        index = (index + 1) % CAP;
+                    }
+                    let ((mut base, mut first, mut live), skip) = after_anchor(original, POS, CAP);
+                    for j in skip..(len + kd).saturating_sub(CAP) {
+                        let slot = (head + j) % CAP;
+                        cells[slot] = before[slot];
+                    }
+                    for j in 0..accepted {
+                        if live == CAP {
+                            first = (first + 1) % CAP;
+                            base += 1;
+                            live -= 1;
+                        }
+                        cells[(first + live) % CAP] = 101 + j;
+                        live += 1;
+                    }
+                    let mut expected: VecDeque<_> = (1..=len).collect();
+                    expected.extend(100..=100 + accepted);
+                    while expected.len() > CAP { expected.pop_front(); }
+                    assert_eq!(base + live, POS + accepted + 1);
+                    assert_eq!(live, expected.len());
+                    assert!((0..live).map(|j| cells[(first + j) % CAP]).eq(expected));
+                }
+            }
+        }
+    }
 }
 
 /// The verify batch's pass (layers + head) with row marks collected.

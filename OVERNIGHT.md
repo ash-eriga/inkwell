@@ -51,3 +51,7 @@
   - Byte-exact greedy CLI parity (`4e71c6da...` M4 & M0), net `-4` LOC.
   - `Desk32`: **`13.8 -> 16.7 tok/s` median (`17.1` max, `4,941 MiB` VRAM)**.
   - `D32`: **`22.7 tok/s` median (`23.1` max, `0` SSD reads, `5,677 MiB` VRAM)**.
+- `2026-12-15T00:58-03:00` — **`TASK-19` Step 4 (`H6` skip redundant `t0` MTP KV re-push) KEPT & COMMITTED:**
+  - Byte-exact greedy CLI parity (`4e71c6da...` M4 & M0), `retained_anchor_matches_replay` PASS.
+  - `D32` (`--profile dedicated`, `0` SSD reads): **`22.7 -> 23.8 tok/s` median (`24.0` max, `+4.8%`)**.
+  - `Desk32` (`<= 5,100 MiB`, `0` SSD reads): **`16.7 -> 16.9 tok/s` median (`17.0` max, `0` SSD reads, `4,941 MiB`)**.
