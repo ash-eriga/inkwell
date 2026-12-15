@@ -267,6 +267,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn high_headroom_ignores_partial_stalls_but_not_full_stalls() {
+        for (spare, some, full, expected) in [
+            (1024, Some(25.0), None, 192),
+            (1024, None, Some(25.0), 64),
+            (1023, Some(20.0), None, 64),
+        ] {
+            let mut cache = SmartMemory::new("all", 192, 2 * MIB).unwrap();
+            cache.reserve = 1024 * MIB;
+            cache.update(&PressureSample { available: 2048 * MIB, ..PressureSample::default() });
+            for id in 0..192 {
+                cache.admit((0, id), &[1]);
+            }
+            assert_eq!(cache.resident(), 192);
+            cache.update(&PressureSample {
+                available: (1024 + spare) * MIB, some, full, ..PressureSample::default()
+            });
+            assert_eq!(cache.resident(), expected);
+            assert_eq!(cache.tier, Some(if expected == 192 {
+                MemoryTier::RamActive
+            } else {
+                MemoryTier::RamConstrained
+            }));
+        }
+    }
+
+    #[test]
+    fn some_threshold_stays_one_gib_independent_of_reserve() {
+        for (spare, some, full, expected) in [
+            (1536, Some(25.0), None, 192),
+            (512, Some(25.0), None, 64),
+            (1536, None, Some(25.0), 64),
+        ] {
+            let mut cache = SmartMemory::new("all", 192, 2 * MIB).unwrap();
+            cache.reserve = 2048 * MIB;
+            cache.update(&PressureSample { available: 4096 * MIB, ..PressureSample::default() });
+            for id in 0..192 {
+                cache.admit((0, id), &[1]);
+            }
+            assert_eq!(cache.resident(), 192);
+            cache.update(&PressureSample {
+                available: (2048 + spare) * MIB, some, full, ..PressureSample::default()
+            });
+            assert_eq!(cache.resident(), expected);
+            assert_eq!(cache.tier, Some(if expected == 192 {
+                MemoryTier::RamActive
+            } else {
+                MemoryTier::RamConstrained
+            }));
+        }
+    }
+
+    #[test]
     fn replacement_reuses_the_cold_slot_in_both_ram_tiers() {
         for tier in [MemoryTier::RamActive, MemoryTier::RamConstrained] {
             let mut cache = SmartMemory::new("all", 3, 4096).unwrap();

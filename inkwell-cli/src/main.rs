@@ -85,45 +85,9 @@ impl From<EngineError> for CliError {
     }
 }
 
-const KNOWN_RUNTIME_ENV: &[&str] = &[
-    "INKWELL_MTP_DRAFTS",
-    "INKWELL_POOL_MB",
-    "INKWELL_POOL_RESERVE_MB",
-    "INKWELL_Q4_ATTN_ONLINE_PF",
-    "INKWELL_Q4_ATTN_ONLINE_PP",
-    "INKWELL_Q4_ATTN_PF_SPLITS",
-    "INKWELL_Q4_DECODE_DP4A",
-    "INKWELL_Q4_DN_RESIDENT",
-    "INKWELL_Q4_GRAPHS",
-    "INKWELL_Q4_HC_F16_DP4A",
-    "INKWELL_Q4_HC_F16_GEMM",
-    "INKWELL_Q4_HC_NORM_F32",
-    "INKWELL_Q4_HOST_RAM_MB",
-    "INKWELL_Q4_HOST_RAM_PRELOAD",
-    "INKWELL_Q4_HOST_RAM_RESERVE_MB",
-    "INKWELL_Q4_KEEP_RESIDENCY",
-    "INKWELL_Q4_KV_CACHE",
-    "INKWELL_Q4_KV_MODE",
-    "INKWELL_Q4_MEMDBG",
-    "INKWELL_Q4_MOE_NARROW_DP4A",
-    "INKWELL_Q4_MOE_NARROW_MAX",
-    "INKWELL_Q4_MOE_NARROW_MIN",
-    "INKWELL_Q4_MOE_PANEL_MIN",
-    "INKWELL_Q4_MOE_WIDE_GROUPED",
-    "INKWELL_Q4_MOE_WIDE_GROUPED_MAX",
-    "INKWELL_Q4_NOFUSED",
-    "INKWELL_Q4_NO_DP",
-    "INKWELL_Q4_PANEL_FUSE",
-    "INKWELL_Q4_PF_ROWS",
-    "INKWELL_Q4_PROFILE",
-    "INKWELL_Q4_RECLAIM_MTP",
-    "INKWELL_Q4_VRAM_CAP_MB",
-    "INKWELL_Q4_VRAM_RESERVE_MB",
-];
-
 fn unknown_runtime_env(key: &str) -> Option<String> {
     if !["INKWELL_Q4_", "INKWELL_MTP_", "INKWELL_POOL_"].iter().any(|p| key.starts_with(p))
-        || KNOWN_RUNTIME_ENV.contains(&key) { return None; }
+        || inkwell_core::runtime_config::KNOWN_ENV_VARS.contains(&key) { return None; }
     let hint = if key == "INKWELL_Q4_DRAFTS" { " (did you mean INKWELL_MTP_DRAFTS?)" } else { "" };
     Some(format!("unknown runtime environment variable {key}{hint}"))
 }

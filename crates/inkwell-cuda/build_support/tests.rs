@@ -1,6 +1,25 @@
 use super::{env, fs, Path, fingerprint, nvcc_compile};
 
 #[test]
+fn new_cuda_source_has_a_watched_parent() {
+    let root = env::temp_dir().join(format!("inkwell-cuda-dirs-{}", std::process::id()));
+    let kernels = root.join("kernels");
+    let qwen4 = kernels.join("qwen4");
+    let cubin = root.join("cubin");
+    let nested = cubin.join("arch/sm61");
+    fs::create_dir_all(&qwen4).unwrap();
+    fs::create_dir_all(&nested).unwrap();
+    let watched: Vec<_> = super::collect_dirs(&kernels).into_iter().chain(super::collect_dirs(&cubin)).collect();
+    assert_eq!(watched, [kernels, qwen4.clone(), cubin.clone(), cubin.join("arch"), nested.clone()]);
+    for file in [qwen4.join("qwen4_topk.cu"), nested.join("new.cu")] {
+        assert!(!file.exists());
+        fs::write(&file, "").unwrap();
+        assert!(watched.iter().any(|dir| Some(dir.as_path()) == file.parent()));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn sdk_updates_at_the_same_path_change_the_clang_key() {
     let sdk = env::temp_dir().join(format!("inkwell-sdk-test-{}", std::process::id()));
     fs::create_dir_all(sdk.join("include")).expect("SDK fixture directory");

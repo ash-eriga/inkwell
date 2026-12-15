@@ -129,8 +129,7 @@ impl Weights {
         let md = ModelDir::open(dir)?;
         // The Engram table is read ~500 B/token at random offsets; random
         // advice stops readahead from caching unused neighbourhoods of a
-        // 10 GB sparse table (its touched pages are dropped after each
-        // lookup, see `ple::embed`).
+        // 10 GB sparse table.
         if let Some(ng) = md.ngram.as_ref() {
             for &t in &ng.shards {
                 // ng.shards holds tensor-table ids of the shard headers,

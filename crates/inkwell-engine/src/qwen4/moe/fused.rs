@@ -4,7 +4,7 @@ use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, Route, PinnedRing, 
     clippy::too_many_arguments,
     reason = "the engine context (weights, pager, bank, sources) is one coherent bundle"
 )]
-#[allow(clippy::too_many_lines, reason = "staging and launch share stream lifetime invariants")]
+#[expect(clippy::too_many_lines, reason = "staging and launch share stream lifetime invariants")]
 #[allow(clippy::similar_names, reason = "islot/ipairs/inp are one descriptor triple")]
 #[expect(
     clippy::many_single_char_names,

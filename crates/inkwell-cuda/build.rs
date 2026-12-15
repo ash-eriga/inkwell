@@ -26,7 +26,7 @@ mod cache;
 use cache::{fingerprint, lock, publish_archive};
 #[path = "build_support/compile.rs"]
 mod compile;
-use compile::{CLANG_FLAGS, Job, collect_files, compile_one, compiler_version, local_deps};
+use compile::{CLANG_FLAGS, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps};
 #[path = "build_support/cubin.rs"]
 mod cubin;
 use cubin::{NVCC_ENV, embed, nvcc_compile, q4_compile};
@@ -78,7 +78,7 @@ fn main() {
 
     let cubin = manifest.join("cubin");
     // Cargo must also notice translation units added after the last scan.
-    for dir in [&kernels, &cubin] {
+    for dir in collect_dirs(&kernels).into_iter().chain(collect_dirs(&cubin)) {
         println!("cargo:rerun-if-changed={}", dir.display());
     }
     let sources = collect_files(&kernels, &["cu"]);

@@ -7,6 +7,31 @@ use memmap2::Advice;
 use super::{ModelDir, ParsedShard, Shard, TensorEntry, name_hash};
 use super::shard::parse_shard;
 
+#[cfg(target_os = "linux")]
+#[test]
+fn offset_advice_crosses_pages_and_stops_at_tensor_end() {
+    let root = std::env::temp_dir().join(format!("inkwell-advice-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut header = br#"{"row":{"dtype":"U8","shape":[4097],"data_offsets":[0,4097]}}"#.to_vec();
+    header.resize(4088, b' ');
+    let mut file = 4088_u64.to_le_bytes().to_vec();
+    file.extend(header);
+    file.resize(8193, 0x37);
+    std::fs::write(root.join("test.safetensors"), file).unwrap();
+    let model = ModelDir::open(&root).unwrap();
+    let tensor = &model.tensors()[0];
+    for (off, len, expected) in [(0, 4096, (4096, 4096)), (4095, 32, (8191, 2))] {
+        assert_eq!(model.advice_offset(tensor, off, len).unwrap(), expected);
+        model.advise_willneed_offset(tensor, off, len).unwrap();
+        model.advise_dontneed_offset(tensor, off, len).unwrap();
+    }
+    assert!(model.advise_willneed_offset(tensor, 4097, 1).is_err());
+    assert!(model.advise_dontneed_offset(tensor, 4097, 1).is_err());
+    assert_eq!(model.data(tensor).unwrap(), &[0x37; 4097]);
+    drop(model);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(super) fn whole_pages(start: u64, end: u64, page: u64) -> Option<(i64, i64)> {
     if !page.is_power_of_two() {
@@ -269,14 +294,14 @@ impl ModelDir {
 
     fn advice_offset(&self, t: &TensorEntry, off: usize, len: usize) -> Result<(usize, usize)> {
         let data = self.data(t)?;
-        if len == 0 || off.checked_add(len).is_none_or(|end| end > data.len()) {
+        if len == 0 || off >= data.len() {
             return Err(Error::Format("tensor advice range out of bounds".into()));
         }
         let shard = &self.shards[t.shard as usize];
         let start = usize::try_from(shard.data_start.saturating_add(t.offset))
             .map_err(|_| Error::Format("tensor offset past address space".into()))?;
         // memmap2 rounds the address down and extends the length by the page offset.
-        Ok((start + off, len))
+        Ok((start + off, len.min(data.len() - off)))
     }
 
     /// Drop one tensor's cached pages (its shard range). After the loader

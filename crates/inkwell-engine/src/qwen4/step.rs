@@ -315,10 +315,8 @@ pub(crate) fn run_layers(
     // The host pager path may have evicted or refilled bank slots the
     // device pager believed it owned: drop every tag so the next dp visit
     // re-fills from the pool instead of trusting stale slot contents.
-    if let Some(d) = dp {
-        if rows > super::MAX_ROWS {
-            d.invalidate(ctx.compute)?;
-        }
+    if let Some(d) = dp.filter(|_| rows > 4) {
+        d.invalidate(ctx.compute)?;
     }
     if with_head {
         head(ctx, rows, head_mode)?;

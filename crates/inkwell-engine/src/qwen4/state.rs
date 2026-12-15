@@ -174,7 +174,6 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("ple_normed", rows * k::HC_MULT * k::N_EMBD, f),
         ("ple_conv", rows * k::HC_MULT * k::N_EMBD, f),
         // the MTP drafter's own planes (single-row use, between passes)
-        ("m_anchor", 8192, f),
         ("m_victims", super::MAX_DRAFTS * MTP_CELL, 1),
         ("m_res_in", rows * k::HC_MULT * k::N_EMBD, f),
         ("m_res_a", rows * k::HC_MULT * k::N_EMBD, f),

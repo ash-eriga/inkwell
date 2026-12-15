@@ -108,6 +108,33 @@ pub fn indices(
 
 const STAGE_BYTES: usize = super::MAX_ROWS * 2048 * 4;
 
+type PackedRow = Option<(u64, [u8; 66])>;
+
+fn cached_row(entry: &PackedRow, key: u64) -> Option<[u8; 66]> {
+    entry.filter(|(stored, _)| *stored == key).map(|(_, bytes)| bytes)
+}
+
+#[test]
+fn packed_cache_collision_preserves_exact_decoded_bits() {
+    let mut cache = [None; 2];
+    let mut a = [0x35; 66];
+    let mut b = [0x93; 66];
+    a[..2].copy_from_slice(&0x3c00_u16.to_le_bytes());
+    b[..2].copy_from_slice(&0x4000_u16.to_le_bytes());
+    let decode = |row: [u8; 66]| {
+        let mut decoded = [0.0; HEAD_DIM];
+        decode_ngram_row(&row, 4, Some(&[0.25; HEAD_DIM]), &mut decoded).unwrap();
+        decoded.map(f32::to_bits)
+    };
+    cache[1] = Some((1, a));
+    assert_eq!(decode(cached_row(&cache[1], 1).unwrap()), decode(a));
+    assert_eq!(cached_row(&cache[1], 3), None);
+    cache[1] = Some((3, b));
+    assert_eq!(cached_row(&cache[1], 1), None);
+    assert_eq!(decode(cached_row(&cache[1], 3).unwrap()), decode(b));
+    assert_ne!(decode(a), decode(b));
+}
+
 fn tail(committed: &[u32], prefix: &[u32]) -> ([u32; 2], usize) {
     let mut out = [0; 2];
     let mut start = 2;
@@ -134,11 +161,9 @@ fn fill(
         for (h, id) in ids.into_iter().enumerate() {
             let global = u64::from(id);
             let slot = id as usize % cache.len();
-            if let Some((key, bytes)) = cache[slot] {
-                if key == global {
-                    heads[h] = bytes;
-                    continue;
-                }
+            if let Some(bytes) = cached_row(&cache[slot], global) {
+                heads[h] = bytes;
+                continue;
             }
             let shard_rows = u64::from(ng.shard_rows);
             let shard = usize::try_from(global / shard_rows).unwrap_or(0);
@@ -148,7 +173,7 @@ fn fill(
         }
     }
     for &(_, _, _, _, tre, at) in &misses {
-        w.dir.advise_willneed_offset(tre, at, 66)?;
+        let _ = w.dir.advise_willneed_offset(tre, at, 66);
     }
     for &(r, h, global, slot, tre, at) in &misses {
         let bytes = w.dir.data(tre)?.get(at..at + 66)
@@ -157,7 +182,7 @@ fn fill(
         cache[slot] = Some((global, raw[r][h]));
     }
     for &(_, _, _, _, tre, at) in &misses {
-        w.dir.advise_dontneed_offset(tre, at, 66)?;
+        let _ = w.dir.advise_dontneed_offset(tre, at, 66);
     }
     for (r, heads) in raw.iter().take(rows).enumerate() {
         for (h, packed) in heads.iter().enumerate() {
@@ -313,10 +338,4 @@ fn tail_matches_concatenation() {
             assert_eq!(&out[start..], &joined[joined.len().saturating_sub(2)..]);
         }
     }
-}
-
-/// Little-endian f32 bytes of a slice.
-#[must_use]
-pub fn float_bytes(v: &[f32]) -> Vec<u8> {
-    v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }

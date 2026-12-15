@@ -56,6 +56,21 @@ pub(super) fn local_deps(src: &Path, includes: &[PathBuf], headers: &[PathBuf]) 
     deps
 }
 
+pub(super) fn collect_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut current = 0;
+    while current < dirs.len() {
+        if let Ok(entries) = fs::read_dir(&dirs[current]) {
+            dirs.extend(entries.map(|entry| entry.expect("list CUDA directories"))
+                .filter(|entry| entry.file_type().expect("CUDA directory type").is_dir())
+                .map(|entry| entry.path()));
+        }
+        current += 1;
+    }
+    dirs.sort();
+    dirs
+}
+
 pub(super) fn collect_files(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];

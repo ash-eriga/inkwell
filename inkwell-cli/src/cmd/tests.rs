@@ -1,4 +1,4 @@
-use crate::{config, KNOWN_RUNTIME_ENV, FLAGS, SUBCOMMANDS, CliError, GenParams, run, unknown_runtime_env};
+use crate::{config, FLAGS, SUBCOMMANDS, CliError, GenParams, run, unknown_runtime_env};
 use super::args::{suggest, nearest, edit_distance, parse_port, parse_ctx, parse_run_opts};
 use super::bench::{parse_bench, resize_prompt, bench_summary};
 #[cfg(not(feature = "cuda"))]
@@ -7,7 +7,8 @@ use super::bench::bench;
 #[test]
 fn runtime_env_typo_and_sampling_defaults() {
     assert!(unknown_runtime_env("INKWELL_Q4_DRAFTS").unwrap().contains("did you mean INKWELL_MTP_DRAFTS?"));
-    assert!(KNOWN_RUNTIME_ENV.iter().all(|key| unknown_runtime_env(key).is_none()));
+    assert!(unknown_runtime_env("INKWELL_Q4_MTP_MIN_PROB").is_none());
+    assert!(unknown_runtime_env("INKWELL_Q4_FILL_THREADS").is_none());
     assert!(GenParams::default().temperature > 0.0);
 }
 
