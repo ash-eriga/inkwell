@@ -103,3 +103,36 @@ pub fn conv_copy(
     unsafe { inkwell_qwen4_conv_copy(dst.as_f32(), src.as_f32(), n, stream.raw()) };
     check(ctx)
 }
+
+unsafe extern "C" {
+    fn inkwell_qwen4_conv_verify(state: *mut f32, x: *const f32, w: *const f32,
+        out: *mut f32, s0: *mut f32, s1: *mut f32, s2: *mut f32, s3: *mut f32,
+        channels: i32, pos: u32, stream: crate::sys::cudaStream_t);
+}
+
+/// Five contiguous verify rows with four pre-row rollback snapshots.
+///
+/// # Errors
+/// Invalid extents or a CUDA launch failure.
+#[allow(clippy::too_many_arguments, reason = "convolution operands and rollback buffers")]
+pub fn conv_verify(state: &DeviceSlice, x: &DeviceSlice, w: &DeviceSlice,
+    out: &DeviceSlice, snaps: &[DeviceSlice; 4], channels: usize, pos: u32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_conv_verify";
+    let c = dim(ctx, "channels", channels)?;
+    if channels == 0 || channels > (i32::MAX as usize) / 5
+        || state.len() < channels * 12 || x.len() < channels * 20
+        || w.len() < channels * 16 || out.len() < channels * 20
+        || snaps.iter().any(|s| s.len() < channels * 12)
+    {
+        return Err(inkwell_core::Error::Invalid("verify convolution extents".into()));
+    }
+    // SAFETY: caller supplies disjoint live arena planes; extents are checked above.
+    unsafe {
+        inkwell_qwen4_conv_verify(state.as_f32(), x.as_f32(), w.as_f32(), out.as_f32(),
+            snaps[0].as_f32(), snaps[1].as_f32(), snaps[2].as_f32(), snaps[3].as_f32(),
+            c, pos, stream.raw());
+    }
+    check(ctx)
+}

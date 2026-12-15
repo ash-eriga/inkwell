@@ -125,6 +125,7 @@ unsafe extern "C" {
         dh: i32,
         n_rot: i32,
         eps: f32,
+        fp32: i32,
         stream: cudaStream_t,
     );
     pub(super) fn inkwell_qwen4_attn_qk_prep_rows(
@@ -148,6 +149,7 @@ unsafe extern "C" {
         q_pitch: i64,
         k_pitch: i64,
         g_pitch: i64,
+        fp32: i32,
         stream: cudaStream_t,
     );
     pub(super) fn inkwell_qwen4_kv_pack_nvfp4(k: *const f32, v: *const f32, dst: *mut u8, rows: i32, stream: *mut core::ffi::c_void);
@@ -229,7 +231,7 @@ unsafe extern "C" {
     );
     pub(super) fn inkwell_qwen4_qsa_indexer_prep(
         idx: *mut f32, qn: *const f32, kn: *const f32, q: *mut f32,
-        acc: *mut f32, qsa: *mut c_void, rows: i32, carry: i32, stream: cudaStream_t,
+        acc: *mut f32, qsa: *mut c_void, rows: i32, carry: i32, fp32: i32, stream: cudaStream_t,
     );
     pub(super) fn inkwell_qwen4_qsa_rows_metadata(
         pools: *mut i32, ends: *mut i32, end0: i32, rows: i32, stream: cudaStream_t,

@@ -25,6 +25,10 @@ use crate::q4cubin;
 
 use inkwell_core::{Error, Result};
 
+fn norm_f32() -> Result<bool> {
+    Ok(inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().norm_f32)
+}
+
 use crate::arena::DeviceSlice;
 use crate::stream::CudaStream;
 use crate::sys::cudaStream_t;
@@ -150,6 +154,7 @@ use ffi1::{inkwell_qwen4_moe_gather, inkwell_qwen4_moe_combine, inkwell_q4_moe_g
 mod delta;
 pub use delta::{deltanet_gate, gated_rmsnorm, deltanet_step, deltanet_step_pending, DeltaRows, deltanet_step_multi, deltanet_chunk, deltanet_fold};
 mod conv;
+pub use conv::conv_verify;
 pub use conv::{conv1d_ring, conv1d_rows, conv_copy};
 
 mod attention;
@@ -163,6 +168,7 @@ pub use qsa::{qsa_score_q8, qsa_topk, qsa_scatter};
 
 mod hc_ple;
 pub use hc_ple::{hc_pre, hc_pre_act, hc_post, hc_post_w, grouped_norm, ple_norm_gate, ple_normed, ple_conv, ple_res_add};
+pub use hc_ple::hc_up_pre_fused;
 
 mod moe;
 pub use moe::{moe_route, moe_gather, moe_scatter, moe_combine, moe_gate_up, moe_down};

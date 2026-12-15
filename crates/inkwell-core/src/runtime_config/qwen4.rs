@@ -15,7 +15,7 @@ pub struct Qwen4MtpPolicy {
 fn draft_probability_bounds() {
     use super::RuntimeConfig;
     let key = "INKWELL_Q4_MTP_MIN_PROB";
-    assert!(RuntimeConfig::from_pairs([] as [(&str, &str); 0]).unwrap().qwen4().mtp_policy.min_draft_prob.abs() < f64::EPSILON);
+    assert!((RuntimeConfig::from_pairs([] as [(&str, &str); 0]).unwrap().qwen4().mtp_policy.min_draft_prob - 0.25).abs() < f64::EPSILON);
     for raw in ["0", "0.5", "1"] {
         let value = RuntimeConfig::from_pairs([(key, raw)]).unwrap().qwen4().mtp_policy.min_draft_prob;
         assert!((value - raw.parse::<f64>().unwrap()).abs() < f64::EPSILON);
@@ -35,12 +35,17 @@ pub struct Qwen4ResidencyPolicy {
 }
 
 /// Telemetry switches.
+#[expect(clippy::struct_excessive_bools, reason = "Independent diagnostics")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Qwen4TelemetryPolicy {
     /// Enabled when `INKWELL_Q4_PROFILE` is set.
     pub profile: bool,
     /// Enabled when `INKWELL_Q4_MEMDBG` is set.
     pub memdbg: bool,
+    /// Record timed CUDA events around prefill stages.
+    pub prefill_events: bool,
+    /// Record timed CUDA events around decode stages.
+    pub decode_events: bool,
 }
 
 /// Moe switches.
@@ -49,6 +54,8 @@ pub struct Qwen4TelemetryPolicy {
 pub struct Qwen4MoePolicy {
     /// Maximum CPU threads for resident expert fills.
     pub fill_threads: usize,
+    /// Pinned `SmartMemory` backing cap in MiB; none uses the automatic cap.
+    pub smart_pinned_mib: Option<usize>,
     /// Minimum rows for the panel path, if enabled.
     pub panel_min: Option<usize>,
     /// Enable narrow DP4A groups.
@@ -80,10 +87,17 @@ pub struct Qwen4ConfigPolicy {
     pub mtp_drafts: usize,
     /// Validated `INKWELL_Q4_PF_ROWS` value.
     pub prefill_rows: usize,
+    /// Maximum GPU seats per RAM-backed KV layer.
+    pub kv_seats: usize,
     /// Validated `INKWELL_DRAFT_VOCAB` value.
     pub draft_vocab: usize,
     /// Enabled when `INKWELL_Q4_GRAPHS` is set.
     pub graphs: bool,
+    /// Opt into reduced-precision normalization with `INKWELL_Q4_NORM_F32`.
+    /// The default (`false`) preserves exact FP64 normalization.
+    pub norm_f32: bool,
+    /// Legacy prefill-only HC normalization opt-in.
+    pub hc_norm_f32: bool,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
@@ -94,11 +108,12 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
     let narrow_max = count("INKWELL_Q4_MOE_NARROW_MAX")?.unwrap_or(15).clamp(narrow_min, 63);
     Ok(Qwen4ConfigPolicy {
                 moe_policy: Qwen4MoePolicy {
-                    fill_threads: bounded("INKWELL_Q4_FILL_THREADS", 1..=4, 1)?,
-                    panel_min: count("INKWELL_Q4_MOE_PANEL_MIN")?.filter(|&value| value >= 16),
-                    narrow_dp4a: input.switch("INKWELL_Q4_MOE_NARROW_DP4A")?,
+                    fill_threads: bounded("INKWELL_Q4_FILL_THREADS", 1..=4, 4)?.min(std::thread::available_parallelism().map_or(1, std::num::NonZero::get)),
+                    smart_pinned_mib: count("INKWELL_Q4_SMART_PINNED_MB")?,
+                    panel_min: Some(count("INKWELL_Q4_MOE_PANEL_MIN")?.unwrap_or(16)).filter(|&value| value >= 16),
+                    narrow_dp4a: input.switch("INKWELL_Q4_MOE_NARROW_DP4A")? || !present("INKWELL_Q4_MOE_NARROW_DP4A"),
                     narrow_range: (narrow_min, narrow_max),
-                    wide_grouped: input.switch("INKWELL_Q4_MOE_WIDE_GROUPED")?,
+                    wide_grouped: input.switch("INKWELL_Q4_MOE_WIDE_GROUPED")? || !present("INKWELL_Q4_MOE_WIDE_GROUPED"),
                     wide_max: count("INKWELL_Q4_MOE_WIDE_GROUPED_MAX")?.unwrap_or(128).clamp(32, 128),
                     panel_fuse: {
                         input.switch("INKWELL_Q4_PANEL_FUSE")?;
@@ -109,6 +124,8 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                 telemetry_policy: Qwen4TelemetryPolicy {
                     profile: present("INKWELL_Q4_PROFILE"),
                     memdbg: present("INKWELL_Q4_MEMDBG"),
+                    prefill_events: input.switch("INKWELL_Q4_PF_EVENTS")?,
+                    decode_events: input.switch("INKWELL_Q4_DEC_EVENTS")?,
                 },
                 residency_policy: Qwen4ResidencyPolicy {
                     no_dp: present("INKWELL_Q4_NO_DP"),
@@ -117,11 +134,14 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                 mtp_policy: Qwen4MtpPolicy {
                     reclaim_mtp: present("INKWELL_Q4_RECLAIM_MTP"),
                     force_reject: present("INKWELL_FORCE_REJECT"),
-                    min_draft_prob: input.probability("INKWELL_Q4_MTP_MIN_PROB")?,
+                    min_draft_prob: if present("INKWELL_Q4_MTP_MIN_PROB") { input.probability("INKWELL_Q4_MTP_MIN_PROB")? } else { 0.25 },
                 },
                 mtp_drafts: bounded("INKWELL_MTP_DRAFTS", 0..=4, 4)?,
-                prefill_rows: bounded("INKWELL_Q4_PF_ROWS", 1..=256, 64)?,
+                kv_seats: bounded("INKWELL_Q4_KV_SEATS", 256..=10_560, 10_560)?,
+                prefill_rows: bounded("INKWELL_Q4_PF_ROWS", 1..=256, 256)?,
                 draft_vocab: bounded("INKWELL_DRAFT_VOCAB", 0..=usize::MAX, 32_768)?,
                 graphs: present("INKWELL_Q4_GRAPHS"),
+                norm_f32: input.switch("INKWELL_Q4_NORM_F32")?,
+                hc_norm_f32: input.switch("INKWELL_Q4_HC_NORM_F32")?,
             })
 }

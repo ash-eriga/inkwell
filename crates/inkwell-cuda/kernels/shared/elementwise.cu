@@ -292,35 +292,41 @@ __global__ void gemv_f16_kernel(const unsigned short* __restrict__ w,
     }
 }
 
-template <int ROWS>
+template <int ROWS, bool HC_ACT = false, int OUT = 1>
 __global__ void gemv_f16_vec_kernel(const unsigned short* __restrict__ w,
                                    const float* __restrict__ x,
                                    float* __restrict__ y, int n, int k) {
-    const int col = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int col = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * OUT;
     const int lane = threadIdx.x & 31;
     if (col >= n) return;
     const auto* weights = reinterpret_cast<const uint4*>(w + static_cast<size_t>(col) * k);
-    float acc[ROWS] = {};
+    float acc[OUT][ROWS] = {};
     const auto dot = [&](int c) {
-        const uint4 pack = __ldg(weights + c / 8);
-        const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
-        float2 wv[4];
+        float2 wv[OUT][4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            wv[j] = __half22float2(__halves2half2(__ushort_as_half(words[j] & 65535u),
-                                                  __ushort_as_half(words[j] >> 16)));
+        for (int o = 0; o < OUT; ++o) {
+            const uint4 pack = __ldg(weights + o * (k / 8) + c / 8);
+            const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+                wv[o][j] = __half22float2(__halves2half2(__ushort_as_half(words[j] & 65535u),
+                                                       __ushort_as_half(words[j] >> 16)));
+        }
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
             const auto* at = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k + c);
             const float4 a = __ldg(at), b = __ldg(at + 1);
-            acc[r] = fmaf(wv[0].x, a.x, acc[r]);
-            acc[r] = fmaf(wv[0].y, a.y, acc[r]);
-            acc[r] = fmaf(wv[1].x, a.z, acc[r]);
-            acc[r] = fmaf(wv[1].y, a.w, acc[r]);
-            acc[r] = fmaf(wv[2].x, b.x, acc[r]);
-            acc[r] = fmaf(wv[2].y, b.y, acc[r]);
-            acc[r] = fmaf(wv[3].x, b.z, acc[r]);
-            acc[r] = fmaf(wv[3].y, b.w, acc[r]);
+#pragma unroll
+            for (int o = 0; o < OUT; ++o) {
+                acc[o][r] = fmaf(wv[o][0].x, a.x, acc[o][r]);
+                acc[o][r] = fmaf(wv[o][0].y, a.y, acc[o][r]);
+                acc[o][r] = fmaf(wv[o][1].x, a.z, acc[o][r]);
+                acc[o][r] = fmaf(wv[o][1].y, a.w, acc[o][r]);
+                acc[o][r] = fmaf(wv[o][2].x, b.x, acc[o][r]);
+                acc[o][r] = fmaf(wv[o][2].y, b.y, acc[o][r]);
+                acc[o][r] = fmaf(wv[o][3].x, b.z, acc[o][r]);
+                acc[o][r] = fmaf(wv[o][3].y, b.w, acc[o][r]);
+            }
         }
     };
     const int full = k & ~255;
@@ -331,12 +337,73 @@ __global__ void gemv_f16_vec_kernel(const unsigned short* __restrict__ w,
         if (full + lane * 8 < k) dot(full + lane * 8);
     }
 #pragma unroll
-    for (int r = 0; r < ROWS; ++r) {
+    for (int o = 0; o < OUT; ++o) {
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1)
-            acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], off);
-        if (lane == 0) y[static_cast<size_t>(r) * n + col] = acc[r];
+        for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                acc[o][r] += __shfl_xor_sync(0xffffffffu, acc[o][r], off);
+            if (lane == 0) {
+                float v = acc[o][r];
+                if constexpr (HC_ACT) {
+                    v *= 0.25f;
+                    v = v / (1.0f + expf(-v));
+                }
+                y[static_cast<size_t>(r) * n + col + o] = v;
+            }
+        }
     }
+}
+
+template<int M>
+__global__ void q4_hc_up_pre_fused(const unsigned short* __restrict__ w,
+    const float* __restrict__ lo, const float* __restrict__ xn, float* __restrict__ mixed) {
+    __shared__ float4 staged[M * 64];
+    for (int j = threadIdx.x; j < M * 64; j += 256)
+        staged[j] = reinterpret_cast<const float4*>(lo)[j];
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const auto* src = reinterpret_cast<const uint4*>(w) + i * 32 + lane;
+    uint4 pack = __ldg(src);
+    float sum = 0.0f;
+#pragma unroll 1
+    for (int s = 0; s < 4; ++s) {
+        const int col = s * 2048 + i;
+        uint4 next = {};
+        if (s < 3) next = __ldg(src + (s + 1) * 2048 * 32);
+        const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+        float2 wt[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            wt[j] = __half22float2(__halves2half2(__ushort_as_half(words[j] & 65535u),
+                                                 __ushort_as_half(words[j] >> 16)));
+        float row_logit = 0.0f;
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+            const float4 a = staged[r * 64 + lane * 2];
+            const float4 b = staged[r * 64 + lane * 2 + 1];
+            float v = fmaf(wt[0].x, a.x, 0.0f);
+            v = fmaf(wt[0].y, a.y, v);
+            v = fmaf(wt[1].x, a.z, v);
+            v = fmaf(wt[1].y, a.w, v);
+            v = fmaf(wt[2].x, b.x, v);
+            v = fmaf(wt[2].y, b.y, v);
+            v = fmaf(wt[3].x, b.z, v);
+            v = fmaf(wt[3].y, b.w, v);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1)
+                v += __shfl_xor_sync(0xffffffffu, v, off);
+            const float logit = __shfl_sync(0xffffffffu, v, 0);
+            if (lane == r) row_logit = logit;
+        }
+        if (lane < M) {
+            const float gate = 1.0f / (1.0f + expf(-row_logit));
+            sum += xn[lane * 8192 + col] * gate;
+        }
+        pack = next;
+    }
+    if (lane < M) mixed[lane * 2048 + i] = sum * 0.25f;
 }
 
 __device__ __forceinline__ float4 f16_dp4a_load(const float* p) {
@@ -729,6 +796,24 @@ int inkwell_try_gemm_f16_dp4a(const void* w, const float* x, float* y, void* scr
             reinterpret_cast<const uint4*>(wq), reinterpret_cast<const uint4*>(xq), xd, wd, y, n, k, m);
     }
     return 1;
+}
+
+void inkwell_qwen4_hc_up_pre_fused(const void* w, const float* lo, const float* xn,
+                                   float* mixed, int m, void* stream) {
+    const auto* wt = static_cast<const unsigned short*>(w);
+    const auto st = static_cast<cudaStream_t>(stream);
+    switch (m) {
+        case 1: q4_hc_up_pre_fused<1><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 2: q4_hc_up_pre_fused<2><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 3: q4_hc_up_pre_fused<3><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 4: q4_hc_up_pre_fused<4><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 5: q4_hc_up_pre_fused<5><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
+    }
+}
+
+void inkwell_qwen4_hc_down_m5(const void* w, const float* x, float* y, void* stream) {
+    gemv_f16_vec_kernel<5, true, 2><<<128, 32, 0, (cudaStream_t)stream>>>(
+        static_cast<const unsigned short*>(w), x, y, 256, 8192);
 }
 
 void inkwell_gemv_f16_b(const void* w, const float* x, float* y, int m, int n,

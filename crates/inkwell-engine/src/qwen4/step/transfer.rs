@@ -111,6 +111,29 @@ pub(super) fn d2h_f32(
 }
 
 /// D2H a device i32 plane through the pinned ring (one sync).
+pub(super) fn d2h_selection(
+    counts: &DeviceSlice, ids: &DeviceSlice, dense: usize, sparse: usize,
+    ring: &mut PinnedRing, stream: &CudaStream,
+) -> Result<(Vec<i32>, Vec<i32>)> {
+    if sparse == 0 { return Ok((Vec::new(), Vec::new())); }
+    let stride = crate::qwen4::kv_ram::STRIDE * 4;
+    let (count_b, id_b) = (sparse * 4, sparse * stride);
+    let block = ring.alloc(count_b + id_b)?;
+    let count_src = counts.range(dense * 4, count_b);
+    let id_src = ids.range(dense * stride, id_b);
+    sys::memcpy_async(block.ptr().cast(), count_src.as_const_ptr().cast(),
+        count_b, sys::MEMCPY_D2H, stream.raw())?;
+    let queued = sys::memcpy_async(block.ptr().wrapping_add(count_b).cast(), id_src.as_const_ptr().cast(),
+        id_b, sys::MEMCPY_D2H, stream.raw());
+    stream.synchronize()?;
+    queued?;
+    let decode = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
+    let result = (decode(&block.as_slice()[..count_b]), decode(&block.as_slice()[count_b..count_b + id_b]));
+    ring.reset();
+    Ok(result)
+}
+
+/// Read one device i32 plane.
 pub(super) fn d2h_i32(
     src: &DeviceSlice,
     n: usize,

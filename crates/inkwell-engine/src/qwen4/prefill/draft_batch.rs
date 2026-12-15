@@ -1,0 +1,79 @@
+use super::{Engine, Result, Scratch, advance_drafter_ring, k, mtp};
+use crate::qwen4::{MTP_KV_POS, glue, state::MTP_CELL, step};
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize, first: usize) -> Result<()> {
+    let rows = chunk.len() - first;
+    let width = k::N_EMBD * 4;
+    let residual = width * k::HC_MULT;
+    let previous = scratch.all("y");
+    let res = scratch.all("res");
+    let saved = e.scratch.row("m_res_in", 0);
+    let embeddings = scratch.all("gate");
+    e.place_embeddings_into(&chunk[first..], &embeddings)?;
+    let stream = &e.gpu.streams.compute;
+    for row in 0..rows {
+        let at = first + row;
+        let src = if at == 0 { saved } else { scratch.row("res", at - 1) };
+        k::conv_copy(&previous.range(row * residual, residual), &src, residual / 4, stream)?;
+    }
+    mtp::set_res_in(e, &scratch.row("res", chunk.len() - 1))?;
+    let stream = &e.gpu.streams.compute;
+    let m = &e.w.mtp;
+    let xn = scratch.all("xn");
+    let compact = scratch.all("mixed");
+    let norm_embed = scratch.all("q");
+    for row in 0..rows {
+        k::conv_copy(&compact.range(row * width, width), &embeddings.range(row * residual, width), width / 4, stream)?;
+    }
+    k::grouped_norm(&previous, &m.norm_hidden.w, &xn, rows * k::HC_MULT,
+        k::HC_MULT, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::Parallel, stream)?;
+    k::grouped_norm(&compact, &m.norm_embed.w, &norm_embed, rows,
+        1, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::Parallel, stream)?;
+    let xh = scratch.all("xh");
+    let temp = scratch.all("t_wide");
+    step::exl3_proj(&m.fc_embedding, &norm_embed, &xh, &temp, &compact, rows, scratch.w_q8(), stream)?;
+    for block in 0..k::HC_MULT {
+        let offset = block * rows * width;
+        step::exl3_proj(&m.fc_hidden, &xn.range(offset, rows * width), &xh, &temp,
+            &res.range(offset, rows * width), rows, scratch.w_q8(), stream)?;
+    }
+    for row in 0..rows {
+        for hc in 0..k::HC_MULT {
+            let dst = res.range(row * residual + hc * width, width);
+            k::moe_combine(&dst, &e.plan.one, Some(&compact.range(row * width, width)),
+                &dst, k::N_EMBD, 1, 1, stream)?;
+        }
+    }
+    let l = &m.layer;
+    let mut ctx = step::Ctx { w: &e.w, scratch, ring: &mut e.ring, compute: stream,
+        h2d: &e.gpu.streams.h2d, h2d_ev: &e.h2d_ev };
+    step::hc_mix(&mut ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
+    let need = |name| inkwell_core::Error::Invalid(format!("MTP missing {name}"));
+    let qfull = scratch.all("qfull");
+    let kk = scratch.all("kk");
+    let vv = scratch.all("vv");
+    for (weight, out) in [(&l.q_proj, qfull), (&l.k_proj, kk), (&l.v_proj, vv)] {
+        step::exl3_proj(weight.as_ref().ok_or_else(|| need("projection"))?, &compact,
+            &xh, &temp, &out, rows, scratch.w_q8(), stream)?;
+    }
+    let q_elems = k::N_HEAD * k::HEAD_DIM;
+    let kv_elems = k::N_HEAD_KV * k::HEAD_DIM;
+    k::attn_qk_prep_rows(&qfull, &l.q_norm.as_ref().ok_or_else(|| need("q norm"))?.w,
+        &kk, &l.k_norm.as_ref().ok_or_else(|| need("k norm"))?.w, &scratch.all("q"),
+        &kk, &scratch.all("gsig"), &e.plan.freq, pos + first, rows,
+        k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::N_ROT, e.w.config.rms_eps,
+        k::QkPitches { q_full: 2 * q_elems, k_raw: kv_elems, q: q_elems,
+            k: kv_elems, gate_sig: q_elems }, stream)?;
+    let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
+    let initial = rows.min(MTP_KV_POS - slot);
+    for (at, slot, n) in [(0, slot, initial), (initial, 0, rows - initial)] {
+        if n == 0 { continue; }
+        let kv = |plane: inkwell_cuda::DeviceSlice| plane.range(at * kv_elems * 4, n * kv_elems * 4);
+        glue::kv_pack_f16(&e.plan.mtp_kv.range(slot * MTP_CELL, n * MTP_CELL), &kv(kk), &kv(vv),
+            k::N_HEAD_KV, k::HEAD_DIM, n, kv_elems, kv_elems, &mut e.ring, stream)?;
+    }
+    (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = advance_drafter_ring(
+        e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len, pos + first, rows);
+    k::conv_copy(&scratch.row("res", chunk.len() - 1), &saved, residual / 4, stream)
+}

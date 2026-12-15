@@ -3,16 +3,27 @@ set -euo pipefail
 args=(--passes 5 --warmup 1 --max-tokens 128 --seed 42)
 ab=0
 offload=0
+synthetic=0
+cyclic=0
 while (($#)); do
     case "$1" in
         --ab) ab=1; shift ;;
         --desktop-offload) offload=1; shift ;;
-        --model|--ctx|--prompt-len|--passes|--warmup|--max-tokens|--seed)
+        --synthetic-encode-parity) synthetic=1; shift ;;
+        --prompt-tokens)
+            (($# >= 2)) || { echo "Missing value for $1" >&2; exit 2; }
+            cyclic=1; args+=("$1" "$2"); shift 2 ;;
+        --model|--ctx|--prompt-len|--prompt-file|--passes|--warmup|--max-tokens|--seed)
             (($# >= 2)) || { echo "Missing value for $1" >&2; exit 2; }
             args+=("$1" "$2"); shift 2 ;;
         *) echo "Unsupported official benchmark option: $1 (sampling overrides are prohibited)" >&2; exit 2 ;;
     esac
 done
+if (( cyclic != synthetic )); then
+    echo "Use --prompt-tokens and --synthetic-encode-parity together" >&2
+    exit 2
+fi
+if ((synthetic)); then printf '%s\n' 'SYNTHETIC CYCLIC ENCODE PARITY / NOT AN OFFICIAL SPEED RESULT'; fi
 if ((offload && ab)); then echo "--ab requires full RAM residency" >&2; exit 2; fi
 bin=${INKWELL_BIN:-$HOME/.local/bin/inkwell}
 if [[ -z ${INKWELL_BIN:-} && ! -x $bin ]]; then bin=./target/release/inkwell; fi

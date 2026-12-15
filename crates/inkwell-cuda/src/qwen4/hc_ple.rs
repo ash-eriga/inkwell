@@ -1,5 +1,32 @@
 use super::{CudaStream, DeviceSlice, NormReduce, Result, check, dim, inkwell_qwen4_grouped_norm, inkwell_qwen4_hc_post, inkwell_qwen4_hc_post_w, inkwell_qwen4_hc_pre, inkwell_qwen4_hc_pre_act, inkwell_qwen4_ple_conv, inkwell_qwen4_ple_norm_gate, inkwell_qwen4_ple_normed, inkwell_qwen4_ple_res_add};
 
+unsafe extern "C" {
+    fn inkwell_qwen4_hc_up_pre_fused(w: *const core::ffi::c_void, lo: *const f32,
+        xn: *const f32, mixed: *mut f32, rows: i32, stream: crate::sys::cudaStream_t);
+}
+
+/// Try the fixed-shape HC up projection and mix without materializing gates.
+///
+/// # Errors
+/// CUDA launch failure. Returns `false` for unsupported extents or alignment.
+pub fn hc_up_pre_fused(w: &DeviceSlice, lo: &DeviceSlice, xn: &DeviceSlice,
+    mixed: &DeviceSlice, rows: usize, stream: &CudaStream) -> Result<bool> {
+    if !(1..=5).contains(&rows) || w.len() < 8192 * 256 * 2 || lo.len() < rows * 1024
+        || xn.len() < rows * 8192 * 4 || mixed.len() < rows * 2048 * 4
+        || (w.as_const_ptr() as usize | lo.as_const_ptr() as usize) & 15 != 0
+        || (xn.as_const_ptr() as usize | mixed.as_const_ptr() as usize) & 3 != 0
+    {
+        return Ok(false);
+    }
+    // SAFETY: extents and vector alignment are checked; these are disjoint HC planes.
+    unsafe {
+        inkwell_qwen4_hc_up_pre_fused(w.as_const_ptr().cast(), lo.as_f32(), xn.as_f32(),
+            mixed.as_f32(), dim("hc_up_pre_fused", "rows", rows)?, stream.raw());
+    }
+    check("hc_up_pre_fused")?;
+    Ok(true)
+}
+
 /// `mixed[r][e] = inv_hc * sum_s xn[r][s][e] * sigmoid(gate[r][s][e])` over
 /// `rows` (M = 1..4) tokens of `hc` streams.
 ///
@@ -146,6 +173,7 @@ pub fn grouped_norm(
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "qwen4_grouped_norm";
+    let policy = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4();
     let r = dim(ctx, "rows", rows)?;
     let s = dim(ctx, "streams", streams)?;
     let nn = dim(ctx, "n", n)?;
@@ -159,7 +187,7 @@ pub fn grouped_norm(
             s,
             nn,
             eps,
-            reduce.flag(),
+            reduce.flag() | (i32::from(policy.norm_f32 || (policy.hc_norm_f32 && rows > 16)) << 1),
             stream.raw(),
         );
     }

@@ -45,13 +45,22 @@ __global__ void q4_conv1d_ring_kernel(float* __restrict__ state, const float* __
 
 // The same conv over a whole chunk: one thread owns one channel and walks the
 // rows in token order, so row t gets the bits its own launch would have written.
+struct Q4ConvSnaps { float* ptr[4]; };
+
+template<bool SNAP = false>
 __global__ void q4_conv1d_rows_kernel(float* __restrict__ state, const float* __restrict__ x,
                                       const float* __restrict__ w, float* __restrict__ out,
                                       int c_n, int k, unsigned pos0, int rows,
-                                      long long x_pitch, long long o_pitch) {
+                                      long long x_pitch, long long o_pitch, Q4ConvSnaps snaps) {
     const unsigned taps = (unsigned)(k - 1);
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < c_n; c += blockDim.x * gridDim.x) {
         for (int t = 0; t < rows; ++t) {
+            if constexpr (SNAP) {
+                if (t > 0) {
+                    for (unsigned j = 0; j < taps; ++j)
+                        snaps.ptr[t - 1][j * c_n + c] = state[j * c_n + c];
+                }
+            }
             const unsigned pos = pos0 + (unsigned)t;
             const float* xr = x + (long long)t * x_pitch;
             float acc = 0.0f;
@@ -509,14 +518,12 @@ __global__ void q4_deltanet_resident_kernel(float* state, const float* qkv,
     constexpr int DK = 128;
     constexpr int DV = 128;
     constexpr int ROWS_PER_WARP = 4;
-    __shared__ float qs[DK], ks[DK];
-    __shared__ float red_q[33], red_k[33], red_qk[33];
+    __shared__ float q_batch[4][DK], k_batch[4][DK];
+    __shared__ float kappas[4], decays[4], betas[4];
     const int vh = blockIdx.x;
     const int kh = vh / (n_vh / n_kh);
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const bool owner = threadIdx.x < DK;
-    const int n_warps = (int)((blockDim.x + 31) >> 5);
     const int j0 = (blockIdx.y * 8 + warp) * ROWS_PER_WARP;
     float s[ROWS_PER_WARP][4];
 #pragma unroll
@@ -525,74 +532,81 @@ __global__ void q4_deltanet_resident_kernel(float* state, const float* qkv,
 #pragma unroll
         for (int i = 0; i < 4; ++i) s[rr][i] = row[lane + 32 * i];
     }
-    for (int t = 0; t < rows; ++t) {
-        const float* q = qkv + (long long)t * (2 * n_kh + n_vh) * DK;
-        const float* k = q + n_kh * DK;
-        const float* v = k + n_kh * DK;
-        const float* beta = bg + (long long)t * 2 * n_vh;
-        float* dst = out + (long long)t * n_vh * DV;
-        const float qv = owner ? q[(long long)kh * DK + threadIdx.x] : 0.0f;
-        const float kv = owner ? k[(long long)kh * DK + threadIdx.x] : 0.0f;
-        float sq = q4_warp_sum(qv * qv);
-        float sk = q4_warp_sum(kv * kv);
-        const float sqk = q4_warp_sum(qv * kv);
-        if (lane == 0) {
-            red_q[warp] = sq;
-            red_k[warp] = sk;
-            red_qk[warp] = sqk;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            float tq = (lane < n_warps) ? red_q[lane] : 0.0f;
-            float tk = (lane < n_warps) ? red_k[lane] : 0.0f;
-            const float tqk = q4_warp_sum((lane < n_warps) ? red_qk[lane] : 0.0f);
-            tq = q4_warp_sum(tq);
-            tk = q4_warp_sum(tk);
-            if (lane == 0) {
-                red_q[32] = tq;
-                red_k[32] = tk;
-                red_qk[32] = tqk;
-            }
-        }
-        __syncthreads();
-        const float inv_q = 1.0f / fmaxf(sqrtf(red_q[32]), l2_eps);
-        const float inv_k = 1.0f / fmaxf(sqrtf(red_k[32]), l2_eps);
-        const float kappa = (red_qk[32] * inv_q) * inv_k;
-        if (owner) {
-            qs[threadIdx.x] = qv * inv_q;
-            ks[threadIdx.x] = kv * inv_k;
-        }
-        __syncthreads();
-        const float decay = expf(beta[n_vh + vh]);
-        const float betav = beta[vh];
+    for (int base = 0; base < rows; base += 4) {
+        const int batch = min(4, rows - base);
+        if (warp < batch) {
+            const int t = base + warp;
+            const float* q = qkv + (long long)t * (2 * n_kh + n_vh) * DK + kh * DK;
+            const float* k = q + n_kh * DK;
+            const float* beta = bg + (long long)t * 2 * n_vh;
+            float pq = 0.f, pk = 0.f, pqk = 0.f;
+            // Preserve the original two-level warp reduction, including the
+            // four independent 32-element partials.
 #pragma unroll
-        for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
-            const int j = j0 + rr;
-            float s0 = s[rr][0], s1 = s[rr][1], s2 = s[rr][2], s3 = s[rr][3];
-            float acc_k = 0.0f, acc_q = 0.0f;
-            const float d0 = s0 * decay;
-            const float d1 = s1 * decay;
-            const float d2 = s2 * decay;
-            const float d3 = s3 * decay;
-            acc_k += d0 * ks[lane];
-            acc_q += d0 * qs[lane];
-            acc_k += d1 * ks[lane + 32];
-            acc_q += d1 * qs[lane + 32];
-            acc_k += d2 * ks[lane + 64];
-            acc_q += d2 * qs[lane + 64];
-            acc_k += d3 * ks[lane + 96];
-            acc_q += d3 * qs[lane + 96];
-            const float ak = q4_warp_sum(acc_k);
-            const float aq = q4_warp_sum(acc_q);
-            const float dj = (v[(long long)vh * DV + j] - ak) * betav;
-            s0 = fmaf(s0, decay, ks[lane] * dj);
-            s1 = fmaf(s1, decay, ks[lane + 32] * dj);
-            s2 = fmaf(s2, decay, ks[lane + 64] * dj);
-            s3 = fmaf(s3, decay, ks[lane + 96] * dj);
-            if (lane == 0) {
-                dst[(long long)vh * DV + j] = (aq + dj * kappa) * rsqrtf((float)DK);
+            for (int stripe = 0; stripe < 4; ++stripe) {
+                const float qv = q[stripe * 32 + lane];
+                const float kv = k[stripe * 32 + lane];
+                const float sq = __shfl_sync(0xffffffffu, q4_warp_sum(qv * qv), 0);
+                const float sk = __shfl_sync(0xffffffffu, q4_warp_sum(kv * kv), 0);
+                const float sqk = __shfl_sync(0xffffffffu, q4_warp_sum(qv * kv), 0);
+                if (lane == stripe) {
+                    pq = sq;
+                    pk = sk;
+                    pqk = sqk;
+                }
             }
-            s[rr][0] = s0; s[rr][1] = s1; s[rr][2] = s2; s[rr][3] = s3;
+            const float inv_q = 1.0f / fmaxf(sqrtf(__shfl_sync(0xffffffffu, q4_warp_sum(pq), 0)), l2_eps);
+            const float inv_k = 1.0f / fmaxf(sqrtf(__shfl_sync(0xffffffffu, q4_warp_sum(pk), 0)), l2_eps);
+            const float kappa = (__shfl_sync(0xffffffffu, q4_warp_sum(pqk), 0) * inv_q) * inv_k;
+#pragma unroll
+            for (int stripe = 0; stripe < 4; ++stripe) {
+                const int at = stripe * 32 + lane;
+                q_batch[warp][at] = q[at] * inv_q;
+                k_batch[warp][at] = k[at] * inv_k;
+            }
+            if (lane == 0) {
+                kappas[warp] = kappa;
+                decays[warp] = expf(beta[n_vh + vh]);
+                betas[warp] = beta[vh];
+            }
+        }
+        __syncthreads();
+        for (int r = 0; r < batch; ++r) {
+            const int t = base + r;
+            const float* v = qkv + ((long long)t * (2 * n_kh + n_vh) + 2 * n_kh) * DK;
+            float* dst = out + (long long)t * n_vh * DV;
+            const float* qs = q_batch[r];
+            const float* ks = k_batch[r];
+            const float kappa = kappas[r], decay = decays[r], betav = betas[r];
+#pragma unroll
+            for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
+                const int j = j0 + rr;
+                float s0 = s[rr][0], s1 = s[rr][1], s2 = s[rr][2], s3 = s[rr][3];
+                float acc_k = 0.0f, acc_q = 0.0f;
+                const float d0 = s0 * decay;
+                const float d1 = s1 * decay;
+                const float d2 = s2 * decay;
+                const float d3 = s3 * decay;
+                acc_k += d0 * ks[lane];
+                acc_q += d0 * qs[lane];
+                acc_k += d1 * ks[lane + 32];
+                acc_q += d1 * qs[lane + 32];
+                acc_k += d2 * ks[lane + 64];
+                acc_q += d2 * qs[lane + 64];
+                acc_k += d3 * ks[lane + 96];
+                acc_q += d3 * qs[lane + 96];
+                const float ak = q4_warp_sum(acc_k);
+                const float aq = q4_warp_sum(acc_q);
+                const float dj = (v[(long long)vh * DV + j] - ak) * betav;
+                s0 = fmaf(s0, decay, ks[lane] * dj);
+                s1 = fmaf(s1, decay, ks[lane + 32] * dj);
+                s2 = fmaf(s2, decay, ks[lane + 64] * dj);
+                s3 = fmaf(s3, decay, ks[lane + 96] * dj);
+                if (lane == 0) {
+                    dst[(long long)vh * DV + j] = (aq + dj * kappa) * rsqrtf((float)DK);
+                }
+                s[rr][0] = s0; s[rr][1] = s1; s[rr][2] = s2; s[rr][3] = s3;
+            }
         }
         __syncthreads();
     }
@@ -665,8 +679,14 @@ void inkwell_qwen4_conv1d_rows(float* state, const float* x, const float* w, flo
         k < 2 || rows <= 0) {
         return;
     }
-    q4_conv1d_rows_kernel<<<q4_blocks(channels, 256), 256, 0, (cudaStream_t)stream>>>(
-        state, x, w, out, channels, k, pos0, rows, x_pitch, o_pitch);
+    q4_conv1d_rows_kernel<><<<q4_blocks(channels, 256), 256, 0, (cudaStream_t)stream>>>(
+        state, x, w, out, channels, k, pos0, rows, x_pitch, o_pitch, Q4ConvSnaps{});
+}
+
+void inkwell_qwen4_conv_verify(float* state, const float* x, const float* w, float* out,
+    float* s0, float* s1, float* s2, float* s3, int channels, unsigned pos, void* stream) {
+    q4_conv1d_rows_kernel<true><<<q4_blocks(channels, 256), 256, 0, (cudaStream_t)stream>>>(
+        state, x, w, out, channels, 4, pos, 5, channels, channels, Q4ConvSnaps{{s0,s1,s2,s3}});
 }
 
 void inkwell_qwen4_conv_copy(float* dst, const float* src, int n, void* stream) {
@@ -787,7 +807,7 @@ void inkwell_qwen4_deltanet_chunk(float* state, const float* qkv, const float* b
     const cudaStream_t st = (cudaStream_t)stream;
     const int bulk = rows - (rows % 4 == 1);
     const char* resident = rows > 4 ? std::getenv("INKWELL_Q4_DN_RESIDENT") : nullptr;
-    if (resident && resident[0] == '1' && resident[1] == '\0') {
+    if (rows > 4 && (!resident || (resident[0] == '1' && resident[1] == '\0'))) {
         q4_deltanet_resident_kernel<<<dim3(n_vh, 4), 256, 0, st>>>(state, qkv, bg, out, bulk, n_kh, n_vh, eps);
     } else if (bulk > 0) {
         q4_deltanet_chunk_kernel<<<n_vh, 256, 0, st>>>(state, qkv, bg, out, bulk, n_kh, n_vh, eps);

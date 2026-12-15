@@ -50,6 +50,7 @@ pub fn attn_qk_prep(
             d,
             nr,
             eps,
+            i32::from(super::norm_f32()?),
             stream.raw(),
         );
     }
@@ -131,6 +132,7 @@ pub fn attn_qk_prep_rows(
             qp,
             kp,
             gp,
+            i32::from(super::norm_f32()?),
             stream.raw(),
         );
     }

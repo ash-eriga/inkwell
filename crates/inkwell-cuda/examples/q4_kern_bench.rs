@@ -57,6 +57,7 @@ fn main() {
         });
         println!("hc_pre         rows={r} {us:8.2} us");
     }
+    hc_bandwidth(&mut arena, &s);
     let _ = DeviceSlice::len(&res);
     let _ = sys::mem_info().is_ok();
 }
@@ -74,4 +75,41 @@ fn time_us(iters: usize, warmup: usize, s: &CudaStream, f: impl Fn()) -> f64 {
     #[expect(clippy::cast_precision_loss, reason = "microsecond timing")]
     let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
     us
+}
+
+unsafe extern "C" {
+    fn inkwell_qwen4_hc_down_m5(w: *const core::ffi::c_void, x: *const f32,
+        y: *mut f32, stream: sys::cudaStream_t);
+}
+
+fn hc_bandwidth(arena: &mut VramArena, stream: &CudaStream) {
+    let weights = arena.alloc(8192 * 256 * 2).expect("weights");
+    let lo = arena.alloc(5 * 256 * 4).expect("lo");
+    let xn = arena.alloc(5 * 8192 * 4).expect("xn");
+    let gate = arena.alloc(5 * 8192 * 4).expect("gate");
+    let mixed = arena.alloc(5 * 2048 * 4).expect("mixed");
+    let norm = arena.alloc(8192 * 4).expect("norm");
+    for buf in [&weights, &lo, &xn, &norm] {
+        sys::memset_async(buf.as_ptr().cast(), 0, buf.len(), stream.raw()).expect("initialize");
+    }
+    let report = |name, bytes: f64, us| println!("{name}: {us:.3} us, {:.3} effective GB/s", bytes / (1000.0 * us));
+    let down = arena.alloc(5 * 256 * 4).expect("down output");
+    report("hc_down_m5", 4_194_304.0, time_us(200, 50, stream, || {
+        // SAFETY: each live plane has the fixed kernel's full aligned extent.
+        unsafe {
+            inkwell_qwen4_hc_down_m5(weights.as_const_ptr().cast(), xn.as_f32(),
+                down.as_f32(), stream.raw());
+        }
+    }));
+    report("hc_up_pre_fused_m5", 4_194_304.0, time_us(200, 50, stream, || {
+        assert!(k::hc_up_pre_fused(&weights, &lo, &xn, &mixed, 5, stream).expect("fused"));
+    }));
+    report("hc_up_pre_separate_m5", 4_194_304.0, time_us(200, 50, stream, || {
+        inkwell_cuda::kernels::gemv_f16(&weights, &lo, &gate, 5, 8192, 256, stream).expect("up");
+        k::hc_pre(&xn, &gate, &mixed, 5, 2048, 4, 0.25, stream).expect("pre");
+    }));
+    report("grouped_norm_rows20", 360_448.0, time_us(200, 50, stream, || {
+        k::grouped_norm(&xn, &norm, &gate, 20, 4, 2048, 1e-6, k::NormReduce::Parallel, stream)
+            .expect("norm");
+    }));
 }

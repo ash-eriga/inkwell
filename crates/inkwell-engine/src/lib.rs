@@ -284,14 +284,22 @@ impl Engine {
 
     /// Start profiling Qwen4 decode when enabled.
     pub fn profile_start(&self) {
-        if matches!(self, Self::Qwen4(_)) { qwen4::profile::start(); }
+        if matches!(self, Self::Qwen4(_)) {
+            qwen4::profile::start();
+            if let Err(error) = qwen4::profile::start_events(false) {
+                eprintln!("decode timing: {error}");
+            }
+        }
     }
 
     /// Print Qwen4 decode profiling counters when enabled.
     pub fn profile_finish(&self, tokens: u64) {
-        if matches!(self, Self::Qwen4(_)) && qwen4::profile::on() {
+        if matches!(self, Self::Qwen4(_)) {
             qwen4::profile::tokens(tokens);
             qwen4::profile::dump();
+            if let Err(error) = qwen4::profile::dump_events() {
+                eprintln!("decode timing: {error}");
+            }
         }
     }
 

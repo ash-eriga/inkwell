@@ -134,6 +134,7 @@ impl ExpertSources {
         let slot = w.pager_layout().slot_bytes();
         if let Ok(value) = inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB") {
             if let Some(mut cache) = crate::smart_mem::SmartMemory::new(&value, self.pieces.len(), slot) {
+                cache.configure_direct(inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.smart_pinned_mib);
                 if inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() == Ok("1") && cache.can_preload() {
                     let mut image = vec![0; slot];
                     for i in 0..self.pieces.len() {
@@ -147,7 +148,9 @@ impl ExpertSources {
                         image.fill(0);
                         fill_block(&w.dir, self, &w.expert_geom[l as usize], l, e, &mut image)?;
                         cache.admit((l, e), &image);
-                        for piece in self.get(l, e) { w.dir.advise_dontneed_range(piece); }
+                        if cache.should_advise_dontneed() {
+                            for piece in self.get(l, e) { w.dir.advise_dontneed_range(piece); }
+                        }
                     }
                 }
                 self.fill_threads = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.fill_threads;

@@ -48,6 +48,7 @@ pub fn qsa_indexer_prep(
         inkwell_qwen4_qsa_indexer_prep(
             idx.as_f32(), qn.as_f32(), kn.as_f32(), q.as_f32(), acc.as_f32(),
             qsa.as_ptr().cast(), dim(ctx, "rows", rows)?, dim(ctx, "carry", carry)?,
+            i32::from(super::norm_f32()?),
             stream.raw(),
         );
     }

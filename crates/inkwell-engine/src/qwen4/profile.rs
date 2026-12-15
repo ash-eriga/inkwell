@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use inkwell_core::Result;
-use inkwell_cuda::stream::CudaStream;
+use inkwell_cuda::stream::{CudaEvent, CudaStream};
 
 thread_local! {
     static PROF: RefCell<Prof> = RefCell::new(Prof::default());
@@ -29,6 +29,8 @@ struct Prof {
     span: Option<Instant>,
     /// tokens generated over the span (for per-token columns)
     tokens: u64,
+    events: Option<Vec<(&'static str, CudaEvent)>>,
+    prefill: bool,
 }
 
 /// Profiling on for this process?
@@ -46,7 +48,48 @@ pub fn start() {
         p.last = Some(Instant::now());
         p.span = Some(Instant::now());
         p.tokens = 0;
+        p.events = None;
     });
+}
+
+/// Enable compute-stream timestamp collection for the current benchmark pass.
+///
+/// # Errors
+/// Returns an error if startup configuration is invalid.
+#[expect(clippy::fn_params_excessive_bools, reason = "selects the prefill or decode profiling policy")]
+pub fn start_events(prefill: bool) -> Result<()> {
+    let policy = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().telemetry_policy;
+    let enabled = if prefill { policy.prefill_events } else { policy.decode_events };
+    PROF.with_borrow_mut(|p| {
+        p.events = enabled.then(Vec::new);
+        p.prefill = prefill;
+    });
+    Ok(())
+}
+
+/// Resolve timestamps after the pass, synchronizing only its final marker.
+///
+/// # Errors
+/// Returns a CUDA error if synchronization or timestamp resolution fails.
+pub fn dump_events() -> Result<()> {
+    let Some(events) = PROF.with_borrow_mut(|p| p.events.take()) else {
+        return Ok(());
+    };
+    let Some((_, last)) = events.last() else { return Ok(()) };
+    last.synchronize()?;
+    let mut totals = std::collections::BTreeMap::new();
+    for pair in events.windows(2) {
+        let (_, start) = &pair[0];
+        let (stage, end) = &pair[1];
+        let ms = inkwell_cuda::sys::event_elapsed_ms(start.raw(), end.raw())?;
+        let (total, calls) = totals.entry(stage).or_insert((0.0, 0));
+        *total += f64::from(ms);
+        *calls += 1;
+    }
+    for (stage, (ms, calls)) in totals {
+        eprintln!("stream_events {stage} ms={ms:.3} calls={calls}");
+    }
+    Ok(())
 }
 
 /// Charge the time since the previous mark to `stage` (syncing `s` first
@@ -56,6 +99,17 @@ pub fn start() {
 /// The stream sync's failure.
 pub fn mark(stage: &'static str, s: &CudaStream) -> Result<()> {
     PROF.with_borrow_mut(|p| {
+        let label = if p.prefill {
+            match stage {
+                "hc_mix" | "hc_post" => "dense_proj",
+                "moe_chain" | "moe_hits" | "moe_gu" | "ffn" | "moe_shared" => "moe_compute",
+                "moe_ids_d2h" | "moe_pager" | "moe_fill" => "moe_supply",
+                other => other,
+            }
+        } else {
+            stage
+        };
+        record_event(p, label, s)?;
         if !p.on {
             return Ok(());
         }
@@ -71,6 +125,21 @@ pub fn mark(stage: &'static str, s: &CudaStream) -> Result<()> {
             None => p.stages.push((stage, us, 1)),
         }
         Ok(())
+    })
+}
+
+fn record_event(p: &mut Prof, stage: &'static str, s: &CudaStream) -> Result<()> {
+    if let Some(events) = p.events.as_mut() {
+        let event = CudaEvent::timing()?;
+        event.record(s)?;
+        events.push((stage, event));
+    }
+    Ok(())
+}
+
+pub(super) fn prefill_event(stage: &'static str, s: &CudaStream) -> Result<()> {
+    PROF.with_borrow_mut(|p| {
+        if p.prefill { record_event(p, stage, s) } else { Ok(()) }
     })
 }
 

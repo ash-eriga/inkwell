@@ -32,6 +32,9 @@ mod dev {
     use inkwell_cuda::sys::cudaStream_t;
 
     unsafe extern "C" {
+        pub fn inkwell_qwen4_hc_down_m5(
+            w: *const c_void, x: *const f32, y: *mut f32, stream: cudaStream_t,
+        );
         pub fn inkwell_try_gemm_f16_dp4a(
             w: *const c_void, x: *const f32, y: *mut f32, scratch: *mut c_void,
             scratch_bytes: usize, m: i32, n: i32, k: i32, stream: cudaStream_t,
@@ -207,10 +210,34 @@ pub fn gemv_f16(
     }
 }
 
+pub(super) fn try_hc_down_m5(
+    down: &super::weights::F16W, x: &DeviceSlice, y: &DeviceSlice, rows: usize,
+    stream: &CudaStream,
+) -> Result<bool> {
+    #[cfg(feature = "host-glue")]
+    let _ = (down, x, y, rows, stream);
+    #[cfg(not(feature = "host-glue"))]
+    if rows == 5 && (down.n, down.k) == (256, 8192)
+        && down.w.len() >= 256 * 8192 * 2 && x.len() >= 5 * 8192 * 4
+        && y.len() >= 5 * 256 * 4
+        && (down.w.as_const_ptr() as usize | x.as_const_ptr() as usize).trailing_zeros() >= 4
+    {
+        // SAFETY: extents and vector load alignment match the original GEMV path.
+        unsafe {
+            dev::inkwell_qwen4_hc_down_m5(
+                down.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(), stream.raw(),
+            );
+        }
+        check("qwen4_hc_down_m5", last_error())?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub(super) fn hc_f16_dp4a_enabled() -> bool {
     !cfg!(feature = "host-glue") && {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HC_F16_DP4A").is_some_and(|v| v == "1"))
+        *ENABLED.get_or_init(|| inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HC_F16_DP4A").is_none_or(|v| v == "1"))
     }
 }
 

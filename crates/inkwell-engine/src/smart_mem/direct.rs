@@ -1,0 +1,141 @@
+use std::{collections::HashMap, sync::Arc};
+
+use inkwell_core::Result;
+use inkwell_cuda::{CudaEvent, CudaStream, DeviceSlice, PinnedBlock, sys};
+
+use super::{Key, MIB, SmartMemory};
+
+#[derive(Debug)]
+pub(super) struct Resident {
+    epoch: u64,
+    bytes: PinnedBlock,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Direct {
+    slots: HashMap<usize, Arc<Resident>>,
+    pending: Vec<Transfer>,
+    free: Vec<PinnedBlock>,
+    events: Vec<CudaEvent>,
+    epoch: u64,
+}
+
+impl Direct {
+    pub(super) fn free_slots(&self) -> usize { self.free.len() }
+
+    fn configure(&mut self, slots: usize, stride: usize) {
+        if slots == 0 { return; }
+        let Ok(events) = (0..256).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>() else { return; };
+        let Ok(free) = PinnedBlock::fixed_pool(slots, stride) else { return; };
+        self.free = free;
+        self.events = events;
+    }
+
+    pub(super) fn bytes(&self, slot: usize, len: usize) -> Option<&[u8]> {
+        self.slots.get(&slot).map(|r| &r.bytes.as_slice()[..len])
+    }
+
+    pub(super) fn leased(&self, slot: usize) -> bool {
+        self.slots.get(&slot).is_some_and(|r| Arc::strong_count(r) > 1)
+    }
+
+    pub(super) fn release(&mut self, slot: usize) {
+        if let Some(r) = self.slots.remove(&slot) {
+            self.free.push(Arc::try_unwrap(r).expect("leased slots cannot be evicted").bytes);
+        }
+    }
+
+    pub(super) fn admit(&mut self, slot: usize, src: &[u8], _reserve: usize) -> bool {
+        let Some(mut bytes) = self.free.pop() else { return false; };
+        bytes.as_mut_slice()[..src.len()].copy_from_slice(src);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.slots.insert(slot, Arc::new(Resident { bytes, epoch: self.epoch }));
+        true
+    }
+}
+
+impl SmartMemory {
+
+    pub(crate) fn configure_direct(&mut self, cap_mib: Option<usize>) {
+        let stride = self.slab.stride;
+        let slots = pinned_slots(cap_mib, self.slots.len(), stride, super::available_bytes(), self.reserve);
+        self.direct.configure(slots, stride);
+        self.sample(super::Sample::Immediate);
+    }
+
+    pub(crate) fn reap_direct(&mut self) -> Result<()> {
+        let mut i = 0;
+        while i < self.direct.pending.len() {
+            if self.direct.pending[i].done.as_ref().expect("pending event").query()? {
+                let mut retired = self.direct.pending.swap_remove(i);
+                self.direct.events.push(retired.done.take().expect("completed event"));
+            } else {
+                i += 1;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn lease_direct(&mut self, key: Key) -> Option<Lease> {
+        let slot = *self.keys.get(&key)?;
+        let resident = Arc::clone(self.direct.slots.get(&slot)?);
+        let done = self.direct.events.pop()?;
+        self.touch_hit(key);
+        Some(Lease { epoch: resident.epoch, resident, done })
+    }
+
+    pub(crate) fn retain_direct(&mut self, transfer: Transfer) {
+        self.direct.pending.push(transfer);
+    }
+}
+
+fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: usize, reserve: usize) -> usize {
+    let cap = cap_mib.unwrap_or(2800).saturating_mul(MIB);
+    let spare = available.saturating_sub(reserve).saturating_sub(512 * MIB);
+    total.min(cap.min(spare) / stride)
+}
+
+#[test]
+fn pool_budget_preserves_reserve_and_cache_cap() {
+    assert_eq!(pinned_slots(Some(1800), 300, MIB, 4096 * MIB, 3072 * MIB), 300);
+    assert_eq!(pinned_slots(Some(1800), 900, MIB, 4096 * MIB, 3072 * MIB), 512);
+    assert_eq!(pinned_slots(Some(0), 900, MIB, 4096 * MIB, 3072 * MIB), 0);
+}
+
+pub(crate) struct Lease {
+    resident: Arc<Resident>,
+    epoch: u64,
+    done: CudaEvent,
+}
+
+#[derive(Debug)]
+pub(crate) struct Transfer {
+    resident: Option<Arc<Resident>>,
+    done: Option<CudaEvent>,
+}
+
+impl Lease {
+    #[expect(clippy::panic_in_result_fn, reason = "the destination must fit the resident allocation before raw DMA")]
+    pub(crate) fn enqueue(self, dst: &DeviceSlice, stream: &CudaStream) -> Result<Transfer> {
+        debug_assert_eq!(self.epoch, self.resident.epoch);
+        assert!(dst.len() <= self.resident.bytes.len());
+        let result = sys::memcpy_async(dst.as_ptr().cast(), self.resident.bytes.ptr().cast(),
+            dst.len(), sys::MEMCPY_H2D, stream.raw()).and_then(|()| self.done.record(stream));
+        if let Err(error) = result {
+            if stream.synchronize().is_err() {
+                std::mem::forget(self.resident);
+            }
+            return Err(error);
+        }
+        Ok(Transfer { resident: Some(self.resident), done: Some(self.done) })
+    }
+}
+
+impl Drop for Transfer {
+    fn drop(&mut self) {
+        if self.done.as_ref().is_some_and(|done| done.synchronize().is_err()) {
+            // CUDA could not prove completion; keep the source allocation alive.
+            std::mem::forget(self.resident.take());
+        }
+    }
+}

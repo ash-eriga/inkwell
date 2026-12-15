@@ -68,10 +68,6 @@ pub(crate) fn stage_fills(
         }
         return Ok(());
     }
-    let mut blocks: Vec<PinnedBlock> = Vec::with_capacity(fills.len());
-    for _ in fills {
-        blocks.push(ring.alloc(slot_bytes)?);
-    }
     // the copies are disjoint and host-bandwidth-bound; a layer visit has
     // only a handful of misses, so stay single-threaded below a batch whose
     // memcpy time beats the thread-spawn tax
@@ -84,61 +80,69 @@ pub(crate) fn stage_fills(
     };
     let md = &w.dir;
     if let Some(cache) = &sources.smart {
-        let mut cache = cache.lock().expect("smart cache poisoned");
-        cache.sample(crate::smart_mem::Sample::Throttled);
         let mut stage = || -> Result<()> {
+            let mut guard = cache.lock().expect("smart cache poisoned");
+            guard.reap_direct()?;
+            guard.sample(crate::smart_mem::Sample::Throttled);
             let enqueue = |slot: u32, block: &PinnedBlock| -> Result<()> {
                 let dst = bank.range(slot as usize * slot_bytes, slot_bytes);
                 sys::memcpy_async(dst.as_ptr().cast(), block.ptr().cast(), slot_bytes,
                     sys::MEMCPY_H2D, h2d.raw())?;
                 Ok(())
             };
-            let mut i = 0;
-            while i < fills.len() {
-                if sources.fill_threads > 1 && fills.len() - i >= 4 {
-                    // Stop at the first miss: its admission may evict later hits.
-                    let count = fills[i..].iter().take_while(|&&(_, expert, _)|
-                        cache.has_hit((layer, expert))).count();
-                    if count >= 4 {
-                        let mut pool = sources.fill_pool.as_ref().expect("enabled copy pool")
-                            .lock().expect("expert copy pool poisoned");
-                        for (wave, dsts) in fills[i..i + count].chunks(sources.fill_threads)
-                            .zip(blocks[i..i + count].chunks_mut(sources.fill_threads))
-                        {
-                            for &(_, expert, _) in wave {
-                                cache.touch_hit((layer, expert));
-                            }
-                            pool.copy_wave(wave.iter().zip(dsts.iter_mut().map(PinnedBlock::as_mut_slice))
-                                .map(|(&(_, expert, _), dst)| (cache.resident_bytes((layer, expert), dst.len()), dst)));
-                            for (&(_, _, slot), block) in wave.iter().zip(dsts) {
-                                enqueue(slot, block)?;
-                            }
-                        }
-                        profile::count("ram_lookups", count as u64);
-                        profile::count("ram_hits", count as u64);
-                        i += count;
-                        continue;
-                    }
-                }
-                let (_, expert, slot) = fills[i];
-                let block = &mut blocks[i];
-                let key = (layer, expert);
-                let host = block.as_mut_slice();
-                profile::count("ram_lookups", 1);
-                if cache.copy_hit(key, host) {
-                    profile::count("ram_hits", 1);
+            let mut direct = Vec::new();
+            let mut remaining = Vec::new();
+            for &(_, expert, slot) in fills {
+                if let Some(lease) = guard.lease_direct((layer, expert)) {
+                    direct.push((slot, lease));
                 } else {
-                    host.fill(0);
-                    if fill_block(md, sources, geom, layer, expert, host)? {
-                        sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    cache.admit(key, host);
-                    for piece in sources.get(layer, expert) {
-                        md.advise_dontneed_range(piece);
-                    }
+                    remaining.push((expert, slot));
                 }
-                enqueue(slot, block)?;
-                i += 1;
+            }
+            drop(guard);
+            let mut transfers = Vec::with_capacity(direct.len());
+            for (slot, lease) in direct {
+                transfers.push(lease.enqueue(&bank.range(slot as usize * slot_bytes, slot_bytes), h2d)?);
+            }
+            let mut guard = cache.lock().expect("smart cache poisoned");
+            let direct_hits = transfers.len();
+            for transfer in transfers { guard.retain_direct(transfer); }
+            profile::count("ram_lookups", fills.len() as u64);
+            profile::count("ram_direct_hits", direct_hits as u64);
+            let (resident, cold): (Vec<_>, Vec<_>) = remaining.into_iter()
+                .partition(|&(expert, _)| guard.has_hit((layer, expert)));
+            profile::count("ram_hits", (direct_hits + resident.len()) as u64);
+            if sources.fill_threads > 1 && resident.len() >= 2 {
+                let mut pool = sources.fill_pool.as_ref().expect("enabled copy pool")
+                    .lock().expect("expert copy pool poisoned");
+                for wave in resident.chunks(sources.fill_threads) {
+                    let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
+                        .collect::<Result<Vec<_>>>()?;
+                    for &(expert, _) in wave { guard.touch_hit((layer, expert)); }
+                    pool.copy_wave(wave.iter().zip(blocks.iter_mut().map(PinnedBlock::as_mut_slice))
+                        .map(|(&(expert, _), dst)| (guard.resident_bytes((layer, expert), dst.len()), dst)));
+                    for (&(_, slot), block) in wave.iter().zip(&blocks) { enqueue(slot, block)?; }
+                }
+            } else {
+                for (expert, slot) in resident {
+                    let mut block = ring.alloc(slot_bytes)?;
+                    let hit = guard.copy_hit((layer, expert), block.as_mut_slice());
+                    debug_assert!(hit);
+                    enqueue(slot, &block)?;
+                }
+            }
+            for (expert, slot) in cold {
+                let mut block = ring.alloc(slot_bytes)?;
+                let host = block.as_mut_slice();
+                host.fill(0);
+                if fill_block(md, sources, geom, layer, expert, host)? {
+                    sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                guard.admit((layer, expert), host);
+                if guard.should_advise_dontneed() {
+                    for piece in sources.get(layer, expert) { md.advise_dontneed_range(piece); }
+                }
+                enqueue(slot, &block)?;
             }
             Ok(())
         };
@@ -147,6 +151,7 @@ pub(crate) fn stage_fills(
             let _ = h2d.synchronize();
         });
     }
+    let mut blocks = (0..fills.len()).map(|_| ring.alloc(slot_bytes)).collect::<Result<Vec<_>>>()?;
     let mut pool = sources.hot.as_ref().map(|p| p.lock().expect("expert cache poisoned"));
     let hits = pool.as_mut().map(|pool| {
         fills.iter().zip(&mut blocks).map(|(&(_, expert, _), block)| {

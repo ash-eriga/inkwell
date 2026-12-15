@@ -1,4 +1,4 @@
-use super::{Ctx, Result, need, exl3_proj, Error, k, sys, glue, select_batch, d2h_i32, ATTN_ONLINE, d2h_f32, idx_rmsnorm, idx_rmsnorm_into, h2d_f32, flush_pool, select_cells};
+use super::{Ctx, Result, need, exl3_proj, Error, k, sys, glue, select_batch, ATTN_ONLINE, d2h_f32, idx_rmsnorm, idx_rmsnorm_into, h2d_f32, flush_pool, select_cells};
 
 /// The full-attention half's input projections (static segment tail):
 /// `q`/`k`/`v` and the indexer's `qk` projection.
@@ -128,25 +128,30 @@ pub(super) fn full_attn_rows(
         let counts_dev = ctx.scratch.all("attn_counts");
         let ids = ctx.scratch.all("sel_ids");
         if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
-            let counts = d2h_i32(&counts_dev, rows, ctx.ring, ctx.compute)?;
-            let selected = if dense == rows { Vec::new() } else {
-                d2h_i32(&ids, rows * crate::qwen4::kv_ram::STRIDE, ctx.ring, ctx.compute)?
-            };
-            let cells = counts.iter().enumerate().map(|(r, &count)| {
+            if dense == 0 && rows > crate::qwen4::MAX_ROWS
+                && work.attend_identity(ram, &layer.kv, pos0, rows, &kk, &vv,
+                    &q, &gsig, &attn_out, &ids, &counts_dev, ctx.compute)?
+            {
+                return Ok(());
+            }
+            let sparse = rows - dense;
+            let (counts, selected) = super::transfer::d2h_selection(
+                &counts_dev, &ids, dense, sparse, ctx.ring, ctx.compute)?;
+            let cells = (0..rows).map(|r| {
                 if r < dense {
                     let end = i32::try_from(pos0 + r + 1).map_err(|_| Error::Invalid("attention position exceeds i32".into()))?;
                     return Ok((0..end).collect());
                 }
-                let n = usize::try_from(count).ok().filter(|&n| n <= crate::qwen4::kv_ram::STRIDE)
+                let n = usize::try_from(counts[r - dense]).ok().filter(|&n| n <= crate::qwen4::kv_ram::STRIDE)
                     .ok_or_else(|| Error::Invalid("invalid NVFP4 QSA count".into()))?;
-                let at = r * crate::qwen4::kv_ram::STRIDE;
+                let at = (r - dense) * crate::qwen4::kv_ram::STRIDE;
                 Ok(selected[at..at + n].to_vec())
             }).collect::<Result<Vec<_>>>()?;
             return work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
                 &ctx.scratch.all("attn_batch"), &cells, if rows > crate::qwen4::MAX_ROWS { crate::qwen4::kv_ram::Attention::Online } else { crate::qwen4::kv_ram::Attention::Split }, ctx.ring, ctx.compute);
         }
         if rows >= 16 && *ATTN_ONLINE.get_or_init(|| {
-            inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_ONLINE_PF").as_deref() == Ok("1")
+            inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_ONLINE_PF").as_deref() != Ok("0")
         }) {
             return k::attn_online_fp16_rows(
                 &layer.kv, &ids, &counts_dev, &q, &gsig, &attn_out, pos0, rows, ctx.compute,

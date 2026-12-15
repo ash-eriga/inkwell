@@ -9,6 +9,25 @@ pub struct Route {
     pub slots: Vec<u32>,
     /// `(layer, expert, slot)` misses to stage
     pub fills: Vec<(u32, u32, u32)>,
+    pub(crate) staged: bool,
+}
+
+impl Route {
+    pub(super) fn fill_mask(&self) -> Vec<bool> {
+        let fills: std::collections::HashSet<_> = self.fills.iter().map(|&(_, _, slot)| slot).collect();
+        self.slots.iter().map(|slot| fills.contains(slot)).collect()
+    }
+}
+
+#[test]
+fn fill_waves_cover_original_pairs_and_hits_do_not_alias_writes() {
+    let route = Route { ids: vec![7, 8, 7, 9, 8], slots: vec![3, 5, 3, 4, 5],
+        fills: vec![(0, 8, 5)] , staged: true };
+    let mask = route.fill_mask();
+    let (hits, misses): (Vec<_>, Vec<_>) = (0..route.slots.len()).partition(|&i| !mask[i]);
+    assert_eq!(hits, [0, 2, 3]);
+    assert_eq!(misses, [1, 4]);
+    assert!(hits.iter().all(|&i| route.fills.iter().all(|&(_, _, dst)| dst != route.slots[i])));
 }
 
 /// The router's draws to the host: one D2H sync plus the pager's slot
@@ -44,6 +63,7 @@ pub fn route_ids(
         ids: ids_u32,
         slots,
         fills,
+        staged: false,
     })
 }
 
@@ -99,14 +119,7 @@ pub fn experts_forward(
     // Fallback for rates the fused kernels don't ship: hits decode right
     // away (their kernels queue behind this layer's glue and run while the
     // host stages the misses below); miss items wait for the fill sync.
-    let mut item_is_fill = vec![false; slots.len()];
-    for (_, _, slot) in fills {
-        for (i, s) in slots.iter().enumerate() {
-            if *s == *slot {
-                item_is_fill[i] = true;
-            }
-        }
-    }
+    let item_is_fill = route.fill_mask();
     let run_chain = |want_fill: bool,
                      slots: &[u32],
                      dn: &DeviceSlice,
@@ -149,9 +162,9 @@ pub fn experts_forward(
     profile::mark("moe_hits", compute)?;
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream,
     // host copies in parallel).
-    stage_fills(
-        w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp,
-    )?;
+    if !route.staged {
+        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp)?;
+    }
     // The bank writes land on the h2d stream; the event the compute stream
     // waits on orders them before the miss decodes below read the bank, and
     // bounds the staged pinned blocks before the ring rewinds. The host

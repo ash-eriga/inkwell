@@ -19,10 +19,11 @@ use inkwell_pager::Pager;
 use super::mtp;
 use super::state::Scratch;
 use super::{Engine, MAX_ROWS};
+mod draft_batch;
 
 /// Prefill sub-batch rows (`INKWELL_Q4_PF_ROWS`; `<= 4` restores the legacy
 /// 4-row decode-kernel pass).
-const PF_ROWS_DEFAULT: usize = 64;
+const PF_ROWS_DEFAULT: usize = 256;
 
 pub(super) fn scratch_budget(rows: usize) -> usize {
     if rows > MAX_ROWS { Scratch::tiled_bytes(rows) } else { 0 }
@@ -108,7 +109,7 @@ fn run_legacy(
         let b = (tokens.len() - i).min(rows);
         let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
         e.pass_no_head(&tokens[i..i + b], pos0 + i, &history[start..])?;
-        warm_drafter(e, None, &tokens[i..i + b], pos0 + i)?;
+        warm_drafter(e, None, &tokens[i..i + b], pos0 + i, pos0 + tokens.len())?;
         i += b;
     }
     // bring the final row's residual into the decode scratch's row 0
@@ -144,6 +145,7 @@ fn run_tiled(
         {
             let res = pf_scratch.all("res");
             e.place_embeddings_into(&tokens[i..i + b], &res)?;
+            super::profile::prefill_event("embeddings", &e.gpu.streams.compute)?;
             let mut ctx = super::step::Ctx {
                 w: &e.w,
                 scratch: &pf_scratch,
@@ -168,7 +170,8 @@ fn run_tiled(
                 super::step::HeadMode::Skip,
             )?;
         }
-        warm_drafter(e, Some(&pf_scratch), &tokens[i..i + b], pos0 + i)?;
+        warm_drafter(e, Some(&pf_scratch), &tokens[i..i + b], pos0 + i, pos0 + tokens.len())?;
+        super::profile::prefill_event("warm_drafter", &e.gpu.streams.compute)?;
         i += b;
     }
     // the head runs on the decode scratch: bring the final row's residual
@@ -186,11 +189,23 @@ fn run_tiled(
 /// One `push_cell` per prompt token, each conditioned on the trunk residual
 /// before it. `scratch` holds the chunk's trunk residuals; `None` reads the
 /// engine's own decode scratch (the legacy 4-row pass).
-fn warm_drafter(e: &mut Engine, scratch: Option<&Scratch>, chunk: &[u32], pos: usize) -> Result<()> {
+fn warm_drafter(e: &mut Engine, scratch: Option<&Scratch>, chunk: &[u32], pos: usize, end: usize) -> Result<()> {
     if e.reclaim_mtp {
         return Ok(());
     }
-    for (r, &t) in chunk.iter().enumerate() {
+    let keep = end.saturating_sub(super::MTP_KV_POS);
+    if keep >= pos {
+        skip_drafter_cells(e, keep.saturating_sub(pos).min(chunk.len()), pos);
+    }
+    if let Some(scratch) = scratch.filter(|_| {
+        inkwell_core::runtime_config::startup_var("INKWELL_Q4_BATCH_DRAFTER").as_deref() != Ok("0")
+    }) {
+        let first = keep.saturating_sub(pos).min(chunk.len());
+        if first < chunk.len() {
+            return draft_batch::warm(e, scratch, chunk, pos, first);
+        }
+    }
+    for (r, &t) in chunk.iter().enumerate().skip(keep.saturating_sub(pos)) {
         if r > 0 {
             let res = match scratch {
                 Some(s) => s.row("res", r - 1),
@@ -205,6 +220,29 @@ fn warm_drafter(e: &mut Engine, scratch: Option<&Scratch>, chunk: &[u32], pos: u
         mtp::set_res_in(e, &res)?;
     }
     Ok(())
+}
+
+fn skip_drafter_cells(e: &mut Engine, count: usize, pos: usize) {
+    if count == 0 { return; }
+    let (base, head, len) = advance_drafter_ring(e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len, pos, count);
+    (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = (base, head, len);
+}
+
+fn advance_drafter_ring(base: usize, head: usize, len: usize, pos: usize, count: usize) -> (usize, usize, usize) {
+    let cap = super::MTP_KV_POS;
+    let overflow = (len + count).saturating_sub(cap);
+    ((if len == 0 { pos } else { base }) + overflow, (head + overflow) % cap, (len + count).min(cap))
+}
+
+#[test]
+fn skipped_cells_keep_serial_ring_coordinates() {
+    let cap = super::MTP_KV_POS;
+    for end in [cap - 1, cap, 10_240] {
+        let skip = end.saturating_sub(cap);
+        let (base, head, len) = advance_drafter_ring(0, 0, 0, 0, skip);
+        assert_eq!(advance_drafter_ring(base, head, len, skip, end - skip),
+            (skip, skip % cap, end.min(cap)));
+    }
 }
 
 /// Head over the final row only: it is already in the decode scratch's row

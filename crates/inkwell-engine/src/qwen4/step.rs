@@ -173,6 +173,7 @@ pub(crate) fn run_layers(
                 rows_tokens,
                 ple_snaps,
             )?;
+            profile::prefill_event("ple", ctx.compute)?;
         }
         let rec = ctx.w.config.is_recurrent(il);
         // ---- segment 0: attention mixer + the half's input projections ----
@@ -207,6 +208,7 @@ pub(crate) fn run_layers(
                 exl3_proj(o_proj, &attn_out, &xh, &t2, &y, rows, ctx.scratch.w_q8(), ctx.compute)
             })?;
         }
+        profile::prefill_event(if rec { "deltanet" } else { "full_attn" }, ctx.compute)?;
         profile::mark("attn", ctx.compute)?;
         // ---- segment 2: block epilogue, FFN mixer, router, route ----
         let res = ctx.scratch.all("res");
@@ -244,10 +246,7 @@ pub(crate) fn run_layers(
                 ctx.compute,
             )?)
         };
-        // ---- segment 3: the shared expert ----
-        run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || {
-            ffn_shared(ctx, l, rows)
-        })?;
+        run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
         profile::mark("moe_shared", ctx.compute)?;
         // ---- the miss fills + the fused routed-expert launches ----
         let dn = ctx.scratch.all("moe_dn");
@@ -284,7 +283,7 @@ pub(crate) fn run_layers(
                 ctx.h2d_ev,
                 ctx.scratch,
                 dp,
-            )?;
+            ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;
         }
         // ---- segment 4: combine + block epilogue ----
         let wts = ctx.scratch.all("moe_w");
@@ -326,7 +325,7 @@ pub(crate) fn run_layers(
 }
 
 mod mix;
-use mix::hc_mix;
+pub(super) use mix::hc_mix;
 /// One EXL3 projection for `rows` contiguous rows: `had_in`, `gemv`,
 /// `had_out`.
 ///

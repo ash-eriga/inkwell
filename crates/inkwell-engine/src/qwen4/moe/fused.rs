@@ -4,12 +4,6 @@ use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, Route, PinnedRing, 
     clippy::too_many_arguments,
     reason = "the engine context (weights, pager, bank, sources) is one coherent bundle"
 )]
-#[expect(clippy::too_many_lines, reason = "staging and launch share stream lifetime invariants")]
-#[allow(clippy::similar_names, reason = "islot/ipairs/inp are one descriptor triple")]
-#[expect(
-    clippy::many_single_char_names,
-    reason = "the engine context bundle's conventional short bindings"
-)]
 pub(super) fn run_fused(
     w: &Weights,
     sources: &ExpertSources,
@@ -27,6 +21,30 @@ pub(super) fn run_fused(
     ev: &CudaEvent,
     scratch: &Scratch,
     dp: Option<&Dp>,
+) -> Result<()> {
+    if rows <= 5 && !route.fills.is_empty() {
+        let mask = route.fill_mask();
+        if mask.contains(&false) {
+            run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,
+                ring, h2d, compute, ev, scratch, dp, Some((&mask, false)))?;
+            stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d, dp)?;
+            ev.record(h2d)?;
+            compute.wait_event(ev)?;
+            return run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,
+                ring, h2d, compute, ev, scratch, dp, Some((&mask, true)));
+        }
+    }
+    run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,
+        ring, h2d, compute, ev, scratch, dp, None)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::similar_names, clippy::many_single_char_names)]
+fn run_fused_wave(
+    w: &Weights, sources: &ExpertSources, bank: &DeviceSlice, layer: u32,
+    geom: &ExpertGeom, route: &Route, x: &DeviceSlice, dn: &DeviceSlice,
+    rows: usize, n_use: usize, ring: &mut PinnedRing, h2d: &CudaStream,
+    compute: &CudaStream, ev: &CudaEvent, scratch: &Scratch, dp: Option<&Dp>,
+    wave: Option<(&[bool], bool)>,
 ) -> Result<()> {
     let ids_u32 = &route.ids;
     let slots = &route.slots;
@@ -64,7 +82,10 @@ pub(super) fn run_fused(
         }
     }
     let mut items: Vec<Item> = Vec::with_capacity(ids_u32.len());
+    let mut last = [usize::MAX; k::N_EXPERT];
+    let mut bucket = [usize::MAX; k::N_EXPERT];
     for (i, e) in ids_u32.iter().enumerate() {
+        if wave.is_some_and(|(mask, miss)| mask[i] != miss) { continue; }
         let r = i / n_use;
         let s = i % n_use;
         #[expect(clippy::cast_possible_truncation, reason = "pair ids fit i32")]
@@ -83,25 +104,22 @@ pub(super) fn run_fused(
             None
         };
         if let Some(target) = target {
-            match target.iter_mut().find(|(slot, _)| *slot == slots[i]) {
-                Some((_, pairs)) => pairs.push(pair),
-                None => target.push((slots[i], vec![pair])),
+            let index = &mut bucket[*e as usize];
+            if *index == usize::MAX {
+                *index = target.len();
+                target.push((slots[i], vec![pair]));
+            } else {
+                debug_assert_eq!(target[*index].0, slots[i]);
+                target[*index].1.push(pair);
             }
             continue;
         }
-        if let Some(item) = items.iter_mut().find(|item| item.expert == *e && item.len < NP_MAX) {
-            item.pairs[item.len] = pair;
-            item.len += 1;
-        } else {
-            let mut pairs = [-1; NP_MAX];
-            pairs[0] = pair;
-            items.push(Item { expert: *e, slot: slots[i], pairs, len: 1 });
-        }
+        push_item(&mut items, &mut last, *e, slots[i], pair);
     }
     // stage the misses on the h2d stream (parallel host copies)
-    stage_fills(
-        w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp,
-    )?;
+    if wave.is_none() && !route.staged {
+        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp)?;
+    }
     let n_items = items.len();
     let descriptors = scratch.all("moe_host_desc");
     let layout = Layout::new(n_items.max(1));
@@ -110,11 +128,37 @@ pub(super) fn run_fused(
     let inp = descriptors.range(layout.np, layout.seg - layout.np);
     let seg = descriptors.range(layout.seg, NP_MAX * 8);
     let mut counts = [0; NP_MAX];
+    if profile::on() {
+        for (experts, pairs, group) in [
+            ("moe_wide_experts", "moe_wide_pairs", &wide),
+            ("moe_narrow_experts", "moe_narrow_pairs", &grouped),
+            ("moe_panel_experts", "moe_panel_pairs", &panels),
+        ] {
+            profile::count(experts, group.len() as u64);
+            profile::count(pairs, group.iter().map(|(_, p)| p.len() as u64).sum());
+        }
+        if rows == 5 {
+            let mut visits = [0; k::N_EXPERT];
+            for item in &items {
+                visits[item.expert as usize] += item.len;
+            }
+            profile::count("moe_np4_plus_np1", visits.iter().filter(|&&n| n == 5).count() as u64);
+        }
+    }
     if n_items != 0 {
         let mut block = ring.alloc(layout.bytes())?;
         counts = layout.encode(&items, block.as_mut_slice());
+        if profile::on() {
+            for (np, ((experts, pairs), count)) in [
+                ("moe_np1_items", "moe_np1_pairs"), ("moe_np2_items", "moe_np2_pairs"),
+                ("moe_np3_items", "moe_np3_pairs"), ("moe_np4_items", "moe_np4_pairs"),
+            ].into_iter().zip(counts).enumerate() {
+                profile::count(experts, count as u64);
+                profile::count(pairs, (count * (np + 1)) as u64);
+            }
+        }
         sys::memcpy_async(descriptors.as_ptr().cast(), block.ptr().cast(), layout.bytes(),
-            sys::MEMCPY_H2D, h2d.raw())?;
+            sys::MEMCPY_H2D, if wave.is_some() { compute.raw() } else { h2d.raw() })?;
     }
     // The bank writes and the descriptor copies land on the h2d stream; the
     // event the compute stream waits on orders them before the fused
@@ -122,7 +166,7 @@ pub(super) fn run_fused(
     // the ring rewinds. The host does not wait for the copies: it proceeds
     // to enqueue the launches, and the copy tail overlaps the shared-expert
     // compute ahead of them on the compute stream.
-    if !fills.is_empty() || n_items != 0 {
+    if wave.is_none() && (!fills.is_empty() || n_items != 0) {
         ev.record(h2d)?;
         compute.wait_event(ev)?;
     }
@@ -215,6 +259,45 @@ struct Item {
     slot: u32,
     pairs: [i32; NP_MAX],
     len: usize,
+}
+
+fn push_item(items: &mut Vec<Item>, last: &mut [usize; k::N_EXPERT], expert: u32, slot: u32, pair: i32) {
+    let index = &mut last[expert as usize];
+    if let Some(item) = items.get_mut(*index).filter(|item| item.len < NP_MAX) {
+        debug_assert_eq!(item.expert, expert);
+        item.pairs[item.len] = pair;
+        item.len += 1;
+    } else {
+        *index = items.len();
+        let mut pairs = [-1; NP_MAX];
+        pairs[0] = pair;
+        items.push(Item { expert, slot, pairs, len: 1 });
+    }
+}
+
+#[test]
+fn indexed_items_match_linear_descriptor_order() {
+    let mut indexed = Vec::new();
+    let mut linear: Vec<Item> = Vec::new();
+    let mut last = [usize::MAX; k::N_EXPERT];
+    for pair in 0..2048 {
+        let expert = u32::try_from(((pair * 33) ^ (pair / 7)) % 256).expect("nonnegative expert");
+        let slot = expert + 1024;
+        push_item(&mut indexed, &mut last, expert, slot, pair);
+        if let Some(item) = linear.iter_mut().find(|item| item.expert == expert && item.len < NP_MAX) {
+            item.pairs[item.len] = pair;
+            item.len += 1;
+        } else {
+            let mut pairs = [-1; NP_MAX];
+            pairs[0] = pair;
+            linear.push(Item { expert, slot, pairs, len: 1 });
+        }
+    }
+    assert_eq!(indexed.len(), linear.len());
+    for (actual, expected) in indexed.iter().zip(&linear) {
+        assert_eq!((actual.expert, actual.slot, actual.len, actual.pairs),
+                   (expected.expert, expected.slot, expected.len, expected.pairs));
+    }
 }
 
 struct Layout { pairs: usize, np: usize, seg: usize }

@@ -234,6 +234,23 @@ impl std::fmt::Debug for PinnedBlock {
 }
 
 impl PinnedBlock {
+    /// Allocate disjoint fixed-size blocks backed by one CUDA host allocation.
+    ///
+    /// # Errors
+    /// Invalid geometry or CUDA allocation failure.
+    pub fn fixed_pool(slots: usize, stride: usize) -> Result<Vec<Self>> {
+        let len = slots.checked_mul(stride).filter(|&n| n != 0 && isize::try_from(n).is_ok())
+            .ok_or_else(|| Error::Invalid("invalid pinned pool size".into()))?;
+        let mut blocks = Vec::new();
+        blocks.try_reserve_exact(slots)
+            .map_err(|_| Error::Invalid("pinned pool metadata allocation failed".into()))?;
+        let chunk = Arc::new(PinnedChunk { ptr: sys::malloc_host(len)?.cast(), len });
+        blocks.extend((0..slots).map(|slot| Self {
+            chunk: Arc::clone(&chunk), off: slot * stride, len: stride,
+        }));
+        Ok(blocks)
+    }
+
     /// Host pointer.
     #[must_use]
     pub fn ptr(&self) -> *mut u8 {

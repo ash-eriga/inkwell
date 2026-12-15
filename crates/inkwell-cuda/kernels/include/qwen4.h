@@ -87,7 +87,7 @@ void inkwell_qwen4_deltanet_fold(float* state, const float* pending, int n_kh, i
 void inkwell_qwen4_attn_qk_prep(const float* qfull, const float* qn, const float* kraw,
                                 const float* kn, float* q, float* k, float* gate_sig,
                                 const double* freq, long long pos, int n_qh, int n_kvh, int dh,
-                                int n_rot, float eps, void* stream);
+                                int n_rot, float eps, int fp32, void* stream);
 
 // The same for `rows` chunk rows at positions `pos0 + row`, pitched planes.
 void inkwell_qwen4_attn_qk_prep_rows(const float* qfull, const float* qn, const float* kraw,
@@ -96,7 +96,7 @@ void inkwell_qwen4_attn_qk_prep_rows(const float* qfull, const float* qn, const 
                                      int n_kvh, int dh, int n_rot, float eps,
                                      long long q_full_pitch, long long k_raw_pitch,
                                      long long q_pitch, long long k_pitch, long long g_pitch,
-                                     void* stream);
+                                     int fp32, void* stream);
 
 // GQA decode over an fp16 KV cache (the exact default), returning
 // `gate * softmax(q k^T / sqrt(dh)) v` per q head. `ids` is the cell list

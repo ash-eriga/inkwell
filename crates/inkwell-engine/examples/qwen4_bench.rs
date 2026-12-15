@@ -54,9 +54,11 @@ fn prefill_bench(engine: &mut inkwell_engine::qwen4::Engine, n: usize) -> Result
     let seeds: [u32; 8] = [760, 6511, 314, 9338, 279, 1919, 5515, 6924];
     let ids: Vec<u32> = (0..n).map(|i| seeds[i % seeds.len()]).collect();
     inkwell_engine::qwen4::profile::start();
+    inkwell_engine::qwen4::profile::start_events(true)?;
     let t = std::time::Instant::now();
     engine.prefill(&ids)?;
     let dt = t.elapsed();
+    inkwell_engine::qwen4::profile::dump_events()?;
     inkwell_engine::qwen4::profile::tokens(n as u64);
     inkwell_engine::qwen4::profile::dump();
     eprintln!(
@@ -75,12 +77,47 @@ fn prefill_bench(engine: &mut inkwell_engine::qwen4::Engine, n: usize) -> Result
     Ok(())
 }
 
+fn teacher_forced_nll(
+    engine: &mut inkwell_engine::qwen4::Engine,
+    prefix: &[u32],
+    targets: &[u32],
+) -> Result<()> {
+    let mut logits = engine.prefill(prefix)?;
+    let mut total = 0.0;
+    for (i, &target) in targets.iter().enumerate() {
+        let chosen = *logits.get(target as usize).ok_or_else(|| {
+            inkwell_core::Error::Invalid(format!("target outside vocabulary: {target}"))
+        })?;
+        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let sum: f64 = logits.iter().map(|&x| (f64::from(x) - f64::from(max)).exp()).sum();
+        let nll = sum.ln() + (f64::from(max) - f64::from(chosen));
+        if !nll.is_finite() {
+            return Err(inkwell_core::Error::Invalid(format!("non-finite NLL at target {i}")));
+        }
+        total += nll;
+        eprintln!("quality_row {i} target={target} nll={nll:.17}");
+        if i + 1 < targets.len() {
+            logits = engine.prefill(&[target])?;
+        }
+    }
+    let mean = total / cast_f64(targets.len());
+    eprintln!("quality rows={} nll={mean:.17} ppl={:.17}", targets.len(), mean.exp());
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one bench main: arg parsing, prefill, decode, and the io report"
 )]
 #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn run() -> Result<()> {
+    if let Some(prose) = arg("--tokenize-prose") {
+        let model = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();
+        let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(&model.join("tokenizer.json"), Some("<|im_end|>"))
+            .map_err(|e| inkwell_core::Error::Invalid(e.to_string()))?;
+        println!("{}", tokenizer.encode(&prose).iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+        return Ok(());
+    }
     eprintln!("note: engine micro-harness; official speed benchmarks MUST use scripts/official-bench.sh (shipping inkwell bench).");
     let greedy = flag("--greedy");
     if greedy { eprintln!("[GREEDY PARITY MODE — NOT AN OFFICIAL SPEED BENCHMARK]"); }
@@ -134,6 +171,13 @@ fn run() -> Result<()> {
         );
     }
 
+    if let Some(targets) = arg("--quality-targets") {
+        let targets = targets.split(',').map(|s| s.trim().parse::<u32>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| inkwell_core::Error::Invalid("invalid --quality-targets IDs".into()))?;
+        return teacher_forced_nll(&mut engine, &ids, &targets);
+    }
+
     if let Some(n) = arg("--prefill").and_then(|s| s.parse::<usize>().ok()) {
         return prefill_bench(&mut engine, n);
     }
@@ -152,9 +196,22 @@ fn run() -> Result<()> {
         return Ok(());
     }
 
+    let read_bytes = || std::fs::read_to_string("/proc/self/io").ok().and_then(|io| {
+        io.lines().find_map(|line| line.strip_prefix("read_bytes:"))?.trim().parse::<u64>().ok()
+    });
+    if flag("--warm-prefill") {
+        let _ = engine.prefill(&ids)?;
+        engine.reset_sequence();
+    }
+    let before = read_bytes();
     let t1 = std::time::Instant::now();
+    inkwell_engine::qwen4::profile::start_events(true)?;
     let logits = engine.prefill(&ids)?;
     let prefill_dt = t1.elapsed();
+    if let Some(delta) = before.zip(read_bytes()).map(|(a, b)| b.saturating_sub(a)) {
+        eprintln!("measured prefill disk read_bytes={delta}");
+    }
+    inkwell_engine::qwen4::profile::dump_events()?;
     eprintln!(
         "prefill {} in {:.3}s ({:.1} tok/s)",
         ids.len(),
@@ -165,9 +222,24 @@ fn run() -> Result<()> {
         let (f2, t2) = inkwell_cuda::sys::mem_info()?;
         eprintln!("memdbg[post-prefill]: in use {} MiB", bytes_to_mib(t2 - f2));
     }
+    let warmup = arg("--decode-warmup").and_then(|n| n.parse::<usize>().ok()).unwrap_or(0);
+    let mut logits = logits;
+    for _ in 0..warmup {
+        let mut warm_rng = inkwell_sampler::Rng::new(42);
+        let mut next = sampler.sample_into(&logits, &mut warm_rng, &mut scratch);
+        let mut generated = 0;
+        while generated < n_gen {
+            let group = inkwell_engine::qwen4::mtp::group_sampled(&mut engine, next, n_gen - generated, &sampler, &mut warm_rng, &mut scratch, &ids)?;
+            generated += group.emitted.len();
+            next = group.next;
+        }
+        engine.reset_sequence();
+        logits = engine.prefill(&ids)?;
+    }
     let mut next = sampler.sample_into(&logits, &mut rng, &mut scratch);
     let out_start = std::time::Instant::now();
     inkwell_engine::qwen4::profile::start();
+    inkwell_engine::qwen4::profile::start_events(false)?;
     let mut out: Vec<u32> = Vec::with_capacity(n_gen);
     while out.len() < n_gen {
         let group = if greedy {
@@ -182,6 +254,7 @@ fn run() -> Result<()> {
     inkwell_engine::qwen4::profile::tokens(out.len() as u64);
     inkwell_engine::qwen4::profile::dump();
     let dt = out_start.elapsed();
+    inkwell_engine::qwen4::profile::dump_events()?;
     let secs = dt.as_secs_f64();
     eprintln!(
         "decode {n_gen} in {secs:.3}s ({:.1} tok/s, {:.2} ms/tok)",

@@ -291,16 +291,14 @@ void inkwell_qwen4_grouped_norm(const float* x, const float* w, float* y, int ro
         return;
     }
     const size_t smem = (size_t)n * sizeof(float);
-    const char* fp32 = par != 0 && streams == 4 && rows > 16 && n % 4 == 0
-        ? std::getenv("INKWELL_Q4_HC_NORM_F32") : nullptr;
-    if (fp32 && fp32[0] == '1' && fp32[1] == '\0' &&
+    if ((par & 3) == 3 && streams == 4 && n % 4 == 0 &&
         q4_aligned16(x) && q4_aligned16(w) && q4_aligned16(y)) {
         q4_grouped_norm_f32_kernel<<<rows, 128, 0, (cudaStream_t)stream>>>(
             reinterpret_cast<const float4*>(x), reinterpret_cast<const float4*>(w),
             reinterpret_cast<float4*>(y), streams, n / 4, eps);
         return;
     }
-    if (par != 0) {
+    if ((par & 1) != 0) {
         q4_grouped_norm_kernel<true><<<rows, 128, smem, (cudaStream_t)stream>>>(x, w, y, streams, n,
                                                                               eps);
     } else {

@@ -33,6 +33,7 @@
 // `pos * freq[j]` with the host's double table, so the result matches the host
 // reference bit for bit.
 // ---------------------------------------------------------------------------
+template<bool FP32>
 __global__ void q4_attn_qk_prep_rows_kernel(const float* __restrict__ qfull,
                                             const float* __restrict__ qn,
                                             const float* __restrict__ kraw,
@@ -55,18 +56,25 @@ __global__ void q4_attn_qk_prep_rows_kernel(const float* __restrict__ qfull,
                       : k + row_i * k_pitch + (long long)head * dh;
 
     __shared__ double ss;
+    __shared__ float inv32;
     if (threadIdx.x == 0) {
-        double acc = 0.0;
-        for (int i = 0; i < dh; ++i) {
-            const double v = (double)src[i];
-            acc += v * v;
+        if constexpr (FP32) {
+            float acc = 0.0f;
+            for (int i = 0; i < dh; ++i) acc = fmaf(src[i], src[i], acc);
+            inv32 = __fdiv_rn(1.0f, sqrtf(acc / dh + eps));
+        } else {
+            double acc = 0.0;
+            for (int i = 0; i < dh; ++i) {
+                const double v = (double)src[i];
+                acc += v * v;
+            }
+            ss = acc;
         }
-        ss = acc;
     }
     __syncthreads();
-    const double inv = 1.0 / sqrt(ss / (double)dh + (double)eps);
+    const double inv = FP32 ? 0.0 : 1.0 / sqrt(ss / (double)dh + (double)eps);
     for (int i = threadIdx.x; i < dh; i += blockDim.x) {
-        dst[i] = (float)((double)src[i] * inv) * w[i];
+        dst[i] = (FP32 ? src[i] * inv32 : (float)((double)src[i] * inv)) * w[i];
     }
     if (is_q) {
         const float* g = src + dh;
@@ -503,14 +511,14 @@ __global__ void q4_attn_online_rows_kernel(const float* __restrict__ q,
             }
             if (logit != -INFINITY) {
                 if (logit <= m) {
-                    const float w = expf(logit - m);
+                    const float w = __shfl_sync(0xffffffffu, lane == 0 ? expf(logit - m) : 0.0f, 0);
                     l += w;
 #pragma unroll
                     for (int i = 0; i < ELEMS; ++i) {
                         acc[i] = fmaf(w, sv[u][i * 32 + lane], acc[i]);
                     }
                 } else {
-                    const float corr = expf(m - logit);
+                    const float corr = __shfl_sync(0xffffffffu, lane == 0 ? expf(m - logit) : 0.0f, 0);
                     m = logit;
                     l = l * corr + 1.0f;
 #pragma unroll
@@ -637,14 +645,14 @@ __global__ void q4_attn_online_fp16_rows_kernel(
             }
             if (logit != -INFINITY) {
                 if (logit <= m) {
-                    const float w = expf(logit - m);
+                    const float w = __shfl_sync(0xffffffffu, lane == 0 ? expf(logit - m) : 0.0f, 0);
                     l += w;
 #pragma unroll
                     for (int i = 0; i < ELEMS; ++i) {
                         acc[i] = fmaf(w, sv[u][i * 32 + lane], acc[i]);
                     }
                 } else {
-                    const float corr = expf(m - logit);
+                    const float corr = __shfl_sync(0xffffffffu, lane == 0 ? expf(m - logit) : 0.0f, 0);
                     m = logit;
                     l = l * corr + 1.0f;
 #pragma unroll
@@ -707,6 +715,7 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
     float m = -INFINITY;
     float l = 0.0f;
 
+    auto shared_index = [](int i) { return NVFP4 ? i ^ (i >> 5) : i; };
     auto stage = [&](int start, int bank) {
         const int buf = warp >> 1;
         const int j = start + buf;
@@ -728,7 +737,7 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
                 const unsigned packed = __ldg(reinterpret_cast<const unsigned*>(codes) + lane);
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
-                    dst[at + i] = q4_nvfp4::decode((packed >> (4 * i)) & 15, scale);
+                    dst[shared_index(at + i)] = q4_nvfp4::decode((packed >> (4 * i)) & 15, scale);
                 return;
             }
             const __half* cell = kv + ((long long)t * 2 * n_kvh + kh) * DH;
@@ -761,7 +770,44 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
         if (j0 + TILE < T) {
             stage(j0 + TILE, bank ^ 1);
         }
+        if constexpr (NVFP4) {
+            static_assert(TILE == 4);
+            const auto dot = [&](int u) {
+                float v = -INFINITY;
+                if (valid[bank][u] && active) {
+                    v = 0.0f;
 #pragma unroll
+                    for (int i = 0; i < ELEMS; ++i)
+                        v = fmaf(qreg[i], sk[bank][u][shared_index(i * 32 + lane)], v);
+                    v = q4_warp_sum(v) * scale;
+                    if (!isfinite(v)) v = -INFINITY;
+                }
+                return v;
+            };
+            const float l0 = dot(0), l1 = dot(1), l2 = dot(2), l3 = dot(3);
+            const float tile_m = fmaxf(fmaxf(fmaxf(fmaxf(m, l0), l1), l2), l3);
+            if (tile_m != -INFINITY) {
+                if (tile_m != m) {
+                    const float corr = __shfl_sync(0xffffffffu,
+                        lane == 0 ? expf(m - tile_m) : 0.0f, 0);
+                    l *= corr;
+#pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) acc[i] *= corr;
+                    m = tile_m;
+                }
+                const auto accumulate = [&](int u, float logit) {
+                    if (logit == -INFINITY) return;
+                    const float w = __shfl_sync(0xffffffffu,
+                        lane == 0 ? expf(logit - m) : 0.0f, 0);
+                    l += w;
+#pragma unroll
+                    for (int i = 0; i < ELEMS; ++i)
+                        acc[i] = fmaf(w, sv[bank][u][shared_index(i * 32 + lane)], acc[i]);
+                };
+                accumulate(0, l0); accumulate(1, l1);
+                accumulate(2, l2); accumulate(3, l3);
+            }
+        } else {
         for (int u = 0; u < TILE; ++u) {
             if (!valid[bank][u] || !active) {
                 continue;
@@ -769,7 +815,7 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
             float logit = 0.0f;
 #pragma unroll
             for (int i = 0; i < ELEMS; ++i) {
-                logit = __fadd_rn(logit, __fmul_rn(qreg[i], sk[bank][u][i * 32 + lane]));
+                logit = __fadd_rn(logit, __fmul_rn(qreg[i], sk[bank][u][shared_index(i * 32 + lane)]));
             }
             // Broadcast warp sum: every lane needs the same logit, or each lane
             // runs its own softmax state.
@@ -780,22 +826,23 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
             }
             if (logit != -INFINITY) {
                 if (logit <= m) {
-                    const float w = expf(logit - m);
+                    const float w = __shfl_sync(0xffffffffu, lane == 0 ? expf(logit - m) : 0.0f, 0);
                     l += w;
 #pragma unroll
                     for (int i = 0; i < ELEMS; ++i) {
-                        acc[i] = fmaf(w, sv[bank][u][i * 32 + lane], acc[i]);
+                        acc[i] = fmaf(w, sv[bank][u][shared_index(i * 32 + lane)], acc[i]);
                     }
                 } else {
-                    const float corr = expf(m - logit);
+                    const float corr = __shfl_sync(0xffffffffu, lane == 0 ? expf(m - logit) : 0.0f, 0);
                     m = logit;
                     l = l * corr + 1.0f;
 #pragma unroll
                     for (int i = 0; i < ELEMS; ++i) {
-                        acc[i] = fmaf(acc[i], corr, sv[bank][u][i * 32 + lane]);
+                        acc[i] = fmaf(acc[i], corr, sv[bank][u][shared_index(i * 32 + lane)]);
                     }
                 }
             }
+        }
         }
         if (j0 + TILE < T) {
             // Publish the next bank and retire all reads of the current bank.
@@ -840,19 +887,22 @@ static bool q4_attn_ok(int n_qh, int n_kvh, int dh, int n_ids, float* scratch,
 
 extern "C" {
 
+void inkwell_qwen4_attn_qk_prep_rows(const float*, const float*, const float*, const float*,
+    float*, float*, float*, const double*, long long, int, int, int, int, int, float,
+    long long, long long, long long, long long, long long, int, void*);
+
 void inkwell_qwen4_attn_qk_prep(const float* qfull, const float* qn, const float* kraw,
                                 const float* kn, float* q, float* k, float* gate_sig,
                                 const double* freq, long long pos, int n_qh, int n_kvh, int dh,
-                                int n_rot, float eps, void* stream) {
+                                int n_rot, float eps, int fp32, void* stream) {
     if (qfull == nullptr || qn == nullptr || kraw == nullptr || kn == nullptr || q == nullptr ||
         k == nullptr || gate_sig == nullptr || freq == nullptr || n_qh <= 0 || n_kvh <= 0 ||
         dh <= 0 || n_rot <= 0 || (n_rot & 1) != 0 || n_rot > dh) {
         return;
     }
     const dim3 grid((unsigned)(n_qh + n_kvh), 1, 1);
-    q4_attn_qk_prep_rows_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
-        qfull, qn, kraw, kn, q, k, gate_sig, freq, pos, n_qh, dh, n_rot, eps,
-        (long long)2 * dh, (long long)dh, (long long)dh, (long long)dh, (long long)dh);
+    inkwell_qwen4_attn_qk_prep_rows(qfull, qn, kraw, kn, q, k, gate_sig, freq,
+        pos, 1, n_qh, n_kvh, dh, n_rot, eps, 2LL * dh, dh, dh, dh, dh, fp32, stream);
 }
 
 void inkwell_qwen4_attn_qk_prep_rows(const float* qfull, const float* qn, const float* kraw,
@@ -861,14 +911,20 @@ void inkwell_qwen4_attn_qk_prep_rows(const float* qfull, const float* qn, const 
                                      int n_kvh, int dh, int n_rot, float eps,
                                      long long q_full_pitch, long long k_raw_pitch,
                                      long long q_pitch, long long k_pitch, long long g_pitch,
-                                     void* stream) {
+                                     int fp32, void* stream) {
     if (qfull == nullptr || qn == nullptr || kraw == nullptr || kn == nullptr || q == nullptr ||
         k == nullptr || gate_sig == nullptr || freq == nullptr || n_qh <= 0 || n_kvh <= 0 ||
         dh <= 0 || n_rot <= 0 || (n_rot & 1) != 0 || n_rot > dh || rows <= 0) {
         return;
     }
     const dim3 grid((unsigned)(n_qh + n_kvh), (unsigned)rows, 1);
-    q4_attn_qk_prep_rows_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    if (fp32) {
+        q4_attn_qk_prep_rows_kernel<true><<<grid, 256, 0, (cudaStream_t)stream>>>(
+            qfull, qn, kraw, kn, q, k, gate_sig, freq, pos0, n_qh, dh, n_rot, eps,
+            q_full_pitch, k_raw_pitch, q_pitch, k_pitch, g_pitch);
+        return;
+    }
+    q4_attn_qk_prep_rows_kernel<false><<<grid, 256, 0, (cudaStream_t)stream>>>(
         qfull, qn, kraw, kn, q, k, gate_sig, freq, pos0, n_qh, dh, n_rot, eps, q_full_pitch,
         k_raw_pitch, q_pitch, k_pitch, g_pitch);
 }

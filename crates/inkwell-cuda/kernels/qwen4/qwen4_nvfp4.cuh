@@ -54,7 +54,7 @@ __device__ __forceinline__ unsigned encode(float v, float s) {
 
 __device__ __forceinline__ float decode(unsigned nibble, float s) {
     const unsigned mag = nibble & 7;
-    const float a = mag <= 4 ? 0.5f * mag : mag == 7 ? 6.f : float(mag - 2);
+    const float a = 0.5f * float((0xc8643210u >> (mag * 4)) & 15u);
     return (nibble & 8) && a != 0.f ? -a * s : a * s;
 }
 

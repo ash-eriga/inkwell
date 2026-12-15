@@ -4,8 +4,8 @@ use super::*;
 fn moe_settings_preserve_defaults_and_clamp_order() {
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
     let moe = defaults.qwen4().moe_policy;
-    assert_eq!((moe.panel_min, moe.narrow_range, moe.wide_max), (None, (2, 15), 128));
-    assert!(!moe.panel_fuse && !moe.narrow_dp4a && !moe.wide_grouped);
+    assert_eq!((moe.panel_min, moe.narrow_range, moe.wide_max), (Some(16), (2, 15), 128));
+    assert!(!moe.panel_fuse && moe.narrow_dp4a && moe.wide_grouped);
     let keys = [
         "INKWELL_Q4_MOE_PANEL_MIN", "INKWELL_Q4_MOE_NARROW_DP4A",
         "INKWELL_Q4_MOE_NARROW_MIN", "INKWELL_Q4_MOE_NARROW_MAX",

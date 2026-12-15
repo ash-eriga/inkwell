@@ -5,7 +5,7 @@ use super::{glue, k, Ctx, F16W, F32W, Result};
 ///
 /// Reads the `res` plane, writes `xn`, `li_rank` (256 per row), `li_inj`
 /// (4 per row), `gate`, and `mixed`.
-pub(super) fn hc_mix(
+pub(in crate::qwen4) fn hc_mix(
     ctx: &mut Ctx<'_>,
     norm: &F32W,
     down: &F16W,
@@ -30,18 +30,21 @@ pub(super) fn hc_mix(
         k::NormReduce::Parallel,
         ctx.compute,
     )?;
-    glue::gemv_f16_pf(
-        ctx.scratch.w_q8(),
-        &ctx.w.dir,
-        down,
-        &xn,
-        &li_rank,
-        rows,
-        k::HC_RANK,
-        k::HC_MULT * k::N_EMBD,
-        ctx.ring,
-        ctx.compute,
-    )?;
+    let fused = glue::try_hc_down_m5(down, &xn, &li_rank, rows, ctx.compute)?;
+    if !fused {
+        glue::gemv_f16_pf(
+            ctx.scratch.w_q8(),
+            &ctx.w.dir,
+            down,
+            &xn,
+            &li_rank,
+            rows,
+            k::HC_RANK,
+            k::HC_MULT * k::N_EMBD,
+            ctx.ring,
+            ctx.compute,
+        )?;
+    }
     glue::gemv_f16(
         &ctx.w.dir,
         inject,
@@ -53,7 +56,15 @@ pub(super) fn hc_mix(
         ctx.ring,
         ctx.compute,
     )?;
-    k::hc_pre_act(&li_rank, rows, k::HC_RANK, k::HC_RANK, 0.25, ctx.compute)?;
+    if !fused {
+        k::hc_pre_act(&li_rank, rows, k::HC_RANK, k::HC_RANK, 0.25, ctx.compute)?;
+    }
+    #[cfg(not(feature = "host-glue"))]
+    if (up.n, up.k) == (8192, 256)
+        && k::hc_up_pre_fused(&up.w, &li_rank, &xn, &mixed, rows, ctx.compute)?
+    {
+        return Ok(());
+    }
     glue::gemv_f16_pf(
         ctx.scratch.w_q8(),
         &ctx.w.dir,

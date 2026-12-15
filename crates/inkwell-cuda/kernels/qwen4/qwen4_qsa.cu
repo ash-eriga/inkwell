@@ -250,13 +250,23 @@ __global__ void q4_qsa_expand_rows_kernel(const int* top, const int* pools,
     }
 }
 
+template<bool FP32>
 __global__ void q4_qsa_indexer_prep_rows_kernel(float* idx, const float* qn,
                                                 const float* kn, float* q) {
     const int row = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
     float* x = idx + row * 640 + h * 128;
     __shared__ double inv;
+    __shared__ float sums[128];
     // The reference uses a sequential FP64 reciprocal, not RMS rsqrt.
-    if (t == 0) {
+    if constexpr (FP32) {
+        sums[t] = __fmul_rn(x[t], x[t]);
+        __syncthreads();
+        for (int width = 64; width > 0; width >>= 1) {
+            if (t < width) sums[t] = __fadd_rn(sums[t], sums[t + width]);
+            __syncthreads();
+        }
+        if (t == 0) sums[0] = __fdiv_rn(1.0f, __fadd_rn(sums[0] / 128.0f, 1e-6f));
+    } else if (t == 0) {
         double ss = 0.0;
         for (int i = 0; i < 128; ++i) {
             const double v = x[i];
@@ -265,7 +275,7 @@ __global__ void q4_qsa_indexer_prep_rows_kernel(float* idx, const float* qn,
         inv = __ddiv_rn(1.0, __dadd_rn(ss / 128.0, 1e-6));
     }
     __syncthreads();
-    const float norm = __double2float_rn(__dmul_rn(x[t], inv));
+    const float norm = FP32 ? __fmul_rn(x[t], sums[0]) : __double2float_rn(__dmul_rn(x[t], inv));
     if (h == 4) {
         x[t] = __fmul_rn(norm, kn[t]);
     } else {
@@ -344,9 +354,13 @@ extern "C" {
 
 void inkwell_qwen4_qsa_indexer_prep(float* idx, const float* qn, const float* kn,
                                     float* q, float* acc, void* qsa, int rows,
-                                    int carry, void* stream) {
+                                    int carry, int fp32, void* stream) {
     const auto s = (cudaStream_t)stream;
-    q4_qsa_indexer_prep_rows_kernel<<<dim3(rows, 5), 128, 0, s>>>(idx, qn, kn, q);
+    if (fp32) {
+        q4_qsa_indexer_prep_rows_kernel<true><<<dim3(rows, 5), 128, 0, s>>>(idx, qn, kn, q);
+    } else {
+        q4_qsa_indexer_prep_rows_kernel<false><<<dim3(rows, 5), 128, 0, s>>>(idx, qn, kn, q);
+    }
     const int complete = (carry + rows) / 4;
     q4_qsa_pool_flush_rows_kernel<<<complete > 0 ? complete : 1, 128, 0, s>>>(
         idx, acc, static_cast<unsigned char*>(qsa), rows, carry);

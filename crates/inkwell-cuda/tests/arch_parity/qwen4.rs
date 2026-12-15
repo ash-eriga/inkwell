@@ -1165,6 +1165,34 @@ fn qsa_score_topk_and_scatter() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn hc_up_pre_fused_matches_separate_m1_to_m5() {
+    with_ctx(|ctx| {
+        let width = HC * N_EMBD;
+        let rank = 256;
+        let w = ctx.upload_bytes(&f16_bytes(&lcg_f32(181, width * rank)));
+        for rows in 1..=5 {
+            let lo = ctx.upload_f32(&lcg_f32(183, rows * rank));
+            let xn = ctx.upload_f32(&lcg_f32(185, rows * width));
+            let gate = ctx.arena.alloc(rows * width * 4).expect("gate");
+            let expected = ctx.arena.alloc(rows * N_EMBD * 4).expect("expected");
+            let actual = ctx.arena.alloc(rows * N_EMBD * 4).expect("actual");
+            let stream = &ctx.gpu.streams.compute;
+            inkwell_cuda::kernels::gemv_f16(&w, &lo, &gate, rows, width, rank, stream)
+                .expect("unfused up");
+            q::hc_pre(&xn, &gate, &expected, rows, N_EMBD, HC, 0.25, stream)
+                .expect("unfused pre");
+            assert!(q::hc_up_pre_fused(&w, &lo, &xn, &actual, rows, stream)
+                .expect("fused up/pre"));
+            let want = ctx.download_f32(expected, rows * N_EMBD, stream);
+            let got = ctx.download_f32(actual, rows * N_EMBD, stream);
+            for (i, (&a, &b)) in got.iter().zip(&want).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "M={rows}, output {i}");
+            }
+        }
+    });
+}
+
+#[test]
 fn hc_pre_post_and_norms() {
     with_ctx(|ctx| {
         let inv_hc = 0.25f32;

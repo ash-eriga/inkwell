@@ -11,6 +11,8 @@ pub(super) struct BenchOpts {
     warmup: usize,
     require_ram: bool,
     pub(super) prompt_len: Option<usize>,
+    prompt_file: Option<String>,
+    prompt_tokens: Option<Vec<u32>>,
     pub(super) params: GenParams,
 }
 
@@ -21,6 +23,8 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     let mut warmup = 1usize;
     let mut require_ram = false;
     let mut prompt_len = None;
+    let mut prompt_file = None;
+    let mut prompt_tokens = None;
     let mut params = GenParams { max_tokens: 256, ..GenParams::default() };
     let mut index = 0usize;
     while index < args.len() {
@@ -32,6 +36,13 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
             "--require-ram" => require_ram = true,
             "--passes" => passes = parse_count(arg, &next_val(args, &mut index, arg)?)?,
             "--prompt-len" => prompt_len = Some(parse_count(arg, &next_val(args, &mut index, arg)?)?),
+            "--prompt-file" => prompt_file = Some(next_val(args, &mut index, arg)?),
+            "--prompt-tokens" => {
+                prompt_tokens = Some(next_val(args, &mut index, arg)?.split(',')
+                    .map(|v| v.trim().parse::<u32>())
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|_| CliError::Usage("--prompt-tokens expects comma-separated token IDs".into()))?);
+            }
             other if is_sampling_flag(other) => apply_sampling(other, &next_val(args, &mut index, other)?, &mut params)?,
             other => {
                 return Err(CliError::Usage(format!(
@@ -42,7 +53,10 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
         }
         index += 1;
     }
-    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, params })
+    if prompt_file.is_some() && prompt_tokens.is_some() {
+        return Err(CliError::Usage("--prompt-file and --prompt-tokens are mutually exclusive".into()));
+    }
+    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, params })
 }
 
 pub(crate) fn resize_prompt(prefix: Vec<u32>, body: &[u32], suffix: Vec<u32>, n: usize) -> Result<Vec<u32>, CliError> {
@@ -78,7 +92,7 @@ fn check_bench_ram(backend: &dyn Backend, require: bool) -> Result<(), CliError>
 /// \`inkwell bench\`: repeated generation passes with min/median/max throughput.
 pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     let (args, cfg) = configured_args(args, load_config()?)?;
-    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, params } = parse_bench(&args)?;
+    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, params } = parse_bench(&args)?;
     let model = model.or_else(|| cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned()));
     let ctx = if args.iter().any(|v| v == "--ctx") { ctx } else { cfg.defaults.ctx };
     let mut backend = load_backend(model.as_deref(), ctx)?;
@@ -93,16 +107,28 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
         (params.temperature, params.top_k, params.top_p, params.min_p) = official.settings();
         None
     };
+    let prompt_kind = if prompt_tokens.is_some() { "synthetic-cyclic" }
+        else if prompt_file.is_some() { "prose-file" } else { "built-in" };
+    let content = prompt_file.as_ref().map_or_else(
+        || Ok("Explain in three sentences why a KV cache makes long-context decoding cheaper than recomputing the prefix.".to_owned()),
+        |path| std::fs::read_to_string(path).map_err(|err| CliError::Usage(format!("cannot read prompt file: {err}"))),
+    )?;
     let messages = [ChatMessage {
         role: "user".to_owned(),
-        content: "Explain in three sentences why a KV cache makes long-context decoding cheaper than recomputing the prefix.".to_owned(),
+        content,
         ..ChatMessage::default()
     }];
     let parts = render_parts(&messages, &[], 0.0, backend.model_kind())?;
     let encode = |parts: &[chat_template::PromptPart]| {
         encode_parts(&|text, special| backend.encode(text, special), parts)
     };
-    let ids = if let Some(n) = prompt_len {
+    let ids = if let Some(tokens) = prompt_tokens {
+        let n = prompt_len.unwrap_or(tokens.len());
+        if n >= ctx {
+            return Err(CliError::Usage("cyclic prompt must leave room for completion".into()));
+        }
+        tokens.into_iter().cycle().take(n).collect::<Vec<_>>()
+    } else if let Some(n) = prompt_len {
         if n == 0 || n >= ctx {
             return Err(CliError::Usage("--prompt-len must be positive and leave room in the context for completion".into()));
         }
@@ -112,12 +138,15 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     } else {
         encode(&parts)?
     };
+    if ids.is_empty() || ids.len() >= ctx {
+        return Err(CliError::Usage("prompt must be nonempty and leave room for completion".into()));
+    }
     let cancel = AtomicBool::new(false);
     let (mtp, graphs, kv, resident, total, mode) = bench_runtime(backend.as_ref())
         .unwrap_or((0, false, "unknown", 0, 0, "unknown".into()));
     let graph = if graphs { "on" } else { "off" };
     println!(
-        "bench {}: {} prompt tokens, {warmup} warmup + {} passes of <= {} tokens | temp={:?} top_k={} top_p={} min_p={} seed={:?} | mtp={mtp} graphs={graph} kv={kv} ram={resident}/{total} ({mode})",
+        "bench {}: {} prompt tokens, {warmup} warmup + {} passes of <= {} tokens | prompt={prompt_kind} temp={:?} top_k={} top_p={} min_p={} seed={:?} | mtp={mtp} graphs={graph} kv={kv} ram={resident}/{total} ({mode})",
         backend.model_id(),
         ids.len(),
         passes,

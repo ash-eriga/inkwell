@@ -181,7 +181,7 @@ pub fn pf_dp4a_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match inkwell_core::runtime_config::startup_var("INKWELL_EXL3_PF_DP4A").as_deref() {
         Ok("1") => 1,
-        Ok("2") => 2,
+        Ok("2") | Err(_) => 2,
         _ => 0,
     })
 }

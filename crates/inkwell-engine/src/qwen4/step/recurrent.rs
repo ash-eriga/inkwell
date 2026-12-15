@@ -82,6 +82,12 @@ pub(super) fn deltanet_conv(
             k::SSM_CONV_CHANNELS, ctx.compute,
         );
     }
+    if let Some(snaps) = <&[inkwell_cuda::arena::DeviceSlice; 4]>::try_from(st.snaps.as_slice())
+        .ok().filter(|_| rows == 5 && rollback.is_some())
+    {
+        return k::conv_verify(&st.conv, &qkv, &conv_w.w, &conv_out, snaps,
+            k::SSM_CONV_CHANNELS, u32n(pos0), ctx.compute);
+    }
     let conv_f = (k::SSM_CONV_K - 1) * k::SSM_CONV_CHANNELS;
     for r in 0..rows {
         // snapshot only the verify batch's rows: `snaps` holds MAX_ROWS - 1

@@ -11,6 +11,7 @@ pub(super) fn build_plan(
     nvfp4: bool,
     prefill_rows: usize,
 ) -> Result<Plan> {
+    let seats = cap.min(inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().kv_seats.max(kv_ram::MIN_SEATS));
     let cfg = &w.config;
     let mut rec = Vec::with_capacity(cfg.n_layer as usize);
     let mut attn = Vec::with_capacity(cfg.n_layer as usize);
@@ -35,11 +36,11 @@ pub(super) fn build_plan(
             }));
             attn.push(None);
         } else {
-            let kv = perm.alloc(if nvfp4 { kv_ram::SEATS * k::KV_NVFP4_CELL_BYTES } else { cap * kv_cell })?;
+            let kv = perm.alloc(if nvfp4 { seats * k::KV_NVFP4_CELL_BYTES } else { cap * kv_cell })?;
             let qsa = perm.alloc(qsa_max * state::QSA_ROW)?;
             attn.push(Some(state::AttnState {
                 kv,
-                kv_ram: if nvfp4 { Some(kv_ram::Layer::new(cap)?) } else { None },
+                kv_ram: if nvfp4 { Some(kv_ram::Layer::new(cap, seats)?) } else { None },
                 qsa,
                 cells: 0,
                 acc: vec![0.0; k::IDX_DIM],
@@ -87,7 +88,7 @@ pub(super) fn build_plan(
         None
     };
     Ok(Plan {
-        kv_ram_work: if nvfp4 { Some(kv_ram::Work::new(perm, prefill_rows.max(MAX_ROWS))?) } else { None },
+        kv_ram_work: if nvfp4 { Some(kv_ram::Work::new(perm, prefill_rows.max(MAX_ROWS), seats)?) } else { None },
         ctx_cap: cap,
         rec,
         attn,

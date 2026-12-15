@@ -9,7 +9,9 @@ use super::profile;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Attention { Split, Online }
 
-pub(super) const SEATS: usize = 4224;
+pub(super) const MIN_SEATS: usize = STRIDE;
+#[cfg(test)]
+const SEATS: usize = 4224;
 pub(super) const STRIDE: usize = 2056;
 const B: usize = k::KV_NVFP4_CELL_BYTES;
 
@@ -44,10 +46,14 @@ impl Seats {
     }
 
     fn plan_wave(&mut self, needed: &BTreeSet<i32>) -> Vec<(usize, i32)> {
-        assert!(needed.len() <= self.slot_owner.len());
+        self.plan_sorted(needed.len(), needed.iter().copied())
+    }
+
+    fn plan_sorted(&mut self, count: usize, needed: impl Iterator<Item = i32>) -> Vec<(usize, i32)> {
+        assert!(count <= self.slot_owner.len());
         self.stamp += 1;
         let mut misses = Vec::new();
-        for &c in needed {
+        for c in needed {
             let s = self.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")];
             if s < 0 {
                 misses.push(c);
@@ -78,16 +84,48 @@ impl Seats {
     }
 }
 
-fn wave(rows: &[Vec<i32>], capacity: usize) -> (usize, BTreeSet<i32>) {
-    let mut union = BTreeSet::new();
-    for (r, row) in rows.iter().enumerate() {
-        let overflow = union.len() + row.iter().filter(|c| !union.contains(*c)).count() > capacity;
-        if overflow {
-            return (r, union);
+#[derive(Debug, Default)]
+struct Wave {
+    seen: Vec<u32>,
+    stamp: u32,
+    cells: Vec<i32>,
+}
+
+impl Wave {
+    fn select(&mut self, rows: &[Vec<i32>], capacity: usize, end: usize) -> usize {
+        self.seen.resize(end, 0);
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.seen.fill(0);
+            self.stamp = 1;
         }
-        union.extend(row);
+        self.cells.clear();
+        for (r, row) in rows.iter().enumerate() {
+            let before = self.cells.len();
+            for &cell in row {
+                let at = usize::try_from(cell).expect("validated cell");
+                if self.seen[at] != self.stamp {
+                    self.cells.push(cell);
+                    self.seen[at] = self.stamp;
+                }
+            }
+            if self.cells.len() > capacity {
+                self.cells.truncate(before);
+                self.cells.sort_unstable();
+                return r;
+            }
+        }
+        self.cells.sort_unstable();
+        rows.len()
     }
-    (rows.len(), union)
+}
+
+#[cfg(test)]
+fn wave(rows: &[Vec<i32>], capacity: usize) -> (usize, BTreeSet<i32>) {
+    let end = rows.iter().flatten().copied().max().map_or(0, |v| usize::try_from(v).unwrap() + 1);
+    let mut w = Wave::default();
+    let n = w.select(rows, capacity, end);
+    (n, w.cells.into_iter().collect())
 }
 
 #[derive(Debug)]
@@ -140,7 +178,7 @@ impl Drop for Writeback {
 }
 
 impl Layer {
-    pub(super) fn new(cap: usize) -> Result<Self> {
+    pub(super) fn new(cap: usize, seats: usize) -> Result<Self> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(cap * B)
             .map_err(|_| Error::Invalid("NVFP4 RAM KV allocation failed".into()))?;
@@ -149,7 +187,7 @@ impl Layer {
         for page in bytes.chunks_mut(4096) {
             std::hint::black_box(page)[0] = 0;
         }
-        Ok(Self { bytes, seats: Seats::new(cap, SEATS), pending: [None, None], next: 0 })
+        Ok(Self { bytes, seats: Seats::new(cap, seats), pending: [None, None], next: 0 })
     }
 
     pub(super) fn truncate(&mut self, end: usize) {
@@ -162,11 +200,11 @@ impl Layer {
 
 #[derive(Debug)]
 pub(super) struct Work {
+    wave: std::cell::RefCell<Wave>,
     packed: DeviceSlice,
     stage: DeviceSlice,
     scatter_ids: DeviceSlice,
     ids: DeviceSlice,
-    counts: DeviceSlice,
     keep: bool,
     copy: CudaStream,
     ready: CudaEvent,
@@ -181,16 +219,16 @@ impl Work {
 
     pub(super) fn bytes(&self) -> usize {
         self.packed.len() + self.stage.len() + self.scatter_ids.len()
-            + self.ids.len() + self.counts.len()
+            + self.ids.len()
     }
 
-    pub(super) fn new(arena: &mut VramArena, rows: usize) -> Result<Self> {
+    pub(super) fn new(arena: &mut VramArena, rows: usize, seats: usize) -> Result<Self> {
         Ok(Self {
+            wave: std::cell::RefCell::new(Wave::default()),
             packed: arena.alloc(rows * B)?,
-            stage: arena.alloc(SEATS * B)?,
-            scatter_ids: arena.alloc(SEATS * 4)?,
-            ids: arena.alloc(rows * STRIDE * 4)?,
-            counts: arena.alloc(rows * 4)?,
+            stage: arena.alloc(seats * B)?,
+            scatter_ids: arena.alloc(seats * 4)?,
+            ids: arena.alloc(rows * (STRIDE + 1) * 4)?,
             keep: inkwell_core::runtime_config::startup_var("INKWELL_Q4_KV_CACHE").as_deref() != Ok("0"),
             copy: CudaStream::new()?,
             ready: CudaEvent::dependency()?,
@@ -230,6 +268,32 @@ impl Work {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments, reason = "attention operates on existing device planes")]
+    pub(super) fn attend_identity(
+        &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, rows: usize,
+        k_raw: &DeviceSlice, v: &DeviceSlice, q: &DeviceSlice, gate: &DeviceSlice,
+        out: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice, stream: &CudaStream,
+    ) -> Result<bool> {
+        let end = pos + rows;
+        let seats = &mut layer.seats;
+        if !self.keep || end > seats.slot_owner.len()
+            || !seats.slot_owner[..pos].iter().enumerate().all(|(i, &c)| usize::try_from(c) == Ok(i))
+            || !seats.free_list.iter().rev().take(rows).map(|&i| i as usize).eq(pos..end)
+        {
+            return Ok(false);
+        }
+        self.copied.wait(stream)?;
+        let dst = slab.range(pos * B, rows * B);
+        k::kv_pack_nvfp4(k_raw, v, &dst, rows, stream)?;
+        let appended = seats.plan_sorted(rows, (pos..end).map(|c| i32::try_from(c).expect("seat fits i32")));
+        debug_assert_eq!(appended.len(), rows);
+        self.writeback(layer, &dst, pos, rows, stream)?;
+        profile::prefill_event("kv_append", stream)?;
+        k::attn_online_nvfp4_rows(slab, ids, counts, q, gate, out, rows, stream)?;
+        profile::prefill_event("attn_nvfp4_kernel", stream)?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attend(
         &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, k_raw: &DeviceSlice,
@@ -247,6 +311,7 @@ impl Work {
             return Err(Error::Invalid("invalid NVFP4 KV selection".into()));
         }
         let packed = self.packed.range(0, rows * B);
+        profile::prefill_event("full_attn", stream)?;
         // The preceding copy can overlap attention, but not overwrite of its source.
         self.copied.wait(stream)?;
         k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)?;
@@ -256,16 +321,20 @@ impl Work {
         let new_cells = (first..limit).collect();
         let new = layer.seats.plan_wave(&new_cells);
         debug_assert_eq!(new.len(), rows);
-        upload_ids(&self.scatter_ids, new.iter().map(|&(_, s)| s), ring, stream)?;
+        upload_ids(&self.scatter_ids, new.len(), new.iter().map(|&(_, s)| s), ring, stream)?;
         k::kv_scatter_nvfp4(&packed, &self.scatter_ids, slab, rows, stream)?;
         self.writeback(layer, &packed, pos, rows, stream)?;
+        profile::prefill_event("kv_append", stream)?;
 
         let row_bytes = k::N_HEAD * k::HEAD_DIM * 4;
         let mut first = 0;
         let mut waves = 0;
         while first < rows {
-            let (n, needed) = wave(&selected[first..], SEATS);
-            let entrants = layer.seats.plan_wave(&needed);
+            let mut planner = self.wave.borrow_mut();
+            let n = planner.select(&selected[first..], layer.seats.slot_owner.len(), end);
+            let needed = &planner.cells;
+            let entrants = layer.seats.plan_sorted(needed.len(), needed.iter().copied());
+            profile::prefill_event("kv_ram_wave_cpu", stream)?;
             profile::count("kv_ram_lookups", needed.len() as u64);
             profile::count("kv_ram_hits", (needed.len() - entrants.len()) as u64);
             profile::count("kv_ram_entrants", entrants.len() as u64);
@@ -292,23 +361,26 @@ impl Work {
                     sys::MEMCPY_D2D, stream.raw())?;
             }
             if !entrants.is_empty() {
-                upload_ids(&self.scatter_ids, entrants.iter().map(|&(_, s)| s), ring, stream)?;
+                upload_ids(&self.scatter_ids, entrants.len(), entrants.iter().map(|&(_, s)| s), ring, stream)?;
                 k::kv_scatter_nvfp4(&self.stage, &self.scatter_ids, slab, entrants.len(), stream)?;
             }
             let active = &selected[first..first + n];
-            upload_ids(&self.ids, active.iter().flat_map(|row| {
+            let ids = self.ids.range(0, n * STRIDE * 4);
+            let counts = self.ids.range(ids.len(), n * 4);
+            upload_ids(&self.ids, n * (STRIDE + 1), active.iter().flat_map(|row| {
                 row.iter().map(|&c| layer.seats.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")])
                     .chain(std::iter::repeat_n(0, STRIDE - row.len()))
-            }), ring, stream)?;
-            upload_ids(&self.counts, active.iter().map(|row| i32::try_from(row.len()).expect("attention row fits i32")), ring, stream)?;
+            }).chain(active.iter().map(|row| i32::try_from(row.len()).expect("attention row fits i32"))), ring, stream)?;
             let start = first * row_bytes;
             let len = n * row_bytes;
             let (q, gate, out) = (q.range(start, len), gate.range(start, len), out.range(start, len));
+            profile::prefill_event("kv_ram_h2d", stream)?;
             if attention == Attention::Online {
-                k::attn_online_nvfp4_rows(slab, &self.ids, &self.counts, &q, &gate, &out, n, stream)?;
+                k::attn_online_nvfp4_rows(slab, &ids, &counts, &q, &gate, &out, n, stream)?;
             } else {
-                k::attn_nvfp4_rows(slab, &self.ids, &self.counts, &q, &gate, &out, scratch, n, 32, stream)?;
+                k::attn_nvfp4_rows(slab, &ids, &counts, &q, &gate, &out, scratch, n, 32, stream)?;
             }
+            profile::prefill_event("attn_nvfp4_kernel", stream)?;
             first += n;
             waves += 1;
             if waves % 8 == 0 && first < rows {
@@ -321,13 +393,15 @@ impl Work {
 }
 
 fn upload_ids(
-    dst: &DeviceSlice, ids: impl Iterator<Item = i32>, ring: &mut PinnedRing,
+    dst: &DeviceSlice, count: usize, ids: impl Iterator<Item = i32>, ring: &mut PinnedRing,
     stream: &CudaStream,
 ) -> Result<()> {
-    let bytes: Vec<_> = ids.flat_map(i32::to_le_bytes).collect();
-    let mut pinned = ring.alloc(bytes.len())?;
-    pinned.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
-    sys::memcpy_async(dst.as_ptr().cast(), pinned.ptr().cast(), bytes.len(),
+    let bytes = count * 4;
+    let mut pinned = ring.alloc(bytes)?;
+    for (slot, id) in pinned.as_mut_slice()[..bytes].as_chunks_mut::<4>().0.iter_mut().zip(ids) {
+        slot.copy_from_slice(&id.to_le_bytes());
+    }
+    sys::memcpy_async(dst.as_ptr().cast(), pinned.ptr().cast(), bytes,
         sys::MEMCPY_H2D, stream.raw())
 }
 
