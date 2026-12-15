@@ -13,3 +13,17 @@
 ## Log
 
 - `2026-12-14T22:27-03:00` — Overnight started. Branched `overnight/2026-12-14` from verified `final-v10` (`v0.2.0-dev12`), scheduled 06:00 and 07:00 UTC prompts, launched Sprint 1 (`TASK-15`) in parallel across two UpCloud agents.
+- `2026-12-14T22:45-03:00` — **Sprint 1A committed (`0c2e134`):** Per-TU content-hash CUDA build cache + zero-warning native CUDA Clippy (`4.06s`, 0 warnings). Measured on Desktop GTX 1060: cold `141.851s` (28 artifacts), Rust-only `38.618s` (0 CUDA compile), 1-kernel `.cu` edit `33.382s` (1 new artifact, ~4.8s CUDA compile), cache-hit restore `28.593s`, native CUDA parity `71/71` passed.
+- `2026-12-14T23:03-03:00` — **Wave 1 committed (Sprint 1B + Sprint 3 + Sprint 4A + Sprint 4B):**
+  - `sh scripts/verify-cpu.sh`: **rc=0** on Desktop (`25.536s` guarded, `1.82–3.0s` warm on UpCloud; 127 tests + 5 nested subprocesses + strict Rust 1.93 & 1.99 Clippy + SSE2 ISA + fast-math/0-`__expf`/512-QSA + `official-bench.sh` temp-0 exit 2).
+  - `bash scripts/test-hillclimb-guards.sh`: **rc=0** (all receipt/SASS/verdict guards green).
+  - `bash scripts/verify-gpu.sh`: **rc=0** on Desktop GTX 1060 (`72/72` native CUDA tests in `17.689s`, shipping-CLI greedy parity byte-identical `sha256=4e71c6dae66466c6052915d1a8d69412b696a7822fa87e20c860ed4028401d3d`, peak sampled VRAM `4,941 MiB`, HEAD-bound JSON receipt `status=pass`).
+  - `v0.2.0-dev13` installed atomically (`previous -> v0.1.5` intact).
+  - `server.rs` (2,744 LOC), `chat_template.rs` (1,837 LOC), `inkwell-st` (1,219 LOC), `inkwell-tokenizer` (1,029 LOC), and `inkwell-pager` (954 LOC) split into `<= 421` LOC production modules + minimal Poteto `AGENTS.md` (28–33 lines).
+- `2026-12-14T23:25-03:00` — **Wave 2 (`TASK-16` Sprint 2) verified & committed:**
+  - `sh scripts/verify-cpu.sh`: **rc=0** (`15.484s` on Desktop, Rust 1.99; 130 CPU tests + 5 subprocesses + 20+ hillclimb guards + strict Clippy + SSE2 ISA).
+  - Native strict all-crates Clippy (`inkwell-cuda` + `inkwell-engine` + `inkwell-cli --features cuda,server --all-targets -- -D warnings`, with `clippy::disallowed_methods` banning ad-hoc `std::env::var`!): **0 warnings in `12.365s`**.
+  - `bash scripts/verify-gpu.sh`: **rc=0** (`72/72` native CUDA tests, byte-exact greedy CLI parity `sha256=4e71c6da...`, peak VRAM `4,982 MiB`, `status=pass`).
+  - Live Inkling (`/home/ash/models/inkling`) pre-pin RAM guard: exited cleanly in `4.97s` at `167 MiB` RssAnon (`needed=6277 / available=4841 / reserve=3072 / budget=1769 MiB`), zero `ram_low` OOM.
+  - `[profile.hillclimb]` with `lto="thin"` measured `48.8s` 1-kernel / `35.7s` restore (slower than `[profile.release]` `33.4s`/`28.6s` at `-j1` — will switch to `lto = false` in overnight polish pass and re-measure!).
+  - `v0.2.0-dev14` installed atomically (`previous -> v0.1.5` intact).

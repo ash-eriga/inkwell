@@ -34,6 +34,7 @@ pub(crate) fn assess_fit(hw: &Hardware, kind: inkwell_core::ModelKind, size_gib:
 }
 
 impl Hardware {
+    #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
     pub(crate) fn probe() -> Self {
         let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         #[cfg(feature = "cuda")]

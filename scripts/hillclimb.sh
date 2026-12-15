@@ -8,9 +8,11 @@ target=${CARGO_TARGET_DIR:-$root/target}
 baseline= record= op= prompt= image= out=
 ctx=65536 passes=4 warmup=1 tokens=128 seed=42 cap=5200 band=2.0 jobs=1
 ram=all-in-ram
+profile=release
 while (($#)); do
     case $1 in
         --desktop-offload) ram=desktop-offload; shift; continue ;;
+        --fast-link) profile=hillclimb; shift; continue ;;
         --baseline|--record-baseline|--op|--model|--ctx|--prompt-len|--passes|--warmup|--max-tokens|--seed|--vram-cap-mib|--noise-band-pct|--cubin|--obj|--target-dir|--jobs|--out)
             [[ $# -ge 2 && -n $2 && $2 != --* ]] || { echo "Missing value for $1" >&2; exit 2; }
             case $1 in
@@ -30,6 +32,8 @@ done
 usage_error() { echo "$*" >&2; exit 2; }
 [[ -n $baseline && -z $record || -z $baseline && -n $record ]] ||
     usage_error "Specify exactly one --baseline or --record-baseline"
+[[ -z $record || $profile == release ]] ||
+    usage_error "--record-baseline cannot be combined with --fast-link"
 for n in "$ctx" "$passes" "$tokens" "$cap" "$jobs" "${prompt:-1}"; do
     [[ $n =~ ^[1-9][0-9]*$ ]] || usage_error "Expected positive integers"
 done
@@ -80,12 +84,12 @@ done
 [[ -r $model/config.json ]] || { echo "Checkpoint missing: $model" >&2; finish PARITY_FAIL; }
 TIMEFORMAT=%3R
 rc=0
-{ time CARGO_PROFILE_RELEASE_STRIP=none cargo build --locked --release "-j$jobs" \
+{ time CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_HILLCLIMB_STRIP=none cargo build --locked --profile "$profile" "-j$jobs" \
     -p inkwell-cli --features cuda,server --target-dir "$target" >&2; } 2>"$work/build" || rc=$?
 build_s=$(tail -n 1 "$work/build")
 cat "$work/build" >&2
 ((rc == 0)) || finish BUILD
-bin=$target/release/inkwell
+bin=$target/$profile/inkwell
 python3 scripts/check_no_fast_math.py || finish FAST_MATH
 bash scripts/check-baseline-isa.sh "$bin" || finish BASELINE_ISA
 python3 - <<'PYTHON' || finish EXPF

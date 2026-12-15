@@ -210,16 +210,17 @@ pub fn gemv_f16(
 pub(super) fn hc_f16_dp4a_enabled() -> bool {
     !cfg!(feature = "host-glue") && {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| std::env::var_os("INKWELL_Q4_HC_F16_DP4A").is_some_and(|v| v == "1"))
+        *ENABLED.get_or_init(|| inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HC_F16_DP4A").is_some_and(|v| v == "1"))
     }
 }
 
 #[test]
+#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "Bounded fixture values and rounded int8 conversions mirror device quantization")]
 fn f16_dp4a_panel_and_dot_oracle() {
     fn source(row: usize, block: usize, j: usize) -> i32 {
         if block == 0 { return 0; }
         if j == 31 { return 127; }
-        ((row * 13 + block * 7 + j * 19) % 51) as i32 - 25
+        i32::try_from((row * 13 + block * 7 + j * 19) % 51).expect("remainder fits") - 25
     }
     fn panel(rows: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
         let mut bytes = vec![0; rows * k];
@@ -257,7 +258,7 @@ fn f16_dp4a_panel_and_dot_oracle() {
                     }
                     actual = (dot as f32).mul_add(xd[xp] * wd[wp], actual);
                 }
-                assert_eq!(actual, expected as f32);
+                assert_eq!(actual.to_bits(), (expected as f32).to_bits());
             }
         }
     }
@@ -266,27 +267,27 @@ fn f16_dp4a_panel_and_dot_oracle() {
 #[allow(clippy::too_many_arguments, reason = "matches the existing operand order")]
 pub(super) fn gemv_f16_pf(
     scratch: Option<&DeviceSlice>, md: &ModelDir, wf: &super::weights::F16W,
-    x: &DeviceSlice, y: &DeviceSlice, m: usize, n: usize, k: usize,
+    input: &DeviceSlice, output: &DeviceSlice, rows: usize, n: usize, k: usize,
     ring: &mut PinnedRing, stream: &CudaStream,
 ) -> Result<()> {
     #[cfg(feature = "host-glue")]
     let _ = scratch;
     #[cfg(not(feature = "host-glue"))]
-    if let Some(s) = scratch.filter(|_| m >= 16 && hc_f16_dp4a_enabled()) {
+    if let Some(s) = scratch.filter(|_| rows >= 16 && hc_f16_dp4a_enabled()) {
         if wf.n != n || wf.k != k || wf.w.len() < n * k * 2
-            || x.len() < m * k * 4 || y.len() < m * n * 4 {
+            || input.len() < rows * k * 4 || output.len() < rows * n * 4 {
             return Err(Error::Invalid("F16 DP4A projection shape mismatch".into()));
         }
         // SAFETY: operand lengths are checked and the disjoint scratch is stream-ordered.
         let launched = unsafe {
-            dev::inkwell_try_gemm_f16_dp4a(wf.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(),
-                s.as_ptr().cast(), s.len(), n32(m), n32(n), n32(k), stream.raw())
+            dev::inkwell_try_gemm_f16_dp4a(wf.w.as_const_ptr().cast(), input.as_f32(), output.as_f32(),
+                s.as_ptr().cast(), s.len(), n32(rows), n32(n), n32(k), stream.raw())
         };
         if launched != 0 {
             return check("glue_gemm_f16_dp4a", last_error());
         }
     }
-    gemv_f16(md, wf, x, y, m, n, k, ring, stream)
+    gemv_f16(md, wf, input, output, rows, n, k, ring, stream)
 }
 
 /// `dst` gets `cells` fp16 cells, each `[n_kvh][dh]` of K then `[n_kvh][dh]`

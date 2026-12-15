@@ -31,7 +31,7 @@ pub(super) fn scratch_budget(rows: usize) -> usize {
 /// The sub-batch the tiled prefill runs.
 #[must_use]
 pub fn pf_rows() -> usize {
-    std::env::var("INKWELL_Q4_PF_ROWS")
+    inkwell_core::runtime_config::startup_var("INKWELL_Q4_PF_ROWS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(PF_ROWS_DEFAULT)

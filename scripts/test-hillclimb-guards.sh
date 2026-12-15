@@ -3,6 +3,11 @@ set -euo pipefail
 scripts=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
+rc=0
+bash "$scripts/hillclimb.sh" --record-baseline "$work/baseline.json" --fast-link >"$work/fast-link" 2>&1 || rc=$?
+[[ $rc == 2 && ! -e $work/baseline.json ]]
+grep -Fq -- '--record-baseline cannot be combined with --fast-link' "$work/fast-link"
+echo "PASS fast-link rejects baseline recording"
 for s in verify-gpu hillclimb test-hillclimb-guards; do bash -n "$scripts/$s.sh"; done
 PYTHONPYCACHEPREFIX="$work/cache" python3 -m py_compile "$scripts/parse_receipt.py"
 python3 -B - "$scripts" <<'PY'

@@ -52,6 +52,7 @@ pub(crate) fn choose_profile(step: &str, cfg: &mut UserConfig, hw: &Hardware) ->
     Ok(true)
 }
 
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 pub(crate) fn manage_my_models(cfg: &mut UserConfig, hw: &Hardware) -> io::Result<bool> {
     let mut choices = models::discover_local();
     if let Some(dir) = &cfg.models_dir {

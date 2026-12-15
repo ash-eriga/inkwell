@@ -496,7 +496,7 @@ fn speculative_verification_preserves_target_marginal() {
         counts[p.verify(&q, d, &mut rng).err().unwrap_or(d) as usize] += 1;
     }
     for (i, count) in counts.into_iter().enumerate() {
-        assert!((f64::from(count) / 100_000.0 - p.prob(i as u32)).abs() < 0.007);
+        assert!((f64::from(count) / 100_000.0 - p.prob(u32::try_from(i).expect("fixture ID fits"))).abs() < 0.007);
     }
     assert_eq!(p.verify(&p, 2, &mut rng), Ok(()));
     assert!(p.verify(&q, 2, &mut rng).is_err());
@@ -1380,11 +1380,11 @@ mod tests {
         let mut b = Rng::new(2);
         let mut zero = Rng::new(0);
         for _ in 0..100 {
-            assert_ne!(a.uniform(), b.uniform());
+            assert_ne!(a.uniform().to_bits(), b.uniform().to_bits());
             assert!(zero.uniform() < 1.0);
         }
         let mut zero = Rng::new(0);
-        assert_ne!(zero.uniform(), zero.uniform(), "seed 0 is not a fixed point");
+        assert_ne!(zero.uniform().to_bits(), zero.uniform().to_bits(), "seed 0 is not a fixed point");
     }
 
     #[test]
@@ -1522,7 +1522,7 @@ mod tests {
         // 7 appeared once: divide once, subtract 0.5 + 0.25.
         assert!((logits[7] - (10.0 / 2.0 - 0.75)).abs() < 1e-6);
         // Unseen tokens keep 10.
-        assert_eq!(logits[4], 10.0);
+        assert_eq!(logits[4].to_bits(), 10.0_f32.to_bits());
     }
 
     #[test]
@@ -1582,7 +1582,7 @@ fn sse2_matches_scalar_and_avx2_across_tails() {
                 1 => f32::NEG_INFINITY,
                 2 => -0.0,
                 3 => 0.0,
-                _ => -((i % 257) as f32),
+                _ => -f32::from(u16::try_from(i % 257).expect("remainder fits")),
             }).collect();
             if !zero_max {
                 x[n - 1] = 30.0;
@@ -1596,7 +1596,7 @@ fn sse2_matches_scalar_and_avx2_across_tails() {
             let mut seed = SamplerScratch::new(40);
             let mut start = 0;
             while seed.heap.len() < 40 {
-                if x[start].is_finite() { seed.heap.push(pack(x[start], start as u32)); }
+                if x[start].is_finite() { seed.heap.push(pack(x[start], u32::try_from(start).expect("fixture index fits"))); }
                 start += 1;
             }
             seed.build_heap();
@@ -1604,7 +1604,7 @@ fn sse2_matches_scalar_and_avx2_across_tails() {
             scalar.heap.clone_from(&seed.heap);
             for (id, &v) in x.iter().enumerate().skip(start) {
                 if v.is_finite() && v > key_logit((scalar.heap[0] >> 32) as u32) {
-                    scalar.heap[0] = pack(v, id as u32);
+                    scalar.heap[0] = pack(v, u32::try_from(id).expect("fixture ID fits"));
                     scalar.sift_down(0);
                 }
             }
@@ -1618,7 +1618,7 @@ fn sse2_matches_scalar_and_avx2_across_tails() {
                 };
                 for (id, &v) in x.iter().enumerate().skip(rest) {
                     if v.is_finite() && v > key_logit((simd.heap[0] >> 32) as u32) {
-                        simd.heap[0] = pack(v, id as u32);
+                        simd.heap[0] = pack(v, u32::try_from(id).expect("fixture ID fits"));
                         simd.sift_down(0);
                     }
                 }

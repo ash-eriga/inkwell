@@ -16,7 +16,6 @@ pub mod prefill;
 pub mod profile;
 pub mod state;
 mod kv_ram;
-mod smart_mem;
 pub mod step;
 pub mod weights;
 
@@ -40,32 +39,6 @@ use weights::nlen;
 /// Headroom left after the engine's peak planned allocations.
 const VRAM_RESERVE_MB: usize = 1120;
 
-#[derive(Debug, Default, PartialEq, Eq)]
-enum KvMode {
-    Fp16Vram,
-    #[default]
-    Nvfp4Ram,
-}
-
-impl KvMode {
-    fn parse(mode: std::result::Result<&str, std::env::VarError>) -> Result<Self> {
-        match mode {
-            Err(std::env::VarError::NotPresent) | Ok("") => Ok(Self::default()),
-            Ok("fp16_vram") => Ok(Self::Fp16Vram),
-            Ok("nvfp4_ram") => Ok(Self::Nvfp4Ram),
-            mode => Err(Error::Invalid(format!("invalid INKWELL_Q4_KV_MODE: {mode:?}"))),
-        }
-    }
-}
-
-#[test]
-fn kv_mode_defaults_to_ram_and_allows_fp16() {
-    assert_eq!(KvMode::parse(Err(std::env::VarError::NotPresent)).unwrap(), KvMode::Nvfp4Ram);
-    assert_eq!(KvMode::parse(Ok("")).unwrap(), KvMode::Nvfp4Ram);
-    assert_eq!(KvMode::parse(Ok("fp16_vram")).unwrap(), KvMode::Fp16Vram);
-    assert_eq!(KvMode::parse(Ok("nvfp4_ram")).unwrap(), KvMode::Nvfp4Ram);
-    assert!(KvMode::parse(Ok("invalid")).is_err());
-}
 
 fn vram_ceiling(total: usize, cap_mb: Option<usize>, reserve_mb: Option<usize>) -> usize {
     cap_mb.map_or_else(
@@ -239,7 +212,7 @@ impl Engine {
     /// Missing env, [`Error::Format`] on a checkpoint mismatch, or any CUDA
     /// failure.
     pub fn new(config: &ModelConfig) -> Result<Self> {
-        let dir = std::env::var_os("INKWELL_MODEL").ok_or_else(|| {
+        let dir = inkwell_core::runtime_config::startup_var_os("INKWELL_MODEL").ok_or_else(|| {
             Error::Invalid("INKWELL_MODEL must name the checkpoint directory".to_owned())
         })?;
         Self::open(config, dir.as_os_str())
@@ -254,18 +227,15 @@ impl Engine {
         reason = "one load-allocate-prime sequence over the checkpoint's subsystems"
     )]
     pub fn open(config: &ModelConfig, dir: &std::ffi::OsStr) -> Result<Self> {
+        let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
         let ModelConfig::Qwen4(cfg) = config else {
             return Err(Error::Unsupported(
                 "the qwen4 engine only serves Qwen4-35B-A3B checkpoints".to_owned(),
             ));
         };
         check_geometry(cfg)?;
-        let drafts = std::env::var("INKWELL_MTP_DRAFTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(MAX_DRAFTS)
-            .clamp(0, MAX_DRAFTS);
-        let reclaim_mtp = std::env::var_os("INKWELL_Q4_RECLAIM_MTP").is_some();
+        let drafts = runtime.qwen4().mtp_drafts;
+        let reclaim_mtp = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.reclaim_mtp);
         if reclaim_mtp && drafts > 0 {
             return Err(Error::Invalid(
                 "INKWELL_Q4_RECLAIM_MTP requires INKWELL_MTP_DRAFTS=0".to_owned(),
@@ -278,11 +248,8 @@ impl Engine {
         let _q4c = inkwell_cuda::q4cubin::init();
         let (free, total) = inkwell_cuda::sys::mem_info()?;
         let prefill_rows = prefill::pf_rows();
-        let cap_mb = std::env::var("INKWELL_Q4_VRAM_CAP_MB")
-            .ok().and_then(|mb| mb.parse::<usize>().ok());
-        let reserve_mb = std::env::var("INKWELL_Q4_VRAM_RESERVE_MB")
-            .ok().and_then(|mb| mb.parse::<usize>().ok());
-        let ceiling = vram_ceiling(total, cap_mb, reserve_mb);
+        let resources = runtime.resources();
+        let ceiling = vram_ceiling(total, resources.vram_cap_mib, resources.vram_reserve_mib);
         let fixed_scratch = SCRATCH_CAP + prefill::scratch_budget(prefill_rows);
         let perm_cap = perm_budget(free, total, ceiling, fixed_scratch);
         if perm_cap == 0 {
@@ -308,8 +275,7 @@ impl Engine {
             &gpu.streams.h2d,
         )?;
         let cap = ctx_capacity();
-        let mode = std::env::var("INKWELL_Q4_KV_MODE");
-        let nvfp4 = KvMode::parse(mode.as_deref().map_err(Clone::clone))? == KvMode::Nvfp4Ram;
+        let nvfp4 = resources.kv_mode == inkwell_core::runtime_config::KvMode::Nvfp4Ram;
         let mut plan = build_plan(&w, &mut perm, &mut ring, &gpu, cap, nvfp4, prefill_rows)?;
         let mut sources = ExpertSources::build(&w.dir, w.config.n_layer, w.config.n_expert as usize)?;
         let mtp_sources = ExpertSources::build_mtp(&w.dir, w.config.n_expert as usize)?;
@@ -334,7 +300,7 @@ impl Engine {
         };
         // Five verify rows use the host pager's NP4 + NP1 split.
         // Do not switch pager owners between groups as context trims drafts.
-        let (dp, bank_budget) = if drafts == MAX_DRAFTS || std::env::var_os("INKWELL_Q4_HOST_RAM_MB").is_some() {
+        let (dp, bank_budget) = if drafts == MAX_DRAFTS || inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HOST_RAM_MB").is_some() {
             (None, bank_budget)
         } else { dp::Dp::build(
             &mut perm,
@@ -342,14 +308,14 @@ impl Engine {
             w.config.n_expert as usize,
             w.pager_layout().slot_bytes(),
             bank_budget,
-        )? };
+        ) };
         if let Some(d) = &dp {
             d.fill_pool(&w, &sources)?;
-            if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+            if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
                 eprintln!("dpdbg: after fill_pool free {}", perm.free());
             }
             d.upload_tables()?;
-            if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+            if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
                 eprintln!("dpdbg: after upload free {}, pool {}", perm.free(), bank_budget);
             }
         }
@@ -358,22 +324,24 @@ impl Engine {
         }
         let pool = bank_budget;
         plan.slot_bytes = w.pager_layout().slot_bytes();
-        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
             eprintln!("dpdbg: pre-bank free {} need {}", perm.free(), pool);
         }
         plan.bank = perm.alloc(pool)?;
-        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
             let layers = plan.attn.iter().flatten().count();
             let slab_bytes: usize = plan.attn.iter().flatten().map(|a| a.kv.len()).sum();
             let work_bytes = plan.kv_ram_work.as_ref().map_or(0, kv_ram::Work::bytes);
             let ram = if nvfp4 { layers * cap * k::KV_NVFP4_CELL_BYTES } else { 0 };
             let mode = if nvfp4 { "nvfp4_ram" } else { "fp16_vram" };
+            #[expect(clippy::cast_precision_loss, reason = "byte counters are rounded for informational MiB output")]
+            let mib_display = |bytes: usize| bytes as f64 / 1_048_576.0;
             eprintln!("kv_mode={mode} kv_vram_mib={:.6} kv_ram_mib={:.6} bank_slots={}",
-                (slab_bytes + work_bytes) as f64 / 1048576.0, ram as f64 / 1048576.0,
+                mib_display(slab_bytes + work_bytes), mib_display(ram),
                 plan.bank.len() / plan.slot_bytes);
             eprintln!("vram_ceiling_mib={:.3} vram_used_now_mib={:.3} perm_cap_mib={:.3} bank_slots={}",
-                ceiling as f64 / 1048576.0,
-                total.saturating_sub(free) as f64 / 1048576.0, perm_cap as f64 / 1048576.0,
+                mib_display(ceiling),
+                mib_display(total.saturating_sub(free)), mib_display(perm_cap),
                 plan.bank.len() / plan.slot_bytes);
         }
         let pager = Pager::new(
@@ -423,7 +391,7 @@ impl Engine {
             ring.reset();
         }
         let scratch = Scratch::new(&mut scratch_a, MAX_ROWS)?;
-        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
             let (free, total) = inkwell_cuda::sys::mem_info()?;
             eprintln!(
                 "memdbg: perm cap {} MiB used {} free {}, bank {} MiB ({} slots x {} KiB), \
@@ -462,7 +430,7 @@ impl Engine {
             drafts,
             reclaim_mtp,
             prefill_rows,
-            force_reject: std::env::var_os("INKWELL_FORCE_REJECT").is_some(),
+            force_reject: inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.force_reject),
             h2d_ev: CudaEvent::dependency()?,
         };
         // The staging stream must be quiet before the event sees first use.
@@ -502,7 +470,7 @@ impl Engine {
             at.pools = 0;
         }
         // Only the host-only path has a single authoritative slot map.
-        if self.dp.is_some() || std::env::var_os("INKWELL_Q4_KEEP_RESIDENCY").is_none() {
+        if self.dp.is_some() || !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().residency_policy.keep_residency) {
             self.pager = Pager::new(
                 self.w.pager_layout(),
                 self.w.config.n_layer as usize,
@@ -530,7 +498,7 @@ impl Engine {
     /// # Errors
     /// Any kernel failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.sources.sample_memory(true);
+        self.sources.sample_memory(crate::smart_mem::Sample::Immediate);
         prefill::run(self, tokens)
     }
 
@@ -752,7 +720,7 @@ impl Engine {
     /// entry point); every recurrent row but the first withholds its
     /// rank-1 update, so the caller folds what it accepts.
     pub(crate) fn step_forward(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
-        self.sources.sample_memory(false);
+        self.sources.sample_memory(crate::smart_mem::Sample::Throttled);
         self.pass(tokens, pos0, true)
     }
 }
@@ -770,6 +738,7 @@ pub fn argmax(x: &[f32]) -> usize {
 }
 
 /// Build the device state plan after the weights are resident.
+#[expect(clippy::fn_params_excessive_bools, reason = "KV format flag is propagated through the CUDA plan allocation")]
 fn build_plan(
     w: &Weights,
     perm: &mut VramArena,
@@ -1010,7 +979,7 @@ pub type Streams = StreamPool;
 /// (`INKWELL_QWEN4_CTX`, default 32768).
 #[must_use]
 pub fn ctx_capacity() -> usize {
-    std::env::var("INKWELL_QWEN4_CTX")
+    inkwell_core::runtime_config::startup_var("INKWELL_QWEN4_CTX")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(32_768)
@@ -1030,7 +999,7 @@ impl Engine {
             kv_mode: if self.plan.kv_ram_work.is_some() { "nvfp4_ram" } else { "fp16_vram" },
             experts_resident: if self.dp.is_some() { total } else { resident },
             experts_total: total,
-            host_ram_mode: std::env::var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_else(|_| "off".into()),
+            host_ram_mode: inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_else(|_| "off".into()),
         }
     }
 }

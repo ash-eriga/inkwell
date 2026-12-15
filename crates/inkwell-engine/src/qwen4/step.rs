@@ -49,7 +49,7 @@ impl GraphCache {
     /// inside a capture is illegal, and the marks sync).
     #[must_use]
     pub fn from_env() -> Self {
-        let on = std::env::var_os("INKWELL_Q4_GRAPHS").is_some() && !profile::on();
+        let on = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().graphs) && !profile::on();
         Self {
             on,
             map: std::collections::HashMap::new(),
@@ -155,7 +155,7 @@ pub fn run_layers(
     // the M=4 verify enqueues a cross-stream `h2d_ev` wait right before the
     // first segment-4 capture, and a capture that inherits the unrecorded
     // dependency crashes on replay (CUDA 700, deterministic at M=4).
-    let segs_on = graph_eligible(ctx.scratch.has_head(), plan.graphs.on(), rows);
+    let segs_on = graph_eligible((ctx.scratch.has_head() && plan.graphs.on()).then_some(rows));
     for il in 0..ctx.w.config.n_layer {
         let l = &ctx.w.layers[il as usize];
         if plan.ple.is_some() && il == 1 {
@@ -188,10 +188,10 @@ pub fn run_layers(
                 return Err(Error::Invalid("plan missing the layer's state".to_owned()));
             };
             let commit_chunk = rows > 1 && !with_head && marks.is_none();
-            deltanet_conv(ctx, l, st, rows, pos0, commit_chunk, marks.is_some())?;
+            deltanet_conv(ctx, l, st, rows, pos0, commit_chunk.then_some(()), marks.as_ref().map(|_| ()))?;
             let segment = if commit_chunk { 5 } else { 1 };
             run_seg(&mut plan.graphs, (il, segment, rows), ctx.compute, segs_on, || {
-                deltanet_delta(ctx, st, l, rows, commit_chunk)
+                deltanet_delta(ctx, st, l, rows, commit_chunk.then_some(()))
             })?;
         } else {
             full_attn_rows(ctx, plan, l, il, rows, pos0, marks.as_deref_mut())?;
@@ -413,6 +413,7 @@ fn hc_mix(
 ///
 /// # Errors
 /// Any kernel failure surfaces as [`Error`].
+#[expect(clippy::too_many_arguments, reason = "Projection parameters mirror the device launch contract")]
 pub fn exl3_proj(
     w: &Exl3W,
     x: &DeviceSlice,
@@ -520,13 +521,13 @@ fn deltanet_conv(
     st: &super::state::RecState,
     rows: usize,
     pos0: usize,
-    commit_chunk: bool,
-    rollback: bool,
+    commit_chunk: Option<()>,
+    rollback: Option<()>,
 ) -> Result<()> {
     let conv_w = need(&l.conv_w, "conv1d")?;
     let qkv = ctx.scratch.all("qkv");
     let conv_out = ctx.scratch.all("conv_out");
-    if commit_chunk && rows > super::MAX_ROWS {
+    if commit_chunk.is_some() && rows > super::MAX_ROWS {
         return k::conv1d_rows(
             &st.conv, &qkv, &conv_w.w, &conv_out, k::SSM_CONV_CHANNELS,
             k::SSM_CONV_K, u32n(pos0), rows, k::SSM_CONV_CHANNELS,
@@ -537,7 +538,7 @@ fn deltanet_conv(
     for r in 0..rows {
         // snapshot only the verify batch's rows: `snaps` holds MAX_ROWS - 1
         // rollback points and nothing rolls a prefill chunk back
-        if rollback && r > 0 && r - 1 < st.snaps.len() {
+        if rollback.is_some() && r > 0 && r - 1 < st.snaps.len() {
             k::conv_copy(&st.snaps[r - 1], &st.conv, conv_f, ctx.compute)?;
         }
         k::conv1d_ring(
@@ -565,8 +566,9 @@ fn deltanet_delta(
     st: &super::state::RecState,
     l: &super::weights::LayerW,
     rows: usize,
-    commit: bool,
+    commit: Option<()>,
 ) -> Result<()> {
+    let commit = commit.is_some();
     let ssm_norm = need(&l.ssm_norm, "norm")?;
     let out_proj = need(&l.out_proj, "out_proj")?;
 
@@ -811,7 +813,8 @@ fn full_attn_rows(
             };
             let cells = counts.iter().enumerate().map(|(r, &count)| {
                 if r < dense {
-                    return Ok((0..(pos0 + r + 1) as i32).collect());
+                    let end = i32::try_from(pos0 + r + 1).map_err(|_| Error::Invalid("attention position exceeds i32".into()))?;
+                    return Ok((0..end).collect());
                 }
                 let n = usize::try_from(count).ok().filter(|&n| n <= super::kv_ram::STRIDE)
                     .ok_or_else(|| Error::Invalid("invalid NVFP4 QSA count".into()))?;
@@ -819,11 +822,10 @@ fn full_attn_rows(
                 Ok(selected[at..at + n].to_vec())
             }).collect::<Result<Vec<_>>>()?;
             return work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
-                &ctx.scratch.all("attn_batch"), &cells, rows > super::MAX_ROWS, ctx.ring, ctx.compute);
+                &ctx.scratch.all("attn_batch"), &cells, if rows > super::MAX_ROWS { super::kv_ram::Attention::Online } else { super::kv_ram::Attention::Split }, ctx.ring, ctx.compute);
         }
-        static ONLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if rows >= 16 && *ONLINE.get_or_init(|| {
-            std::env::var("INKWELL_Q4_ATTN_ONLINE_PF").as_deref() == Ok("1")
+        if rows >= 16 && *ATTN_ONLINE.get_or_init(|| {
+            inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_ONLINE_PF").as_deref() == Ok("1")
         }) {
             return k::attn_online_fp16_rows(
                 &layer.kv, &ids, &counts_dev, &q, &gsig, &attn_out, pos0, rows, ctx.compute,
@@ -833,7 +835,7 @@ fn full_attn_rows(
         let q_bytes = q_elems * 4;
         let split_cap = if rows >= 16 {
             static SPLITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-            *SPLITS.get_or_init(|| match std::env::var("INKWELL_Q4_ATTN_PF_SPLITS").as_deref() {
+            *SPLITS.get_or_init(|| match inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_PF_SPLITS").as_deref() {
                 Ok("4") => 4,
                 Ok("8") => 8,
                 _ => 32,
@@ -952,7 +954,8 @@ fn full_attn_rows(
             let cells = if select {
                 select_cells(ctx, layer, r, &qsa_scores, &qsa_top)?
             } else {
-                (0..layer.cells as i32).collect()
+                let end = i32::try_from(layer.cells).map_err(|_| Error::Invalid("attention cell count exceeds i32".into()))?;
+                (0..end).collect()
             };
             ram_cells.push(cells);
             continue;
@@ -990,7 +993,7 @@ fn full_attn_rows(
     if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
         let scratch = if rows == 1 { attn_scr } else { ctx.scratch.all("attn_batch") };
         work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
-            &scratch, &ram_cells, false, ctx.ring, ctx.compute)?;
+            &scratch, &ram_cells, super::kv_ram::Attention::Split, ctx.ring, ctx.compute)?;
     }
     Ok(())
 }
@@ -1012,19 +1015,19 @@ fn select_batch(
     }
     let data = scratch.range(0, data_bytes);
     let scores = scratch.range(data_bytes, score_bytes);
-    let top = scratch.range(data_bytes + score_bytes, top_bytes);
+    let ranked = scratch.range(data_bytes + score_bytes, top_bytes);
     let pools = data.range(0, rows * 4);
-    let ends = data.range(rows * 4, rows * 4);
-    k::qsa_rows_metadata(&pools, &ends, end0, rows, ctx.compute)?;
+    let limits_dev = data.range(rows * 4, rows * 4);
+    k::qsa_rows_metadata(&pools, &limits_dev, end0, rows, ctx.compute)?;
     let ids = ctx.scratch.all("sel_ids").range(first * STRIDE * 4, rows * STRIDE * 4);
     let counts = ctx.scratch.all("attn_counts").range(first * 4, rows * 4);
     // SAFETY: sparse rows have at least 512 completed pools; the captured
-    // prefixes and ends are generated on this stream. Top-k emits unique pool
+    // prefixes and limits_dev are generated on this stream. Top-k emits unique pool
     // IDs, and traversal flushes every four cells before recording the end.
     unsafe {
         k::qsa_rows(&layer.qsa, queries, &pools,
-            &scores, &top, rows, max_pools, ctx.compute)?;
-        k::qsa_expand_rows(&top, &pools, &ends, &ids, &counts, rows, ctx.compute)
+            &scores, &ranked, rows, max_pools, ctx.compute)?;
+        k::qsa_expand_rows(&ranked, &pools, &limits_dev, &ids, &counts, rows, ctx.compute)
     }
 }
 
@@ -1153,23 +1156,23 @@ fn ffn_shared(ctx: &mut Ctx<'_>, l: &super::weights::LayerW, rows: usize) -> Res
     let t1 = ctx.scratch.all("t1");
     let t2 = ctx.scratch.all("t2");
     let half = 512 * rows;
-    let (g, u, d) = (&l.sh_g, &l.sh_u, &l.sh_d);
-    if rows > super::MAX_ROWS && g.n == 512 && u.n == 512 && d.k == 512
-        && [g.k, u.k, d.n].iter().all(|v| v.is_multiple_of(128))
+    let (gate, up, down) = (&l.sh_g, &l.sh_u, &l.sh_d);
+    if rows > super::MAX_ROWS && gate.n == 512 && up.n == 512 && down.k == 512
+        && [gate.k, up.k, down.n].iter().all(|v| v.is_multiple_of(128))
     {
         let gt = sh_gu.range(0, half * 4);
         let ut = sh_gu.range(half * 4, half * 4);
         let w_q8 = ctx.scratch.w_q8();
         let s = ctx.compute;
-        exl3_proj_pf_raw(g, &mixed, &xh, &gt, rows, w_q8, s)?;
-        exl3_proj_pf_raw(u, &mixed, &xh, &ut, rows, w_q8, s)?;
-        let scales = [&g.svh, &u.svh, &d.suh];
-        if !exl3::try_pf_fused(exl3::PfInput::SwiGlu(&gt, &ut, scales), &d.trel,
-            &xh, &t2, w_q8, rows, d.k, d.n, d.rate, s)? {
+        exl3_proj_pf_raw(gate, &mixed, &xh, &gt, rows, w_q8, s)?;
+        exl3_proj_pf_raw(up, &mixed, &xh, &ut, rows, w_q8, s)?;
+        let scales = [&gate.svh, &up.svh, &down.suh];
+        if !exl3::try_pf_fused(exl3::PfInput::SwiGlu(&gt, &ut, scales), &down.trel,
+            &xh, &t2, w_q8, rows, down.k, down.n, down.rate, s)? {
             exl3::pf_swiglu(&gt, &ut, scales, &xh, rows, s)?;
-            exl3::gemm_pf(&d.trel, &xh, &t2, rows, d.k, d.n, d.rate, s)?;
+            exl3::gemm_pf(&down.trel, &xh, &t2, rows, down.k, down.n, down.rate, s)?;
         }
-        exl3::had_out_pf(&t2, &d.svh, &sh_y, rows, d.n, s)?;
+        exl3::had_out_pf(&t2, &down.svh, &sh_y, rows, down.n, s)?;
     } else {
         exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, half * 4), rows, ctx.scratch.w_q8(), ctx.compute)?;
         exl3_proj(
@@ -1458,12 +1461,14 @@ fn h2d_bytes(
     Ok(())
 }
 
-fn graph_eligible(allow_graphs: bool, enabled: bool, rows: usize) -> bool {
-    allow_graphs && enabled && rows == 1
+static ATTN_ONLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+fn graph_eligible(rows: Option<usize>) -> bool {
+    rows == Some(1)
 }
 
 #[test]
 fn transient_scratch_cannot_capture_single_row_tail() {
-    assert!(!graph_eligible(false, true, 1));
-    assert!(graph_eligible(true, true, 1));
+    assert!(!graph_eligible(None));
+    assert!(graph_eligible(Some(1)));
 }

@@ -40,7 +40,7 @@ pub fn on() -> bool {
 /// Reset and arm the profiler when `INKWELL_Q4_PROFILE` is set.
 pub fn start() {
     PROF.with_borrow_mut(|p| {
-        p.on = std::env::var("INKWELL_Q4_PROFILE").is_ok();
+        p.on = inkwell_core::runtime_config::startup_var("INKWELL_Q4_PROFILE").is_ok();
         p.stages.clear();
         p.counts.clear();
         p.last = Some(Instant::now());

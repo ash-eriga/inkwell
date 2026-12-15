@@ -38,7 +38,7 @@ pub fn draft_vocab(engine: &Engine) -> usize {
 /// [`draft_vocab`] without an engine handle (the loader needs it first).
 #[must_use]
 pub(crate) fn draft_vocab_rows(vocab: usize) -> usize {
-    let v = std::env::var("INKWELL_DRAFT_VOCAB")
+    let v = inkwell_core::runtime_config::startup_var("INKWELL_DRAFT_VOCAB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(32_768);
@@ -360,11 +360,8 @@ fn attn_prefix(e: &mut Engine, pos: usize, slot: usize) -> Result<()> {
 }
 
 /// The node's attention output half: attend over the ring, `out_proj`, post.
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`chain` is the draft chain's wait-free ids staging, one call site each"
-)]
-fn attend(e: &mut Engine, inj: &DeviceSlice, chain: bool) -> Result<()> {
+fn attend(e: &mut Engine, inj: &DeviceSlice, input: CellInput) -> Result<()> {
+    let chain = input == CellInput::Chain;
     let len = e.sess.mtp_len + 1;
     // the ring in chronological order; page_tokens = 1 maps a page id to a slot
     let mut cells = Vec::with_capacity(len);
@@ -717,7 +714,7 @@ fn draft_node(e: &mut Engine, token: u32, pos: usize) -> Result<()> {
     let inj = hc_mix_one(e, 0, &e.scratch.all("m_res_a"))?;
     attn_prefix(e, pos, slot)?;
     profile::mark("d_qkv", &e.gpu.streams.compute)?;
-    attend(e, &inj, true)?;
+    attend(e, &inj, CellInput::Chain)?;
     profile::mark("d_attend", &e.gpu.streams.compute)?;
     // hc_post wrote the attention half in place, so the FFN half mixes the
     // same plane.
@@ -767,10 +764,14 @@ pub fn draft_chain(e: &mut Engine, token: u32, pos: usize, k: usize, out: &mut V
 /// # Errors
 /// Any kernel failure.
 pub fn push_cell(e: &mut Engine, token: u32, pos: usize) -> Result<()> {
-    push_cell_impl(e, token, pos, false)
+    push_cell_impl(e, token, pos, CellInput::Single)
 }
 
-fn push_cell_impl(e: &mut Engine, token: u32, pos: usize, chain: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellInput { Single, Chain }
+
+fn push_cell_impl(e: &mut Engine, token: u32, pos: usize, input: CellInput) -> Result<()> {
+    let chain = input == CellInput::Chain;
     if e.sess.mtp_len == 0 {
         e.sess.mtp_base = pos;
     }
@@ -1007,11 +1008,11 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         }
         (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = original;
         set_res_in(e, &anchor)?;
-        push_cell_impl(e, t0, pos, true)?;
+        push_cell_impl(e, t0, pos, CellInput::Chain)?;
         for (j, d) in drafts[..a].iter().enumerate() {
             let res = e.scratch.row("res", j);
             set_res_in(e, &res)?;
-            push_cell_impl(e, *d, pos + 1 + j, true)?;
+            push_cell_impl(e, *d, pos + 1 + j, CellInput::Chain)?;
         }
     }
     let res = e.scratch.row("res", a);

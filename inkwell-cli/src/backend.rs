@@ -727,6 +727,7 @@ impl Backend for EngineBackend {
         let mut finish_reason = "stop";
         let mut next = sample_token(logits, &recent, &sampler, &penalties, &mut rng, &mut scratch);
         let mut disconnected = false;
+        #[expect(clippy::float_cmp, reason = "Only the exact identity penalty permits the greedy fast path")]
         let greedy = params.temperature <= 0.0 && penalties.repeat == 1.0
             && penalties.frequency == 0.0 && penalties.presence == 0.0;
         let mut pending = Vec::new().into_iter();

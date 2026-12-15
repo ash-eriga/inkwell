@@ -7,6 +7,8 @@ mod config;
 mod debug;
 mod dtypes;
 mod error;
+pub mod official_sampling;
+pub mod runtime_config;
 mod tensor;
 
 pub use config::{InklingConfig, ModelKind, Qwen4Config};

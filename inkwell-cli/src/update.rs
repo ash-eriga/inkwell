@@ -30,12 +30,14 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn home_dir() -> Result<PathBuf, String> {
     std::env::var("HOME")
         .map(PathBuf::from)
         .map_err(|_| "HOME environment variable is not set".to_owned())
 }
 
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn data_root() -> Result<PathBuf, String> {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
         if !xdg.trim().is_empty() {
@@ -229,6 +231,7 @@ fn write_wrapper(root: &Path) -> Result<PathBuf, String> {
 /// new launcher env defaults and CUDA search paths rather than stamping the
 /// old binary's template. Falls back to the current binary's template when the
 /// target release does not support `--refresh-wrapper` (e.g. rollback to v0.1.0).
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn refresh_wrapper_to(root: &Path, wrapper: &Path) -> Result<(), String> {
     let current = root.join("current");
     let bin = current.join("inkwell");

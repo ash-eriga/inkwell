@@ -743,6 +743,7 @@ fn main() {
     clippy::too_many_lines,
     reason = "the whole forward pass reads as one straight line by design"
 )]
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn run() -> Result<()> {
     let dir = std::env::var_os("INKWELL_MODEL")
         .ok_or_else(|| Error::Format("INKWELL_MODEL must name the checkpoint".to_owned()))?;

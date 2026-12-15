@@ -24,7 +24,7 @@ use super::weights::{ExpertGeom, Weights};
 /// Per-layer routed-expert tensors, cached for the demand fills.
 #[derive(Debug)]
 pub struct ExpertSources {
-    smart: Option<std::sync::Mutex<super::smart_mem::SmartMemory>>,
+    smart: Option<std::sync::Mutex<crate::smart_mem::SmartMemory>>,
     preload_enabled: bool,
     preloaded: Vec<Box<[u8]>>,
     hot: Option<std::sync::Mutex<HotRamPool>>,
@@ -48,7 +48,7 @@ impl HotRamPool {
     fn new(cap_bytes: usize, slot_bytes: usize) -> Option<Self> {
         let cap_slots = cap_bytes.checked_div(slot_bytes)?;
         (cap_slots != 0).then(|| Self {
-            cap_slots, hand: 0, keys: Default::default(), slots: Vec::new(),
+            cap_slots, hand: 0, keys: std::collections::HashMap::default(), slots: Vec::new(),
         })
     }
 
@@ -140,22 +140,22 @@ pub(super) fn mem_available() -> usize {
 }
 
 impl ExpertSources {
-    pub(super) fn sample_memory(&self, force: bool) {
+    pub(super) fn sample_memory(&self, sample: crate::smart_mem::Sample) {
         if let Some(cache) = &self.smart {
-            cache.lock().expect("smart cache poisoned").sample(force);
+            cache.lock().expect("smart cache poisoned").sample(sample);
         }
     }
 
     pub(super) fn preload_host_ram(&mut self, w: &Weights) -> Result<()> {
         let slot = w.pager_layout().slot_bytes();
-        if let Ok(value) = std::env::var("INKWELL_Q4_HOST_RAM_MB") {
-            if let Some(mut cache) = super::smart_mem::SmartMemory::new(&value, self.pieces.len(), slot) {
-                if std::env::var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() == Ok("1") && cache.can_preload() {
+        if let Ok(value) = inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB") {
+            if let Some(mut cache) = crate::smart_mem::SmartMemory::new(&value, self.pieces.len(), slot) {
+                if inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() == Ok("1") && cache.can_preload() {
                     let mut image = vec![0; slot];
                     for i in 0..self.pieces.len() {
-                        cache.sample(false);
+                        cache.sample(crate::smart_mem::Sample::Throttled);
                         if value == "all" && !cache.can_preload() {
-                            cache.sample(true);
+                            cache.sample(crate::smart_mem::Sample::Immediate);
                         }
                         if !cache.can_preload() { break; }
                         let l = u32::try_from(i / self.n_expert).expect("layer index");
@@ -170,15 +170,15 @@ impl ExpertSources {
             }
             return Ok(());
         }
-        if std::env::var_os("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        if inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() != Some(std::ffi::OsStr::new("1")) {
             self.enable_hot_pool(slot);
             return Ok(());
         }
         self.preload_enabled = true;
         let start = std::time::Instant::now();
         let total = self.pieces.len();
-        let requested = std::env::var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_default();
-        let reserve = std::env::var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok()
+        let requested = inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_default();
+        let reserve = inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok()
             .and_then(|v| v.parse::<usize>().ok()).unwrap_or(2048).saturating_mul(MIB);
         let budget = preload_budget(&requested, total.saturating_mul(slot), mem_available(), reserve);
         for i in 0..total.min(budget.checked_div(slot).unwrap_or(0)) {
@@ -196,7 +196,7 @@ impl ExpertSources {
                 w.dir.advise_dontneed_range(piece);
             }
         }
-        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
             let loaded = self.preloaded.len();
             eprintln!("host_ram_preload: slots={loaded}/{total} mib={} budget_mib={} elapsed={:.2}s",
                 loaded * slot / MIB, budget / MIB, start.elapsed().as_secs_f64());
@@ -212,7 +212,7 @@ impl ExpertSources {
     }
 
     pub(super) fn enable_hot_pool(&mut self, slot_bytes: usize) {
-        let cap = legacy_ram_cap(&std::env::var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_default());
+        let cap = legacy_ram_cap(&inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_default());
         self.hot = HotRamPool::new(cap, slot_bytes).map(std::sync::Mutex::new);
     }
 }
@@ -398,7 +398,7 @@ pub fn experts_forward(
     let fills = &route.fills;
     let slot_bytes = geom.total;
     let fused = fused_supported(geom)
-        && !*NO_FUSED.get_or_init(|| std::env::var("INKWELL_Q4_NOFUSED").is_ok());
+        && !*NO_FUSED.get_or_init(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_NOFUSED").is_ok());
     if fused {
         run_fused(
             w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev,
@@ -553,7 +553,7 @@ fn run_fused(
     // than NP_MAX rows splits into several <=NP_MAX-pair items (same slot,
     // disjoint pairs) so every launch's NP covers all its rows.
     let panel_min = (rows > NP_MAX).then(|| {
-        std::env::var("INKWELL_Q4_MOE_PANEL_MIN").ok()
+        inkwell_core::runtime_config::startup_var("INKWELL_Q4_MOE_PANEL_MIN").ok()
             .and_then(|v| v.parse::<usize>().ok()).filter(|&v| v >= 16)
     }).flatten();
     let gu = scratch.all("moe_gu");
@@ -562,11 +562,11 @@ fn run_fused(
     let desc = scratch.all("moe_ipairs");
     let cap = grouped_cap_for::<16>(xh.len(), gu.len(), raw.len(), desc.len());
     let grouped_range = (cap != 0 && exl3::pf_dp4a_enabled()
-        && std::env::var("INKWELL_Q4_MOE_NARROW_DP4A").as_deref() == Ok("1")
+        && inkwell_core::runtime_config::startup_var("INKWELL_Q4_MOE_NARROW_DP4A").as_deref() == Ok("1")
         && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
             == [(2048, 512), (2048, 512), (512, 2048)]
         && exl3::grouped_supported()).then(|| {
-            let setting = |key, default| std::env::var(key).ok()
+            let setting = |key, default| inkwell_core::runtime_config::startup_var(key).ok()
                 .and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
             let min = setting("INKWELL_Q4_MOE_NARROW_MIN", 2).clamp(1, 15);
             let max = setting("INKWELL_Q4_MOE_NARROW_MAX", 15).clamp(min, 63);
@@ -574,10 +574,10 @@ fn run_fused(
         });
     let wide_cap = grouped_cap_for::<64>(xh.len(), gu.len(), raw.len(), desc.len());
     let wide_max = (wide_cap != 0 && exl3::pf_dp4a_enabled()
-        && std::env::var("INKWELL_Q4_MOE_WIDE_GROUPED").as_deref() == Ok("1")
+        && inkwell_core::runtime_config::startup_var("INKWELL_Q4_MOE_WIDE_GROUPED").as_deref() == Ok("1")
         && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
             == [(2048, 512), (2048, 512), (512, 2048)]
-        && exl3::grouped_supported()).then(|| std::env::var("INKWELL_Q4_MOE_WIDE_GROUPED_MAX")
+        && exl3::grouped_supported()).then(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_MOE_WIDE_GROUPED_MAX")
             .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128).clamp(32, 128));
     let mut wide = Vec::<(u32, Vec<i32>)>::new();
     let mut grouped = Vec::<(u32, Vec<i32>)>::new();
@@ -840,7 +840,7 @@ fn grouped_batches<const R: usize>(
     for batch in tiles.chunks(cap) {
         let bytes = batch.len() * (R + 2) * 4;
         let mut host = ring.alloc(bytes)?;
-        for (dst, entry) in host.as_mut_slice()[..bytes].chunks_exact_mut(4)
+        for (dst, entry) in host.as_mut_slice()[..bytes].as_chunks_mut::<4>().0.iter_mut()
             .zip(batch.iter().flat_map(|d| &d[..R+2])) {
             dst.copy_from_slice(&entry.to_le_bytes());
         }
@@ -902,10 +902,10 @@ fn run_panel(
     n_use: usize, pairs: &[i32], scratch: &Scratch, ring: &mut PinnedRing,
     compute: &CudaStream,
 ) -> Result<()> {
-    let m = pairs.len();
-    let (g, u, d) = (&geom.gate, &geom.up, &geom.down);
-    let wide = m * g.k.max(d.n) * 4;
-    let narrow = m * g.n * 4;
+    let rows = pairs.len();
+    let (gate, up, down) = (&geom.gate, &geom.up, &geom.down);
+    let wide = rows * gate.k.max(down.n) * 4;
+    let narrow = rows * gate.n * 4;
     // The fused chain has retired its uses of these planes on the same stream.
     let work = scratch.all("moe_xh");
     let io = work.range(0, wide);
@@ -915,61 +915,61 @@ fn run_panel(
     let gu = work.range(2 * wide + xh_bytes, 2 * narrow);
     let act = work.range(2 * wide + xh_bytes + 2 * narrow, narrow);
     let buf = scratch.all("moe_ipairs");
-    let pair_ids = buf.range(0, m * 4);
-    let row_ids = buf.range(m * 4, m * 4);
-    let mut host = ring.alloc(2 * m * 4)?;
+    let pair_ids = buf.range(0, rows * 4);
+    let row_ids = buf.range(rows * 4, rows * 4);
+    let mut host = ring.alloc(2 * rows * 4)?;
     for (r, &pair) in pairs.iter().enumerate() {
         host.as_mut_slice()[r * 4..r * 4 + 4].copy_from_slice(&pair.to_le_bytes());
         let row = pair / i32::try_from(n_use).expect("expert uses fit i32");
-        let at = (m + r) * 4;
+        let at = (rows + r) * 4;
         host.as_mut_slice()[at..at + 4].copy_from_slice(&row.to_le_bytes());
     }
     // Keep the host ring live until the next compute-stream drain.
-    sys::memcpy_async(buf.as_ptr().cast(), host.ptr().cast(), 2 * m * 4,
+    sys::memcpy_async(buf.as_ptr().cast(), host.ptr().cast(), 2 * rows * 4,
         sys::MEMCPY_H2D, compute.raw())?;
-    k::moe_gather(&io, x, &row_ids, m, g.k, compute)?;
+    k::moe_gather(&io, x, &row_ids, rows, gate.k, compute)?;
     let at = |off, len| bank.range(slot * geom.total + off, len);
-    if g.n == 512 && u.n == 512 && d.k == 512
-        && std::env::var_os("INKWELL_Q4_PANEL_FUSE").is_some()
+    if gate.n == 512 && up.n == 512 && down.k == 512
+        && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().moe_policy.panel_fuse)
     {
         let gt = gu.range(0, narrow);
         let ut = gu.range(narrow, narrow);
-        for (p, out) in [(g, &gt), (u, &ut)] {
+        for (p, out) in [(gate, &gt), (up, &ut)] {
             let suh = at(p.suh_off, p.k * 2);
             let trel = at(p.trel_off, p.trel_b);
             if !exl3::try_pf_fused(exl3::PfInput::Had(&io, &suh), &trel, &xh, out, scratch.w_q8(),
-                m, p.k, p.n, p.rate, compute)? {
-                exl3::had_in_pf(&io, &suh, &xh, m, p.k, compute)?;
-                exl3::gemm_pf(&trel, &xh, out, m, p.k, p.n, p.rate, compute)?;
+                rows, p.k, p.n, p.rate, compute)? {
+                exl3::had_in_pf(&io, &suh, &xh, rows, p.k, compute)?;
+                exl3::gemm_pf(&trel, &xh, out, rows, p.k, p.n, p.rate, compute)?;
             }
         }
-        let scales = [&at(g.svh_off, 1024), &at(u.svh_off, 1024), &at(d.suh_off, 1024)];
+        let scales = [&at(gate.svh_off, 1024), &at(up.svh_off, 1024), &at(down.suh_off, 1024)];
         if !exl3::try_pf_fused(exl3::PfInput::SwiGlu(&gt, &ut, scales),
-            &at(d.trel_off, d.trel_b), &xh, &tmp, scratch.w_q8(), m, d.k, d.n, d.rate, compute)? {
-            exl3::pf_swiglu(&gt, &ut, [&at(g.svh_off, 1024), &at(u.svh_off, 1024),
-                &at(d.suh_off, 1024)], &xh, m, compute)?;
-            exl3::gemm_pf(&at(d.trel_off, d.trel_b), &xh, &tmp, m, d.k, d.n, d.rate, compute)?;
+            &at(down.trel_off, down.trel_b), &xh, &tmp, scratch.w_q8(), rows, down.k, down.n, down.rate, compute)? {
+            exl3::pf_swiglu(&gt, &ut, [&at(gate.svh_off, 1024), &at(up.svh_off, 1024),
+                &at(down.suh_off, 1024)], &xh, rows, compute)?;
+            exl3::gemm_pf(&at(down.trel_off, down.trel_b), &xh, &tmp, rows, down.k, down.n, down.rate, compute)?;
         }
-        exl3::had_out_pf(&tmp, &at(d.svh_off, d.n * 2), &io, m, d.n, compute)?;
+        exl3::had_out_pf(&tmp, &at(down.svh_off, down.n * 2), &io, rows, down.n, compute)?;
         // SAFETY: pairs are unique draw indices into the existing combine plane.
-        return unsafe { k::moe_scatter(dn, &io, &pair_ids, m, d.n, compute) };
+        return unsafe { k::moe_scatter(dn, &io, &pair_ids, rows, down.n, compute) };
     }
     let proj = |p: &super::weights::ProjGeom, src: &DeviceSlice, dst: &DeviceSlice| {
         let suh = at(p.suh_off, p.k * 2);
         let trel = at(p.trel_off, p.trel_b);
         if !exl3::try_pf_fused(exl3::PfInput::Had(src, &suh), &trel, &xh, &tmp, scratch.w_q8(),
-            m, p.k, p.n, p.rate, compute)? {
-            exl3::had_in_pf(src, &suh, &xh, m, p.k, compute)?;
-            exl3::gemm_pf(&trel, &xh, &tmp, m, p.k, p.n, p.rate, compute)?;
+            rows, p.k, p.n, p.rate, compute)? {
+            exl3::had_in_pf(src, &suh, &xh, rows, p.k, compute)?;
+            exl3::gemm_pf(&trel, &xh, &tmp, rows, p.k, p.n, p.rate, compute)?;
         }
-        exl3::had_out_pf(&tmp, &at(p.svh_off, p.n * 2), dst, m, p.n, compute)
+        exl3::had_out_pf(&tmp, &at(p.svh_off, p.n * 2), dst, rows, p.n, compute)
     };
-    proj(g, &io, &gu.range(0, narrow))?;
-    proj(u, &io, &gu.range(narrow, narrow))?;
-    exl3::swiglu_split(&act, &gu, m * g.n, m, g.n, compute)?;
-    proj(d, &act, &io)?;
+    proj(gate, &io, &gu.range(0, narrow))?;
+    proj(up, &io, &gu.range(narrow, narrow))?;
+    exl3::swiglu_split(&act, &gu, rows * gate.n, rows, gate.n, compute)?;
+    proj(down, &act, &io)?;
     // SAFETY: pairs are unique draw indices into the existing combine plane.
-    unsafe { k::moe_scatter(dn, &io, &pair_ids, m, d.n, compute) }
+    unsafe { k::moe_scatter(dn, &io, &pair_ids, rows, down.n, compute) }
 }
 
 /// One expert's gate/up/down chain from its bank slot into `dn_s` (unweighted;
@@ -1112,6 +1112,7 @@ unsafe impl Send for SlotDst {}
     clippy::too_many_arguments,
     reason = "one batch's staging needs the full (weight, source, bank, geometry) bundle"
 )]
+#[expect(clippy::too_many_lines, reason = "Keep the DMA ordering and descriptor publication in a single auditable sequence")]
 pub(crate) fn stage_fills(
     w: &Weights,
     sources: &ExpertSources,
@@ -1164,7 +1165,7 @@ pub(crate) fn stage_fills(
     let md = &w.dir;
     if let Some(cache) = &sources.smart {
         let mut cache = cache.lock().expect("smart cache poisoned");
-        cache.sample(false);
+        cache.sample(crate::smart_mem::Sample::Throttled);
         for (&(_, expert, _), block) in fills.iter().zip(&mut blocks) {
             let key = (layer, expert);
             let host = block.as_mut_slice();

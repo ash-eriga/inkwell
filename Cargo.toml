@@ -66,3 +66,8 @@ codegen-units = 16
 split-debuginfo = "unpacked"
 panic = "abort"
 strip = "symbols"
+
+[profile.hillclimb]
+inherits = "release"
+lto = "thin"
+codegen-units = 8

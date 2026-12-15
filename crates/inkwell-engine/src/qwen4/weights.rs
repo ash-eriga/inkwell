@@ -1060,7 +1060,7 @@ impl Uploader<'_> {
         }
         let ng = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding";
         let bias_bits = self.f16_bits(&format!("{ng}.head_bias"), 16 * 128)?;
-        let eos = std::env::var("INKWELL_QWEN4_PLE_EOS")
+        let eos = inkwell_core::runtime_config::startup_var("INKWELL_QWEN4_PLE_EOS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .unwrap_or(248_044); // <|endoftext|>; matches GGUF metadata qwen4exp.ple.eos_token_id

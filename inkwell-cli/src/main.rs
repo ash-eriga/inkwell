@@ -422,7 +422,7 @@ fn configured_args(args: &[String], mut cfg: config::UserConfig) -> Result<(Vec<
 fn bench_and_serve_apply_config_before_loading_backend() {
     const CHILD: &str = "INKWELL_CONFIG_COMMAND_TEST";
     let keys = ["INKWELL_Q4_VRAM_RESERVE_MB", "INKWELL_Q4_KV_MODE", "INKWELL_MTP_DRAFTS"];
-    if let Ok(mode) = std::env::var(CHILD) {
+    if let Some((_, mode)) = std::env::vars().find(|(key, _)| key == CHILD) {
         let (command, explicit) = mode.split_once(':').unwrap();
         let mut cfg = config::UserConfig::default();
         cfg.resources.vram_reserve_mib = 777;
@@ -431,7 +431,8 @@ fn bench_and_serve_apply_config_before_loading_backend() {
         let err = run(&[command.into(), "--invalid-test-option".into()]).unwrap_err();
         assert!(err.to_string().contains("--invalid-test-option"));
         let expected = if explicit == "yes" { ["888", "fp16_vram", "2"] } else { ["777", "nvfp4_ram", "4"] };
-        assert_eq!(keys.map(|key| std::env::var(key).unwrap()), expected.map(str::to_owned));
+        let env: std::collections::HashMap<_, _> = std::env::vars().collect();
+        assert_eq!(keys.map(|key| env[key].as_str()), expected);
         return;
     }
     let base = std::env::temp_dir().join(format!("inkwell-config-command-{}", std::process::id()));
@@ -636,7 +637,16 @@ fn bench(args: &[String]) -> Result<(), CliError> {
     let ctx = if args.iter().any(|v| v == "--ctx") { ctx } else { cfg.defaults.ctx };
     let mut backend = load_backend(model.as_deref(), ctx)?;
     check_bench_ram(backend.as_ref(), require_ram)?;
-    let params = params.with_model_defaults(&backend.sampling_defaults());
+    let mut params = params.with_model_defaults(&backend.sampling_defaults());
+    let parity = if params.temperature == 0.0 && args.windows(2).any(|pair| pair[0] == "--temperature") {
+        Some(inkwell_core::official_sampling::ParityGreedy)
+    } else {
+        let official = inkwell_core::official_sampling::OfficialSampling::new(
+            params.temperature, params.top_k, params.top_p, params.min_p,
+        ).map_err(|message| CliError::Usage(message.into()))?;
+        (params.temperature, params.top_k, params.top_p, params.min_p) = official.settings();
+        None
+    };
     let messages = [ChatMessage {
         role: "user".to_owned(),
         content: "Explain in three sentences why a KV cache makes long-context decoding cheaper than recomputing the prefix.".to_owned(),
@@ -667,7 +677,7 @@ fn bench(args: &[String]) -> Result<(), CliError> {
         passes,
         params.max_tokens, params.temperature, params.top_k, params.top_p, params.min_p, params.seed
     );
-    if params.temperature <= 0.0 {
+    if parity.is_some() {
         eprintln!("inkwell: warning: NON-STANDARD GREEDY temp=0.0 — parity/debug only, NOT an official speed benchmark");
     }
     for pass in 0..warmup {

@@ -6,6 +6,9 @@ use inkwell_cuda::{qwen4 as k, stream::CudaStream, sys};
 
 use super::profile;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Attention { Split, Online }
+
 pub(super) const SEATS: usize = 4224;
 pub(super) const STRIDE: usize = 2056;
 const B: usize = k::KV_NVFP4_CELL_BYTES;
@@ -25,24 +28,18 @@ impl Seats {
             cell_to_slot: vec![-1; cap],
             slot_owner: vec![-1; seats],
             slot_stamp: vec![0; seats],
-            free_list: (0..seats as u32).rev().collect(),
+            free_list: (0..u32::try_from(seats).expect("seat count fits u32")).rev().collect(),
             stamp: 0,
         }
     }
 
     fn invalidate(&mut self, end: usize) {
         for (s, owner) in self.slot_owner.iter_mut().enumerate() {
-            if *owner >= 0 && *owner as usize >= end {
-                self.cell_to_slot[*owner as usize] = -1;
+            if *owner >= 0 && usize::try_from(*owner).expect("live owner is nonnegative") >= end {
+                self.cell_to_slot[usize::try_from(*owner).expect("live owner is nonnegative")] = -1;
                 *owner = -1;
-                self.free_list.push(s as u32);
+                self.free_list.push(u32::try_from(s).expect("slot index fits u32"));
             }
-        }
-    }
-
-    fn begin_visit(&mut self, keep: bool) {
-        if !keep {
-            self.invalidate(0);
         }
     }
 
@@ -51,11 +48,11 @@ impl Seats {
         self.stamp += 1;
         let mut misses = Vec::new();
         for &c in needed {
-            let s = self.cell_to_slot[c as usize];
+            let s = self.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")];
             if s < 0 {
                 misses.push(c);
             } else {
-                self.slot_stamp[s as usize] = self.stamp;
+                self.slot_stamp[usize::try_from(s).expect("live slot is nonnegative")] = self.stamp;
             }
         }
         let mut victims = Vec::new();
@@ -68,15 +65,15 @@ impl Seats {
         let mut victims = victims.into_iter();
         misses.into_iter().map(|c| {
             let s = self.free_list.pop().map_or_else(
-                || victims.next().expect("wave fits") , |s| s as usize);
+                || victims.next().expect("wave fits"), |s| usize::try_from(s).expect("slot index fits usize"));
             let old = self.slot_owner[s];
             if old >= 0 {
-                self.cell_to_slot[old as usize] = -1;
+                self.cell_to_slot[usize::try_from(old).expect("live owner is nonnegative")] = -1;
             }
             self.slot_owner[s] = c;
             self.slot_stamp[s] = self.stamp;
-            self.cell_to_slot[c as usize] = s as i32;
-            (c as usize, s as i32)
+            self.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")] = i32::try_from(s).expect("slot index fits i32");
+            (usize::try_from(c).expect("cell index is nonnegative"), i32::try_from(s).expect("slot index fits i32"))
         }).collect()
     }
 }
@@ -140,7 +137,7 @@ impl Work {
             scatter_ids: arena.alloc(SEATS * 4)?,
             ids: arena.alloc(rows * STRIDE * 4)?,
             counts: arena.alloc(rows * 4)?,
-            keep: std::env::var("INKWELL_Q4_KV_CACHE").as_deref() != Ok("0"),
+            keep: inkwell_core::runtime_config::startup_var("INKWELL_Q4_KV_CACHE").as_deref() != Ok("0"),
         })
     }
 
@@ -148,7 +145,7 @@ impl Work {
     pub(super) fn attend(
         &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, k_raw: &DeviceSlice,
         v: &DeviceSlice, q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
-        scratch: &DeviceSlice, selected: &[Vec<i32>], online: bool,
+        scratch: &DeviceSlice, selected: &[Vec<i32>], attention: Attention,
         ring: &mut PinnedRing, stream: &CudaStream,
     ) -> Result<()> {
         let rows = selected.len();
@@ -156,14 +153,16 @@ impl Work {
         if end > layer.bytes.len() / B || selected.iter().enumerate().any(|(r, ids)| {
             ids.is_empty() || ids.len() > STRIDE
                 || ids.windows(2).any(|p| p[0] >= p[1])
-                || ids.iter().any(|&id| id < 0 || id as usize > pos + r)
+                || ids.iter().any(|&id| usize::try_from(id).map_or(true, |cell| cell > pos + r))
         }) {
             return Err(Error::Invalid("invalid NVFP4 KV selection".into()));
         }
         let packed = self.packed.range(0, rows * B);
         k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)?;
-        layer.seats.begin_visit(self.keep);
-        let new_cells = (pos as i32..end as i32).collect();
+        if !self.keep { layer.seats.invalidate(0); }
+        let first = i32::try_from(pos).map_err(|_| Error::Invalid("KV position exceeds i32".into()))?;
+        let limit = i32::try_from(end).map_err(|_| Error::Invalid("KV end exceeds i32".into()))?;
+        let new_cells = (first..limit).collect();
         let new = layer.seats.plan_wave(&new_cells);
         debug_assert_eq!(new.len(), rows);
         upload_ids(&self.scatter_ids, new.iter().map(|&(_, s)| s), ring, stream)?;
@@ -207,14 +206,14 @@ impl Work {
             }
             let active = &selected[first..first + n];
             upload_ids(&self.ids, active.iter().flat_map(|row| {
-                row.iter().map(|&c| layer.seats.cell_to_slot[c as usize])
+                row.iter().map(|&c| layer.seats.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")])
                     .chain(std::iter::repeat_n(0, STRIDE - row.len()))
             }), ring, stream)?;
-            upload_ids(&self.counts, active.iter().map(|row| row.len() as i32), ring, stream)?;
+            upload_ids(&self.counts, active.iter().map(|row| i32::try_from(row.len()).expect("attention row fits i32")), ring, stream)?;
             let start = first * row_bytes;
             let len = n * row_bytes;
             let (q, gate, out) = (q.range(start, len), gate.range(start, len), out.range(start, len));
-            if online {
+            if attention == Attention::Online {
                 k::attn_online_nvfp4_rows(slab, &self.ids, &self.counts, &q, &gate, &out, n, stream)?;
             } else {
                 k::attn_nvfp4_rows(slab, &self.ids, &self.counts, &q, &gate, &out, scratch, n, 32, stream)?;
@@ -277,7 +276,7 @@ mod tests {
     fn wave_protects_hits_and_evicts_oldest() {
         let mut s = Seats::new(10, 3);
         assert_eq!(s.plan_wave(&[0, 1, 2].into()), [(0, 0), (1, 1), (2, 2)]);
-        assert!(s.plan_wave(&[0].into()).is_empty());
+        assert_eq!(s.plan_wave(&[0].into()), [] as [(usize, i32); 0]);
         assert_eq!(s.plan_wave(&[1, 3].into()), [(3, 2)]);
         assert_eq!(s.cell_to_slot[1], 1);
         assert_eq!(s.cell_to_slot[2], -1);
@@ -288,11 +287,10 @@ mod tests {
         let mut s = Seats::new(16, 8);
         let cells = [0, 1, 2].into();
         assert_eq!(s.plan_wave(&cells).len(), 3);
-        s.begin_visit(true);
-        assert!(s.plan_wave(&cells).is_empty());
-        s.begin_visit(false);
+        assert_eq!(s.plan_wave(&cells), [] as [(usize, i32); 0]);
+        s.invalidate(0);
         assert_eq!(s.plan_wave(&cells).len(), 3);
-        assert!(s.plan_wave(&cells).is_empty());
+        assert_eq!(s.plan_wave(&cells), [] as [(usize, i32); 0]);
     }
 
     #[test]

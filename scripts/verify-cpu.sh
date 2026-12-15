@@ -30,6 +30,7 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 fi
 
 stage "Official benchmark guards"
+bash scripts/test-hillclimb-guards.sh
 bash -n scripts/official-bench.sh
 for temperature in 0 0.0; do
     rc=0
@@ -40,12 +41,13 @@ for temperature in 0 0.0; do
     fi
 done
 
-set -- -p inkwell-core -p inkwell-st -p inkwell-tokenizer -p inkwell-sampler -p inkwell-pager
+set -- inkwell-core inkwell-st inkwell-tokenizer inkwell-sampler inkwell-pager
 stage "Locked CPU tests"
-cargo test --locked "$@"
+# Several crates ship an example named bench.
+for package do cargo test --locked -p "$package"; done
 cargo test --locked -p inkwell-cli --no-default-features --features server
 stage "Strict CPU Clippy"
-cargo clippy --locked "$@" --all-targets -- -D warnings
+for package do cargo clippy --locked -p "$package" --all-targets -- -D warnings; done
 cargo clippy --locked -p inkwell-cli --no-default-features --features server --all-targets -- -D warnings
 
 stage "Baseline x86-64 ISA"

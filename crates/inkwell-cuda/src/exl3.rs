@@ -1338,7 +1338,7 @@ pub fn pf_dp4a_enabled() -> bool {
 /// Prefill DP4A mode: disabled, fused trellis, or hybrid staged Q8.
 pub fn pf_dp4a_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("INKWELL_EXL3_PF_DP4A").as_deref() {
+    *MODE.get_or_init(|| match inkwell_core::runtime_config::startup_var("INKWELL_EXL3_PF_DP4A").as_deref() {
         Ok("1") => 1,
         Ok("2") => 2,
         _ => 0,
@@ -1387,7 +1387,7 @@ pub fn try_pf_fused(
         _ => return Ok(false),
     };
     let staged = w_q8.filter(|staged| pf_dp4a_mode() == 2 && m >= *STAGED_MIN.get_or_init(|| {
-        std::env::var("INKWELL_EXL3_PF_DP4A_STAGED_MIN").ok()
+        inkwell_core::runtime_config::startup_var("INKWELL_EXL3_PF_DP4A_STAGED_MIN").ok()
             .and_then(|v| v.parse().ok()).filter(|v| (16..=129).contains(v)).unwrap_or(129)
     })
         && k.checked_mul(n).is_some_and(|bytes| bytes <= staged.len())

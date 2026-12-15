@@ -73,11 +73,11 @@ fn host_ram_fits(pool: usize, available: usize, reserve_mib: usize, preload: Opt
 }
 
 fn dp_host_ram_allows(pool_bytes: usize) -> bool {
-    std::env::var_os("INKWELL_Q4_NO_DP").is_none() && host_ram_fits(
+    !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().residency_policy.no_dp) && host_ram_fits(
         pool_bytes, moe::mem_available(),
-        std::env::var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072),
-        std::env::var("INKWELL_Q4_HOST_RAM_PRELOAD").ok().as_deref(),
-        std::env::var("INKWELL_Q4_HOST_RAM_MB").ok().as_deref(),
+        inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072),
+        inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_PRELOAD").ok().as_deref(),
+        inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB").ok().as_deref(),
     )
 }
 
@@ -106,19 +106,19 @@ impl Dp {
         n_expert: usize,
         slot_bytes: usize,
         bank_bytes: usize,
-    ) -> Result<(Option<Self>, usize)> {
-        if std::env::var_os("INKWELL_Q4_NO_DP").is_some() {
-            return Ok((None, bank_bytes));
+    ) -> (Option<Self>, usize) {
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().residency_policy.no_dp) {
+            return (None, bank_bytes);
         }
         let n_keys = n_layers * n_expert;
         let pool_bytes = n_keys * slot_bytes;
         if !dp_host_ram_allows(pool_bytes) {
-            return Ok((None, bank_bytes));
+            return (None, bank_bytes);
         }
         let n_slots = bank_bytes / slot_bytes;
         let per_layer = n_slots / n_layers;
         if per_layer == 0 || per_layer > 2048 {
-            return Ok((None, bank_bytes));
+            return (None, bank_bytes);
         }
         let blob_off = 0usize;
         let tags_off = blob_off + n_keys * 8;
@@ -127,15 +127,15 @@ impl Dp {
         let dev_bytes = pctl_off + n_slots * 4;
         let free_before = perm.free();
         let Ok(host) = sys::malloc_host(pool_bytes) else {
-            return Ok((None, bank_bytes));
+            return (None, bank_bytes);
         };
         let Ok(dev) = perm.alloc(dev_bytes) else {
             // SAFETY: the pinned pool was just allocated and is not in use.
             unsafe { sys::free_host(host) };
-            return Ok((None, bank_bytes));
+            return (None, bank_bytes);
         };
         let dev_spent = free_before - perm.free();
-        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
             eprintln!(
                 "dpdbg: bank_bytes {bank_bytes} n_slots {n_slots} per_layer {per_layer} \
                  dev_bytes {dev_bytes} dev_spent {dev_spent} ret {}",
@@ -146,7 +146,7 @@ impl Dp {
         // SAFETY: `host` is a live pinned allocation of `pool_bytes` bytes,
         // exclusively owned by this struct.
         let pool = unsafe { DeviceSlice::from_raw(host, pool_bytes) };
-        Ok((
+        (
             Some(Self {
                 host,
                 pool,
@@ -164,7 +164,7 @@ impl Dp {
             // the bank takes the budget minus the arena bytes just spent,
             // rounded up to the arena's 256-byte alignment
             bank_bytes.saturating_sub(dev_spent.div_ceil(256) * 256),
-        ))
+        )
     }
 
     /// Copy every routed expert's nine pieces into its pool region (slot

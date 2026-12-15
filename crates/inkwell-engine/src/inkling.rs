@@ -52,7 +52,7 @@ static PROF_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 static DEV_PAGER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn dev_pager() -> bool {
-    *DEV_PAGER.get_or_init(|| std::env::var_os("INKWELL_NO_DEV_PAGER").is_none())
+    *DEV_PAGER.get_or_init(|| inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().expert_policy.dev_pager))
 }
 
 /// True when the fused device-pager path owns the pool: per-layer regions,
@@ -1036,11 +1036,11 @@ mod phase20b_tests {
 
     #[test]
     fn shared_swa_requires_unmodified_inputs_with_equal_weights() {
-        assert!(shared_swa_input(true, false, [1; 3]));
-        assert!(!shared_swa_input(false, false, [1; 3]));
-        assert!(!shared_swa_input(true, true, [1; 3]));
-        assert!(!shared_swa_input(true, false, [1, 2, 1]));
-        assert!(!shared_swa_input(true, false, [1, 1, 2]));
+        assert!(shared_swa_input(Some([1; 3])));
+        assert!(!shared_swa_input(None));
+        assert!(!shared_swa_input(None));
+        assert!(!shared_swa_input(Some([1, 2, 1])));
+        assert!(!shared_swa_input(Some([1, 1, 2])));
     }
 
     #[test]
@@ -1057,8 +1057,9 @@ mod phase20b_tests {
     }
 }
 
-fn shared_swa_input(is_swa: bool, msgs: bool, weights: [usize; 3]) -> bool {
-    is_swa && !msgs && weights[0] == weights[1] && weights[0] == weights[2]
+fn shared_swa_input(eligible: Option<[usize; 3]>) -> bool {
+    let Some(weights) = eligible else { return false };
+     weights[0] == weights[1] && weights[0] == weights[2]
 }
 
 /// Whether `feed` also runs the output head (unembedding).
@@ -1093,26 +1094,27 @@ impl InklingEngine {
     /// unexpected element count (guarded by `expect` with a reason).
     #[expect(clippy::too_many_lines, reason = "one long, linear loader is easier to audit than a dozen helpers")]
     pub fn load(dir: &Path, max_ctx: usize) -> Result<Self> {
+        inkwell_core::runtime_config::RuntimeConfig::global()?;
         let cfg = InklingConfig::inkling2_mini();
         cfg.validate()?;
-        let contrast = crate::loopcd::Config::from_env(cfg.loop_start < cfg.loop_end, cfg.n_loop)?;
+        let contrast = crate::loopcd::Config::from_env(if cfg.loop_start < cfg.loop_end { cfg.n_loop } else { 0 })?;
         // The expert pool below claims nearly all free VRAM. With lazy module
         // loading the kernels page in lazily AFTER that, and the first big
         // launch OOMs on a full card; load everything up front so the pool
         // sizing sees the real headroom.
-        if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+        if inkwell_core::runtime_config::startup_var_os("CUDA_MODULE_LOADING").is_none() {
             std::env::set_var("CUDA_MODULE_LOADING", "EAGER");
         }
         PROF.store(
-            std::env::var_os("INKWELL_HOST_PROF").is_some(),
+            inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().profiler_policy.host_prof),
             std::sync::atomic::Ordering::Relaxed,
         );
         PROF_GPU.store(
-            std::env::var_os("INKWELL_GPU_PROF").is_some(),
+            inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().profiler_policy.gpu_prof),
             std::sync::atomic::Ordering::Relaxed,
         );
         FUSED_MOE.store(
-            std::env::var_os("INKWELL_NO_FUSED").is_none(),
+            inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().expert_policy.fused),
             std::sync::atomic::Ordering::Relaxed,
         );
         sys::init(0)?;
@@ -1483,15 +1485,11 @@ fn transpose_taps(v: &[f32], ch: usize) -> Vec<f32> {
 fn pool_bytes(slot_stride: usize) -> usize {
     let n_experts: usize = 24 * 128;
     let cap = n_experts.saturating_mul(slot_stride);
-    if let Ok(v) = std::env::var("INKWELL_POOL_MB") {
-        if let Ok(mb) = v.parse::<usize>() {
-            return mb.saturating_mul(1 << 20).min(cap);
-        }
+    let resources = inkwell_core::runtime_config::RuntimeConfig::global().ok().map(inkwell_core::runtime_config::RuntimeConfig::resources);
+    if let Some(mib) = resources.and_then(|cfg| cfg.pool_mb) {
+        return (mib << 20).min(cap);
     }
-    let reserve = std::env::var("INKWELL_POOL_RESERVE_MB")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map_or(1024 << 20, |mb| mb.saturating_mul(1 << 20));
+    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1024) << 20;
     let free = sys::device_info(0).map_or(0, |i| i.free_mem);
     // 90% cap: free_mem drifts (desktop spikes, internal driver pools) and a
     // failed pool alloc aborts the load
@@ -1706,7 +1704,18 @@ impl ExpertPool {
             n_layers,
             n_slots * slot_stride,
         );
-        // pin the host copies, then fill them in place from the mmaps
+        let required_host = layer_used.iter().sum::<usize>();
+        let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
+        let available = crate::smart_mem::available_bytes();
+        let reserve_mib = runtime.resources().host_ram_reserve_mib;
+        let host_budget = crate::smart_mem::expert_pin_budget(available, runtime.resources());
+        if required_host > host_budget {
+            return Err(Error::Invalid(format!(
+                "Inkling pinned expert storage exceeds the host RAM budget (needed_mib={}, available_mib={}, reserve_mib={reserve_mib}, budget_mib={}). Close memory-heavy applications or use --profile dedicated on a dedicated machine.",
+                required_host.div_ceil(1 << 20), available >> 20, host_budget >> 20,
+            )));
+        }
+        // Pin the host copies, then fill them in place from the mmaps.
         let mut host = Vec::with_capacity(n_layers);
         for (l, lgeom) in geom.iter().enumerate() {
             let buf = pin_host_uninit(layer_used[l])?;
@@ -2134,7 +2143,7 @@ impl InklingEngine {
     /// use. Captured work does not execute, so the first call instantiates
     /// and then launches: both paths leave the segment executed exactly once.
     fn run_seg(&mut self, key: u32, build: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        if self.loopcd.is_some() || std::env::var_os("INKWELL_NO_GRAPHS").is_some() {
+        if self.loopcd.is_some() || !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs) {
             // debug escape hatch: run the segment's launches directly
             return build(self);
         }
@@ -2190,7 +2199,7 @@ impl InklingEngine {
         // chain below): the down projection folds both RMS norms, the
         // gain/forget dots fold the tanh-gain apply. Two launches per
         // controller group, fixed grids, stable scratch pointers.
-        if std::env::var_os("INKWELL_NO_CTRL_FUSE").is_none() {
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().projection_policy.ctrl_fuse) {
             if wide {
                 let m0 = erng(&self.sc.msgs, 0, 2304);
                 let m1 = erng(&self.sc.msgs, 2304, 2304);
@@ -2419,7 +2428,7 @@ impl InklingEngine {
             let kk = i32::from(w.rate.ka) * 2 + i32::from(w.rate.halfk);
             (3..=8).contains(&kk) || kk == 10
         });
-        if std::env::var_os("INKWELL_NO_DENSE_FUSE").is_none() && dense_kk_ok {
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().projection_policy.dense_fuse) && dense_kk_ok {
             const WQ: usize = 0;
             const WK: usize = 27_392;
             const WV: usize = 38_400;
@@ -2545,7 +2554,7 @@ impl InklingEngine {
         // even when the window still starts at row zero.
         let nkv_arg = if use_dnk { cap } else { nkv_live };
         if (use_dnk && is_swa)
-            || std::env::var_os("INKWELL_ATTN_SPLIT").is_some()
+            || inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.attn_split)
             || nkv_arg > ink::EXACT_MAX_NKV
         {
             ink::attn_decode_split(
@@ -2588,7 +2597,7 @@ impl InklingEngine {
         // fused gemv + had_out (master's gemv_sf_ch2); the ctr region is the
         // wo slot of `dense_ws` (pre-zeroed once, kernel self-resets)
         let wo_kk = i32::from(wo.rate.ka) * 2 + i32::from(wo.rate.halfk);
-        if std::env::var_os("INKWELL_NO_DENSE_FUSE").is_none()
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().projection_policy.dense_fuse)
             && ((3..=8).contains(&wo_kk) || wo_kk == 10)
         {
             let (tk, tn) = exl3::proj_shape(wo.k, wo.n)?;
@@ -2818,8 +2827,8 @@ impl InklingEngine {
             )?;
         }
         if self.loopcd.is_none() && FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
-            && std::env::var_os("INKWELL_NO_GRAPHS").is_none()
-            && std::env::var_os("INKWELL_NO_VISIT_GRAPH").is_none()
+            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
+            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
         {
             // whole-token capture in progress: the visit body inlines into
             // the token graph (`capturing_visit` stays set for the whole
@@ -2911,7 +2920,7 @@ impl InklingEngine {
                 self.ws.g_v_inp(layer_ix).0,
             ]
         };
-        let shared_swa = shared_swa_input(is_swa, msgs, weights);
+        let shared_swa = shared_swa_input((is_swa && !msgs).then_some(weights));
         let mbase = if self.token_mode { kv_slot * 42 } else { 0 };
         let tp = Instant::now();
         if let Some(slot) = push_slot {
@@ -2978,7 +2987,7 @@ impl InklingEngine {
         acc(&T_CTRL, tp);
         let tp = Instant::now();
         // 3. input norms (device)
-        let legacy_norm = std::env::var_os("INKWELL_NO_RMS_MUL3").is_some();
+        let legacy_norm = !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().rms_mul3);
         if shared_swa && !legacy_norm {
             let row = &self.sc.in0;
             ink::rmsnorm_mul1(row, &erng(&self.ws.glue_dev, aw_off, 2304), row, 2304, &self.stream)?;
@@ -3019,7 +3028,7 @@ impl InklingEngine {
             // cannot take the legacy row-offset view: its base pointer is a
             // launch parameter and the offset changes per token.
             let use_dnk = self.capturing_visit
-                || std::env::var_os("INKWELL_SWA_DNK").is_some();
+                || inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.swa_dnk);
             let kv_off = if use_dnk {
                 0
             } else {
@@ -3176,7 +3185,7 @@ impl InklingEngine {
         // gate+up: 16 rows (gates 0..7, ups 8..15) in one launch per stage
         // the stream-decode core beats the ring pipeline on these
         // batched narrow shapes; `INKWELL_FUSED_RING=1` opts back out
-        let use_sgemv = std::env::var_os("INKWELL_FUSED_RING").is_none();
+        let use_sgemv = !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().expert_policy.fused_ring);
         // the router segment wrote this visit's 8 expert ids to
         // route_out[8..16] on device; the patched-cubin gemv indexes its
         // descriptor tables by them
@@ -3198,7 +3207,7 @@ impl InklingEngine {
         // the fallback (with nky=1: the cubin covers the full k range in
         // one pass, single plane).
         let ch2_gu = CH2_MOE.load(std::sync::atomic::Ordering::Relaxed)
-            && std::env::var_os("INKWELL_CH2_NOGU").is_none()
+            && !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().ch2_policy.ch2_nogu)
             && unsafe {
                 inkwell_inkling_moe_gemv_ch2_gu(mdescs, ids_dev, xh, t, stream.raw()) == 1
             };
@@ -3255,7 +3264,7 @@ impl InklingEngine {
             }
         }
         let ch2_dn = CH2_MOE.load(std::sync::atomic::Ordering::Relaxed)
-            && std::env::var_os("INKWELL_CH2_NODN").is_none()
+            && !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().ch2_policy.ch2_nodn)
             && unsafe {
                 inkwell_inkling_moe_gemv_ch2_dn(mdescs, ids_dev, xh, t, stream.raw())
                     == 1
@@ -3625,7 +3634,7 @@ impl InklingEngine {
             // weights zero-copy from the pinned host blob, so the fills no
             // longer gate the launches. `INKWELL_FUSED_HOST=0` opts back out.
             let host_fallback =
-                !std::env::var("INKWELL_FUSED_HOST").is_ok_and(|v| v == "0");
+                !inkwell_core::runtime_config::startup_var("INKWELL_FUSED_HOST").is_ok_and(|v| v == "0");
             if host_fallback {
                 G_FUSED_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 stream.wait_event(&pool.ev_gu)?;
@@ -3823,11 +3832,11 @@ impl InklingEngine {
         // (`Head::Yes`) keeps the legacy loop: its sampler path is not on
         // the decode fast path.
         if self.loopcd.is_none() && self.token_graph_ok() && head != Head::Yes {
-            self.feed_token(head == Head::Greedy)?;
+            self.feed_token(head)?;
             return Ok(None);
         }
 
-        self.visit_loop(head != Head::No)?;
+        self.visit_loop(head)?;
 
         let logits = match head {
             Head::Yes => Some(self.head()?),
@@ -3859,7 +3868,7 @@ impl InklingEngine {
     ///
     /// # Errors
     /// CUDA failures or a corrupted scratch layout.
-    fn visit_loop(&mut self, with_head: bool) -> Result<()> {
+    fn visit_loop(&mut self, head: Head) -> Result<()> {
         let mut loop_entered = false;
         for (v, (layer, pass)) in self.visits.clone().into_iter().enumerate() {
             if pass >= 1 && layer == self.cfg.loop_start {
@@ -3914,7 +3923,7 @@ impl InklingEngine {
             };
             self.visit(layer, v, v, msgs)?;
             if pass > 0 && layer + 1 == self.cfg.loop_end {
-                self.loopcd_boundary(pass, with_head)?;
+                self.loopcd_boundary(pass, head)?;
             }
         }
         Ok(())
@@ -3930,7 +3939,8 @@ impl InklingEngine {
     ///
     /// # Errors
     /// CUDA failures or a corrupted scratch layout.
-    fn feed_token(&mut self, greedy: bool) -> Result<()> {
+    fn feed_token(&mut self, head: Head) -> Result<()> {
+        let greedy = head == Head::Greedy;
         let graph_slot = usize::from(greedy);
         self.stage_visit_scalars();
         let exec = if let Some(exec) = self.token_exec[graph_slot] {
@@ -3940,7 +3950,7 @@ impl InklingEngine {
             self.token_mode = true;
             self.capturing_visit = true;
             let built = self
-                .visit_loop(false)
+                .visit_loop(Head::No)
                 .and_then(|()| if greedy { self.capture_head_tail() } else { Ok(()) });
             self.token_mode = false;
             self.capturing_visit = false;
@@ -4063,9 +4073,9 @@ impl InklingEngine {
     fn token_graph_ok(&self) -> bool {
         fused_dev_pager()
             && self.pool.n_slots <= 2048
-            && std::env::var_os("INKWELL_NO_GRAPHS").is_none()
-            && std::env::var_os("INKWELL_NO_VISIT_GRAPH").is_none()
-            && std::env::var_os("INKWELL_NO_TOKEN_GRAPH").is_none()
+            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
+            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
+            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.token_graph)
     }
 
     /// Output head: output mix, final norm, unembed gemv, softcap, D2H.
@@ -4107,7 +4117,7 @@ impl InklingEngine {
     fn head_unembed(&mut self) -> Result<()> {
         let ue = &self.ws.unembed;
         let kk = i32::from(ue.rate.ka) * 2 + i32::from(ue.rate.halfk);
-        if std::env::var_os("INKWELL_NO_HEAD_SF2").is_none()
+        if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().projection_policy.head_sf2)
             && ((3..=8).contains(&kk) || kk == 10)
         {
             exl3::had_in(&self.sc.cur_h, &ue.suh, &self.sc.xh, ue.k, &self.stream)?;
@@ -4180,13 +4190,13 @@ impl InklingEngine {
         Ok(f32::to_bits(arg[0]))
     }
 
-    fn loopcd_boundary(&mut self, pass: u32, with_head: bool) -> Result<()> {
+    fn loopcd_boundary(&mut self, pass: u32, head: Head) -> Result<()> {
         let Some(s) = &self.loopcd else { return Ok(()); };
         let hidden = s.cfg.mode == crate::loopcd::Mode::Hidden;
         if pass == s.cfg.reference + 1 {
             if hidden {
                 self.d2d(&erng(&s.snapshot, 0, 2304), &self.sc.cur, 2304)?;
-            } else if with_head {
+            } else if head != Head::No {
                 for (i, &slot) in self.block_slots.iter().enumerate() {
                     self.d2d(&erng(&s.snapshot, i * 2304, 2304),
                         &erng(&self.sc.bank, slot * 2304, 2304), 2304)?;
@@ -4386,7 +4396,7 @@ impl InklingEngine {
         crate::RuntimeSummary {
             mtp_drafts: 0, graphs_enabled: self.token_graph_ok(), kv_mode: "swa_ring",
             experts_resident: self.pool.host.iter().zip(&self.pool.geom)
-                .filter(|(host, _)| host.len() != 0).map(|(_, geom)| geom.len()).sum(),
+                .filter(|(host, _)| !host.is_empty()).map(|(_, geom)| geom.len()).sum(),
             experts_total: self.pool.geom.iter().map(|geom| geom.len()).sum(),
             host_ram_mode: "pinned".into(),
         }

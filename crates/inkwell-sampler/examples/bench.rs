@@ -49,6 +49,7 @@ fn run_floor(logits: &[f32]) {
     );
 }
 
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn main() {
     let n = std::env::var("BENCH_VOCAB")
         .ok()

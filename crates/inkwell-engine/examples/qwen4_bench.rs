@@ -79,12 +79,13 @@ fn prefill_bench(engine: &mut inkwell_engine::qwen4::Engine, n: usize) -> Result
     clippy::too_many_lines,
     reason = "one bench main: arg parsing, prefill, decode, and the io report"
 )]
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn run() -> Result<()> {
     eprintln!("note: engine micro-harness; official speed benchmarks MUST use scripts/official-bench.sh (shipping inkwell bench).");
     let greedy = flag("--greedy");
     if greedy { eprintln!("[GREEDY PARITY MODE — NOT AN OFFICIAL SPEED BENCHMARK]"); }
     let dir = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();
-    let sampler = bench_sampler(&dir, greedy);
+    let sampler = bench_sampler(&dir, greedy.then_some(inkwell_core::official_sampling::ParityGreedy));
     let mut rng = inkwell_sampler::Rng::new(arg("--seed").and_then(|s| s.parse().ok()).unwrap_or(42));
     let mut scratch = inkwell_sampler::SamplerScratch::new(sampler.top_k);
 
@@ -234,7 +235,7 @@ fn io_report() {
     );
 }
 
-fn bench_sampler(dir: &std::path::Path, greedy: bool) -> inkwell_sampler::Sampler {
+fn bench_sampler(dir: &std::path::Path, parity: Option<inkwell_core::official_sampling::ParityGreedy>) -> inkwell_sampler::Sampler {
     let cfg: serde_json::Value = std::fs::read(dir.join("generation_config.json")).ok()
         .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let value = |name: &str, fallback: f32| {
@@ -243,7 +244,7 @@ fn bench_sampler(dir: &std::path::Path, greedy: bool) -> inkwell_sampler::Sample
         if v.is_finite() { v } else { fallback }
     };
     inkwell_sampler::Sampler {
-        temperature: if greedy { 0.0 } else { let t = value("temperature", 0.7); if t > 0.0 { t } else { 0.7 } },
+        temperature: if parity.is_some() { 0.0 } else { let t = value("temperature", 0.7); if t > 0.0 { t } else { 0.7 } },
         top_k: cfg["top_k"].as_u64().and_then(|k| usize::try_from(k).ok()).unwrap_or(40),
         top_p: value("top_p", 0.95), min_p: value("min_p", 0.05),
     }

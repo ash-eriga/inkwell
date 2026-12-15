@@ -1165,7 +1165,7 @@ pub fn mix_ptrs(
     // takes the pointer table by value (10 entries), so the table is padded
     // to the full struct size before the launch.
     unsafe {
-        if embd == 2304 && std::env::var_os("INKWELL_NO_AUX_MIX").is_none() {
+        if embd == 2304 && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().aux_policy.aux_mix) {
             let mut tbl = [std::ptr::null::<f32>(); MIX_MAX_ROWS + 1];
             for (i, &p) in rowptr.iter().enumerate() {
                 tbl[i] = p;
@@ -1247,8 +1247,8 @@ pub fn mix_ptrs_dev(
     // The nvcc module kernel (h2304 shape) is tried first.
     unsafe {
         if embd == 2304
-            && std::env::var_os("INKWELL_NO_AUX_MIX").is_none()
-            && std::env::var_os("INKWELL_NO_AUX_MIXDEV").is_none()
+            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().aux_policy.aux_mix)
+            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().aux_policy.aux_mixdev)
             && inkwell_mix_dev_launch(
                 rows_dev.as_const_ptr().cast(),
                 nrows_dev.as_const_ptr().cast(),
@@ -1688,7 +1688,7 @@ fn rmsnorm_mul_rows<const ROWS: usize>(
     // kernel (the old host-pump NaN corruption it used to expose is gone
     // with the device pager's stream-ordered tables).
     unsafe {
-        let module_used = std::env::var_os("INKWELL_NO_AUX_RMS3").is_none()
+        let module_used = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().aux_policy.aux_rms3)
             && inkwell_rmsnorm_mul3_launch(
             xp.as_ptr(),
             wp.as_ptr(),

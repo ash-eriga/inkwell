@@ -16,6 +16,7 @@ use inkwell_engine::inkling::InklingEngine;
     clippy::cast_possible_truncation,
     reason = "bench arithmetic; magnitudes exact in f32/f64 at these sizes"
 )]
+#[expect(clippy::too_many_lines, reason = "Keep benchmark warm and cold timing in the same entry point")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("note: engine micro-harness; official speed benchmarks MUST use scripts/official-bench.sh (shipping inkwell bench).");
     let mut greedy = false;
@@ -42,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .unwrap_or_else(|| "The capital of France is".to_owned());
 
-    let sampler = bench_sampler(&dir, greedy);
+    let sampler = bench_sampler(&dir, greedy.then_some(inkwell_core::official_sampling::ParityGreedy));
     let t_load = Instant::now();
     let mut eng = InklingEngine::load(&dir, max_ctx)?;
     let load_s = t_load.elapsed().as_secs_f64();
@@ -135,7 +136,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn bench_sampler(dir: &std::path::Path, greedy: bool) -> inkwell_sampler::Sampler {
+fn bench_sampler(dir: &std::path::Path, parity: Option<inkwell_core::official_sampling::ParityGreedy>) -> inkwell_sampler::Sampler {
     let cfg: serde_json::Value = std::fs::read(dir.join("generation_config.json")).ok()
         .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let value = |name: &str, fallback: f32| {
@@ -144,7 +145,7 @@ fn bench_sampler(dir: &std::path::Path, greedy: bool) -> inkwell_sampler::Sample
         if v.is_finite() { v } else { fallback }
     };
     inkwell_sampler::Sampler {
-        temperature: if greedy { 0.0 } else { let t = value("temperature", 0.7); if t > 0.0 { t } else { 0.7 } },
+        temperature: if parity.is_some() { 0.0 } else { let t = value("temperature", 0.7); if t > 0.0 { t } else { 0.7 } },
         top_k: cfg["top_k"].as_u64().and_then(|k| usize::try_from(k).ok()).unwrap_or(40),
         top_p: value("top_p", 0.95), min_p: value("min_p", 0.05),
     }

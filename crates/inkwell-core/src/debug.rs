@@ -36,6 +36,7 @@ impl DebugFlags {
     /// Read the flags from `INKWELL_DEBUG_*` environment variables, once per
     /// process. Absent variables mean off.
     #[must_use]
+    #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
     pub fn from_env() -> Self {
         let f = |k: &str| std::env::var_os(k).is_some();
         DebugFlags {

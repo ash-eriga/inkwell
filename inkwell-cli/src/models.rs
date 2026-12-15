@@ -163,11 +163,13 @@ fn sha256_hex(data: &[u8]) -> String {
 /// Directory searched for local checkpoints: `INKWELL_MODELS_DIR`, else
 /// `~/models`.
 #[must_use]
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 pub fn models_dir() -> PathBuf {
     std::env::var_os("INKWELL_MODELS_DIR").map_or_else(|| home_dir().join("models"), PathBuf::from)
 }
 
 /// The user's home directory, or `.` when `$HOME` is unset.
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }

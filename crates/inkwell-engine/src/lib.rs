@@ -10,6 +10,7 @@
 pub mod inkling;
 pub mod qwen4;
 mod loopcd;
+mod smart_mem;
 
 use std::path::Path;
 
@@ -76,7 +77,7 @@ impl Engine {
     /// [`Error::Format`] for a missing/malformed vocab, or any loader/CUDA
     /// failure below.
     pub fn new(config: &ModelConfig) -> Result<Self> {
-        let dir = std::env::var_os("INKWELL_MODEL").ok_or_else(|| {
+        let dir = inkwell_core::runtime_config::startup_var_os("INKWELL_MODEL").ok_or_else(|| {
             Error::Invalid("INKWELL_MODEL must name the checkpoint directory".to_owned())
         })?;
         Self::open(config, Path::new(&dir), 4096)
@@ -97,7 +98,7 @@ impl Engine {
                 Ok(Self::Inkling(inkling::InklingEngine::load(dir, max_ctx)?))
             }
             ModelConfig::Qwen4(c) => {
-                loopcd::Config::from_env(false, 0)?;
+                loopcd::Config::from_env(0)?;
                 c.validate()?;
                 let engine = qwen4::Engine::open(config, dir.as_os_str())?;
                 let tok_path = dir.join("tokenizer.json");
@@ -331,10 +332,12 @@ pub struct RuntimeSummary {
 }
 impl RuntimeSummary {
     /// Whether the complete expert set is resident.
+    #[must_use]
     pub fn all_experts_in_ram(&self) -> bool { self.experts_resident >= self.experts_total }
 }
 impl Engine {
     /// Inspect the loaded engine, without inferring residency from environment settings.
+    #[must_use]
     pub fn runtime_summary(&self) -> RuntimeSummary {
         match self {
             Self::Qwen4(q) => q.engine.runtime_summary(),

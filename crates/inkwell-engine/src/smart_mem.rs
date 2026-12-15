@@ -1,7 +1,39 @@
 use std::{collections::HashMap, time::{Duration, Instant}};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sample { Immediate, Throttled }
+
 const MIB: usize = 1 << 20;
 type Key = (u32, u32);
+
+pub(crate) fn expert_pin_budget(available: usize, resources: &inkwell_core::runtime_config::ResourceConfig) -> usize {
+    use inkwell_core::runtime_config::HostRam;
+    let spare = available.saturating_sub(resources.host_ram_reserve_mib.saturating_mul(MIB));
+    match resources.host_ram_mb {
+        HostRam::Auto | HostRam::All => spare,
+        HostRam::Off => 0,
+        HostRam::Megabytes(mib) => spare.min(mib.saturating_mul(MIB)),
+    }
+}
+
+pub(crate) fn available_bytes() -> usize {
+    PressureSample::read().available
+}
+
+#[test]
+fn expert_pin_budget_leaves_the_configured_reserve() {
+    use inkwell_core::runtime_config::{HostRam, ResourceConfig};
+    let mut resources: ResourceConfig = *inkwell_core::runtime_config::RuntimeConfig::from_pairs([("INKWELL_Q4_HOST_RAM_RESERVE_MB", "3072")])
+        .expect("valid desktop settings").resources();
+    assert_eq!(expert_pin_budget(4096 * MIB, &resources), 1024 * MIB);
+    assert_eq!(expert_pin_budget(3072 * MIB, &resources), 0);
+    resources.host_ram_reserve_mib = 1024;
+    assert!(expert_pin_budget(14336 * MIB, &resources) >= 6452 * MIB);
+    resources.host_ram_mb = HostRam::Megabytes(512);
+    assert_eq!(expert_pin_budget(14336 * MIB, &resources), 512 * MIB);
+    resources.host_ram_mb = HostRam::Off;
+    assert_eq!(expert_pin_budget(14336 * MIB, &resources), 0);
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MemoryTier { RamActive, RamConstrained, SsdOffload }
@@ -79,7 +111,7 @@ impl SmartRamSlab {
 }
 
 #[derive(Debug)]
-pub(super) struct SmartMemory {
+pub(crate) struct SmartMemory {
     slab: SmartRamSlab,
     keys: HashMap<Key, usize>,
     slots: Vec<Option<(Key, bool)>>,
@@ -93,8 +125,8 @@ pub(super) struct SmartMemory {
 }
 
 impl SmartMemory {
-    pub(super) fn new(value: &str, total: usize, bytes: usize) -> Option<Self> {
-        let reserve = std::env::var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok()
+    pub(crate) fn new(value: &str, total: usize, bytes: usize) -> Option<Self> {
+        let reserve = inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok()
             .and_then(|s| s.parse::<usize>().ok()).unwrap_or(3072).saturating_mul(MIB);
         let max = match value {
             "auto" | "smart" | "all" => total,
@@ -105,13 +137,13 @@ impl SmartMemory {
         let mut cache = Self { slab: SmartRamSlab::new(max, bytes)?, keys: HashMap::new(),
             slots: vec![None; max], free: (0..max).rev().collect(), hand: 0, reserve,
             target: 0, tier: None, last: Instant::now(), last_warning: None };
-        cache.sample(true);
+        cache.sample(Sample::Immediate);
         Some(cache)
     }
 
-    pub(super) fn sample(&mut self, force: bool) {
+    pub(crate) fn sample(&mut self, sample: Sample) {
         let now = Instant::now();
-        if !force && now.duration_since(self.last) < Duration::from_millis(500) { return; }
+        if sample == Sample::Throttled && now.duration_since(self.last) < Duration::from_millis(500) { return; }
         self.last = now;
         self.update(&PressureSample::read());
     }
@@ -161,11 +193,11 @@ impl SmartMemory {
                 _ => {}
             }
             self.tier = Some(tier);
-            super::profile::count("smart_tier", match tier { MemoryTier::RamActive => 1, MemoryTier::RamConstrained => 2, MemoryTier::SsdOffload => 3 });
+            crate::qwen4::profile::count("smart_tier", match tier { MemoryTier::RamActive => 1, MemoryTier::RamConstrained => 2, MemoryTier::SsdOffload => 3 });
         }
         self.target = target;
         for _ in 0..resident.saturating_sub(target) { self.evict(); }
-        super::profile::count("smart_ram_slots", self.keys.len() as u64);
+        crate::qwen4::profile::count("smart_ram_slots", self.keys.len() as u64);
     }
 
     fn evict(&mut self) {
@@ -179,33 +211,37 @@ impl SmartMemory {
             self.slots[i] = None;
             self.slab.release(i);
             self.free.push(i);
-            super::profile::count("smart_ram_evictions", 1);
+            crate::qwen4::profile::count("smart_ram_evictions", 1);
             break;
         }
     }
 
-    pub(super) fn copy_hit(&mut self, key: Key, dst: &mut [u8]) -> bool {
+    pub(crate) fn copy_hit(&mut self, key: Key, dst: &mut [u8]) -> bool {
         let Some(&i) = self.keys.get(&key) else { return false; };
         self.slab.copy(i, dst);
         self.slots[i].as_mut().expect("resident slot").1 = true;
         true
     }
 
-    pub(super) fn admit(&mut self, key: Key, src: &[u8]) {
+    pub(crate) fn admit(&mut self, key: Key, src: &[u8]) {
         if self.tier != Some(MemoryTier::RamActive) || self.target == 0 || self.keys.contains_key(&key) { return; }
         if self.keys.len() >= self.target { self.evict(); }
         let i = self.free.pop().expect("free slot");
         self.slab.write(i, src);
         self.slots[i] = Some((key, false));
         self.keys.insert(key, i);
-        super::profile::count("smart_ram_promotions", 1);
+        crate::qwen4::profile::count("smart_ram_promotions", 1);
     }
 
-    pub(super) fn can_preload(&self) -> bool {
+    pub(crate) fn can_preload(&self) -> bool {
         self.tier == Some(MemoryTier::RamActive) && self.keys.len() < self.target
     }
 }
 
+
+impl SmartMemory {
+    pub(crate) fn resident(&self) -> usize { self.keys.len() }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -274,7 +310,7 @@ mod tests {
         };
         cache.update(&sample(800, 0.0));
         assert_eq!(cache.tier, Some(MemoryTier::RamActive));
-        for id in 0..3 { cache.admit((0, id), &[id as u8; 4096]); }
+        for id in 0..3 { cache.admit((0, id), &[u8::try_from(id).expect("fixture ID fits"); 4096]); }
         assert!(cache.copy_hit((0, 0), &mut [0; 4096]));
         cache.evict();
         assert!(cache.keys.contains_key(&(0, 0)));
@@ -341,8 +377,4 @@ mod tests {
         slab.copy(0, &mut out);
         assert_eq!(out, [231; 4096]);
     }
-}
-
-impl SmartMemory {
-    pub(super) fn resident(&self) -> usize { self.keys.len() }
 }

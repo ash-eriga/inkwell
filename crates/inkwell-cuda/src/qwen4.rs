@@ -1429,7 +1429,7 @@ pub fn attn_online_fp16_rows(
     // SAFETY: extents and vector-load alignment were validated above. The
     // kernel clamps list lengths and checks each sparse cell before loading.
     let pingpong = *PINGPONG.get_or_init(|| {
-        std::env::var("INKWELL_Q4_ATTN_ONLINE_PP").as_deref() == Ok("1")
+        inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_ONLINE_PP").as_deref() == Ok("1")
     });
     unsafe {
         inkwell_qwen4_attn_online_fp16_rows(

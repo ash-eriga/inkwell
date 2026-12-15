@@ -105,6 +105,7 @@ impl Default for UserConfig {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 pub(crate) fn path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map_or_else(
         || std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from).join(".config"),
@@ -154,6 +155,7 @@ impl UserConfig {
         result
     }
 
+    #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
     pub(crate) fn apply_env_defaults(&self) {
         let r = &self.resources;
         let set = |key, value: String| {
@@ -214,6 +216,7 @@ fn my_models_legacy_and_stale_paths() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn explicit_environment_wins() {
     const CHILD: &str = "INKWELL_TEST_ENV_PRECEDENCE_CHILD";
     if std::env::var_os(CHILD).is_some() {

@@ -47,6 +47,7 @@ const HC: usize = q::HC_MULT;
 
 /// The DESIGN §6 gate, with the measured margin printed when `QWEN4_MARGINS`
 /// is set so the report can quote the worst cosine and SQNR rather than a pass.
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn parity_gate(reference: &[f32], test: &[f32], what: &str) {
     if std::env::var_os("QWEN4_MARGINS").is_some() {
         let (cos, sqnr) = cosine_sqnr(reference, test);

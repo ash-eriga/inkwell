@@ -4,6 +4,7 @@ use std::io::{self, IsTerminal, Write};
 pub(crate) enum Theme { Plain, Ansi, Truecolor }
 
 impl Theme {
+    #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
     pub(crate) fn detect() -> Self {
         if !io::stdout().is_terminal() || std::env::var_os("NO_COLOR").is_some() {
             Self::Plain
