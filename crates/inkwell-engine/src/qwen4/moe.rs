@@ -26,7 +26,7 @@ pub use host::{ExpertSources};
 pub(super) use host::{mem_available};
 mod dispatch;
 pub use dispatch::{Route, route_ids, experts_forward};
-use dispatch::NP_MAX;
+pub(super) const NP_MAX: usize = 4;
 mod fused;
 use fused::run_fused;
 mod panel;

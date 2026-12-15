@@ -100,6 +100,7 @@ pub struct Engine {
     /// spin-read token readbacks that never drain the compute stream
     /// mid-chain. Reset once per verify group, after its verdict sync.
     pub chain_ring: PinnedRing,
+    logit_scratch: Vec<f32>,
     /// device state slices
     pub plan: Plan,
     /// routed-expert pager (trunk)

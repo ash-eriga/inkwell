@@ -4,10 +4,7 @@ use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, Route, PinnedRing, 
     clippy::too_many_arguments,
     reason = "the engine context (weights, pager, bank, sources) is one coherent bundle"
 )]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one coherent staging + launch sequence; splitting it scatters the invariants"
-)]
+#[allow(clippy::too_many_lines, reason = "staging and launch share stream lifetime invariants")]
 #[allow(clippy::similar_names, reason = "islot/ipairs/inp are one descriptor triple")]
 #[expect(
     clippy::many_single_char_names,
@@ -66,7 +63,7 @@ pub(super) fn run_fused(
             counts[id as usize] += 1;
         }
     }
-    let mut items: Vec<(u32, u32, Vec<i32>)> = Vec::new();
+    let mut items: Vec<Item> = Vec::with_capacity(ids_u32.len());
     for (i, e) in ids_u32.iter().enumerate() {
         let r = i / n_use;
         let s = i % n_use;
@@ -92,122 +89,32 @@ pub(super) fn run_fused(
             }
             continue;
         }
-        match items.iter_mut().find(|(ie, _, ps)| *ie == *e && ps.len() < NP_MAX) {
-            Some((_, _, ps)) => ps.push(pair),
-            None => items.push((*e, slots[i], vec![pair])),
+        if let Some(item) = items.iter_mut().find(|item| item.expert == *e && item.len < NP_MAX) {
+            item.pairs[item.len] = pair;
+            item.len += 1;
+        } else {
+            let mut pairs = [-1; NP_MAX];
+            pairs[0] = pair;
+            items.push(Item { expert: *e, slot: slots[i], pairs, len: 1 });
         }
-    }
-    // group items by row count; every launch's NP matches exactly
-    let mut groups: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    for (idx, (_, _, pairs)) in items.iter().enumerate() {
-        groups[pairs.len() - 1].push(idx);
     }
     // stage the misses on the h2d stream (parallel host copies)
     stage_fills(
         w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp,
     )?;
-    // item descriptors: per group, compacted [slot | pairs | np] arrays at
-    // group bases inside the descriptor planes; one pinned upload, three
-    // async copies, covered by the fill sync below.
-    let n_items: usize = items.len();
-    let islot = scratch.all("moe_islot");
-    let ipairs = scratch.all("moe_ipairs");
-    let inp = scratch.all("moe_inp");
-    let mut group_spans: Vec<(usize, usize)> = Vec::new();
-    // one pinned upload, laid out per group as [slot | pairs | np | seg];
-    // the plane destinations follow the same order.
-    let mut blob: Vec<u8> = Vec::new();
-    let mut items_so_far = 0usize;
-    for (npg, group) in groups.iter().enumerate() {
-        let np = npg + 1;
-        if group.is_empty() {
-            continue;
-        }
-        group_spans.push((group.len(), np));
-        let seg_base = items_so_far;
-        items_so_far += group.len();
-        for &idx in group {
-            #[expect(clippy::cast_possible_wrap, reason = "slots fit i32")]
-            blob.extend_from_slice(&(items[idx].1 as i32).to_le_bytes());
-        }
-        // pairs: 4 slots per item (the kernel indexes item*4), -1 pad
-        for &idx in group {
-            for p in &items[idx].2 {
-                blob.extend_from_slice(&p.to_le_bytes());
-            }
-            for _ in items[idx].2.len()..4 {
-                blob.extend_from_slice(&(-1i32).to_le_bytes());
-            }
-        }
-        for _ in group {
-            #[expect(clippy::cast_possible_truncation, reason = "np <= 4")]
-            #[expect(clippy::cast_possible_wrap, reason = "np <= 4")]
-            blob.extend_from_slice(&(np as i32).to_le_bytes());
-        }
-        // the launch's [segment base, count] pair (the kernel maps its
-        // block index through it)
-        #[expect(clippy::cast_possible_truncation, reason = "item count <= 32")]
-        #[expect(clippy::cast_possible_wrap, reason = "item count <= 32")]
-        blob.extend_from_slice(&(seg_base as i32).to_le_bytes());
-        #[expect(clippy::cast_possible_truncation, reason = "group size <= 32")]
-        #[expect(clippy::cast_possible_wrap, reason = "group size <= 32")]
-        blob.extend_from_slice(&(group.len() as i32).to_le_bytes());
-    }
-    // upload the blob through the pinned ring, then the four plane copies
-    let seg = scratch.all("moe_seg");
-    if !blob.is_empty() {
-        let mut block = ring.alloc(blob.len())?;
-        block.as_mut_slice()[..blob.len()].copy_from_slice(&blob);
-        let mut at = 0usize;
-        let mut islot_at = 0usize;
-        let mut pairs_at = 0usize;
-        let mut inp_at = 0usize;
-        for (n_g, np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
-            let n_i32 = n_g * 4;
-            let pairs_i32 = n_g * 4 * 4; // 4 pair slots per item
-            // SAFETY: the descriptor planes are live device buffers sized
-            // rows*n_use (x4 for pairs); the pinned block outlives the
-            // copies until the sync below.
-            unsafe {
-                sys::memcpy_async(
-                    islot.range(islot_at, n_i32).as_ptr().cast(),
-                    block.ptr().add(at).cast(),
-                    n_i32,
-                    sys::MEMCPY_H2D,
-                    h2d.raw(),
-                )?;
-                at += n_i32;
-                sys::memcpy_async(
-                    ipairs.range(pairs_at, pairs_i32).as_ptr().cast(),
-                    block.ptr().add(at).cast(),
-                    pairs_i32,
-                    sys::MEMCPY_H2D,
-                    h2d.raw(),
-                )?;
-                at += pairs_i32;
-                sys::memcpy_async(
-                    inp.range(inp_at, n_i32).as_ptr().cast(),
-                    block.ptr().add(at).cast(),
-                    n_i32,
-                    sys::MEMCPY_H2D,
-                    h2d.raw(),
-                )?;
-                at += n_i32;
-                // the seg pair lands at its class slot: the kernels index
-                // `seg` by their template np
-                sys::memcpy_async(
-                    seg.range((np - 1) * 8, 8).as_ptr().cast(),
-                    block.ptr().add(at).cast(),
-                    8,
-                    sys::MEMCPY_H2D,
-                    h2d.raw(),
-                )?;
-                at += 8;
-            }
-            islot_at += n_i32;
-            pairs_at += pairs_i32;
-            inp_at += n_i32;
-        }
+    let n_items = items.len();
+    let descriptors = scratch.all("moe_host_desc");
+    let layout = Layout::new(n_items.max(1));
+    let islot = descriptors.range(0, layout.pairs);
+    let ipairs = descriptors.range(layout.pairs, layout.np - layout.pairs);
+    let inp = descriptors.range(layout.np, layout.seg - layout.np);
+    let seg = descriptors.range(layout.seg, NP_MAX * 8);
+    let mut counts = [0; NP_MAX];
+    if n_items != 0 {
+        let mut block = ring.alloc(layout.bytes())?;
+        counts = layout.encode(&items, block.as_mut_slice());
+        sys::memcpy_async(descriptors.as_ptr().cast(), block.ptr().cast(), layout.bytes(),
+            sys::MEMCPY_H2D, h2d.raw())?;
     }
     // The bank writes and the descriptor copies land on the h2d stream; the
     // event the compute stream waits on orders them before the fused
@@ -215,13 +122,12 @@ pub(super) fn run_fused(
     // the ring rewinds. The host does not wait for the copies: it proceeds
     // to enqueue the launches, and the copy tail overlaps the shared-expert
     // compute ahead of them on the compute stream.
-    if !fills.is_empty() || !blob.is_empty() {
+    if !fills.is_empty() || n_items != 0 {
         ev.record(h2d)?;
         compute.wait_event(ev)?;
     }
     profile::mark("moe_fill", compute)?;
 
-    let _ = n_items;
     let gu = scratch.all("moe_gu");
     let xh = scratch.all("moe_xh");
     let act = scratch.all("moe_act");
@@ -235,8 +141,7 @@ pub(super) fn run_fused(
     let mut launched = false;
     // the kernels index the descriptor planes absolutely (item = seg base +
     // block) and read their class's seg pair from the full plane
-    for (n_g, np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
-        let _ = np;
+    for (n_g, np) in counts.iter().copied().enumerate().filter_map(|(class, count)| (count != 0).then_some((count, class + 1))) {
         k::moe_gate_up(
             bank,
             slot_bytes,
@@ -262,7 +167,7 @@ pub(super) fn run_fused(
     if launched {
         exl3::swiglu_pair(&act, &gu, rows * n_use, g.n, compute)?;
     }
-    for (n_g, np) in group_spans.iter().map(|(n, np)| (*n, *np)) {
+    for (n_g, np) in counts.iter().copied().enumerate().filter_map(|(class, count)| (count != 0).then_some((count, class + 1))) {
         k::moe_down(
             bank,
             slot_bytes,
@@ -303,4 +208,63 @@ pub(super) fn run_fused(
         run_panel(bank, slot as usize, geom, x, dn, n_use, &pairs, scratch, ring, compute)?;
     }
     Ok(())
+}
+
+struct Item {
+    expert: u32,
+    slot: u32,
+    pairs: [i32; NP_MAX],
+    len: usize,
+}
+
+struct Layout { pairs: usize, np: usize, seg: usize }
+
+impl Layout {
+    fn new(items: usize) -> Self {
+        Self { pairs: items * 4, np: items * (1 + NP_MAX) * 4, seg: items * (2 + NP_MAX) * 4 }
+    }
+
+    fn bytes(&self) -> usize { self.seg + NP_MAX * 8 }
+
+    fn encode(&self, items: &[Item], dst: &mut [u8]) -> [usize; NP_MAX] {
+        let mut write = |at: usize, value: [u8; 4]| dst[at..at + 4].copy_from_slice(&value);
+        let mut counts = [0; NP_MAX];
+        let mut next = 0;
+        for (class, count) in counts.iter_mut().enumerate() {
+            let base = next;
+            let np = class + 1;
+            for item in items.iter().filter(|item| item.len == np) {
+                write(next * 4, item.slot.to_le_bytes());
+                for (j, &pair) in item.pairs.iter().enumerate() {
+                    write(self.pairs + (next * NP_MAX + j) * 4, pair.to_le_bytes());
+                }
+                write(self.np + next * 4, u32::try_from(np).expect("descriptor indices fit u32").to_le_bytes());
+                next += 1;
+            }
+            *count = next - base;
+            write(self.seg + class * 8, u32::try_from(base).expect("descriptor indices fit u32").to_le_bytes());
+            write(self.seg + class * 8 + 4, u32::try_from(*count).expect("descriptor indices fit u32").to_le_bytes());
+        }
+        counts
+    }
+}
+
+#[test]
+fn packed_descriptors_keep_group_order_and_pair_padding() {
+    let items = [
+        Item { expert: 2, slot: 9, pairs: [2, 5, 13, 19], len: 4 },
+        Item { expert: 7, slot: 12, pairs: [0, -1, -1, -1], len: 1 },
+        Item { expert: 2, slot: 9, pairs: [32, -1, -1, -1], len: 1 },
+        Item { expert: 6, slot: 5, pairs: [1, 8, -1, -1], len: 2 },
+    ];
+    let layout = Layout::new(items.len());
+    let mut dst = vec![0xff; layout.bytes()];
+    assert_eq!(layout.encode(&items, &mut dst), [2, 1, 0, 1]);
+    let words: Vec<_> = dst.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
+    assert_eq!(words, [
+        12, 9, 5, 9,
+        0, -1, -1, -1, 32, -1, -1, -1, 1, 8, -1, -1, 2, 5, 13, 19,
+        1, 1, 2, 4,
+        0, 2, 2, 1, 3, 0, 3, 1,
+    ]);
 }

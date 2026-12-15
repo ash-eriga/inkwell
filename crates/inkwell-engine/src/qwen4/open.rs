@@ -211,6 +211,7 @@ impl Engine {
             scratch,
             ring,
             chain_ring,
+            logit_scratch: Vec::new(),
             plan,
             pager,
             sources,

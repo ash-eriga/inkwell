@@ -165,7 +165,7 @@ fn run_tiled(
                 &tokens[i..i + b],
                 None,
                 None,
-                false,
+                super::step::HeadMode::Skip,
             )?;
         }
         warm_drafter(e, Some(&pf_scratch), &tokens[i..i + b], pos0 + i)?;
@@ -219,7 +219,7 @@ fn finish_head(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
             h2d: &e.gpu.streams.h2d,
             h2d_ev: &e.h2d_ev,
         };
-        super::step::head(&mut ctx, 1)?;
+        super::step::head(&mut ctx, 1, super::step::HeadMode::Argmax)?;
     }
     e.sess.tokens.extend_from_slice(tokens);
     let last_res = e.read_res(0)?;

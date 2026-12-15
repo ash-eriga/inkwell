@@ -140,6 +140,7 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("moe_islot", rows * k::N_EXPERT_USE, 4),
         ("moe_ipairs", rows * k::N_EXPERT_USE * 4, 4),
         ("moe_inp", rows * k::N_EXPERT_USE, 4),
+        ("moe_host_desc", rows * k::N_EXPERT_USE * (2 + super::moe::NP_MAX) + 2 * super::moe::NP_MAX, 4),
         // device-pager route outputs: per-item expert id, fill flag
         ("moe_iexp", rows * k::N_EXPERT_USE, 4),
         ("moe_imiss", rows * k::N_EXPERT_USE, 4),

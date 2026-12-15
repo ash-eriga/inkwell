@@ -193,11 +193,3 @@ pub(super) fn fused_supported(geom: &ExpertGeom) -> bool {
         && mult256(d.k)
         && mult128(d.n)
 }
-
-/// The fused routed-expert path: dedupe the batch's draws into items
-/// (unique experts, all their rows), group the items by row count, stage
-/// the misses and the item descriptors on the h2d stream, then run the
-/// whole routed half in three launches per row-count group (gate/up,
-/// swiglu, down).
-/// The kernels' max rows per item (NP template arms 1..=4).
-pub(super) const NP_MAX: usize = 4;

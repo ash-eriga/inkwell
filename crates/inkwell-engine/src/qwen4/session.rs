@@ -118,6 +118,15 @@ impl Engine {
 
     /// D2H `bytes` from a device plane through the ring (one sync).
     pub(super) fn copy_to_host(&mut self, plane: &DeviceSlice, bytes: usize) -> Result<Vec<f32>> {
+        self.with_host_logits(plane, bytes, |data, _| {
+            data.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+        })
+    }
+
+    pub(super) fn with_host_logits<T>(
+        &mut self, plane: &DeviceSlice, bytes: usize,
+        consume: impl FnOnce(&[u8], &mut Vec<f32>) -> T,
+    ) -> Result<T> {
         let block = self.ring.alloc(bytes)?;
         // `plane` is a live device buffer of at least `bytes`; the sync below
         // bounds the copy before the bytes are read.
@@ -129,12 +138,7 @@ impl Engine {
             self.gpu.streams.compute.raw(),
         )?;
         self.gpu.streams.compute.synchronize()?;
-        let v = block.as_slice()[..bytes]
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
+        let v = consume(&block.as_slice()[..bytes], &mut self.logit_scratch);
         self.ring.reset();
         Ok(v)
     }
@@ -153,20 +157,16 @@ impl Engine {
         with_head: bool,
     ) -> Result<()> {
         let mut marks = state::RowMarks::new(tokens.len());
-        self.pass_marked(tokens, pos0, &mut marks, with_head)
+        self.pass_marked(tokens, pos0, &mut marks, if with_head { step::HeadMode::Argmax } else { step::HeadMode::Skip })
     }
 
     /// The pass with explicit row marks (the verify group collects them).
-    #[expect(
-        clippy::fn_params_excessive_bools,
-        reason = "`with_head` is the decode/verify split, one call site each"
-    )]
     pub(crate) fn pass_marked(
         &mut self,
         tokens: &[u32],
         pos0: usize,
         marks: &mut state::RowMarks,
-        with_head: bool,
+        head_mode: step::HeadMode,
     ) -> Result<()> {
         let rows = tokens.len();
         self.place_embeddings(tokens)?;
@@ -191,7 +191,7 @@ impl Engine {
             tokens,
             Some(&snaps),
             Some(marks),
-            with_head,
+            head_mode,
         )
     }
 
@@ -221,7 +221,7 @@ impl Engine {
             tokens,
             Some(&snaps),
             None,
-            false,
+            step::HeadMode::Skip,
         )
     }
 
@@ -254,13 +254,13 @@ impl Engine {
             if at + row_b > data.len() {
                 return Err(Error::Format(format!("token {t} past the embedding table")));
             }
-            for s in 0..k::HC_MULT {
-                let dst = &mut host
-                    [(r * 8192 + s * 2048) * 4..(r * 8192 + (s + 1) * 2048) * 4];
-                for (i, c) in data[at..at + row_b].as_chunks::<2>().0.iter().enumerate() {
-                    let v = bf16_to_f32(u16::from_le_bytes(*c));
-                    dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-                }
+            let row = &mut host[r * 8192 * 4..(r + 1) * 8192 * 4];
+            for (i, c) in data[at..at + row_b].as_chunks::<2>().0.iter().enumerate() {
+                let v = bf16_to_f32(u16::from_le_bytes(*c));
+                row[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for s in 1..k::HC_MULT {
+                row.copy_within(..row_b * 2, s * 2048 * 4);
             }
         }
         // The res plane holds the batch's rows. The sync below bounds the

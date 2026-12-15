@@ -89,6 +89,9 @@ fn run_seg(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadMode { Skip, Logits, Argmax }
+
 /// The scratch bundle one pass runs against.
 pub struct Ctx<'a> {
     /// weights
@@ -128,11 +131,10 @@ impl std::fmt::Debug for Ctx<'_> {
 /// Any kernel or loader failure surfaces as [`Error`].
 #[expect(
     clippy::too_many_arguments,
-    clippy::fn_params_excessive_bools,
     clippy::too_many_lines,
-    reason = "the engine pass's full context; `with_head` selects the final head; one coherent layer sequence of segments and dynamic stops"
+    reason = "one coherent layer sequence of segments and dynamic stops"
 )]
-pub fn run_layers(
+pub(crate) fn run_layers(
     ctx: &mut Ctx<'_>,
     plan: &mut super::Plan,
     pager: &mut Pager,
@@ -144,8 +146,9 @@ pub fn run_layers(
     rows_tokens: &[u32],
     ple_snaps: Option<&[DeviceSlice]>,
     mut marks: Option<&mut super::state::RowMarks>,
-    with_head: bool,
+    head_mode: HeadMode,
 ) -> Result<()> {
+    let with_head = head_mode != HeadMode::Skip;
     super::check_context(plan.ctx_cap, pos0, rows)?;
     if with_head && !ctx.scratch.has_head() {
         return Err(Error::Invalid("tiled prefill scratch does not support the head".into()));
@@ -318,7 +321,7 @@ pub fn run_layers(
         }
     }
     if with_head {
-        head(ctx, rows)?;
+        head(ctx, rows, head_mode)?;
         profile::mark("head", ctx.compute)?;
     }
     Ok(())
@@ -382,7 +385,7 @@ use attention::{attn_proj, full_attn_rows};
 mod selection;
 use selection::{select_batch, flush_pool, select_cells};
 mod output;
-pub use output::{head};
+pub(crate) use output::head;
 use output::{ffn_route, ffn_shared};
 mod transfer;
 pub use transfer::{q8_quantize, f16_bits, idx_rmsnorm, idx_rmsnorm_into};

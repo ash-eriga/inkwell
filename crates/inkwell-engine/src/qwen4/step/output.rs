@@ -101,7 +101,7 @@ pub(super) fn ffn_shared(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, r
 ///
 /// # Errors
 /// Any kernel failure surfaces as [`Error`].
-pub fn head(ctx: &mut Ctx<'_>, rows: usize) -> Result<()> {
+pub(crate) fn head(ctx: &mut Ctx<'_>, rows: usize, mode: super::HeadMode) -> Result<()> {
     let res = ctx.scratch.all("res");
     let xn = ctx.scratch.all("xn");
     let li = ctx.scratch.all("head_li");
@@ -157,6 +157,7 @@ pub fn head(ctx: &mut Ctx<'_>, rows: usize) -> Result<()> {
         ctx.compute,
     )?;
     exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    if mode == super::HeadMode::Logits { return Ok(()); }
     glue::argmax_rows(
         &logits,
         &argmax_p,
