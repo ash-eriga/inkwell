@@ -11,3 +11,7 @@ mod common;
 mod inkling;
 #[path = "arch_parity/qwen4.rs"]
 mod qwen4;
+
+#[allow(dead_code)]
+#[path = "../src/refops.rs"]
+mod refops;

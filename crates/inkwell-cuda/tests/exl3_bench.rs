@@ -22,7 +22,7 @@ mod common;
 
 use common::Ctx;
 use inkwell_cuda::exl3::{self, Rate};
-use inkwell_cuda::refops;
+
 
 const SAMPLES: usize = 15;
 const WARMUP: usize = 3;
@@ -158,3 +158,7 @@ fn m4_verify_throughput_gate() {
         }
     });
 }
+
+#[allow(dead_code)]
+#[path = "../src/refops.rs"]
+mod refops;

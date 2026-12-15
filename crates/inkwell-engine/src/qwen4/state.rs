@@ -45,12 +45,17 @@ pub struct RecState {
 pub struct AttnState {
     /// fp16 arena, `cap * 2 * n_kvh * dh` halfs (flat, one cell per position)
     pub kv: DeviceSlice,
+    pub(super) kv_ram: Option<super::kv_ram::Layer>,
     /// Q8 pooled-key store, `max_pools * QSA_ROW` bytes
     pub qsa: DeviceSlice,
     /// live cell count (the position appended next)
     pub cells: usize,
     /// pool accumulator over the pool being filled (128 `idx_key` values)
     pub acc: Vec<f32>,
+    /// GPU storage for the partial pool during batched prefill.
+    pub acc_dev: DeviceSlice,
+    /// Whether the GPU copy is authoritative for a nonempty partial pool.
+    pub acc_on_device: bool,
     /// cells in the accumulator
     pub acc_n: usize,
     /// flushed pools
@@ -114,6 +119,8 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("gsig", rows * k::N_HEAD * k::HEAD_DIM, f),
         ("attn_out", rows * k::N_HEAD * k::HEAD_DIM, f),
         ("sel_ids", rows * MTP_KV_POS, 4),
+        ("attn_counts", rows, 4),
+        ("attn_batch", if rows > 1 { rows.min(8) * attn_scratch_bytes(QSA_DENSE_CELLS) / 4 } else { 1 }, 4),
         ("idx", rows * 640, f),
         ("idx_q", rows * k::IDX_N_HEAD * k::IDX_DIM, f),
         // FFN half
@@ -143,7 +150,7 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("r_act", rows * 512, f),
         ("xd", rows * 512, f),
         // shared EXL3 scratch: hadamard outputs and gemv tile buffers
-        ("xh", rows * 4096, f),
+        ("xh", rows * if inkwell_cuda::exl3::pf_dp4a_enabled() { 5376 } else { 4096 }, f),
         ("t_wide", rows * 2 * k::SSM_CONV_CHANNELS, f),
         ("t_z", rows * 2 * SSM_D_INNER, f),
         ("t2", rows * 2 * k::N_EMBD, f),
@@ -166,6 +173,8 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("ple_normed", rows * k::HC_MULT * k::N_EMBD, f),
         ("ple_conv", rows * k::HC_MULT * k::N_EMBD, f),
         // the MTP drafter's own planes (single-row use, between passes)
+        ("m_anchor", 8192, f),
+        ("m_victims", super::MAX_DRAFTS * MTP_CELL, 1),
         ("m_res_in", rows * k::HC_MULT * k::N_EMBD, f),
         ("m_res_a", rows * k::HC_MULT * k::N_EMBD, f),
         ("m_xn", rows * k::HC_MULT * k::N_EMBD, f),
@@ -178,13 +187,46 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
 }
 
 impl Scratch {
+    fn tiled_specs(rows: usize) -> impl Iterator<Item = (&'static str, usize, usize)> {
+        plane_specs(rows).into_iter().filter(|(name, _, _)| {
+            !name.starts_with("m_")
+                && !matches!(*name, "t_head" | "head_li" | "head_gate" | "hidden"
+                    | "logits" | "argmax" | "argmax_val")
+        }).chain((inkwell_cuda::exl3::pf_dp4a_mode() == 2 || super::glue::hc_f16_dp4a_enabled())
+            .then_some(("w_q8", 16 * 1024 * 1024, 1)))
+    }
+
+    pub(super) fn w_q8(&self) -> Option<&DeviceSlice> {
+        self.planes.iter().find(|(name, _)| *name == "w_q8").map(|(_, plane)| &plane.s)
+    }
+
+    pub(super) fn tiled_bytes(rows: usize) -> usize {
+        Self::tiled_specs(rows).fold(0usize, |used, (_, elems, eb)| {
+            used.next_multiple_of(inkwell_cuda::arena::ARENA_ALIGN) + elems * eb
+        })
+    }
+
+    pub(super) fn new_tiled(arena: &mut inkwell_cuda::arena::VramArena, rows: usize) -> Result<Self> {
+        Self::from_specs(arena, rows, Self::tiled_specs(rows))
+    }
+
+    pub(super) fn has_head(&self) -> bool {
+        self.planes.iter().any(|(name, _)| *name == "logits")
+    }
     /// Allocate every decode plane for `rows` rows.
     ///
     /// # Errors
     /// [`Error::Invalid`] when the arena is full.
     pub fn new(arena: &mut inkwell_cuda::arena::VramArena, rows: usize) -> Result<Self> {
+        Self::from_specs(arena, rows, plane_specs(rows))
+    }
+
+    fn from_specs(
+        arena: &mut inkwell_cuda::arena::VramArena, rows: usize,
+        specs: impl IntoIterator<Item = (&'static str, usize, usize)>,
+    ) -> Result<Self> {
         let mut planes = Vec::new();
-        for (name, elems, eb) in plane_specs(rows) {
+        for (name, elems, eb) in specs {
             let s = arena.alloc(elems * eb)?;
             planes.push((
                 name,
@@ -281,6 +323,9 @@ impl AttnState {
 
     /// Restore a snapshot exactly.
     pub fn restore(&mut self, m: QsaMark) {
+        if let Some(kv) = &mut self.kv_ram {
+            kv.truncate(m.cells);
+        }
         self.cells = m.cells;
         self.acc.copy_from_slice(&m.acc);
         self.acc_n = m.acc_n;

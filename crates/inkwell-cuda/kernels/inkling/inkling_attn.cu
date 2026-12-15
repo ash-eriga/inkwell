@@ -338,13 +338,13 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
             if (!(sc > -1e29f)) continue;
             const float mold = mst[g];
             if (sc > mold) {
-                const float c = __expf(mold - sc);
+                const float c = expf(mold - sc);
                 mst[g] = sc;
                 lst[g] = lst[g] * c + 1.f;
 #pragma unroll
                 for (int f = 0; f < 4; ++f) acc[g][f] = acc[g][f] * c + vval[f];
             } else {
-                const float p = __expf(sc - mold);
+                const float p = expf(sc - mold);
                 lst[g] += p;
 #pragma unroll
                 for (int f = 0; f < 4; ++f) acc[g][f] += p * vval[f];
@@ -380,8 +380,8 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
             if (g >= gc) continue;
             float* pb = part + ((size_t)chunk * nh + qbase + g) * (kGqaHd + 2);
             const float mx = fmaxf(smm[g], mst[g]);
-            const float w0 = __expf(smm[g] - mx);
-            const float w1 = __expf(mst[g] - mx);
+            const float w0 = expf(smm[g] - mx);
+            const float w1 = expf(mst[g] - mx);
             if (lane == 0) {
                 pb[0] = mx;
                 pb[1] = sml[g] * w0 + lst[g] * w1;
@@ -421,7 +421,7 @@ __global__ void ink_attn_reduce(const float* __restrict__ part,
     float den = 0.f;
     for (int c = tid; c < live; c += 128) {
         const float* pb = part + ((size_t)c * nh + h) * (kGqaHd + 2);
-        const float wc = __expf(pb[0] - mx);
+        const float wc = expf(pb[0] - mx);
         ws[c] = wc;
         den += pb[1] * wc;
     }
@@ -431,7 +431,7 @@ __global__ void ink_attn_reduce(const float* __restrict__ part,
         if (tid < s) red[tid] += red[tid + s];
         __syncthreads();
     }
-    const float inv = 1.f / (red[0] + __expf(mask[n_kv] - mx));
+    const float inv = 1.f / (red[0] + expf(mask[n_kv] - mx));
     for (int d = tid; d < kGqaHd; d += blockDim.x) {
         float o = 0.f;
         for (int c = 0; c < live; ++c) {

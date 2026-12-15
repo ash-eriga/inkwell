@@ -4,7 +4,6 @@ members = [
     "crates/inkwell-core",
     "crates/inkwell-tokenizer",
     "crates/inkwell-st",
-    "crates/inkwell-kv",
     "crates/inkwell-pager",
     "crates/inkwell-cuda",
     "crates/inkwell-sampler",
@@ -21,7 +20,6 @@ license = "MIT"
 inkwell-core = { path = "crates/inkwell-core" }
 inkwell-tokenizer = { path = "crates/inkwell-tokenizer" }
 inkwell-st = { path = "crates/inkwell-st" }
-inkwell-kv = { path = "crates/inkwell-kv" }
 inkwell-pager = { path = "crates/inkwell-pager" }
 inkwell-cuda = { path = "crates/inkwell-cuda" }
 inkwell-sampler = { path = "crates/inkwell-sampler" }

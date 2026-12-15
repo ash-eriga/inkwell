@@ -34,8 +34,8 @@ use crate::common::{assert_parity, cosine_sqnr, with_ctx, Ctx};
 use inkwell_cuda::qwen4::{
     self as q, CellList, DeltaRows, NormGate, NormReduce, QkPitches, RouterGate,
 };
-use inkwell_cuda::refops::qwen4 as rq;
-use inkwell_cuda::refops::{f64_to_f16, lcg_f32};
+use crate::refops::qwen4 as rq;
+use crate::refops::{f64_to_f16, lcg_f32};
 use inkwell_cuda::DeviceSlice;
 
 const N_EMBD: usize = q::N_EMBD;
@@ -1496,5 +1496,124 @@ fn moe_route_gather_and_combine() {
             &combined,
             "moe_combine routed only",
         );
+    });
+}
+
+fn nv_scale(b: u8) -> f32 {
+    let (e, m) = (i32::from(b >> 3), f32::from(b & 7));
+    if b > 126 { 0.0 } else if e == 0 { m / 512.0 } else { (1.0 + m / 8.0) * 2.0f32.powi(e - 7) }
+}
+
+fn nv_golden(k: &[f32], v: &[f32]) -> Vec<u8> {
+    const MAG: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
+    let mut cell = vec![0; 576];
+    for (plane, x) in [k, v].into_iter().enumerate() {
+        for (b, group) in x.chunks_exact(16).enumerate() {
+            let max = group.iter().copied().filter(|x| x.is_finite()).map(f32::abs).fold(0., f32::max);
+            let s = if max == 0. { 0 } else if max / 6. >= 448. { 126 } else {
+                (1..=126u8).min_by(|a,b| {
+                    let da = (f64::from(max / 6.) - f64::from(nv_scale(*a))).abs();
+                    let db = (f64::from(max / 6.) - f64::from(nv_scale(*b))).abs();
+                    da.total_cmp(&db).then((a & 1).cmp(&(b & 1)))
+                }).unwrap()
+            };
+            cell[512 + plane * 32 + b] = s;
+            for (i, &x) in group.iter().enumerate() {
+                let v = if s == 0 || !x.is_finite() { 0. } else { x.abs() / nv_scale(s) };
+                let m = if v >= 6. { 7 } else {
+                    (0..8).min_by(|a,b| {
+                        (v - MAG[*a]).abs().total_cmp(&(v - MAG[*b]).abs()).then((a & 1).cmp(&(b & 1)))
+                    }).unwrap()
+                };
+                let code = if m > 0 && x.is_sign_negative() { m | 8 } else { m };
+                cell[plane * 256 + b * 8 + i / 2] |= (code as u8) << (4 * (i & 1));
+            }
+        }
+    }
+    cell
+}
+
+fn nv_i32(x: &[i32]) -> Vec<u8> {
+    x.iter().flat_map(|v| v.to_le_bytes()).collect()
+}
+
+#[test]
+fn nvfp4_pack_scatter_golden() {
+    with_ctx(|c| {
+        let mut x = vec![0.; 8 * 512];
+        for (b, g) in x.chunks_exact_mut(16).enumerate() {
+            let s = nv_scale((b % 127) as u8);
+            for (i, v) in g.iter_mut().enumerate() {
+                *v = s * [0., -0.25, 0.75, -1.25, 1.75, -2.5, 3.5, -5., 6., -6., 1., -4., 2., 3., 0., -0.][i];
+            }
+            if b == 127 { g[0] = f32::NAN; g[1] = f32::INFINITY; g[2] = f32::MIN_POSITIVE; }
+            if b == 128 { g[0] = f32::MAX; }
+            if b == 129 { g[0] = 6. * (nv_scale(24) + nv_scale(25)) / 2.; }
+        }
+        let golden: Vec<_> = x.chunks_exact(512).flat_map(|g| nv_golden(g, g)).collect();
+        let d = c.upload_f32(&x);
+        let dst = c.arena.alloc(golden.len()).unwrap();
+        let slots = c.upload_bytes(&nv_i32(&[7, 6, 5, 4, 3, 2, 1, -1]));
+        let slab = c.upload_bytes(&vec![0; golden.len()]);
+        let st = &c.gpu.streams.compute;
+        q::kv_pack_nvfp4(&d, &d, &dst, 8, st).unwrap();
+        q::kv_scatter_nvfp4(&dst, &slots, &slab, 8, st).unwrap();
+        let read = |d| c.download_f32(d, golden.len() / 4, st).into_iter()
+            .flat_map(|x| x.to_bits().to_le_bytes()).collect::<Vec<_>>();
+        assert_eq!(read(dst), golden);
+        let want = std::iter::repeat_n(0, 576).chain(golden.chunks_exact(576).take(7).rev().flatten().copied()).collect::<Vec<_>>();
+        assert_eq!(read(slab), want);
+    });
+}
+
+#[test]
+fn nvfp4_attention_matches_decoded_reference() {
+    with_ctx(|c| {
+        const G: usize = 4096;
+        const N: usize = 64;
+        let x: Vec<f32> = (0..N * 512).map(|i| ((i * 17 % 251) as f32 - 125.) / 83.).collect();
+        let packed: Vec<_> = x.chunks_exact(512).rev().zip(x.chunks_exact(512))
+            .flat_map(|(k,v)| nv_golden(k, v)).collect();
+        let slab = c.upload_bytes(&packed);
+        let query: Vec<_> = (0..N * G).map(|i| ((i * 7 % 211) as f32 - 105.) / 83.).collect();
+        let gate = vec![0.75; N * G];
+        let dq = c.upload_f32(&query);
+        let dg = c.upload_f32(&gate);
+        let mut ids = vec![-1; N * 2056];
+        for row in 0..N { for i in 4..44 { ids[row * 2056 + i] = ((i * 13 + row) % N) as i32; } }
+        let counts = c.upload_bytes(&nv_i32(&vec![44; N]));
+        let di = c.upload_bytes(&nv_i32(&ids));
+        let out = c.arena.alloc(N * G * 4).unwrap();
+        let scratch = c.arena.alloc(5 * 16 * 32 * 258 * 4).unwrap();
+        let st = &c.gpu.streams.compute;
+        let decode = |slot: usize, plane: usize, ch: usize| {
+            let cell = &packed[slot * 576..];
+            let q = (cell[plane * 256 + ch / 2] >> (4 * (ch & 1))) & 15;
+            let m = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][(q & 7) as usize];
+            f64::from(nv_scale(cell[512 + plane * 32 + ch / 16])) * if q & 8 == 0 { m } else { -m }
+        };
+        let reference: Vec<f32> = (0..N * G).step_by(256).flat_map(|offset| {
+            let row = offset / G;
+            let ch = (offset % G) / 2048 * 256;
+            let mut logits = Vec::new();
+            for &slot in &ids[row * 2056 + 4..row * 2056 + 44] {
+                let slot = slot as usize;
+                let s = (0..256).map(|d| f64::from(query[offset+d]) * decode(slot, 0, ch+d)).sum::<f64>();
+                logits.push((slot, s * 0.0625));
+            }
+            let m = logits.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+            let z = logits.iter().map(|p| (p.1-m).exp()).sum::<f64>();
+            (0..256).map(move |d| (0.75 * logits.iter().map(|&(slot,s)| (s-m).exp()*decode(slot, 1, ch+d)).sum::<f64>() / z) as f32)
+        }).collect();
+        for rows in [1, 4, 5] {
+            q::attn_nvfp4_rows(&slab, &di, &counts, &dq, &dg, &out, &scratch, rows, 32, st).unwrap();
+            let got = c.download_f32(out, rows * G, st);
+            assert_parity(&reference[..rows * G], &got, "NVFP4 split");
+        }
+        for rows in [1, 16, 64] {
+            q::attn_online_nvfp4_rows(&slab, &di, &counts, &dq, &dg, &out, rows, st).unwrap();
+            let got = c.download_f32(out, rows * G, st);
+            assert_parity(&reference[..rows * G], &got, "NVFP4 online");
+        }
     });
 }

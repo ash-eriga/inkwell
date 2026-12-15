@@ -19,7 +19,7 @@ mod common;
 
 use common::Ctx;
 use inkwell_cuda::exl3::{self, Rate};
-use inkwell_cuda::refops;
+
 
 const SAMPLES: usize = 15;
 const WARMUP: usize = 3;
@@ -137,3 +137,7 @@ fn gemv_kernel_throughput_table() {
         println!("{:=<86}", "");
     });
 }
+
+#[allow(dead_code)]
+#[path = "../src/refops.rs"]
+mod refops;

@@ -209,4 +209,11 @@ void inkwell_qwen4_moe_gather(float* dst, const float* src, const int* ids, int 
 void inkwell_qwen4_moe_combine(const float* dn, const float* w, const float* shared, float* out,
                                int ncols, int n_slots, int rows, void* stream);
 
+void inkwell_qwen4_kv_pack_nvfp4(const float*, const float*, void*, int, void*);
+void inkwell_qwen4_kv_scatter_nvfp4(const void*, const int*, void*, int, int, void*);
+void inkwell_qwen4_attn_nvfp4_rows(const void*, const int*, const int*, const float*, const float*,
+                                 float*, float*, int, int, int, void*);
+void inkwell_qwen4_attn_online_nvfp4_rows(const void*, const int*, const int*, const float*, const float*,
+                                        float*, int, int, void*);
+
 }  // extern "C"

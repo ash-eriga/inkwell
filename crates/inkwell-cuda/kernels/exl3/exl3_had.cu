@@ -120,7 +120,9 @@ __global__ void had_out_b_kernel(const float* __restrict__ t, const uint16_t* __
         v[i] = a;
     }
     had128_warp(v, lane * 4);
-    const uint2 sv = *reinterpret_cast<const uint2*>(svh + e0);
+    if (e0 >= n) return;
+    const bool full = e0 + 3 < n;
+    const uint2 sv = full ? *reinterpret_cast<const uint2*>(svh + e0) : make_uint2(0, 0);
     const float hs[4] = {
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu))),
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16))),
@@ -132,7 +134,8 @@ __global__ void had_out_b_kernel(const float* __restrict__ t, const uint16_t* __
         const int e = e0 + i;
         if (e < n)
             y[static_cast<size_t>(row) * n + e] =
-                __fmul_rn(__fmul_rn(v[i], INV_SQRT128), hs[i]);
+                __fmul_rn(__fmul_rn(v[i], INV_SQRT128),
+                    full ? hs[i] : __half2float(__ushort_as_half(svh[e])));
     }
 }
 

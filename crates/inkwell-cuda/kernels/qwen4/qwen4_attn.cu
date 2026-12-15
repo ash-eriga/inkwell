@@ -21,6 +21,7 @@
 // merges the partials in split order.
 
 #include "qwen4.h"
+#include "qwen4_nvfp4.cuh"
 #include "qwen4_common.cuh"
 
 // ---------------------------------------------------------------------------
@@ -94,18 +95,30 @@ __global__ void q4_attn_qk_prep_rows_kernel(const float* __restrict__ qfull,
 // kernel below; only the cell decode differs (a plain `__half`, no scale), which
 // is what makes FP16 the exact default rather than a second numerics path.
 // ---------------------------------------------------------------------------
-template <int NB, int PAGE1, int TILE>
+template <int NB, int PAGE1, int TILE, bool NVFP4 = false>
 __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
                                     const int* __restrict__ block_table, int page_tokens,
                                     const int* __restrict__ ids, int n_ids, int n_kv,
                                     const float* __restrict__ q, float* __restrict__ partial,
-                                    int n_kvh, int ratio, int n_splits, float scale) {
+                                    int n_kvh, int ratio, int n_splits, float scale,
+                                    const int* counts = nullptr, int pos0 = 0) {
     constexpr int DH = NB * 32;
     constexpr int WARPS = 8;
 
     __shared__ float sk[TILE][DH];
     __shared__ float sv[TILE][DH];
 
+    if (counts) {
+        const int r = blockIdx.y;
+        if (!NVFP4) n_kv = pos0 + r + 1;
+        const int count = counts[r];
+        n_ids = NVFP4 ? max(0, min(count, q4_nvfp4::id_stride)) : (count < 0 ? n_kv : count);
+        ids = !NVFP4 && count < 0 ? nullptr : ids + (long long)r * 2056;
+        q += (long long)r * n_kvh * ratio * DH;
+        partial += (long long)r * n_kvh * ratio * n_splits * (DH + 2);
+        n_splits = min(n_splits, (n_ids + 31) / 32);
+        if (blockIdx.x >= n_kvh * n_splits) return;
+    }
     const int kvh = blockIdx.x / n_splits;
     const int split = blockIdx.x % n_splits;
     const int warp = threadIdx.x >> 5;
@@ -137,9 +150,17 @@ __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
         if (t >= n_ids) {
             return false;
         }
-        const int pos = __ldg(ids + t);
+        const int pos = ids ? __ldg(ids + t) : t;
         if (pos < 0 || pos >= n_kv) {
             return false;
+        }
+        if (NVFP4) {
+            const auto* cell = reinterpret_cast<const unsigned char*>(kv)
+                + (long long)pos * q4_nvfp4::cell_bytes;
+            const int i = 32 * warp + lane;
+            sk[buf][i] = q4_nvfp4::load(cell, kvh, i, false);
+            sv[buf][i] = q4_nvfp4::load(cell, kvh, i, true);
+            return true;
         }
         const __half* cell;
         if (PAGE1) {
@@ -166,7 +187,7 @@ __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
             nst += live[u] ? 1 : 0;
         }
         __syncthreads();  // the tile is published
-        if (nst == 0) {
+        if (NVFP4 ? split + j * n_splits >= n_ids : nst == 0) {
             break;  // past the end of this split, and block-uniform
         }
 #pragma unroll
@@ -341,7 +362,17 @@ __global__ void q4_attn_paged_q8_kernel(const q4_kv_q8_block* __restrict__ kv,
 // split-order sum and identical between the fp16 and Q8_0 paths.
 __global__ void q4_attn_combine_kernel(const float* __restrict__ partial,
                                        const float* __restrict__ gate, float* __restrict__ out,
-                                       int n_qh, int n_splits, int dh) {
+                                       int n_qh, int n_splits, int dh,
+                                       const int* counts = nullptr, int pos0 = 0, bool nvfp4 = false) {
+    if (counts) {
+        const int r = blockIdx.y;
+        const int count = nvfp4 ? max(0, min(counts[r], q4_nvfp4::id_stride))
+            : (counts[r] < 0 ? pos0 + r + 1 : counts[r]);
+        partial += (long long)r * n_qh * n_splits * (dh + 2);
+        n_splits = min(n_splits, (count + 31) / 32);
+        gate += (long long)r * n_qh * dh;
+        out += (long long)r * n_qh * dh;
+    }
     const int qh = blockIdx.x;
     const float* base = partial + (long long)qh * n_splits * (dh + 2);
 
@@ -505,6 +536,286 @@ __global__ void q4_attn_online_rows_kernel(const float* __restrict__ q,
     }
 }
 
+template <int DH, int TILE>
+__global__ void q4_attn_online_fp16_rows_kernel(
+    const __half* __restrict__ kv, const int* __restrict__ ids,
+    const int* __restrict__ counts, const float* __restrict__ q,
+    const float* __restrict__ gate, float* __restrict__ out,
+    int pos0, int n_qh, int n_kvh, float scale) {
+    static_assert(DH == 256 && TILE == 4, "FP16 staging geometry");
+    const int ratio = n_qh / n_kvh;
+    __shared__ float sk[TILE][DH];
+    __shared__ float sv[TILE][DH];
+    const int row = blockIdx.x;
+    const int kh = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    constexpr int ELEMS = DH / 32;
+    const int h = kh * ratio + warp;
+    const bool active = warp < ratio;
+    const int count = counts[row];
+    const int end = pos0 + row + 1;
+    const bool dense = count < 0;
+    const int T = dense ? end : min(count, 2056);
+    const long long q_pitch = (long long)n_qh * DH;
+
+    float qreg[ELEMS];
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        qreg[i] = active ? q[(long long)row * q_pitch + (long long)h * DH + i * 32 + lane] : 0.0f;
+    }
+    float acc[ELEMS];
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    auto stage = [&](int j, int buf) -> bool {
+        if (j >= T) {
+            return false;
+        }
+        int t;
+        if (dense) {
+            t = j;
+        } else {
+            t = __ldg(ids + (long long)row * 2056 + j);
+            if (t < 0 || t >= end) {
+                return false;
+            }
+        }
+        // Two warps per tile cell, one 16-byte load per lane in each warp.
+        if ((warp >> 1) == buf) {
+            const __half* cell = kv + ((long long)t * 2 * n_kvh + kh) * DH;
+            const bool value = (warp & 1) != 0;
+            const __half* src = cell + (value ? n_kvh * DH : 0);
+            float* dst = value ? sv[buf] : sk[buf];
+            const uint4 packed = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+            const unsigned words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                __half2_raw pair;
+                pair.x = static_cast<unsigned short>(words[i]);
+                pair.y = static_cast<unsigned short>(words[i] >> 16);
+                const float2 converted = __half22float2(__half2(pair));
+                dst[lane * 8 + i * 2] = converted.x;
+                dst[lane * 8 + i * 2 + 1] = converted.y;
+            }
+        }
+        return true;
+    };
+
+    for (int j0 = 0; j0 < T; j0 += TILE) {
+        bool live[TILE];
+        int nst = 0;
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            live[u] = stage(j0 + u, u);
+            nst += live[u] ? 1 : 0;
+        }
+        __syncthreads();
+        if (nst == 0) {
+            break;
+        }
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            if (!live[u] || !active) {
+                continue;
+            }
+            float logit = 0.0f;
+#pragma unroll
+            for (int i = 0; i < ELEMS; ++i) {
+                logit = __fadd_rn(logit, __fmul_rn(qreg[i], sk[u][i * 32 + lane]));
+            }
+            // Broadcast warp sum: every lane needs the same logit, or each lane
+            // runs its own softmax state.
+            logit = q4_warp_sum(logit);
+            logit *= scale;
+            if (!isfinite(logit)) {
+                logit = -INFINITY;
+            }
+            if (logit != -INFINITY) {
+                if (logit <= m) {
+                    const float w = expf(logit - m);
+                    l += w;
+#pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) {
+                        acc[i] = fmaf(w, sv[u][i * 32 + lane], acc[i]);
+                    }
+                } else {
+                    const float corr = expf(m - logit);
+                    m = logit;
+                    l = l * corr + 1.0f;
+#pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) {
+                        acc[i] = fmaf(acc[i], corr, sv[u][i * 32 + lane]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!active) {
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        const int idx = i * 32 + lane;
+        // `gate` already holds sigmoid(gate): qk_prep wrote it.
+        const float g = gate[(long long)row * q_pitch + (long long)h * DH + idx];
+        out[(long long)row * q_pitch + (long long)h * DH + idx] =
+            (l > 0.0f ? acc[i] / l : 0.0f) * g;
+    }
+}
+
+template <int DH, int TILE, bool NVFP4 = false>
+__global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
+    const __half* __restrict__ kv, const int* __restrict__ ids,
+    const int* __restrict__ counts, const float* __restrict__ q,
+    const float* __restrict__ gate, float* __restrict__ out,
+    int pos0, int n_qh, int n_kvh, float scale) {
+    static_assert(DH == 256 && TILE == 4, "FP16 staging geometry");
+    const int ratio = n_qh / n_kvh;
+    __shared__ float sk[2][TILE][DH];
+    __shared__ float sv[2][TILE][DH];
+    __shared__ int valid[2][TILE];
+    const int row = blockIdx.x;
+    const int kh = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    constexpr int ELEMS = DH / 32;
+    const int h = kh * ratio + warp;
+    const bool active = warp < ratio;
+    const int count = counts[row];
+    const int end = NVFP4 ? pos0 : pos0 + row + 1;
+    const bool dense = !NVFP4 && count < 0;
+    const int T = dense ? end : max(0, min(count, 2056));
+    const long long q_pitch = (long long)n_qh * DH;
+
+    float qreg[ELEMS];
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        qreg[i] = active ? q[(long long)row * q_pitch + (long long)h * DH + i * 32 + lane] : 0.0f;
+    }
+    float acc[ELEMS];
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        acc[i] = 0.0f;
+    }
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    auto stage = [&](int start, int bank) {
+        const int buf = warp >> 1;
+        const int j = start + buf;
+        const int t = j >= T ? -1 : dense ? j : __ldg(ids + (long long)row * 2056 + j);
+        const bool live = t >= 0 && t < end;
+        // One producer publishes validity; the tile barrier also publishes K/V.
+        if ((warp & 1) == 0 && lane == 0) {
+            valid[bank][buf] = live;
+        }
+        if (live) {
+            if (NVFP4) {
+                const auto* cell = reinterpret_cast<const unsigned char*>(kv)
+                    + (long long)t * q4_nvfp4::cell_bytes;
+                const bool value = (warp & 1) != 0;
+                float* dst = value ? sv[bank][buf] : sk[bank][buf];
+                const int at = lane * 8;
+                const unsigned char* codes = cell + (value ? 256 : 0) + kh * 128;
+                const float scale = q4_nvfp4::scale(__ldg(cell + (value ? 544 : 512) + kh * 16 + lane / 2));
+                const unsigned packed = __ldg(reinterpret_cast<const unsigned*>(codes) + lane);
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    dst[at + i] = q4_nvfp4::decode((packed >> (4 * i)) & 15, scale);
+                return;
+            }
+            const __half* cell = kv + ((long long)t * 2 * n_kvh + kh) * DH;
+            const bool value = (warp & 1) != 0;
+            const __half* src = cell + (value ? n_kvh * DH : 0);
+            float* dst = value ? sv[bank][buf] : sk[bank][buf];
+            const uint4 packed = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+            const unsigned words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                __half2_raw pair;
+                pair.x = static_cast<unsigned short>(words[i]);
+                pair.y = static_cast<unsigned short>(words[i] >> 16);
+                const float2 converted = __half22float2(__half2(pair));
+                dst[lane * 8 + i * 2] = converted.x;
+                dst[lane * 8 + i * 2 + 1] = converted.y;
+            }
+        }
+    };
+
+    if (T > 0) {
+        stage(0, 0);
+        __syncthreads();
+    }
+    for (int j0 = 0; j0 < T; j0 += TILE) {
+        const int bank = (j0 / TILE) & 1;
+        if (!NVFP4 && !(valid[bank][0] | valid[bank][1] | valid[bank][2] | valid[bank][3])) {
+            break;
+        }
+        if (j0 + TILE < T) {
+            stage(j0 + TILE, bank ^ 1);
+        }
+#pragma unroll
+        for (int u = 0; u < TILE; ++u) {
+            if (!valid[bank][u] || !active) {
+                continue;
+            }
+            float logit = 0.0f;
+#pragma unroll
+            for (int i = 0; i < ELEMS; ++i) {
+                logit = __fadd_rn(logit, __fmul_rn(qreg[i], sk[bank][u][i * 32 + lane]));
+            }
+            // Broadcast warp sum: every lane needs the same logit, or each lane
+            // runs its own softmax state.
+            logit = q4_warp_sum(logit);
+            logit *= scale;
+            if (!isfinite(logit)) {
+                logit = -INFINITY;
+            }
+            if (logit != -INFINITY) {
+                if (logit <= m) {
+                    const float w = expf(logit - m);
+                    l += w;
+#pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) {
+                        acc[i] = fmaf(w, sv[bank][u][i * 32 + lane], acc[i]);
+                    }
+                } else {
+                    const float corr = expf(m - logit);
+                    m = logit;
+                    l = l * corr + 1.0f;
+#pragma unroll
+                    for (int i = 0; i < ELEMS; ++i) {
+                        acc[i] = fmaf(acc[i], corr, sv[bank][u][i * 32 + lane]);
+                    }
+                }
+            }
+        }
+        if (j0 + TILE < T) {
+            // Publish the next bank and retire all reads of the current bank.
+            __syncthreads();
+        }
+    }
+
+    if (!active) {
+        return;
+    }
+#pragma unroll
+    for (int i = 0; i < ELEMS; ++i) {
+        const int idx = i * 32 + lane;
+        // `gate` already holds sigmoid(gate): qk_prep wrote it.
+        const float g = gate[(long long)row * q_pitch + (long long)h * DH + idx];
+        out[(long long)row * q_pitch + (long long)h * DH + idx] =
+            (l > 0.0f ? acc[i] / l : 0.0f) * g;
+    }
+}
+
 static int q4_blocks(int n, int threads) { return (n + threads - 1) / threads; }
 
 // Splits and scratch/geometry checks shared by both decode paths.
@@ -560,6 +871,52 @@ void inkwell_qwen4_attn_qk_prep_rows(const float* qfull, const float* qn, const 
     q4_attn_qk_prep_rows_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
         qfull, qn, kraw, kn, q, k, gate_sig, freq, pos0, n_qh, dh, n_rot, eps, q_full_pitch,
         k_raw_pitch, q_pitch, k_pitch, g_pitch);
+}
+
+void inkwell_qwen4_attn_nvfp4_rows(
+    const void* slab, const int* ids, const int* counts, const float* q, const float* gate,
+    float* out, float* partial, int slots, int rows, int split_cap, void* stream) {
+    const auto st = (cudaStream_t)stream;
+    q4_attn_fp16_kernel<8, 1, 4, true><<<dim3(2 * split_cap, rows), 256, 0, st>>>(
+        static_cast<const __half*>(slab), nullptr, 1, ids, 0, slots, q, partial,
+        2, 8, split_cap, .0625f, counts);
+    q4_attn_combine_kernel<<<dim3(16, rows), 256, 0, st>>>(
+        partial, gate, out, 16, split_cap, 256, counts, 0, true);
+}
+
+void inkwell_qwen4_attn_online_nvfp4_rows(
+    const void* slab, const int* ids, const int* counts, const float* q,
+    const float* gate, float* out, int slots, int rows, void* stream) {
+    q4_attn_online_fp16_pp_kernel<256, 4, true><<<dim3(rows, 2), 256, 0,
+        (cudaStream_t)stream>>>(static_cast<const __half*>(slab), ids, counts, q,
+                                gate, out, slots, 16, 2, .0625f);
+}
+
+void inkwell_qwen4_attn_online_fp16_rows(
+    const void* kv, const int* ids, const int* counts, const float* q,
+    const float* gate, float* out, int pos0, int rows, int heads,
+    int kv_heads, float scale, int pingpong, void* stream) {
+    if (pingpong != 0) {
+        q4_attn_online_fp16_pp_kernel<256, 4><<<dim3(rows, kv_heads), 256, 0,
+            (cudaStream_t)stream>>>(static_cast<const __half*>(kv), ids, counts, q,
+            gate, out, pos0, heads, kv_heads, scale);
+        return;
+    }
+    q4_attn_online_fp16_rows_kernel<256, 4><<<dim3(rows, kv_heads), 256, 0,
+        (cudaStream_t)stream>>>(static_cast<const __half*>(kv), ids, counts, q,
+        gate, out, pos0, heads, kv_heads, scale);
+}
+
+void inkwell_qwen4_attn_fp16_rows(const void* kv, const int* ids, const int* counts,
+                                  const float* q, const float* gate, float* out,
+                                  float* partial, int pos0, int rows, int heads,
+                                  int kv_heads, int split_cap, float scale, void* stream) {
+    const cudaStream_t s = (cudaStream_t)stream;
+    q4_attn_fp16_kernel<8, 1, 4><<<dim3(kv_heads * split_cap, rows), 256, 0, s>>>(
+        (const __half*)kv, nullptr, 1, ids, 0, 0, q, partial, kv_heads,
+        heads / kv_heads, split_cap, scale, counts, pos0);
+    q4_attn_combine_kernel<<<dim3(heads, rows), 256, 0, s>>>(
+        partial, gate, out, heads, split_cap, 256, counts, pos0);
 }
 
 void inkwell_qwen4_attn_fp16(const void* kv, const int* block_table, int page_tokens,

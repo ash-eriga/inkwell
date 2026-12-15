@@ -22,14 +22,19 @@ void launch_mb(const void* trel, const void* xh, void* t, int tk, int tn, int ka
     const auto* x = static_cast<const float*>(xh);
     auto* out = static_cast<float*>(t);
     const int tkc = (tk + nky - 1) / nky;
+    const size_t q8_bytes = static_cast<size_t>(NC) * tkc * sizeof(exl3::sgemv::Q8Tile);
+    if (exl3::sgemv::decode_dp4a_enabled() && q8_bytes + 8 * NC * sizeof(float) <= 48 * 1024) {
+        const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
+        exl3::sgemv::gemv_s_dp4a<NC><<<grid, 256, q8_bytes, st>>>(tr, x, out, tk, tn, ka, halfk);
+        return;
+    }
     // Same core-choice rule family as exl3_gemv_m1 (see there): batched
     // verify amortizes the decode across the x planes, so the stream-decode
     // core already wins from tn >= 64 on (measured 1.5-2.1x on the wide
     // shapes; the ring pipeline keeps the narrow tails).
-    if (4LL * tkc * 16 * 4 <= 48 * 1024 && tn >= 64) {
+    if (NC * (64LL * tkc + 32) <= 48 * 1024 && tn >= 64) {
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
-        exl3::sgemv::gemv_s<NC><<<grid, 256, static_cast<size_t>(NC) * tkc * 64, st>>>(
-            tr, x, out, tk, tn, ka, halfk);
+        exl3::sgemv::launch_strict<NC>(tr, x, out, tk, tn, ka, halfk, grid, static_cast<size_t>(NC) * tkc * 64, st);
         return;
     }
     const dim3 grid(static_cast<unsigned>(tn + 3) / 4, static_cast<unsigned>(nky));
@@ -49,6 +54,7 @@ extern "C" void inkwell_exl3_gemv_mb(const void* trel, const void* xh, void* t, 
     switch (nm) {
         case 2: launch_mb<2>(trel, xh, t, tk, tn, ka, halfk, nky, st); break;
         case 3: launch_mb<3>(trel, xh, t, tk, tn, ka, halfk, nky, st); break;
-        default: launch_mb<4>(trel, xh, t, tk, tn, ka, halfk, nky, st); break;
+        case 4: launch_mb<4>(trel, xh, t, tk, tn, ka, halfk, nky, st); break;
+        case 5: launch_mb<5>(trel, xh, t, tk, tn, ka, halfk, nky, st); break;
     }
 }

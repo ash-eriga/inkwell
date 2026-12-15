@@ -1,0 +1,300 @@
+use std::collections::BTreeSet;
+
+use inkwell_core::{Error, Result};
+use inkwell_cuda::arena::{DeviceSlice, PinnedRing, VramArena};
+use inkwell_cuda::{qwen4 as k, stream::CudaStream, sys};
+
+use super::profile;
+
+pub(super) const SEATS: usize = 4224;
+pub(super) const STRIDE: usize = 2056;
+const B: usize = k::KV_NVFP4_CELL_BYTES;
+
+#[derive(Debug)]
+struct Seats {
+    cell_to_slot: Vec<i32>,
+    slot_owner: Vec<i32>,
+    slot_stamp: Vec<u64>,
+    free_list: Vec<u32>,
+    stamp: u64,
+}
+
+impl Seats {
+    fn new(cap: usize, seats: usize) -> Self {
+        Self {
+            cell_to_slot: vec![-1; cap],
+            slot_owner: vec![-1; seats],
+            slot_stamp: vec![0; seats],
+            free_list: (0..seats as u32).rev().collect(),
+            stamp: 0,
+        }
+    }
+
+    fn invalidate(&mut self, end: usize) {
+        for (s, owner) in self.slot_owner.iter_mut().enumerate() {
+            if *owner >= 0 && *owner as usize >= end {
+                self.cell_to_slot[*owner as usize] = -1;
+                *owner = -1;
+                self.free_list.push(s as u32);
+            }
+        }
+    }
+
+    fn begin_visit(&mut self, keep: bool) {
+        if !keep {
+            self.invalidate(0);
+        }
+    }
+
+    fn plan_wave(&mut self, needed: &BTreeSet<i32>) -> Vec<(usize, i32)> {
+        assert!(needed.len() <= self.slot_owner.len());
+        self.stamp += 1;
+        let mut misses = Vec::new();
+        for &c in needed {
+            let s = self.cell_to_slot[c as usize];
+            if s < 0 {
+                misses.push(c);
+            } else {
+                self.slot_stamp[s as usize] = self.stamp;
+            }
+        }
+        let mut victims = Vec::new();
+        if misses.len() > self.free_list.len() {
+            victims.extend((0..self.slot_owner.len()).filter(|&s| {
+                self.slot_owner[s] >= 0 && self.slot_stamp[s] != self.stamp
+            }));
+            victims.sort_unstable_by_key(|&s| (self.slot_stamp[s], s));
+        }
+        let mut victims = victims.into_iter();
+        misses.into_iter().map(|c| {
+            let s = self.free_list.pop().map_or_else(
+                || victims.next().expect("wave fits") , |s| s as usize);
+            let old = self.slot_owner[s];
+            if old >= 0 {
+                self.cell_to_slot[old as usize] = -1;
+            }
+            self.slot_owner[s] = c;
+            self.slot_stamp[s] = self.stamp;
+            self.cell_to_slot[c as usize] = s as i32;
+            (c as usize, s as i32)
+        }).collect()
+    }
+}
+
+fn wave(rows: &[Vec<i32>], capacity: usize) -> (usize, BTreeSet<i32>) {
+    let mut union = BTreeSet::new();
+    for (r, row) in rows.iter().enumerate() {
+        let overflow = union.len() + row.iter().filter(|c| !union.contains(*c)).count() > capacity;
+        if overflow {
+            return (r, union);
+        }
+        union.extend(row);
+    }
+    (rows.len(), union)
+}
+
+#[derive(Debug)]
+pub(super) struct Layer {
+    bytes: Vec<u8>,
+    seats: Seats,
+}
+
+impl Layer {
+    pub(super) fn new(cap: usize) -> Result<Self> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(cap * B)
+            .map_err(|_| Error::Invalid("NVFP4 RAM KV allocation failed".into()))?;
+        bytes.resize(cap * B, 0);
+        // Account for physical backing before sizing the expert preload.
+        for page in bytes.chunks_mut(4096) {
+            std::hint::black_box(page)[0] = 0;
+        }
+        Ok(Self { bytes, seats: Seats::new(cap, SEATS) })
+    }
+
+    pub(super) fn truncate(&mut self, end: usize) {
+        self.seats.invalidate(end);
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Work {
+    packed: DeviceSlice,
+    stage: DeviceSlice,
+    scatter_ids: DeviceSlice,
+    ids: DeviceSlice,
+    counts: DeviceSlice,
+    keep: bool,
+}
+
+impl Work {
+    pub(super) fn bytes(&self) -> usize {
+        self.packed.len() + self.stage.len() + self.scatter_ids.len()
+            + self.ids.len() + self.counts.len()
+    }
+
+    pub(super) fn new(arena: &mut VramArena, rows: usize) -> Result<Self> {
+        Ok(Self {
+            packed: arena.alloc(rows * B)?,
+            stage: arena.alloc(SEATS * B)?,
+            scatter_ids: arena.alloc(SEATS * 4)?,
+            ids: arena.alloc(rows * STRIDE * 4)?,
+            counts: arena.alloc(rows * 4)?,
+            keep: std::env::var("INKWELL_Q4_KV_CACHE").as_deref() != Ok("0"),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attend(
+        &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, k_raw: &DeviceSlice,
+        v: &DeviceSlice, q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
+        scratch: &DeviceSlice, selected: &[Vec<i32>], online: bool,
+        ring: &mut PinnedRing, stream: &CudaStream,
+    ) -> Result<()> {
+        let rows = selected.len();
+        let end = pos + rows;
+        if end > layer.bytes.len() / B || selected.iter().enumerate().any(|(r, ids)| {
+            ids.is_empty() || ids.len() > STRIDE
+                || ids.windows(2).any(|p| p[0] >= p[1])
+                || ids.iter().any(|&id| id < 0 || id as usize > pos + r)
+        }) {
+            return Err(Error::Invalid("invalid NVFP4 KV selection".into()));
+        }
+        let packed = self.packed.range(0, rows * B);
+        k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)?;
+        layer.seats.begin_visit(self.keep);
+        let new_cells = (pos as i32..end as i32).collect();
+        let new = layer.seats.plan_wave(&new_cells);
+        debug_assert_eq!(new.len(), rows);
+        upload_ids(&self.scatter_ids, new.iter().map(|&(_, s)| s), ring, stream)?;
+        k::kv_scatter_nvfp4(&packed, &self.scatter_ids, slab, rows, stream)?;
+        let append = ring.alloc(rows * B)?;
+        sys::memcpy_async(append.ptr().cast(), packed.as_const_ptr().cast(), rows * B,
+            sys::MEMCPY_D2H, stream.raw())?;
+        stream.synchronize()?;
+        layer.bytes[pos * B..end * B].copy_from_slice(&append.as_slice()[..rows * B]);
+        ring.reset();
+
+        let row_bytes = k::N_HEAD * k::HEAD_DIM * 4;
+        let mut first = 0;
+        let mut waves = 0;
+        while first < rows {
+            let (n, needed) = wave(&selected[first..], SEATS);
+            let entrants = layer.seats.plan_wave(&needed);
+            profile::count("kv_ram_lookups", needed.len() as u64);
+            profile::count("kv_ram_hits", (needed.len() - entrants.len()) as u64);
+            profile::count("kv_ram_entrants", entrants.len() as u64);
+            let old_count = entrants.iter().take_while(|&&(c, _)| c < pos).count();
+            profile::count("kv_ram_bytes_h2d", (old_count * B) as u64);
+            if old_count != 0 {
+                let mut pinned = ring.alloc(old_count * B)?;
+                for (i, &(c, _)) in entrants[..old_count].iter().enumerate() {
+                    pinned.as_mut_slice()[i * B..(i + 1) * B]
+                        .copy_from_slice(&layer.bytes[c * B..(c + 1) * B]);
+                }
+                sys::memcpy_async(self.stage.as_ptr().cast(), pinned.ptr().cast(),
+                    old_count * B, sys::MEMCPY_H2D, stream.raw())?;
+            }
+            for (i, &(c, _)) in entrants.iter().enumerate().skip(old_count) {
+                let src = packed.range((c - pos) * B, B);
+                let dst = self.stage.range(i * B, B);
+                sys::memcpy_async(dst.as_ptr().cast(), src.as_const_ptr().cast(), B,
+                    sys::MEMCPY_D2D, stream.raw())?;
+            }
+            if !entrants.is_empty() {
+                upload_ids(&self.scatter_ids, entrants.iter().map(|&(_, s)| s), ring, stream)?;
+                k::kv_scatter_nvfp4(&self.stage, &self.scatter_ids, slab, entrants.len(), stream)?;
+            }
+            let active = &selected[first..first + n];
+            upload_ids(&self.ids, active.iter().flat_map(|row| {
+                row.iter().map(|&c| layer.seats.cell_to_slot[c as usize])
+                    .chain(std::iter::repeat_n(0, STRIDE - row.len()))
+            }), ring, stream)?;
+            upload_ids(&self.counts, active.iter().map(|row| row.len() as i32), ring, stream)?;
+            let start = first * row_bytes;
+            let len = n * row_bytes;
+            let (q, gate, out) = (q.range(start, len), gate.range(start, len), out.range(start, len));
+            if online {
+                k::attn_online_nvfp4_rows(slab, &self.ids, &self.counts, &q, &gate, &out, n, stream)?;
+            } else {
+                k::attn_nvfp4_rows(slab, &self.ids, &self.counts, &q, &gate, &out, scratch, n, 32, stream)?;
+            }
+            first += n;
+            waves += 1;
+            if waves % 8 == 0 && first < rows {
+                stream.synchronize()?;
+                ring.reset();
+            }
+        }
+        Ok(())
+    }
+}
+
+fn upload_ids(
+    dst: &DeviceSlice, ids: impl Iterator<Item = i32>, ring: &mut PinnedRing,
+    stream: &CudaStream,
+) -> Result<()> {
+    let bytes: Vec<_> = ids.flat_map(i32::to_le_bytes).collect();
+    let mut pinned = ring.alloc(bytes.len())?;
+    pinned.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+    sys::memcpy_async(dst.as_ptr().cast(), pinned.ptr().cast(), bytes.len(),
+        sys::MEMCPY_H2D, stream.raw())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave_protects_hits_and_evicts_oldest() {
+        let mut s = Seats::new(10, 3);
+        assert_eq!(s.plan_wave(&[0, 1, 2].into()), [(0, 0), (1, 1), (2, 2)]);
+        assert!(s.plan_wave(&[0].into()).is_empty());
+        assert_eq!(s.plan_wave(&[1, 3].into()), [(3, 2)]);
+        assert_eq!(s.cell_to_slot[1], 1);
+        assert_eq!(s.cell_to_slot[2], -1);
+    }
+
+    #[test]
+    fn cache_off_reuploads_previous_visit_but_reuses_within_visit() {
+        let mut s = Seats::new(16, 8);
+        let cells = [0, 1, 2].into();
+        assert_eq!(s.plan_wave(&cells).len(), 3);
+        s.begin_visit(true);
+        assert!(s.plan_wave(&cells).is_empty());
+        s.begin_visit(false);
+        assert_eq!(s.plan_wave(&cells).len(), 3);
+        assert!(s.plan_wave(&cells).is_empty());
+    }
+
+    #[test]
+    fn disjoint_five_rows_split_without_dropping_cells() {
+        let rows: Vec<Vec<i32>> = (0..5).map(|r| (r * 2051..(r + 1) * 2051).collect()).collect();
+        let mut start = 0;
+        for expected in [2, 2, 1] {
+            let (n, cells) = wave(&rows[start..], SEATS);
+            assert_eq!(n, expected);
+            assert_eq!(cells.len(), n * 2051);
+            start += n;
+        }
+        assert_eq!(start, rows.len());
+    }
+
+    #[test]
+    fn rollback_preserves_accepted_then_reset_reuploads_all() {
+        for accepted in 1..=5 {
+            let mut s = Seats::new(16, 8);
+            let batch: BTreeSet<_> = (0..5).collect();
+            assert_eq!(s.plan_wave(&batch).len(), 5);
+            s.invalidate(accepted);
+            for c in 0..5 {
+                assert_eq!(s.cell_to_slot[c] >= 0, c < accepted);
+            }
+            assert_eq!(s.plan_wave(&batch).len(), 5 - accepted);
+            s.invalidate(0);
+            s.invalidate(0);
+            assert_eq!(s.free_list.len(), 8);
+            assert_eq!(s.plan_wave(&batch).len(), 5);
+        }
+    }
+}

@@ -23,8 +23,8 @@
     reason = "f64 reference math narrows to f32 storage by design"
 )]
 
-use inkwell_cuda::refops;
-use inkwell_cuda::refops::qwen4 as rq;
+
+use crate::refops::qwen4 as rq;
 use inkwell_core::{Error, Qwen4Config, Result};
 use inkwell_st::{ModelDir, StDType, decode_ngram_row};
 
@@ -859,3 +859,7 @@ fn run() -> Result<()> {
     }
     Ok(())
 }
+
+#[allow(dead_code)]
+#[path = "../../inkwell-cuda/src/refops.rs"]
+mod refops;

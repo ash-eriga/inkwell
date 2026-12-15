@@ -146,12 +146,16 @@ pub fn run_layers(
     mut marks: Option<&mut super::state::RowMarks>,
     with_head: bool,
 ) -> Result<()> {
+    super::check_context(plan.ctx_cap, pos0, rows)?;
+    if with_head && !ctx.scratch.has_head() {
+        return Err(Error::Invalid("tiled prefill scratch does not support the head".into()));
+    }
     // graphs pay off at decode row counts only: a prefill chunk's launch
     // overhead is already amortized over its rows. Single-row passes only:
     // the M=4 verify enqueues a cross-stream `h2d_ev` wait right before the
     // first segment-4 capture, and a capture that inherits the unrecorded
     // dependency crashes on replay (CUDA 700, deterministic at M=4).
-    let segs_on = plan.graphs.on() && rows == 1;
+    let segs_on = graph_eligible(ctx.scratch.has_head(), plan.graphs.on(), rows);
     for il in 0..ctx.w.config.n_layer {
         let l = &ctx.w.layers[il as usize];
         if plan.ple.is_some() && il == 1 {
@@ -183,9 +187,11 @@ pub fn run_layers(
             let Some(st) = plan.rec[il as usize].as_ref() else {
                 return Err(Error::Invalid("plan missing the layer's state".to_owned()));
             };
-            deltanet_conv(ctx, l, st, rows, pos0)?;
-            run_seg(&mut plan.graphs, (il, 1, rows), ctx.compute, segs_on, || {
-                deltanet_delta(ctx, st, l, rows)
+            let commit_chunk = rows > 1 && !with_head && marks.is_none();
+            deltanet_conv(ctx, l, st, rows, pos0, commit_chunk, marks.is_some())?;
+            let segment = if commit_chunk { 5 } else { 1 };
+            run_seg(&mut plan.graphs, (il, segment, rows), ctx.compute, segs_on, || {
+                deltanet_delta(ctx, st, l, rows, commit_chunk)
             })?;
         } else {
             full_attn_rows(ctx, plan, l, il, rows, pos0, marks.as_deref_mut())?;
@@ -195,7 +201,7 @@ pub fn run_layers(
             let t2 = ctx.scratch.all("t2");
             let y = ctx.scratch.all("y");
             run_seg(&mut plan.graphs, (il, 1, rows), ctx.compute, segs_on, || {
-                exl3_proj(o_proj, &attn_out, &xh, &t2, &y, rows, ctx.compute)
+                exl3_proj(o_proj, &attn_out, &xh, &t2, &y, rows, ctx.scratch.w_q8(), ctx.compute)
             })?;
         }
         profile::mark("attn", ctx.compute)?;
@@ -221,7 +227,7 @@ pub fn run_layers(
         // ---- the router's draws: device pager on the decode path (no host
         // sync), else the host pager resolve ----
         let ids = ctx.scratch.all("moe_ids");
-        let dp_on = dp.is_some() && rows <= super::MAX_ROWS;
+        let dp_on = dp.is_some() && rows <= 4;
         let route = if dp_on {
             None
         } else {
@@ -348,7 +354,8 @@ fn hc_mix(
         k::NormReduce::Parallel,
         ctx.compute,
     )?;
-    glue::gemv_f16(
+    glue::gemv_f16_pf(
+        ctx.scratch.w_q8(),
         &ctx.w.dir,
         down,
         &xn,
@@ -371,7 +378,8 @@ fn hc_mix(
         ctx.compute,
     )?;
     k::hc_pre_act(&li_rank, rows, k::HC_RANK, k::HC_RANK, 0.25, ctx.compute)?;
-    glue::gemv_f16(
+    glue::gemv_f16_pf(
+        ctx.scratch.w_q8(),
         &ctx.w.dir,
         up,
         &li_rank,
@@ -412,6 +420,7 @@ pub fn exl3_proj(
     t: &DeviceSlice,
     y: &DeviceSlice,
     rows: usize,
+    w_q8: Option<&DeviceSlice>,
     stream: &CudaStream,
 ) -> Result<()> {
     let nky = nky_of(w.k);
@@ -419,14 +428,25 @@ pub fn exl3_proj(
         exl3::had_in(x, &w.suh, xh, w.k, stream)?;
         exl3::gemv_m1(&w.trel, xh, t, w.k, w.n, w.rate, nky, stream)?;
         exl3::had_out(t, &w.svh, y, w.n, nky, w.n, stream)?;
-    } else if rows <= 4 {
+    } else if rows <= super::MAX_ROWS {
         exl3::had_in_b(x, &w.suh, xh, w.k, rows, stream)?;
         exl3::gemv_batched(&w.trel, xh, t, rows, w.k, w.n, w.rate, nky, stream)?;
         exl3::had_out_b(t, &w.svh, y, w.n, nky, rows * w.n, rows, stream)?;
     } else {
+        exl3_proj_pf_raw(w, x, xh, t, rows, w_q8, stream)?;
+        exl3::had_out_pf(t, &w.svh, y, rows, w.n, stream)?;
+    }
+    Ok(())
+}
+
+fn exl3_proj_pf_raw(
+    w: &Exl3W, x: &DeviceSlice, xh: &DeviceSlice, t: &DeviceSlice, rows: usize,
+    w_q8: Option<&DeviceSlice>, stream: &CudaStream,
+) -> Result<()> {
+    if !exl3::try_pf_fused(exl3::PfInput::Had(x, &w.suh), &w.trel, xh, t, w_q8,
+        rows, w.k, w.n, w.rate, stream)? {
         exl3::had_in_pf(x, &w.suh, xh, rows, w.k, stream)?;
         exl3::gemm_pf(&w.trel, xh, t, rows, w.k, w.n, w.rate, stream)?;
-        exl3::had_out_pf(t, &w.svh, y, rows, w.n, stream)?;
     }
     Ok(())
 }
@@ -460,9 +480,10 @@ fn deltanet_proj(
     let ba = ctx.scratch.all("ba");
     let bg = ctx.scratch.all("bg");
 
-    exl3_proj(in_qkv, &mixed, &xh, &t_wide, &qkv, rows, ctx.compute)?;
-    exl3_proj(in_z, &mixed, &xh, &t_z, &z, rows, ctx.compute)?;
-    glue::gemv_f16(
+    exl3_proj(in_qkv, &mixed, &xh, &t_wide, &qkv, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    exl3_proj(in_z, &mixed, &xh, &t_z, &z, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    glue::gemv_f16_pf(
+        ctx.scratch.w_q8(),
         &ctx.w.dir,
         in_ab,
         &mixed,
@@ -488,29 +509,35 @@ fn deltanet_proj(
     )
 }
 
-/// The conv pass over `q|k|v`, one launch per row (positions change every
-/// pass, so this stays outside the graphs): row `r >= 1` snapshots the ring
-/// first (the rollback target after `a` accepted rows is the ring before
-/// row `a + 1`), and the single-row launches advance the ring in row order
-/// exactly as the batched kernel would.
+/// The conv pass over `q|k|v` stays outside the graphs because positions change.
 ///
 /// # Errors
 /// Any kernel failure surfaces as [`Error`].
+#[allow(clippy::too_many_arguments, reason = "dispatch needs both commit and rollback modes")]
 fn deltanet_conv(
     ctx: &mut Ctx<'_>,
     l: &super::weights::LayerW,
     st: &super::state::RecState,
     rows: usize,
     pos0: usize,
+    commit_chunk: bool,
+    rollback: bool,
 ) -> Result<()> {
     let conv_w = need(&l.conv_w, "conv1d")?;
     let qkv = ctx.scratch.all("qkv");
     let conv_out = ctx.scratch.all("conv_out");
+    if commit_chunk && rows > super::MAX_ROWS {
+        return k::conv1d_rows(
+            &st.conv, &qkv, &conv_w.w, &conv_out, k::SSM_CONV_CHANNELS,
+            k::SSM_CONV_K, u32n(pos0), rows, k::SSM_CONV_CHANNELS,
+            k::SSM_CONV_CHANNELS, ctx.compute,
+        );
+    }
     let conv_f = (k::SSM_CONV_K - 1) * k::SSM_CONV_CHANNELS;
     for r in 0..rows {
         // snapshot only the verify batch's rows: `snaps` holds MAX_ROWS - 1
         // rollback points and nothing rolls a prefill chunk back
-        if r > 0 && r - 1 < st.snaps.len() {
+        if rollback && r > 0 && r - 1 < st.snaps.len() {
             k::conv_copy(&st.snaps[r - 1], &st.conv, conv_f, ctx.compute)?;
         }
         k::conv1d_ring(
@@ -538,6 +565,7 @@ fn deltanet_delta(
     st: &super::state::RecState,
     l: &super::weights::LayerW,
     rows: usize,
+    commit: bool,
 ) -> Result<()> {
     let ssm_norm = need(&l.ssm_norm, "norm")?;
     let out_proj = need(&l.out_proj, "out_proj")?;
@@ -550,61 +578,42 @@ fn deltanet_delta(
     let t2 = ctx.scratch.all("t2");
     let y = ctx.scratch.all("y");
 
-    let qk = k::SSM_N_K_HEAD * k::SSM_D_STATE;
-    let co = |r: usize| conv_out.range(r * k::SSM_CONV_CHANNELS * 4, k::SSM_CONV_CHANNELS * 4);
-    let qs: Vec<DeviceSlice> = (0..rows).map(|r| co(r).range(0, qk * 4)).collect();
-    let ks: Vec<DeviceSlice> = (0..rows).map(|r| co(r).range(qk * 4, qk * 4)).collect();
-    let vs: Vec<DeviceSlice> =
-        (0..rows).map(|r| co(r).range(2 * qk * 4, SDI * 4)).collect();
-    let gs: Vec<DeviceSlice> = (0..rows)
-        .map(|r| bg.range(r * 64 * 4 + 32 * 4, k::SSM_N_V_HEAD * 4))
-        .collect();
-    let bs: Vec<DeviceSlice> = (0..rows)
-        .map(|r| bg.range(r * 64 * 4, k::SSM_N_V_HEAD * 4))
-        .collect();
-    let outs: Vec<DeviceSlice> = (0..rows)
-        .map(|r| dn_out.range(r * SDI * 4, SDI * 4))
-        .collect();
-    let rows_abi = k::DeltaRows {
-        q: &qs,
-        k: &ks,
-        v: &vs,
-        gate: &gs,
-        beta: &bs,
-        out: &outs,
-    };
-    // The chained delta step caps at 4 rows: within a group, row 0 commits
-    // and rows 1.. withhold into the pending slots, which the caller folds
-    // (the verify's rollback semantics). A wider batch — prefill — runs
-    // 4-row groups and folds each group's withheld updates right after it,
-    // in ascending order, so every row commits exactly as a serial pass
-    // would.
-    if rows <= 4 {
-        k::deltanet_step_multi(
-            &st.state,
-            &rows_abi,
-            &st.pending,
-            k::DELTANET_PENDING,
-            k::SSM_N_K_HEAD,
-            k::SSM_N_V_HEAD,
-            ctx.w.config.rms_eps,
-            ctx.compute,
-        )?;
+    if commit && rows > 1 {
+        k::deltanet_chunk(&st.state, &conv_out, &bg, &dn_out, rows, ctx.w.config.rms_eps, ctx.compute)?;
     } else {
-        for g in 0..rows.div_ceil(4) {
-            let at = g * 4;
-            let m = (rows - at).min(4);
-            let group = k::DeltaRows {
-                q: &qs[at..at + m],
-                k: &ks[at..at + m],
-                v: &vs[at..at + m],
-                gate: &gs[at..at + m],
-                beta: &bs[at..at + m],
-                out: &outs[at..at + m],
-            };
+        let qk = k::SSM_N_K_HEAD * k::SSM_D_STATE;
+        let co = |r: usize| conv_out.range(r * k::SSM_CONV_CHANNELS * 4, k::SSM_CONV_CHANNELS * 4);
+        let qs: Vec<DeviceSlice> = (0..rows).map(|r| co(r).range(0, qk * 4)).collect();
+        let ks: Vec<DeviceSlice> = (0..rows).map(|r| co(r).range(qk * 4, qk * 4)).collect();
+        let vs: Vec<DeviceSlice> =
+            (0..rows).map(|r| co(r).range(2 * qk * 4, SDI * 4)).collect();
+        let gs: Vec<DeviceSlice> = (0..rows)
+            .map(|r| bg.range(r * 64 * 4 + 32 * 4, k::SSM_N_V_HEAD * 4))
+            .collect();
+        let bs: Vec<DeviceSlice> = (0..rows)
+            .map(|r| bg.range(r * 64 * 4, k::SSM_N_V_HEAD * 4))
+            .collect();
+        let outs: Vec<DeviceSlice> = (0..rows)
+            .map(|r| dn_out.range(r * SDI * 4, SDI * 4))
+            .collect();
+        let rows_abi = k::DeltaRows {
+            q: &qs,
+            k: &ks,
+            v: &vs,
+            gate: &gs,
+            beta: &bs,
+            out: &outs,
+        };
+        // The chained delta step caps at 4 rows: within a group, row 0 commits
+        // and rows 1.. withhold into the pending slots, which the caller folds
+        // (the verify's rollback semantics). A wider batch — prefill — runs
+        // 4-row groups and folds each group's withheld updates right after it,
+        // in ascending order, so every row commits exactly as a serial pass
+        // would.
+        if rows <= super::MAX_ROWS {
             k::deltanet_step_multi(
                 &st.state,
-                &group,
+                &rows_abi,
                 &st.pending,
                 k::DELTANET_PENDING,
                 k::SSM_N_K_HEAD,
@@ -612,17 +621,40 @@ fn deltanet_delta(
                 ctx.w.config.rms_eps,
                 ctx.compute,
             )?;
-            for slot in 0..m - 1 {
-                k::deltanet_fold(
+        } else {
+            for g in 0..rows.div_ceil(4) {
+                let at = g * 4;
+                let m = (rows - at).min(4);
+                let group = k::DeltaRows {
+                    q: &qs[at..at + m],
+                    k: &ks[at..at + m],
+                    v: &vs[at..at + m],
+                    gate: &gs[at..at + m],
+                    beta: &bs[at..at + m],
+                    out: &outs[at..at + m],
+                };
+                k::deltanet_step_multi(
                     &st.state,
-                    &st.pending.range(
-                        slot * k::DELTANET_PENDING * 4,
-                        k::DELTANET_PENDING * 4,
-                    ),
+                    &group,
+                    &st.pending,
+                    k::DELTANET_PENDING,
                     k::SSM_N_K_HEAD,
                     k::SSM_N_V_HEAD,
+                    ctx.w.config.rms_eps,
                     ctx.compute,
                 )?;
+                for slot in 0..m - 1 {
+                    k::deltanet_fold(
+                        &st.state,
+                        &st.pending.range(
+                            slot * k::DELTANET_PENDING * 4,
+                            k::DELTANET_PENDING * 4,
+                        ),
+                        k::SSM_N_K_HEAD,
+                        k::SSM_N_V_HEAD,
+                        ctx.compute,
+                    )?;
+                }
             }
         }
     }
@@ -642,7 +674,7 @@ fn deltanet_delta(
         [SDI, SDI, SDI],
         ctx.compute,
     )?;
-    exl3_proj(out_proj, &dn_norm, &xh, &t2, &y, rows, ctx.compute)
+    exl3_proj(out_proj, &dn_norm, &xh, &t2, &y, rows, ctx.scratch.w_q8(), ctx.compute)
 }
 
 /// The full-attention half's input projections (static segment tail):
@@ -666,10 +698,10 @@ fn attn_proj(ctx: &mut Ctx<'_>, l: &super::weights::LayerW, rows: usize) -> Resu
     let t1 = ctx.scratch.all("t1");
     let t_idx = ctx.scratch.all("t_idx");
 
-    exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, rows, ctx.compute)?;
-    exl3_proj(k_proj, &mixed, &xh, &t1, &kk, rows, ctx.compute)?;
-    exl3_proj(v_proj, &mixed, &xh, &t1, &vv, rows, ctx.compute)?;
-    exl3_proj(idx_qk, &mixed, &xh, &t_idx, &idx, rows, ctx.compute)
+    exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    exl3_proj(k_proj, &mixed, &xh, &t1, &kk, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    exl3_proj(v_proj, &mixed, &xh, &t1, &vv, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    exl3_proj(idx_qk, &mixed, &xh, &t_idx, &idx, rows, ctx.scratch.w_q8(), ctx.compute)
 }
 
 /// The full-attention half's per-row pipeline: the indexer D2H, then per-row
@@ -712,9 +744,6 @@ fn full_attn_rows(
     let gsig = ctx.scratch.all("gsig");
     let attn_out = ctx.scratch.all("attn_out");
 
-    // The indexer outputs come back to the host once per pass: the pooled
-    // keys and their Q8_0 quantization are host-exact by construction.
-    let idx_h = d2h_f32(&idx, rows * 640, ctx.ring, ctx.compute)?;
     let freq = plan.freq;
     let bt = plan.bt;
     let attn_scr = plan.attn_scr;
@@ -722,6 +751,119 @@ fn full_attn_rows(
     let qsa_scores = plan.qsa_scores;
     let qsa_top = plan.qsa_top;
 
+    let batched = rows > 1 && marks.is_none();
+    let kv_elems = k::N_HEAD_KV * k::HEAD_DIM;
+    let q_elems = k::N_HEAD * k::HEAD_DIM;
+    if batched {
+        let counts = ctx.scratch.all("attn_counts").range(0, rows * 4);
+        sys::memset_async(counts.as_ptr().cast(), 0xff, counts.len(), ctx.compute.raw())?;
+        k::attn_qk_prep_rows(
+            &qfull, &q_norm.w, &kk, &k_norm.w, &q, &kk, &gsig, &freq, pos0, rows,
+            k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::N_ROT, ctx.w.config.rms_eps,
+            k::QkPitches { q_full: 2 * q_elems, k_raw: kv_elems, q: q_elems,
+                k: kv_elems, gate_sig: q_elems }, ctx.compute,
+        )?;
+        let layer = plan.attn[il as usize].as_mut()
+            .ok_or_else(|| Error::Invalid("plan missing the layer's attention".into()))?;
+        let cell_b = 4 * kv_elems;
+        if layer.kv_ram.is_none() {
+            glue::kv_pack_f16(&layer.kv.range(pos0 * cell_b, rows * cell_b), &kk, &vv,
+            k::N_HEAD_KV, k::HEAD_DIM, rows, kv_elems, kv_elems, ctx.ring, ctx.compute)?;
+        }
+        let idx_q = ctx.scratch.all("idx_q");
+        let qn = need(&l.idx_q_norm, "idx_q_norm")?;
+        let kn = need(&l.idx_k_norm, "idx_k_norm")?;
+        let carry = layer.acc_n;
+        let end = layer.cells + rows;
+        let pool_bytes = (carry + rows) / 4 * super::state::QSA_ROW;
+        if !layer.acc_on_device && carry != 0 {
+            let bytes: Vec<_> = layer.acc.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let mut block = ctx.ring.alloc(bytes.len())?;
+            block.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
+            sys::memcpy_async(layer.acc_dev.as_ptr().cast(), block.ptr().cast(), bytes.len(),
+                sys::MEMCPY_H2D, ctx.compute.raw())?;
+        }
+        k::qsa_indexer_prep(
+            &idx, &qn.w, &kn.w, &idx_q, &layer.acc_dev,
+            &layer.qsa.range(layer.pools * super::state::QSA_ROW, pool_bytes),
+            rows, carry, ctx.compute,
+        )?;
+        let dense = super::state::QSA_DENSE_CELLS.saturating_sub(layer.cells).min(rows);
+        let max_pools = end / 4;
+        let batch = (ctx.scratch.all("attn_batch").len()
+            / (4 * (max_pools + super::state::QSA_TOP_POOLS + 2))).clamp(1, 32);
+        for first in (dense..rows).step_by(batch) {
+            let n = (rows - first).min(batch);
+            let stride = k::IDX_N_HEAD * k::IDX_DIM * 4;
+            select_batch(ctx, layer, first, layer.cells + first + 1, n,
+                &idx_q.range(first * stride, n * stride))?;
+        }
+        layer.cells = end;
+        layer.pools = end / 4;
+        layer.acc_n = end % 4;
+        layer.acc_on_device = true;
+        let counts_dev = ctx.scratch.all("attn_counts");
+        let ids = ctx.scratch.all("sel_ids");
+        if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
+            let counts = d2h_i32(&counts_dev, rows, ctx.ring, ctx.compute)?;
+            let selected = if dense == rows { Vec::new() } else {
+                d2h_i32(&ids, rows * super::kv_ram::STRIDE, ctx.ring, ctx.compute)?
+            };
+            let cells = counts.iter().enumerate().map(|(r, &count)| {
+                if r < dense {
+                    return Ok((0..(pos0 + r + 1) as i32).collect());
+                }
+                let n = usize::try_from(count).ok().filter(|&n| n <= super::kv_ram::STRIDE)
+                    .ok_or_else(|| Error::Invalid("invalid NVFP4 QSA count".into()))?;
+                let at = r * super::kv_ram::STRIDE;
+                Ok(selected[at..at + n].to_vec())
+            }).collect::<Result<Vec<_>>>()?;
+            return work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
+                &ctx.scratch.all("attn_batch"), &cells, rows > super::MAX_ROWS, ctx.ring, ctx.compute);
+        }
+        static ONLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if rows >= 16 && *ONLINE.get_or_init(|| {
+            std::env::var("INKWELL_Q4_ATTN_ONLINE_PF").as_deref() == Ok("1")
+        }) {
+            return k::attn_online_fp16_rows(
+                &layer.kv, &ids, &counts_dev, &q, &gsig, &attn_out, pos0, rows, ctx.compute,
+            );
+        }
+        let scratch = ctx.scratch.all("attn_batch");
+        let q_bytes = q_elems * 4;
+        let split_cap = if rows >= 16 {
+            static SPLITS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *SPLITS.get_or_init(|| match std::env::var("INKWELL_Q4_ATTN_PF_SPLITS").as_deref() {
+                Ok("4") => 4,
+                Ok("8") => 8,
+                _ => 32,
+            })
+        } else {
+            32
+        };
+        for r in (0..rows).step_by(8) {
+            let n = (rows - r).min(8);
+            k::attn_fp16_rows(&layer.kv, &ids.range(r * 2056 * 4, n * 2056 * 4),
+                &counts_dev.range(r * 4, n * 4), &q.range(r * q_bytes, n * q_bytes),
+                &gsig.range(r * q_bytes, n * q_bytes), &attn_out.range(r * q_bytes, n * q_bytes),
+                &scratch, pos0 + r, n, split_cap, ctx.compute)?;
+        }
+        return Ok(());
+    }
+
+    let idx_h = d2h_f32(&idx, rows * 640, ctx.ring, ctx.compute)?;
+    let layer = plan.attn[il as usize].as_mut()
+        .ok_or_else(|| Error::Invalid("plan missing the layer's attention".into()))?;
+    if layer.acc_on_device {
+        if layer.acc_n == 0 {
+            layer.acc.fill(0.0);
+        } else {
+            layer.acc = d2h_f32(&layer.acc_dev, k::IDX_DIM, ctx.ring, ctx.compute)?;
+        }
+        layer.acc_on_device = false;
+    }
+
+    let mut ram_cells = Vec::new();
     for r in 0..rows {
         let pos = pos0 + r;
         let layer = plan.attn[il as usize]
@@ -737,37 +879,41 @@ fn full_attn_rows(
         let attn_r = attn_out.range(r * attn_w, attn_w);
         // sparse if this token's append takes the layer past the dense boundary
         let sparse = layer.cells + 1 > super::state::QSA_DENSE_CELLS;
-        k::attn_qk_prep(
-            &qfull_r,
-            &q_norm.w,
-            &kk_r,
-            &k_norm.w,
-            &q_r,
-            &kk_r,
-            &gsig_r,
-            &freq,
-            pos,
-            k::N_HEAD,
-            k::N_HEAD_KV,
-            k::HEAD_DIM,
-            k::N_ROT,
-            ctx.w.config.rms_eps,
-            ctx.compute,
-        )?;
-        // append the KV cell (flat fp16: one cell per position)
-        let cell_b = 2 * k::N_HEAD_KV * k::HEAD_DIM * 2;
-        glue::kv_pack_f16(
-            &layer.kv.range(pos * cell_b, cell_b),
-            &kk_r,
-            &vv_r,
-            k::N_HEAD_KV,
-            k::HEAD_DIM,
-            1,
-            k::N_HEAD_KV * k::HEAD_DIM,
-            k::N_HEAD_KV * k::HEAD_DIM,
-            ctx.ring,
-            ctx.compute,
-        )?;
+        {
+            k::attn_qk_prep(
+                &qfull_r,
+                &q_norm.w,
+                &kk_r,
+                &k_norm.w,
+                &q_r,
+                &kk_r,
+                &gsig_r,
+                &freq,
+                pos,
+                k::N_HEAD,
+                k::N_HEAD_KV,
+                k::HEAD_DIM,
+                k::N_ROT,
+                ctx.w.config.rms_eps,
+                ctx.compute,
+            )?;
+            // append the KV cell (flat fp16: one cell per position)
+            let cell_b = 2 * k::N_HEAD_KV * k::HEAD_DIM * 2;
+            if layer.kv_ram.is_none() {
+                glue::kv_pack_f16(
+                &layer.kv.range(pos * cell_b, cell_b),
+                &kk_r,
+                &vv_r,
+                k::N_HEAD_KV,
+                k::HEAD_DIM,
+                1,
+                k::N_HEAD_KV * k::HEAD_DIM,
+                k::N_HEAD_KV * k::HEAD_DIM,
+                ctx.ring,
+                ctx.compute,
+                )?;
+            }
+        }
         // indexer: norm the key on the host, accumulate, flush every 4th cell
         let row_at = r * 640;
         let key = idx_rmsnorm(&idx_h[row_at + 512..row_at + 640], idx_kn)?;
@@ -801,8 +947,24 @@ fn full_attn_rows(
         }
         // attend: dense over every cell below the boundary, the top-k
         // selection above it
-        let (ids, n_ids) = if sparse {
-            select_cells(ctx, layer, r, &qsa_scores, &qsa_top)?
+        let select = layer.pools > super::state::QSA_TOP_POOLS;
+        if layer.kv_ram.is_some() {
+            let cells = if select {
+                select_cells(ctx, layer, r, &qsa_scores, &qsa_top)?
+            } else {
+                (0..layer.cells as i32).collect()
+            };
+            ram_cells.push(cells);
+            continue;
+        }
+        let (ids, n_ids) = if select {
+            let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
+            let query = ctx.scratch.all("idx_q").range(r * iq_w, iq_w);
+            select_batch(ctx, layer, r, layer.cells, 1, &query)?;
+            (
+                ctx.scratch.all("sel_ids").range(r * 2056 * 4, 2056 * 4),
+                super::state::QSA_TOP_POOLS * super::state::QSA_POOL + layer.acc_n,
+            )
         } else {
             (ids_identity, layer.cells)
         };
@@ -824,7 +986,46 @@ fn full_attn_rows(
             ctx.compute,
         )?;
     }
+    let layer = plan.attn[il as usize].as_mut().expect("validated attention layer");
+    if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
+        let scratch = if rows == 1 { attn_scr } else { ctx.scratch.all("attn_batch") };
+        work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
+            &scratch, &ram_cells, false, ctx.ring, ctx.compute)?;
+    }
     Ok(())
+}
+
+// The split-attention scratch is idle until selection for the whole chunk completes.
+fn select_batch(
+    ctx: &mut Ctx<'_>, layer: &super::state::AttnState,
+    first: usize, end0: usize, rows: usize, queries: &DeviceSlice,
+) -> Result<()> {
+    const TOP: usize = super::state::QSA_TOP_POOLS;
+    const STRIDE: usize = 2056;
+    let max_pools = (end0 + rows - 1) / 4;
+    let scratch = ctx.scratch.all("attn_batch");
+    let score_bytes = rows * max_pools * 4;
+    let top_bytes = rows * TOP * 4;
+    let data_bytes = rows * 8;
+    if score_bytes + top_bytes + data_bytes > scratch.len() {
+        return Err(Error::Invalid("batched QSA scratch exhausted".into()));
+    }
+    let data = scratch.range(0, data_bytes);
+    let scores = scratch.range(data_bytes, score_bytes);
+    let top = scratch.range(data_bytes + score_bytes, top_bytes);
+    let pools = data.range(0, rows * 4);
+    let ends = data.range(rows * 4, rows * 4);
+    k::qsa_rows_metadata(&pools, &ends, end0, rows, ctx.compute)?;
+    let ids = ctx.scratch.all("sel_ids").range(first * STRIDE * 4, rows * STRIDE * 4);
+    let counts = ctx.scratch.all("attn_counts").range(first * 4, rows * 4);
+    // SAFETY: sparse rows have at least 512 completed pools; the captured
+    // prefixes and ends are generated on this stream. Top-k emits unique pool
+    // IDs, and traversal flushes every four cells before recording the end.
+    unsafe {
+        k::qsa_rows(&layer.qsa, queries, &pools,
+            &scores, &top, rows, max_pools, ctx.compute)?;
+        k::qsa_expand_rows(&top, &pools, &ends, &ids, &counts, rows, ctx.compute)
+    }
 }
 
 /// Flush the pool being filled: quantize the mean of the accumulator into
@@ -842,7 +1043,18 @@ fn flush_pool(ctx: &mut Ctx<'_>, layer: &mut super::state::AttnState) -> Result<
     let mut row = [0u8; super::state::QSA_ROW];
     q8_quantize(&mean, &mut row);
     let at = layer.pools * super::state::QSA_ROW;
-    h2d_bytes(&layer.qsa.range(at, super::state::QSA_ROW), &row, ctx.ring, ctx.compute)?;
+    let dst = layer.qsa.range(at, super::state::QSA_ROW);
+    let mut block = ctx.ring.alloc(row.len())?;
+    block.as_mut_slice()[..row.len()].copy_from_slice(&row);
+    // The scorer runs on compute too. Keep the block in the pinned ring
+    // until the next synchronized readback instead of draining per pool.
+    sys::memcpy_async(
+        dst.as_ptr().cast(),
+        block.ptr().cast(),
+        row.len(),
+        sys::MEMCPY_H2D,
+        ctx.compute.raw(),
+    )?;
     layer.pools += 1;
     layer.acc.iter_mut().for_each(|v| *v = 0.0);
     layer.acc_n = 0;
@@ -857,7 +1069,7 @@ fn select_cells(
     r: usize,
     scores: &DeviceSlice,
     top_ids: &DeviceSlice,
-) -> Result<(DeviceSlice, usize)> {
+) -> Result<Vec<i32>> {
     let n_top = super::state::QSA_TOP_POOLS.min(layer.pools);
     let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
     k::qsa_score_q8(
@@ -870,29 +1082,25 @@ fn select_cells(
     )?;
     k::qsa_topk(scores, layer.pools, n_top, top_ids, ctx.compute)?;
     let top = d2h_i32(top_ids, n_top, ctx.ring, ctx.compute)?;
+    expand_cells(top, layer.pools, layer.cells)
+}
+
+fn expand_cells(top: impl IntoIterator<Item = i32>, pools: usize, end: usize) -> Result<Vec<i32>> {
     // expand: each selected pool's four cells, then the incomplete tail
-    let mut cells: Vec<i32> = Vec::with_capacity(n_top * 4 + 4);
+    let mut cells: Vec<i32> = Vec::with_capacity(super::state::QSA_TOP_POOLS * 4 + 4);
     for p in top {
         let p = usize::try_from(p).map_err(|_| Error::Invalid("pool id < 0".to_owned()))?;
         for c in 0..super::state::QSA_POOL {
             let cell = p * super::state::QSA_POOL + c;
-            if cell < layer.cells {
+            if cell < end {
                 cells.push(i32::try_from(cell).unwrap_or(0));
             }
         }
     }
-    for c in layer.pools * super::state::QSA_POOL..layer.cells {
+    for c in pools * super::state::QSA_POOL..end {
         cells.push(i32::try_from(c).unwrap_or(0));
     }
-    cells.sort_unstable();
-    cells.dedup();
-    let n_ids = cells.len();
-    let sel = ctx
-        .scratch
-        .all("sel_ids")
-        .range(r * 2056 * 4, n_ids * 4);
-    h2d_i32(&sel, &cells, ctx.ring, ctx.compute)?;
-    Ok((sel, n_ids))
+    Ok(cells)
 }
 
 /// The FFN half's router (static segment tail): the router GEMV and the
@@ -905,7 +1113,8 @@ fn ffn_route(ctx: &mut Ctx<'_>, l: &super::weights::LayerW, rows: usize) -> Resu
     let router = ctx.scratch.all("router");
     let ids = ctx.scratch.all("moe_ids");
     let wts = ctx.scratch.all("moe_w");
-    glue::gemv_f16(
+    glue::gemv_f16_pf(
+        ctx.scratch.w_q8(),
         &ctx.w.dir,
         &l.router,
         &mixed,
@@ -944,18 +1153,37 @@ fn ffn_shared(ctx: &mut Ctx<'_>, l: &super::weights::LayerW, rows: usize) -> Res
     let t1 = ctx.scratch.all("t1");
     let t2 = ctx.scratch.all("t2");
     let half = 512 * rows;
-    exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, half * 4), rows, ctx.compute)?;
-    exl3_proj(
-        &l.sh_u,
-        &mixed,
-        &xh,
-        &t1,
-        &sh_gu.range(half * 4, half * 4),
-        rows,
-        ctx.compute,
-    )?;
-    exl3::swiglu_split(&sh_act, &sh_gu, half, rows, 512, ctx.compute)?;
-    exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, rows, ctx.compute)?;
+    let (g, u, d) = (&l.sh_g, &l.sh_u, &l.sh_d);
+    if rows > super::MAX_ROWS && g.n == 512 && u.n == 512 && d.k == 512
+        && [g.k, u.k, d.n].iter().all(|v| v.is_multiple_of(128))
+    {
+        let gt = sh_gu.range(0, half * 4);
+        let ut = sh_gu.range(half * 4, half * 4);
+        let w_q8 = ctx.scratch.w_q8();
+        let s = ctx.compute;
+        exl3_proj_pf_raw(g, &mixed, &xh, &gt, rows, w_q8, s)?;
+        exl3_proj_pf_raw(u, &mixed, &xh, &ut, rows, w_q8, s)?;
+        let scales = [&g.svh, &u.svh, &d.suh];
+        if !exl3::try_pf_fused(exl3::PfInput::SwiGlu(&gt, &ut, scales), &d.trel,
+            &xh, &t2, w_q8, rows, d.k, d.n, d.rate, s)? {
+            exl3::pf_swiglu(&gt, &ut, scales, &xh, rows, s)?;
+            exl3::gemm_pf(&d.trel, &xh, &t2, rows, d.k, d.n, d.rate, s)?;
+        }
+        exl3::had_out_pf(&t2, &d.svh, &sh_y, rows, d.n, s)?;
+    } else {
+        exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, half * 4), rows, ctx.scratch.w_q8(), ctx.compute)?;
+        exl3_proj(
+            &l.sh_u,
+            &mixed,
+            &xh,
+            &t1,
+            &sh_gu.range(half * 4, half * 4),
+            rows, ctx.scratch.w_q8(),
+            ctx.compute,
+        )?;
+        exl3::swiglu_split(&sh_act, &sh_gu, half, rows, 512, ctx.compute)?;
+        exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    }
     // the shared gate: sigmoid(dot(shexp_gate, mixed)) per row
     let sg = ctx.scratch.all("gate").range(0, rows * k::HC_MULT * 4);
     glue::gemv_f16(
@@ -1031,7 +1259,7 @@ pub fn head(ctx: &mut Ctx<'_>, rows: usize) -> Result<()> {
         0.25,
         ctx.compute,
     )?;
-    exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits, rows, ctx.compute)?;
+    exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits, rows, ctx.scratch.w_q8(), ctx.compute)?;
     glue::argmax_rows(
         &logits,
         &argmax_p,
@@ -1070,7 +1298,7 @@ pub fn q8_quantize(x: &[f32], out: &mut [u8]) {
         for i in 0..32 {
             let q = if i < src.len() {
                 let v = src[i] * inv;
-                let r = if v >= 0.0 { v + 0.5 } else { v - 0.5 };
+                let r = v.round();
                 #[expect(clippy::cast_possible_truncation, reason = "the clamp bounds it")]
                 let r = r as i32;
                 r.clamp(-127, 127)
@@ -1206,16 +1434,6 @@ fn h2d_f32(
 }
 
 /// H2D i32 values through the pinned ring onto the compute stream.
-fn h2d_i32(
-    dst: &DeviceSlice,
-    vals: &[i32],
-    ring: &mut PinnedRing,
-    stream: &CudaStream,
-) -> Result<()> {
-    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    h2d_bytes(dst, &bytes, ring, stream)
-}
-
 /// H2D raw bytes through the pinned ring onto the compute stream.
 fn h2d_bytes(
     dst: &DeviceSlice,
@@ -1238,4 +1456,14 @@ fn h2d_bytes(
     stream.synchronize()?;
     ring.reset();
     Ok(())
+}
+
+fn graph_eligible(allow_graphs: bool, enabled: bool, rows: usize) -> bool {
+    allow_graphs && enabled && rows == 1
+}
+
+#[test]
+fn transient_scratch_cannot_capture_single_row_tail() {
+    assert!(!graph_eligible(false, true, 1));
+    assert!(graph_eligible(true, true, 1));
 }

@@ -111,13 +111,14 @@ pub struct GenParams {
     pub stop: Vec<String>,
     /// Parse the chat template's thinking/tool framing out of the output.
     pub chat_mode: bool,
+    pub sampling_overrides: u8,
 }
 
 impl Default for GenParams {
     fn default() -> Self {
         Self {
             max_tokens: 2048,
-            temperature: 0.0,
+            temperature: 0.7,
             top_p: 0.95,
             top_k: 40,
             min_p: 0.05,
@@ -127,7 +128,33 @@ impl Default for GenParams {
             seed: None,
             stop: Vec::new(),
             chat_mode: true,
+            sampling_overrides: 0,
         }
+    }
+}
+
+impl GenParams {
+    pub fn with_model_defaults(&self, defaults: &Self) -> Self {
+        let mut p = self.clone();
+        if p.sampling_overrides & 1 == 0 { p.temperature = defaults.temperature; }
+        if p.sampling_overrides & 2 == 0 { p.top_p = defaults.top_p; }
+        if p.sampling_overrides & 4 == 0 { p.top_k = defaults.top_k; }
+        if p.sampling_overrides & 8 == 0 { p.min_p = defaults.min_p; }
+        p
+    }
+
+    #[cfg(any(feature = "cuda", test))]
+    fn from_generation_json(bytes: &[u8]) -> Self {
+        #[derive(serde::Deserialize)]
+        struct Config { temperature: Option<f32>, top_p: Option<f32>, top_k: Option<usize>, min_p: Option<f32> }
+        let mut p = Self::default();
+        if let Ok(c) = serde_json::from_slice::<Config>(bytes) {
+            p.temperature = c.temperature.unwrap_or(p.temperature);
+            p.top_p = c.top_p.unwrap_or(p.top_p);
+            p.top_k = c.top_k.unwrap_or(p.top_k);
+            p.min_p = c.min_p.unwrap_or(p.min_p);
+        }
+        p
     }
 }
 
@@ -205,6 +232,9 @@ pub trait Backend: Send {
 
     /// Checkpoint family, which picks the chat template and stream parser.
     fn model_kind(&self) -> ModelKind;
+    fn sampling_defaults(&self) -> GenParams { GenParams::default() }
+    #[cfg(feature = "cuda")]
+    fn runtime_summary(&self) -> Option<inkwell_engine::RuntimeSummary> { None }
 
     /// Encode `text`; `special` allows special tokens (template structure only,
     /// never user text).
@@ -411,6 +441,7 @@ const PENALTY_WINDOW: usize = 64;
 #[derive(Debug)]
 pub struct EngineBackend {
     engine: inkwell_engine::Engine,
+    sampling: GenParams,
     model_id: String,
     kind: ModelKind,
     ctx: usize,
@@ -449,6 +480,8 @@ impl EngineBackend {
             })?;
         Ok(Self {
             engine,
+            sampling: std::fs::read(model_path.join("generation_config.json"))
+                .map_or_else(|_| GenParams::default(), |b| GenParams::from_generation_json(&b)),
             model_id: label,
             kind,
             ctx: max_ctx,
@@ -459,16 +492,15 @@ impl EngineBackend {
 /// Sample one token from `logits` with one request's knobs.
 #[cfg(feature = "cuda")]
 fn sample_token(
-    logits: &[f32],
+    mut logits: Vec<f32>,
     recent: &[u32],
     sampler: &inkwell_sampler::Sampler,
     penalties: &inkwell_sampler::Penalties,
     rng: &mut inkwell_sampler::Rng,
     scratch: &mut inkwell_sampler::SamplerScratch,
 ) -> u32 {
-    let mut l = logits.to_vec();
-    inkwell_sampler::apply_penalties(&mut l, recent, penalties);
-    sampler.sample_into(&l, rng, scratch)
+    inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
+    sampler.sample_into(&logits, rng, scratch)
 }
 
 /// Route one piece of generated text through the chat-frame parser (or
@@ -516,7 +548,7 @@ fn route_event(
 }
 
 /// Earliest byte offset where any stop sequence starts in `text`.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 fn find_stop(text: &str, stop: &[String]) -> Option<usize> {
     stop.iter()
         .filter(|s| !s.is_empty())
@@ -526,13 +558,50 @@ fn find_stop(text: &str, stop: &[String]) -> Option<usize> {
 
 /// Byte offset it is safe to stream up to: every stop sequence that could
 /// still complete must stay buffered behind it.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 fn safe_flush_len(text: &str, holdback: usize) -> usize {
     let mut end = text.len().saturating_sub(holdback);
     while !text.is_char_boundary(end) {
         end -= 1;
     }
     end
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn stream_boundary(text: &mut String, stop: &[String], holdback: usize) -> (usize, bool) {
+    if let Some(end) = find_stop(text, stop) {
+        text.truncate(end);
+        (end, true)
+    } else {
+        (safe_flush_len(text, holdback), false)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stream_stop_and_final_flush() {
+    for (marker, pieces, expected) in [
+        ("STOP", &["helloSTOPsuffix"][..], "hello"),
+        ("STOP", &["helloST", "OPsuffix"][..], "hello"),
+        ("STOP", &["hello", "ST"][..], "helloST"),
+        ("終🛑", &["é🙂終", "🛑suffix"][..], "é🙂"),
+    ] {
+        let mut text = String::new();
+        let mut streamed = 0;
+        let mut actual = String::new();
+        for piece in pieces {
+            text.push_str(piece);
+            let (safe, stopped) =
+                stream_boundary(&mut text, &[marker.to_owned()], marker.len() - 1);
+            actual.push_str(&text[streamed..safe]);
+            streamed = safe;
+            if stopped {
+                break;
+            }
+        }
+        actual.push_str(&text[streamed..]);
+        assert_eq!(actual.as_bytes(), expected.as_bytes(), "pieces: {pieces:?}");
+    }
 }
 
 /// Drain `bytes` up to the last UTF-8 boundary into a fresh `String`, keeping
@@ -556,6 +625,8 @@ fn seed_now() -> u64 {
 
 #[cfg(feature = "cuda")]
 impl Backend for EngineBackend {
+    fn sampling_defaults(&self) -> GenParams { self.sampling.clone() }
+    fn runtime_summary(&self) -> Option<inkwell_engine::RuntimeSummary> { Some(self.engine.runtime_summary()) }
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -593,6 +664,7 @@ impl Backend for EngineBackend {
         sink: &mut dyn FnMut(GenChunk) -> bool,
     ) -> Result<GenStats, EngineError> {
         use inkwell_sampler::{Penalties, Rng, Sampler, SamplerScratch};
+        let params = params.with_model_defaults(&self.sampling);
 
         if prompt.is_empty() {
             return Err(EngineError::EmptyPrompt);
@@ -603,6 +675,7 @@ impl Backend for EngineBackend {
                 max_ctx: self.ctx,
             });
         }
+        let max_completion = completion_budget(self.ctx, prompt.len(), params.max_tokens);
         let sampler = Sampler {
             top_k: params.top_k,
             top_p: params.top_p,
@@ -622,8 +695,19 @@ impl Backend for EngineBackend {
         let prefill_start = Instant::now();
         let logits = self.engine.prefill(prompt).map_err(|ref e| engine_error(e))?;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        if max_completion == 0 {
+            return Ok(GenStats {
+                prompt_tokens: prompt.len(),
+                prefilled_tokens: prompt.len(),
+                completion_tokens: 0,
+                prefill_ms,
+                decode_ms: 0.0,
+                finish_reason: "length",
+            });
+        }
         let decode_start = Instant::now();
 
+        self.engine.profile_start();
         let eos = self.engine.eos_id();
         let holdback = params
             .stop
@@ -641,20 +725,22 @@ impl Backend for EngineBackend {
         let mut streamed = 0usize;
         let mut completion_tokens = 0usize;
         let mut finish_reason = "stop";
-        let mut next = sample_token(&logits, &recent, &sampler, &penalties, &mut rng, &mut scratch);
+        let mut next = sample_token(logits, &recent, &sampler, &penalties, &mut rng, &mut scratch);
         let mut disconnected = false;
+        let greedy = params.temperature <= 0.0 && penalties.repeat == 1.0
+            && penalties.frequency == 0.0 && penalties.presence == 0.0;
+        let mut pending = Vec::new().into_iter();
         loop {
             if next == eos {
                 break;
             }
-            if completion_tokens >= params.max_tokens {
+            if completion_tokens >= max_completion {
                 finish_reason = "length";
                 break;
             }
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let logits = self.engine.step(next).map_err(|ref e| engine_error(e))?;
             recent.push(next);
             completion_tokens += 1;
             if self.engine.detokenize_into(next, &mut bytes).is_err() {
@@ -665,14 +751,14 @@ impl Backend for EngineBackend {
             let piece = utf8_take(&mut bytes);
             if !piece.is_empty() {
                 text.push_str(&piece);
-                if let Some(end) = find_stop(&text, &params.stop) {
-                    if !route_text(&text[streamed..end], parser.as_mut(), sink) {
+                let (safe, stopped) = stream_boundary(&mut text, &params.stop, holdback);
+                if stopped {
+                    if !route_text(&text[streamed..safe], parser.as_mut(), sink) {
                         disconnected = true;
                     }
-                    streamed = end;
+                    streamed = safe;
                     break;
                 }
-                let safe = safe_flush_len(&text, holdback);
                 if safe > streamed
                     && !route_text(&text[streamed..safe], parser.as_mut(), sink)
                 {
@@ -683,8 +769,27 @@ impl Backend for EngineBackend {
             if disconnected {
                 break;
             }
-            next = sample_token(&logits, &recent, &sampler, &penalties, &mut rng, &mut scratch);
+            if completion_tokens == max_completion {
+                finish_reason = "length";
+                break;
+            }
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            next = if let Some(id) = pending.next() {
+                id
+            } else if greedy {
+                pending = self.engine.step_speculative_greedy(next, max_completion - completion_tokens)
+                    .map_err(|ref e| engine_error(e))?.into_iter();
+                pending.next().ok_or(EngineError::Internal("missing greedy successor"))?
+            } else {
+                pending = self.engine.step_speculative_sampled(next, max_completion - completion_tokens,
+                    &sampler, &penalties, &mut rng, &mut scratch, &recent)
+                    .map_err(|ref e| engine_error(e))?.into_iter();
+                pending.next().ok_or(EngineError::Internal("missing sampled successor"))?
+            };
         }
+        self.engine.profile_finish(completion_tokens as u64);
         if !disconnected {
             let rest = &text[streamed.min(text.len())..];
             let _ = route_text(rest, parser.as_mut(), sink);
@@ -705,6 +810,20 @@ impl Backend for EngineBackend {
             finish_reason,
         })
     }
+}
+
+#[cfg(any(feature = "cuda", test))]
+fn completion_budget(ctx: usize, prompt: usize, requested: usize) -> usize {
+    requested.min(ctx.saturating_sub(prompt))
+}
+
+#[cfg(test)]
+#[test]
+fn completion_budget_respects_context() {
+    assert_eq!(completion_budget(8, 3, 2), 2);
+    assert_eq!(completion_budget(8, 7, usize::MAX), 1);
+    assert_eq!(completion_budget(8, 8, 1), 0);
+    assert_eq!(completion_budget(8, 3, 0), 0);
 }
 
 #[cfg(test)]
@@ -822,4 +941,14 @@ mod tests {
             "prompt has 9 tokens but the context window holds 4"
         );
     }
+}
+
+#[test]
+fn generation_json_defaults_respect_explicit_zero() {
+    let defaults = GenParams::from_generation_json(br#"{"temperature":1.0,"top_k":20,"top_p":0.95}"#);
+    let p = GenParams { temperature: 0.0, sampling_overrides: 1, ..GenParams::default() };
+    let p = p.with_model_defaults(&defaults);
+    assert_eq!(p.temperature.to_bits(), 0.0f32.to_bits());
+    assert_eq!(p.top_k, 20);
+    assert_eq!(p.min_p.to_bits(), 0.05f32.to_bits());
 }

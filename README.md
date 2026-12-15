@@ -58,52 +58,37 @@ inkwell update --rollback   # switch back to the previous installed version
 
 ## Build from Source
 
-**Requirements:** Linux x86_64, NVIDIA GPU (`sm_60` Tesla P100, `sm_61` Pascal tuned, `sm_75+` Turing/Ampere/Ada/Hopper), CUDA Toolkit 12.x, Rust toolchain (`cargo`), and `cmake`.
-
-1. Build the patched `ggml` dependency (see [third_party/ggml/README.md](third_party/ggml/README.md) for full details):
+**Requirements:** Linux x86_64, an NVIDIA GPU, CUDA Toolkit 12.x, Clang with CUDA support, and Rust (`cargo`). Inkwell v0.2 uses EXL3 checkpoints and does not require patched `ggml`.
 
 ```bash
-git clone https://github.com/ggml-org/llama.cpp.git third_party/ggml/ggml-src
-cd third_party/ggml/ggml-src
-git checkout cbb1c1c50bba81929387dea473873d1df87a6212
-git am ../patches/000[1-8]-*.patch
-git apply ../patches/0009-uncommitted-ggml-cuda.patch
-cmake -B build-inkwell-dp4a -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
-  -DCMAKE_CUDA_ARCHITECTURES="60;61;75;80;86;89;90" -DGGML_CUDA_FA=ON -DGGML_CUDA_GRAPHS=ON
-cmake --build build-inkwell-dp4a -j --target ggml ggml-base ggml-cuda ggml-cpu
-cd ../../..
+export CUDA_HOME=/usr/local/cuda  # Set this to your toolkit directory.
+cargo build --release -p inkwell-cli --features server
 ```
 
-2. Build Inkwell:
+The binary is at `target/release/inkwell`. CUDA is enabled by default; omit `--features server` if you only need the CLI. The CUDA build defaults to `sm_61`; set `INKWELL_CUDA_ARCH` to your architecture if needed. Set `INKWELL_CUDA_CC` if Clang is not installed at `/usr/bin/clang++`.
 
-```bash
-cargo build --release
-# Optional: compile only for your GPU arch for faster builds (e.g. sm_61 or sm_86)
-# INKWELL_CUDA_ARCHS=61 cargo build --release
-```
-
-The compiled binary is at `target/release/inkwell`. Add `third_party/ggml/ggml-src/build-inkwell-dp4a/bin` (and CUDA `lib64` if non-standard) to `LD_LIBRARY_PATH`, or install a small wrapper script in `~/.local/bin/inkwell`.
+The examples below use `inkwell` on your `PATH`. You can also run `./target/release/inkwell` from the workspace.
 
 ## Quick Start
 
-### Interactive Chat & Model Picker
+### Interactive Chat
 
 ```bash
-inkwell chat                    # opens EXL3 local + Hugging Face preset picker
-inkwell chat ~/models/inkling --ctx 4096 --effort none
+inkwell chat                    # uses the checkpoint if exactly one is found locally
+inkwell chat --model ~/models/inkling --ctx 4096 --effort none
 ```
 
 ### One-Shot Generation
 
 ```bash
-inkwell run ~/models/inkling -p "Explain trellis quantization in 3 bullet points." --max-tokens 256
+inkwell run --model ~/models/inkling -p "Explain trellis quantization in 3 bullet points." --max-tokens 256
 ```
 
 ### OpenAI-Compatible Server
 
 ```bash
-inkwell serve                   # opens EXL3 model picker & auto-downloader
-inkwell serve ~/models/inkling --host 127.0.0.1 --port 8080 --ctx 4096
+inkwell serve                   # uses the checkpoint if exactly one is found locally
+inkwell serve --model ~/models/inkling --host 127.0.0.1 --port 8080 --ctx 4096
 ```
 
 Test with `curl`:

@@ -542,6 +542,11 @@ impl GgufMeta {
 
 /// Load the Inkling tokenizer from the sidecar GGUF (`tokenizer.ggml.*`).
 fn load_tokenizer(dir: &Path) -> Result<Tokenizer> {
+    let json = dir.join("tokenizer.json");
+    if json.try_exists()? {
+        return Tokenizer::from_hf_json(&json, None)
+            .map_err(|e| Error::Format(format!("tokenizer: {e}")));
+    }
     let gguf_path = dir.join("Inkling-2-Mini-UD-IQ2_XXS.gguf");
     let file =
         std::fs::File::open(&gguf_path).map_err(|e| Error::Format(format!("tokenizer gguf: {e}")))?;
@@ -934,6 +939,7 @@ pub struct InklingEngine {
     /// mix row tables the visit body reads from device memory (2 x 9
     /// pointers + counts), refreshed per visit outside any graph capture
     mix_dev: DeviceSlice,
+    max_ctx: usize,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
@@ -941,6 +947,7 @@ pub struct InklingEngine {
     /// V triplets at 3*1024 (channel-major oldest/mid/newest)
     kv_conv: Vec<DeviceSlice>,
     sc: Box<Scratch>,
+    loopcd: Option<LoopCd>,
     /// per-slot device conv triplets for the attn-post / ffn-post regions
     conv_a: Vec<DeviceSlice>,
     conv_f: Vec<DeviceSlice>,
@@ -962,9 +969,8 @@ pub struct InklingEngine {
     route_q: std::collections::VecDeque<(u32, usize)>,
     /// a full-visit graph capture is in progress: sub-segments inline
     capturing_visit: bool,
-    /// whole-token graph exec: all 48 visits in one captured graph,
-    /// launched once per decode token (`INKWELL_NO_TOKEN_GRAPH` opts out)
-    token_exec: Option<sys::cudaGraphExec_t>,
+    /// Whole-token graph executables, indexed as [no head, greedy head].
+    token_exec: [Option<sys::cudaGraphExec_t>; 2],
     /// a whole-token capture is in progress: per-visit scalars come from
     /// the visit's staging slice, the pump and event records stay outside
     token_mode: bool,
@@ -1015,13 +1021,44 @@ impl Drop for InklingEngine {
                 sys::graph_exec_destroy(*exec);
             }
         }
-        if let Some(exec) = self.token_exec {
+        for exec in self.token_exec.into_iter().flatten() {
             // SAFETY: owned by this engine, dropped once.
             unsafe {
                 sys::graph_exec_destroy(exec);
             }
         }
     }
+}
+
+#[cfg(test)]
+mod phase20b_tests {
+    use super::*;
+
+    #[test]
+    fn shared_swa_requires_unmodified_inputs_with_equal_weights() {
+        assert!(shared_swa_input(true, false, [1; 3]));
+        assert!(!shared_swa_input(false, false, [1; 3]));
+        assert!(!shared_swa_input(true, true, [1; 3]));
+        assert!(!shared_swa_input(true, false, [1, 2, 1]));
+        assert!(!shared_swa_input(true, false, [1, 1, 2]));
+    }
+
+    #[test]
+    fn token_staging_covers_each_visit_without_overlap() {
+        let arena = std::hint::black_box(ST_TOTSIZE);
+        let mix = ST_MIX..ST_MIX + 48 * ST_MIX_SLICE;
+        let scalars = ST_VSCALAR..ST_VSCALAR + 48 * ST_VSLICE;
+        assert_eq!(mix.end, scalars.start);
+        assert_eq!(scalars.end, arena);
+        for v in 0..48 {
+            assert!(mix.contains(&(mix.start + v * ST_MIX_SLICE)));
+            assert!(scalars.contains(&(scalars.start + v * ST_VSLICE)));
+        }
+    }
+}
+
+fn shared_swa_input(is_swa: bool, msgs: bool, weights: [usize; 3]) -> bool {
+    is_swa && !msgs && weights[0] == weights[1] && weights[0] == weights[2]
 }
 
 /// Whether `feed` also runs the output head (unembedding).
@@ -1033,6 +1070,15 @@ enum Head {
     Yes,
     /// Run the head and keep only the device argmax (greedy decode).
     Greedy,
+}
+
+struct LoopCd {
+    cfg: crate::loopcd::Config,
+    snapshot: DeviceSlice,
+    rows: usize,
+    logits: DeviceSlice,
+    weight: DeviceSlice,
+    mask: Option<DeviceSlice>,
 }
 
 impl InklingEngine {
@@ -1049,6 +1095,7 @@ impl InklingEngine {
     pub fn load(dir: &Path, max_ctx: usize) -> Result<Self> {
         let cfg = InklingConfig::inkling2_mini();
         cfg.validate()?;
+        let contrast = crate::loopcd::Config::from_env(cfg.loop_start < cfg.loop_end, cfg.n_loop)?;
         // The expert pool below claims nearly all free VRAM. With lazy module
         // loading the kernels page in lazily AFTER that, and the first big
         // launch OOMs on a full card; load everything up front so the pool
@@ -1320,6 +1367,29 @@ impl InklingEngine {
         let scratch_bytes = sc.1;
         let sc = sc.0;
         let sc = Box::new(sc);
+        let tokenizer = load_tokenizer(dir)?;
+        let eos = tokenizer.eos_id().unwrap_or(200_006);
+        let loopcd = if contrast.mode == crate::loopcd::Mode::Off {
+            None
+        } else {
+            let mask = if contrast.protect && contrast.mode != crate::loopcd::Mode::Hidden {
+                let mut bits = tokenizer.control_token_mask(200_058);
+                if eos < 200_058 {
+                    bits[eos as usize / 32] |= 1 << (eos % 32);
+                }
+                let bytes: Vec<_> = bits.into_iter().flat_map(u32::to_le_bytes).collect();
+                Some(up.upload(&bytes)?)
+            } else {
+                None
+            };
+            Some(LoopCd {
+                cfg: contrast, rows: 0, snapshot: alloc_f32(33 * 2304)?,
+                logits: alloc_f32(201_088)?, weight: alloc_f32(1)?, mask,
+            })
+        };
+        let loopcd_bytes = loopcd.as_ref().map_or(0, |s| {
+            s.snapshot.len() + s.logits.len() + s.weight.len() + s.mask.as_ref().map_or(0, DeviceSlice::len)
+        });
 
         // ---- expert pool: pinned host blobs + VRAM LFU slots. Queried after
         // every fixed allocation so the pool takes exactly the free VRAM that
@@ -1341,10 +1411,9 @@ impl InklingEngine {
             .collect::<Result<Vec<_>>>()?;
         let visits_vec: Vec<(u32, u32)> = cfg.visits().collect();
 
-        let tokenizer = load_tokenizer(dir)?;
-        let eos = tokenizer.eos_id().unwrap_or(200_006);
         let eng = Self {
             cfg,
+            loopcd,
             stream,
             up,
             down: PinnedRing::new(64 << 20, 8 << 20)?,
@@ -1356,6 +1425,7 @@ impl InklingEngine {
             kvoff_dev: alloc_i32(1)?,
             mix_dev: alloc_bytes(48 * 168)?,
             tok_dev: alloc_f32(48 * 4)?,
+            max_ctx,
             kv_cap,
             kv_k,
             kv_v,
@@ -1371,7 +1441,7 @@ impl InklingEngine {
             route_ev: (0..128).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>()?,
             route_q: std::collections::VecDeque::new(),
             capturing_visit: false,
-            token_exec: None,
+            token_exec: [None; 2],
             token_mode: false,
             token_slots: Vec::new(),
             block_slots: Vec::new(),
@@ -1381,7 +1451,7 @@ impl InklingEngine {
             bank_out_active: None,
             bank_next: 0,
             visits: visits_vec,
-            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes,
+            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes,
             pinned_bytes: pool_host_bytes,
             ev_t0: CudaEvent::timing()?,
             ev_t1: CudaEvent::timing()?,
@@ -1421,7 +1491,7 @@ fn pool_bytes(slot_stride: usize) -> usize {
     let reserve = std::env::var("INKWELL_POOL_RESERVE_MB")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .map_or(768, |mb| mb.saturating_mul(1 << 20));
+        .map_or(1024 << 20, |mb| mb.saturating_mul(1 << 20));
     let free = sys::device_info(0).map_or(0, |i| i.free_mem);
     // 90% cap: free_mem drifts (desktop spikes, internal driver pools) and a
     // failed pool alloc aborts the load
@@ -1852,6 +1922,30 @@ fn copy_expert(
 /// allocated bytes.
 type KvArenas = (Vec<ink::InkKvSlot>, Vec<DeviceSlice>, Vec<DeviceSlice>, Vec<usize>, usize);
 
+fn position_fits_context(runtime: usize, training: usize, pos: usize) -> bool {
+    pos < runtime.min(training)
+}
+
+fn swa_window_start(pos: usize, live: usize) -> usize {
+    pos + 1 - live
+}
+
+#[test]
+fn swa_window_movement() {
+    for (pos, start) in [(1023, 0), (1024, 1), (1151, 128)] {
+        assert_eq!(swa_window_start(pos, 1024), start);
+    }
+}
+
+#[test]
+fn position_checks_allocated_and_training_context() {
+    assert!(position_fits_context(8192, 16384, 4096));
+    assert!(position_fits_context(8192, 16384, 8191));
+    assert!(!position_fits_context(8192, 16384, 8192));
+    assert!(!position_fits_context(8192, 16384, 8193));
+    assert!(!position_fits_context(16384, 8192, 8192));
+}
+
 fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> {
     let mut slots = Vec::new();
     let mut ks = Vec::new();
@@ -2040,7 +2134,7 @@ impl InklingEngine {
     /// use. Captured work does not execute, so the first call instantiates
     /// and then launches: both paths leave the segment executed exactly once.
     fn run_seg(&mut self, key: u32, build: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        if std::env::var_os("INKWELL_NO_GRAPHS").is_some() {
+        if self.loopcd.is_some() || std::env::var_os("INKWELL_NO_GRAPHS").is_some() {
             // debug escape hatch: run the segment's launches directly
             return build(self);
         }
@@ -2261,6 +2355,7 @@ impl InklingEngine {
         v: usize,
         layer_ix: usize,
         is_swa: bool,
+        shared_swa: bool,
         cap: usize,
         bstride: usize,
         nkv_live: usize,
@@ -2268,6 +2363,8 @@ impl InklingEngine {
         kv_off: usize,
     ) -> Result<()> {
         let stream = &self.stream;
+        let kin = if shared_swa { &self.sc.in0 } else { &self.sc.in1 };
+        let vin = if shared_swa { &self.sc.in0 } else { &self.sc.in2 };
         // token mode: the scalars live in this visit's slice of the
         // once-per-token `tok_dev` upload; the kernels dereference the
         // slice, so no per-visit H2D nodes ride the graph. The shared
@@ -2329,7 +2426,7 @@ impl InklingEngine {
             const WR: usize = 49_408;
             const WG: usize = 55_296;
             let weights = [wq, wk, wv, wr, wg];
-            let inputs = [&self.sc.in0, &self.sc.in1, &self.sc.in2, &self.sc.in0, &self.sc.in0];
+            let inputs = [&self.sc.in0, kin, vin, &self.sc.in0, &self.sc.in0];
             let outs = [
                 erng(&self.sc.qkvr_proj, 0, 3072),
                 erng(&self.sc.qkvr_proj, 3 * 3072, 1024),
@@ -2376,13 +2473,13 @@ impl InklingEngine {
             exl3::dense_gemv_batchf(&args, stream)?;
         } else {
             wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 0, 3072), stream)?;
-            wk.forward(&self.sc.in1, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
-            wv.forward(&self.sc.in2, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 4 * 3072, 1024), stream)?;
+            wk.forward(kin, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
+            wv.forward(vin, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 4 * 3072, 1024), stream)?;
             wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 2 * 3072, 384), stream)?;
             wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)?;
         }
         if let (Some(kp), Some(vp)) = (&self.ws.kconv_proj[layer_ix], &self.ws.vconv_proj[layer_ix]) {
-            ink::kv_sconv(&kp.dev, &vp.dev, &self.sc.in1, &self.sc.in2, &erng(&self.sc.dynkv, 0, 32), &erng(&self.sc.dynkv, 32, 32), 32, 1152, stream)?;
+            ink::kv_sconv(&kp.dev, &vp.dev, kin, vin, &erng(&self.sc.dynkv, 0, 32), &erng(&self.sc.dynkv, 32, 32), 32, 1152, stream)?;
         }
         let kv_scale = if is_swa { 1.0 / 5.0f32.sqrt() } else { 1.0 / 3.0 };
         // mode 2 recomputes the ring distance as `nkv-1-j`, the true distance
@@ -2443,17 +2540,14 @@ impl InklingEngine {
             q_s2: 128,
             b_s2: bstride,
         };
-        // exact single-block GQA3 attention with the live length behind
-        // `nkv_dev`: the SWA ring *is* the window (cap == swa), so rows
-        // [0, live) of the row-0 view are contiguous at every position, and
-        // the grid (8 CTAs) is shape-stable for graph capture. This is
-        // origin/master's `attn_decode_gqa3_exact_dyn` path; the splitw
-        // chain below remains as the fallback. With `use_dnk` the host
-        // length is the capacity the shared-memory block is sized from, so
-        // a capacity past `EXACT_MAX_NKV` (48 KiB block limit on sm_61)
-        // must take the splitw chain.
+        // A captured compact SWA window can move after capture. Only split
+        // attention consumes the live device offset; keep that graph topology
+        // even when the window still starts at row zero.
         let nkv_arg = if use_dnk { cap } else { nkv_live };
-        if std::env::var_os("INKWELL_ATTN_SPLIT").is_some() || nkv_arg > ink::EXACT_MAX_NKV {
+        if (use_dnk && is_swa)
+            || std::env::var_os("INKWELL_ATTN_SPLIT").is_some()
+            || nkv_arg > ink::EXACT_MAX_NKV
+        {
             ink::attn_decode_split(
                 &k_view,
                 &v_view,
@@ -2597,6 +2691,11 @@ impl InklingEngine {
         self.head_unembed()?;
         let stream = &self.stream;
         ink::softcap(&self.sc.logits, 201_088, self.cfg.softcap, stream)?;
+        self.stage_argmax(k_log)
+    }
+
+    fn stage_argmax(&self, k_log: usize) -> Result<()> {
+        let stream = &self.stream;
         kernels::argmax_f32(&self.sc.logits, &self.sc.arg_id, &self.sc.arg_val, k_log, 1, stream)?;
         sys::memcpy_async(
             self.stage.dst(ST_ARG).cast(),
@@ -2665,7 +2764,7 @@ impl InklingEngine {
                 self.stage.write_f32(ST_TAU, &[tau]);
             }
             self.stage.write_u32(ST_NKV, u32::try_from(n_kv).unwrap_or(u32::MAX));
-            let kv_off = if is_swa { (pos as usize + 1 - n_kv) * 256 } else { 0 };
+            let kv_off = if is_swa { swa_window_start(pos as usize, n_kv) * 256 } else { 0 };
             if is_swa {
                 self.stage.write_u32(ST_KVOFF, u32::try_from(kv_off / 256).unwrap_or(u32::MAX));
             }
@@ -2718,7 +2817,7 @@ impl InklingEngine {
                 self.stream.raw(),
             )?;
         }
-        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+        if self.loopcd.is_none() && FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
             && std::env::var_os("INKWELL_NO_GRAPHS").is_none()
             && std::env::var_os("INKWELL_NO_VISIT_GRAPH").is_none()
         {
@@ -2802,6 +2901,17 @@ impl InklingEngine {
         let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
         // token mode reads this visit's slice of the once-per-token bulk
         // upload (42 f32 = 168 B per visit)
+        let (aw_off, _) = self.ws.g_attn_norm(layer_ix);
+        let weights = if is_swa {
+            [aw_off; 3]
+        } else {
+            [
+                self.ws.g_q_inp(layer_ix).0,
+                self.ws.g_k_inp(layer_ix).0,
+                self.ws.g_v_inp(layer_ix).0,
+            ]
+        };
+        let shared_swa = shared_swa_input(is_swa, msgs, weights);
         let mbase = if self.token_mode { kv_slot * 42 } else { 0 };
         let tp = Instant::now();
         if let Some(slot) = push_slot {
@@ -2830,8 +2940,10 @@ impl InklingEngine {
                     mix_scale,
                     &self.stream,
                 )?;
-                self.d2d(&self.sc.in1, &self.sc.in0, 2304)?;
-                self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
+                if !shared_swa {
+                    self.d2d(&self.sc.in1, &self.sc.in0, 2304)?;
+                    self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
+                }
             } else {
                 for (j, dst) in [&self.sc.in0, &self.sc.in1, &self.sc.in2].into_iter().enumerate() {
                     ink::mix_ptrs_dev(
@@ -2848,8 +2960,10 @@ impl InklingEngine {
             }
         } else {
             self.d2d(&self.sc.in0, &self.sc.cur, 2304)?;
-            self.d2d(&self.sc.in1, &self.sc.cur, 2304)?;
-            self.d2d(&self.sc.in2, &self.sc.cur, 2304)?;
+            if !shared_swa {
+                self.d2d(&self.sc.in1, &self.sc.cur, 2304)?;
+                self.d2d(&self.sc.in2, &self.sc.cur, 2304)?;
+            }
         }
 
         acc(&T_MIX, tp);
@@ -2864,68 +2978,17 @@ impl InklingEngine {
         acc(&T_CTRL, tp);
         let tp = Instant::now();
         // 3. input norms (device)
-        let (aw_off, _) = self.ws.g_attn_norm(layer_ix);
-        // all three inputs norm with the shared attention weight, so the
-        // fused nvcc mul3 kernel covers every layer shape: the legacy
-        // rmsnorm(+d2d copies) chain survives behind INKWELL_NO_CTRL_FUSE's
-        // sibling escape below
-        if std::env::var_os("INKWELL_NO_RMS_MUL3").is_some() {
-            if is_swa {
-                if msgs {
-                    for dev in [&self.sc.in0, &self.sc.in1, &self.sc.in2] {
-                        kernels::rmsnorm_f32(
-                            dev,
-                            &erng(&self.ws.glue_dev, aw_off, 2304),
-                            dev,
-                            1,
-                            2304,
-                            1e-6,
-                            &self.stream,
-                        )?;
-                    }
-                } else {
-                    kernels::rmsnorm_f32(
-                        &self.sc.in0,
-                        &erng(&self.ws.glue_dev, aw_off, 2304),
-                        &self.sc.in0,
-                        1,
-                        2304,
-                        1e-6,
-                        &self.stream,
-                    )?;
-                    self.d2d(&self.sc.in1, &self.sc.in0, 2304)?;
-                    self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
-                }
-            } else {
-                let devs = [&self.sc.in0, &self.sc.in1, &self.sc.in2];
-                let offs = [
-                    self.ws.g_q_inp(layer_ix).0,
-                    self.ws.g_k_inp(layer_ix).0,
-                    self.ws.g_v_inp(layer_ix).0,
-                ];
-                let weights = [
-                    erng(&self.ws.glue_dev, offs[0], 2304),
-                    erng(&self.ws.glue_dev, offs[1], 2304),
-                    erng(&self.ws.glue_dev, offs[2], 2304),
-                ];
-                // SAFETY: the three views above are live for the launch; the
-                // kernel reads them by value (graph-capturable, fixed buffers).
-                let refs = [&weights[0], &weights[1], &weights[2]];
-                let d0 = &devs[0];
-                let d1 = &devs[1];
-                let d2 = &devs[2];
-                ink::rmsnorm_mul3(&[d0, d1, d2], &refs, &[d0, d1, d2], 2304, &self.stream)?;
+        let legacy_norm = std::env::var_os("INKWELL_NO_RMS_MUL3").is_some();
+        if shared_swa && !legacy_norm {
+            let row = &self.sc.in0;
+            ink::rmsnorm_mul1(row, &erng(&self.ws.glue_dev, aw_off, 2304), row, 2304, &self.stream)?;
+        } else if is_swa && legacy_norm {
+            let w = erng(&self.ws.glue_dev, aw_off, 2304);
+            let rows = [&self.sc.in0, &self.sc.in1, &self.sc.in2];
+            for dev in &rows[..if shared_swa { 1 } else { 3 }] {
+                kernels::rmsnorm_f32(dev, &w, dev, 1, 2304, 1e-6, &self.stream)?;
             }
         } else {
-            let weights = if is_swa {
-                [aw_off, aw_off, aw_off]
-            } else {
-                [
-                    self.ws.g_q_inp(layer_ix).0,
-                    self.ws.g_k_inp(layer_ix).0,
-                    self.ws.g_v_inp(layer_ix).0,
-                ]
-            };
             let refs = [
                 erng(&self.ws.glue_dev, weights[0], 2304),
                 erng(&self.ws.glue_dev, weights[1], 2304),
@@ -2960,12 +3023,12 @@ impl InklingEngine {
             let kv_off = if use_dnk {
                 0
             } else {
-                (pos as usize + 1 - n_kv) * 256
+                swa_window_start(pos as usize, n_kv) * 256
             };
-            self.seg_attn_build(kv_slot, layer_ix, true, cap, bstride, n_kv, use_dnk, kv_off)?;
+            self.seg_attn_build(kv_slot, layer_ix, true, shared_swa, cap, bstride, n_kv, use_dnk, kv_off)?;
         } else {
             self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 1, |s| {
-                s.seg_attn_build(kv_slot, layer_ix, false, cap, bstride, n_kv, true, 0)
+                s.seg_attn_build(kv_slot, layer_ix, false, false, cap, bstride, n_kv, true, 0)
             })?;
         }
         acc(&T_ATTN, tp);
@@ -3727,7 +3790,8 @@ impl InklingEngine {
     /// # Errors
     /// CUDA failures or context exhaustion.
     fn feed(&mut self, id: u32, head: Head) -> Result<Option<Vec<f32>>> {
-        if self.pos as usize + 1 > self.cfg.ctx_train as usize {
+        let cap = self.kv_cap.iter().copied().fold(self.max_ctx, usize::min);
+        if !position_fits_context(cap, self.cfg.ctx_train as usize, self.pos as usize) {
             return Err(Error::Invalid("context exhausted".into()));
         }
         // embedding row -> f32 -> rms x tok_norm (host, once per token)
@@ -3758,12 +3822,12 @@ impl InklingEngine {
         // head stays a plain segment behind it. The full-logits head
         // (`Head::Yes`) keeps the legacy loop: its sampler path is not on
         // the decode fast path.
-        if self.token_graph_ok() && head == Head::Greedy {
-            self.feed_token()?;
+        if self.loopcd.is_none() && self.token_graph_ok() && head != Head::Yes {
+            self.feed_token(head == Head::Greedy)?;
             return Ok(None);
         }
 
-        self.visit_loop()?;
+        self.visit_loop(head != Head::No)?;
 
         let logits = match head {
             Head::Yes => Some(self.head()?),
@@ -3795,7 +3859,7 @@ impl InklingEngine {
     ///
     /// # Errors
     /// CUDA failures or a corrupted scratch layout.
-    fn visit_loop(&mut self) -> Result<()> {
+    fn visit_loop(&mut self, with_head: bool) -> Result<()> {
         let mut loop_entered = false;
         for (v, (layer, pass)) in self.visits.clone().into_iter().enumerate() {
             if pass >= 1 && layer == self.cfg.loop_start {
@@ -3849,6 +3913,9 @@ impl InklingEngine {
                 false
             };
             self.visit(layer, v, v, msgs)?;
+            if pass > 0 && layer + 1 == self.cfg.loop_end {
+                self.loopcd_boundary(pass, with_head)?;
+            }
         }
         Ok(())
     }
@@ -3863,41 +3930,43 @@ impl InklingEngine {
     ///
     /// # Errors
     /// CUDA failures or a corrupted scratch layout.
-    fn feed_token(&mut self) -> Result<()> {
+    fn feed_token(&mut self, greedy: bool) -> Result<()> {
+        let graph_slot = usize::from(greedy);
         self.stage_visit_scalars();
-        let exec = if let Some(exec) = self.token_exec {
+        let exec = if let Some(exec) = self.token_exec[graph_slot] {
             exec
         } else {
             sys::graph_begin_capture(self.stream.raw())?;
-                self.token_mode = true;
-                self.capturing_visit = true;
-                let built = self
-                    .visit_loop()
-                    .and_then(|()| self.capture_head_tail());
-                self.token_mode = false;
-                self.capturing_visit = false;
-                match built {
-                    Ok(()) => {}
-                    Err(e) => {
-                        // unwind the partial capture; its topology is discarded
-                        if let Ok(g) = sys::graph_end_capture(self.stream.raw()) {
-                            // SAFETY: the captured topology, owned here.
-                            unsafe {
-                                sys::graph_destroy(g);
-                            }
+            self.token_mode = true;
+            self.capturing_visit = true;
+            let built = self
+                .visit_loop(false)
+                .and_then(|()| if greedy { self.capture_head_tail() } else { Ok(()) });
+            self.token_mode = false;
+            self.capturing_visit = false;
+            match built {
+                Ok(()) => {}
+                Err(e) => {
+                    // unwind the partial capture; its topology is discarded
+                    if let Ok(g) = sys::graph_end_capture(self.stream.raw()) {
+                        // SAFETY: the captured topology, owned here.
+                        unsafe {
+                            sys::graph_destroy(g);
                         }
-                        return Err(e);
                     }
+                    return Err(e);
                 }
-                let graph = sys::graph_end_capture(self.stream.raw())?;
-                let exec = sys::graph_instantiate(graph)?;
-                // SAFETY: the topology is owned by the instantiated executable now.
-                unsafe {
-                    sys::graph_destroy(graph);
-                }
-                self.token_slots = self.block_slots.clone();
-                self.token_exec = Some(exec);
-                exec
+            }
+            let graph = sys::graph_end_capture(self.stream.raw())?;
+            let exec = sys::graph_instantiate(graph);
+            // SAFETY: the topology is owned by the instantiated executable now.
+            unsafe {
+                sys::graph_destroy(graph);
+            }
+            let exec = exec?;
+            self.token_slots = self.block_slots.clone();
+            self.token_exec[graph_slot] = Some(exec);
+            exec
         };
         // one bulk H2D per token: every visit's mix table + scalars; the
         // graph's kernels dereference their own slice, so the per-visit
@@ -3922,10 +3991,13 @@ impl InklingEngine {
         // a replay skips the loop's host bookkeeping; the visit sequence is
         // deterministic, so the head's mix rows are the captured token's
         self.block_slots = self.token_slots.clone();
-        // the head rode the token graph: one sync, then the staged argmax
+        // Both graph variants reuse one pinned staging arena. Complete
+        // the replay before the next token can overwrite or reset it.
         self.stream.synchronize()?;
-        let arg = self.stage.read_f32(ST_ARG, 1);
-        self.greedy_id = f32::to_bits(arg[0]);
+        if greedy {
+            let arg = self.stage.read_f32(ST_ARG, 1);
+            self.greedy_id = f32::to_bits(arg[0]);
+        }
         self.pos += 1;
         self.up.ring.reset();
         self.down.reset();
@@ -3978,7 +4050,7 @@ impl InklingEngine {
             }
             self.stage.write_u32(vs + 4, u32::try_from(n_kv).unwrap_or(u32::MAX));
             if is_swa {
-                let kv_off = (pos as usize + 1 - n_kv) * 256;
+                let kv_off = swa_window_start(pos as usize, n_kv) * 256;
                 self.stage.write_u32(vs + 8, u32::try_from(kv_off / 256).unwrap_or(u32::MAX));
             }
         }
@@ -4006,8 +4078,22 @@ impl InklingEngine {
     /// Output head up to the softcapped logits on device.
     fn head_logits(&mut self) -> Result<()> {
         let tp = Instant::now();
+        if let Some(s) = self.loopcd.as_ref().filter(|s| s.cfg.mode != crate::loopcd::Mode::Hidden) {
+            let reference_logits = s.logits;
+            let rows = (0..s.rows)
+                .map(|i| erng(&s.snapshot, i * 2304, 2304).as_const_ptr().cast())
+                .collect::<Vec<_>>();
+            self.head_mix_norm_rows(&rows)?;
+            self.head_unembed()?;
+            self.d2d(&reference_logits, &self.sc.logits, 201_088)?;
+        }
         self.head_mix_norm()?;
         self.head_unembed()?;
+        if let Some(s) = self.loopcd.as_ref().filter(|s| s.cfg.mode != crate::loopcd::Mode::Hidden) {
+            let weight = (s.cfg.mode == crate::loopcd::Mode::Adaptive).then_some(&s.weight);
+            ink::loopcd(&self.sc.logits, &s.logits, s.mask.as_ref(), weight, 200_058,
+                s.cfg.omega, false, &self.stream)?;
+        }
         ink::softcap(&self.sc.logits, 201_088, self.cfg.softcap, &self.stream)?;
         acc(&T_HEAD, tp);
         Ok(())
@@ -4049,10 +4135,14 @@ impl InklingEngine {
     /// `cur_h` on device.
     fn head_mix_norm(&mut self) -> Result<()> {
         let rows = self.mix_rows();
+        self.head_mix_norm_rows(&rows)
+    }
+
+    fn head_mix_norm_rows(&self, rows: &[*const f32]) -> Result<()> {
         let (out_query_off, _) = self.ws.g_output_query();
         let (out_norm_off, _) = self.ws.g_out_norm();
         ink::mix_ptrs(
-            &rows,
+            rows,
             &erng(&self.ws.glue_dev, out_query_off, 2304),
             &self.sc.cur_h,
             2304,
@@ -4077,12 +4167,41 @@ impl InklingEngine {
     /// `argmax_f32` kernel contract.
     fn head_argmax(&mut self) -> Result<u32> {
         let tp = Instant::now();
-        self.head_mix_norm()?;
-        self.run_seg(u32::MAX, |s| s.seg_head_build(200_058))?;
+        if self.loopcd.is_some() {
+            self.head_logits()?;
+            self.stage_argmax(200_058)?;
+        } else {
+            self.head_mix_norm()?;
+            self.run_seg(u32::MAX, |s| s.seg_head_build(200_058))?;
+        }
         self.stream.synchronize()?;
         let arg = self.stage.read_f32(ST_ARG, 1);
         acc(&T_HEAD, tp);
         Ok(f32::to_bits(arg[0]))
+    }
+
+    fn loopcd_boundary(&mut self, pass: u32, with_head: bool) -> Result<()> {
+        let Some(s) = &self.loopcd else { return Ok(()); };
+        let hidden = s.cfg.mode == crate::loopcd::Mode::Hidden;
+        if pass == s.cfg.reference + 1 {
+            if hidden {
+                self.d2d(&erng(&s.snapshot, 0, 2304), &self.sc.cur, 2304)?;
+            } else if with_head {
+                for (i, &slot) in self.block_slots.iter().enumerate() {
+                    self.d2d(&erng(&s.snapshot, i * 2304, 2304),
+                        &erng(&self.sc.bank, slot * 2304, 2304), 2304)?;
+                }
+                self.d2d(&erng(&s.snapshot, self.block_slots.len() * 2304, 2304),
+                    &self.sc.cur, 2304)?;
+                self.loopcd.as_mut().expect("LoopCD enabled").rows = self.block_slots.len() + 1;
+            }
+        }
+        let s = self.loopcd.as_ref().expect("LoopCD enabled");
+        if hidden && pass == self.cfg.n_loop && pass != s.cfg.reference + 1 {
+            ink::loopcd(&self.sc.cur, &erng(&s.snapshot, 0, 2304), None, None, 2304,
+                s.cfg.omega, true, &self.stream)?;
+        }
+        Ok(())
     }
 
     /// Prefill prompt tokens (state only, no head) starting at the current pos.
@@ -4261,3 +4380,15 @@ fn rms_ng(x: &[f32], out: &mut [f32]) {
 }
 
 
+
+impl InklingEngine {
+    pub(crate) fn runtime_summary(&self) -> crate::RuntimeSummary {
+        crate::RuntimeSummary {
+            mtp_drafts: 0, graphs_enabled: self.token_graph_ok(), kv_mode: "swa_ring",
+            experts_resident: self.pool.host.iter().zip(&self.pool.geom)
+                .filter(|(host, _)| host.len() != 0).map(|(_, geom)| geom.len()).sum(),
+            experts_total: self.pool.geom.iter().map(|geom| geom.len()).sum(),
+            host_ram_mode: "pinned".into(),
+        }
+    }
+}

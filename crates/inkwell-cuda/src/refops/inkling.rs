@@ -20,7 +20,7 @@
 )]
 
 use super::{f16_to_f64, f64_to_f16};
-use crate::inkling::KvRing;
+use inkwell_cuda::inkling::KvRing;
 
 // ---------------------------------------------------------------- formats
 
@@ -49,12 +49,14 @@ pub fn e4m3_encode(x: f32) -> u8 {
     }
     let ib = ax.to_bits();
     let mut e = i32::from(((ib >> 23) & 0xff) as u8) - 127 + 7;
-    let mut mant = i32::from(((ib >> 20) & 7) as u8) + i32::from(((ib >> 19) & 1) as u8);
+    let mut mant = i32::from(((ib >> 20) & 7) as u8);
+    let rem = ib & 0xf_ffff;
+    mant += i32::from(rem > 0x8_0000 || (rem == 0x8_0000 && mant & 1 != 0));
     if mant == 8 {
         mant = 0;
         e += 1;
     }
-    if e >= 15 {
+    if e > 15 || (e == 15 && mant >= 7) {
         return sign | 0x7e;
     }
     sign | ((e as u8) << 3) | (mant as u8)
@@ -62,6 +64,9 @@ pub fn e4m3_encode(x: f32) -> u8 {
 
 /// E4M3 decode to f64. Exact: every E4M3 value is an f64 exactly.
 pub fn e4m3_decode(b: u8) -> f64 {
+    if b & 0x7f == 0x7f {
+        return f64::NAN;
+    }
     let sign = if b & 0x80 != 0 { -1.0 } else { 1.0 };
     let e = i32::from((b >> 3) & 15);
     let m = f64::from(b & 7);
@@ -325,7 +330,7 @@ pub fn kv_sconv(w: &[u16], x: &[f32], nrows: usize, ncols2: usize) -> Vec<f32> {
 /// scale-scaled dots of the normalized state columns with the query, then the
 /// weighted re-read of the (unnormalized) columns.
 pub fn mix_ref(cols: &[&[f32]], q: &[f32], qcols: usize, embd: usize, scale: f32) -> Vec<f32> {
-    assert!(!cols.is_empty() && cols.len() <= crate::inkling::MIX_MAX_ROWS);
+    assert!(!cols.is_empty() && cols.len() <= inkwell_cuda::inkling::MIX_MAX_ROWS);
     assert_eq!(q.len(), qcols * embd);
     let rms: Vec<f64> = cols
         .iter()
@@ -717,4 +722,21 @@ pub fn gate_router_ref(
         ids.iter().map(|&i| (prb[i] * inv) as f32).collect(),
         ids,
     )
+}
+
+#[test]
+fn e4m3_finite_roundtrips_and_midpoints() {
+    for sign in [0, 128] {
+        for b in 0u8..=126 {
+            let a = e4m3_decode(sign | b);
+            assert_eq!(e4m3_encode(a as f32), sign | b);
+            if b < 126 {
+                let mid = ((a + e4m3_decode(sign | (b + 1))) / 2.0) as f32;
+                assert_eq!(e4m3_encode(mid), sign | (b + (b & 1)));
+            }
+        }
+    }
+    assert_eq!(e4m3_encode(1.0625), 0x38);
+    assert_eq!(e4m3_encode(449.0), 0x7e);
+    assert!(e4m3_decode(0x7f).is_nan());
 }

@@ -106,39 +106,63 @@ impl Sampler {
     ///
     /// # Panics
     /// If `logits` is empty.
-    #[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
     #[must_use]
     pub fn sample_into(&self, logits: &[f32], rng: &mut Rng, scratch: &mut SamplerScratch) -> u32 {
+        let t = self.temperature;
+        if t.is_finite() && t > 0.0 && self.top_k == 0 && self.top_p_eff() >= 1.0 && self.min_p_eff() <= 0.0 {
+            assert!(!logits.is_empty(), "cannot sample an empty logits slice");
+            return finite_max(logits).map_or(0, |max| draw_full(logits, max, (1.0 / t).min(f32::MAX), rng));
+        }
+        self.weights(logits, scratch);
+        if !self.temperature.is_finite() || self.temperature <= 0.0 {
+            scratch.cand[0].0
+        } else {
+            draw(&scratch.cand, rng)
+        }
+    }
+
+    /// Materialize the same post-filter distribution that sampling uses.
+    ///
+    /// # Panics
+    /// If logits are empty.
+    #[must_use]
+    pub fn distribution(&self, logits: &[f32], scratch: &mut SamplerScratch) -> SampleDist {
+        self.weights(logits, scratch);
+        let sum: f64 = scratch.cand.iter().map(|c| f64::from(c.1)).sum();
+        let mut probs: Vec<_> = scratch.cand.iter().filter(|c| c.1 > 0.0)
+            .map(|&(id, w)| (id, f64::from(w) / sum)).collect();
+        probs.sort_unstable_by_key(|c| c.0);
+        SampleDist(probs)
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "vocab fits u32")]
+    fn weights(&self, logits: &[f32], scratch: &mut SamplerScratch) {
         assert!(!logits.is_empty(), "cannot sample an empty logits slice");
         let t = self.temperature;
         if !t.is_finite() || t <= 0.0 {
             let i = argmax(logits);
-            return if logits[i].is_finite() {
-                i as u32
-            } else {
-                argmax_finite(logits).map_or(0, |i| i as u32)
-            };
+            let i = if logits[i].is_finite() { i } else { argmax_finite(logits).unwrap_or(0) };
+            scratch.cand.clear();
+            scratch.cand.push((i as u32, 1.0));
+            return;
         }
         let inv_t = (1.0 / t).min(f32::MAX);
-        if self.top_k != 0 && self.top_k < logits.len() {
-            let max = scratch.top_k_pass(logits, self.top_k);
-            if scratch.cand.is_empty() {
-                return 0;
-            }
+        if (self.top_k != 0 && self.top_k < logits.len()) || self.top_p_eff() < 1.0 || self.min_p_eff() > 0.0 {
+            let k = if self.top_k == 0 { logits.len() } else { self.top_k.min(logits.len()) };
+            let max = scratch.top_k_pass(logits, k);
             let sum = softmax_weights(&mut scratch.cand, max, inv_t);
             apply_thresholds(&mut scratch.cand, sum, self.top_p_eff(), self.min_p_eff());
-            return draw(&scratch.cand, rng);
+        } else {
+            scratch.cand.clear();
+            if let Some(max) = finite_max(logits) {
+                scratch.cand.extend(logits.iter().enumerate().filter(|(_, l)| l.is_finite())
+                    .map(|(i, &l)| (i as u32, exp_fast((l - max) * inv_t))));
+            }
         }
-        // Full vocabulary: one exponential pass produces the denominator and
-        // the per-block partial sums that locate the drawn token, so only one
-        // 256-token block is ever evaluated twice.
-        let Some(max) = finite_max(logits) else { return 0 };
-        draw_full(logits, max, inv_t, rng)
+        if scratch.cand.is_empty() { scratch.cand.push((0, 1.0)); }
     }
 }
 
-/// Block size of the full-vocabulary draw: `DRAW_BLOCK * DRAW_BLOCKS` covers
-/// a 262,144-token vocabulary in 4 KiB of stack.
 const DRAW_BLOCK: usize = 256;
 const DRAW_BLOCKS: usize = 1024;
 
@@ -236,313 +260,6 @@ fn last_positive(logits: &[f32], max: f32, inv_t: f32) -> u32 {
     0
 }
 
-/// Reusable per-request sampling memory.
-#[derive(Debug, Default)]
-pub struct SamplerScratch {
-    /// the bounded min-heap of packed `(key, id)` candidates
-    heap: Vec<u64>,
-    /// `(id, weight)` survivors of the cut, descending by weight
-    cand: Vec<(u32, f32)>,
-}
-
-impl SamplerScratch {
-    /// Scratch sized for a `top_k` cut (at least 64 slots).
-    #[must_use]
-    pub fn new(top_k: usize) -> Self {
-        Self {
-            heap: Vec::with_capacity(top_k.max(64)),
-            cand: Vec::with_capacity(top_k.max(64)),
-        }
-    }
-
-    /// One fused pass over `logits`: keep the best `k` as packed words. The
-    /// common element costs one bit-twiddle, one compare and one branch;
-    /// only improvements enter the heap. Returns the top logit.
-    ///
-    /// The heap is a *max*-heap on the packed word: a smaller word is a
-    /// better logit, so the root is the worst kept candidate and eviction
-    /// replaces it.
-    #[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
-    fn top_k_pass(&mut self, logits: &[f32], k: usize) -> f32 {
-        self.heap.clear();
-        self.cand.clear();
-        // Phase 1: fill the cut with the first k finite logits.
-        let mut i = 0usize;
-        while i < logits.len() && self.heap.len() < k {
-            let l = logits[i];
-            i += 1;
-            if !l.is_finite() {
-                continue;
-            }
-            self.heap.push(pack(l, (i - 1) as u32));
-        }
-        // Phase 2: the hot loop is a single float compare against the kept
-        // worst logit (a register value); only beats or id-lower ties do the
-        // heap work. `NaN < x` and `NaN == x` are both false, so NaN lanes
-        // fall through to the finite check and out.
-        if self.heap.len() == k {
-            // The fill phase left an unordered array; heapify before the
-            // replace-the-root loop can trust the invariant.
-            self.build_heap();
-            let mut packed_worst = self.heap[0];
-            let mut worst = key_logit((packed_worst >> 32) as u32);
-            let mut worst_id = packed_worst as u32;
-            while i < logits.len() {
-                let l = logits[i];
-                i += 1;
-                if l < worst {
-                    continue;
-                }
-                let id = (i - 1) as u32;
-                // Exact bit equality: an equal logit must keep the lowest id.
-                #[expect(clippy::float_cmp, reason = "exact tie identity, not approximation")]
-                if l == worst && id > worst_id {
-                    continue;
-                }
-                if !l.is_finite() {
-                    continue;
-                }
-                // A strictly better logit, or an equal one with a lower id:
-                // either way the packed key is below the root's.
-                self.heap[0] = pack(l, id);
-                self.sift_down(0);
-                packed_worst = self.heap[0];
-                worst = key_logit((packed_worst >> 32) as u32);
-                worst_id = packed_worst as u32;
-            }
-        }
-        // Materialize candidates in descending weight order: the packed keys
-        // sort ascending as `u64`, which is descending by logit.
-        self.heap.sort_unstable();
-        self.cand.reserve(self.heap.len());
-        for &p in &self.heap {
-            self.cand.push((p as u32, key_logit((p >> 32) as u32)));
-        }
-        self.cand.first().map_or(0.0, |c| c.1)
-    }
-
-    /// Heapify the full buffer once, when the cut first fills.
-    fn build_heap(&mut self) {
-        let n = self.heap.len();
-        for at in (0..n / 2).rev() {
-            self.sift_down(at);
-        }
-    }
-
-    /// Push the root down until the max-heap invariant holds.
-    fn sift_down(&mut self, mut at: usize) {
-        let n = self.heap.len();
-        loop {
-            let (l, r) = (2 * at + 1, 2 * at + 2);
-            let mut max = at;
-            if l < n && self.heap[l] > self.heap[max] {
-                max = l;
-            }
-            if r < n && self.heap[r] > self.heap[max] {
-                max = r;
-            }
-            if max == at {
-                return;
-            }
-            self.heap.swap(max, at);
-            at = max;
-        }
-    }
-}
-
-/// Penalty windows up to this size sort on the stack instead of the heap.
-const PENALTY_STACK: usize = 256;
-
-/// Apply penalties to logits over `recent` tokens.
-///
-/// # Panics
-/// Never; out-of-range ids in the window are ignored.
-#[expect(clippy::cast_precision_loss, reason = "occurrence counts stay small")]
-pub fn apply_penalties(logits: &mut [f32], recent: &[u32], p: &Penalties) {
-    let repeat_on = p.repeat > 0.0 && (p.repeat - 1.0).abs() > f32::EPSILON;
-    let subtract_on = p.frequency != 0.0 || p.presence != 0.0;
-    if (!repeat_on && !subtract_on) || p.last_n == 0 {
-        return;
-    }
-    let start = recent.len().saturating_sub(p.last_n);
-    let window = &recent[start..];
-    // Sorting a compact copy is cheaper than hashing a map per token and
-    // yields the same per-token occurrence counts.
-    let mut stack = [0u32; PENALTY_STACK];
-    let mut overflow = Vec::new();
-    let ids: &mut [u32] = if window.len() <= PENALTY_STACK {
-        stack[..window.len()].copy_from_slice(window);
-        &mut stack[..window.len()]
-    } else {
-        overflow.extend_from_slice(window);
-        &mut overflow
-    };
-    ids.sort_unstable();
-    let mut pos = 0usize;
-    while pos < ids.len() {
-        let token = ids[pos];
-        let mut count = 1u32;
-        while pos + (count as usize) < ids.len() && ids[pos + count as usize] == token {
-            count += 1;
-        }
-        pos += count as usize;
-        let Some(logit) = logits.get_mut(token as usize) else {
-            continue;
-        };
-        if repeat_on {
-            if *logit > 0.0 {
-                *logit /= p.repeat;
-            } else {
-                *logit *= p.repeat;
-            }
-        }
-        if subtract_on {
-            *logit -= p.frequency * count as f32 + p.presence;
-        }
-    }
-}
-
-/// Truncate `cand` (descending weights, `sum` = the softmax denominator) to
-/// the top-p nucleus and then the min-p set, in place.
-fn apply_thresholds(cand: &mut Vec<(u32, f32)>, sum: f32, top_p: f32, min_p: f32) {
-    if cand.is_empty() {
-        return;
-    }
-    let min_thresh = if min_p > 0.0 {
-        cand[0].1 * min_p.min(1.0)
-    } else {
-        f32::NEG_INFINITY
-    };
-    let top_thresh = if sum.is_nan() { 0.0 } else { top_p * sum };
-    let mut cutoff = 0usize;
-    let mut acc = 0.0f32;
-    for (i, c) in cand.iter().enumerate() {
-        if c.1.is_nan() || c.1 < min_thresh {
-            break;
-        }
-        acc += c.1;
-        cutoff = i + 1;
-        if acc >= top_thresh {
-            break;
-        }
-    }
-    let cutoff = if cutoff == 0 { 1 } else { cutoff };
-    cand.truncate(cutoff);
-}
-
-/// Draw proportionally to the (already truncated) candidate weights.
-fn draw(cand: &[(u32, f32)], rng: &mut Rng) -> u32 {
-    let sum: f32 = cand.iter().map(|c| c.1).sum();
-    let mut r = rng.uniform() * sum;
-    for c in cand {
-        r -= c.1;
-        if r <= 0.0 {
-            return c.0;
-        }
-    }
-    cand.last().map_or(0, |c| c.0)
-}
-
-/// Descending sort key for a finite `f32`: the order-reversed monotone `u32`
-/// image of its bits, so ascending key order is descending value order.
-#[inline]
-fn desc_key(v: f32) -> u32 {
-    let b = v.to_bits();
-    !if b & 0x8000_0000 == 0 { b | 0x8000_0000 } else { !b }
-}
-
-/// Pack a token id with its descending sort key.
-#[inline]
-fn pack(l: f32, id: u32) -> u64 {
-    (u64::from(desc_key(l)) << 32) | u64::from(id)
-}
-
-/// Logit behind a [`desc_key`] value (the inverse bijection).
-#[inline]
-fn key_logit(key: u32) -> f32 {
-    let asc = !key;
-    let bits = if asc & 0x8000_0000 != 0 { asc & 0x7fff_ffff } else { !asc };
-    f32::from_bits(bits)
-}
-
-/// Replace every candidate's logit with its softmax weight and return the
-/// denominator.
-fn softmax_weights(cand: &mut [(u32, f32)], max: f32, inv_t: f32) -> f32 {
-    let mut sum = 0.0f32;
-    for c in cand.iter_mut() {
-        c.1 = exp_fast((c.1 - max) * inv_t);
-        sum += c.1;
-    }
-    sum
-}
-
-/// Index of the maximum; ties keep the first (leftmost) index.
-fn argmax(logits: &[f32]) -> usize {
-    #[cfg(target_arch = "x86_64")]
-    if avx2_fma() && logits.len() >= 8 {
-        // SAFETY: AVX2 is present (checked above).
-        return unsafe { argmax_avx2(logits) };
-    }
-    argmax_scalar(logits)
-}
-
-fn argmax_scalar(logits: &[f32]) -> usize {
-    let mut bi = 0usize;
-    let mut bv = logits[0];
-    // Unrolled in pairs so the two compares issue independently.
-    let mut i = 1usize;
-    while i + 1 < logits.len() {
-        if logits[i] > bv {
-            bi = i;
-            bv = logits[i];
-        }
-        if logits[i + 1] > bv {
-            bi = i + 1;
-            bv = logits[i + 1];
-        }
-        i += 2;
-    }
-    if i < logits.len() && logits[i] > bv {
-        bi = i;
-    }
-    bi
-}
-
-/// First index of the maximum over the finite logits only.
-fn argmax_finite(logits: &[f32]) -> Option<usize> {
-    let mut best: Option<(usize, f32)> = None;
-    for (i, &l) in logits.iter().enumerate() {
-        if l.is_finite() && best.is_none_or(|(_, bv)| l > bv) {
-            best = Some((i, l));
-        }
-    }
-    best.map(|(i, _)| i)
-}
-
-/// Maximum of the finite logits, or `None` when none is finite.
-fn finite_max(logits: &[f32]) -> Option<f32> {
-    #[cfg(target_arch = "x86_64")]
-    let best = if avx2_fma() {
-        // SAFETY: AVX2 is present (checked above).
-        unsafe { finite_max_avx2(logits) }
-    } else {
-        finite_max_scalar(logits)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let best = finite_max_scalar(logits);
-    (best > f32::NEG_INFINITY).then_some(best)
-}
-
-fn finite_max_scalar(logits: &[f32]) -> f32 {
-    let mut best = f32::NEG_INFINITY;
-    for &l in logits {
-        let v = if l.is_finite() { l } else { f32::NEG_INFINITY };
-        best = best.max(v);
-    }
-    best
-}
-
-/// Softmax denominator over the finite logits.
 fn exp_sum(logits: &[f32], max: f32, inv_t: f32) -> f32 {
     #[cfg(target_arch = "x86_64")]
     if avx2_fma() {
@@ -571,70 +288,6 @@ fn draw_weights(logits: &[f32], max: f32, inv_t: f32, target: f32) -> u32 {
         .unwrap_or_else(|| last_positive(logits, max, inv_t))
 }
 
-/// `log2(e)`, and the high/low split of `ln(2)` for the range reduction.
-const EXP_LOG2E: f32 = std::f32::consts::LOG2_E;
-const EXP_LN2_HI: f32 = 0.693_145_75;
-const EXP_LN2_LO: f32 = 1.428_606_8e-6;
-/// Below this exponent `exp(x)` is under f32's smallest normal.
-const EXP_MIN: f32 = -88.0;
-/// Above this exponent `exp(x)` overflows f32.
-const EXP_MAX: f32 = 88.7;
-/// `1.5 * 2**23`: adding and subtracting it rounds to the nearest integer.
-const EXP_MAGIC: f32 = 12_582_912.0;
-/// `1/2!` .. `1/7!` of the `exp(r)` polynomial on `|r| <= ln(2)/2`.
-const EXP_C1: f32 = 0.5;
-const EXP_C2: f32 = 0.166_666_67;
-const EXP_C3: f32 = 0.041_666_668;
-const EXP_C4: f32 = 0.008_333_334;
-const EXP_C5: f32 = 0.001_388_888_9;
-const EXP_C6: f32 = 0.000_198_412_7;
-const EXP_C7: f32 = 0.000_024_801_588;
-
-/// `exp(x)` to within 1e-6 relative, without a libm call: range reduction to
-/// `k = round(x * log2 e)`, a degree-8 odd-tail polynomial, and an exact
-/// `2**k` read out of the IEEE exponent field. Call sites feed `x <= 0`.
-#[inline]
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::many_single_char_names,
-    reason = "the clamps pin k to -128..=128; x/k/r/p/y are the standard range-reduction symbols"
-)]
-fn exp_fast(x: f32) -> f32 {
-    if x < EXP_MIN {
-        return 0.0;
-    }
-    if x > EXP_MAX {
-        return f32::INFINITY;
-    }
-    let k = x * EXP_LOG2E + EXP_MAGIC - EXP_MAGIC;
-    let mut r = x - k * EXP_LN2_HI;
-    r -= k * EXP_LN2_LO;
-    let mut p = EXP_C7;
-    p = p * r + EXP_C6;
-    p = p * r + EXP_C5;
-    p = p * r + EXP_C4;
-    p = p * r + EXP_C3;
-    p = p * r + EXP_C2;
-    p = p * r + EXP_C1;
-    let y = (p * r + 1.0) * r + 1.0;
-    let scale = f32::from_bits(((k as i32 + 127) << 23) as u32);
-    y * scale
-}
-
-/// AVX2 plus FMA: the vector exponential needs both, since its polynomial is
-/// a chain of fused multiply-adds.
-#[cfg(target_arch = "x86_64")]
-fn avx2_fma() -> bool {
-    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *OK.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-    })
-}
-
-/// Eight [`exp_fast`] lanes at once: the same reduction, the same polynomial
-/// and the same `2**k` exponent-field scale. The clamps fold a `NaN` lane to
-/// the lower bound, which the callers mask out as a zero weight.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[expect(
@@ -671,107 +324,6 @@ fn exp8_avx2(x_in: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
     _mm256_and_ps(in_range, _mm256_mul_ps(y, _mm256_castsi256_ps(bits)))
 }
 
-/// Lanes that are finite (neither `NaN`, `+inf`, nor `-inf`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-fn finite_lanes(v: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
-    use core::arch::x86_64::{_mm256_andnot_ps, _mm256_cmp_ps, _mm256_set1_ps, _CMP_LE_OQ};
-    let abs_v = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
-    _mm256_cmp_ps(abs_v, _mm256_set1_ps(f32::MAX), _CMP_LE_OQ)
-}
-
-/// Eight-wide [`argmax_scalar`]. Each lane keeps the first strict maximum on
-/// its strided subsequence; the reduction breaks equal values by lower index.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[expect(
-    clippy::cast_sign_loss,
-    reason = "lane indices are built from 0 and 8-strides"
-)]
-unsafe fn argmax_avx2(logits: &[f32]) -> usize {
-    use core::arch::x86_64::{
-        _mm256_add_epi32, _mm256_blendv_epi8, _mm256_blendv_ps, _mm256_castps_si256, _mm256_cmp_ps,
-        _mm256_loadu_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setr_epi32, _mm256_storeu_ps,
-        _mm256_storeu_si256, _CMP_GT_OQ, _CMP_UNORD_Q,
-    };
-    // SAFETY: `len >= 8`, so the first eight lanes are in bounds.
-    let mut best_vals = unsafe { _mm256_loadu_ps(logits.as_ptr()) };
-    // A NaN in a lane's first slot is vacant (-inf), not a value.
-    let unord = _mm256_cmp_ps(best_vals, best_vals, _CMP_UNORD_Q);
-    best_vals = _mm256_blendv_ps(best_vals, _mm256_set1_ps(f32::NEG_INFINITY), unord);
-    let step = _mm256_set1_epi32(8);
-    let mut cur_idx = _mm256_add_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), step);
-    let mut best_idx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
-    let mut i = 8usize;
-    while i + 8 <= logits.len() {
-        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
-        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
-        let mask = _mm256_cmp_ps(v, best_vals, _CMP_GT_OQ);
-        best_vals = _mm256_blendv_ps(best_vals, v, mask);
-        best_idx = _mm256_blendv_epi8(best_idx, cur_idx, _mm256_castps_si256(mask));
-        cur_idx = _mm256_add_epi32(cur_idx, step);
-        i += 8;
-    }
-    let mut vals = [0f32; 8];
-    let mut idxs = [0i32; 8];
-    // SAFETY: both arrays hold exactly the eight lanes.
-    unsafe {
-        _mm256_storeu_ps(vals.as_mut_ptr(), best_vals);
-        _mm256_storeu_si256(idxs.as_mut_ptr().cast(), best_idx);
-    }
-    let mut bi = idxs[0] as usize;
-    let mut bv = vals[0];
-    for lane in 1..8 {
-        let (v, x) = (vals[lane], idxs[lane] as usize);
-        // Exact bit equality: equal values break the tie by lower index.
-        #[expect(clippy::float_cmp, reason = "exact tie identity, not approximation")]
-        if v > bv || (v == bv && x < bi) {
-            bv = v;
-            bi = x;
-        }
-    }
-    while i < logits.len() {
-        if logits[i] > bv {
-            bv = logits[i];
-            bi = i;
-        }
-        i += 1;
-    }
-    bi
-}
-
-/// Eight-wide [`finite_max_scalar`]: non-finite lanes blend to `-inf`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn finite_max_avx2(logits: &[f32]) -> f32 {
-    use core::arch::x86_64::{
-        _mm256_blendv_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_set1_ps, _mm256_storeu_ps,
-    };
-    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
-    let mut acc = neg_inf;
-    let mut i = 0usize;
-    while i + 8 <= logits.len() {
-        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
-        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
-        acc = _mm256_max_ps(acc, _mm256_blendv_ps(neg_inf, v, finite_lanes(v)));
-        i += 8;
-    }
-    let mut lanes = [0f32; 8];
-    // SAFETY: `lanes` holds exactly the eight lanes of the accumulator.
-    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
-    let mut best = f32::NEG_INFINITY;
-    for &v in &lanes {
-        best = best.max(v);
-    }
-    while i < logits.len() {
-        let l = logits[i];
-        best = best.max(if l.is_finite() { l } else { f32::NEG_INFINITY });
-        i += 1;
-    }
-    best
-}
-
-/// Eight-wide softmax denominator.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn exp_sum_avx2(logits: &[f32], max: f32, inv_t: f32) -> f32 {
@@ -920,6 +472,781 @@ unsafe fn fill_block_sums_avx2(logits: &[f32], max: f32, inv_t: f32, blocks: &mu
     total
 }
 
+/// Nonzero normalized mass, sorted by token ID.
+#[derive(Debug)]
+pub struct SampleDist(Vec<(u32, f64)>);
+
+#[cfg(test)]
+#[test]
+fn speculative_verification_preserves_target_marginal() {
+    let p = SampleDist(vec![(0, 0.2), (1, 0.3), (2, 0.5)]);
+    let q = SampleDist(vec![(0, 0.6), (1, 0.4)]);
+    let overlap: f64 = (0..3).map(|i| p.prob(i).min(q.prob(i))).sum();
+    let residual: f64 = (0..3).map(|i| (p.prob(i) - q.prob(i)).max(0.0)).sum();
+    for i in 0..3 {
+        let accepted = p.prob(i).min(q.prob(i));
+        let corrected = (1.0 - overlap) * (p.prob(i) - q.prob(i)).max(0.0) / residual;
+        assert!((accepted + corrected - p.prob(i)).abs() < 1e-12);
+    }
+    let mut rng = Rng::new(42);
+    let mut counts = [0; 3];
+    for _ in 0..100_000 {
+        let d = q.sample(&mut rng);
+        counts[p.verify(&q, d, &mut rng).err().unwrap_or(d) as usize] += 1;
+    }
+    for (i, count) in counts.into_iter().enumerate() {
+        assert!((f64::from(count) / 100_000.0 - p.prob(i as u32)).abs() < 0.007);
+    }
+    assert_eq!(p.verify(&p, 2, &mut rng), Ok(()));
+    assert!(p.verify(&q, 2, &mut rng).is_err());
+    let disjoint = SampleDist(vec![(3, 1.0)]);
+    assert_eq!(disjoint.verify(&q, 0, &mut rng), Err(3));
+}
+
+impl SampleDist {
+    /// Probability of a token, or zero outside the support.
+    #[must_use]
+    pub fn prob(&self, token: u32) -> f64 {
+        self.0.binary_search_by_key(&token, |c| c.0).map_or(0.0, |i| self.0[i].1)
+    }
+
+    /// Draw a token from this distribution.
+    pub fn sample(&self, rng: &mut Rng) -> u32 {
+        draw_mass(self.0.iter().copied(), 1.0, rng)
+    }
+
+    /// Accept the proposal with min(1, p/q), or draw from positive residual mass.
+    ///
+    /// # Errors
+    /// The error value is the replacement token when the proposal is rejected.
+    pub fn verify(&self, draft: &Self, token: u32, rng: &mut Rng) -> Result<(), u32> {
+        let p = self.prob(token);
+        let q = draft.prob(token);
+        if q > 0.0 && (p >= q || f64::from(rng.uniform()) * q < p) {
+            return Ok(());
+        }
+        let residual = || self.0.iter().map(|&(id, mass)| (id, (mass - draft.prob(id)).max(0.0)));
+        let sum: f64 = residual().map(|c| c.1).sum();
+        Err(if sum > 0.0 { draw_mass(residual(), sum, rng) } else { self.sample(rng) })
+    }
+}
+
+fn draw_mass(weights: impl Iterator<Item = (u32, f64)>, sum: f64, rng: &mut Rng) -> u32 {
+    let mut threshold = f64::from(rng.uniform()) * sum;
+    let mut last = 0;
+    for (id, weight) in weights.filter(|c| c.1 > 0.0) {
+        last = id;
+        if threshold < weight { return id; }
+        threshold -= weight;
+    }
+    last
+}
+
+/// Reusable per-request sampling memory.
+#[derive(Debug, Default)]
+pub struct SamplerScratch {
+    /// the bounded min-heap of packed `(key, id)` candidates
+    heap: Vec<u64>,
+    /// `(id, weight)` survivors of the cut, descending by weight
+    cand: Vec<(u32, f32)>,
+}
+
+impl SamplerScratch {
+    /// Scratch sized for a `top_k` cut (at least 64 slots).
+    #[must_use]
+    pub fn new(top_k: usize) -> Self {
+        Self {
+            heap: Vec::with_capacity(top_k.max(64)),
+            cand: Vec::with_capacity(top_k.max(64)),
+        }
+    }
+
+    /// One fused pass over `logits`: keep the best `k` as packed words. The
+    /// common element costs one bit-twiddle, one compare and one branch;
+    /// only improvements enter the heap. Returns the top logit.
+    ///
+    /// The heap is a *max*-heap on the packed word: a smaller word is a
+    /// better logit, so the root is the worst kept candidate and eviction
+    /// replaces it.
+    #[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+    fn top_k_pass(&mut self, logits: &[f32], k: usize) -> f32 {
+        self.heap.clear();
+        self.cand.clear();
+        // Phase 1: fill the cut with the first k finite logits.
+        let mut i = 0usize;
+        while i < logits.len() && self.heap.len() < k {
+            let l = logits[i];
+            i += 1;
+            if !l.is_finite() {
+                continue;
+            }
+            self.heap.push(pack(l, (i - 1) as u32));
+        }
+        // Phase 2: the hot loop is a single float compare against the kept
+        // worst logit (a register value); only beats or id-lower ties do the
+        // heap work. `NaN < x` and `NaN == x` are both false, so NaN lanes
+        // fall through to the finite check and out.
+        if self.heap.len() == k {
+            // The fill phase left an unordered array; heapify before the
+            // replace-the-root loop can trust the invariant.
+            self.build_heap();
+            #[cfg(target_arch = "x86_64")]
+            {
+                i = if std::arch::is_x86_feature_detected!("avx2") {
+                    // SAFETY: AVX2 is available and the heap is full.
+                    unsafe { self.scan_top_k_avx2(logits, i) }
+                } else {
+                    // SAFETY: SSE2 is baseline on x86-64 and the heap is full.
+                    unsafe { self.scan_top_k_sse2(logits, i) }
+                };
+            }
+            let mut packed_worst = self.heap[0];
+            let mut worst = key_logit((packed_worst >> 32) as u32);
+            let mut worst_id = packed_worst as u32;
+            while i < logits.len() {
+                let l = logits[i];
+                i += 1;
+                if l < worst {
+                    continue;
+                }
+                let id = (i - 1) as u32;
+                // Exact bit equality: an equal logit must keep the lowest id.
+                #[expect(clippy::float_cmp, reason = "exact tie identity, not approximation")]
+                if l == worst && id > worst_id {
+                    continue;
+                }
+                if !l.is_finite() {
+                    continue;
+                }
+                // A strictly better logit, or an equal one with a lower id:
+                // either way the packed key is below the root's.
+                self.heap[0] = pack(l, id);
+                self.sift_down(0);
+                packed_worst = self.heap[0];
+                worst = key_logit((packed_worst >> 32) as u32);
+                worst_id = packed_worst as u32;
+            }
+        }
+        // Materialize candidates in descending weight order: the packed keys
+        // sort ascending as `u64`, which is descending by logit.
+        self.heap.sort_unstable();
+        self.cand.reserve(self.heap.len());
+        for &p in &self.heap {
+            self.cand.push((p as u32, key_logit((p >> 32) as u32)));
+        }
+        self.cand.first().map_or(0.0, |c| c.1)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[expect(clippy::many_single_char_names, clippy::wildcard_imports, clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "SIMD lane indexing and exact argmax comparisons")]
+    unsafe fn scan_top_k_avx2(&mut self, logits: &[f32], mut i: usize) -> usize {
+        use core::arch::x86_64::*;
+        let mut worst = key_logit((self.heap[0] >> 32) as u32);
+        let mut threshold = _mm256_set1_ps(worst);
+        while i + 32 <= logits.len() {
+            // SAFETY: the entire block is in bounds.
+            let (a,b,c,d) = unsafe {
+                let p = logits.as_ptr().add(i);
+                (
+                    _mm256_cmp_ps(_mm256_loadu_ps(p), threshold, _CMP_GT_OQ),
+                    _mm256_cmp_ps(_mm256_loadu_ps(p.add(8)), threshold, _CMP_GT_OQ),
+                    _mm256_cmp_ps(_mm256_loadu_ps(p.add(16)), threshold, _CMP_GT_OQ),
+                    _mm256_cmp_ps(_mm256_loadu_ps(p.add(24)), threshold, _CMP_GT_OQ),
+                )
+            };
+            let hit = _mm256_or_ps(_mm256_or_ps(a,b), _mm256_or_ps(c,d));
+            if _mm256_movemask_ps(hit) != 0 {
+                let mut mask = _mm256_movemask_ps(a) as u32
+                    | (_mm256_movemask_ps(b) as u32) << 8
+                    | (_mm256_movemask_ps(c) as u32) << 16
+                    | (_mm256_movemask_ps(d) as u32) << 24;
+                while mask != 0 {
+                    let id = i + mask.trailing_zeros() as usize;
+                    let l = logits[id];
+                    if l > worst && l.is_finite() {
+                        self.heap[0] = pack(l, id as u32);
+                        self.sift_down(0);
+                        worst = key_logit((self.heap[0] >> 32) as u32);
+                    }
+                    mask &= mask - 1;
+                }
+                threshold = _mm256_set1_ps(worst);
+            }
+            i += 32;
+        }
+        i
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    #[expect(clippy::many_single_char_names, clippy::wildcard_imports, clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "SIMD lane indexing and exact argmax comparisons")]
+    unsafe fn scan_top_k_sse2(&mut self, logits: &[f32], mut i: usize) -> usize {
+        use core::arch::x86_64::*;
+        let mut worst = key_logit((self.heap[0] >> 32) as u32);
+        let mut threshold = _mm_set1_ps(worst);
+        while i + 16 <= logits.len() {
+            // SAFETY: the entire block is in bounds.
+            let (a,b,c,d) = unsafe {
+                let p = logits.as_ptr().add(i);
+                (
+                    _mm_cmpgt_ps(_mm_loadu_ps(p), threshold),
+                    _mm_cmpgt_ps(_mm_loadu_ps(p.add(4)), threshold),
+                    _mm_cmpgt_ps(_mm_loadu_ps(p.add(8)), threshold),
+                    _mm_cmpgt_ps(_mm_loadu_ps(p.add(12)), threshold),
+                )
+            };
+            let hit = _mm_or_ps(_mm_or_ps(a,b), _mm_or_ps(c,d));
+            if _mm_movemask_ps(hit) != 0 {
+                let mut mask = _mm_movemask_ps(a) as u32
+                    | (_mm_movemask_ps(b) as u32) << 4
+                    | (_mm_movemask_ps(c) as u32) << 8
+                    | (_mm_movemask_ps(d) as u32) << 12;
+                while mask != 0 {
+                    let id = i + mask.trailing_zeros() as usize;
+                    let l = logits[id];
+                    if l > worst && l.is_finite() {
+                        self.heap[0] = pack(l, id as u32);
+                        self.sift_down(0);
+                        worst = key_logit((self.heap[0] >> 32) as u32);
+                    }
+                    mask &= mask - 1;
+                }
+                threshold = _mm_set1_ps(worst);
+            }
+            i += 16;
+        }
+        i
+    }
+
+    /// Heapify the full buffer once, when the cut first fills.
+    fn build_heap(&mut self) {
+        let n = self.heap.len();
+        for at in (0..n / 2).rev() {
+            self.sift_down(at);
+        }
+    }
+
+    /// Push the root down until the max-heap invariant holds.
+    fn sift_down(&mut self, mut at: usize) {
+        let n = self.heap.len();
+        loop {
+            let (l, r) = (2 * at + 1, 2 * at + 2);
+            let mut max = at;
+            if l < n && self.heap[l] > self.heap[max] {
+                max = l;
+            }
+            if r < n && self.heap[r] > self.heap[max] {
+                max = r;
+            }
+            if max == at {
+                return;
+            }
+            self.heap.swap(max, at);
+            at = max;
+        }
+    }
+}
+
+/// Penalty windows up to this size sort on the stack instead of the heap.
+const PENALTY_STACK: usize = 256;
+
+/// Apply penalties to logits over `recent` tokens.
+///
+/// # Panics
+/// Never; out-of-range ids in the window are ignored.
+#[expect(clippy::cast_precision_loss, reason = "occurrence counts stay small")]
+pub fn apply_penalties(logits: &mut [f32], recent: &[u32], p: &Penalties) {
+    let repeat_on = p.repeat > 0.0 && (p.repeat - 1.0).abs() > f32::EPSILON;
+    let subtract_on = p.frequency != 0.0 || p.presence != 0.0;
+    if (!repeat_on && !subtract_on) || p.last_n == 0 {
+        return;
+    }
+    let start = recent.len().saturating_sub(p.last_n);
+    let window = &recent[start..];
+    // Sorting a compact copy is cheaper than hashing a map per token and
+    // yields the same per-token occurrence counts.
+    let mut stack = [0u32; PENALTY_STACK];
+    let mut overflow = Vec::new();
+    let ids: &mut [u32] = if window.len() <= PENALTY_STACK {
+        stack[..window.len()].copy_from_slice(window);
+        &mut stack[..window.len()]
+    } else {
+        overflow.extend_from_slice(window);
+        &mut overflow
+    };
+    ids.sort_unstable();
+    let mut pos = 0usize;
+    while pos < ids.len() {
+        let token = ids[pos];
+        let mut count = 1u32;
+        while pos + (count as usize) < ids.len() && ids[pos + count as usize] == token {
+            count += 1;
+        }
+        pos += count as usize;
+        let Some(logit) = logits.get_mut(token as usize) else {
+            continue;
+        };
+        if repeat_on {
+            if *logit > 0.0 {
+                *logit /= p.repeat;
+            } else {
+                *logit *= p.repeat;
+            }
+        }
+        if subtract_on {
+            *logit -= p.frequency * count as f32 + p.presence;
+        }
+    }
+}
+
+/// Truncate `cand` (descending weights, `sum` = the softmax denominator) to
+/// the top-p nucleus and then the min-p set, in place.
+fn apply_thresholds(cand: &mut Vec<(u32, f32)>, sum: f32, top_p: f32, min_p: f32) {
+    if cand.is_empty() {
+        return;
+    }
+    let min_thresh = if min_p > 0.0 {
+        cand[0].1 * min_p.min(1.0)
+    } else {
+        f32::NEG_INFINITY
+    };
+    let top_thresh = if sum.is_nan() { 0.0 } else { top_p * sum };
+    let mut cutoff = 0usize;
+    let mut acc = 0.0f32;
+    for (i, c) in cand.iter().enumerate() {
+        if c.1.is_nan() || c.1 < min_thresh {
+            break;
+        }
+        acc += c.1;
+        cutoff = i + 1;
+        if acc >= top_thresh {
+            break;
+        }
+    }
+    let cutoff = if cutoff == 0 { 1 } else { cutoff };
+    cand.truncate(cutoff);
+}
+
+/// Draw proportionally to the (already truncated) candidate weights.
+fn draw(cand: &[(u32, f32)], rng: &mut Rng) -> u32 {
+    draw_mass(cand.iter().map(|&(id, w)| (id, f64::from(w))),
+        cand.iter().map(|c| f64::from(c.1)).sum(), rng)
+}
+
+/// Descending sort key for a finite `f32`: the order-reversed monotone `u32`
+/// image of its bits, so ascending key order is descending value order.
+#[inline]
+fn desc_key(v: f32) -> u32 {
+    let b = v.to_bits();
+    !if b & 0x8000_0000 == 0 { b | 0x8000_0000 } else { !b }
+}
+
+/// Pack a token id with its descending sort key.
+#[inline]
+fn pack(l: f32, id: u32) -> u64 {
+    (u64::from(desc_key(l)) << 32) | u64::from(id)
+}
+
+/// Logit behind a [`desc_key`] value (the inverse bijection).
+#[inline]
+fn key_logit(key: u32) -> f32 {
+    let asc = !key;
+    let bits = if asc & 0x8000_0000 != 0 { asc & 0x7fff_ffff } else { !asc };
+    f32::from_bits(bits)
+}
+
+/// Replace every candidate's logit with its softmax weight and return the
+/// denominator.
+fn softmax_weights(cand: &mut [(u32, f32)], max: f32, inv_t: f32) -> f32 {
+    let mut sum = 0.0f32;
+    for c in cand.iter_mut() {
+        c.1 = exp_fast((c.1 - max) * inv_t);
+        sum += c.1;
+    }
+    sum
+}
+
+/// Index of the maximum; ties keep the first (leftmost) index.
+fn argmax(logits: &[f32]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if logits.len() >= 4096
+        && std::arch::is_x86_feature_detected!("avx512f")
+    {
+        // SAFETY: AVX-512F is available and a full block fits.
+        return unsafe { argmax_avx512(logits) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if logits.len() >= 4096 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is available and a full block fits.
+        return unsafe { argmax_block_avx2(logits) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if avx2_fma() && logits.len() >= 8 {
+        // SAFETY: AVX2 is present (checked above).
+        return unsafe { argmax_avx2(logits) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if logits.len() >= 32 {
+        // SAFETY: SSE2 is baseline on x86-64.
+        return unsafe { argmax_block_sse2(logits) };
+    }
+    argmax_scalar(logits)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[expect(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp, reason = "SIMD lane indexing and exact argmax comparisons")]
+unsafe fn argmax_avx512(logits: &[f32]) -> usize {
+    use core::arch::x86_64::*;
+    const BLOCK: usize = 4096;
+    let mut best = f32::NEG_INFINITY;
+    let mut block_id = 0;
+    for (b, xs) in logits.chunks(BLOCK).enumerate() {
+        let mut acc = [_mm512_set1_ps(f32::NEG_INFINITY); 8];
+        for i in (0..xs.len() / 128 * 128).step_by(128) {
+            for j in 0..8 {
+                // SAFETY: this is a full block. MAXPS returns the second
+                // operand on a NaN, so the accumulated maximum stays ordered.
+                let x = unsafe { _mm512_loadu_ps(xs.as_ptr().add(i + 16*j)) };
+                acc[j] = _mm512_max_ps(x, acc[j]);
+            }
+        }
+        for j in 0..4 {
+            acc[j] = _mm512_max_ps(acc[j], acc[j + 4]);
+        }
+        let vmax = _mm512_max_ps(_mm512_max_ps(acc[0], acc[1]), _mm512_max_ps(acc[2], acc[3]));
+        let v = _mm512_reduce_max_ps(vmax);
+        let mut v = v;
+        for &x in &xs[xs.len() / 128 * 128..] {
+            if x > v { v = x; }
+        }
+        if v > best {
+            (best, block_id) = (v, b);
+        }
+    }
+    if best == f32::NEG_INFINITY {
+        return 0;
+    }
+    // Only the first block containing the maximum needs an index search.
+    let start = block_id * BLOCK;
+    let target = _mm512_set1_ps(best);
+    let end = (start + BLOCK).min(logits.len());
+    let vector_end = (end - start) / 16 * 16;
+    for j in (0..vector_end).step_by(16) {
+        // SAFETY: the winning block is a full block.
+        let v = unsafe { _mm512_loadu_ps(logits.as_ptr().add(start + j)) };
+        let mask = _mm512_cmp_ps_mask(v, target, _CMP_EQ_OQ);
+        if mask != 0 {
+            return start + j + mask.trailing_zeros() as usize;
+        }
+    }
+    logits[start + vector_end..end].iter().position(|&v| v == best)
+        .map_or(0, |i| start + vector_end + i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[expect(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp, reason = "SIMD lane indexing and exact argmax comparisons")]
+unsafe fn argmax_block_avx2(logits: &[f32]) -> usize {
+    use core::arch::x86_64::*;
+    const BLOCK: usize = 4096;
+    let mut best = f32::NEG_INFINITY;
+    let mut block_id = 0;
+    for (b, xs) in logits.chunks(BLOCK).enumerate() {
+        let mut acc = [_mm256_set1_ps(f32::NEG_INFINITY); 8];
+        for i in (0..xs.len() / 64 * 64).step_by(64) {
+            for j in 0..8 {
+                // SAFETY: this is a full block.
+                let x = unsafe { _mm256_loadu_ps(xs.as_ptr().add(i + j * 8)) };
+                acc[j] = _mm256_max_ps(x, acc[j]);
+            }
+        }
+        for j in 0..4 { acc[j] = _mm256_max_ps(acc[j], acc[j+4]); }
+        let v = _mm256_max_ps(_mm256_max_ps(acc[0], acc[1]), _mm256_max_ps(acc[2], acc[3]));
+        let v = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps::<1>(v));
+        let v = _mm_max_ps(v, _mm_movehl_ps(v, v));
+        let v = _mm_cvtss_f32(_mm_max_ss(v, _mm_shuffle_ps::<0x55>(v, v)));
+        let mut v = v;
+        for &x in &xs[xs.len() / 64 * 64..] {
+            if x > v { v = x; }
+        }
+        if v > best { (best, block_id) = (v, b); }
+    }
+    if best == f32::NEG_INFINITY { return 0; }
+    let start = block_id * BLOCK;
+    let target = _mm256_set1_ps(best);
+    let end = (start + BLOCK).min(logits.len());
+    let vector_end = (end - start) / 8 * 8;
+    for j in (0..vector_end).step_by(8) {
+        // SAFETY: the winning block is a full block.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(start + j)) };
+        let mask = _mm256_movemask_ps(_mm256_cmp_ps(v, target, _CMP_EQ_OQ));
+        if mask != 0 { return start + j + mask.trailing_zeros() as usize; }
+    }
+    logits[start + vector_end..end].iter().position(|&v| v == best)
+        .map_or(0, |i| start + vector_end + i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+#[expect(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp, reason = "SIMD lane indexing and exact argmax comparisons")]
+unsafe fn argmax_block_sse2(logits: &[f32]) -> usize {
+    use core::arch::x86_64::*;
+    const BLOCK: usize = 4096;
+    let mut best = f32::NEG_INFINITY;
+    let mut block_id = 0;
+    for (b, xs) in logits.chunks(BLOCK).enumerate() {
+        let mut acc = [_mm_set1_ps(f32::NEG_INFINITY); 8];
+        for i in (0..xs.len() / 32 * 32).step_by(32) {
+            for j in 0..8 {
+                // SAFETY: this is a full block.
+                let x = unsafe { _mm_loadu_ps(xs.as_ptr().add(i + j * 4)) };
+                acc[j] = _mm_max_ps(x, acc[j]);
+            }
+        }
+        for j in 0..4 { acc[j] = _mm_max_ps(acc[j], acc[j+4]); }
+        let v = _mm_max_ps(_mm_max_ps(acc[0], acc[1]), _mm_max_ps(acc[2], acc[3]));
+        let v = _mm_max_ps(v, _mm_movehl_ps(v, v));
+        let v = _mm_cvtss_f32(_mm_max_ss(v, _mm_shuffle_ps::<0x55>(v, v)));
+        let mut v = v;
+        for &x in &xs[xs.len() / 32 * 32..] {
+            if x > v { v = x; }
+        }
+        if v > best { (best, block_id) = (v, b); }
+    }
+    if best == f32::NEG_INFINITY { return 0; }
+    let start = block_id * BLOCK;
+    let target = _mm_set1_ps(best);
+    let end = (start + BLOCK).min(logits.len());
+    let vector_end = (end - start) / 4 * 4;
+    for j in (0..vector_end).step_by(4) {
+        // SAFETY: the winning block is a full block.
+        let v = unsafe { _mm_loadu_ps(logits.as_ptr().add(start + j)) };
+        let mask = _mm_movemask_ps(_mm_cmpeq_ps(v, target));
+        if mask != 0 { return start + j + mask.trailing_zeros() as usize; }
+    }
+    logits[start + vector_end..end].iter().position(|&v| v == best)
+        .map_or(0, |i| start + vector_end + i)
+}
+
+fn argmax_scalar(logits: &[f32]) -> usize {
+    let mut bi = 0usize;
+    let mut bv = logits[0];
+    // Unrolled in pairs so the two compares issue independently.
+    let mut i = 1usize;
+    while i + 1 < logits.len() {
+        if logits[i] > bv {
+            bi = i;
+            bv = logits[i];
+        }
+        if logits[i + 1] > bv {
+            bi = i + 1;
+            bv = logits[i + 1];
+        }
+        i += 2;
+    }
+    if i < logits.len() && logits[i] > bv {
+        bi = i;
+    }
+    bi
+}
+
+/// First index of the maximum over the finite logits only.
+fn argmax_finite(logits: &[f32]) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, &l) in logits.iter().enumerate() {
+        if l.is_finite() && best.is_none_or(|(_, bv)| l > bv) {
+            best = Some((i, l));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// Maximum of the finite logits, or `None` when none is finite.
+fn finite_max(logits: &[f32]) -> Option<f32> {
+    #[cfg(target_arch = "x86_64")]
+    let best = if avx2_fma() {
+        // SAFETY: AVX2 is present (checked above).
+        unsafe { finite_max_avx2(logits) }
+    } else {
+        finite_max_scalar(logits)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let best = finite_max_scalar(logits);
+    (best > f32::NEG_INFINITY).then_some(best)
+}
+
+fn finite_max_scalar(logits: &[f32]) -> f32 {
+    let mut best = f32::NEG_INFINITY;
+    for &l in logits {
+        let v = if l.is_finite() { l } else { f32::NEG_INFINITY };
+        best = best.max(v);
+    }
+    best
+}
+
+/// `log2(e)`, and the high/low split of `ln(2)` for the range reduction.
+const EXP_LOG2E: f32 = std::f32::consts::LOG2_E;
+const EXP_LN2_HI: f32 = 0.693_145_75;
+const EXP_LN2_LO: f32 = 1.428_606_8e-6;
+/// Below this exponent `exp(x)` is under f32's smallest normal.
+const EXP_MIN: f32 = -88.0;
+/// Above this exponent `exp(x)` overflows f32.
+const EXP_MAX: f32 = 88.7;
+/// `1.5 * 2**23`: adding and subtracting it rounds to the nearest integer.
+const EXP_MAGIC: f32 = 12_582_912.0;
+/// `1/2!` .. `1/7!` of the `exp(r)` polynomial on `|r| <= ln(2)/2`.
+const EXP_C1: f32 = 0.5;
+const EXP_C2: f32 = 0.166_666_67;
+const EXP_C3: f32 = 0.041_666_668;
+const EXP_C4: f32 = 0.008_333_334;
+const EXP_C5: f32 = 0.001_388_888_9;
+const EXP_C6: f32 = 0.000_198_412_7;
+const EXP_C7: f32 = 0.000_024_801_588;
+
+/// `exp(x)` to within 1e-6 relative, without a libm call: range reduction to
+/// `k = round(x * log2 e)`, a degree-8 odd-tail polynomial, and an exact
+/// `2**k` read out of the IEEE exponent field. Call sites feed `x <= 0`.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::many_single_char_names,
+    reason = "the clamps pin k to -128..=128; x/k/r/p/y are the standard range-reduction symbols"
+)]
+fn exp_fast(x: f32) -> f32 {
+    if x < EXP_MIN {
+        return 0.0;
+    }
+    if x > EXP_MAX {
+        return f32::INFINITY;
+    }
+    let k = x * EXP_LOG2E + EXP_MAGIC - EXP_MAGIC;
+    let mut r = x - k * EXP_LN2_HI;
+    r -= k * EXP_LN2_LO;
+    let mut p = EXP_C7;
+    p = p * r + EXP_C6;
+    p = p * r + EXP_C5;
+    p = p * r + EXP_C4;
+    p = p * r + EXP_C3;
+    p = p * r + EXP_C2;
+    p = p * r + EXP_C1;
+    let y = (p * r + 1.0) * r + 1.0;
+    let scale = f32::from_bits(((k as i32 + 127) << 23) as u32);
+    y * scale
+}
+
+/// AVX2 plus FMA: the vector exponential needs both, since its polynomial is
+/// a chain of fused multiply-adds.
+#[cfg(target_arch = "x86_64")]
+fn avx2_fma() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+    })
+}
+
+/// Lanes that are finite (neither `NaN`, `+inf`, nor `-inf`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn finite_lanes(v: core::arch::x86_64::__m256) -> core::arch::x86_64::__m256 {
+    use core::arch::x86_64::{_mm256_andnot_ps, _mm256_cmp_ps, _mm256_set1_ps, _CMP_LE_OQ};
+    let abs_v = _mm256_andnot_ps(_mm256_set1_ps(-0.0), v);
+    _mm256_cmp_ps(abs_v, _mm256_set1_ps(f32::MAX), _CMP_LE_OQ)
+}
+
+/// Eight-wide [`argmax_scalar`]. Each lane keeps the first strict maximum on
+/// its strided subsequence; the reduction breaks equal values by lower index.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "lane indices are built from 0 and 8-strides"
+)]
+unsafe fn argmax_avx2(logits: &[f32]) -> usize {
+    use core::arch::x86_64::{
+        _mm256_add_epi32, _mm256_blendv_epi8, _mm256_blendv_ps, _mm256_castps_si256, _mm256_cmp_ps,
+        _mm256_loadu_ps, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setr_epi32, _mm256_storeu_ps,
+        _mm256_storeu_si256, _CMP_GT_OQ, _CMP_UNORD_Q,
+    };
+    // SAFETY: `len >= 8`, so the first eight lanes are in bounds.
+    let mut best_vals = unsafe { _mm256_loadu_ps(logits.as_ptr()) };
+    // A NaN in a lane's first slot is vacant (-inf), not a value.
+    let unord = _mm256_cmp_ps(best_vals, best_vals, _CMP_UNORD_Q);
+    best_vals = _mm256_blendv_ps(best_vals, _mm256_set1_ps(f32::NEG_INFINITY), unord);
+    let step = _mm256_set1_epi32(8);
+    let mut cur_idx = _mm256_add_epi32(_mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7), step);
+    let mut best_idx = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    let mut i = 8usize;
+    while i + 8 <= logits.len() {
+        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+        let mask = _mm256_cmp_ps(v, best_vals, _CMP_GT_OQ);
+        best_vals = _mm256_blendv_ps(best_vals, v, mask);
+        best_idx = _mm256_blendv_epi8(best_idx, cur_idx, _mm256_castps_si256(mask));
+        cur_idx = _mm256_add_epi32(cur_idx, step);
+        i += 8;
+    }
+    let mut vals = [0f32; 8];
+    let mut idxs = [0i32; 8];
+    // SAFETY: both arrays hold exactly the eight lanes.
+    unsafe {
+        _mm256_storeu_ps(vals.as_mut_ptr(), best_vals);
+        _mm256_storeu_si256(idxs.as_mut_ptr().cast(), best_idx);
+    }
+    let mut bi = idxs[0] as usize;
+    let mut bv = vals[0];
+    for lane in 1..8 {
+        let (v, x) = (vals[lane], idxs[lane] as usize);
+        // Exact bit equality: equal values break the tie by lower index.
+        #[expect(clippy::float_cmp, reason = "exact tie identity, not approximation")]
+        if v > bv || (v == bv && x < bi) {
+            bv = v;
+            bi = x;
+        }
+    }
+    while i < logits.len() {
+        if logits[i] > bv {
+            bv = logits[i];
+            bi = i;
+        }
+        i += 1;
+    }
+    bi
+}
+
+/// Eight-wide [`finite_max_scalar`]: non-finite lanes blend to `-inf`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn finite_max_avx2(logits: &[f32]) -> f32 {
+    use core::arch::x86_64::{
+        _mm256_blendv_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_set1_ps, _mm256_storeu_ps,
+    };
+    let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut acc = neg_inf;
+    let mut i = 0usize;
+    while i + 8 <= logits.len() {
+        // SAFETY: `i + 8 <= len`, so the eight lanes are in bounds.
+        let v = unsafe { _mm256_loadu_ps(logits.as_ptr().add(i)) };
+        acc = _mm256_max_ps(acc, _mm256_blendv_ps(neg_inf, v, finite_lanes(v)));
+        i += 8;
+    }
+    let mut lanes = [0f32; 8];
+    // SAFETY: `lanes` holds exactly the eight lanes of the accumulator.
+    unsafe { _mm256_storeu_ps(lanes.as_mut_ptr(), acc) };
+    let mut best = f32::NEG_INFINITY;
+    for &v in &lanes {
+        best = best.max(v);
+    }
+    while i < logits.len() {
+        let l = logits[i];
+        best = best.max(if l.is_finite() { l } else { f32::NEG_INFINITY });
+        i += 1;
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,6 +1266,22 @@ mod tests {
                 (r - 0.5) * 20.0 + if i == 7 { 30.0 } else { 0.0 }
             })
             .collect()
+    }
+
+    #[test]
+    #[ignore = "timing measurement, run in isolation"]
+    fn sparse_distribution_timing() {
+        let sampler = Sampler { temperature: 0.7, top_k: 40, top_p: 0.95, min_p: 0.05 };
+        let logits = test_logits(248_320);
+        let mut scratch = SamplerScratch::new(40);
+        let times: Vec<_> = (0..200).map(|_| {
+            let start = std::time::Instant::now();
+            let dist = std::hint::black_box(sampler.distribution(&logits, &mut scratch));
+            let elapsed = start.elapsed();
+            assert!(dist.0.len() <= 40);
+            elapsed
+        }).collect();
+        eprintln!("first={:?}, max={:?}", times[0], times.iter().max().unwrap());
     }
 
     /// Naive reference chain: sort the whole vocabulary, cut, softmax, draw.
@@ -1172,5 +1515,73 @@ mod tests {
         let mut rng2 = Rng::new(11);
         assert_eq!(s.sample_into(&logits, &mut rng2, &mut scratch), first);
         assert_eq!(scratch.heap.capacity(), cap);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn sse2_matches_scalar_and_avx2_across_tails() {
+    for n in (4096..4160).chain([248_320]) {
+        for zero_max in [false, true] {
+            let mut x: Vec<f32> = (0..n).map(|i| match i % 17 {
+                0 => f32::NAN,
+                1 => f32::NEG_INFINITY,
+                2 => -0.0,
+                3 => 0.0,
+                _ => -((i % 257) as f32),
+            }).collect();
+            if !zero_max {
+                x[n - 1] = 30.0;
+                x[n - 2] = 30.0;
+            }
+            let expected = argmax_finite(&x).unwrap();
+            assert_eq!(unsafe { argmax_block_sse2(&x) }, expected);
+            if std::arch::is_x86_feature_detected!("avx2") {
+                assert_eq!(unsafe { argmax_block_avx2(&x) }, expected);
+            }
+            let mut seed = SamplerScratch::new(40);
+            let mut start = 0;
+            while seed.heap.len() < 40 {
+                if x[start].is_finite() { seed.heap.push(pack(x[start], start as u32)); }
+                start += 1;
+            }
+            seed.build_heap();
+            let mut scalar = SamplerScratch::new(40);
+            scalar.heap.clone_from(&seed.heap);
+            for (id, &v) in x.iter().enumerate().skip(start) {
+                if v.is_finite() && v > key_logit((scalar.heap[0] >> 32) as u32) {
+                    scalar.heap[0] = pack(v, id as u32);
+                    scalar.sift_down(0);
+                }
+            }
+            for avx in [false, true] {
+                if avx && !std::arch::is_x86_feature_detected!("avx2") { continue; }
+                let mut simd = SamplerScratch::new(40);
+                simd.heap.clone_from(&seed.heap);
+                let rest = unsafe {
+                    if avx { simd.scan_top_k_avx2(&x, start) }
+                    else { simd.scan_top_k_sse2(&x, start) }
+                };
+                for (id, &v) in x.iter().enumerate().skip(rest) {
+                    if v.is_finite() && v > key_logit((simd.heap[0] >> 32) as u32) {
+                        simd.heap[0] = pack(v, id as u32);
+                        simd.sift_down(0);
+                    }
+                }
+                assert_eq!(simd.heap, scalar.heap);
+            }
+        }
+    }
+}
+
+#[test]
+fn thresholds_apply_to_unlimited_top_k() {
+    for seed in 0..1000 {
+        for top_k in [0, 3, 4] {
+            let s = Sampler { top_k, top_p: 0.5, min_p: 0.0, temperature: 1.0 };
+            assert_eq!(s.sample_into(&[1., 0., -1.], &mut Rng::new(seed), &mut SamplerScratch::new(3)), 0);
+        }
+        let s = Sampler { top_k: 0, top_p: 1.0, min_p: 0.5, temperature: 1.0 };
+        assert_eq!(s.sample_into(&[1., 0., -1.], &mut Rng::new(seed), &mut SamplerScratch::new(3)), 0);
     }
 }

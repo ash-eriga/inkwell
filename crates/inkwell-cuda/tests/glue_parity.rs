@@ -15,7 +15,7 @@ mod common;
 
 use common::{Ctx, assert_parity, cosine_sqnr};
 use inkwell_cuda::inkling;
-use inkwell_cuda::refops;
+
 
 fn u16_of(v: &[u16]) -> Vec<u8> {
     v.iter().flat_map(|w| w.to_le_bytes()).collect()
@@ -370,3 +370,7 @@ fn gate_router_fused_matches_refops() {
         }
     });
 }
+
+#[allow(dead_code)]
+#[path = "../src/refops.rs"]
+mod refops;

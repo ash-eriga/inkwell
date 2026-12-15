@@ -65,6 +65,33 @@ impl Drop for Dp {
     }
 }
 
+fn host_ram_fits(pool: usize, available: usize, reserve_mib: usize, preload: Option<&str>, cap: Option<&str>) -> bool {
+    preload != Some("0") && !matches!(cap, Some("0" | "off"))
+        && available.checked_sub(reserve_mib.saturating_mul(1 << 20))
+            .and_then(|remaining| remaining.checked_sub(2 << 30))
+            .is_some_and(|remaining| remaining >= pool)
+}
+
+fn dp_host_ram_allows(pool_bytes: usize) -> bool {
+    std::env::var_os("INKWELL_Q4_NO_DP").is_none() && host_ram_fits(
+        pool_bytes, moe::mem_available(),
+        std::env::var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(3072),
+        std::env::var("INKWELL_Q4_HOST_RAM_PRELOAD").ok().as_deref(),
+        std::env::var("INKWELL_Q4_HOST_RAM_MB").ok().as_deref(),
+    )
+}
+
+#[test]
+fn pinned_pool_requires_explicit_headroom() {
+    let pool = 8 << 30;
+    assert!(!host_ram_fits(pool, 4 << 30, 3072, None, None));
+    assert!(!host_ram_fits(pool, 32 << 30, 3072, Some("0"), None));
+    for cap in ["0", "off"] {
+        assert!(!host_ram_fits(pool, 32 << 30, 3072, Some("1"), Some(cap)));
+    }
+    assert!(host_ram_fits(pool, 32 << 30, 3072, Some("1"), Some("all")));
+}
+
 impl Dp {
     /// Build the pager host side for a trunk bank budget of `bank_bytes`:
     /// allocate the device tables out of `perm` first and return the bank
@@ -72,8 +99,7 @@ impl Dp {
     /// Returns `(None, bank_bytes)` — host-pager path everywhere — when the
     /// pager does not apply or `INKWELL_Q4_NO_DP` is set.
     ///
-    /// # Errors
-    /// [`Error::Cuda`] when the pinned pool alloc fails in an unexpected way.
+    /// Falls back when host headroom or either allocation is unavailable.
     pub fn build(
         perm: &mut VramArena,
         n_layers: usize,
@@ -86,6 +112,9 @@ impl Dp {
         }
         let n_keys = n_layers * n_expert;
         let pool_bytes = n_keys * slot_bytes;
+        if !dp_host_ram_allows(pool_bytes) {
+            return Ok((None, bank_bytes));
+        }
         let n_slots = bank_bytes / slot_bytes;
         let per_layer = n_slots / n_layers;
         if per_layer == 0 || per_layer > 2048 {
@@ -97,7 +126,12 @@ impl Dp {
         let pctl_off = cnt_off + n_keys * 4;
         let dev_bytes = pctl_off + n_slots * 4;
         let free_before = perm.free();
+        let Ok(host) = sys::malloc_host(pool_bytes) else {
+            return Ok((None, bank_bytes));
+        };
         let Ok(dev) = perm.alloc(dev_bytes) else {
+            // SAFETY: the pinned pool was just allocated and is not in use.
+            unsafe { sys::free_host(host) };
             return Ok((None, bank_bytes));
         };
         let dev_spent = free_before - perm.free();
@@ -108,12 +142,6 @@ impl Dp {
                 bank_bytes.saturating_sub(dev_spent),
             );
         }
-        let Ok(host) = sys::malloc_host(pool_bytes) else {
-            return Err(Error::Invalid(format!(
-                "device pager: the {pool_bytes} pinned expert pool does not fit \
-                 (INKWELL_Q4_NO_DP=1 restores the host-pager path)"
-            )));
-        };
         let host = host.cast::<u8>();
         // SAFETY: `host` is a live pinned allocation of `pool_bytes` bytes,
         // exclusively owned by this struct.

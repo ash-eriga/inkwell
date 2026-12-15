@@ -137,7 +137,27 @@ impl MergeRow {
     }
 }
 
+fn control_mask(ids: impl Iterator<Item = u32>, limit: usize) -> Vec<u32> {
+    let mut bits = vec![0; limit.div_ceil(32)];
+    for id in ids.map(|id| id as usize).filter(|&id| id < limit) {
+        bits[id / 32] |= 1 << (id % 32);
+    }
+    bits
+}
+
+#[test]
+fn control_mask_word_and_vocab_boundaries() {
+    assert_eq!(control_mask([0, 31, 32, 33, u32::MAX].into_iter(), 33), [0x8000_0001, 1]);
+    assert!(control_mask([0].into_iter(), 0).is_empty());
+}
+
 impl Tokenizer {
+    /// Pack special and EOS IDs below the valid logit vocabulary limit.
+    #[must_use]
+    pub fn control_token_mask(&self, limit: usize) -> Vec<u32> {
+        control_mask(self.specials.iter().copied().chain(self.eos), limit)
+    }
+
     /// Build from a `HuggingFace` `tokenizer.json` file (byte-level BPE).
     ///
     /// # Errors

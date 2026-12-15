@@ -8,8 +8,9 @@
 
 use crate::common::{assert_parity, cosine_sqnr, Ctx};
 use inkwell_cuda::inkling::{self, AttnStrides, InkKvSlot, KvFormat, KvRing, HEAD_DIM};
-use inkwell_cuda::refops;
-use inkwell_cuda::{refops::f64_to_f16, DeviceSlice};
+use crate::refops;
+use crate::refops::f64_to_f16;
+use inkwell_cuda::DeviceSlice;
 
 /// Query/KV head geometry of one attention case.
 #[derive(Clone, Copy)]

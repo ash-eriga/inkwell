@@ -8,11 +8,13 @@ description = "Inkwell V0.2 engine: direct EXL3 driver, CUDA graphs, MTP/spec, M
 inkwell-core = { workspace = true }
 inkwell-tokenizer = { workspace = true }
 inkwell-st = { workspace = true }
-inkwell-kv = { workspace = true }
 inkwell-pager = { workspace = true }
 inkwell-cuda = { workspace = true }
 inkwell-sampler = { workspace = true }
 memmap2 = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
 
 [features]
 # Bring-up arm: every fused-glue call site runs its slow host fallback

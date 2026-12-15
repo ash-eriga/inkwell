@@ -15,6 +15,8 @@ pub mod ple;
 pub mod prefill;
 pub mod profile;
 pub mod state;
+mod kv_ram;
+mod smart_mem;
 pub mod step;
 pub mod weights;
 
@@ -35,21 +37,76 @@ pub use state::{MTP_CELL, MTP_KV_POS, QSA_ROW, Scratch};
 pub use weights::Weights;
 use weights::nlen;
 
-/// Safety margin subtracted from the device's free memory when sizing the
-/// arenas (display overhead, fragmentation, CUDA context growth).
-const VRAM_MARGIN: usize = 384 * 1024 * 1024;
+/// Headroom left after the engine's peak planned allocations.
+const VRAM_RESERVE_MB: usize = 1120;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+enum KvMode {
+    Fp16Vram,
+    #[default]
+    Nvfp4Ram,
+}
+
+impl KvMode {
+    fn parse(mode: std::result::Result<&str, std::env::VarError>) -> Result<Self> {
+        match mode {
+            Err(std::env::VarError::NotPresent) | Ok("") => Ok(Self::default()),
+            Ok("fp16_vram") => Ok(Self::Fp16Vram),
+            Ok("nvfp4_ram") => Ok(Self::Nvfp4Ram),
+            mode => Err(Error::Invalid(format!("invalid INKWELL_Q4_KV_MODE: {mode:?}"))),
+        }
+    }
+}
+
+#[test]
+fn kv_mode_defaults_to_ram_and_allows_fp16() {
+    assert_eq!(KvMode::parse(Err(std::env::VarError::NotPresent)).unwrap(), KvMode::Nvfp4Ram);
+    assert_eq!(KvMode::parse(Ok("")).unwrap(), KvMode::Nvfp4Ram);
+    assert_eq!(KvMode::parse(Ok("fp16_vram")).unwrap(), KvMode::Fp16Vram);
+    assert_eq!(KvMode::parse(Ok("nvfp4_ram")).unwrap(), KvMode::Nvfp4Ram);
+    assert!(KvMode::parse(Ok("invalid")).is_err());
+}
+
+fn vram_ceiling(total: usize, cap_mb: Option<usize>, reserve_mb: Option<usize>) -> usize {
+    cap_mb.map_or_else(
+        || total.saturating_sub(mib(1).saturating_mul(reserve_mb.unwrap_or(VRAM_RESERVE_MB))),
+        |mb| mib(1).saturating_mul(mb).min(total),
+    )
+}
+
+fn perm_budget(free: usize, total: usize, ceiling: usize, fixed_scratch: usize) -> usize {
+    ceiling
+        .saturating_sub(total.saturating_sub(free))
+        .min(free)
+        .saturating_sub(fixed_scratch)
+}
+
+#[test]
+fn perm_budget_counts_existing_usage_and_fixed_scratch_once() {
+    let total = mib(6057);
+    let ceiling = vram_ceiling(total, None, None);
+    assert_eq!(ceiling, mib(4937));
+    for (used, expected) in [(0, 4547), (800, 3747), (1200, 3347)] {
+        let budget = perm_budget(total - mib(used), total, ceiling, mib(390));
+        assert_eq!(budget, mib(expected));
+        assert_eq!(mib(used + 390) + budget, ceiling);
+    }
+    assert_eq!(vram_ceiling(total, None, Some(512)), mib(5545));
+    assert_eq!(vram_ceiling(total, Some(4800), Some(512)), mib(4800));
+    assert_eq!(vram_ceiling(total, Some(9000), Some(512)), total);
+    assert_eq!(perm_budget(total - mib(800), total, mib(800), mib(390)), 0);
+}
 
 /// Per-step scratch arena budget. The planes need ~20 MB at `MAX_ROWS=4`;
 /// the arena reserves its cap eagerly, so the cap itself is VRAM.
 const SCRATCH_CAP: usize = 40 * 1024 * 1024;
 
-/// Headroom carved off the persistent arena: it reserves its whole cap
-/// eagerly and the trunk bank takes only what it caps at, so the unspent
-/// remainder would otherwise sit reserved past the VRAM gate.
-const PERM_TRIM: usize = 384 * 1024 * 1024;
-
-/// The engine's row count for batched passes (`MTP-3` verify = 4 rows).
-pub const MAX_ROWS: usize = 4;
+/// Maximum number of speculative proposals.
+pub const MAX_DRAFTS: usize = 4;
+/// Verify includes the anchor before the draft proposals.
+pub const MAX_VERIFY_ROWS: usize = MAX_DRAFTS + 1;
+/// Maximum number of rows held by decode scratch.
+pub const MAX_ROWS: usize = MAX_VERIFY_ROWS;
 
 /// The loaded Qwen4 engine.
 pub struct Engine {
@@ -94,6 +151,8 @@ pub struct Engine {
     pub samp_scratch: SamplerScratch,
     /// speculative drafts per group (1..=3)
     pub drafts: usize,
+    reclaim_mtp: bool,
+    prefill_rows: usize,
     /// force every draft to be rejected (the exactness gate)
     pub force_reject: bool,
     /// the h2d-completion event the `MoE` miss copies are ordered by
@@ -115,6 +174,8 @@ impl std::fmt::Debug for Engine {
 /// Device state slices, all permanent.
 #[derive(Debug)]
 pub struct Plan {
+    kv_ram_work: Option<kv_ram::Work>,
+    ctx_cap: usize,
     /// recurrent layers' `DeltaNet` state / conv ring / pending / snapshots
     pub rec: Vec<Option<state::RecState>>,
     /// full-attention layers' KV + QSA store
@@ -199,18 +260,42 @@ impl Engine {
             ));
         };
         check_geometry(cfg)?;
+        let drafts = std::env::var("INKWELL_MTP_DRAFTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(MAX_DRAFTS)
+            .clamp(0, MAX_DRAFTS);
+        let reclaim_mtp = std::env::var_os("INKWELL_Q4_RECLAIM_MTP").is_some();
+        if reclaim_mtp && drafts > 0 {
+            return Err(Error::Invalid(
+                "INKWELL_Q4_RECLAIM_MTP requires INKWELL_MTP_DRAFTS=0".to_owned(),
+            ));
+        }
         let gpu = GpuContext::open(0)?;
         // Load the Qwen4 nvcc module once the context exists (fail-closed:
         // the launchers fall back to the runtime-linked kernels when the
         // module is unavailable or disabled via INKWELL_NO_Q4_CUBIN).
         let _q4c = inkwell_cuda::q4cubin::init();
-        let free = gpu.info.free_mem.saturating_sub(VRAM_MARGIN);
-        let perm_cap = free
-            .saturating_sub(SCRATCH_CAP)
-            .saturating_sub(PERM_TRIM)
-            .min(5 * 1024 * 1024 * 1024);
+        let (free, total) = inkwell_cuda::sys::mem_info()?;
+        let prefill_rows = prefill::pf_rows();
+        let cap_mb = std::env::var("INKWELL_Q4_VRAM_CAP_MB")
+            .ok().and_then(|mb| mb.parse::<usize>().ok());
+        let reserve_mb = std::env::var("INKWELL_Q4_VRAM_RESERVE_MB")
+            .ok().and_then(|mb| mb.parse::<usize>().ok());
+        let ceiling = vram_ceiling(total, cap_mb, reserve_mb);
+        let fixed_scratch = SCRATCH_CAP + prefill::scratch_budget(prefill_rows);
+        let perm_cap = perm_budget(free, total, ceiling, fixed_scratch);
+        if perm_cap == 0 {
+            let used_mib = total.saturating_sub(free) / mib(1);
+            let free_mib = free / mib(1);
+            let total_mib = total / mib(1);
+            let ceiling_mib = ceiling / mib(1);
+            return Err(Error::Invalid(format!(
+                "not enough free GPU memory for Qwen4 ({free_mib} MiB free of {total_mib} MiB; {used_mib} MiB already in use, ceiling {ceiling_mib} MiB). Close another Inkwell instance or GPU-heavy app, or adjust the reserve with `inkwell profile`."
+            )));
+        }
         let mut ring = PinnedRing::standard()?;
-        // one group's worst case: 3 draft nodes x (32 KiB embedding + ids +
+        // one group's worst case: 4 draft nodes x (32 KiB embedding + ids +
         // token slot) plus the batched verdict readback, and the accepted
         // re-appends stay on `ring`
         let chain_ring = PinnedRing::new(512 * 1024, 512 * 1024)?;
@@ -223,8 +308,10 @@ impl Engine {
             &gpu.streams.h2d,
         )?;
         let cap = ctx_capacity();
-        let mut plan = build_plan(&w, &mut perm, &mut ring, &gpu, cap)?;
-        let sources = ExpertSources::build(&w.dir, w.config.n_layer, w.config.n_expert as usize)?;
+        let mode = std::env::var("INKWELL_Q4_KV_MODE");
+        let nvfp4 = KvMode::parse(mode.as_deref().map_err(Clone::clone))? == KvMode::Nvfp4Ram;
+        let mut plan = build_plan(&w, &mut perm, &mut ring, &gpu, cap, nvfp4, prefill_rows)?;
+        let mut sources = ExpertSources::build(&w.dir, w.config.n_layer, w.config.n_expert as usize)?;
         let mtp_sources = ExpertSources::build_mtp(&w.dir, w.config.n_expert as usize)?;
         let mtp_geom = w.mtp_expert_geom.clone();
         // All MTP experts resident: the drafter's node routes 8 of 256 per
@@ -233,19 +320,29 @@ impl Engine {
         // placed first; the trunk bank takes what remains.
         let mtp_pool = mtp_geom.total * w.config.n_expert as usize;
         plan.mtp_slot_bytes = mtp_geom.total;
-        plan.mtp_bank = perm.alloc(mtp_pool)?;
+        if !reclaim_mtp {
+            plan.mtp_bank = perm.alloc(mtp_pool)?;
+        }
         plan.mtp_kv = perm.alloc(MTP_KV_POS * MTP_CELL)?;
         // The trunk device pager: its device tables come out of `perm`
         // first (the bank takes what remains), then the pinned expert pool
         // is filled so every miss fills in-stream from pinned memory.
-        let bank_budget = perm.free().min(1960 * 1024 * 1024);
-        let (dp, bank_budget) = dp::Dp::build(
+        let bank_budget = if nvfp4 {
+            perm.free().saturating_sub(perm.used().next_multiple_of(256) - perm.used())
+        } else {
+            perm.free().min(1960 * 1024 * 1024 + if reclaim_mtp { mtp_pool } else { 0 })
+        };
+        // Five verify rows use the host pager's NP4 + NP1 split.
+        // Do not switch pager owners between groups as context trims drafts.
+        let (dp, bank_budget) = if drafts == MAX_DRAFTS || std::env::var_os("INKWELL_Q4_HOST_RAM_MB").is_some() {
+            (None, bank_budget)
+        } else { dp::Dp::build(
             &mut perm,
             w.config.n_layer as usize,
             w.config.n_expert as usize,
             w.pager_layout().slot_bytes(),
             bank_budget,
-        )?;
+        )? };
         if let Some(d) = &dp {
             d.fill_pool(&w, &sources)?;
             if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
@@ -256,12 +353,29 @@ impl Engine {
                 eprintln!("dpdbg: after upload free {}, pool {}", perm.free(), bank_budget);
             }
         }
+        if dp.is_none() {
+            sources.preload_host_ram(&w)?;
+        }
         let pool = bank_budget;
         plan.slot_bytes = w.pager_layout().slot_bytes();
         if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
             eprintln!("dpdbg: pre-bank free {} need {}", perm.free(), pool);
         }
         plan.bank = perm.alloc(pool)?;
+        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+            let layers = plan.attn.iter().flatten().count();
+            let slab_bytes: usize = plan.attn.iter().flatten().map(|a| a.kv.len()).sum();
+            let work_bytes = plan.kv_ram_work.as_ref().map_or(0, kv_ram::Work::bytes);
+            let ram = if nvfp4 { layers * cap * k::KV_NVFP4_CELL_BYTES } else { 0 };
+            let mode = if nvfp4 { "nvfp4_ram" } else { "fp16_vram" };
+            eprintln!("kv_mode={mode} kv_vram_mib={:.6} kv_ram_mib={:.6} bank_slots={}",
+                (slab_bytes + work_bytes) as f64 / 1048576.0, ram as f64 / 1048576.0,
+                plan.bank.len() / plan.slot_bytes);
+            eprintln!("vram_ceiling_mib={:.3} vram_used_now_mib={:.3} perm_cap_mib={:.3} bank_slots={}",
+                ceiling as f64 / 1048576.0,
+                total.saturating_sub(free) as f64 / 1048576.0, perm_cap as f64 / 1048576.0,
+                plan.bank.len() / plan.slot_bytes);
+        }
         let pager = Pager::new(
             w.pager_layout(),
             w.config.n_layer as usize,
@@ -274,11 +388,11 @@ impl Engine {
                 n_expert_used: w.config.n_expert_used as usize,
             },
             1,
-            plan.mtp_bank.len(),
+            if reclaim_mtp { mtp_geom.total } else { plan.mtp_bank.len() },
         );
         // Prime the MTP pager: resolve every expert once (all hits after
         // this), stage each into its slot, and clear the fill plan.
-        {
+        if !reclaim_mtp {
             let n_exp = w.config.n_expert as usize;
             let ids: Vec<u32> = (0..w.config.n_expert).collect();
             let mut slots = Vec::with_capacity(n_exp);
@@ -326,12 +440,7 @@ impl Engine {
                 total / mib(1),
             );
         }
-        let drafts = std::env::var("INKWELL_MTP_DRAFTS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(3)
-            .clamp(0, 3);
-        let engine = Self {
+        let mut engine = Self {
             w,
             gpu,
             perm,
@@ -351,39 +460,55 @@ impl Engine {
             rng: Rng::new(0x5154_4f4b_454e_3535),
             samp_scratch: SamplerScratch::new(64),
             drafts,
+            reclaim_mtp,
+            prefill_rows,
             force_reject: std::env::var_os("INKWELL_FORCE_REJECT").is_some(),
             h2d_ev: CudaEvent::dependency()?,
         };
         // The staging stream must be quiet before the event sees first use.
         engine.gpu.streams.h2d.synchronize()?;
+        engine.clear_recurrent_state()?;
         Ok(engine)
+    }
+
+    fn clear_recurrent_state(&mut self) -> Result<()> {
+        let stream = self.gpu.streams.compute.raw();
+        let zero = |buf: &DeviceSlice| {
+            inkwell_cuda::sys::memset_async(buf.as_ptr().cast(), 0, buf.len(), stream)
+        };
+        for st in self.plan.rec.iter().flatten() {
+            zero(&st.state)?;
+            zero(&st.conv)?;
+        }
+        if let Some(ple) = &mut self.plan.ple {
+            ple.live = 0;
+            zero(&ple.hist[0])?;
+        }
+        Ok(())
     }
 
     /// Reset to an empty sequence: every piece of recurrent state returns to
     /// zero, on the device and in the session.
     pub fn reset_sequence(&mut self) {
-        let s = self.gpu.streams.compute.raw();
-        for st in self.plan.rec.iter_mut().flatten() {
-            // Zeroing live device buffers on an idle stream.
-            let _ = inkwell_cuda::sys::memset_async(
-                st.state.as_ptr().cast(),
-                0,
-                st.state.len(),
-                s,
-            );
-            let _ = inkwell_cuda::sys::memset_async(st.conv.as_ptr().cast(), 0, st.conv.len(), s);
-        }
+        let _ = self.clear_recurrent_state();
         for at in self.plan.attn.iter_mut().flatten() {
+            if let Some(kv) = &mut at.kv_ram {
+                kv.truncate(0);
+            }
             at.cells = 0;
             at.acc.iter_mut().for_each(|v| *v = 0.0);
             at.acc_n = 0;
+            at.acc_on_device = false;
             at.pools = 0;
         }
-        self.pager = Pager::new(
-            self.w.pager_layout(),
-            self.w.config.n_layer as usize,
-            self.plan.bank.len(),
-        );
+        // Only the host-only path has a single authoritative slot map.
+        if self.dp.is_some() || std::env::var_os("INKWELL_Q4_KEEP_RESIDENCY").is_none() {
+            self.pager = Pager::new(
+                self.w.pager_layout(),
+                self.w.config.n_layer as usize,
+                self.plan.bank.len(),
+            );
+        }
         self.sess = Sess::default();
     }
 
@@ -405,6 +530,7 @@ impl Engine {
     /// # Errors
     /// Any kernel failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.sources.sample_memory(true);
         prefill::run(self, tokens)
     }
 
@@ -413,6 +539,9 @@ impl Engine {
     /// # Errors
     /// Any kernel failure.
     pub fn generate(&mut self, prompt: &[u32], n_gen: usize) -> Result<Vec<u32>> {
+        let pos = self.sess.tokens.len();
+        check_context(self.plan.ctx_cap, pos, prompt.len())?;
+        check_context(self.plan.ctx_cap, pos + prompt.len(), n_gen)?;
         let mut out = Vec::with_capacity(n_gen);
         let logits = self.prefill(prompt)?;
         profile::start();
@@ -538,7 +667,7 @@ impl Engine {
 
     /// The pass without row marks and without the head (prefill's
     /// sub-batches).
-    pub(crate) fn pass_no_head(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
+    pub(crate) fn pass_no_head(&mut self, tokens: &[u32], pos0: usize, history: &[u32]) -> Result<()> {
         let rows = tokens.len();
         self.place_embeddings(tokens)?;
         let snaps = self.plan.ple_snaps.clone();
@@ -558,7 +687,7 @@ impl Engine {
             self.dp.as_ref(),
             rows,
             pos0,
-            &self.sess.tokens,
+            history,
             tokens,
             Some(&snaps),
             None,
@@ -623,6 +752,7 @@ impl Engine {
     /// entry point); every recurrent row but the first withholds its
     /// rank-1 update, so the caller folds what it accepts.
     pub(crate) fn step_forward(&mut self, tokens: &[u32], pos0: usize) -> Result<()> {
+        self.sources.sample_memory(false);
         self.pass(tokens, pos0, true)
     }
 }
@@ -646,13 +776,15 @@ fn build_plan(
     ring: &mut PinnedRing,
     gpu: &GpuContext,
     cap: usize,
+    nvfp4: bool,
+    prefill_rows: usize,
 ) -> Result<Plan> {
     let cfg = &w.config;
     let mut rec = Vec::with_capacity(cfg.n_layer as usize);
     let mut attn = Vec::with_capacity(cfg.n_layer as usize);
     let state_len = nlen(cfg.ssm_state_len()) * 4;
     let conv_len = (k::SSM_CONV_K - 1) * k::SSM_CONV_CHANNELS * 4;
-    let pending_len = 4 * k::DELTANET_PENDING * 4;
+    let pending_len = MAX_DRAFTS * k::DELTANET_PENDING * 4;
     let kv_cell = 2 * k::N_HEAD_KV * k::HEAD_DIM * 2;
     let qsa_max = cap / state::QSA_POOL + 1;
     for l in 0..cfg.n_layer {
@@ -671,13 +803,16 @@ fn build_plan(
             }));
             attn.push(None);
         } else {
-            let kv = perm.alloc(cap * kv_cell)?;
+            let kv = perm.alloc(if nvfp4 { kv_ram::SEATS * k::KV_NVFP4_CELL_BYTES } else { cap * kv_cell })?;
             let qsa = perm.alloc(qsa_max * state::QSA_ROW)?;
             attn.push(Some(state::AttnState {
                 kv,
+                kv_ram: if nvfp4 { Some(kv_ram::Layer::new(cap)?) } else { None },
                 qsa,
                 cells: 0,
                 acc: vec![0.0; k::IDX_DIM],
+                acc_dev: perm.alloc(k::IDX_DIM * 4)?,
+                acc_on_device: false,
                 acc_n: 0,
                 pools: 0,
             }));
@@ -720,6 +855,8 @@ fn build_plan(
         None
     };
     Ok(Plan {
+        kv_ram_work: if nvfp4 { Some(kv_ram::Work::new(perm, prefill_rows.max(MAX_ROWS))?) } else { None },
+        ctx_cap: cap,
         rec,
         attn,
         bank: empty(),
@@ -740,6 +877,27 @@ fn build_plan(
         draft_head,
         graphs: step::GraphCache::from_env(),
     })
+}
+
+fn context_fits(cap: usize, pos: usize, rows: usize) -> bool {
+    pos <= cap && rows <= cap - pos
+}
+
+fn check_context(cap: usize, pos: usize, rows: usize) -> Result<()> {
+    if context_fits(cap, pos, rows) {
+        Ok(())
+    } else {
+        Err(Error::Invalid("context exhausted".into()))
+    }
+}
+
+#[test]
+fn context_checks_tentative_rows() {
+    assert!(context_fits(8, 4, 4));
+    assert!(!context_fits(8, 5, 4));
+    assert!(context_fits(8, 7, 1));
+    assert!(!context_fits(8, 8, 1));
+    assert!(!context_fits(8, usize::MAX, 1));
 }
 
 /// Upload the 1.0 f32 the drafter's entry combine reads.
@@ -862,4 +1020,17 @@ pub fn ctx_capacity() -> usize {
 #[must_use]
 pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
+}
+
+impl Engine {
+    pub(crate) fn runtime_summary(&self) -> crate::RuntimeSummary {
+        let (resident, total) = self.sources.residency();
+        crate::RuntimeSummary {
+            mtp_drafts: self.drafts, graphs_enabled: self.plan.graphs.on(),
+            kv_mode: if self.plan.kv_ram_work.is_some() { "nvfp4_ram" } else { "fp16_vram" },
+            experts_resident: if self.dp.is_some() { total } else { resident },
+            experts_total: total,
+            host_ram_mode: std::env::var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_else(|_| "off".into()),
+        }
+    }
 }

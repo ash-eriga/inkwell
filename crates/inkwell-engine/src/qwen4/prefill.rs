@@ -24,8 +24,9 @@ use super::{Engine, MAX_ROWS};
 /// 4-row decode-kernel pass).
 const PF_ROWS_DEFAULT: usize = 64;
 
-/// Transient wide-scratch arena cap (the planes need ~275 MB at 64 rows).
-const PF_SCRATCH_CAP: usize = 288 * 1024 * 1024;
+pub(super) fn scratch_budget(rows: usize) -> usize {
+    if rows > MAX_ROWS { Scratch::tiled_bytes(rows) } else { 0 }
+}
 
 /// The sub-batch the tiled prefill runs.
 #[must_use]
@@ -34,7 +35,7 @@ pub fn pf_rows() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(PF_ROWS_DEFAULT)
-        .clamp(1, 128)
+        .clamp(1, 256)
 }
 
 /// Prefill `tokens`; returns the last token's logits.
@@ -42,18 +43,57 @@ pub fn pf_rows() -> usize {
 /// # Errors
 /// Any kernel, loader, or arena failure surfaces as [`Error`].
 pub fn run(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
-    let pf_rows = pf_rows();
+    let pf_rows = e.prefill_rows;
     let pos0 = e.sess.tokens.len();
+    super::check_context(e.plan.ctx_cap, pos0, tokens.len())?;
+    if tokens.is_empty() {
+        return Err(inkwell_core::Error::Invalid("empty prompt".into()));
+    }
     // the drafter's entry residual: the embedding broadcast at position 0,
     // otherwise the residual after the previous committed token (still in
     // the drafter's input plane from the last pass)
-    if pos0 == 0 {
+    if pos0 == 0 && !e.reclaim_mtp {
         set_emb_res_in(e, tokens[0])?;
     }
     if pf_rows <= MAX_ROWS {
         return run_legacy(e, tokens, pf_rows, pos0);
     }
     run_tiled(e, tokens, pf_rows, pos0)
+}
+
+/// The Engram window needs at most the two IDs before the chunk.
+fn chunk_history(committed: &[u32], prefix: &[u32]) -> ([u32; 2], usize) {
+    let mut tail = [0; 2];
+    let mut start = tail.len();
+    for &id in prefix.iter().rev().chain(committed.iter().rev()).take(2) {
+        start -= 1;
+        tail[start] = id;
+    }
+    (tail, start)
+}
+
+#[test]
+fn engram_windows_are_invariant_to_chunk_boundaries() {
+    let prompt: Vec<u32> = (10..531).collect();
+    let eos = 0;
+    for committed in [&[][..], &[1][..], &[1, 2, 3][..]] {
+        let reference = [committed, &prompt].concat();
+        for rows in [1, 3, 4, 64, 128, 256] {
+            for (chunk, tokens) in prompt.chunks(rows).enumerate() {
+                let i = chunk * rows;
+                let (history, start) = chunk_history(committed, &prompt[..i]);
+                let local = [&history[start..], tokens].concat();
+                for (r, _) in tokens.iter().enumerate() {
+                    let triple = |ids: &[u32], at: usize| {
+                        [at.checked_sub(2).map_or(eos, |j| ids[j]),
+                         at.checked_sub(1).map_or(eos, |j| ids[j]), ids[at]]
+                    };
+                    assert_eq!(triple(&local, 2 - start + r),
+                        triple(&reference, committed.len() + i + r));
+                }
+            }
+        }
+    }
 }
 
 /// The legacy 4-row pass (decode kernels end to end).
@@ -66,12 +106,8 @@ fn run_legacy(
     let mut i = 0usize;
     while i < tokens.len() {
         let b = (tokens.len() - i).min(rows);
-        e.pass_no_head(&tokens[i..i + b], pos0 + i)?;
-        // every prefill row commits: fold the withheld updates (slots
-        // 0..b-2 hold rows 1..b-1)
-        if b > 1 {
-            mtp::fold(e, b - 1)?;
-        }
+        let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
+        e.pass_no_head(&tokens[i..i + b], pos0 + i, &history[start..])?;
         warm_drafter(e, None, &tokens[i..i + b], pos0 + i)?;
         i += b;
     }
@@ -100,8 +136,8 @@ fn run_tiled(
             e.plan.bank.len(),
         );
     }
-    let mut pf_arena = VramArena::with_capacity(e.gpu.device, PF_SCRATCH_CAP)?;
-    let pf_scratch = Scratch::new(&mut pf_arena, rows)?;
+    let mut pf_arena = VramArena::with_capacity(e.gpu.device, scratch_budget(rows))?;
+    let pf_scratch = Scratch::new_tiled(&mut pf_arena, rows)?;
     let mut i = 0usize;
     while i < tokens.len() {
         let b = (tokens.len() - i).min(rows);
@@ -116,6 +152,7 @@ fn run_tiled(
                 h2d: &e.gpu.streams.h2d,
                 h2d_ev: &e.h2d_ev,
             };
+            let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
             super::step::run_layers(
                 &mut ctx,
                 &mut e.plan,
@@ -124,17 +161,12 @@ fn run_tiled(
                 e.dp.as_ref(),
                 b,
                 pos0 + i,
-                &e.sess.tokens,
+                &history[start..],
                 &tokens[i..i + b],
                 None,
                 None,
                 false,
             )?;
-        }
-        // every row committed (the DeltaNet step folded its groups' updates
-        // internally for b > 4)
-        if b <= 4 && b > 1 {
-            mtp::fold(e, b - 1)?;
         }
         warm_drafter(e, Some(&pf_scratch), &tokens[i..i + b], pos0 + i)?;
         i += b;
@@ -155,6 +187,9 @@ fn run_tiled(
 /// before it. `scratch` holds the chunk's trunk residuals; `None` reads the
 /// engine's own decode scratch (the legacy 4-row pass).
 fn warm_drafter(e: &mut Engine, scratch: Option<&Scratch>, chunk: &[u32], pos: usize) -> Result<()> {
+    if e.reclaim_mtp {
+        return Ok(());
+    }
     for (r, &t) in chunk.iter().enumerate() {
         if r > 0 {
             let res = match scratch {
@@ -164,6 +199,10 @@ fn warm_drafter(e: &mut Engine, scratch: Option<&Scratch>, chunk: &[u32], pos: u
             mtp::set_res_in(e, &res)?;
         }
         mtp::push_cell(e, t, pos + r)?;
+    }
+    if let Some(last) = chunk.len().checked_sub(1) {
+        let res = scratch.unwrap_or(&e.scratch).row("res", last);
+        mtp::set_res_in(e, &res)?;
     }
     Ok(())
 }

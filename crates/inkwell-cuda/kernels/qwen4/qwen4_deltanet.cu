@@ -16,6 +16,7 @@
 
 #include "qwen4.h"
 #include "qwen4_common.cuh"
+#include <cstdlib>
 
 // ---------------------------------------------------------------------------
 // Causal depthwise conv1d over `channels` with the k-1 taps in a ring.
@@ -280,7 +281,7 @@ __global__ void q4_deltanet_step_kernel(float* __restrict__ state, const float* 
 // does today. Every expression is the single-row kernel's, in its order, so M
 // rows return the same bits as M sequential launches.
 // ---------------------------------------------------------------------------
-#define Q4_DN_MAX_ROWS 4
+#define Q4_DN_MAX_ROWS 5
 
 // The rows' 24 pointers ride in one POD launch parameter: no upload buffer and
 // no stream ordering to reason about.
@@ -293,8 +294,8 @@ struct Q4DnRows {
     float* out[Q4_DN_MAX_ROWS];
 };
 
-template <int DK, int DV, int M>
-__global__ void q4_deltanet_step_multi_kernel(float* __restrict__ state, const Q4DnRows rows,
+template <int DK, int DV, int M, bool COMMIT>
+__device__ __forceinline__ void q4_deltanet_multi(float* __restrict__ state, const Q4DnRows rows,
                                               float* __restrict__ pending, int pending_stride,
                                               int n_kh, int n_vh, float l2_eps) {
     constexpr int WARPS = 8;
@@ -369,13 +370,13 @@ __global__ void q4_deltanet_step_multi_kernel(float* __restrict__ state, const Q
     }
 
     // Rows 1..M-1 withhold; slot r-1 holds row r's update.
-    if (blockIdx.y == 0 && threadIdx.x == 0) {
+    if (!COMMIT && blockIdx.y == 0 && threadIdx.x == 0) {
 #pragma unroll
         for (int r = 1; r < M; ++r) {
             pending[(long long)(r - 1) * pending_stride + vh] = decay[r];
         }
     }
-    if (blockIdx.y == 0 && threadIdx.x < DK && vh % (n_vh / n_kh) == 0) {
+    if (!COMMIT && blockIdx.y == 0 && threadIdx.x < DK && vh % (n_vh / n_kh) == 0) {
 #pragma unroll
         for (int r = 1; r < M; ++r) {
             pending[(long long)(r - 1) * pending_stride + n_vh + n_vh * DV +
@@ -444,12 +445,12 @@ __global__ void q4_deltanet_step_multi_kernel(float* __restrict__ state, const Q
             const float aq = q4_warp_sum(acc_q);
             const float dj = (rows.v[r][(long long)vh * DV + j] - ak) * betav[r];
             if (lane == 0) {
-                pending[(long long)(r - 1) * pending_stride + n_vh + (long long)vh * DV + j] = dj;
+                if (!COMMIT) pending[(long long)(r - 1) * pending_stride + n_vh + (long long)vh * DV + j] = dj;
                 rows.out[r][(long long)vh * DV + j] = (aq + dj * kappa[r]) * rsqrtf((float)DK);
             }
             // The chain must keep going for the next row; for M = 2 it is dead and
             // the compiler drops it, which makes `multi<2>` the pair kernel's schedule.
-            if (r + 1 < M) {
+            if (COMMIT || r + 1 < M) {
                 s0 = fmaf(s0, decay[r], ks[r][lane] * dj);
                 s1 = fmaf(s1, decay[r], ks[r][lane + 32] * dj);
                 s2 = fmaf(s2, decay[r], ks[r][lane + 64] * dj);
@@ -457,10 +458,149 @@ __global__ void q4_deltanet_step_multi_kernel(float* __restrict__ state, const Q
             }
         }
 
-        row[lane] = t0;
-        row[lane + 32] = t1;
-        row[lane + 64] = t2;
-        row[lane + 96] = t3;
+        row[lane] = COMMIT ? s0 : t0;
+        row[lane + 32] = COMMIT ? s1 : t1;
+        row[lane + 64] = COMMIT ? s2 : t2;
+        row[lane + 96] = COMMIT ? s3 : t3;
+    }
+}
+
+
+template <int DK, int DV, int M>
+__global__ void q4_deltanet_step_multi_kernel(float* state, Q4DnRows rows,
+    float* pending, int pending_stride, int n_kh, int n_vh, float eps) {
+    q4_deltanet_multi<DK, DV, M, false>(state, rows, pending, pending_stride, n_kh, n_vh, eps);
+}
+
+template <int M>
+__device__ __forceinline__ void q4_deltanet_commit_group(float* state, const float* qkv,
+    const float* bg, float* out, int base, int n_kh, int n_vh, float eps) {
+    Q4DnRows r{};
+#pragma unroll
+    for (int i = 0; i < M; ++i) {
+        const int t = base + i;
+        r.q[i] = qkv + (long long)t * (2 * n_kh + n_vh) * 128;
+        r.k[i] = r.q[i] + n_kh * 128;
+        r.v[i] = r.k[i] + n_kh * 128;
+        r.beta[i] = bg + (long long)t * 2 * n_vh;
+        r.gate[i] = r.beta[i] + n_vh;
+        r.out[i] = out + (long long)t * n_vh * 128;
+    }
+    q4_deltanet_multi<128, 128, M, true>(state, r, nullptr, 0, n_kh, n_vh, eps);
+    // All warps must finish using the shared normalized rows before reuse.
+    __syncthreads();
+}
+
+__global__ void q4_deltanet_chunk_kernel(float* state, const float* qkv, const float* bg,
+    float* out, int rows, int n_kh, int n_vh, float eps) {
+    int r = 0;
+    for (; r + 4 <= rows; r += 4) {
+        q4_deltanet_commit_group<4>(state, qkv, bg, out, r, n_kh, n_vh, eps);
+    }
+    if (rows - r == 3) q4_deltanet_commit_group<3>(state, qkv, bg, out, r, n_kh, n_vh, eps);
+    if (rows - r == 2) q4_deltanet_commit_group<2>(state, qkv, bg, out, r, n_kh, n_vh, eps);
+}
+
+
+// Keep four DV rows per warp live across the chunk. The parallel QK dot
+// reassociates the grouped kernel's normalized dot, so this path is opt-in.
+__global__ void q4_deltanet_resident_kernel(float* state, const float* qkv,
+    const float* bg, float* out, int rows, int n_kh, int n_vh, float l2_eps) {
+    constexpr int DK = 128;
+    constexpr int DV = 128;
+    constexpr int ROWS_PER_WARP = 4;
+    __shared__ float qs[DK], ks[DK];
+    __shared__ float red_q[33], red_k[33], red_qk[33];
+    const int vh = blockIdx.x;
+    const int kh = vh / (n_vh / n_kh);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const bool owner = threadIdx.x < DK;
+    const int n_warps = (int)((blockDim.x + 31) >> 5);
+    const int j0 = (blockIdx.y * 8 + warp) * ROWS_PER_WARP;
+    float s[ROWS_PER_WARP][4];
+#pragma unroll
+    for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
+        const float* row = state + ((long long)vh * DV + j0 + rr) * DK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) s[rr][i] = row[lane + 32 * i];
+    }
+    for (int t = 0; t < rows; ++t) {
+        const float* q = qkv + (long long)t * (2 * n_kh + n_vh) * DK;
+        const float* k = q + n_kh * DK;
+        const float* v = k + n_kh * DK;
+        const float* beta = bg + (long long)t * 2 * n_vh;
+        float* dst = out + (long long)t * n_vh * DV;
+        const float qv = owner ? q[(long long)kh * DK + threadIdx.x] : 0.0f;
+        const float kv = owner ? k[(long long)kh * DK + threadIdx.x] : 0.0f;
+        float sq = q4_warp_sum(qv * qv);
+        float sk = q4_warp_sum(kv * kv);
+        const float sqk = q4_warp_sum(qv * kv);
+        if (lane == 0) {
+            red_q[warp] = sq;
+            red_k[warp] = sk;
+            red_qk[warp] = sqk;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float tq = (lane < n_warps) ? red_q[lane] : 0.0f;
+            float tk = (lane < n_warps) ? red_k[lane] : 0.0f;
+            const float tqk = q4_warp_sum((lane < n_warps) ? red_qk[lane] : 0.0f);
+            tq = q4_warp_sum(tq);
+            tk = q4_warp_sum(tk);
+            if (lane == 0) {
+                red_q[32] = tq;
+                red_k[32] = tk;
+                red_qk[32] = tqk;
+            }
+        }
+        __syncthreads();
+        const float inv_q = 1.0f / fmaxf(sqrtf(red_q[32]), l2_eps);
+        const float inv_k = 1.0f / fmaxf(sqrtf(red_k[32]), l2_eps);
+        const float kappa = (red_qk[32] * inv_q) * inv_k;
+        if (owner) {
+            qs[threadIdx.x] = qv * inv_q;
+            ks[threadIdx.x] = kv * inv_k;
+        }
+        __syncthreads();
+        const float decay = expf(beta[n_vh + vh]);
+        const float betav = beta[vh];
+#pragma unroll
+        for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
+            const int j = j0 + rr;
+            float s0 = s[rr][0], s1 = s[rr][1], s2 = s[rr][2], s3 = s[rr][3];
+            float acc_k = 0.0f, acc_q = 0.0f;
+            const float d0 = s0 * decay;
+            const float d1 = s1 * decay;
+            const float d2 = s2 * decay;
+            const float d3 = s3 * decay;
+            acc_k += d0 * ks[lane];
+            acc_q += d0 * qs[lane];
+            acc_k += d1 * ks[lane + 32];
+            acc_q += d1 * qs[lane + 32];
+            acc_k += d2 * ks[lane + 64];
+            acc_q += d2 * qs[lane + 64];
+            acc_k += d3 * ks[lane + 96];
+            acc_q += d3 * qs[lane + 96];
+            const float ak = q4_warp_sum(acc_k);
+            const float aq = q4_warp_sum(acc_q);
+            const float dj = (v[(long long)vh * DV + j] - ak) * betav;
+            s0 = fmaf(s0, decay, ks[lane] * dj);
+            s1 = fmaf(s1, decay, ks[lane + 32] * dj);
+            s2 = fmaf(s2, decay, ks[lane + 64] * dj);
+            s3 = fmaf(s3, decay, ks[lane + 96] * dj);
+            if (lane == 0) {
+                dst[(long long)vh * DV + j] = (aq + dj * kappa) * rsqrtf((float)DK);
+            }
+            s[rr][0] = s0; s[rr][1] = s1; s[rr][2] = s2; s[rr][3] = s3;
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
+        float* row = state + ((long long)vh * DV + j0 + rr) * DK;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) row[lane + 32 * i] = s[rr][i];
     }
 }
 
@@ -614,11 +754,11 @@ void inkwell_qwen4_deltanet_step_multi(float* state, const void* const* ptrs, fl
     Q4DnRows r;
     for (int i = 0; i < Q4_DN_MAX_ROWS; ++i) {
         r.q[i] = (const float*)ptrs[i];
-        r.k[i] = (const float*)ptrs[4 + i];
-        r.v[i] = (const float*)ptrs[8 + i];
-        r.gate[i] = (const float*)ptrs[12 + i];
-        r.beta[i] = (const float*)ptrs[16 + i];
-        r.out[i] = (float*)ptrs[20 + i];
+        r.k[i] = (const float*)ptrs[1 * Q4_DN_MAX_ROWS + i];
+        r.v[i] = (const float*)ptrs[2 * Q4_DN_MAX_ROWS + i];
+        r.gate[i] = (const float*)ptrs[3 * Q4_DN_MAX_ROWS + i];
+        r.beta[i] = (const float*)ptrs[4 * Q4_DN_MAX_ROWS + i];
+        r.out[i] = (float*)ptrs[5 * Q4_DN_MAX_ROWS + i];
     }
     const dim3 grid((unsigned)n_vh, 1);
     const cudaStream_t s = (cudaStream_t)stream;
@@ -631,10 +771,32 @@ void inkwell_qwen4_deltanet_step_multi(float* state, const void* const* ptrs, fl
             q4_deltanet_step_multi_kernel<128, 128, 3><<<grid, 256, 0, s>>>(
                 state, r, pending, pending_stride, n_kh, n_vh, l2_eps);
             break;
-        default:
+        case 4:
             q4_deltanet_step_multi_kernel<128, 128, 4><<<grid, 256, 0, s>>>(
                 state, r, pending, pending_stride, n_kh, n_vh, l2_eps);
             break;
+        default:
+            q4_deltanet_step_multi_kernel<128, 128, 5><<<grid, 256, 0, s>>>(
+                state, r, pending, pending_stride, n_kh, n_vh, l2_eps);
+            break;
+    }
+}
+
+void inkwell_qwen4_deltanet_chunk(float* state, const float* qkv, const float* bg,
+    float* out, int rows, int n_kh, int n_vh, float eps, void* stream) {
+    const cudaStream_t st = (cudaStream_t)stream;
+    const int bulk = rows - (rows % 4 == 1);
+    const char* resident = rows > 4 ? std::getenv("INKWELL_Q4_DN_RESIDENT") : nullptr;
+    if (resident && resident[0] == '1' && resident[1] == '\0') {
+        q4_deltanet_resident_kernel<<<dim3(n_vh, 4), 256, 0, st>>>(state, qkv, bg, out, bulk, n_kh, n_vh, eps);
+    } else if (bulk > 0) {
+        q4_deltanet_chunk_kernel<<<n_vh, 256, 0, st>>>(state, qkv, bg, out, bulk, n_kh, n_vh, eps);
+    }
+    if (bulk != rows) {
+        const float* q = qkv + (long long)bulk * (2 * n_kh + n_vh) * 128;
+        const float* beta = bg + (long long)bulk * 2 * n_vh;
+        inkwell_qwen4_deltanet_step(state, q, q + n_kh * 128, q + 2 * n_kh * 128,
+            beta + n_vh, beta, out + (long long)bulk * n_vh * 128, n_kh, n_vh, 128, 128, eps, stream);
     }
 }
 

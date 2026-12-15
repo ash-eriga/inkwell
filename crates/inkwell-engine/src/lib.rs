@@ -9,6 +9,7 @@
 
 pub mod inkling;
 pub mod qwen4;
+mod loopcd;
 
 use std::path::Path;
 
@@ -96,6 +97,7 @@ impl Engine {
                 Ok(Self::Inkling(inkling::InklingEngine::load(dir, max_ctx)?))
             }
             ModelConfig::Qwen4(c) => {
+                loopcd::Config::from_env(false, 0)?;
                 c.validate()?;
                 let engine = qwen4::Engine::open(config, dir.as_os_str())?;
                 let tok_path = dir.join("tokenizer.json");
@@ -211,6 +213,62 @@ impl Engine {
         }
     }
 
+    /// Feed one token and return its greedy successor.
+    ///
+    /// # Errors
+    /// Returns any forward error.
+    pub fn step_greedy(&mut self, token: u32) -> Result<u32> {
+        match self {
+            Self::Inkling(e) => e.step_greedy(token),
+            Self::Qwen4(q) => Ok(qwen4::mtp::group_bounded(&mut q.engine, token, 0)?.next),
+        }
+    }
+
+    /// Feed the seed and return up to `max_emit` successors.
+    /// The last returned token is not yet fed into the model.
+    ///
+    /// # Errors
+    /// Returns any forward error.
+    pub fn step_speculative_greedy(&mut self, seed: u32, max_emit: usize) -> Result<Vec<u32>> {
+        if max_emit == 0 {
+            return Ok(Vec::new());
+        }
+        match self {
+            Self::Inkling(e) => Ok(vec![e.step_greedy(seed)?]),
+            Self::Qwen4(q) => {
+                let mut group = qwen4::mtp::group_bounded(&mut q.engine, seed, max_emit - 1)?;
+                group.emitted.remove(0);
+                group.emitted.push(group.next);
+                Ok(group.emitted)
+            }
+        }
+    }
+
+    /// Feed the anchor and return sampled MTP successors when enabled.
+    ///
+    /// # Errors
+    /// Returns any forward error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_speculative_sampled(
+        &mut self, seed: u32, max_emit: usize, sampler: &inkwell_sampler::Sampler,
+        penalties: &inkwell_sampler::Penalties, rng: &mut inkwell_sampler::Rng,
+        scratch: &mut inkwell_sampler::SamplerScratch, recent: &[u32],
+    ) -> Result<Vec<u32>> {
+        if max_emit == 0 { return Ok(Vec::new()); }
+        if let Self::Qwen4(q) = self {
+            if q.engine.drafts > 0 {
+                let sampling = qwen4::mtp::Sampling { sampler, penalties, rng, scratch, recent };
+                let mut group = qwen4::mtp::group_impl(&mut q.engine, seed, max_emit - 1, Some(sampling))?;
+                group.emitted.remove(0);
+                group.emitted.push(group.next);
+                return Ok(group.emitted);
+            }
+        }
+        let mut logits = self.step(seed)?;
+        inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
+        Ok(vec![sampler.sample_into(&logits, rng, scratch)])
+    }
+
     /// Greedy generation of `n_gen` tokens from an encoded prompt (the
     /// Qwen4 path runs its MTP verify groups; Inkling decodes serially).
     ///
@@ -220,6 +278,19 @@ impl Engine {
         match self {
             Self::Inkling(e) => e.generate_greedy(prompt, n_gen),
             Self::Qwen4(q) => q.engine.generate(prompt, n_gen),
+        }
+    }
+
+    /// Start profiling Qwen4 decode when enabled.
+    pub fn profile_start(&self) {
+        if matches!(self, Self::Qwen4(_)) { qwen4::profile::start(); }
+    }
+
+    /// Print Qwen4 decode profiling counters when enabled.
+    pub fn profile_finish(&self, tokens: u64) {
+        if matches!(self, Self::Qwen4(_)) && qwen4::profile::on() {
+            qwen4::profile::tokens(tokens);
+            qwen4::profile::dump();
         }
     }
 
@@ -238,6 +309,36 @@ impl Engine {
         match self {
             Self::Inkling(e) => (e.vram_bytes, e.pinned_bytes),
             Self::Qwen4(q) => (q.engine.w.weight_bytes, 0),
+        }
+    }
+}
+
+/// Live loaded-engine benchmark settings.
+#[derive(Debug, Clone)]
+pub struct RuntimeSummary {
+    /// Active draft limit.
+    pub mtp_drafts: usize,
+    /// Whether graph dispatch is enabled.
+    pub graphs_enabled: bool,
+    /// Active KV storage.
+    pub kv_mode: &'static str,
+    /// Number of resident experts.
+    pub experts_resident: usize,
+    /// Number of checkpoint experts.
+    pub experts_total: usize,
+    /// Configured host RAM tier.
+    pub host_ram_mode: String,
+}
+impl RuntimeSummary {
+    /// Whether the complete expert set is resident.
+    pub fn all_experts_in_ram(&self) -> bool { self.experts_resident >= self.experts_total }
+}
+impl Engine {
+    /// Inspect the loaded engine, without inferring residency from environment settings.
+    pub fn runtime_summary(&self) -> RuntimeSummary {
+        match self {
+            Self::Qwen4(q) => q.engine.runtime_summary(),
+            Self::Inkling(e) => e.runtime_summary(),
         }
     }
 }

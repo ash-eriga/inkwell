@@ -32,6 +32,10 @@ mod dev {
     use inkwell_cuda::sys::cudaStream_t;
 
     unsafe extern "C" {
+        pub fn inkwell_try_gemm_f16_dp4a(
+            w: *const c_void, x: *const f32, y: *mut f32, scratch: *mut c_void,
+            scratch_bytes: usize, m: i32, n: i32, k: i32, stream: cudaStream_t,
+        ) -> i32;
         pub fn inkwell_gemv_f16(
             w: *const c_void,
             x: *const f32,
@@ -203,6 +207,88 @@ pub fn gemv_f16(
     }
 }
 
+pub(super) fn hc_f16_dp4a_enabled() -> bool {
+    !cfg!(feature = "host-glue") && {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var_os("INKWELL_Q4_HC_F16_DP4A").is_some_and(|v| v == "1"))
+    }
+}
+
+#[test]
+fn f16_dp4a_panel_and_dot_oracle() {
+    fn source(row: usize, block: usize, j: usize) -> i32 {
+        if block == 0 { return 0; }
+        if j == 31 { return 127; }
+        ((row * 13 + block * 7 + j * 19) % 51) as i32 - 25
+    }
+    fn panel(rows: usize, k: usize) -> (Vec<i8>, Vec<f32>) {
+        let mut bytes = vec![0; rows * k];
+        let mut scales = vec![0.0; rows * k / 32];
+        for r in 0..rows {
+            for b in 0..k / 32 {
+                let vals: [i32; 32] = std::array::from_fn(|j| source(r, b, j));
+                let scale = vals.iter().map(|v| v.abs()).max().unwrap() as f32 / 127.0;
+                let p = b * rows + r;
+                scales[p] = scale;
+                for (j, v) in vals.into_iter().enumerate() {
+                    bytes[p * 32 + j] = if scale == 0.0 { 0 } else {
+                        ((v as f32 / scale).round_ties_even().clamp(-127.0, 127.0)) as i8
+                    };
+                }
+            }
+        }
+        (bytes, scales)
+    }
+    for (n, k) in [(256, 8192), (8192, 256), (256, 2048), (512, 2048), (64, 2048)] {
+        let (w, wd) = panel(n, k);
+        for m in [17, 64, 65, 256, 257, 512] {
+            let (x, xd) = panel(m, k);
+            assert!(w.len() + x.len() + 4 * (wd.len() + xd.len()) <= 16 * 1024 * 1024);
+            for (r, c) in [(0, 0), (m / 2, n / 2), (m - 1, n - 1)] {
+                let mut actual = 0f32;
+                let mut expected = 0i32;
+                for b in 0..k / 32 {
+                    let xp = b * m + r;
+                    let wp = b * n + c;
+                    let mut dot = 0i32;
+                    for j in 0..32 {
+                        dot += i32::from(x[xp * 32 + j]) * i32::from(w[wp * 32 + j]);
+                        expected += source(r, b, j) * source(c, b, j);
+                    }
+                    actual = (dot as f32).mul_add(xd[xp] * wd[wp], actual);
+                }
+                assert_eq!(actual, expected as f32);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, reason = "matches the existing operand order")]
+pub(super) fn gemv_f16_pf(
+    scratch: Option<&DeviceSlice>, md: &ModelDir, wf: &super::weights::F16W,
+    x: &DeviceSlice, y: &DeviceSlice, m: usize, n: usize, k: usize,
+    ring: &mut PinnedRing, stream: &CudaStream,
+) -> Result<()> {
+    #[cfg(feature = "host-glue")]
+    let _ = scratch;
+    #[cfg(not(feature = "host-glue"))]
+    if let Some(s) = scratch.filter(|_| m >= 16 && hc_f16_dp4a_enabled()) {
+        if wf.n != n || wf.k != k || wf.w.len() < n * k * 2
+            || x.len() < m * k * 4 || y.len() < m * n * 4 {
+            return Err(Error::Invalid("F16 DP4A projection shape mismatch".into()));
+        }
+        // SAFETY: operand lengths are checked and the disjoint scratch is stream-ordered.
+        let launched = unsafe {
+            dev::inkwell_try_gemm_f16_dp4a(wf.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(),
+                s.as_ptr().cast(), s.len(), n32(m), n32(n), n32(k), stream.raw())
+        };
+        if launched != 0 {
+            return check("glue_gemm_f16_dp4a", last_error());
+        }
+    }
+    gemv_f16(md, wf, x, y, m, n, k, ring, stream)
+}
+
 /// `dst` gets `cells` fp16 cells, each `[n_kvh][dh]` of K then `[n_kvh][dh]`
 /// of V, from the f32 planes `k`/`v` (`cells * n_kvh * dh` each).
 ///
@@ -341,6 +427,9 @@ pub fn argmax_rows(
     stream: &CudaStream,
 ) -> Result<()> {
     let _ = out_val;
+    if rows > 5 {
+        return Err(Error::Invalid(format!("argmax_rows: rows {rows} exceeds the batched limit of 5")));
+    }
     if rows == 0 {
         return Ok(());
     }
@@ -585,7 +674,13 @@ pub fn pack_f16_one(x: f32) -> u16 {
         if e < -10 {
             return sign;
         }
-        let m = u16::try_from((man | 0x0080_0000) >> (1 - e + 13)).unwrap_or(0);
+        let significand = man | 0x0080_0000;
+        let shift = 14 - e;
+        let m = significand >> shift;
+        let halfway = 1 << (shift - 1);
+        let remainder = significand & ((1 << shift) - 1);
+        let round = remainder > halfway || (remainder == halfway && m & 1 != 0);
+        let m = u16::try_from(m + u32::from(round)).unwrap_or(0);
         return sign | m;
     }
     let m = man >> 13;
@@ -660,4 +755,13 @@ fn host_argmax(
 #[allow(dead_code)]
 fn dtype_is_f16(e: &TensorEntry) -> bool {
     e.dtype == StDType::F16
+}
+
+#[test]
+fn half_subnormals_round_to_even_with_carry() {
+    for (value, bits) in [(0.5, 0), (0.75, 1), (1.5, 2), (1023.75, 0x0400)] {
+        let value = value * 2f32.powi(-24);
+        assert_eq!(pack_f16_one(value), bits);
+        assert_eq!(pack_f16_one(-value), bits | 0x8000);
+    }
 }

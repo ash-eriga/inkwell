@@ -17,7 +17,7 @@ mod common;
 use common::{assert_parity, with_ctx};
 use inkwell_cuda::exl3::{self, Rate};
 use inkwell_cuda::qwen4 as q;
-use inkwell_cuda::refops;
+
 
 const K: usize = 2048; // gate/up input, down output
 const FF: usize = 512; // gate/up output, down input
@@ -446,3 +446,7 @@ fn moe_fused_gold_oracle_gate() {
         }
     });
 }
+
+#[allow(dead_code)]
+#[path = "../src/refops.rs"]
+mod refops;

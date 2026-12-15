@@ -40,18 +40,20 @@ __device__ __forceinline__ unsigned char e4m3_encode(float x) {
     const unsigned int ib = __float_as_uint(ax);
     int e = (int)((ib >> 23) & 0xffu) - 127 + 7;
     int mant = (int)((ib >> 20) & 7u);
-    mant += (int)((ib >> 19) & 1u);
+    const unsigned int rem = ib & 0xfffffu;
+    mant += rem > 0x80000u || (rem == 0x80000u && (mant & 1));
     if (mant == 8) {
         mant = 0;
         ++e;
     }
-    if (e >= 15) return (unsigned char)(sign | 0x7eu);
+    if (e > 15 || (e == 15 && mant >= 7)) return (unsigned char)(sign | 0x7eu);
     return (unsigned char)(sign | ((unsigned int)e << 3) | (unsigned int)mant);
 }
 
 // E4M3 decode. Subnormals are `m * 2^-9`; normals are assembled as an fp16
 // whose exponent range covers e4m3 exactly, so the widen is bit-exact.
 __device__ __forceinline__ float e4m3_decode(unsigned char b) {
+    if ((b & 0x7fu) == 0x7fu) return __uint_as_float(0x7fc00000u);
     const float sign = (b & 0x80u) ? -1.f : 1.f;
     const int e = (b >> 3) & 15;
     const int m = b & 7;

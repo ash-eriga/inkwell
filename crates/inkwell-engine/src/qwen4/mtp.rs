@@ -49,6 +49,40 @@ pub(crate) fn draft_vocab_rows(vocab: usize) -> usize {
     }
 }
 
+fn victim_count(len: usize, drafts: usize) -> usize {
+    (len + drafts).saturating_sub(MTP_KV_POS)
+}
+
+#[test]
+fn wrap_backup_covers_all_accepted_prefixes() {
+    assert_eq!(ALPHA[super::MAX_DRAFTS - 1], "alpha_4");
+    assert_eq!(super::MAX_ROWS, 5);
+    for len in 8190..=8192 {
+        let head = MTP_KV_POS - 2;
+        let original: Vec<_> = (0..MTP_KV_POS).collect();
+        let mut speculative = original.clone();
+        for j in 0..super::MAX_DRAFTS {
+            speculative[(head + len + j) % MTP_KV_POS] = usize::MAX;
+        }
+        for j in 0..victim_count(len, super::MAX_DRAFTS) {
+            let slot = (head + j) % MTP_KV_POS;
+            speculative[slot] = original[slot];
+        }
+        for accepted in 0..=super::MAX_DRAFTS {
+            let live = len + accepted + 1;
+            let evicted = live.saturating_sub(MTP_KV_POS);
+            let mut replay = speculative.clone();
+            for j in 0..=accepted {
+                replay[(head + len + j) % MTP_KV_POS] = 10000 + j;
+            }
+            for j in evicted..live {
+                let slot = (head + j) % MTP_KV_POS;
+                assert_eq!(replay[slot], if j < len { original[slot] } else { 10000 + j - len });
+            }
+        }
+    }
+}
+
 /// One verify group's outcome.
 #[derive(Debug)]
 pub struct GroupOut {
@@ -59,7 +93,7 @@ pub struct GroupOut {
 }
 
 /// Per-position acceptance counter names for the profile dump.
-const ALPHA: [&str; 3] = ["alpha_1", "alpha_2", "alpha_3"];
+const ALPHA: [&str; super::MAX_DRAFTS] = ["alpha_1", "alpha_2", "alpha_3", "alpha_4"];
 
 // ---------------------------------------------------------------------------
 // The drafter's node, on row 0 of the engine's scratch.
@@ -176,6 +210,16 @@ fn entry(e: &mut Engine) -> Result<()> {
     let t2 = e.scratch.row("t2", 0);
     let xh = e.scratch.row("xh", 0);
     let one = e.plan.one;
+    step::exl3_proj(
+        &m.fc_embedding,
+        &cat,
+        &xh,
+        &t2,
+        &mvec,
+        1,
+        None,
+        &e.gpu.streams.compute,
+    )?;
     for s in 0..k::HC_MULT {
         // hidden half of cat = this stream's normalized residual
         // SAFETY: both slices are live planes inside the same arena.
@@ -196,15 +240,7 @@ fn entry(e: &mut Engine) -> Result<()> {
             &t2,
             &res_a0.range(s * 2048 * 4, 2048 * 4),
             1,
-            &e.gpu.streams.compute,
-        )?;
-        step::exl3_proj(
-            &m.fc_embedding,
-            &cat,
-            &xh,
-            &t2,
-            &mvec,
-            1,
+            None,
             &e.gpu.streams.compute,
         )?;
         k::moe_combine(
@@ -288,9 +324,9 @@ fn attn_prefix(e: &mut Engine, pos: usize, slot: usize) -> Result<()> {
     let q = e.scratch.row("q", 0);
     let gsig = e.scratch.row("gsig", 0);
     let s = &e.gpu.streams.compute;
-    step::exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, 1, s)?;
-    step::exl3_proj(k_proj, &mixed, &xh, &t1, &kk, 1, s)?;
-    step::exl3_proj(v_proj, &mixed, &xh, &t1, &vv, 1, s)?;
+    step::exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, 1, None, s)?;
+    step::exl3_proj(k_proj, &mixed, &xh, &t1, &kk, 1, None, s)?;
+    step::exl3_proj(v_proj, &mixed, &xh, &t1, &vv, 1, None, s)?;
     k::attn_qk_prep(
         &qfull,
         &q_norm.w,
@@ -408,7 +444,7 @@ fn attend_body(e: &mut Engine, inj: &DeviceSlice, ids: &DeviceSlice, len: usize)
         &e.plan.attn_scr,
         s,
     )?;
-    step::exl3_proj(o_proj, &attn_out, &xh, &t2, &y, 1, s)?;
+    step::exl3_proj(o_proj, &attn_out, &xh, &t2, &y, 1, None, s)?;
     k::hc_post(
         &res_a,
         &y,
@@ -469,10 +505,10 @@ fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
     let xh = e.scratch.row("xh", 0);
     let t1 = e.scratch.row("t1", 0);
     let t2 = e.scratch.row("t2", 0);
-    step::exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, 512 * 4), 1, s)?;
-    step::exl3_proj(&l.sh_u, &mixed, &xh, &t1, &sh_gu.range(512 * 4, 512 * 4), 1, s)?;
+    step::exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, 512 * 4), 1, None, s)?;
+    step::exl3_proj(&l.sh_u, &mixed, &xh, &t1, &sh_gu.range(512 * 4, 512 * 4), 1, None, s)?;
     exl3_swiglu(e, &sh_act, &sh_gu)?;
-    step::exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, 1, s)?;
+    step::exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, 1, None, s)?;
     let sg = e.scratch.row("gate", 0);
     super::glue::gemv_f16(
         &e.w.dir,
@@ -531,7 +567,7 @@ fn exl3_swiglu(e: &Engine, act: &DeviceSlice, gu: &DeviceSlice) -> Result<()> {
     clippy::many_single_char_names,
     reason = "e/m/s/g/v are the engine, node, stream, head mixer and logits"
 )]
-fn head_one(e: &mut Engine) -> Result<DraftToken> {
+fn head_logits(e: &mut Engine) -> Result<(inkwell_cuda::DeviceSlice, usize)> {
     let m = &e.w.mtp;
     let res_a = e.scratch.all("m_res_a");
     let xn = e.scratch.row("m_xn", 0);
@@ -541,7 +577,6 @@ fn head_one(e: &mut Engine) -> Result<DraftToken> {
     let xh = e.scratch.row("xh", 0);
     let t_head = e.scratch.row("t_head", 0);
     let logits = e.scratch.row("logits", 0);
-    let argmax_p = e.scratch.row("argmax", 0);
     let s = &e.gpu.streams.compute;
     // The compacted prefix head when one was built; its `n` is the draft
     // vocab, so the argmax width follows it.
@@ -589,9 +624,16 @@ fn head_one(e: &mut Engine) -> Result<DraftToken> {
     let logits_dv = logits.range(0, dv * 4);
     match &dh {
         // The compacted prefix: only `dv` output rows exist to compute.
-        Some(h) => step::exl3_proj(h, &hidden, &xh, &t_head, &logits_dv, 1, s)?,
-        None => step::exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits_dv, 1, s)?,
+        Some(h) => step::exl3_proj(h, &hidden, &xh, &t_head, &logits_dv, 1, None, s)?,
+        None => step::exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits_dv, 1, None, s)?,
     }
+    Ok((logits_dv, dv))
+}
+
+fn head_one(e: &mut Engine) -> Result<DraftToken> {
+    let (logits_dv, dv) = head_logits(e)?;
+    let argmax_p = e.scratch.row("argmax", 0);
+    let s = &e.gpu.streams.compute;
     let argmax_val = e.scratch.row("argmax_val", 0);
     super::glue::argmax_rows(&logits_dv, &argmax_p, &argmax_val, dv, 1, &mut e.ring, s)?;
     // (no ring rewind here: a pending MoE fill copy may still be in flight;
@@ -609,7 +651,7 @@ impl DraftToken {
     /// Spin until the drafter's argmax reaches the host. A token id can
     /// never be `u32::MAX`, so the sentinel proves the copy landed; after
     /// 50 ms one full-stream drain guards against a wedged copy.
-    fn take(self, s: &CudaStream) -> u32 {
+    fn take(self, s: &CudaStream) -> Result<u32> {
         #[expect(
             clippy::cast_ptr_alignment,
             reason = "the slot is a 256-byte aligned ring block; the 4-byte word is aligned"
@@ -621,12 +663,14 @@ impl DraftToken {
             // host memory are cache-coherent on x86.
             let v = unsafe { p.read_volatile() };
             if v != u32::MAX {
-                return u32::from_le(v);
+                return Ok(u32::from_le(v));
             }
             if Instant::now() >= deadline {
-                let _ = s.synchronize();
+                s.synchronize()?;
                 // SAFETY: as above.
-                return u32::from_le(unsafe { p.read_volatile() });
+                let value = u32::from_le(unsafe { p.read_volatile() });
+                return (value != u32::MAX).then_some(value)
+                    .ok_or_else(|| Error::Invalid("missing MTP proposal readback".into()));
             }
             std::hint::spin_loop();
         }
@@ -656,7 +700,7 @@ fn issue_token_readback(e: &mut Engine, plane: &DeviceSlice) -> Result<DraftToke
 ///
 /// # Errors
 /// Any kernel failure.
-fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<DraftToken> {
+fn draft_node(e: &mut Engine, token: u32, pos: usize) -> Result<()> {
     // ring bookkeeping: the node appends at `base + len`
     if e.sess.mtp_len == 0 {
         e.sess.mtp_base = pos;
@@ -680,13 +724,23 @@ fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<DraftToken> {
     let inj2 = hc_mix_one(e, 1, &e.scratch.all("m_res_a"))?;
     moe_half(e, &inj2)?;
     profile::mark("d_moe", &e.gpu.streams.compute)?;
-    let pending = head_one(e)?;
+    Ok(())
+}
+
+fn finish_node(e: &mut Engine) -> Result<()> {
     // The link's residual hand-off needs no token: enqueue the D2D while the
     // argmax copy is in flight, then spin for the proposal.
     let res_a = e.scratch.all("m_res_a");
     set_res_in(e, &res_a)?;
     profile::mark("d_head", &e.gpu.streams.compute)?;
     e.sess.mtp_len += 1;
+    Ok(())
+}
+
+fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<DraftToken> {
+    draft_node(e, token, pos)?;
+    let pending = head_one(e)?;
+    finish_node(e)?;
     Ok(pending)
 }
 
@@ -700,7 +754,7 @@ pub fn draft_chain(e: &mut Engine, token: u32, pos: usize, k: usize, out: &mut V
     let mut tok = token;
     for j in 0..k {
         let pending = draft_next(e, tok, pos + j)?;
-        let d = pending.take(&e.gpu.streams.compute);
+        let d = pending.take(&e.gpu.streams.compute)?;
         out.push(d);
         tok = d;
     }
@@ -713,6 +767,10 @@ pub fn draft_chain(e: &mut Engine, token: u32, pos: usize, k: usize, out: &mut V
 /// # Errors
 /// Any kernel failure.
 pub fn push_cell(e: &mut Engine, token: u32, pos: usize) -> Result<()> {
+    push_cell_impl(e, token, pos, false)
+}
+
+fn push_cell_impl(e: &mut Engine, token: u32, pos: usize, chain: bool) -> Result<()> {
     if e.sess.mtp_len == 0 {
         e.sess.mtp_base = pos;
     }
@@ -722,7 +780,7 @@ pub fn push_cell(e: &mut Engine, token: u32, pos: usize) -> Result<()> {
         e.sess.mtp_base += 1;
     }
     let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
-    upload_emb(e, token)?;
+    if chain { upload_emb_async(e, token)?; } else { upload_emb(e, token)?; }
     entry(e)?;
     let inj = hc_mix_one(e, 0, &e.scratch.all("m_res_a"))?;
     attn_prefix(e, pos, slot)?;
@@ -782,7 +840,7 @@ pub fn fold(e: &mut Engine, n_slots: usize) -> Result<()> {
 
 /// Give back everything rows `a + 1..` of the last verify batch wrote,
 /// leaving the engine where row `a` left it.
-fn undo(e: &mut Engine, a: usize, marks: &RowMarks) {
+fn undo(e: &mut Engine, a: usize, marks: &RowMarks) -> Result<()> {
     let s = &e.gpu.streams.compute;
     let conv_f = (k::SSM_CONV_K - 1) * k::SSM_CONV_CHANNELS;
     let mut ai = 0usize;
@@ -796,15 +854,16 @@ fn undo(e: &mut Engine, a: usize, marks: &RowMarks) {
     }
     for st in e.plan.rec.iter_mut().flatten() {
         if let Some(snap) = st.snaps.get(a) {
-            let _ = k::conv_copy(&st.conv, snap, conv_f, s);
+            k::conv_copy(&st.conv, snap, conv_f, s)?;
         }
     }
     if let Some(dev) = e.plan.ple.as_mut() {
         if let Some(snap) = e.plan.ple_snaps.get(a) {
-            let _ = k::conv_copy(&dev.hist[0], snap, 9 * 8192, s);
+            k::conv_copy(&dev.hist[0], snap, 9 * 8192, s)?;
             dev.live = 0;
         }
     }
+    Ok(())
 }
 
 /// One verify group at the session's next position: draft, verify in one
@@ -813,46 +872,116 @@ fn undo(e: &mut Engine, a: usize, marks: &RowMarks) {
 /// # Errors
 /// Any kernel failure.
 pub fn group(e: &mut Engine, t0: u32) -> Result<GroupOut> {
-    let kd = e.drafts;
+    group_bounded(e, t0, usize::MAX)
+}
+
+pub(crate) fn group_bounded(e: &mut Engine, t0: u32, max_drafts: usize) -> Result<GroupOut> {
+    group_impl(e, t0, max_drafts, None)
+}
+
+pub(crate) struct Sampling<'a> {
+    pub sampler: &'a inkwell_sampler::Sampler,
+    pub penalties: &'a inkwell_sampler::Penalties,
+    pub rng: &'a mut inkwell_sampler::Rng,
+    pub scratch: &'a mut inkwell_sampler::SamplerScratch,
+    pub recent: &'a [u32],
+}
+
+fn read_sample_logits(e: &mut Engine, src: &inkwell_cuda::DeviceSlice, n: usize) -> Result<Vec<f32>> {
+    e.copy_to_host(src, n * 4)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut sampling: Option<Sampling<'_>>) -> Result<GroupOut> {
     let pos = e.sess.tokens.len();
+    super::check_context(e.plan.ctx_cap, pos, 1)?;
+    let kd = if sampling.is_some() && e.force_reject { 0 } else {
+        e.drafts.min(max_drafts).min(e.plan.ctx_cap - pos - 1)
+    };
+    if e.reclaim_mtp && kd > 0 {
+        return Err(Error::Invalid("MTP bank was reclaimed at engine startup".to_owned()));
+    }
+    let mut proposals = Vec::new();
     let mut drafts: Vec<u32> = Vec::with_capacity(kd);
+    let original = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
+    let victims = victim_count(original.2, kd);
+    let anchor = e.scratch.all("m_anchor");
+    let backup = e.scratch.all("m_victims");
+    let cell = super::state::MTP_CELL;
     if kd > 0 {
-        draft_chain(e, t0, pos, kd, &mut drafts)?;
+        k::conv_copy(&anchor, &e.scratch.row("m_res_in", 0), 8192, &e.gpu.streams.compute)?;
+        for j in 0..victims {
+            let slot = (original.1 + j) % MTP_KV_POS;
+            k::conv_copy(&backup.range(j * cell, cell), &e.plan.mtp_kv.range(slot * cell, cell),
+                cell / 4, &e.gpu.streams.compute)?;
+        }
+        if let Some(s) = sampling.as_mut() {
+            let mut recent = s.recent[s.recent.len().saturating_sub(s.penalties.last_n)..].to_vec();
+            let mut tok = t0;
+            for j in 0..kd {
+                draft_node(e, tok, pos + j)?;
+                let (plane, n) = head_logits(e)?;
+                finish_node(e)?;
+                let mut logits = read_sample_logits(e, &plane, n)?;
+                e.chain_ring.reset();
+                inkwell_sampler::apply_penalties(&mut logits, &recent, s.penalties);
+                let q = s.sampler.distribution(&logits, s.scratch);
+                tok = q.sample(s.rng);
+                proposals.push(q);
+                drafts.push(tok);
+                recent.push(tok);
+            }
+        } else {
+            draft_chain(e, t0, pos, kd, &mut drafts)?;
+        }
     }
     let mut rows_tokens = vec![t0];
     rows_tokens.extend_from_slice(&drafts);
     let rows = rows_tokens.len();
     let mut marks = RowMarks::new(rows);
     step_forward_marked(e, &rows_tokens, pos, &mut marks)?;
-    // verdicts: the trunk's own argmax per row, in one batched readback —
-    // this sync is the group's single full-stream drain, and it retires
-    // every chain_ring transfer staged by the draft chain before the rewind.
-    let vb = e.chain_ring.alloc(rows * 4)?;
-    for r in 0..rows {
-        // SAFETY: row `r`'s 4 bytes land inside the `rows * 4` block.
-        unsafe {
-            sys::memcpy_async(
-                vb.ptr().add(r * 4).cast(),
-                e.scratch.row("argmax", r).as_const_ptr().cast(),
-                4,
-                sys::MEMCPY_D2H,
-                e.gpu.streams.compute.raw(),
-            )?;
+    let (hits, a, next) = if let Some(s) = sampling {
+        let n = e.scratch.width("logits");
+        let plane = e.scratch.all("logits");
+        let mut logits = read_sample_logits(e, &plane, rows * n)?;
+        e.chain_ring.reset();
+        let mut recent = s.recent[s.recent.len().saturating_sub(s.penalties.last_n)..].to_vec();
+        let mut accepted = 0;
+        let mut next = 0;
+        for (j, row) in logits.chunks_exact_mut(n).enumerate() {
+            inkwell_sampler::apply_penalties(row, &recent, s.penalties);
+            let p = s.sampler.distribution(row, s.scratch);
+            if j == kd { next = p.sample(s.rng); break; }
+            match p.verify(&proposals[j], drafts[j], s.rng) {
+                Ok(()) => { accepted += 1; recent.push(drafts[j]); }
+                Err(token) => { next = token; break; }
+            }
         }
-    }
-    e.gpu.streams.compute.synchronize()?;
-    let verdict: Vec<u32> = vb.as_slice()[..rows * 4]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
-    e.chain_ring.reset();
-    let mut hits = 0usize;
-    while hits < kd && verdict[hits] == drafts[hits] {
-        hits += 1;
-    }
-    let a = if e.force_reject { 0 } else { hits };
+        (accepted, accepted, next)
+    } else {
+        // verdicts: the trunk's own argmax per row, in one batched readback —
+        // this sync is the group's single full-stream drain, and it retires
+        // every chain_ring transfer staged by the draft chain before the rewind.
+        let vb = e.chain_ring.alloc(rows * 4)?;
+        sys::memcpy_async(
+            vb.ptr().cast(), e.scratch.all("argmax").as_const_ptr().cast(), rows * 4,
+            sys::MEMCPY_D2H, e.gpu.streams.compute.raw(),
+        )?;
+        e.gpu.streams.compute.synchronize()?;
+        let verdict: Vec<u32> = vb.as_slice()[..rows * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        e.chain_ring.reset();
+        let mut hits = 0usize;
+        while hits < kd && verdict[hits] == drafts[hits] {
+            hits += 1;
+        }
+        let accepted = if e.force_reject { 0 } else { hits };
+        (hits, accepted, verdict[accepted])
+    };
     profile::count("groups", 1);
     profile::count("drafts_proposed", kd as u64);
     profile::count("tokens_emitted", (a + 1) as u64);
@@ -866,17 +995,24 @@ pub fn group(e: &mut Engine, t0: u32) -> Result<GroupOut> {
         }
     }
     if a + 1 < rows {
-        undo(e, a, &marks);
+        undo(e, a, &marks)?;
     }
     fold(e, a)?;
     e.sess.tokens.extend_from_slice(&rows_tokens[..=a]);
-    // the drafter's window: keep the anchor's cell, re-append the accepted
-    // drafts from the trunk's own residuals
-    rollback(e, pos + 1);
-    for (j, d) in drafts[..a].iter().enumerate() {
-        let res = e.scratch.row("res", j);
-        set_res_in(e, &res)?;
-        push_cell(e, *d, pos + 1 + j)?;
+    if kd > 0 {
+        for j in 0..victims {
+            let slot = (original.1 + j) % MTP_KV_POS;
+            k::conv_copy(&e.plan.mtp_kv.range(slot * cell, cell), &backup.range(j * cell, cell),
+                cell / 4, &e.gpu.streams.compute)?;
+        }
+        (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = original;
+        set_res_in(e, &anchor)?;
+        push_cell_impl(e, t0, pos, true)?;
+        for (j, d) in drafts[..a].iter().enumerate() {
+            let res = e.scratch.row("res", j);
+            set_res_in(e, &res)?;
+            push_cell_impl(e, *d, pos + 1 + j, true)?;
+        }
     }
     let res = e.scratch.row("res", a);
     set_res_in(e, &res)?;
@@ -884,7 +1020,7 @@ pub fn group(e: &mut Engine, t0: u32) -> Result<GroupOut> {
     emitted.extend_from_slice(&drafts[..a]);
     Ok(GroupOut {
         emitted,
-        next: verdict[a],
+        next,
     })
 }
 
@@ -896,4 +1032,16 @@ fn step_forward_marked(
     marks: &mut RowMarks,
 ) -> Result<()> {
     e.pass_marked(tokens, pos0, marks, true)
+}
+
+/// Run a sampled group with a bounded emitted prefix.
+///
+/// # Errors
+/// Returns any model or CUDA error.
+pub fn group_sampled(
+    engine: &mut Engine, seed: u32, max_emit: usize, sampler: &inkwell_sampler::Sampler,
+    rng: &mut inkwell_sampler::Rng, scratch: &mut inkwell_sampler::SamplerScratch, recent: &[u32],
+) -> Result<GroupOut> {
+    let penalties = inkwell_sampler::Penalties { repeat: 1.0, frequency: 0.0, presence: 0.0, last_n: 0 };
+    group_impl(engine, seed, max_emit.saturating_sub(1), Some(Sampling { sampler, penalties: &penalties, rng, scratch, recent }))
 }

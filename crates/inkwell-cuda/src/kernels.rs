@@ -116,22 +116,6 @@ fn dim(context: &'static str, name: &str, v: usize) -> Result<i32> {
         .map_err(|_| Error::Invalid(format!("{context}: {name} {v} exceeds i32 launch limits")))
 }
 
-fn launch_failed(context: &'static str) -> Error {
-    // Kernel launchers return void; `cudaPeekAtLastError` is the only failure
-    // surface, read immediately after the launch.
-    let code = unsafe { cuda_peek_last_error() };
-    Error::Cuda {
-        code,
-        context,
-        message: crate::sys::error_string(code),
-    }
-}
-
-unsafe extern "C" {
-    #[link_name = "cudaPeekAtLastError"]
-    fn cuda_peek_last_error() -> i32;
-}
-
 /// `y[r] = rmsnorm(x[r]) * w`, one block per row. `x`/`y` hold `rows * n`
 /// elements; `w` holds `n`.
 ///
@@ -155,10 +139,7 @@ pub fn rmsnorm_f32(
     unsafe {
         inkwell_rmsnorm_f32(x.as_f32(), w.as_f32(), y.as_f32(), rows, n, eps, stream.raw());
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("rmsnorm_f32"));
-    }
-    Ok(())
+    crate::sys::check_launch("rmsnorm_f32")
 }
 
 /// `z = x + y` over `n` elements.
@@ -180,10 +161,7 @@ pub fn add_f32(
     unsafe {
         inkwell_add_f32(x.as_f32(), y.as_f32(), z.as_f32(), n, stream.raw());
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("add_f32"));
-    }
-    Ok(())
+    crate::sys::check_launch("add_f32")
 }
 
 /// `z = silu(x) * y` over `n` elements.
@@ -205,10 +183,7 @@ pub fn silu_mul_f32(
     unsafe {
         inkwell_silu_mul_f32(x.as_f32(), y.as_f32(), z.as_f32(), n, stream.raw());
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("silu_mul_f32"));
-    }
-    Ok(())
+    crate::sys::check_launch("silu_mul_f32")
 }
 
 /// Partial `RoPE` over `rows` rows of `2 * n_rot` interleaved values; row
@@ -241,10 +216,7 @@ pub fn rope_partial_f32(
             stream.raw(),
         );
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("rope_partial_f32"));
-    }
-    Ok(())
+    crate::sys::check_launch("rope_partial_f32")
 }
 
 /// Vocab argmax over `rows` (M = 1..4) rows of `n` logits. `out_id`/`out_val`
@@ -267,9 +239,9 @@ pub fn argmax_f32(
     if n == 0 || rows == 0 {
         return Err(Error::Invalid("argmax_f32: n and rows must be positive".into()));
     }
-    if rows > 4 {
+    if rows > 5 {
         return Err(Error::Invalid(format!(
-            "argmax_f32: rows {rows} exceeds the batched limit of 4"
+            "argmax_f32: rows {rows} exceeds the batched limit of 5"
         )));
     }
     let (n_i, rows_i) = (
@@ -290,10 +262,7 @@ pub fn argmax_f32(
             stream.raw(),
         );
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("argmax_f32"));
-    }
-    Ok(())
+    crate::sys::check_launch("argmax_f32")
 }
 
 /// Gather rows `tokens[r]` of a `[vocab][n_embd]` embedding table into
@@ -355,10 +324,7 @@ pub fn embed_gather(
             );
         }
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("embed_gather"));
-    }
-    Ok(())
+    crate::sys::check_launch("embed_gather")
 }
 
 /// Batched fp16-weight / f32-accumulate GEMV: `y[m][n] = w[n][k] @ x[m][k]`,
@@ -404,10 +370,7 @@ pub fn gemv_f16(
             );
         }
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("gemv_f16"));
-    }
-    Ok(())
+    crate::sys::check_launch("gemv_f16")
 }
 
 /// Pack `cells` consecutive KV cells from pitched f32 K/V planes into the
@@ -461,10 +424,7 @@ pub fn kv_pack_f16(
             stream.raw(),
         );
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("kv_pack_f16"));
-    }
-    Ok(())
+    crate::sys::check_launch("kv_pack_f16")
 }
 
 /// `out = fp16(src)` elementwise over `n` elements.
@@ -486,10 +446,7 @@ pub fn f32_to_f16(
     unsafe {
         inkwell_f32_to_f16(dst.as_ptr(), src.as_f32(), n, stream.raw());
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("f32_to_f16"));
-    }
-    Ok(())
+    crate::sys::check_launch("f32_to_f16")
 }
 
 /// Shared-expert sigmoid gate:
@@ -513,8 +470,5 @@ pub fn gate_mul_f32(
     unsafe {
         inkwell_gate_mul_f32(gates.as_f32(), src.as_f32(), dst.as_f32(), m_i, n_i, stream.raw());
     }
-    if unsafe { cuda_peek_last_error() } != 0 {
-        return Err(launch_failed("gate_mul_f32"));
-    }
-    Ok(())
+    crate::sys::check_launch("gate_mul_f32")
 }

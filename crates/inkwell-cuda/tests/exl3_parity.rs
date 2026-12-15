@@ -21,7 +21,7 @@ mod common;
 
 use common::{Ctx, assert_parity, cosine_sqnr};
 use inkwell_cuda::exl3::{self, Rate};
-use inkwell_cuda::refops;
+
 
 /// Every shipped rate: ka in 1..=6, halfk tail (K = ka + 0.5). K = 6 covers
 /// the Qwen4 v2 `lm_head` tier.
@@ -448,3 +448,7 @@ fn download_i32(c: &Ctx, d: inkwell_cuda::DeviceSlice, n: usize, stream: &inkwel
         .map(|v| v.to_bits() as i32)
         .collect()
 }
+
+#[allow(dead_code)]
+#[path = "../src/refops.rs"]
+mod refops;

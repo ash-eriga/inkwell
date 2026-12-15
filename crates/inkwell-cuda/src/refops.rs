@@ -647,5 +647,7 @@ pub fn gate_mul_ref(gates: &[f32], src: &[f32], m: usize, n: usize) -> Vec<f32> 
 }
 
 // Submodule refops for the P2/P3 ported kernel groups (Inkling / Qwen4).
+#[path = "refops/inkling.rs"]
 pub mod inkling;
+#[path = "refops/qwen4.rs"]
 pub mod qwen4;

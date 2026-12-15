@@ -7,6 +7,159 @@ use inkwell_core::ModelKind;
 
 use crate::backend::EngineError;
 
+pub(crate) const PRESETS: [(&str, u64, &str); 3] = [
+    ("vcruz305/Inkling-2-Mini-SAGE-REXL3-2.26bpw", 8500, "2d6289f043f8ba8e99cfcffad03ce3c866f812a2a683ba6cf13e7f31cf5984cc"),
+    ("vcruz305/Inkling-2-Mini-SAGE-REXL3-2.92bpw", 10752, "e08f8a1bd22ec73339f434fcf863f730f1345c50da14542ba1de5b9f5f4334a6"),
+    ("vcruz305/Inkling-2-Mini-SAGE-REXL3-4.23bpw", 14848, "ff7459c15c3bcfc80fc72a0f167693532cf7ba3e1084f5e9320d61e763806567"),
+];
+
+pub(crate) fn index_hash(dir: &Path) -> Option<String> {
+    std::fs::read(dir.join("model.safetensors.index.json")).ok().map(|b| sha256_hex(&b))
+}
+
+pub(crate) fn disk_mib(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: statvfs initializes the output on success.
+        let stats = unsafe {
+            if libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) != 0 { return None; }
+            stats.assume_init()
+        };
+        Some(stats.f_bavail.saturating_mul(stats.f_frsize) / 1_048_576)
+    }
+    #[cfg(not(unix))]
+    { let _ = path; None }
+}
+
+pub(crate) fn download(dir: &Path, repo: &str, size: u64, hash: &str) -> std::io::Result<PathBuf> {
+    use std::io::Error;
+    let valid = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.starts_with('-')
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
+    let (owner, name) = repo.split_once('/').filter(|(o, n)| valid(o) && valid(n))
+        .ok_or_else(|| Error::other("expected a Hugging Face owner/repo"))?;
+    std::fs::create_dir_all(dir)?;
+    sweep_stale_staging_dirs(dir);
+    if disk_mib(dir).is_some_and(|free| free < size) {
+        return Err(Error::other("not enough free model disk space"));
+    }
+    let slug = format!("{owner}--{name}");
+    let target = dir.join(&slug);
+    if target.exists() { return Err(Error::other("checkpoint destination already exists")); }
+    let stage = dir.join(format!("{slug}.partial.{}", std::process::id()));
+    std::fs::create_dir(&stage)?;
+    let result = (|| {
+        let run = |cmd| std::process::Command::new(cmd).args(["download", repo, "--local-dir"])
+            .arg(&stage).status();
+        let status = match run("hf") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => run("huggingface-cli")?,
+            value => value?,
+        };
+        if !status.success() { return Err(Error::other("Hugging Face download failed")); }
+        if index_hash(&stage).as_deref() != Some(hash) {
+            return Err(Error::other("downloaded index does not match curated checksum"));
+        }
+        detect_model(&stage).map_err(Error::other)?;
+        std::fs::rename(&stage, &target)?;
+        Ok(target)
+    })();
+    if result.is_err() { let _ = std::fs::remove_dir_all(stage); }
+    result
+}
+
+fn sweep_stale_staging_dirs(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
+            let name = entry.file_name();
+            let Some((slug, pid)) = name.to_str().and_then(|v| v.rsplit_once(".partial.").or_else(|| v.rsplit_once(".old."))) else { continue; };
+            if !slug.contains("--") || pid.parse::<u32>().ok().filter(|&n| n > 0).is_none() { continue; }
+            if std::fs::metadata(Path::new("/proc").join(pid)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
+#[test]
+fn sha256_matches_fips_vector() {
+    assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
+
+#[expect(clippy::many_single_char_names, reason = "FIPS 180-4 working variables")]
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let rem = data.len() % 64;
+    let pad_len = if rem < 56 { 56 - rem } else { 120 - rem };
+    let mut buf = Vec::with_capacity(data.len() + pad_len + 8);
+    buf.extend_from_slice(data);
+    buf.push(0x80);
+    buf.resize(data.len() + pad_len, 0);
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in buf.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = String::with_capacity(64);
+    for word in h {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{word:08x}");
+    }
+    out
+}
+
 /// Directory searched for local checkpoints: `INKWELL_MODELS_DIR`, else
 /// `~/models`.
 #[must_use]
@@ -45,25 +198,14 @@ fn dir_name(path: &Path) -> String {
         .to_lowercase()
 }
 
-/// `true` when `dir` holds at least one file with `extension`.
-fn has_file_with_extension(dir: &Path, extension: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        entry
-            .path()
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
-    })
-}
-
-/// Total size of a checkpoint directory's files, in GiB.
-fn size_gib(dir: &Path) -> f32 {
+/// Total size of regular safetensors files, in GiB.
+pub(crate) fn size_gib(dir: &Path) -> f32 {
     let total: u64 = std::fs::read_dir(dir).map_or(0, |entries| {
         entries
             .flatten()
-            .filter_map(|entry| entry.metadata().ok())
+            .map(|entry| entry.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "safetensors"))
+            .filter_map(|p| std::fs::symlink_metadata(p).ok())
             .filter(std::fs::Metadata::is_file)
             .map(|meta| meta.len())
             .sum()
@@ -79,6 +221,21 @@ fn size_gib(dir: &Path) -> f32 {
     )]
     let gib = (bytes / 1024.0 / 1024.0 / 1024.0) as f32;
     gib
+}
+
+#[cfg(unix)]
+#[test]
+fn auxiliary_only_is_rejected_and_size_counts_only_regular_safetensors() {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("inkwell-aux-mtp-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("config.json"), br#"{"model_type":"inkling"}"#).unwrap();
+    fs::write(dir.join("mtp.safetensors"), [0; 1024]).unwrap();
+    assert!(detect_model(&dir).unwrap_err().to_string().contains("no EXL3 checkpoint"));
+    fs::write(dir.join("old.gguf"), [0; 2048]).unwrap();
+    std::os::unix::fs::symlink("mtp.safetensors", dir.join("alias.safetensors")).unwrap();
+    assert_eq!(size_gib(&dir).to_bits(), (1024.0_f32 / 1_073_741_824.0).to_bits());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Qwen4 budget variant named by the directory, when it names one.
@@ -104,17 +261,22 @@ pub fn detect_model(path: &Path) -> Result<(ModelKind, String), EngineError> {
             path.display()
         )));
     }
-    if !path.join("index.json").is_file() && !has_file_with_extension(path, "safetensors") {
+    if !path.join("index.json").is_file() && !path.join("model.safetensors.index.json").is_file() {
         return Err(EngineError::Unsupported(format!(
-            "{} holds no EXL3 checkpoint: expected an index.json or *.safetensors file",
+            "{} holds no EXL3 checkpoint: expected model.safetensors.index.json or index.json",
             path.display()
         )));
     }
     let name = dir_name(path);
-    if has_name(&name, "inkling") {
+    let config = std::fs::read(path.join("config.json")).ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+    let family = config.as_ref().map_or_else(String::new, |v| {
+        format!("{} {}", v["model_type"], v["architectures"]).to_lowercase()
+    });
+    if family.contains("inkling") || (!family.contains("qwen") && has_name(&name, "inkling")) {
         return Ok((ModelKind::Inkling2Mini, "Inkling-2-Mini".to_owned()));
     }
-    if has_name(&name, "qwen4") || has_name(&name, "qwen") {
+    if family.contains("qwen") || has_name(&name, "qwen") {
         let label = match qwen4_variant(&name) {
             Some(variant) => format!("Qwen4-35B-A3B ({variant})"),
             None => "Qwen4-35B-A3B".to_owned(),
@@ -131,14 +293,18 @@ pub fn detect_model(path: &Path) -> Result<(ModelKind, String), EngineError> {
 /// skipped rather than failing the listing.
 #[must_use]
 pub fn discover_local() -> Vec<ModelChoice> {
-    let dir = models_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
+    discover_at(&models_dir())
+}
+
+pub(crate) fn discover_at(dir: &Path) -> Vec<ModelChoice> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut found: Vec<ModelChoice> = entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| path.is_dir())
+        .filter(|path| !dir_name(path).contains(".partial.") && !dir_name(path).contains(".old."))
         .filter_map(|path| {
             let (kind, label) = detect_model(&path).ok()?;
             Some(ModelChoice {
@@ -250,7 +416,7 @@ mod tests {
         let err = detect_model(&empty).expect_err("no checkpoint files");
         assert!(err.to_string().contains("no EXL3 checkpoint"), "{err}");
 
-        fs::write(empty.join("w.safetensors"), b"x").expect("write weights");
+        fs::write(empty.join("index.json"), b"x").expect("write weights");
         let err = detect_model(&empty).expect_err("unnamed family");
         assert!(err.to_string().contains("cannot tell which family"), "{err}");
 
@@ -265,6 +431,7 @@ mod tests {
         fs::create_dir_all(root.join("inkling2-mini")).expect("model dir");
         fs::write(root.join("inkling2-mini").join("w.safetensors"), vec![0u8; 4096])
             .expect("weights");
+        fs::write(root.join("inkling2-mini/index.json"), b"{}").unwrap();
         std::env::set_var("INKWELL_MODELS_DIR", &root);
 
         let found = discover_local();

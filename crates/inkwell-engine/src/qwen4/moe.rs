@@ -24,10 +24,217 @@ use super::weights::{ExpertGeom, Weights};
 /// Per-layer routed-expert tensors, cached for the demand fills.
 #[derive(Debug)]
 pub struct ExpertSources {
+    smart: Option<std::sync::Mutex<super::smart_mem::SmartMemory>>,
+    preload_enabled: bool,
+    preloaded: Vec<Box<[u8]>>,
+    hot: Option<std::sync::Mutex<HotRamPool>>,
     /// `(layer * n_expert + expert)` -> the nine piece entries in slot order
     pieces: Vec<[TensorEntry; PIECES]>,
     /// experts per layer
     n_expert: usize,
+}
+
+type ExpertKey = (u32, u32);
+
+#[derive(Debug)]
+struct HotRamPool {
+    cap_slots: usize,
+    hand: usize,
+    keys: std::collections::HashMap<ExpertKey, usize>,
+    slots: Vec<(ExpertKey, bool, Box<[u8]>)>,
+}
+
+impl HotRamPool {
+    fn new(cap_bytes: usize, slot_bytes: usize) -> Option<Self> {
+        let cap_slots = cap_bytes.checked_div(slot_bytes)?;
+        (cap_slots != 0).then(|| Self {
+            cap_slots, hand: 0, keys: Default::default(), slots: Vec::new(),
+        })
+    }
+
+    fn copy_hit(&mut self, key: ExpertKey, dst: &mut [u8]) -> bool {
+        let Some(&id) = self.keys.get(&key) else { return false; };
+        let (_, touched, image) = &mut self.slots[id];
+        dst.copy_from_slice(image);
+        *touched = true;
+        true
+    }
+
+    fn admit(&mut self, key: ExpertKey, src: &[u8]) {
+        if let Some(&id) = self.keys.get(&key) {
+            self.slots[id].1 = true;
+            return;
+        }
+        let id = if self.slots.len() < self.cap_slots {
+            let id = self.slots.len();
+            self.slots.push((key, true, src.into()));
+            id
+        } else {
+            loop {
+                let id = self.hand;
+                self.hand = (id + 1) % self.cap_slots;
+                let (old, touched, image) = &mut self.slots[id];
+                if std::mem::replace(touched, false) { continue; }
+                self.keys.remove(old);
+                *old = key;
+                *touched = true;
+                image.copy_from_slice(src);
+                break id;
+            }
+        };
+        self.keys.insert(key, id);
+    }
+}
+
+const MIB: usize = 1024 * 1024;
+
+#[cfg(test)]
+mod host_ram_tests {
+    use super::*;
+
+    #[test]
+    fn cap_and_reserve_preserve_legacy_defaults() {
+        assert_eq!(legacy_ram_cap(""), 0);
+        assert_eq!(legacy_ram_cap("all"), 0);
+        assert_eq!(legacy_ram_cap("2"), 2 * MIB);
+        assert_eq!(preload_budget("2", 9 * MIB, 6 * MIB, MIB), 2 * MIB);
+        assert_eq!(preload_budget("all", 9 * MIB, 6 * MIB, MIB), 5 * MIB);
+        assert_eq!(preload_budget("all", 9 * MIB, MIB, 2 * MIB), 0);
+    }
+
+    #[test]
+    fn partial_prefix_returns_exact_bytes_or_misses() {
+        let sources = ExpertSources {
+            smart: None,
+            preload_enabled: true,
+            preloaded: vec![Box::new([1, 2]), Box::new([3, 4]), Box::new([5, 6])],
+            hot: None,
+            pieces: Vec::new(),
+            n_expert: 2,
+        };
+        assert_eq!(sources.preloaded(0, 1), Some([3, 4].as_slice()));
+        assert_eq!(sources.preloaded(1, 0), Some([5, 6].as_slice()));
+        assert_eq!(sources.preloaded(1, 1), None);
+        assert_eq!(sources.preloaded(0, 2), None);
+    }
+}
+
+fn legacy_ram_cap(value: &str) -> usize {
+    value.parse::<usize>().ok().and_then(|mb| mb.checked_mul(MIB)).unwrap_or(0)
+}
+
+fn preload_budget(value: &str, total_bytes: usize, available: usize, reserve: usize) -> usize {
+    let cap = if value == "all" { total_bytes } else { legacy_ram_cap(value) };
+    cap.min(available.saturating_sub(reserve))
+}
+
+pub(super) fn mem_available() -> usize {
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            let line = text.lines().find_map(|line| line.strip_prefix("MemAvailable:"))?;
+            line.split_whitespace().next()?.parse::<usize>().ok()
+        })
+        .unwrap_or(0)
+        .saturating_mul(1024)
+}
+
+impl ExpertSources {
+    pub(super) fn sample_memory(&self, force: bool) {
+        if let Some(cache) = &self.smart {
+            cache.lock().expect("smart cache poisoned").sample(force);
+        }
+    }
+
+    pub(super) fn preload_host_ram(&mut self, w: &Weights) -> Result<()> {
+        let slot = w.pager_layout().slot_bytes();
+        if let Ok(value) = std::env::var("INKWELL_Q4_HOST_RAM_MB") {
+            if let Some(mut cache) = super::smart_mem::SmartMemory::new(&value, self.pieces.len(), slot) {
+                if std::env::var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() == Ok("1") && cache.can_preload() {
+                    let mut image = vec![0; slot];
+                    for i in 0..self.pieces.len() {
+                        cache.sample(false);
+                        if value == "all" && !cache.can_preload() {
+                            cache.sample(true);
+                        }
+                        if !cache.can_preload() { break; }
+                        let l = u32::try_from(i / self.n_expert).expect("layer index");
+                        let e = u32::try_from(i % self.n_expert).expect("expert index");
+                        image.fill(0);
+                        fill_block(&w.dir, self, &w.expert_geom[l as usize], l, e, &mut image)?;
+                        cache.admit((l, e), &image);
+                        for piece in self.get(l, e) { w.dir.advise_dontneed_range(piece); }
+                    }
+                }
+                self.smart = Some(std::sync::Mutex::new(cache));
+            }
+            return Ok(());
+        }
+        if std::env::var_os("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() != Some(std::ffi::OsStr::new("1")) {
+            self.enable_hot_pool(slot);
+            return Ok(());
+        }
+        self.preload_enabled = true;
+        let start = std::time::Instant::now();
+        let total = self.pieces.len();
+        let requested = std::env::var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_default();
+        let reserve = std::env::var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok()
+            .and_then(|v| v.parse::<usize>().ok()).unwrap_or(2048).saturating_mul(MIB);
+        let budget = preload_budget(&requested, total.saturating_mul(slot), mem_available(), reserve);
+        for i in 0..total.min(budget.checked_div(slot).unwrap_or(0)) {
+            if mem_available().saturating_sub(reserve) < slot.saturating_add(4096) { break; }
+            let layer = u32::try_from(i / self.n_expert).expect("layer fits u32");
+            let expert = u32::try_from(i % self.n_expert).expect("expert fits u32");
+            let mut image = Vec::new();
+            if image.try_reserve_exact(slot).is_err() || self.preloaded.try_reserve(1).is_err() {
+                break;
+            }
+            image.resize(slot, 0);
+            fill_block(&w.dir, self, &w.expert_geom[layer as usize], layer, expert, &mut image)?;
+            self.preloaded.push(image.into_boxed_slice());
+            for piece in &self.pieces[i] {
+                w.dir.advise_dontneed_range(piece);
+            }
+        }
+        if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
+            let loaded = self.preloaded.len();
+            eprintln!("host_ram_preload: slots={loaded}/{total} mib={} budget_mib={} elapsed={:.2}s",
+                loaded * slot / MIB, budget / MIB, start.elapsed().as_secs_f64());
+        }
+        Ok(())
+    }
+
+    fn preloaded(&self, layer: u32, expert: u32) -> Option<&[u8]> {
+        if expert as usize >= self.n_expert {
+            return None;
+        }
+        self.preloaded.get(layer as usize * self.n_expert + expert as usize).map(AsRef::as_ref)
+    }
+
+    pub(super) fn enable_hot_pool(&mut self, slot_bytes: usize) {
+        let cap = legacy_ram_cap(&std::env::var("INKWELL_Q4_HOST_RAM_MB").unwrap_or_default());
+        self.hot = HotRamPool::new(cap, slot_bytes).map(std::sync::Mutex::new);
+    }
+}
+
+#[test]
+fn packed_host_pool_clock_and_cap() {
+    assert!(HotRamPool::new(0, 4).is_none());
+    assert!(HotRamPool::new(3, 4).is_none());
+    let mut p = HotRamPool::new(9, 4).unwrap();
+    p.admit((0, 3), &[0, 2, 4, 6]);
+    p.admit((1, 3), &[1, 3, 5, 7]);
+    p.admit((2, 3), &[8, 9, 10, 11]);
+    let mut dst = [0; 4];
+    assert!(!p.copy_hit((0, 3), &mut dst));
+    assert!(p.copy_hit((1, 3), &mut dst));
+    assert_eq!(dst, [1, 3, 5, 7]);
+    p.admit((3, 3), &[12, 13, 14, 15]);
+    assert!(!p.copy_hit((1, 3), &mut dst));
+    assert!(p.copy_hit((3, 3), &mut dst));
+    assert_eq!(dst, [12, 13, 14, 15]);
+    assert_eq!(p.slots.len(), 2);
+    assert_eq!(p.keys.len(), 2);
 }
 
 /// Slot piece order: gate trellis, up trellis, down trellis, then the
@@ -48,6 +255,10 @@ impl ExpertSources {
             }
         }
         Ok(Self {
+            smart: None,
+            preload_enabled: false,
+            preloaded: Vec::new(),
+            hot: None,
             pieces,
             n_expert,
         })
@@ -64,6 +275,10 @@ impl ExpertSources {
             pieces.push(Self::one(md, &base)?);
         }
         Ok(Self {
+            smart: None,
+            preload_enabled: false,
+            preloaded: Vec::new(),
+            hot: None,
             pieces,
             n_expert,
         })
@@ -337,6 +552,42 @@ fn run_fused(
     // row-major layout of the dn/act/gu planes). An expert drawn by more
     // than NP_MAX rows splits into several <=NP_MAX-pair items (same slot,
     // disjoint pairs) so every launch's NP covers all its rows.
+    let panel_min = (rows > NP_MAX).then(|| {
+        std::env::var("INKWELL_Q4_MOE_PANEL_MIN").ok()
+            .and_then(|v| v.parse::<usize>().ok()).filter(|&v| v >= 16)
+    }).flatten();
+    let gu = scratch.all("moe_gu");
+    let xh = scratch.all("moe_xh");
+    let raw = scratch.all("moe_act");
+    let desc = scratch.all("moe_ipairs");
+    let cap = grouped_cap_for::<16>(xh.len(), gu.len(), raw.len(), desc.len());
+    let grouped_range = (cap != 0 && exl3::pf_dp4a_enabled()
+        && std::env::var("INKWELL_Q4_MOE_NARROW_DP4A").as_deref() == Ok("1")
+        && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
+            == [(2048, 512), (2048, 512), (512, 2048)]
+        && exl3::grouped_supported()).then(|| {
+            let setting = |key, default| std::env::var(key).ok()
+                .and_then(|v| v.parse::<usize>().ok()).unwrap_or(default);
+            let min = setting("INKWELL_Q4_MOE_NARROW_MIN", 2).clamp(1, 15);
+            let max = setting("INKWELL_Q4_MOE_NARROW_MAX", 15).clamp(min, 63);
+            (min, max)
+        });
+    let wide_cap = grouped_cap_for::<64>(xh.len(), gu.len(), raw.len(), desc.len());
+    let wide_max = (wide_cap != 0 && exl3::pf_dp4a_enabled()
+        && std::env::var("INKWELL_Q4_MOE_WIDE_GROUPED").as_deref() == Ok("1")
+        && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
+            == [(2048, 512), (2048, 512), (512, 2048)]
+        && exl3::grouped_supported()).then(|| std::env::var("INKWELL_Q4_MOE_WIDE_GROUPED_MAX")
+            .ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(128).clamp(32, 128));
+    let mut wide = Vec::<(u32, Vec<i32>)>::new();
+    let mut grouped = Vec::<(u32, Vec<i32>)>::new();
+    let mut panels = Vec::<(u32, Vec<i32>)>::new();
+    let mut counts = [0usize; k::N_EXPERT];
+    if panel_min.is_some() || grouped_range.is_some() || wide_max.is_some() {
+        for &id in ids_u32 {
+            counts[id as usize] += 1;
+        }
+    }
     let mut items: Vec<(u32, u32, Vec<i32>)> = Vec::new();
     for (i, e) in ids_u32.iter().enumerate() {
         let r = i / n_use;
@@ -344,6 +595,25 @@ fn run_fused(
         #[expect(clippy::cast_possible_truncation, reason = "pair ids fit i32")]
         #[expect(clippy::cast_possible_wrap, reason = "pair ids fit i32")]
         let pair = (r * n_use + s) as i32;
+        let count = counts[*e as usize];
+        let target = if let Some(max) = wide_max.filter(|_| count >= 16) {
+            if count <= max { Some(&mut wide) } else { Some(&mut panels) }
+        } else if let Some((min, max)) = grouped_range {
+            if count > max { Some(&mut panels) }
+            else if count >= min { Some(&mut grouped) }
+            else { None }
+        } else if panel_min.is_some_and(|min| count >= min) {
+            Some(&mut panels)
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            match target.iter_mut().find(|(slot, _)| *slot == slots[i]) {
+                Some((_, pairs)) => pairs.push(pair),
+                None => target.push((slots[i], vec![pair])),
+            }
+            continue;
+        }
         match items.iter_mut().find(|(ie, _, ps)| *ie == *e && ps.len() < NP_MAX) {
             Some((_, _, ps)) => ps.push(pair),
             None => items.push((*e, slots[i], vec![pair])),
@@ -536,7 +806,170 @@ fn run_fused(
         )?;
 
     }
+    if !grouped.is_empty() || !wide.is_empty() {
+        let proj = |p: &super::weights::ProjGeom| exl3::GroupedProj {
+            trel: p.trel_off, suh: p.suh_off, svh: p.svh_off,
+            ka: i32::from(p.rate.ka), hk: i32::from(p.rate.halfk),
+        };
+        let spec = exl3::GroupedGeom {
+            proj: [proj(g), proj(u), proj(d)], slot_bytes,
+        };
+        if !grouped.is_empty() {
+            grouped_batches::<16>(&grouped, cap, &spec, bank, x, dn, &xh, &gu, &raw, &desc, n_use, ring, compute)?;
+        }
+        if !wide.is_empty() {
+            grouped_batches::<64>(&wide, wide_cap, &spec, bank, x, dn, &xh, &gu, &raw, &desc, n_use, ring, compute)?;
+        }
+    }
+    for (slot, pairs) in panels {
+        run_panel(bank, slot as usize, geom, x, dn, n_use, &pairs, scratch, ring, compute)?;
+    }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grouped_batches<const R: usize>(
+    groups: &[(u32, Vec<i32>)], cap: usize, spec: &exl3::GroupedGeom,
+    bank: &DeviceSlice, x: &DeviceSlice, dn: &DeviceSlice, xh: &DeviceSlice,
+    gu: &DeviceSlice, raw: &DeviceSlice, desc: &DeviceSlice, n_use: usize,
+    ring: &mut PinnedRing, compute: &CudaStream,
+) -> Result<()> {
+    let tiles: Vec<_> = groups.iter().flat_map(|(slot, pairs)| {
+        pairs.chunks(R).map(|part| grouped_desc_for::<R>(*slot, part))
+    }).collect();
+    for batch in tiles.chunks(cap) {
+        let bytes = batch.len() * (R + 2) * 4;
+        let mut host = ring.alloc(bytes)?;
+        for (dst, entry) in host.as_mut_slice()[..bytes].chunks_exact_mut(4)
+            .zip(batch.iter().flat_map(|d| &d[..R+2])) {
+            dst.copy_from_slice(&entry.to_le_bytes());
+        }
+        sys::memcpy_async(desc.as_ptr().cast(), host.ptr().cast(), bytes,
+            sys::MEMCPY_H2D, compute.raw())?;
+        // SAFETY: slots came from the live bank, draw IDs are unique,
+        // and the cap bounds all four reused scratch planes.
+        unsafe { exl3::grouped(x, bank, desc, xh, gu, raw, dn,
+            spec, batch.len(), n_use, R, compute)?; }
+    }
+    Ok(())
+}
+
+fn grouped_cap_for<const R: usize>(xh: usize, gu: usize, raw: usize, desc: usize) -> usize {
+    32.min(xh / (R * 5120)).min(gu / (R * 4096)).min(raw / (R * 8192)).min(desc / ((R + 2) * 4))
+}
+
+fn grouped_desc_for<const R: usize>(slot: u32, pairs: &[i32]) -> [i32; 66] {
+    debug_assert!(pairs.len() <= R && R <= 64);
+    let mut out = [-1; 66];
+    out[0] = i32::try_from(slot).expect("slot fits i32");
+    out[1] = i32::try_from(pairs.len()).expect("tile has at most 64 rows");
+    out[2..2 + pairs.len()].copy_from_slice(pairs);
+    out
+}
+
+#[test]
+fn grouped_panel_tiles_preserve_pair_ids() {
+    assert_eq!(grouped_cap_for::<16>(81_919, 65_536, 131_072, 72), 0);
+    assert_eq!(grouped_cap_for::<16>(81_920, 65_536, 131_071, 72), 0);
+    assert_eq!(grouped_cap_for::<16>(81_920 * 100, 65_536 * 100, 131_072 * 100, 72 * 100), 32);
+    assert_eq!(grouped_cap_for::<16>(81_920 * 4, 65_536 * 3, 65_536 * 2, 72), 1);
+    for m in 1usize..=63 {
+        let pairs: Vec<_> = (0..i32::try_from(m).unwrap()).map(|i| i * 8 + 3).collect();
+        let tiles: Vec<_> = pairs.chunks(16).map(|part| grouped_desc_for::<16>(7, part)).collect();
+        assert_eq!(tiles.len(), m.div_ceil(16));
+        assert_eq!(tiles.iter().flat_map(|d| d[2..2 + usize::try_from(d[1]).unwrap()].iter().copied())
+            .collect::<Vec<_>>(), pairs);
+    }
+}
+
+#[test]
+fn wide_grouped_tiles_preserve_draw_order() {
+    assert_eq!(grouped_cap_for::<64>(327_679, 262_144, 524_288, 264), 0);
+    assert_eq!(grouped_cap_for::<64>(327_680, 262_144, 524_287, 264), 0);
+    assert_eq!(grouped_cap_for::<64>(327_680 * 3, 262_144 * 3, 524_288 * 2, 264 * 3), 2);
+    for m in 16usize..=128 {
+        let pairs: Vec<_> = (0..i32::try_from(m).unwrap()).map(|i| i * 8 + 5).collect();
+        let tiles: Vec<_> = pairs.chunks(64).map(|part| grouped_desc_for::<64>(7, part)).collect();
+        assert_eq!(tiles.len(), m.div_ceil(64));
+        assert_eq!(tiles.iter().flat_map(|d| d[2..2 + usize::try_from(d[1]).unwrap()].iter().copied())
+            .collect::<Vec<_>>(), pairs);
+    }
+}
+
+#[expect(clippy::too_many_arguments, reason = "one expert panel over the staged bank and scratch")]
+fn run_panel(
+    bank: &DeviceSlice, slot: usize, geom: &ExpertGeom, x: &DeviceSlice, dn: &DeviceSlice,
+    n_use: usize, pairs: &[i32], scratch: &Scratch, ring: &mut PinnedRing,
+    compute: &CudaStream,
+) -> Result<()> {
+    let m = pairs.len();
+    let (g, u, d) = (&geom.gate, &geom.up, &geom.down);
+    let wide = m * g.k.max(d.n) * 4;
+    let narrow = m * g.n * 4;
+    // The fused chain has retired its uses of these planes on the same stream.
+    let work = scratch.all("moe_xh");
+    let io = work.range(0, wide);
+    let xh_bytes = wide + if exl3::pf_dp4a_enabled() { wide / 4 + wide / 16 } else { 0 };
+    let xh = work.range(wide, xh_bytes);
+    let tmp = work.range(wide + xh_bytes, wide);
+    let gu = work.range(2 * wide + xh_bytes, 2 * narrow);
+    let act = work.range(2 * wide + xh_bytes + 2 * narrow, narrow);
+    let buf = scratch.all("moe_ipairs");
+    let pair_ids = buf.range(0, m * 4);
+    let row_ids = buf.range(m * 4, m * 4);
+    let mut host = ring.alloc(2 * m * 4)?;
+    for (r, &pair) in pairs.iter().enumerate() {
+        host.as_mut_slice()[r * 4..r * 4 + 4].copy_from_slice(&pair.to_le_bytes());
+        let row = pair / i32::try_from(n_use).expect("expert uses fit i32");
+        let at = (m + r) * 4;
+        host.as_mut_slice()[at..at + 4].copy_from_slice(&row.to_le_bytes());
+    }
+    // Keep the host ring live until the next compute-stream drain.
+    sys::memcpy_async(buf.as_ptr().cast(), host.ptr().cast(), 2 * m * 4,
+        sys::MEMCPY_H2D, compute.raw())?;
+    k::moe_gather(&io, x, &row_ids, m, g.k, compute)?;
+    let at = |off, len| bank.range(slot * geom.total + off, len);
+    if g.n == 512 && u.n == 512 && d.k == 512
+        && std::env::var_os("INKWELL_Q4_PANEL_FUSE").is_some()
+    {
+        let gt = gu.range(0, narrow);
+        let ut = gu.range(narrow, narrow);
+        for (p, out) in [(g, &gt), (u, &ut)] {
+            let suh = at(p.suh_off, p.k * 2);
+            let trel = at(p.trel_off, p.trel_b);
+            if !exl3::try_pf_fused(exl3::PfInput::Had(&io, &suh), &trel, &xh, out, scratch.w_q8(),
+                m, p.k, p.n, p.rate, compute)? {
+                exl3::had_in_pf(&io, &suh, &xh, m, p.k, compute)?;
+                exl3::gemm_pf(&trel, &xh, out, m, p.k, p.n, p.rate, compute)?;
+            }
+        }
+        let scales = [&at(g.svh_off, 1024), &at(u.svh_off, 1024), &at(d.suh_off, 1024)];
+        if !exl3::try_pf_fused(exl3::PfInput::SwiGlu(&gt, &ut, scales),
+            &at(d.trel_off, d.trel_b), &xh, &tmp, scratch.w_q8(), m, d.k, d.n, d.rate, compute)? {
+            exl3::pf_swiglu(&gt, &ut, [&at(g.svh_off, 1024), &at(u.svh_off, 1024),
+                &at(d.suh_off, 1024)], &xh, m, compute)?;
+            exl3::gemm_pf(&at(d.trel_off, d.trel_b), &xh, &tmp, m, d.k, d.n, d.rate, compute)?;
+        }
+        exl3::had_out_pf(&tmp, &at(d.svh_off, d.n * 2), &io, m, d.n, compute)?;
+        // SAFETY: pairs are unique draw indices into the existing combine plane.
+        return unsafe { k::moe_scatter(dn, &io, &pair_ids, m, d.n, compute) };
+    }
+    let proj = |p: &super::weights::ProjGeom, src: &DeviceSlice, dst: &DeviceSlice| {
+        let suh = at(p.suh_off, p.k * 2);
+        let trel = at(p.trel_off, p.trel_b);
+        if !exl3::try_pf_fused(exl3::PfInput::Had(src, &suh), &trel, &xh, &tmp, scratch.w_q8(),
+            m, p.k, p.n, p.rate, compute)? {
+            exl3::had_in_pf(src, &suh, &xh, m, p.k, compute)?;
+            exl3::gemm_pf(&trel, &xh, &tmp, m, p.k, p.n, p.rate, compute)?;
+        }
+        exl3::had_out_pf(&tmp, &at(p.svh_off, p.n * 2), dst, m, p.n, compute)
+    };
+    proj(g, &io, &gu.range(0, narrow))?;
+    proj(u, &io, &gu.range(narrow, narrow))?;
+    exl3::swiglu_split(&act, &gu, m * g.n, m, g.n, compute)?;
+    proj(d, &act, &io)?;
+    // SAFETY: pairs are unique draw indices into the existing combine plane.
+    unsafe { k::moe_scatter(dn, &io, &pair_ids, m, d.n, compute) }
 }
 
 /// One expert's gate/up/down chain from its bank slot into `dn_s` (unweighted;
@@ -618,6 +1051,10 @@ pub(crate) fn fill_block(
     host: &mut [u8],
 ) -> Result<()> {
     let pieces = sources.get(layer, expert);
+    if let Some(image) = sources.preloaded(layer, expert).filter(|image| image.len() == host.len()) {
+        host.copy_from_slice(image);
+        return Ok(());
+    }
     let offs = [
         geom.gate.trel_off,
         geom.up.trel_off,
@@ -717,41 +1154,95 @@ pub(crate) fn stage_fills(
     // the copies are disjoint and host-bandwidth-bound; a layer visit has
     // only a handful of misses, so stay single-threaded below a batch whose
     // memcpy time beats the thread-spawn tax
-    let threads = if fills.len() >= 8 {
+    let threads = if fills.len() >= if sources.preload_enabled { 2 } else { 8 } {
         std::thread::available_parallelism()
             .map_or(2, std::num::NonZero::get)
-            .min(4)
+            .min(4).min(fills.len())
     } else {
         1
     };
-    let per = fills.len().div_ceil(threads);
     let md = &w.dir;
-    let first_err: std::sync::Mutex<Option<Error>> = std::sync::Mutex::new(None);
-    std::thread::scope(|s| {
-        let mut at = 0usize;
-        for chunk in blocks.chunks_mut(per) {
-            let n = chunk.len();
-            let chunk_fills = &fills[at..at + n];
-            at += n;
-            for (block, &(_, fe, _)) in chunk.iter_mut().zip(chunk_fills) {
-                // SAFETY: `block`'s memory is ring-owned (see `SlotDst`);
-                // the thread dereferences only it and the mmap slices.
-                let dst = SlotDst(block.ptr());
-                let len = block.len();
-                let err = &first_err;
-                s.spawn(move || {
-                    // SAFETY: dst is a live, exclusively-owned pinned block
-                    // of `len` bytes until the scope joins.
-                    let host = unsafe { dst.bytes_of(len) };
-                    if let Err(e) = fill_block(md, sources, geom, layer, fe, host) {
-                        *err.lock().expect("staging error mutex") = Some(e);
-                    }
-                });
+    if let Some(cache) = &sources.smart {
+        let mut cache = cache.lock().expect("smart cache poisoned");
+        cache.sample(false);
+        for (&(_, expert, _), block) in fills.iter().zip(&mut blocks) {
+            let key = (layer, expert);
+            let host = block.as_mut_slice();
+            profile::count("ram_lookups", 1);
+            if cache.copy_hit(key, host) {
+                profile::count("ram_hits", 1);
+            } else {
+                host.fill(0);
+                fill_block(md, sources, geom, layer, expert, host)?;
+                cache.admit(key, host);
+                for piece in sources.get(layer, expert) {
+                    md.advise_dontneed_range(piece);
+                }
             }
         }
+        for (&(_, _, slot), block) in fills.iter().zip(&blocks) {
+            let dst = bank.range(slot as usize * slot_bytes, slot_bytes);
+            sys::memcpy_async(dst.as_ptr().cast(), block.ptr().cast(), slot_bytes,
+                sys::MEMCPY_H2D, h2d.raw())?;
+        }
+        return Ok(());
+    }
+    let mut pool = sources.hot.as_ref().map(|p| p.lock().expect("expert cache poisoned"));
+    let hits = pool.as_mut().map(|pool| {
+        fills.iter().zip(&mut blocks).map(|(&(_, expert, _), block)| {
+            pool.copy_hit((layer, expert), block.as_mut_slice())
+        }).collect::<Vec<_>>()
     });
-    if let Some(e) = first_err.into_inner().expect("staging error mutex") {
-        return Err(e);
+    if threads == 1 {
+        for (i, (block, &(_, expert, _))) in blocks.iter_mut().zip(fills).enumerate() {
+            if hits.as_ref().is_some_and(|h| h[i]) { continue; }
+            let host = block.as_mut_slice();
+            if hits.is_some() { host.fill(0); }
+            fill_block(md, sources, geom, layer, expert, host)?;
+        }
+    } else {
+        let per = fills.len().div_ceil(threads);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut workers = Vec::with_capacity(threads);
+            for (batch, (chunk, chunk_fills)) in blocks.chunks_mut(per).zip(fills.chunks(per)).enumerate() {
+                let jobs: Vec<_> = chunk
+                    .iter_mut()
+                    .zip(chunk_fills)
+                    .enumerate()
+                    .filter(|(i, _)| !hits.as_ref().is_some_and(|h| h[batch * per + i]))
+                    .map(|(_, (block, &(_, expert, _)))| (SlotDst(block.ptr()), block.len(), expert))
+                    .collect();
+                if jobs.is_empty() { continue; }
+                let cache_enabled = hits.is_some();
+                workers.push(scope.spawn(move || -> Result<()> {
+                    for (dst, len, expert) in jobs {
+                        // SAFETY: each job owns a disjoint pinned block.
+                        // The ring is not reused until the scope joins and DMA retires.
+                        let host = unsafe { dst.bytes_of(len) };
+                        if cache_enabled { host.fill(0); }
+                        fill_block(md, sources, geom, layer, expert, host)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for worker in workers {
+                worker.join().expect("expert staging worker panicked")?;
+            }
+            Ok(())
+        })?;
+    }
+    if let (Some(pool), Some(hits)) = (pool.as_mut(), hits) {
+        let n_hits = hits.iter().filter(|&&hit| hit).count();
+        profile::count("ram_hits", n_hits as u64);
+        profile::count("ram_lookups", fills.len() as u64);
+        for ((&(_, expert, _), block), hit) in fills.iter().zip(&mut blocks).zip(hits) {
+            if !hit { pool.admit((layer, expert), block.as_mut_slice()); }
+        }
+    }
+    drop(pool);
+    if sources.preload_enabled {
+        profile::count("ram_lookups", fills.len() as u64);
+        profile::count("ram_hits", fills.iter().filter(|&&(_, e, _)| sources.preloaded(layer, e).is_some()).count() as u64);
     }
     for (&(_, _, slot), block) in fills.iter().zip(&blocks) {
         debug_assert_eq!(slot_bytes, block.len());
@@ -956,4 +1447,11 @@ pub fn experts_forward_dp(
         )?;
     }
     Ok(())
+}
+
+impl ExpertSources {
+    pub(super) fn residency(&self) -> (usize, usize) {
+        let count = self.smart.as_ref().map_or(0, |s| s.lock().expect("smart cache poisoned").resident());
+        (count.saturating_add(self.preloaded.len()).min(self.pieces.len()), self.pieces.len())
+    }
 }

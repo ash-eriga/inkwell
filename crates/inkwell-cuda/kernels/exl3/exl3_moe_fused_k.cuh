@@ -13,17 +13,23 @@ namespace {
 
 constexpr float kInvSqrt128 = 0.08838834764831845f;
 
-// The 128-point butterfly over sm[t] (t in [0,128)); a 256-thread block
-// runs two independent halves (h = threadIdx.x >> 7). Every stage syncs the
-// whole block, so both halves must iterate in lockstep.
-__device__ __forceinline__ void butterfly128(float* sm, int t) {
+// Keep the first five stages in registers. The last two read the four
+// warp results in the original operand order, without overwriting them.
+__device__ __forceinline__ float butterfly128(float* sm, int t, float v) {
 #pragma unroll
-    for (int s = 1; s < 128; s <<= 1) {
-        const float u = (t & s) ? sm[t - s] - sm[t] : sm[t] + sm[t + s];
-        __syncthreads();
-        sm[t] = u;
-        __syncthreads();
+    for (int s = 1; s < 32; s <<= 1) {
+        const float peer = __shfl_xor_sync(0xffffffffu, v, s);
+        v = (t & s) ? peer - v : v + peer;
     }
+    __syncthreads();
+    sm[t] = v;
+    __syncthreads();
+    const int lane = t & 31;
+    const float a = sm[lane], b = sm[lane + 32];
+    const float c = sm[lane + 64], d = sm[lane + 96];
+    const float lo = (t & 32) ? a - b : a + b;
+    const float hi = (t & 32) ? c - d : c + d;
+    return (t & 64) ? lo - hi : lo + hi;
 }
 
 // out[j][e] = H128 * (suh .* x[row_of(pairs[j])]) / sqrt(128) over the
@@ -41,10 +47,8 @@ __device__ __forceinline__ void had_in_pairs(const float* x, const int* pairs,
         float* orow = out + static_cast<size_t>(j) * k;
         for (int blk = h; blk < (k >> 7); blk += 2) {
             const int e = blk * 128 + tt;
-            sm[h][tt] = xr[e] * __half2float(__ushort_as_half(suh[e]));
-            __syncthreads();
-            butterfly128(sm[h], tt);
-            orow[e] = sm[h][tt] * kInvSqrt128;
+            const float v = xr[e] * __half2float(__ushort_as_half(suh[e]));
+            orow[e] = butterfly128(sm[h], tt, v) * kInvSqrt128;
             __syncthreads();
         }
     }
@@ -58,7 +62,7 @@ __device__ __forceinline__ void had_in_pairs(const float* x, const int* pairs,
 // with the per-expert chain keeps fused rows within the 1e-5 chain gate.
 // Lane results land in `tstage[j * tstage_stride + (tn_i - tile_base)*16
 // + (lane>>2)]` (+8); sx[tt][z] holds each row's per-z sum(x).
-template <int NP>
+template <int NP, int KA = 0>
 __device__ __forceinline__ void sgemv_rounds(const uint32_t* trel, const float* xs,
                                              float* tstage, int tstage_stride,
                                              int tn, int tk, int ka,
@@ -86,7 +90,10 @@ __device__ __forceinline__ void sgemv_rounds(const uint32_t* trel, const float* 
                     a0[j] = 0.f;
                     a1[j] = 0.f;
                 }
-                switch (ka * 2 + halfk) {
+                if constexpr (KA != 0) {
+                    exl3::sgemv::run<KA, 0, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs,
+                                               tk * 16, tk_lo * 16, a0, a1);
+                } else switch (ka * 2 + halfk) {
                     case 3: exl3::sgemv::run<1, 1, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
                     case 4: exl3::sgemv::run<2, 0, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
                     case 5: exl3::sgemv::run<2, 1, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
@@ -125,10 +132,10 @@ __device__ __forceinline__ void sgemv_rounds(const uint32_t* trel, const float* 
 }
 
 // ---------------------------------------------------------------------------
-// gate/up: grid (items, 2), block 256, n <= 512 (one full output row staged).
+// gate/up: grid (items, 2, n/128), block 256.
 // ---------------------------------------------------------------------------
-template <int NP>
-__global__ void __launch_bounds__(256) q4_moe_gate_up_kernel(
+template <int NP, int KA>
+__device__ __forceinline__ void q4_moe_gate_up_body(
     const uint8_t* __restrict__ bank, long long slot_bytes,
     const int* __restrict__ item_slot, const int* __restrict__ item_pairs,
     const int* __restrict__ item_np, const int* __restrict__ seg,
@@ -139,7 +146,7 @@ __global__ void __launch_bounds__(256) q4_moe_gate_up_kernel(
     extern __shared__ __align__(16) float xs[];  // NP planes of k floats
     __shared__ float red[8 * NP];
     __shared__ float sm2[2][128];
-    __shared__ float tstage[NP][512];
+    __shared__ float tstage[NP][128];
 
     // device-pager launch: this class's items occupy [base, base+count); the
     // grid covers the draw upper bound, so blocks past the count exit before
@@ -147,6 +154,7 @@ __global__ void __launch_bounds__(256) q4_moe_gate_up_kernel(
     const int item = seg[2 * (NP - 1)] + static_cast<int>(blockIdx.x);
     if (static_cast<int>(blockIdx.x) >= seg[2 * (NP - 1) + 1]) return;
     const int proj = blockIdx.y;
+    const int chunk = blockIdx.z;
     const int tid = static_cast<int>(threadIdx.x);
     const int np = item_np[item];
     if (np == 0) return;
@@ -162,24 +170,21 @@ __global__ void __launch_bounds__(256) q4_moe_gate_up_kernel(
     const int tk = k >> 4, tn = n >> 4;
     float kinv, koff;
     exl3::affine_consts(kinv, koff);
-    float* xh_item =
-        xh_buf + (static_cast<size_t>(item) * 2 + proj) * NP * k;
-
-    had_in_pairs(x, pairs, n_use, suh, xh_item, k, np, sm2);
+    (void)xh_buf;  // Kept in the launch ABI; chunks must not share writable scratch.
+    had_in_pairs(x, pairs, n_use, suh, xs, k, np, sm2);
     __syncthreads();
 
     // stage the item's rows as sgemv x planes; per-z sum(x) exactly as the
     // split gemv computes it (nky = 2 when the engine's tk split applies)
-    for (int e = tid; e < np * k; e += 256) xs[e] = xh_item[e];
     const int nky = (tk >= 128) ? 2 : 1;
     const int tkc = (tk + nky - 1) / nky;
     float sx0[NP], sx1[NP], sx[NP][2];
     {
         const int hi0 = min(tkc, tk);
-        exl3::block_sum_rows<NP>(xh_item, k, 0, hi0 * 4, red, sx0);
+        exl3::block_sum_rows<NP>(xs, k, 0, hi0 * 4, red, sx0);
         if (nky == 2) {
             const int hi1 = min(2 * tkc, tk);
-            exl3::block_sum_rows<NP>(xh_item, k, tkc * 16, (hi1 - tkc) * 4, red, sx1);
+            exl3::block_sum_rows<NP>(xs, k, tkc * 16, (hi1 - tkc) * 4, red, sx1);
         }
     }
 #pragma unroll
@@ -189,36 +194,66 @@ __global__ void __launch_bounds__(256) q4_moe_gate_up_kernel(
     }
     __syncthreads();
 
-    sgemv_rounds<NP>(trel, xs, &tstage[0][0], 512, tn, tk, ka, halfk,
-                     (tn + 7) / 8, 0, nky, tkc, sx, kinv, koff);
+    sgemv_rounds<NP, KA>(trel, xs, &tstage[0][0], 128, tn, tk, ka, halfk,
+                     1, chunk * 8, nky, tkc, sx, kinv, koff);
     __syncthreads();
 
-    // output butterfly + svh, per (row, 128-block); gu rows are pair-indexed
-    // with the gate and up halves adjacent (swiglu_pair reads them so).
-    // Both halves iterate in lockstep (odd task counts pad with a no-op).
     const int h = tid >> 7, tt = tid & 127;
-    const int per = n >> 7;
-    const int tasks = np * per;
-    const int tb = tasks + (tasks & 1);
-    for (int task = h; task < tb; task += 2) {
-        const int j = task / per, b = task % per;
-        sm2[h][tt] = (task < tasks) ? tstage[j][b * 128 + tt] : 0.f;
-        __syncthreads();
-        butterfly128(sm2[h], tt);
-        if (task < tasks) {
-            const int col = b * 128 + tt;
+    const int tb = np + (np & 1);
+    for (int j = h; j < tb; j += 2) {
+        const float v = butterfly128(sm2[h], tt, j < np ? tstage[j][tt] : 0.f);
+        if (j < np) {
+            const int col = chunk * 128 + tt;
             float* grow = gu + static_cast<size_t>(pairs[j]) * (2 * n) +
                           static_cast<size_t>(proj) * n;
-            grow[col] = sm2[h][tt] * kInvSqrt128
+            grow[col] = v * kInvSqrt128
                 * __half2float(__ushort_as_half(svh[col]));
         }
         __syncthreads();
     }
 }
 
+template <int NP>
+__global__ void __launch_bounds__(256) q4_moe_gate_up_kernel(
+    const uint8_t* __restrict__ bank, long long slot_bytes,
+    const int* __restrict__ item_slot, const int* __restrict__ item_pairs,
+    const int* __restrict__ item_np, const int* __restrict__ seg,
+    const float* __restrict__ x,
+    float* __restrict__ gu, float* __restrict__ xh_buf, int rows, int n_use,
+    int k, int n, int ka, int halfk, long long off_gt, long long off_gs,
+    long long off_gv, long long off_ut, long long off_us, long long off_uv) {
+    q4_moe_gate_up_body<NP, 0>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh_buf, rows, n_use,
+        k, n, ka, halfk, off_gt, off_gs, off_gv, off_ut, off_us, off_uv);
+}
+
+}  // namespace
+
+namespace exl3 {
+
+template <int NP, int KA>
+__global__ void __launch_bounds__(256) q4_moe_gate_up_rate(
+    const uint8_t* __restrict__ bank, long long slot_bytes,
+    const int* __restrict__ item_slot, const int* __restrict__ item_pairs,
+    const int* __restrict__ item_np, const int* __restrict__ seg,
+    const float* __restrict__ x,
+    float* __restrict__ gu, float* __restrict__ xh_buf, int rows, int n_use,
+    int k, int n, int ka, int halfk, long long off_gt, long long off_gs,
+    long long off_gv, long long off_ut, long long off_us, long long off_uv) {
+    q4_moe_gate_up_body<NP, KA>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh_buf, rows, n_use,
+        k, n, ka, halfk, off_gt, off_gs, off_gv, off_ut, off_us, off_uv);
+}
+
+inline int gate_rate_index(int ka, int halfk) {
+    return halfk == 0 && ka >= 2 && ka <= 4 ? ka - 2 : -1;
+}
+
+}  // namespace exl3
+
+namespace {
+
 // ---------------------------------------------------------------------------
 // down: grid (items, n/128), block 256. One 128-output chunk per block (the
-// chunk's two 64-column rounds fill one butterfly block); activations are
+// chunk fills one butterfly block); activations are
 // the silu'd `act` plane ([rows*n_use][k] f32); k <= 512.
 // ---------------------------------------------------------------------------
 template <int NP>
@@ -259,10 +294,8 @@ __global__ void __launch_bounds__(256) q4_moe_down_kernel(
             float* xrow = xs + static_cast<size_t>(j) * k;
             for (int blk = h; blk < (k >> 7); blk += 2) {
                 const int e = blk * 128 + tt;
-                sm2[h][tt] = xr[e] * __half2float(__ushort_as_half(suh[e]));
-                __syncthreads();
-                butterfly128(sm2[h], tt);
-                xrow[e] = sm2[h][tt] * kInvSqrt128;
+                const float v = xr[e] * __half2float(__ushort_as_half(suh[e]));
+                xrow[e] = butterfly128(sm2[h], tt, v) * kInvSqrt128;
                 __syncthreads();
             }
         }
@@ -286,12 +319,10 @@ __global__ void __launch_bounds__(256) q4_moe_down_kernel(
     // block); odd np pads with a no-op pass
     const int jb = np + (np & 1);
     for (int j = h; j < jb; j += 2) {
-        sm2[h][tt] = (j < np) ? tstage[j][tt] : 0.f;
-        __syncthreads();
-        butterfly128(sm2[h], tt);
+        const float v = butterfly128(sm2[h], tt, j < np ? tstage[j][tt] : 0.f);
         if (j < np) {
             const int col = chunk * 128 + tt;
-            dn[static_cast<size_t>(pairs[j]) * n + col] = sm2[h][tt] * kInvSqrt128
+            dn[static_cast<size_t>(pairs[j]) * n + col] = v * kInvSqrt128
                 * __half2float(__ushort_as_half(svh[col]));
         }
         __syncthreads();

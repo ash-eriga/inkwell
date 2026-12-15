@@ -8,7 +8,12 @@ mod server;
 mod backend;
 mod chat_template;
 mod cli_ui;
+mod config;
+mod hardware;
 mod models;
+mod onboarding;
+mod theme;
+mod update;
 
 use std::fmt;
 use std::path::Path;
@@ -20,10 +25,12 @@ use chat_template::{encode_parts, render_parts, ChatMessage};
 use cli_ui::CliRunOpts;
 
 /// Subcommands, for `--help` and for flag/command suggestions.
-const SUBCOMMANDS: &[&str] = &["serve", "run", "chat", "bench", "info", "models", "help"];
+const SUBCOMMANDS: &[&str] = &["serve", "run", "chat", "bench", "info", "models", "setup", "profile", "update", "help"];
 
 /// Flags `run` and `chat` accept, for the nearest-flag suggestion.
 const FLAGS: &[&str] = &[
+    "--profile",
+    "--kv-mode",
     "--model",
     "--ctx",
     "--effort",
@@ -51,6 +58,7 @@ enum CliError {
     Usage(String),
     /// The run itself failed (exit 1).
     Runtime(EngineError),
+    Update(String),
 }
 
 impl CliError {
@@ -58,7 +66,7 @@ impl CliError {
     const fn exit_code(&self) -> u8 {
         match self {
             Self::Usage(_) => 2,
-            Self::Runtime(_) => 1,
+            Self::Runtime(_) | Self::Update(_) => 1,
         }
     }
 }
@@ -68,6 +76,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Usage(message) => write!(f, "{message}; try `inkwell --help`"),
             Self::Runtime(error) => write!(f, "{error}"),
+            Self::Update(error) => write!(f, "{error}"),
         }
     }
 }
@@ -78,7 +87,66 @@ impl From<EngineError> for CliError {
     }
 }
 
+const KNOWN_RUNTIME_ENV: &[&str] = &[
+    "INKWELL_MTP_DRAFTS",
+    "INKWELL_POOL_MB",
+    "INKWELL_POOL_RESERVE_MB",
+    "INKWELL_Q4_ATTN_ONLINE_PF",
+    "INKWELL_Q4_ATTN_ONLINE_PP",
+    "INKWELL_Q4_ATTN_PF_SPLITS",
+    "INKWELL_Q4_DECODE_DP4A",
+    "INKWELL_Q4_DN_RESIDENT",
+    "INKWELL_Q4_GRAPHS",
+    "INKWELL_Q4_HC_F16_DP4A",
+    "INKWELL_Q4_HC_F16_GEMM",
+    "INKWELL_Q4_HC_NORM_F32",
+    "INKWELL_Q4_HOST_RAM_MB",
+    "INKWELL_Q4_HOST_RAM_PRELOAD",
+    "INKWELL_Q4_HOST_RAM_RESERVE_MB",
+    "INKWELL_Q4_KEEP_RESIDENCY",
+    "INKWELL_Q4_KV_CACHE",
+    "INKWELL_Q4_KV_MODE",
+    "INKWELL_Q4_MEMDBG",
+    "INKWELL_Q4_MOE_NARROW_DP4A",
+    "INKWELL_Q4_MOE_NARROW_MAX",
+    "INKWELL_Q4_MOE_NARROW_MIN",
+    "INKWELL_Q4_MOE_PANEL_MIN",
+    "INKWELL_Q4_MOE_WIDE_GROUPED",
+    "INKWELL_Q4_MOE_WIDE_GROUPED_MAX",
+    "INKWELL_Q4_NOFUSED",
+    "INKWELL_Q4_NO_DP",
+    "INKWELL_Q4_PANEL_FUSE",
+    "INKWELL_Q4_PF_ROWS",
+    "INKWELL_Q4_PROFILE",
+    "INKWELL_Q4_RECLAIM_MTP",
+    "INKWELL_Q4_VRAM_CAP_MB",
+    "INKWELL_Q4_VRAM_RESERVE_MB",
+];
+
+fn unknown_runtime_env(key: &str) -> Option<String> {
+    if !["INKWELL_Q4_", "INKWELL_MTP_", "INKWELL_POOL_"].iter().any(|p| key.starts_with(p))
+        || KNOWN_RUNTIME_ENV.contains(&key) { return None; }
+    let hint = if key == "INKWELL_Q4_DRAFTS" { " (did you mean INKWELL_MTP_DRAFTS?)" } else { "" };
+    Some(format!("unknown runtime environment variable {key}{hint}"))
+}
+
+fn check_unknown_inkwell_env_vars() {
+    for (key, _) in std::env::vars_os() {
+        if let Some(warning) = key.to_str().and_then(unknown_runtime_env) {
+            eprintln!("inkwell: warning: {warning}");
+        }
+    }
+}
+
+#[test]
+fn runtime_env_typo_and_sampling_defaults() {
+    assert!(unknown_runtime_env("INKWELL_Q4_DRAFTS").unwrap().contains("did you mean INKWELL_MTP_DRAFTS?"));
+    assert!(KNOWN_RUNTIME_ENV.iter().all(|key| unknown_runtime_env(key).is_none()));
+    assert!(GenParams::default().temperature > 0.0);
+}
+
 fn main() -> ExitCode {
+    check_unknown_inkwell_env_vars();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -96,11 +164,22 @@ fn run(args: &[String]) -> Result<(), CliError> {
     };
     let rest = &args[1..];
     match first {
+        "--version" | "-V" => {
+            println!("inkwell {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         "-h" | "--help" | "help" => {
             print_help();
             Ok(())
         }
         "serve" => serve(rest),
+        "setup" => {
+            if theme::interactive() {
+                onboarding::run(load_config()?).map_err(setup_error)?;
+            }
+            Ok(())
+        }
+        "profile" => profile(rest),
         "run" => run_prompt(rest),
         "bench" => bench(rest),
         "info" => info(rest),
@@ -109,6 +188,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         "chat" => chat(rest),
+        "update" => update::run_update(rest.iter().cloned()).map_err(CliError::Update),
         other if other.starts_with('-') => chat(args),
         other => Err(CliError::Usage(format!(
             "unknown command {other}{}",
@@ -212,10 +292,22 @@ fn is_sampling_flag(flag: &str) -> bool {
 fn apply_sampling(flag: &str, value: &str, params: &mut GenParams) -> Result<(), CliError> {
     match flag {
         "--max-tokens" => params.max_tokens = parse_count(flag, value)?,
-        "--temperature" => params.temperature = parse_float(flag, value)?,
-        "--top-p" => params.top_p = parse_float(flag, value)?,
-        "--top-k" => params.top_k = parse_count(flag, value)?,
-        "--min-p" => params.min_p = parse_float(flag, value)?,
+        "--temperature" => {
+            params.temperature = parse_float(flag, value)?;
+            params.sampling_overrides |= 1;
+        }
+        "--top-p" => {
+            params.top_p = parse_float(flag, value)?;
+            params.sampling_overrides |= 2;
+        }
+        "--top-k" => {
+            params.top_k = parse_count(flag, value)?;
+            params.sampling_overrides |= 4;
+        }
+        "--min-p" => {
+            params.min_p = parse_float(flag, value)?;
+            params.sampling_overrides |= 8;
+        }
         "--repeat-penalty" => params.repeat_penalty = parse_float(flag, value)?,
         "--seed" => {
             params.seed = Some(
@@ -275,6 +367,72 @@ fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Result<CliRun
     Ok(opts)
 }
 
+#[expect(clippy::needless_pass_by_value, reason = "adapter for Result::map_err")]
+fn setup_error(error: std::io::Error) -> CliError {
+    CliError::Runtime(EngineError::Unsupported(error.to_string()))
+}
+
+fn load_config() -> Result<config::UserConfig, CliError> {
+    config::UserConfig::load().map_err(setup_error)
+}
+
+fn profile(args: &[String]) -> Result<(), CliError> {
+    let mut cfg = load_config()?;
+    if let Some(value) = args.first().filter(|v| v.as_str() != "show") {
+        let profile = config::MachineProfile::parse(value)
+            .ok_or_else(|| CliError::Usage("profile expects desktop, dedicated, or show".into()))?;
+        cfg.machine_profile = profile;
+        cfg.resources = profile.resources();
+        cfg.save().map_err(setup_error)?;
+    }
+    println!("{} · {} MiB VRAM reserve · {} MiB RAM reserve\n{}",
+        cfg.machine_profile.label(), cfg.resources.vram_reserve_mib,
+        cfg.resources.host_ram_reserve_mib, config::path().display());
+    Ok(())
+}
+
+fn configured_args(args: &[String], mut cfg: config::UserConfig) -> Result<(Vec<String>, config::UserConfig), CliError> {
+    let mut filtered = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--profile" => {
+                let value = next_val(args, &mut index, "--profile")?;
+                cfg.machine_profile = config::MachineProfile::parse(&value)
+                    .ok_or_else(|| CliError::Usage("--profile expects desktop or dedicated".into()))?;
+                cfg.resources = cfg.machine_profile.resources();
+            }
+            "--kv-mode" => {
+                let value = next_val(args, &mut index, "--kv-mode")?;
+                if !matches!(value.as_str(), "nvfp4_ram" | "fp16_vram") {
+                    return Err(CliError::Usage("--kv-mode expects nvfp4_ram or fp16_vram".into()));
+                }
+                std::env::set_var("INKWELL_Q4_KV_MODE", value);
+            }
+            _ => filtered.push(args[index].clone()),
+        }
+        index += 1;
+    }
+    cfg.apply_env_defaults();
+    Ok((filtered, cfg))
+}
+
+fn configured_opts(args: &[String], prompt: &mut Option<String>, cfg: config::UserConfig) -> Result<CliRunOpts, CliError> {
+    let (filtered, cfg) = configured_args(args, cfg)?;
+    let mut opts = parse_run_opts(&filtered, prompt)?;
+    if opts.model.is_none() {
+        opts.model = cfg.defaults.model_path.as_ref().map(|p| p.to_string_lossy().into_owned());
+    }
+    if !filtered.iter().any(|v| v == "--ctx") {
+        opts.ctx = cfg.defaults.ctx;
+    }
+    if !filtered.iter().any(|v| v == "--effort") {
+        opts.effort = chat_template::parse_effort(Some(&cfg.defaults.effort))
+            .map_err(|e| CliError::Usage(e.to_string()))?;
+    }
+    Ok(opts)
+}
+
 /// Load the GPU backend, or explain why this build cannot.
 #[cfg(feature = "cuda")]
 fn load_backend(model: Option<&str>, ctx: usize) -> Result<Box<dyn Backend>, CliError> {
@@ -300,7 +458,7 @@ fn load_backend(model: Option<&str>, ctx: usize) -> Result<Box<dyn Backend>, Cli
 /// `inkwell run`: answer one prompt.
 fn run_prompt(args: &[String]) -> Result<(), CliError> {
     let mut prompt = None;
-    let opts = parse_run_opts(args, &mut prompt)?;
+    let opts = configured_opts(args, &mut prompt, load_config()?)?;
     let Some(prompt) = prompt else {
         return Err(CliError::Usage(
             "run needs a prompt: pass it as the last argument or with -p".to_owned(),
@@ -314,29 +472,87 @@ fn run_prompt(args: &[String]) -> Result<(), CliError> {
 /// `inkwell chat`: the interactive REPL.
 fn chat(args: &[String]) -> Result<(), CliError> {
     let mut prompt = None;
-    let opts = parse_run_opts(args, &mut prompt)?;
+    let mut cfg = load_config()?;
+    if args.is_empty() && !config::path().exists() && theme::interactive() {
+        let Some(saved) = onboarding::run(cfg).map_err(setup_error)? else { return Ok(()); };
+        cfg = saved;
+    }
+    if cfg.onboarding_complete && theme::interactive() && !args.iter().any(|arg| arg == "--model")
+        && onboarding::launch_hub(&mut cfg).map_err(setup_error)?.is_none()
+    {
+        return Ok(());
+    }
+    let opts = configured_opts(args, &mut prompt, cfg)?;
     if let Some(prompt) = prompt {
         return Err(CliError::Usage(format!(
             "chat takes no prompt argument (got {prompt}); use `inkwell run` for one-shot"
         )));
+    }
+    if theme::interactive() {
+        use std::io::Write as _;
+        if let Ok(choice) = models::select_or_detect(opts.model.clone()) {
+            eprintln!("{}", theme::Theme::detect().muted(&format!("Loading {}…", choice.label)));
+            let _ = std::io::stderr().flush();
+        }
     }
     let mut backend = load_backend(opts.model.as_deref(), opts.ctx)?;
     cli_ui::run_chat(&opts, backend.as_mut())?;
     Ok(())
 }
 
-/// `inkwell bench`: repeated generation passes with min/median/max throughput.
-fn bench(args: &[String]) -> Result<(), CliError> {
+struct BenchOpts {
+    model: Option<String>,
+    ctx: usize,
+    passes: usize,
+    warmup: usize,
+    require_ram: bool,
+    prompt_len: Option<usize>,
+    params: GenParams,
+}
+
+#[test]
+fn bench_sampling_flags_and_inheritance() {
+    let args = ["--prompt-len", "512", "--temperature", "0", "--top-k", "12",
+        "--top-p", "0.5", "--min-p", "0.125", "--seed", "9", "--max-tokens", "64"]
+        .map(str::to_owned);
+    let opts = parse_bench(&args).unwrap();
+    let defaults = GenParams { temperature: 0.875, ..GenParams::default() };
+    let p = opts.params.with_model_defaults(&defaults);
+    assert_eq!(opts.prompt_len, Some(512));
+    assert_eq!(p.seed, Some(9));
+    assert_eq!((p.top_k, p.max_tokens), (12, 64));
+    assert_eq!([p.temperature, p.top_p, p.min_p].map(f32::to_bits), [0.0_f32, 0.5, 0.125].map(f32::to_bits));
+    let inherited = parse_bench(&[]).unwrap().params.with_model_defaults(&defaults);
+    assert_eq!(inherited.temperature.to_bits(), defaults.temperature.to_bits());
+}
+
+#[test]
+fn bench_prompt_resize_preserves_framing() {
+    for (n, expected) in [(8, vec![1, 2, 3, 4, 3, 5, 1, 6]), (6, vec![1, 2, 3, 5, 1, 6])] {
+        assert_eq!(resize_prompt(vec![1, 2], &[3, 4], vec![5, 1, 6], n).unwrap(), expected);
+    }
+    assert!(resize_prompt(vec![1, 2], &[3, 4], vec![5, 1, 6], 4).is_err());
+}
+
+fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     let mut model = None;
     let mut ctx = 4096usize;
     let mut passes = 8usize;
+    let mut warmup = 1usize;
+    let mut require_ram = false;
+    let mut prompt_len = None;
+    let mut params = GenParams { max_tokens: 256, ..GenParams::default() };
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
         match arg {
             "--model" => model = Some(next_val(args, &mut index, arg)?),
             "--ctx" => ctx = parse_ctx(&next_val(args, &mut index, arg)?)?,
+            "--warmup" => warmup = next_val(args, &mut index, arg)?.parse().map_err(|_| CliError::Usage("--warmup expects a nonnegative integer".into()))?,
+            "--require-ram" => require_ram = true,
             "--passes" => passes = parse_count(arg, &next_val(args, &mut index, arg)?)?,
+            "--prompt-len" => prompt_len = Some(parse_count(arg, &next_val(args, &mut index, arg)?)?),
+            other if is_sampling_flag(other) => apply_sampling(other, &next_val(args, &mut index, other)?, &mut params)?,
             other => {
                 return Err(CliError::Usage(format!(
                     "unknown flag {other}{}",
@@ -346,37 +562,90 @@ fn bench(args: &[String]) -> Result<(), CliError> {
         }
         index += 1;
     }
-    let mut backend = match load_backend(model.as_deref(), ctx) {
-        Ok(backend) => backend,
-        Err(error) => {
-            eprintln!("inkwell: {error}\n  benching the mock backend instead");
-            Box::new(backend::MockBackend::new())
+    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, params })
+}
+
+fn resize_prompt(prefix: Vec<u32>, body: &[u32], suffix: Vec<u32>, n: usize) -> Result<Vec<u32>, CliError> {
+    let framing = prefix.len() + suffix.len();
+    if n < framing || (n > framing && body.is_empty()) {
+        return Err(CliError::Usage(format!("--prompt-len cannot fit the {framing}-token chat framing and user body")));
+    }
+    Ok(prefix.into_iter().chain(body.iter().copied().cycle().take(n - framing)).chain(suffix).collect())
+}
+
+fn bench_runtime(backend: &dyn Backend) -> Option<(usize, bool, &'static str, usize, usize, String)> {
+    #[cfg(feature = "cuda")]
+    { backend.runtime_summary().map(|s| (s.mtp_drafts, s.graphs_enabled, s.kv_mode, s.experts_resident, s.experts_total, s.host_ram_mode)) }
+    #[cfg(not(feature = "cuda"))]
+    { let _ = backend; None }
+}
+
+fn check_bench_ram(backend: &dyn Backend, require: bool) -> Result<(), CliError> {
+    if !require { return Ok(()); }
+    match bench_runtime(backend) {
+        Some((_, _, _, resident, total, _)) if resident >= total => Ok(()),
+        summary => {
+            let slots = summary.map_or_else(|| "unknown".to_owned(), |(_, _, _, r, t, _)| format!("{r}/{t}"));
+            let available = std::fs::read_to_string("/proc/meminfo").ok().and_then(|s| {
+                s.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?.split_whitespace().next()?.parse::<u64>().ok()
+            }).map_or_else(|| "unknown".to_owned(), |kb| (kb / 1024).to_string());
+            Err(CliError::Usage(format!("RAM residency {slots}; MemAvailable {available} MiB. Close memory-heavy apps or run with --profile dedicated.")))
         }
-    };
-    let params = GenParams {
-        max_tokens: 256,
-        temperature: 0.7,
-        ..GenParams::default()
-    };
+    }
+}
+
+/// \`inkwell bench\`: repeated generation passes with min/median/max throughput.
+fn bench(args: &[String]) -> Result<(), CliError> {
+    let (args, cfg) = configured_args(args, load_config()?)?;
+    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, params } = parse_bench(&args)?;
+    let model = model.or_else(|| cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned()));
+    let ctx = if args.iter().any(|v| v == "--ctx") { ctx } else { cfg.defaults.ctx };
+    let mut backend = load_backend(model.as_deref(), ctx)?;
+    check_bench_ram(backend.as_ref(), require_ram)?;
+    let params = params.with_model_defaults(&backend.sampling_defaults());
     let messages = [ChatMessage {
         role: "user".to_owned(),
         content: "Explain in three sentences why a KV cache makes long-context decoding cheaper than recomputing the prefix.".to_owned(),
         ..ChatMessage::default()
     }];
     let parts = render_parts(&messages, &[], 0.0, backend.model_kind())?;
-    let ids = encode_parts(&|text, special| backend.encode(text, special), &parts)?;
+    let encode = |parts: &[chat_template::PromptPart]| {
+        encode_parts(&|text, special| backend.encode(text, special), parts)
+    };
+    let ids = if let Some(n) = prompt_len {
+        if n == 0 || n >= ctx {
+            return Err(CliError::Usage("--prompt-len must be positive and leave room in the context for completion".into()));
+        }
+        let body = parts.iter().position(|part| part.kind == chat_template::PromptPartKind::Content)
+            .ok_or_else(|| CliError::Usage("benchmark template has no user body".into()))?;
+        resize_prompt(encode(&parts[..body])?, &encode(&parts[body..=body])?, encode(&parts[body + 1..])?, n)?
+    } else {
+        encode(&parts)?
+    };
     let cancel = AtomicBool::new(false);
+    let (mtp, graphs, kv, resident, total, mode) = bench_runtime(backend.as_ref())
+        .unwrap_or((0, false, "unknown", 0, 0, "unknown".into()));
+    let graph = if graphs { "on" } else { "off" };
     println!(
-        "bench {}: {} prompt tokens, {} passes of <= {} tokens",
+        "bench {}: {} prompt tokens, {warmup} warmup + {} passes of <= {} tokens | temp={:?} top_k={} top_p={} min_p={} seed={:?} | mtp={mtp} graphs={graph} kv={kv} ram={resident}/{total} ({mode})",
         backend.model_id(),
         ids.len(),
         passes,
-        params.max_tokens
+        params.max_tokens, params.temperature, params.top_k, params.top_p, params.min_p, params.seed
     );
+    if params.temperature <= 0.0 {
+        eprintln!("inkwell: warning: NON-STANDARD GREEDY temp=0.0 — parity/debug only, NOT an official speed benchmark");
+    }
+    for pass in 0..warmup {
+        let stats = backend.generate(&ids, &params, &cancel, &mut |_| true)?;
+        println!("  warmup {pass}: {:.1} tok/s decode | {:.1} tok/s prefill", stats.decode_tps(), stats.prefill_tps());
+        check_bench_ram(backend.as_ref(), require_ram)?;
+    }
     let mut decode = Vec::with_capacity(passes);
     let mut prefill = 0.0f64;
     for pass in 0..passes {
         let stats = backend.generate(&ids, &params, &cancel, &mut |_| true)?;
+        check_bench_ram(backend.as_ref(), require_ram)?;
         decode.push(stats.decode_tps());
         prefill += stats.prefill_tps();
         println!(
@@ -407,6 +676,8 @@ fn bench(args: &[String]) -> Result<(), CliError> {
 /// `inkwell info`: what a checkpoint is, or the local catalog.
 fn info(args: &[String]) -> Result<(), CliError> {
     const MIB: usize = 1024 * 1024;
+    println!("{}", hardware::Hardware::probe().summary());
+    profile(&[])?;
     let mut model = None;
     let mut index = 0usize;
     while index < args.len() {
@@ -448,11 +719,13 @@ fn info(args: &[String]) -> Result<(), CliError> {
 /// `inkwell serve`: the OpenAI-compatible HTTP + SSE server.
 #[cfg(feature = "server")]
 fn serve(args: &[String]) -> Result<(), CliError> {
-    let mut model = None;
+    let (args, cfg) = configured_args(args, load_config()?)?;
+    let args = args.as_slice();
+    let mut model = cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned());
     let mut host = "127.0.0.1".to_owned();
     let mut port = 8080u16;
-    let mut ctx = 4096usize;
-    let mut effort = "medium".to_owned();
+    let mut ctx = cfg.defaults.ctx;
+    let mut effort = cfg.defaults.effort;
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -494,6 +767,7 @@ fn serve(_args: &[String]) -> Result<(), CliError> {
 
 /// Usage text.
 fn print_help() {
+    println!("Setup: inkwell setup · inkwell profile [desktop|dedicated|show]\nSession overrides: --profile <desktop|dedicated> · --kv-mode <nvfp4_ram|fp16_vram>");
     println!(
         r"inkwell {version}
 
@@ -505,6 +779,7 @@ COMMANDS:
     run <prompt>   answer one prompt, then exit
     bench          throughput passes (8 x 256 tokens) on a fixed prompt
     models         list local EXL3 checkpoints
+    update         check, install, or roll back an Inkwell release
     info           classify one checkpoint (--model <dir>)
     serve          OpenAI-compatible HTTP + SSE server
 
@@ -618,7 +893,8 @@ mod tests {
     }
 
     #[test]
-    fn bench_runs_against_the_mock_backend() {
-        bench(&args(&["--passes", "2"])).expect("bench runs without a GPU");
+    #[cfg(not(feature = "cuda"))]
+    fn bench_does_not_fall_back_to_mock() {
+        assert!(matches!(bench(&args(&["--passes", "2"])), Err(CliError::Runtime(_))));
     }
 }

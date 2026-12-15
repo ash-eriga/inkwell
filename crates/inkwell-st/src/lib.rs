@@ -97,6 +97,8 @@ impl TensorEntry {
 /// One shard file mapped read-only.
 #[derive(Debug)]
 pub struct Shard {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    file: std::fs::File,
     /// shard file path
     pub path: PathBuf,
     mmap: Mmap,
@@ -177,6 +179,28 @@ pub struct NgramTable {
     pub head_vocab_sizes: Option<u32>,
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn whole_pages(start: u64, end: u64, page: u64) -> Option<(i64, i64)> {
+    if !page.is_power_of_two() {
+        return None;
+    }
+    let start = start.checked_add(page - 1)? & !(page - 1);
+    let end = end & !(page - 1);
+    (start < end).then_some(())?;
+    i64::try_from(end).ok()?;
+    Some((i64::try_from(start).ok()?, i64::try_from(end - start).ok()?))
+}
+
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn expert_advice_stays_inside_whole_pages() {
+    assert_eq!(whole_pages(1, 8193, 4096), Some((4096, 4096)));
+    assert_eq!(whole_pages(4096, 8192, 4096), Some((4096, 4096)));
+    assert_eq!(whole_pages(1, 8191, 4096), None);
+    assert_eq!(whole_pages(u64::MAX, u64::MAX, 4096), None);
+    assert_eq!(whole_pages(0, 8192, 0), None);
+}
+
 impl ModelDir {
 /// Open a checkpoint directory: map every `*.safetensors` file, parse all  headers in parallel, and classify the EXL3 tensors in one walk.
 ///  # Errors
@@ -226,7 +250,6 @@ impl ModelDir {
         // One sort replaces a 128k-entry hash index: load-time lookups are
         // binary searches, and equal names from duplicate shards resolve to
         // the last (highest-shard) copy, so `rexl3-*` shadows `model-*`.
-        tensors.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         // Sort by contiguous (name-hash, shard) keys: u64 compares instead of
         // string compares on 100k+ entries; equal names order by shard id so
         // the rexl3 duplicate copies shadow the model-* originals.
@@ -237,15 +260,30 @@ impl ModelDir {
             .map(|(i, t)| (name_hash(&t.name), t.shard, i as u32))
             .collect();
         keys.sort_unstable();
+        if keys.windows(2).any(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1)) {
+            // Preserve the original tie order for collisions within a shard.
+            tensors.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            for (i, t) in tensors.iter().enumerate() {
+                keys[i] = (name_hash(&t.name), t.shard, u32::try_from(i).expect("tensor ids fit u32"));
+            }
+            keys.sort_unstable();
+        }
         let hashes: Vec<u64> = keys.iter().map(|k| k.0).collect();
-        let sorted = keys
-            .into_iter()
-            .map(|(_, _, i)| tensors[i as usize].clone())
-            .collect();
+        let mut destinations = vec![0usize; keys.len()];
+        for (dest, (_, _, source)) in keys.into_iter().enumerate() {
+            destinations[source as usize] = dest;
+        }
+        for i in 0..tensors.len() {
+            while destinations[i] != i {
+                let dest = destinations[i];
+                tensors.swap(i, dest);
+                destinations.swap(i, dest);
+            }
+        }
         let mut dir = Self {
             shards,
             hashes,
-            tensors: sorted,
+            tensors,
             metadata,
             exl3: Vec::new(),
             experts: Vec::new(),
@@ -300,6 +338,30 @@ impl ModelDir {
             )));
         }
         Ok(&shard.mmap[start..end])
+    }
+
+    /// Best-effort eviction advice for full pages wholly inside a copied tensor.
+    pub fn advise_dontneed_range(&self, t: &TensorEntry) {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn getpagesize() -> std::ffi::c_int;
+                fn posix_fadvise(fd: std::ffi::c_int, offset: i64, len: i64, advice: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            let Some(shard) = self.shards.get(t.shard as usize) else { return; };
+            let Some(start) = shard.data_start.checked_add(t.offset) else { return; };
+            let Some(end) = start.checked_add(t.len) else { return; };
+            if end > shard.mmap.len() as u64 { return; }
+            // SAFETY: getpagesize has no preconditions.
+            let Ok(page) = u64::try_from(unsafe { getpagesize() }) else { return; };
+            if let Some((off, len)) = whole_pages(start, end, page) {
+                // SAFETY: live fd, validated file-relative range; advice is nonbinding.
+                let _ = unsafe { posix_fadvise(shard.file.as_raw_fd(), off, len, 4) };
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let _ = t;
     }
 
     /// The mapped bytes of a tensor by name.
@@ -437,39 +499,47 @@ impl ModelDir {
         // Routed experts: `...layers.<L>.mlp.experts.<E>.<role>` bases,
         // grouped by the expert prefix so two model families in one
         // directory cannot merge.
-        let mut groups: FxHashMap<(Box<str>, u32, u32), [Option<Exl3Tensor>; 3]> =
+        let mut groups: FxHashMap<(&str, u32, u32), [Option<&Exl3Tensor>; 3]> =
             FxHashMap::default();
         for t in &self.exl3 {
-            let segs: Vec<&str> = t.base.split('.').collect();
-            let Some(ei) = segs.iter().position(|&s| s == "experts") else {
+            let mut segs = t.base.split('.');
+            let (mut prev, mut before_prev, mut offset) = ("", "", 0);
+            let Some(prefix) = segs.find_map(|seg| {
+                offset += seg.len();
+                if seg == "experts" {
+                    return Some(&t.base[..offset]);
+                }
+                offset += 1;
+                (before_prev, prev) = (prev, seg);
+                None
+            }) else {
                 continue;
             };
             let (Some(layer), Some(expert)) = (
-                segs.get(ei.wrapping_sub(2)).and_then(|s| s.parse::<u32>().ok()),
-                segs.get(ei + 1).and_then(|s| s.parse::<u32>().ok()),
+                before_prev.parse::<u32>().ok(),
+                segs.next().and_then(|s| s.parse::<u32>().ok()),
             ) else {
                 continue;
             };
-            let role = segs.get(ei + 2).copied().unwrap_or("");
+            let role = segs.next().unwrap_or("");
             let slot = match role {
                 "gate_proj" => 0,
                 "up_proj" => 1,
                 "down_proj" => 2,
                 _ => continue,
             };
-            let prefix = segs[..=ei].join(".");
             groups
-                .entry((prefix.into(), layer, expert))
-                .or_default()[slot] = Some(t.clone());
+                .entry((prefix, layer, expert))
+                .or_default()[slot] = Some(t);
         }
         let mut experts: Vec<ExpertDesc> = groups
             .into_iter()
             .filter(|(_, slots)| slots.iter().all(Option::is_some))
             .map(|((_, layer, expert), slots)| {
                 // Slots are Some by the filter above.
-                let gate = slots[0].clone().expect("gate checked");
-                let up = slots[1].clone().expect("up checked");
-                let down = slots[2].clone().expect("down checked");
+                let gate = slots[0].expect("gate checked").clone();
+                let up = slots[1].expect("up checked").clone();
+                let down = slots[2].expect("down checked").clone();
                 ExpertDesc {
                     layer,
                     expert,
@@ -760,22 +830,27 @@ impl HeaderScanner<'_> {
     }
 
     /// `[u64, u64, ...]`
-    fn u64_vec(&mut self) -> Result<Vec<u64>> {
+    fn offsets(&mut self) -> Result<(u64, u64)> {
         self.expect(b'[', "expected array")?;
-        let mut out = Vec::new();
+        let mut first = [0; 2];
+        let mut count = 0;
         self.skip_ws();
         if self.b.get(self.at) == Some(&b']') {
             self.at += 1;
-            return Ok(out);
+            return Err(self.err("empty data_offsets"));
         }
         loop {
-            out.push(self.u64()?);
+            let v = self.u64()?;
+            if let Some(slot) = first.get_mut(count) {
+                *slot = v;
+                count += 1;
+            }
             self.skip_ws();
             match self.b.get(self.at) {
                 Some(&b',') => self.at += 1,
                 Some(&b']') => {
                     self.at += 1;
-                    return Ok(out);
+                    return if count == 2 { Ok((first[0], first[1])) } else { Err(self.err("short data_offsets")) };
                 }
                 _ => return Err(self.err("expected , or ]")),
             }
@@ -898,14 +973,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header> {
                     Ok(())
                 }
                 "data_offsets" => {
-                    let v = p.u64_vec()?;
-                    let Some(&lo) = v.first() else {
-                        return Err(p.err("empty data_offsets"));
-                    };
-                    let Some(&hi) = v.get(1) else {
-                        return Err(p.err("short data_offsets"));
-                    };
-                    data_offsets = (lo, hi);
+                    data_offsets = p.offsets()?;
                     Ok(())
                 }
                 _ => p.skip_value(),
@@ -979,6 +1047,8 @@ fn parse_shard(path: &Path) -> Result<(Shard, ParsedShard)> {
     }
     Ok((
         Shard {
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            file,
             path: path.to_owned(),
             mmap,
             data_start,

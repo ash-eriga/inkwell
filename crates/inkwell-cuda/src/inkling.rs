@@ -7,6 +7,7 @@
 //! three-query-heads-per-KV-head grouping. KV payloads are FP16 (exact
 //! default) or E4M3 (opt-in); each launcher states which it reads.
 
+use crate::sys::check_launch as check;
 use inkwell_core::{Error, Result};
 
 use crate::arena::DeviceSlice;
@@ -490,6 +491,7 @@ unsafe extern "C" {
         xs: *const *const f32,
         ws: *const *const f32,
         outs: *const *mut f32,
+        rows: i32,
         n: i32,
         eps: f32,
         stream: crate::sys::cudaStream_t,
@@ -498,6 +500,7 @@ unsafe extern "C" {
         xs: *const *const f32,
         ws: *const *const f32,
         outs: *const *mut f32,
+        rows: i32,
         n: i32,
         eps: f32,
         stream: crate::sys::cudaStream_t,
@@ -525,25 +528,6 @@ fn dim(context: &'static str, name: &str, v: usize) -> Result<i32> {
 
 fn invalid(context: &'static str, message: &str) -> Error {
     Error::Invalid(format!("{context}: {message}"))
-}
-
-unsafe extern "C" {
-    #[link_name = "cudaPeekAtLastError"]
-    fn cuda_peek_last_error() -> i32;
-}
-
-fn check(context: &'static str) -> Result<()> {
-    // Kernel launchers return void; `cudaPeekAtLastError` read immediately
-    // after the launch is the only failure surface.
-    let code = unsafe { cuda_peek_last_error() };
-    if code != 0 {
-        return Err(Error::Cuda {
-            code,
-            context,
-            message: crate::sys::error_string(code),
-        });
-    }
-    Ok(())
 }
 
 /// Optional `f32` device pointer; null means "not supplied" to the kernel.
@@ -999,6 +983,34 @@ pub fn softcap(x: &DeviceSlice, n: usize, cap: f32, stream: &CudaStream) -> Resu
         inkwell_softcap(x.as_f32(), n, cap, stream.raw());
     }
     check(ctx)
+}
+
+unsafe extern "C" {
+    fn inkwell_loopcd(z: *mut f32, reference: *const f32, mask: *const u32,
+        weight: *mut f32, n: i32, omega: f32, hidden: i32, stream: crate::sys::cudaStream_t);
+}
+
+/// Apply LoopCD to a residual or raw logits on the specified stream.
+///
+/// # Errors
+/// Invalid buffer extents or a CUDA launch failure.
+pub fn loopcd(z: &DeviceSlice, reference: &DeviceSlice, mask: Option<&DeviceSlice>,
+    weight: Option<&DeviceSlice>, n: usize, omega: f32, hidden: bool,
+    stream: &CudaStream) -> Result<()> {
+    if n == 0 || omega == 0.0 { return Ok(()); }
+    if n > z.len() / 4 || n > reference.len() / 4
+        || mask.is_some_and(|m| m.len() / 4 < n.div_ceil(32))
+        || weight.is_some_and(|w| w.len() < 4) {
+        return Err(Error::Invalid("LoopCD buffer is too short".into()));
+    }
+    // SAFETY: Device slices are owned by the engine and sized for the supplied
+    // vocabulary or residual; all uses remain on the engine stream.
+    unsafe {
+        inkwell_loopcd(z.as_f32(), reference.as_f32(), mask.map_or(std::ptr::null(),
+            |m| m.as_const_ptr().cast()), weight.map_or(std::ptr::null_mut(), DeviceSlice::as_f32),
+            dim("loopcd", "n", n)?, omega, i32::from(hidden), stream.raw());
+    }
+    check("loopcd")
 }
 
 /// In-place row clip to an L2 norm of at most `threshold`, after an optional
@@ -1635,15 +1647,34 @@ pub fn rmsnorm_mul3(
     n: usize,
     stream: &CudaStream,
 ) -> Result<()> {
-    let ctx = "rmsnorm_mul3";
+    rmsnorm_mul_rows(xs, ws, outs, n, stream)
+}
+
+/// One row using the same float4 reduction as [`rmsnorm_mul3`].
+///
+/// # Errors
+/// Invalid extent or CUDA launch failure.
+pub fn rmsnorm_mul1(x: &DeviceSlice, w: &DeviceSlice, out: &DeviceSlice, n: usize, stream: &CudaStream) -> Result<()> {
+    rmsnorm_mul_rows(&[x], &[w], &[out], n, stream)
+}
+
+fn rmsnorm_mul_rows<const ROWS: usize>(
+    xs: &[&DeviceSlice; ROWS],
+    ws: &[&DeviceSlice; ROWS],
+    outs: &[&DeviceSlice; ROWS],
+    n: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "rmsnorm_mul";
+    let rows = dim(ctx, "rows", ROWS)?;
     if n == 0 {
         return Err(invalid(ctx, "n must be positive"));
     }
     let n_i = dim(ctx, "n", n)?;
-    let mut xp = [std::ptr::null(); 3];
-    let mut wp = [std::ptr::null(); 3];
-    let mut op = [std::ptr::null_mut(); 3];
-    for i in 0..3 {
+    let mut xp = [std::ptr::null(); ROWS];
+    let mut wp = [std::ptr::null(); ROWS];
+    let mut op = [std::ptr::null_mut(); ROWS];
+    for i in 0..ROWS {
         xp[i] = xs[i].as_f32();
         wp[i] = ws[i].as_f32();
         op[i] = outs[i].as_f32();
@@ -1661,12 +1692,13 @@ pub fn rmsnorm_mul3(
             xp.as_ptr(),
             wp.as_ptr(),
             op.as_ptr(),
+            rows,
             n_i,
             1e-6,
             stream.raw(),
         ) != 0;
         if !module_used {
-            inkwell_rmsnorm_mul3(xp.as_ptr(), wp.as_ptr(), op.as_ptr(), n_i, 1e-6, stream.raw());
+            inkwell_rmsnorm_mul3(xp.as_ptr(), wp.as_ptr(), op.as_ptr(), rows, n_i, 1e-6, stream.raw());
         }
     }
     check(ctx)

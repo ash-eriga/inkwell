@@ -266,6 +266,15 @@ pub unsafe fn gemv_f16_b(
     stream: &CudaStream,
 ) -> bool {
     // SAFETY: live device buffers sized m*k / n*k*2 / m*n by the caller.
+    static TILED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if m >= 16
+        && ((k == 32 && n >= 16)
+            || (n >= 128 && k >= 64)
+            || matches!((n, k), (64 | 1, 2048) | (4, 8192)))
+        && *TILED.get_or_init(|| std::env::var_os("INKWELL_Q4_HC_F16_GEMM").is_some_and(|v| v == "1"))
+    {
+        return false;
+    }
     unsafe { inkwell_q4c_gemv_f16_b(w, x, y, m, n, k, stream.raw()) == 1 }
 }
 

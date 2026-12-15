@@ -1494,6 +1494,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "asserts exact literal mappings")]
     fn parse_effort_maps_levels_and_numbers() {
         assert_eq!(parse_effort(None).expect("default"), 0.0);
         assert_eq!(parse_effort(Some(" none ")).expect("none"), 0.0);

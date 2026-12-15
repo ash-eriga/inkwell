@@ -30,6 +30,7 @@ name = "inkwell-cli"
 version = "0.2.0"
 dependencies = [
  "inkwell-core",
+ "inkwell-cuda",
  "inkwell-engine",
  "inkwell-sampler",
  "libc",
@@ -57,19 +58,12 @@ version = "0.2.0"
 dependencies = [
  "inkwell-core",
  "inkwell-cuda",
- "inkwell-kv",
  "inkwell-pager",
  "inkwell-sampler",
  "inkwell-st",
  "inkwell-tokenizer",
  "memmap2",
-]
-
-[[package]]
-name = "inkwell-kv"
-version = "0.2.0"
-dependencies = [
- "inkwell-core",
+ "serde_json",
 ]
 
 [[package]]

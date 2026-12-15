@@ -55,12 +55,12 @@ pub fn start() {
 /// # Errors
 /// The stream sync's failure.
 pub fn mark(stage: &'static str, s: &CudaStream) -> Result<()> {
-    let now = Instant::now();
     PROF.with_borrow_mut(|p| {
         if !p.on {
             return Ok(());
         }
         s.synchronize()?;
+        let now = Instant::now();
         let last = p.last.replace(now).unwrap_or(now);
         let us = u64::try_from((now - last).as_micros()).unwrap_or(u64::MAX);
         match p.stages.iter_mut().find(|(n, _, _)| *n == stage) {

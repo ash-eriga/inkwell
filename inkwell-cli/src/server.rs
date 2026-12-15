@@ -146,6 +146,17 @@ fn stop_requested(stop: &AtomicBool) -> bool {
 
 /// Serve a bound listener until `stop` is set. Split out so tests can bind an
 /// ephemeral port and stop the server deterministically.
+fn try_admit_connection(active: &AtomicU64) -> bool {
+    let mut count = active.load(Ordering::Relaxed);
+    while count < MAX_ACTIVE_CONNS {
+        match active.compare_exchange_weak(count, count + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(observed) => count = observed,
+        }
+    }
+    false
+}
+
 fn serve_with(
     listener: TcpListener,
     mut backend: Box<dyn Backend>,
@@ -166,9 +177,7 @@ fn serve_with(
                     // A token is small and latency-critical: Nagle would hold it
                     // back waiting for data the client already gave up on.
                     let _ = stream.set_nodelay(true);
-                    let prev = accept_info.active_conns.fetch_add(1, Ordering::Relaxed);
-                    if prev >= MAX_ACTIVE_CONNS {
-                        accept_info.active_conns.fetch_sub(1, Ordering::Relaxed);
+                    if !try_admit_connection(&accept_info.active_conns) {
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                         let _ = write_error(
                             &mut stream,
@@ -1228,7 +1237,7 @@ impl SamplingParams {
     fn to_gen(&self, kind: PromptKind, max_tokens: usize) -> Result<GenParams, String> {
         Ok(GenParams {
             max_tokens,
-            temperature: self.temperature.unwrap_or(0.0),
+            temperature: self.temperature.unwrap_or(0.7),
             top_p: self.top_p.unwrap_or(0.95),
             top_k: self.top_k.unwrap_or(40),
             min_p: self.min_p.unwrap_or(0.05),
@@ -1238,6 +1247,10 @@ impl SamplingParams {
             seed: self.seed,
             stop: parse_stop(self.stop.as_ref())?,
             chat_mode: kind == PromptKind::Chat,
+            sampling_overrides: u8::from(self.temperature.is_some())
+                | (u8::from(self.top_p.is_some()) << 1)
+                | (u8::from(self.top_k.is_some()) << 2)
+                | (u8::from(self.min_p.is_some()) << 3),
         })
     }
 }
@@ -2155,6 +2168,68 @@ mod tests {
     use std::net::{Shutdown, SocketAddr};
     use std::thread::JoinHandle;
 
+    #[test]
+    fn admission_caps_connections_at_256_and_reuses_released_slot() {
+        let active = AtomicU64::new(0);
+        for _ in 0..256 {
+            assert!(try_admit_connection(&active));
+        }
+        assert!(!try_admit_connection(&active));
+        assert_eq!(active.fetch_sub(1, Ordering::Relaxed), 256);
+        assert!(try_admit_connection(&active));
+        assert!(!try_admit_connection(&active));
+    }
+
+    #[test]
+    fn aborted_non_stream_chat_returns_retryable_json_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let worker = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            assert!(read_request(&mut stream).is_ok());
+            let (tx, rx) = mpsc::channel();
+            tx.send(JobEvent::Chunk(GenChunk::Content("partial".into()))).unwrap();
+            drop(tx);
+            let context = ReplyContext { id: "chat-test", model: "mock", created: 1 };
+            finish_chat(&mut stream, &context, &AtomicBool::new(false), &rx).unwrap();
+        });
+        let (status, head, body) = exchange(addr, "GET", "/health", "");
+        worker.join().unwrap();
+        assert_eq!(status, 503);
+        assert!(head.contains("Retry-After: 1"));
+        assert_eq!(json_body(&body)["error"]["code"], "service_unavailable");
+        assert!(!body.contains("partial"));
+    }
+
+    #[test]
+    fn full_inference_queue_returns_retry_after() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let (tx, rx) = mpsc::sync_channel(MAX_PENDING_JOBS);
+            let info = ServerInfo {
+                model_id: "inkling-2-mini-mock".into(), max_ctx: 4096,
+                kind: inkwell_core::ModelKind::Inkling2Mini, default_effort: 0.0,
+                created: 1, jobs: Some(tx), active_conns: AtomicU64::new(0),
+            };
+            for _ in 0..64 {
+                let (reply, _) = mpsc::channel();
+                submit_job(&info, InferJob {
+                    prompt: PromptInput::Tokenize { text: "test".into(), special: false },
+                    cancel: Arc::new(AtomicBool::new(false)), reply,
+                }).unwrap();
+            }
+            let (stream, _) = listener.accept().unwrap();
+            handle_conn(stream, &info).unwrap();
+            assert_eq!(rx.try_iter().count(), 64);
+        });
+        let (status, head, body) = exchange(addr, "POST", "/v1/chat/completions", &chat_body(""));
+        worker.join().unwrap();
+        assert_eq!(status, 503);
+        assert!(head.contains("Retry-After: 1"));
+        assert!(body.contains("inference queue is full"));
+    }
+
     /// A running test server, stopped by dropping it.
     struct TestServer {
         addr: SocketAddr,
@@ -2544,6 +2619,8 @@ mod tests {
             parse_stop(Some(&json!("END"))).expect("string stop"),
             vec!["END".to_owned()]
         );
+        assert_eq!(parse_stop(Some(&json!(["a", "b", "c", "d"]))).unwrap(), ["a", "b", "c", "d"]);
+        assert!(parse_stop(Some(&json!(["a", ""]))).is_err());
         assert!(parse_stop(Some(&json!(""))).is_err());
         assert!(parse_stop(Some(&json!(["a", "b", "c", "d", "e"]))).is_err());
         assert!(parse_stop(Some(&json!([1]))).is_err());
@@ -2551,6 +2628,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::float_cmp, reason = "asserts exact literal mappings")]
     fn effort_values_and_content_parts_are_validated() {
         assert_eq!(parse_effort_value(None, 0.7).expect("default"), 0.7);
         assert_eq!(

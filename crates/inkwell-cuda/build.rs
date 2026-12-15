@@ -44,7 +44,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
 use std::time::SystemTime;
 
 const DEFAULT_CUDA_HOME: &str = "/home/ash/lfm-gtx1060-bench/cuda-12.6";
@@ -195,6 +194,246 @@ fn compile_one(job: &Job, cc: &Path, arch: &str, cuda_home: &Path, include: &Pat
     }
 }
 
+fn lock(path: &Path) -> fs::File {
+    use std::os::fd::AsRawFd;
+    // File::lock requires Rust 1.89; the draft's integer APIs only require 1.87.
+    extern "C" {
+        fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    const LOCK_EX: std::ffi::c_int = 2;
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .expect("open CUDA cache lock");
+    // SAFETY: the descriptor belongs to an open file held until compilation ends.
+    while unsafe { flock(file.as_raw_fd(), LOCK_EX) } != 0 {
+        let error = std::io::Error::last_os_error();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "lock CUDA cache: {error}");
+    }
+    file
+}
+
+const NVCC_FLAGS: &[&str] = &[
+    "-O3", "-std=c++17", "-gencode", "arch=compute_61,code=sm_61", "-ccbin",
+];
+
+const NVCC_ENV: &[&str] = &[
+    "PATH", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CPATH", "CPLUS_INCLUDE_PATH",
+    "COMPILER_PATH", "GCC_EXEC_PREFIX",
+];
+
+fn fingerprint(paths: &[&Path], flags: &[&str], seed: u64) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut h);
+    flags.hash(&mut h);
+    for path in paths {
+        path.hash(&mut h);
+        path.canonicalize().ok()?.hash(&mut h);
+        fs::read(path).ok()?.hash(&mut h);
+    }
+    Some(h.finish())
+}
+
+fn cached(output: &Path, key: Option<u64>, build: impl FnOnce()) {
+    let stamp = output.with_file_name(format!("{}.fingerprint", output.file_name().expect("output name").to_string_lossy()));
+    let key = key.map(|key| key.to_string());
+    if output.is_file() && key.is_some() && fs::read_to_string(&stamp).ok() == key {
+        return;
+    }
+    match fs::remove_file(&stamp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("remove stale CUDA fingerprint: {e}"),
+    }
+    build();
+    if let Some(key) = key {
+        fs::write(stamp, key).expect("record CUDA fingerprint");
+    }
+}
+
+fn dependencies(makefile: &[u8]) -> Option<Vec<PathBuf>> {
+    let (_, inputs) = std::str::from_utf8(makefile).ok()?.split_once(':')?;
+    // Paths with Make escaping other than line continuations are not cacheable.
+    let inputs = inputs.replace("\\\n", " ");
+    if inputs.contains(['\\', '$', '#', ':']) {
+        return None;
+    }
+    Some(inputs.split_whitespace().map(PathBuf::from).collect())
+}
+
+fn nvcc_compile(nvcc: &Path, gxx: &Path, src: &Path, mode: &str, out: &Path, includes: &[PathBuf], tools: Option<u64>) {
+    let command = || {
+        let mut cmd = Command::new(nvcc);
+        cmd.args(NVCC_FLAGS).arg(gxx);
+        for include in includes {
+            cmd.arg("-I").arg(include);
+        }
+        cmd
+    };
+    let key = tools.and_then(|tools| {
+        let scan = command().arg("-M").arg(src).output().ok()?;
+        if !scan.status.success() {
+            return None;
+        }
+        let deps = dependencies(&scan.stdout)?;
+        if deps.is_empty() {
+            return None;
+        }
+        for dep in &deps {
+            if !dep.starts_with(Q4_ROOT) {
+                println!("cargo:rerun-if-changed={}", dep.display());
+            }
+        }
+        let paths = std::iter::once(src).chain(deps.iter().map(PathBuf::as_path)).collect::<Vec<_>>();
+        let seed = fingerprint(&paths, NVCC_FLAGS, tools)?;
+        let flags = includes.iter().map(|p| p.to_str()).chain(std::iter::once(Some(mode))).collect::<Option<Vec<_>>>()?;
+        fingerprint(&[], &flags, seed)
+    });
+    cached(out, key, || {
+        let tmp = out.with_extension("tmp");
+        let status = command().arg(mode).arg(src).arg("-o").arg(&tmp).status();
+        assert!(status.is_ok_and(|s| s.success()), "nvcc failed for {}", src.display());
+        fs::rename(tmp, out).expect("publish nvcc output");
+    });
+}
+
+fn stale(output: &Path, inputs: &[&Path]) -> bool {
+    mtime(output).is_none_or(|built| inputs.iter().any(|input| mtime(input).is_none_or(|t| t > built)))
+}
+
+fn embed(gxx: &Path, cache: &Path, name: &str, payload: &Path, tools: Option<u64>) -> PathBuf {
+    let obj = cache.join(format!("{name}_embed.o"));
+    let flags = ["-x", "assembler", "-c"];
+    let key = tools.and_then(|seed| fingerprint(&[payload], &flags, seed));
+    cached(&obj, key, || {
+        let asm = cache.join(format!("{name}_embed.s"));
+        let escaped = payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        fs::write(
+            &asm,
+            format!(
+                ".section .rodata\n.global ink_{name}_cubin_start\nink_{name}_cubin_start:\n.incbin \"{escaped}\"\n.global ink_{name}_cubin_end\nink_{name}_cubin_end:\n"
+            ),
+        )
+        .expect("write cubin embed assembly");
+        let tmp = obj.with_extension("tmp");
+        let status = Command::new(gxx)
+            .args(flags)
+            .arg(asm)
+            .arg("-o")
+            .arg(&tmp)
+            .status()
+            .expect("assemble cubin embed");
+        assert!(status.success(), "cubin embed assembly failed for {name}");
+        fs::rename(tmp, &obj).expect("publish cubin embed");
+    });
+    obj
+}
+
+const Q4_ROOT: &str = "/home/ash/.cache/inkwell-q4c-build";
+
+fn mirror(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).expect("create canonical Q4 CUDA include directory");
+    for entry in fs::read_dir(src).expect("read Q4 CUDA includes") {
+        let entry = entry.expect("read Q4 CUDA include entry");
+        let target = dst.join(entry.file_name());
+        if entry.file_type().expect("read Q4 CUDA include type").is_dir() {
+            mirror(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).expect("stage Q4 CUDA include");
+        }
+    }
+}
+
+fn replace_mirror(src: &Path, dst: &Path) {
+    match fs::remove_dir_all(dst) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => panic!("clear canonical Q4 mirror: {e}"),
+    }
+    mirror(src, dst);
+}
+
+fn q4_compile(nvcc: &Path, gxx: &Path, manifest: &Path, src: &Path, outputs: &[(&str, &Path)], tools: Option<u64>) {
+    // nvcc's anonymous-namespace symbols include the source path. Keep the
+    // canonical spelling used by the driver lookups, but serialize staging
+    // and compilation even when the builds use different target directories.
+    let root = Path::new(Q4_ROOT);
+    if fs::create_dir_all(root.join("cubin")).is_err() {
+        println!("cargo:warning=Q4 CUDA staging unavailable; module lookup may fall back to clang kernels");
+        for &(mode, out) in outputs {
+            nvcc_compile(nvcc, gxx, src, mode, out, &[manifest.join("kernels/include"), manifest.join("kernels")], tools);
+        }
+        return;
+    }
+    let _guard = lock(&root.join(".lock"));
+    for dir in ["kernels/exl3", "kernels/include"] {
+        replace_mirror(&manifest.join(dir), &root.join(dir));
+    }
+    let staged = root.join("cubin/exl3_q4_cubin.cu");
+    fs::copy(src, &staged).expect("stage Q4 CUDA source");
+    for &(mode, out) in outputs {
+        nvcc_compile(nvcc, gxx, &staged, mode, out, &[root.join("kernels/include"), root.join("kernels")], tools);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn optional_artifact_invalidates_on_content_and_tool_path() {
+        let root = env::temp_dir().join(format!("inkwell-nvcc-test-{}", std::process::id()));
+        fs::create_dir(&root).expect("create fixture");
+        let src = root.join("unit.cu");
+        let outer = root.join("outer.h");
+        let inner = root.join("inner.h");
+        fs::write(&src, "#include \"outer.h\"").expect("source fixture");
+        fs::write(&outer, "#include \"inner.h\"").expect("outer header fixture");
+        fs::write(&inner, "123").expect("inner header fixture");
+        let modified = mtime(&inner).expect("header mtime");
+        let count = root.join("compiled");
+        let script = format!(
+            "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in\n-M) printf 'unit.o: %s %s %s\\n' '{}' '{}' '{}'; exit;;\n-o) shift; printf x >> '{}'; touch \"$1\"; exit;;\nesac\nshift\ndone\nexit 1\n",
+            src.display(), outer.display(), inner.display(), count.display(),
+        );
+        let nvcc = root.join("nvcc");
+        let gxx_a = root.join("gxx-a");
+        let gxx_b = root.join("gxx-b");
+        fs::write(&nvcc, script).expect("compiler fixture");
+        fs::set_permissions(&nvcc, fs::Permissions::from_mode(0o700)).expect("make fixture executable");
+        fs::write(&gxx_a, "identical host compiler").expect("host compiler fixture");
+        fs::copy(&gxx_a, &gxx_b).expect("second host compiler fixture");
+        let obj = root.join("unit.o");
+        let run = |gxx: &Path, mode: &str| {
+            nvcc_compile(&nvcc, gxx, &src, mode, &obj, &[], fingerprint(&[&nvcc, gxx], &[], 0));
+            fs::metadata(&count).expect("compilation count").len()
+        };
+        assert_eq!(run(&gxx_a, "-c"), 1);
+        assert_eq!(run(&gxx_a, "-c"), 1);
+        fs::write(&inner, "456").expect("modify only the transitive header");
+        fs::File::options().write(true).open(&inner).expect("open header").set_modified(modified).expect("restore mtime");
+        assert_eq!(mtime(&inner), Some(modified));
+        assert_eq!(run(&gxx_a, "-c"), 2);
+        assert_eq!(run(&gxx_b, "-c"), 3);
+        assert_eq!(run(&gxx_b, "-cubin"), 4);
+
+        let mirror_src = root.join("headers");
+        let mirror_dst = root.join("mirror");
+        fs::create_dir(&mirror_src).expect("create header source");
+        fs::write(mirror_src.join("removed.h"), "").expect("create obsolete header");
+        replace_mirror(&mirror_src, &mirror_dst);
+        assert!(mirror_dst.join("removed.h").is_file());
+        fs::remove_file(mirror_src.join("removed.h")).expect("remove obsolete header");
+        replace_mirror(&mirror_src, &mirror_dst);
+        assert!(!mirror_dst.join("removed.h").exists());
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+}
+
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
     // The cache lives in the workspace target dir so dev/test/release share it.
@@ -229,6 +468,7 @@ fn main() {
     let include = kernels.join("include");
     let cache = target_dir.join("cuda-cache").join(&arch);
     fs::create_dir_all(&cache).expect("create CUDA cache dir");
+    let _cache_guard = lock(&cache.join(".lock"));
 
     let sources = collect_sources(&kernels);
     assert!(
@@ -298,17 +538,13 @@ fn main() {
     }
 
     if !jobs.is_empty() {
-        let jobs = Arc::new(jobs);
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .min(jobs.len())
             .max(1);
-        let next = Arc::new(AtomicUsize::new(0));
-        let failed = Arc::new(AtomicUsize::new(0));
-        let cc = Arc::new(cc);
-        let cuda_home = Arc::new(cuda_home.clone());
-        let include = Arc::new(include);
+        let next = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let jobs = &jobs;
@@ -361,309 +597,113 @@ fn main() {
     }
     let archive = cache.join("libinkwell_cuda.a");
 
-    // ---- CH2 nopless cubin (master 2127b21's patched-SASS MoE gemv) ----
-    // The nvcc TU + CuAssembler patcher produce a cubin whose CH2 loops keep
-    // only the high-half XMAD; the runtime module is bit-validated by a
-    // selftest before use. Every step is fail-closed: a missing tool leaves
-    // an empty payload and the engine falls back to the clang-built kernel.
-    let cubin_src = manifest.join("cubin/exl3_moe_cubin.cu");
-    println!("cargo:rerun-if-changed={}", cubin_src.display());
-    println!("cargo:rerun-if-changed={}", manifest.join("ch2/build_nopless.py").display());
     let nvcc = cuda_home.join("bin/nvcc");
     let gxx = PathBuf::from(
         "/home/ash/.local/share/mise/installs/conda-gxx-linux-64/13.4.0/bin/x86_64-conda-linux-gnu-g++",
     );
-    let cuasm_root = PathBuf::from("/home/ash/.cache/inkwell-sass-reasm/CuAssembler");
-    let cuasm_py = PathBuf::from("/home/ash/.cache/inkwell-sass-reasm/cuasm-venv/bin/python");
-    let cubin_obj = cache.join("exl3_moe_cubin.o");
-    let real_cubin = cache.join("ch2nopless.real.cubin");
-    let mut extra_objects: Vec<PathBuf> = Vec::new();
-    if nvcc.is_file() && gxx.is_file() && cubin_src.is_file() {
-        let obj_stale = match (mtime(&cubin_obj), mtime(&cubin_src)) {
-            (Some(o), Some(s)) => s > o,
-            _ => true,
-        };
-        if obj_stale {
-            let status = Command::new(&nvcc)
-                .args([
-                    "-O3",
-                    "-std=c++17",
-                    "--use_fast_math",
-                    "-gencode",
-                    "arch=compute_61,code=sm_61",
-                    "-ccbin",
-                ])
-                .arg(&gxx)
-                .arg("-c")
-                .arg(&cubin_src)
-                .arg("-o")
-                .arg(&cubin_obj)
-                .status();
-            assert!(
-                status.is_ok_and(|s| s.success()),
-                "nvcc failed for {}",
-                cubin_src.display()
-            );
+    let cubin = manifest.join("cubin");
+    let ch2 = manifest.join("ch2");
+    println!("cargo:rerun-if-changed={}", cubin.display());
+    println!("cargo:rerun-if-changed={}", ch2.display());
+    let mut extra_objects = Vec::new();
+    if nvcc.is_file() && gxx.is_file() {
+        for tool in [&nvcc, &gxx] {
+            println!("cargo:rerun-if-changed={}", tool.display());
         }
-        extra_objects.push(cubin_obj.clone());
-        let payload = cache.join("ch2nopless.payload");
-        let mut have_cubin = false;
-        if cuasm_root.join("bin/cuasm.py").is_file() && cuasm_py.is_file() {
-            let work = cache.join("ch2nopless-work");
-            let r = Command::new(&cuasm_py)
-                .arg(manifest.join("ch2/build_nopless.py"))
-                .arg(&cubin_obj)
-                .arg(&real_cubin)
-                .arg(&work)
-                .arg(&cuda_home)
-                .output()
-                .expect("ch2nopless generator");
-            have_cubin = r.status.success() && real_cubin.is_file();
-            if !have_cubin {
-                let _ = fs::remove_file(&real_cubin);
-                let note = String::from_utf8_lossy(&r.stdout);
-                println!("cargo:warning=ch2nopless: {}", note.lines().next().unwrap_or("failed"));
-            }
-        } else {
-            println!("cargo:warning=ch2nopless: CuAssembler unavailable; MoE gemv uses the clang-built kernel");
+        for name in NVCC_ENV {
+            println!("cargo:rerun-if-env-changed={name}");
         }
-        // Fail-closed embed: a real cubin only when every structural check
-        // passed; an empty payload disables the runtime module path.
-        if have_cubin {
-            fs::copy(&real_cubin, &payload).expect("copy ch2nopless payload");
-        } else {
-            fs::write(&payload, []).expect("write empty ch2nopless payload");
-        }
-        let asm = cache.join("ch2nopless_embed.s");
-        let payload_escaped = payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        fs::write(
-            &asm,
-            format!(
-                ".section .rodata\n.global ink_ch2nopless_cubin_start\nink_ch2nopless_cubin_start:\n.incbin \"{payload_escaped}\"\n.global ink_ch2nopless_cubin_end\nink_ch2nopless_cubin_end:\n"
-            ),
-        )
-        .expect("write ch2nopless assembly");
-        let embed_obj = cache.join("ch2nopless_embed.o");
-        let status = Command::new(&gxx)
-            .args(["-x", "assembler", "-c"])
-            .arg(&asm)
-            .arg("-o")
-            .arg(&embed_obj)
-            .status()
-            .expect("assemble ch2nopless embed");
-        assert!(status.success(), "ch2nopless embed assembly failed");
-        extra_objects.push(embed_obj);
-    }
-
-    // ---- Auxiliary nvcc module (decode mix + rmsnorm_mul3) ----
-    // Unpatched nvcc cubin, loaded through the driver API; the nvcc codegen
-    // of these kernels runs ~2x faster than the clang-built copies on sm_61.
-    // Fail-closed: an empty payload disables the module and the launchers
-    // fall back to the runtime-linked kernels.
-    let aux_src = manifest.join("cubin/exl3_aux_cubin.cu");
-    println!("cargo:rerun-if-changed={}", aux_src.display());
-    let aux_obj = cache.join("exl3_aux_cubin.o");
-    let aux_host = cache.join("exl3_aux_host.o");
-    let mut aux_objects: Vec<PathBuf> = Vec::new();
-    if nvcc.is_file() && gxx.is_file() && aux_src.is_file() {
-        let obj_stale = match (mtime(&aux_obj), mtime(&aux_src)) {
-            (Some(o), Some(s)) => s > o,
-            _ => true,
-        };
-        if obj_stale {
-            let status = Command::new(&nvcc)
-                .args([
-                    "-O3",
-                    "-std=c++17",
-                    "--use_fast_math",
-                    "-gencode",
-                    "arch=compute_61,code=sm_61",
-                    "-ccbin",
-                ])
-                .arg(&gxx)
-                .arg("-cubin")
-                .arg(&aux_src)
-                .arg("-o")
-                .arg(&aux_obj)
-                .status();
-            assert!(status.is_ok_and(|s| s.success()), "nvcc failed for {}", aux_src.display());
-            // host entry points live only in the -c object (-cubin strips them)
-            let status = Command::new(&nvcc)
-                .args([
-                    "-O3",
-                    "-std=c++17",
-                    "--use_fast_math",
-                    "-gencode",
-                    "arch=compute_61,code=sm_61",
-                    "-ccbin",
-                ])
-                .arg(&gxx)
-                .arg("-c")
-                .arg(&aux_src)
-                .arg("-o")
-                .arg(&aux_host)
-                .status();
-            assert!(status.is_ok_and(|s| s.success()), "nvcc host failed for {}", aux_src.display());
-        }
-        aux_objects.push(aux_host);
-        let aux_payload = cache.join("ch2aux.payload");
-        fs::copy(&aux_obj, &aux_payload).expect("copy ch2aux payload");
-        let aux_asm = cache.join("ch2aux_embed.s");
-        let aux_escaped = aux_payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        fs::write(
-            &aux_asm,
-            format!(
-                ".section .rodata\n.global ink_ch2aux_cubin_start\nink_ch2aux_cubin_start:\n.incbin \"{aux_escaped}\"\n.global ink_ch2aux_cubin_end\nink_ch2aux_cubin_end:\n"
-            ),
-        )
-        .expect("write ch2aux assembly");
-        let aux_embed = cache.join("ch2aux_embed.o");
-        let status = Command::new(&gxx)
-            .args(["-x", "assembler", "-c"])
-            .arg(&aux_asm)
-            .arg("-o")
-            .arg(&aux_embed)
-            .status()
-            .expect("assemble ch2aux embed");
-        assert!(status.success(), "ch2aux embed assembly failed");
-        aux_objects.push(aux_embed);
-    }
-
-    // ---- Qwen4 hot-path nvcc module (decode GEMV, fused MoE, hc f16
-    // GEMV, prefill GEMM) ----
-    // Unpatched nvcc cubin through the driver API, same fail-closed pattern
-    // as the aux module. Compiled WITHOUT --use_fast_math: the module copies
-    // keep the exact f32/f64 contract (DESIGN §6). Includes the kernels/
-    // headers so the module copies share one source with the clang TUs.
-    let q4c_src = manifest.join("cubin/exl3_q4_cubin.cu");
-    println!("cargo:rerun-if-changed={}", q4c_src.display());
-    let q4c_obj = cache.join("exl3_q4_cubin.o");
-    let q4c_cubin = cache.join("exl3_q4_cubin.real.cubin");
-    // The module's anonymous-namespace kernels mangle their host source path
-    // into the symbol name, and `exl3_q4_cubin.cu` looks its kernels up by
-    // those literal names. Compiling from the checkout's own path therefore
-    // breaks the lookup on every fresh worktree (the module fails closed and
-    // the engine silently loses the fast kernels). Mirror the TU into a
-    // fixed canonical path and always compile from there, so the mangled
-    // names (captured at `/home/ash/.cache/inkwell-q4c-build`) never move.
-    const Q4C_FIXED_ROOT: &str = "/home/ash/.cache/inkwell-q4c-build";
-    let q4c_build_src = PathBuf::from(Q4C_FIXED_ROOT).join("cubin/exl3_q4_cubin.cu");
-    let q4c_src_fixed = if q4c_src.is_file() {
-        let mut ok = fs::create_dir_all(PathBuf::from(Q4C_FIXED_ROOT).join("cubin")).is_ok();
-        for dir in ["kernels/exl3", "kernels/include"] {
-            let src_dir = manifest.join(dir);
-            let dst_dir = PathBuf::from(Q4C_FIXED_ROOT).join(dir);
-            ok &= fs::create_dir_all(&dst_dir).is_ok();
-            if let Ok(rd) = fs::read_dir(&src_dir) {
-                for e in rd.flatten() {
-                    ok &= fs::copy(e.path(), dst_dir.join(e.file_name())).is_ok();
+        let env = NVCC_ENV.iter().map(|name| format!("{:?}", env::var_os(name))).collect::<Vec<_>>();
+        let env = env.iter().map(String::as_str).collect::<Vec<_>>();
+        let tools = fingerprint(&[&nvcc, &gxx], &env, 0);
+        // The previous cache compiled CH2 and aux with fast math. Keep those
+        // binaries out of the new archive even when source mtimes are unchanged.
+        let modules = cache.join("nvcc-strict");
+        fs::create_dir_all(&modules).expect("create cubin cache");
+        let moe_src = cubin.join("exl3_moe_cubin.cu");
+        if moe_src.is_file() {
+            let obj = modules.join("exl3_moe_cubin.o");
+            nvcc_compile(&nvcc, &gxx, &moe_src, "-c", &obj, &[], tools);
+            let cuasm = Path::new("/home/ash/.cache/inkwell-sass-reasm/CuAssembler/bin/cuasm.py");
+            let python = Path::new("/home/ash/.cache/inkwell-sass-reasm/cuasm-venv/bin/python");
+            let payload = modules.join("ch2nopless.payload");
+            let real = modules.join("ch2nopless.real.cubin");
+            let mut usable = false;
+            if cuasm.is_file() && python.is_file() {
+                let _ = fs::remove_file(&real);
+                let result = Command::new(python)
+                    .arg(ch2.join("build_nopless.py"))
+                    .arg(&obj)
+                    .arg(&real)
+                    .arg(modules.join("ch2nopless-work"))
+                    .arg(&cuda_home)
+                    .output()
+                    .expect("ch2nopless generator");
+                usable = result.status.success() && real.is_file();
+                if !usable {
+                    let note = String::from_utf8_lossy(&result.stdout);
+                    println!("cargo:warning=ch2nopless: {}", note.lines().next().unwrap_or("failed"));
                 }
+            } else {
+                println!("cargo:warning=ch2nopless: CuAssembler unavailable; MoE gemv uses the clang-built kernel");
             }
-        }
-        ok &= fs::copy(&q4c_src, &q4c_build_src).is_ok();
-        if ok { q4c_build_src } else { q4c_src.clone() }
-    } else {
-        q4c_src.clone()
-    };
-    let mut q4c_objects: Vec<PathBuf> = Vec::new();
-    if nvcc.is_file() && gxx.is_file() && q4c_src_fixed.is_file() {
-        // the kernels/ headers are part of the module's TU
-        let mut q4c_dep_mtime = mtime(&q4c_src);
-        for dir in ["kernels/exl3", "kernels/include"] {
-            if let Ok(rd) = fs::read_dir(manifest.join(dir)) {
-                for e in rd.flatten() {
-                    if let Some(t) = mtime(&e.path()) {
-                        q4c_dep_mtime = q4c_dep_mtime.max(Some(t));
-                    }
+            if usable {
+                let bytes = fs::read(&real).expect("read generated ch2nopless payload");
+                if fs::read(&payload).as_deref().ok() != Some(bytes.as_slice()) {
+                    fs::rename(&real, &payload).expect("publish ch2nopless payload");
                 }
+            } else if !fs::metadata(&payload).is_ok_and(|m| m.len() == 0) {
+                fs::write(&payload, []).expect("write empty ch2nopless payload");
             }
+            extra_objects.push(obj);
+            extra_objects.push(embed(&gxx, &modules, "ch2nopless", &payload, tools));
         }
-        let obj_stale = match (q4c_dep_mtime, mtime(&q4c_obj)) {
-            (Some(d), Some(o)) => d > o,
-            _ => true,
-        };
-        if obj_stale {
-            let common: [&str; 5] = [
-                "-O3",
-                "-std=c++17",
-                "-gencode",
-                "arch=compute_61,code=sm_61",
-                "-ccbin",
-            ];
-            for (flags, out) in [
-                (vec!["-cubin"], q4c_cubin.clone()),
-                (vec!["-c"], q4c_obj.clone()),
-            ] {
-                let status = Command::new(&nvcc)
-                    .args(common.iter())
-                    .arg(gxx.clone())
-                    .args(&flags)
-                    .arg("-I")
-                    .arg(manifest.join("kernels/include"))
-                    .arg("-I")
-                    .arg(manifest.join("kernels"))
-                    .arg(&q4c_src_fixed)
-                    .arg("-o")
-                    .arg(&out)
-                    .status();
-                assert!(
-                    status.is_ok_and(|s| s.success()),
-                    "nvcc failed for {} ({})",
-                    q4c_src_fixed.display(),
-                    out.display()
-                );
+
+        let aux_src = cubin.join("exl3_aux_cubin.cu");
+        if aux_src.is_file() {
+            let payload = modules.join("exl3_aux.cubin");
+            let host = modules.join("exl3_aux_host.o");
+            for (mode, out) in [("-cubin", &payload), ("-c", &host)] {
+                nvcc_compile(&nvcc, &gxx, &aux_src, mode, out, &[], tools);
             }
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "ch2aux", &payload, tools));
         }
-        q4c_objects.push(q4c_obj.clone());
-        let q4c_payload = cache.join("q4c.payload");
-        fs::copy(&q4c_cubin, &q4c_payload).expect("copy q4c payload");
-        let q4c_asm = cache.join("q4c_embed.s");
-        let q4c_escaped = q4c_payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-        fs::write(
-            &q4c_asm,
-            format!(
-                ".section .rodata\n.global ink_q4c_cubin_start\nink_q4c_cubin_start:\n.incbin \"{q4c_escaped}\"\n.global ink_q4c_cubin_end\nink_q4c_cubin_end:\n"
-            ),
-        )
-        .expect("write q4c assembly");
-        let q4c_embed = cache.join("q4c_embed.o");
-        let status = Command::new(&gxx)
-            .args(["-x", "assembler", "-c"])
-            .arg(&q4c_asm)
-            .arg("-o")
-            .arg(&q4c_embed)
-            .status()
-            .expect("assemble q4c embed");
-        assert!(status.success(), "q4c embed assembly failed");
-        q4c_objects.push(q4c_embed);
+
+        let q4_src = cubin.join("exl3_q4_cubin.cu");
+        if q4_src.is_file() {
+            let payload = modules.join("exl3_q4.cubin");
+            let host = modules.join("exl3_q4_cubin.o");
+            let outputs = [("-cubin", payload.as_path()), ("-c", host.as_path())];
+            q4_compile(&nvcc, &gxx, &manifest, &q4_src, &outputs, tools);
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "q4c", &payload, tools));
+        }
     }
 
-    let arch_stale = pruned
-        || objects
-            .iter()
-            .chain(extra_objects.iter())
-            .chain(aux_objects.iter())
-            .chain(q4c_objects.iter())
-            .any(|o| match (mtime(o), mtime(&archive)) {
-                (Some(o), Some(a)) => o > a,
-                _ => true,
-            });
-    if arch_stale {
-        let _ = fs::remove_file(&archive);
-        let mut ar = Command::new("ar");
-        ar.arg("crs").arg(&archive);
-        for o in &objects {
-            ar.arg(o);
-        }
-        for o in extra_objects.iter().chain(aux_objects.iter()).chain(q4c_objects.iter()) {
-            ar.arg(o);
-        }
-        let status = ar.status().expect("failed to spawn ar");
+    objects.extend(extra_objects);
+    let members = cache.join("archive-members-v2");
+    let manifest = format!("{objects:?}");
+    if pruned
+        || fs::read_to_string(&members).as_deref().ok() != Some(&manifest)
+        || stale(&archive, &objects.iter().map(PathBuf::as_path).collect::<Vec<_>>())
+    {
+        let tmp = archive.with_extension("tmp");
+        let _ = fs::remove_file(&tmp);
+        let status = Command::new("ar")
+            .arg("crs")
+            .arg(&tmp)
+            .args(&objects)
+            .status()
+            .expect("failed to spawn ar");
         assert!(status.success(), "ar failed for {}", archive.display());
+        fs::rename(tmp, &archive).expect("publish CUDA archive");
+        fs::write(members, manifest).expect("record CUDA archive members");
     }
 
     println!("cargo:rustc-link-search=native={}", cache.display());
     println!("cargo:rustc-link-lib=static=inkwell_cuda");
+    println!("cargo:lib_dir={}", cuda_lib.display());
     println!("cargo:rustc-link-search=native={}", cuda_lib.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
     // the CH2 nopless module (nvcc TU) loads its cubin through the driver API

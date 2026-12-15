@@ -22,6 +22,55 @@
 #include "inkling.h"
 #include "inkling_common.cuh"
 
+__global__ void loopcd_margin(const float* z, int n, float omega, float* weight) {
+    __shared__ float a[256], b[256], sum[256];
+    int t = threadIdx.x;
+    float x = -INFINITY, y = -INFINITY;
+    for (int i = t; i < n; i += 256) {
+        if (z[i] > x) { y = x; x = z[i]; }
+        else { y = fmaxf(y, z[i]); }
+    }
+    a[t] = x; b[t] = y;
+    __syncthreads();
+    for (int s = 128; s; s >>= 1) {
+        if (t < s) {
+            b[t] = fmaxf(fminf(a[t], a[t+s]), fmaxf(b[t], b[t+s]));
+            a[t] = fmaxf(a[t], a[t+s]);
+        }
+        __syncthreads();
+    }
+    float total = 0;
+    for (int i = t; i < n; i += 256) total += expf(z[i] - a[0]);
+    sum[t] = total;
+    __syncthreads();
+    for (int s = 128; s; s >>= 1) {
+        if (t < s) sum[t] += sum[t+s];
+        __syncthreads();
+    }
+    if (t == 0) {
+        const float gap = (1.0f - expf(b[0] - a[0])) / sum[0];
+        *weight = omega * (1.0f - fminf(1.0f, fmaxf(0.0f, gap)));
+    }
+}
+
+__global__ void loopcd_apply(float* z, const float* ref, const unsigned* mask,
+                             const float* weight, int n, float omega, int hidden) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || (mask && (mask[i/32] & (1u << (i%32))))) return;
+    const float w = weight ? *weight : omega;
+    if (w != 0.0f) {
+        z[i] = hidden ? (1.0f + w) * z[i] - w * ref[i]
+                      : z[i] + w * (z[i] - ref[i]);
+    }
+}
+
+extern "C" void inkwell_loopcd(float* z, const float* ref, const unsigned* mask,
+                                float* weight, int n, float omega, int hidden,
+                                cudaStream_t stream) {
+    if (weight) loopcd_margin<<<1, 256, 0, stream>>>(z, n, omega, weight);
+    loopcd_apply<<<(n + 255)/256, 256, 0, stream>>>(z, ref, mask, weight, n, omega, hidden);
+}
+
 namespace {
 
 constexpr int kReduce = 256;
@@ -414,7 +463,7 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
             out[(size_t)nh * hd + (size_t)h * hd + i] = y;
             if (kdst) {
                 const int pos = kvpos[0];
-                kdst[((size_t)h * kvcap + pos) * hd + i] = __float2half(y);
+                if (pos >= 0 && pos < kvcap) kdst[((size_t)h * kvcap + pos) * hd + i] = __float2half(y);
             }
         }
         return;
@@ -437,9 +486,11 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
             *(float4*)(out + (size_t)(nh + hkv) * hd + (size_t)h * hd + 4 * i) = r;
             if (vdst) {
                 const int pos = kvpos[0];
-                __half* d = vdst + ((size_t)h * kvcap + pos) * hd + 4 * i;
-                d[0] = __float2half(r.x); d[1] = __float2half(r.y);
-                d[2] = __float2half(r.z); d[3] = __float2half(r.w);
+                if (pos >= 0 && pos < kvcap) {
+                    __half* d = vdst + ((size_t)h * kvcap + pos) * hd + 4 * i;
+                    d[0] = __float2half(r.x); d[1] = __float2half(r.y);
+                    d[2] = __float2half(r.z); d[3] = __float2half(r.w);
+                }
             }
         }
         return;
@@ -780,14 +831,14 @@ __global__ void __launch_bounds__(1024) ink_rmsnorm_mul3_h2304(InkRms3Ptrs p,
 }
 
 extern "C" void inkwell_rmsnorm_mul3(const float* const* xs, const float* const* ws,
-                                     float* const* outs, int n, float eps, void* stream) {
-    InkRms3Ptrs p;
-    for (int i = 0; i < 3; ++i) {
+                                     float* const* outs, int rows, int n, float eps, void* stream) {
+    InkRms3Ptrs p{};
+    for (int i = 0; i < rows; ++i) {
         p.x[i] = xs[i];
         p.w[i] = ws[i];
         p.out[i] = outs[i];
     }
-    ink_rmsnorm_mul3_h2304<<<3, 1024, 0, static_cast<cudaStream_t>(stream)>>>(p, n, eps);
+    ink_rmsnorm_mul3_h2304<<<rows, 1024, 0, static_cast<cudaStream_t>(stream)>>>(p, n, eps);
 }
 
 // Pack builder for the loop controllers: pack[row] = rmsnorm(row) for the

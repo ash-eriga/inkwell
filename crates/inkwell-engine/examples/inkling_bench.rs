@@ -17,7 +17,19 @@ use inkwell_engine::inkling::InklingEngine;
     reason = "bench arithmetic; magnitudes exact in f32/f64 at these sizes"
 )]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    eprintln!("note: engine micro-harness; official speed benchmarks MUST use scripts/official-bench.sh (shipping inkwell bench).");
+    let mut greedy = false;
+    let mut seed = 42;
+    let mut input = std::env::args();
+    let mut args = Vec::new();
+    while let Some(arg) = input.next() {
+        match arg.as_str() {
+            "--greedy" => greedy = true,
+            "--seed" => seed = input.next().ok_or("--seed requires a value")?.parse()?,
+            _ => args.push(arg),
+        }
+    }
+    if greedy { eprintln!("[GREEDY PARITY MODE — NOT AN OFFICIAL SPEED BENCHMARK]"); }
     if args.len() < 2 {
         eprintln!("usage: inkling_bench <model_dir> [max_ctx] [gens] [prompt]");
         std::process::exit(2);
@@ -30,6 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .cloned()
         .unwrap_or_else(|| "The capital of France is".to_owned());
 
+    let sampler = bench_sampler(&dir, greedy);
     let t_load = Instant::now();
     let mut eng = InklingEngine::load(&dir, max_ctx)?;
     let load_s = t_load.elapsed().as_secs_f64();
@@ -67,13 +80,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let mut id = prompt[prompt.len() - 1];
         let mut gen: Vec<u32> = Vec::with_capacity(gens);
-        let first = eng.step_greedy(id)?;
+        let mut rng = inkwell_sampler::Rng::new(seed);
+        let mut scratch = inkwell_sampler::SamplerScratch::new(sampler.top_k);
+        let mut step = |eng: &mut InklingEngine, id| {
+            if greedy { eng.step_greedy(id) }
+            else { Ok(sampler.sample_into(&eng.step_logits(id)?, &mut rng, &mut scratch)) }
+        };
+        let first = step(eng, id)?;
         gen.push(first);
         id = first;
         let startup_s = t0.elapsed().as_secs_f64();
         let t1 = Instant::now();
         for _ in 1..gens {
-            let next = eng.step_greedy(id)?;
+            let next = step(eng, id)?;
             gen.push(next);
             id = next;
         }
@@ -114,4 +133,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("golden gate: {}", if ok { "PASS" } else { "FAIL" });
     }
     Ok(())
+}
+
+fn bench_sampler(dir: &std::path::Path, greedy: bool) -> inkwell_sampler::Sampler {
+    let cfg: serde_json::Value = std::fs::read(dir.join("generation_config.json")).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let value = |name: &str, fallback: f32| {
+        #[allow(clippy::cast_possible_truncation)]
+        let v = cfg[name].as_f64().map_or(fallback, |n| n as f32);
+        if v.is_finite() { v } else { fallback }
+    };
+    inkwell_sampler::Sampler {
+        temperature: if greedy { 0.0 } else { let t = value("temperature", 0.7); if t > 0.0 { t } else { 0.7 } },
+        top_k: cfg["top_k"].as_u64().and_then(|k| usize::try_from(k).ok()).unwrap_or(40),
+        top_p: value("top_p", 0.95), min_p: value("min_p", 0.05),
+    }
 }

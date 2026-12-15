@@ -19,6 +19,7 @@
     clippy::cast_ptr_alignment
 )]
 
+use crate::sys::check_launch as check;
 use core::ffi::c_void;
 
 use inkwell_core::{Error, Result};
@@ -221,6 +222,10 @@ unsafe extern "C" {
         l2_eps: f32,
         stream: cudaStream_t,
     );
+    fn inkwell_qwen4_deltanet_chunk(
+        state: *mut f32, qkv: *const f32, bg: *const f32, out: *mut f32,
+        rows: i32, n_kh: i32, n_vh: i32, eps: f32, stream: cudaStream_t,
+    );
     fn inkwell_qwen4_deltanet_fold(
         state: *mut f32,
         pending: *const f32,
@@ -269,6 +274,20 @@ unsafe extern "C" {
         k_pitch: i64,
         g_pitch: i64,
         stream: cudaStream_t,
+    );
+    fn inkwell_qwen4_kv_pack_nvfp4(k: *const f32, v: *const f32, dst: *mut u8, rows: i32, stream: *mut core::ffi::c_void);
+    fn inkwell_qwen4_kv_scatter_nvfp4(src: *const u8, slots: *const i32, slab: *mut u8, entrants: i32, capacity: i32, stream: *mut core::ffi::c_void);
+    fn inkwell_qwen4_attn_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, partial: *mut f32, slots: i32, rows: i32, split_cap: i32, stream: *mut core::ffi::c_void);
+    fn inkwell_qwen4_attn_online_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, stream: *mut core::ffi::c_void);
+    fn inkwell_qwen4_attn_online_fp16_rows(
+        kv: *const c_void, ids: *const i32, counts: *const i32, q: *const f32,
+        gate: *const f32, out: *mut f32, pos0: i32, rows: i32,
+        heads: i32, kv_heads: i32, scale: f32, pingpong: i32, stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_qwen4_attn_fp16_rows(
+        kv: *const std::ffi::c_void, ids: *const i32, counts: *const i32, q: *const f32,
+        gate: *const f32, out: *mut f32, partial: *mut f32, pos0: i32, rows: i32,
+        heads: i32, kv_heads: i32, split_cap: i32, scale: f32, stream: crate::sys::cudaStream_t,
     );
     fn inkwell_qwen4_attn_fp16(
         kv: *const c_void,
@@ -327,6 +346,22 @@ unsafe extern "C" {
         g_pitch: i64,
         o_pitch: i64,
         stream: cudaStream_t,
+    );
+    fn inkwell_qwen4_qsa_rows(
+        idx: *const std::ffi::c_void, q: *const f32, pools: *const i32,
+        scores: *mut f32, top: *mut i32, rows: i32, stride: i32,
+        scale: f32, stream: crate::sys::cudaStream_t,
+    );
+    fn inkwell_qwen4_qsa_indexer_prep(
+        idx: *mut f32, qn: *const f32, kn: *const f32, q: *mut f32,
+        acc: *mut f32, qsa: *mut c_void, rows: i32, carry: i32, stream: cudaStream_t,
+    );
+    fn inkwell_qwen4_qsa_rows_metadata(
+        pools: *mut i32, ends: *mut i32, end0: i32, rows: i32, stream: cudaStream_t,
+    );
+    fn inkwell_qwen4_qsa_expand_rows(
+        top: *const i32, pools: *const i32, ends: *const i32, ids: *mut i32,
+        counts: *mut i32, rows: i32, stream: cudaStream_t,
     );
     fn inkwell_qwen4_qsa_score_q8(
         idx: *const c_void,
@@ -452,6 +487,10 @@ unsafe extern "C" {
         prob_out: *mut f32,
         stream: cudaStream_t,
     );
+    fn inkwell_qwen4_moe_scatter(
+        dst: *mut f32, src: *const f32, pairs: *const i32, rows: i32, ncols: i32,
+        stream: cudaStream_t,
+    );
     fn inkwell_qwen4_moe_gather(
         dst: *mut f32,
         src: *const f32,
@@ -552,8 +591,6 @@ unsafe extern "C" {
         stream: cudaStream_t,
     );
 
-    #[link_name = "cudaPeekAtLastError"]
-    fn cuda_peek_last_error() -> i32;
 }
 
 /// Narrow a dimension to `i32` for the C launch ABI, rejecting out-of-range
@@ -567,20 +604,6 @@ fn dim(context: &'static str, name: &str, v: usize) -> Result<i32> {
 fn pitch(context: &'static str, name: &str, v: usize) -> Result<i64> {
     i64::try_from(v)
         .map_err(|_| Error::Invalid(format!("{context}: {name} {v} exceeds i64 pitch limits")))
-}
-
-/// Read the launch status. The kernels return void, so
-/// `cudaPeekAtLastError` immediately after the launch is the failure surface.
-fn check(context: &'static str) -> Result<()> {
-    let code = unsafe { cuda_peek_last_error() };
-    if code != 0 {
-        return Err(Error::Cuda {
-            code,
-            context,
-            message: crate::sys::error_string(code),
-        });
-    }
-    Ok(())
 }
 
 /// Causal depthwise conv1d + silu with the `k-1` taps in a ring, in place for
@@ -917,11 +940,11 @@ pub fn deltanet_step_multi(
 ) -> Result<()> {
     let ctx = "qwen4_deltanet_step_multi";
     let m = rows.q.len();
-    if rows.k.len() != m || rows.v.len() != m || rows.gate.len() != m || rows.beta.len() != m {
+    if rows.k.len() != m || rows.v.len() != m || rows.gate.len() != m || rows.beta.len() != m || rows.out.len() != m {
         return Err(Error::Invalid(format!("{ctx}: row slice lengths disagree")));
     }
-    if m == 0 || m > 4 {
-        return Err(Error::Invalid(format!("{ctx}: rows {m} outside 1..=4")));
+    if m == 0 || m > 5 {
+        return Err(Error::Invalid(format!("{ctx}: rows {m} outside 1..=5")));
     }
     let nkh = dim(ctx, "n_kh", n_kh)?;
     let nvh = dim(ctx, "n_vh", n_vh)?;
@@ -946,16 +969,15 @@ pub fn deltanet_step_multi(
         )));
     }
     let stride = dim(ctx, "pending_stride", pending_stride)?;
-    // The 24 pointers ride in one launch parameter, field-major with four slots
-    // each: q[0..4) k[4..8) v[8..12) gate[12..16) beta[16..20) out[20..24).
-    let mut ptrs = [core::ptr::null::<c_void>(); 24];
+    // Field-major pointer table, with five slots per operand.
+    let mut ptrs = [core::ptr::null::<c_void>(); 30];
     for (i, row) in rows.q.iter().enumerate() {
         ptrs[i] = row.as_const_ptr().cast();
-        ptrs[4 + i] = rows.k[i].as_const_ptr().cast();
-        ptrs[8 + i] = rows.v[i].as_const_ptr().cast();
-        ptrs[12 + i] = rows.gate[i].as_const_ptr().cast();
-        ptrs[16 + i] = rows.beta[i].as_const_ptr().cast();
-        ptrs[20 + i] = rows.out[i].as_f32().cast();
+        ptrs[5 + i] = rows.k[i].as_const_ptr().cast();
+        ptrs[10 + i] = rows.v[i].as_const_ptr().cast();
+        ptrs[15 + i] = rows.gate[i].as_const_ptr().cast();
+        ptrs[20 + i] = rows.beta[i].as_const_ptr().cast();
+        ptrs[25 + i] = rows.out[i].as_f32().cast();
     }
     // SAFETY: every pointer is a live device buffer for its row, and the slice
     // of pointers outlives the launch (the wrapper copies them into the
@@ -973,6 +995,39 @@ pub fn deltanet_step_multi(
             dim(ctx, "dv", SSM_D_STATE)?,
             l2_eps,
             stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Commit contiguous prefill rows in token order.
+///
+/// # Errors
+/// Invalid dimensions or a CUDA launch failure.
+pub fn deltanet_chunk(
+    state: &DeviceSlice,
+    qkv: &DeviceSlice,
+    bg: &DeviceSlice,
+    out: &DeviceSlice,
+    rows: usize,
+    eps: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_deltanet_chunk";
+    if !(2..=512).contains(&rows)
+        || qkv.len() < rows * SSM_CONV_CHANNELS * 4
+        || bg.len() < rows * 2 * SSM_N_V_HEAD * 4
+        || out.len() < rows * SSM_N_V_HEAD * SSM_D_STATE * 4
+        || state.len() < SSM_N_V_HEAD * SSM_D_STATE * SSM_D_STATE * 4
+    {
+        return Err(Error::Invalid(format!("{ctx}: invalid chunk buffers")));
+    }
+    // SAFETY: the contiguous planes cover all rows at the fixed Qwen geometry.
+    unsafe {
+        inkwell_qwen4_deltanet_chunk(
+            state.as_f32(), qkv.as_f32(), bg.as_f32(), out.as_f32(),
+            dim(ctx, "rows", rows)?, dim(ctx, "n_kh", SSM_N_K_HEAD)?,
+            dim(ctx, "n_vh", SSM_N_V_HEAD)?, eps, stream.raw(),
         );
     }
     check(ctx)
@@ -1204,6 +1259,219 @@ pub fn attn_fp16(
             scratch.as_f32(),
             sb,
             stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Bytes per trunk full-attention KV cell in NVFP4 block-16 format (512 code B + 64 scale B).
+pub const KV_NVFP4_CELL_BYTES: usize = 576;
+
+fn nvfp4_extent(slice: &DeviceSlice, bytes: usize, alignment: usize) -> bool {
+    slice.len() >= bytes && (slice.as_const_ptr() as usize).is_multiple_of(alignment)
+}
+
+fn nvfp4_capacity(slab: &DeviceSlice) -> Result<i32> {
+    if !nvfp4_extent(slab, KV_NVFP4_CELL_BYTES, 16)
+        || !slab.len().is_multiple_of(KV_NVFP4_CELL_BYTES)
+    {
+        return Err(Error::Invalid("invalid NVFP4 slab extent or alignment".into()));
+    }
+    dim("nvfp4", "slab slots", slab.len() / KV_NVFP4_CELL_BYTES)
+}
+
+/// Pack post-RoPE K and projected V. Nonfinite channels encode as zero.
+///
+/// # Errors
+/// Invalid extents, alignment, or a CUDA launch failure.
+pub fn kv_pack_nvfp4(
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    dst: &DeviceSlice,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "kv_pack_nvfp4";
+    if !(1..=256).contains(&rows)
+        || ![k, v].iter().all(|x| nvfp4_extent(x, rows * N_HEAD_KV * HEAD_DIM * 4, 4))
+        || !nvfp4_extent(dst, rows * KV_NVFP4_CELL_BYTES, 16)
+    {
+        return Err(Error::Invalid("invalid NVFP4 pack extents or alignment".into()));
+    }
+    // SAFETY: row buffers are aligned and sized for the bounded launch.
+    unsafe { inkwell_qwen4_kv_pack_nvfp4(k.as_f32(), v.as_f32(), dst.as_ptr(), dim(ctx, "rows", rows)?, stream.raw()) };
+    check(ctx)
+}
+
+/// Scatter compact cells to distinct slab slots. Out-of-range slots are ignored.
+/// Source and destination must not overlap.
+///
+/// # Errors
+/// Invalid extents, alignment, or a CUDA launch failure.
+pub fn kv_scatter_nvfp4(
+    src: &DeviceSlice,
+    dst_slots: &DeviceSlice,
+    slab: &DeviceSlice,
+    n_entrants: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if n_entrants == 0 {
+        return Ok(());
+    }
+    let ctx = "kv_scatter_nvfp4";
+    if n_entrants > 4224
+        || !nvfp4_extent(src, n_entrants * KV_NVFP4_CELL_BYTES, 16)
+        || !nvfp4_extent(dst_slots, n_entrants * 4, 4)
+    {
+        return Err(Error::Invalid("invalid NVFP4 scatter extents or alignment".into()));
+    }
+    let slots = nvfp4_capacity(slab)?;
+    // SAFETY: aligned input bounds checked above; the kernel bounds each slot.
+    unsafe { inkwell_qwen4_kv_scatter_nvfp4(src.as_const_ptr(), dst_slots.as_const_ptr().cast(), slab.as_ptr(), dim(ctx, "entrants", n_entrants)?, slots, stream.raw()) };
+    check(ctx)
+}
+
+fn nvfp4_attention_capacity(slab: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice,
+    planes: [&DeviceSlice; 3], rows: usize) -> Result<i32> {
+    if !nvfp4_extent(ids, rows * 2056 * 4, 4)
+        || !nvfp4_extent(counts, rows * 4, 4)
+        || !planes.iter().all(|x| nvfp4_extent(x, rows * N_HEAD * HEAD_DIM * 4, 4))
+    {
+        return Err(Error::Invalid("invalid NVFP4 attention extents or alignment".into()));
+    }
+    nvfp4_capacity(slab)
+}
+
+/// Split-K attention over explicit causal slab slots (2,056 i32 IDs per row).
+/// Counts are clamped to 0–2,056. Invalid slots are ignored. Gate is already sigmoided.
+///
+/// # Errors
+/// Invalid extents, alignment, or a CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_nvfp4_rows(
+    slab: &DeviceSlice,
+    slot_ids: &DeviceSlice,
+    counts: &DeviceSlice,
+    q: &DeviceSlice,
+    gate: &DeviceSlice,
+    out: &DeviceSlice,
+    scratch: &DeviceSlice,
+    rows: usize,
+    split_cap: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "attn_nvfp4_rows";
+    if !(1..=8).contains(&rows) || !matches!(split_cap, 4 | 8 | 32)
+        || !nvfp4_extent(scratch, rows * N_HEAD * split_cap * (HEAD_DIM + 2) * 4, 4)
+    {
+        return Err(Error::Invalid("invalid NVFP4 split attention geometry".into()));
+    }
+    let slots = nvfp4_attention_capacity(slab, slot_ids, counts, [q, gate, out], rows)?;
+    // SAFETY: all planes are sized and aligned; the kernels bound counts and slots.
+    unsafe {
+        inkwell_qwen4_attn_nvfp4_rows(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
+            counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+            scratch.as_f32(), slots, dim(ctx, "rows", rows)?, dim(ctx, "split cap", split_cap)?, stream.raw());
+    }
+    check(ctx)
+}
+
+/// Online attention over explicit causal slab slots, with the same layout as
+/// split-K attention and no scratch allocation.
+///
+/// # Errors
+/// Invalid extents, alignment, or a CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_online_nvfp4_rows(
+    slab: &DeviceSlice,
+    slot_ids: &DeviceSlice,
+    counts: &DeviceSlice,
+    q: &DeviceSlice,
+    gate: &DeviceSlice,
+    out: &DeviceSlice,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "attn_online_nvfp4_rows";
+    if !(1..=256).contains(&rows) {
+        return Err(Error::Invalid("invalid NVFP4 online attention rows".into()));
+    }
+    let slots = nvfp4_attention_capacity(slab, slot_ids, counts, [q, gate, out], rows)?;
+    // SAFETY: all planes are sized and aligned; the kernel bounds counts and slots.
+    unsafe {
+        inkwell_qwen4_attn_online_nvfp4_rows(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
+            counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+            slots, dim(ctx, "rows", rows)?, stream.raw());
+    }
+    check(ctx)
+}
+
+/// Flat FP16 causal attention without split-K partials.
+///
+/// # Errors
+/// Invalid extents or a CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_online_fp16_rows(
+    kv: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice, q: &DeviceSlice,
+    gate: &DeviceSlice, out: &DeviceSlice, pos0: usize, rows: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_attn_online_fp16_rows";
+    if !(16..=256).contains(&rows)
+        || counts.len() < rows * 4 || ids.len() < rows * 2056 * 4
+        || [q, gate, out].iter().any(|x| x.len() < rows * N_HEAD * HEAD_DIM * 4)
+        || pos0.saturating_add(rows) > kv.len() / (4 * N_HEAD_KV * HEAD_DIM)
+        || pos0.saturating_add(rows) > i32::MAX as usize
+        || kv.as_const_ptr() as usize % 16 != 0
+    {
+        return Err(Error::Invalid("invalid online attention extents".into()));
+    }
+    // SAFETY: extents and vector-load alignment were validated above. The
+    // kernel clamps list lengths and checks each sparse cell before loading.
+    static PINGPONG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let pingpong = *PINGPONG.get_or_init(|| {
+        std::env::var("INKWELL_Q4_ATTN_ONLINE_PP").as_deref() == Ok("1")
+    });
+    unsafe {
+        inkwell_qwen4_attn_online_fp16_rows(
+            kv.as_const_ptr().cast(), ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(),
+            dim(ctx, "position", pos0)?, dim(ctx, "rows", rows)?,
+            dim(ctx, "heads", N_HEAD)?, dim(ctx, "kv_heads", N_HEAD_KV)?,
+            ATTN_SCALE, i32::from(pingpong), stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Flat FP16 causal attention, retaining each row's split and combine order.
+///
+/// # Errors
+/// Invalid extents or a CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_fp16_rows(
+    kv: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice, q: &DeviceSlice,
+    gate: &DeviceSlice, out: &DeviceSlice, scratch: &DeviceSlice,
+    pos0: usize, rows: usize, split_cap: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_attn_fp16_rows";
+    if !(1..=8).contains(&rows)
+        || !matches!(split_cap, 4 | 8 | 32)
+        || scratch.len() < rows * N_HEAD * split_cap * (HEAD_DIM + 2) * 4
+        || counts.len() < rows * 4 || ids.len() < rows * 2056 * 4
+        || [q, gate, out].iter().any(|x| x.len() < rows * N_HEAD * HEAD_DIM * 4)
+        || pos0.saturating_add(rows) > kv.len() / (4 * N_HEAD_KV * HEAD_DIM)
+    {
+        return Err(Error::Invalid("invalid batched attention extents".into()));
+    }
+    // SAFETY: row planes and cache extents were validated above. Counts and
+    // causally bounded sparse IDs are prepared by the layer traversal.
+    unsafe {
+        inkwell_qwen4_attn_fp16_rows(
+            kv.as_const_ptr().cast(), ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(), scratch.as_f32(),
+            i32::try_from(pos0).map_err(|_| Error::Invalid("position exceeds i32".into()))?, dim(ctx, "rows", rows)?,
+            dim(ctx, "heads", N_HEAD)?, dim(ctx, "kv_heads", N_HEAD_KV)?,
+            dim(ctx, "split cap", split_cap)?, ATTN_SCALE, stream.raw(),
         );
     }
     check(ctx)
@@ -1828,6 +2096,25 @@ pub fn moe_gather(
     check(ctx)
 }
 
+/// Scatter contiguous rows to distinct pair slots.
+///
+/// # Safety
+/// Every device index must be distinct and address a full output row.
+///
+/// # Errors
+/// Invalid dimensions or CUDA launch failure.
+pub unsafe fn moe_scatter(
+    dst: &DeviceSlice, src: &DeviceSlice, pairs: &DeviceSlice, rows: usize, cols: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_moe_scatter";
+    unsafe {
+        inkwell_qwen4_moe_scatter(dst.as_f32(), src.as_f32(), pairs.as_const_ptr().cast(),
+            dim(ctx, "rows", rows)?, dim(ctx, "cols", cols)?, stream.raw());
+    }
+    check(ctx)
+}
+
 /// `out[r][c] = sum_s w[r][s] * dn[r][s][c] + shared[r][c]`: the routed
 /// experts' weighted sum with the shared expert folded in, all rows in one
 /// launch (`dn` is `rows` x `n_slots` x `ncols`, `w` `rows` x `n_slots`).
@@ -2169,6 +2456,110 @@ pub fn dp_fill(
             i(parts, "parts")?,
             i(d, "d")?,
             stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+
+/// Batched QSA scoring and top-512; pool counts must be in `512..=stride`.
+///
+/// # Safety
+/// Device pool counts must satisfy the specified bounds for every row.
+///
+/// # Errors
+/// Invalid buffer extents or CUDA launch failure.
+pub unsafe fn qsa_rows(
+    idx: &DeviceSlice, q: &DeviceSlice, pools: &DeviceSlice, scores: &DeviceSlice,
+    top: &DeviceSlice, rows: usize, stride: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_qsa_rows";
+    let nr = dim(ctx, "rows", rows)?;
+    let ns = dim(ctx, "stride", stride)?;
+    if !(1..=32).contains(&rows) || stride < 512 || idx.len() / 136 < stride
+        || pools.len() / 4 < rows || q.len() / (512 * 4) < rows
+        || scores.len() / (rows * 4) < stride || top.len() / (512 * 4) < rows
+    {
+        return Err(Error::Invalid("invalid batched QSA extents".into()));
+    }
+    unsafe {
+        inkwell_qwen4_qsa_rows(idx.as_const_ptr().cast(), q.as_f32(), pools.as_const_ptr().cast(),
+            scores.as_f32(), top.as_ptr().cast(), nr, ns, IDX_SCORE_SCALE, stream.raw());
+    }
+    check(ctx)
+}
+
+/// Normalize indexer projections and append completed pools, preserving the residual.
+///
+/// # Errors
+/// Invalid extents or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_indexer_prep(
+    idx: &DeviceSlice, qn: &DeviceSlice, kn: &DeviceSlice, q: &DeviceSlice,
+    acc: &DeviceSlice, qsa: &DeviceSlice, rows: usize, carry: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_qsa_indexer_prep";
+    if !(1..=256).contains(&rows) || carry >= 4 || idx.len() < rows * 640 * 4
+        || q.len() < rows * 512 * 4 || qsa.len() < (carry + rows) / 4 * 136
+        || [qn, kn, acc].iter().any(|x| x.len() < 128 * 4)
+    {
+        return Err(Error::Invalid("invalid indexer preparation extents".into()));
+    }
+    unsafe {
+        inkwell_qwen4_qsa_indexer_prep(
+            idx.as_f32(), qn.as_f32(), kn.as_f32(), q.as_f32(), acc.as_f32(),
+            qsa.as_ptr().cast(), dim(ctx, "rows", rows)?, dim(ctx, "carry", carry)?,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Write completed-pool prefixes and exclusive cell ends for consecutive rows.
+///
+/// # Errors
+/// Invalid extents or CUDA launch failure.
+pub fn qsa_rows_metadata(
+    pools: &DeviceSlice, ends: &DeviceSlice, end0: usize, rows: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_qsa_rows_metadata";
+    if !(1..=32).contains(&rows) || pools.len() < rows * 4 || ends.len() < rows * 4
+        || end0.saturating_add(rows - 1) > i32::MAX as usize
+    {
+        return Err(Error::Invalid("invalid QSA metadata extents".into()));
+    }
+    unsafe {
+        inkwell_qwen4_qsa_rows_metadata(
+            pools.as_ptr().cast(), ends.as_ptr().cast(), dim(ctx, "end0", end0)?,
+            dim(ctx, "rows", rows)?, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Expand sorted cell lists from the batched selector's top-512 pool IDs.
+///
+/// # Safety
+/// Each row must contain 512 unique pool IDs in `0..pools[row]`. Its
+/// exclusive end must be in `4 * pools[row]..=4 * pools[row] + 3`.
+///
+/// # Errors
+/// Invalid extents or CUDA launch failure.
+pub unsafe fn qsa_expand_rows(
+    top: &DeviceSlice, pools: &DeviceSlice, ends: &DeviceSlice, ids: &DeviceSlice,
+    counts: &DeviceSlice, rows: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_qsa_expand_rows";
+    if !(1..=32).contains(&rows) || top.len() / (512 * 4) < rows
+        || ids.len() / (2056 * 4) < rows || ids.as_ptr() as usize % 16 != 0
+        || [pools, ends, counts].iter().any(|x| x.len() / 4 < rows)
+    {
+        return Err(Error::Invalid("invalid QSA expansion extents".into()));
+    }
+    unsafe {
+        inkwell_qwen4_qsa_expand_rows(
+            top.as_const_ptr().cast(), pools.as_const_ptr().cast(), ends.as_const_ptr().cast(),
+            ids.as_ptr().cast(), counts.as_ptr().cast(), dim(ctx, "rows", rows)?, stream.raw(),
         );
     }
     check(ctx)

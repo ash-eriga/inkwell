@@ -24,18 +24,17 @@ extern "C" void inkwell_exl3_gemv_m1(const void* trel, const void* xh, void* t,
     const auto* x = static_cast<const float*>(xh);
     auto* out = static_cast<float*>(t);
     const int tkc = (tk + nky - 1) / nky;
-    // Stream-decode wins where the grid is wide enough to fill the SMs (measured:
-    // >= ~2 waves, i.e. tn >= 192, or any K >= 5 shape at tn >= 144); the ring
-    // pipeline's 4-tiles-per-block grid is faster on the narrow decode shapes.
-    // The same rule (plus the smem bound, shared with gemv_mb) decides both
-    // cores so batched verify keeps its bit-exact M=1 correspondence wherever
-    // both paths run the same core.
-    const int kk = ka * 2 + halfk;
-    if (4LL * tkc * 16 * 4 <= 48 * 1024
-        && (tn >= 192 || (kk >= 10 && tn >= 144))) {
+    const size_t q8_bytes = static_cast<size_t>(1) * tkc * sizeof(exl3::sgemv::Q8Tile);
+    if (exl3::sgemv::decode_dp4a_enabled() && q8_bytes + 8 * sizeof(float) <= 48 * 1024) {
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
-        exl3::sgemv::gemv_s<1><<<grid, 256, static_cast<size_t>(tkc) * 64, st>>>(
-            tr, x, out, tk, tn, ka, halfk);
+        exl3::sgemv::gemv_s_dp4a<1><<<grid, 256, q8_bytes, st>>>(tr, x, out, tk, tn, ka, halfk);
+        return;
+    }
+    // Match verify's core and reserve enough shared memory for all five rows.
+    if (64LL * tkc + 32 <= 48 * 1024
+        && tn >= 64) {
+        const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
+        exl3::sgemv::launch_strict<1>(tr, x, out, tk, tn, ka, halfk, grid, static_cast<size_t>(tkc) * 64, st);
         return;
     }
     const dim3 grid(static_cast<unsigned>(tn + 3) / 4, static_cast<unsigned>(nky));

@@ -18,6 +18,8 @@
 
 #include "qwen4.h"
 #include "qwen4_common.cuh"
+#include <cstdint>
+#include <cstdlib>
 
 // mixed[r][i] = inv_hc * sum_s xn[r][s][i] * sigmoid(gate[r][s][i]).
 __global__ void q4_hc_pre_kernel(const float* __restrict__ xn, const float* __restrict__ gate,
@@ -149,6 +151,84 @@ __global__ void q4_grouped_norm_kernel(const float* __restrict__ x, const float*
     }
 }
 
+// One CTA owns a contiguous part of one token row.
+template <bool POST>
+__global__ void q4_hc_wide_kernel(const float4* __restrict__ x,
+    const float* __restrict__ gate, float4* __restrict__ y, int stride, float inv_hc) {
+    __shared__ float weights[4];
+    const int r = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (POST) {
+        if (threadIdx.x < 4) {
+            weights[threadIdx.x] = 2.0f * q4_sigmoid(gate[(long long)r * 4 + threadIdx.x] * inv_hc);
+        }
+        __syncthreads();
+        if (i >= stride) return;
+        const float4 b = x[(long long)r * stride + i];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            float4& dst = y[((long long)r * 4 + s) * stride + i];
+            const float w = weights[s];
+            const float4 v = dst;
+            dst = make_float4(__fadd_rn(v.x, __fmul_rn(b.x, w)),
+                              __fadd_rn(v.y, __fmul_rn(b.y, w)),
+                              __fadd_rn(v.z, __fmul_rn(b.z, w)),
+                              __fadd_rn(v.w, __fmul_rn(b.w, w)));
+        }
+    } else {
+        if (i >= stride) return;
+        const float4* g = reinterpret_cast<const float4*>(gate);
+        float4 acc = make_float4(0, 0, 0, 0);
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const long long at = ((long long)r * 4 + s) * stride + i;
+            const float4 v = x[at], a = g[at];
+            acc.x += v.x * q4_sigmoid(a.x);
+            acc.y += v.y * q4_sigmoid(a.y);
+            acc.z += v.z * q4_sigmoid(a.z);
+            acc.w += v.w * q4_sigmoid(a.w);
+        }
+        y[(long long)r * stride + i] =
+            make_float4(acc.x * inv_hc, acc.y * inv_hc, acc.z * inv_hc, acc.w * inv_hc);
+    }
+}
+
+__global__ void q4_grouped_norm_f32_kernel(const float4* x, const float4* w,
+    float4* y, int streams, int n, float eps) {
+    __shared__ float partial[4], inv;
+    const int r = blockIdx.x;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const float4* xr = x + (long long)r * n;
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float4 v = xr[i];
+        acc = fmaf(v.x, v.x, acc);
+        acc = fmaf(v.y, v.y, acc);
+        acc = fmaf(v.z, v.z, acc);
+        acc = fmaf(v.w, v.w, acc);
+    }
+    for (int bit = 16; bit > 0; bit >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, bit);
+    if (lane == 0) partial[warp] = acc;
+    __syncthreads();
+    if (warp == 0) {
+        acc = lane < 4 ? partial[lane] : 0.0f;
+        for (int bit = 16; bit > 0; bit >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, bit);
+        if (lane == 0) inv = 1.0f / sqrtf(acc / (float)(4 * n) + eps);
+    }
+    __syncthreads();
+    const float4* wr = w + (long long)(r % streams) * n;
+    float4* yr = y + (long long)r * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float4 v = xr[i], g = wr[i];
+        yr[i] = make_float4((v.x * inv) * g.x, (v.y * inv) * g.y,
+                            (v.z * inv) * g.z, (v.w * inv) * g.w);
+    }
+}
+
+static bool q4_aligned16(const void* ptr) {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & 15) == 0;
+}
+
 static int q4_blocks(int n, int threads) { return (n + threads - 1) / threads; }
 
 extern "C" {
@@ -159,6 +239,12 @@ void inkwell_qwen4_hc_pre(const float* xn, const float* gate, float* mixed, int 
         return;
     }
     const int total = rows * n;
+    if (rows > 4 && rows <= 65535 && hc == 4 && n % 4 == 0 &&
+        q4_aligned16(xn) && q4_aligned16(gate) && q4_aligned16(mixed)) {
+        q4_hc_wide_kernel<false><<<dim3(q4_blocks(n / 4, 128), rows), 128, 0, (cudaStream_t)stream>>>(
+            reinterpret_cast<const float4*>(xn), gate, reinterpret_cast<float4*>(mixed), n / 4, inv_hc);
+        return;
+    }
     q4_hc_pre_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(xn, gate, mixed, rows,
                                                                           n, hc, inv_hc);
 }
@@ -178,6 +264,12 @@ void inkwell_qwen4_hc_post(float* res, const float* block, const float* inject, 
         return;
     }
     const int total = rows * n;
+    if (rows > 4 && rows <= 65535 && hc == 4 && n % 4 == 0 &&
+        q4_aligned16(res) && q4_aligned16(block)) {
+        q4_hc_wide_kernel<true><<<dim3(q4_blocks(n / 4, 128), rows), 128, 0, (cudaStream_t)stream>>>(
+            reinterpret_cast<const float4*>(block), inject, reinterpret_cast<float4*>(res), n / 4, inv_hc);
+        return;
+    }
     q4_hc_post_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(res, block, inject,
                                                                            rows, n, hc, inv_hc);
 }
@@ -199,6 +291,15 @@ void inkwell_qwen4_grouped_norm(const float* x, const float* w, float* y, int ro
         return;
     }
     const size_t smem = (size_t)n * sizeof(float);
+    const char* fp32 = par != 0 && streams == 4 && rows > 16 && n % 4 == 0
+        ? std::getenv("INKWELL_Q4_HC_NORM_F32") : nullptr;
+    if (fp32 && fp32[0] == '1' && fp32[1] == '\0' &&
+        q4_aligned16(x) && q4_aligned16(w) && q4_aligned16(y)) {
+        q4_grouped_norm_f32_kernel<<<rows, 128, 0, (cudaStream_t)stream>>>(
+            reinterpret_cast<const float4*>(x), reinterpret_cast<const float4*>(w),
+            reinterpret_cast<float4*>(y), streams, n / 4, eps);
+        return;
+    }
     if (par != 0) {
         q4_grouped_norm_kernel<true><<<rows, 128, smem, (cudaStream_t)stream>>>(x, w, y, streams, n,
                                                                               eps);

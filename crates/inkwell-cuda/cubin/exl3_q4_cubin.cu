@@ -84,6 +84,7 @@ template __global__ void exl3::sgemv::gemv_s<1>(const uint32_t* __restrict__, co
 template __global__ void exl3::sgemv::gemv_s<2>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::sgemv::gemv_s<3>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::sgemv::gemv_s<4>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
+template __global__ void exl3::sgemv::gemv_s<5>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::gemv_batch<1, true>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::gemv_batch<1, false>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::gemv_batch<2, true>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
@@ -91,7 +92,9 @@ template __global__ void exl3::gemv_batch<2, false>(const uint32_t* __restrict__
 template __global__ void exl3::gemv_batch<3, true>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::gemv_batch<3, false>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::gemv_batch<4, true>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
+template __global__ void exl3::gemv_batch<5, true>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::gemv_batch<4, false>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
+template __global__ void exl3::gemv_batch<5, false>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 namespace {
 #define Q4C_GU_INST(NP) \
     template __global__ void q4_moe_gate_up_kernel<NP>( \
@@ -118,6 +121,40 @@ Q4C_DN_INST(4)
 #undef Q4C_DN_INST
 }  // namespace (reopens the header's unnamed namespace for instantiation)
 
+template __global__ void exl3::sgemv::gemv_s_rate<1, 2, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<1, 3, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<1, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<1, 6, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<2, 2, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<2, 3, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<2, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<2, 6, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<3, 2, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<3, 3, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<3, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<3, 6, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<4, 2, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<4, 3, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<4, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<4, 6, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<5, 2, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<5, 3, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<5, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<5, 6, 0>(const uint32_t*, const float*, float*, int, int);
+
+template __global__ void exl3::q4_moe_gate_up_rate<1, 2>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<1, 3>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<1, 4>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<2, 2>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<2, 3>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<2, 4>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<3, 2>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<3, 3>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<3, 4>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<4, 2>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<4, 3>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<4, 4>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+
 // ---- module runtime ----
 
 extern "C" {
@@ -132,11 +169,13 @@ struct Q4cState {
     CUfunction gemv_m1_s = nullptr;
     CUfunction gemv_m1_bp = nullptr;
     CUfunction gemv_m1_bu = nullptr;
-    CUfunction gemv_mb_s[3] = {};    // NC 2,3,4
-    CUfunction gemv_mb_bp[3] = {};
-    CUfunction gemv_mb_bu[3] = {};
+    CUfunction gemv_mb_s[4] = {};    // NC 2,3,4
+    CUfunction gemv_mb_bp[4] = {};
+    CUfunction gemv_mb_bu[4] = {};
     CUfunction moe_gu[4] = {};       // NP 1..4
     CUfunction moe_dn[4] = {};
+    CUfunction gemv_rate[5][4] = {};
+    CUfunction moe_gu_rate[4][3] = {};
     CUfunction f16 = nullptr;
     CUfunction had_in_pf = nullptr;
     CUfunction had_out_pf = nullptr;
@@ -188,27 +227,49 @@ extern "C" int inkwell_q4c_init() {
         "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
         "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
         "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx"};
-    static const char* mb_s_names[3] = {
+    static const char* mb_s_names[4] = {
         "_ZN4exl35sgemv6gemv_sILi2EEEvPKjPKfPfiiii",
         "_ZN4exl35sgemv6gemv_sILi3EEEvPKjPKfPfiiii",
-        "_ZN4exl35sgemv6gemv_sILi4EEEvPKjPKfPfiiii"};
-    static const char* mb_bp_names[3] = {
+        "_ZN4exl35sgemv6gemv_sILi4EEEvPKjPKfPfiiii",
+        "_ZN4exl35sgemv6gemv_sILi5EEEvPKjPKfPfiiii"};
+    static const char* mb_bp_names[4] = {
         "_ZN4exl310gemv_batchILi2ELb1EEEvPKjPKfPfiiii",
         "_ZN4exl310gemv_batchILi3ELb1EEEvPKjPKfPfiiii",
-        "_ZN4exl310gemv_batchILi4ELb1EEEvPKjPKfPfiiii"};
-    static const char* mb_bu_names[3] = {
+        "_ZN4exl310gemv_batchILi4ELb1EEEvPKjPKfPfiiii",
+        "_ZN4exl310gemv_batchILi5ELb1EEEvPKjPKfPfiiii"};
+    static const char* mb_bu_names[4] = {
         "_ZN4exl310gemv_batchILi2ELb0EEEvPKjPKfPfiiii",
         "_ZN4exl310gemv_batchILi3ELb0EEEvPKjPKfPfiiii",
-        "_ZN4exl310gemv_batchILi4ELb0EEEvPKjPKfPfiiii"};
+        "_ZN4exl310gemv_batchILi4ELb0EEEvPKjPKfPfiiii",
+        "_ZN4exl310gemv_batchILi5ELb0EEEvPKjPKfPfiiii"};
     for (int i = 0; i < 4; ++i) {
         ok &= (g_q4c.moe_gu[i] = find(g_q4c.mod, gu_names[i])) != nullptr;
         ok &= (g_q4c.moe_dn[i] = find(g_q4c.mod, dn_names[i])) != nullptr;
     }
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i < 4; ++i) {
         ok &= (g_q4c.gemv_mb_s[i] = find(g_q4c.mod, mb_s_names[i])) != nullptr;
         ok &= (g_q4c.gemv_mb_bp[i] = find(g_q4c.mod, mb_bp_names[i])) != nullptr;
         ok &= (g_q4c.gemv_mb_bu[i] = find(g_q4c.mod, mb_bu_names[i])) != nullptr;
     }
+    static const char* dense_rate_names[5][4] = {
+        {"_ZN4exl35sgemv11gemv_s_rateILi1ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi6ELi0EEEvPKjPKfPfii"},
+        {"_ZN4exl35sgemv11gemv_s_rateILi2ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi6ELi0EEEvPKjPKfPfii"},
+        {"_ZN4exl35sgemv11gemv_s_rateILi3ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi6ELi0EEEvPKjPKfPfii"},
+        {"_ZN4exl35sgemv11gemv_s_rateILi4ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi6ELi0EEEvPKjPKfPfii"},
+        {"_ZN4exl35sgemv11gemv_s_rateILi5ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi6ELi0EEEvPKjPKfPfii"},
+    };
+    static const char* gate_rate_names[4][3] = {
+        {"_ZN4exl319q4_moe_gate_up_rateILi1ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi1ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi1ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
+        {"_ZN4exl319q4_moe_gate_up_rateILi2ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi2ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi2ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
+        {"_ZN4exl319q4_moe_gate_up_rateILi3ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi3ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi3ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
+        {"_ZN4exl319q4_moe_gate_up_rateILi4ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi4ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi4ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
+    };
+    for (int row = 0; row < 5; ++row)
+        for (int rate = 0; rate < 4; ++rate)
+            ok &= (g_q4c.gemv_rate[row][rate] = find(g_q4c.mod, dense_rate_names[row][rate])) != nullptr;
+    for (int row = 0; row < 4; ++row)
+        for (int rate = 0; rate < 3; ++rate)
+            ok &= (g_q4c.moe_gu_rate[row][rate] = find(g_q4c.mod, gate_rate_names[row][rate])) != nullptr;
     if (!ok) {
         fprintf(stderr, "q4c: disabled: cuModuleGetFunction failed\n");
         cuModuleUnload(g_q4c.mod);
@@ -216,7 +277,9 @@ extern "C" int inkwell_q4c_init() {
         return 0;
     }
     g_q4c.state = 1;
-    fprintf(stderr, "q4c: enabled cubin=%zu bytes\n", bytes);
+    if (std::getenv("INKWELL_Q4_MEMDBG") != nullptr) {
+        fprintf(stderr, "q4c: enabled cubin=%zu bytes\n", bytes);
+    }
     return 1;
 }
 
@@ -227,14 +290,16 @@ extern "C" int inkwell_q4c_gemv_m1(const void* trel, const void* xh, void* t,
                                    int tk, int tn, int ka, int halfk, int nky,
                                    void* stream) {
     if (!Q4C_READY) return 0;
+    if (exl3::sgemv::decode_dp4a_enabled()) return 0;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int tkc = (tk + nky - 1) / nky;
-    const int kk = ka * 2 + halfk;
-    if (4LL * tkc * 16 * 4 <= 48 * 1024
-        && (tn >= 192 || (kk >= 10 && tn >= 144))) {
+    if (64LL * tkc + 32 <= 48 * 1024
+        && tn >= 64) {
         void* kp[7] = {&trel, &xh, &t, &tk, &tn, &ka, &halfk};
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
-        return cuLaunchKernel(g_q4c.gemv_m1_s, grid.x, grid.y, 1, 256, 1, 1,
+        const int rate = exl3::sgemv::dense_rate_index(ka, halfk);
+        const CUfunction f = rate < 0 ? g_q4c.gemv_m1_s : g_q4c.gemv_rate[0][rate];
+        return cuLaunchKernel(f, grid.x, grid.y, 1, 256, 1, 1,
                               static_cast<size_t>(tkc) * 64, (CUstream)st, kp, nullptr)
                    == CUDA_SUCCESS ? 1 : 0;
     }
@@ -249,14 +314,17 @@ extern "C" int inkwell_q4c_gemv_m1(const void* trel, const void* xh, void* t,
 extern "C" int inkwell_q4c_gemv_mb(const void* trel, const void* xh, void* t, int nm,
                                    int tk, int tn, int ka, int halfk, int nky,
                                    void* stream) {
-    if (!Q4C_READY || nm < 2 || nm > 4) return 0;
+    if (!Q4C_READY || nm < 2 || nm > 5) return 0;
+    if (exl3::sgemv::decode_dp4a_enabled()) return 0;
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int i = nm - 2;
     const int tkc = (tk + nky - 1) / nky;
-    if (4LL * tkc * 16 * 4 <= 48 * 1024 && tn >= 64) {
+    if (nm * (64LL * tkc + 32) <= 48 * 1024 && tn >= 64) {
         void* kp[7] = {&trel, &xh, &t, &tk, &tn, &ka, &halfk};
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
-        return cuLaunchKernel(g_q4c.gemv_mb_s[i], grid.x, grid.y, 1, 256, 1, 1,
+        const int rate = exl3::sgemv::dense_rate_index(ka, halfk);
+        const CUfunction f = rate < 0 ? g_q4c.gemv_mb_s[i] : g_q4c.gemv_rate[nm - 1][rate];
+        return cuLaunchKernel(f, grid.x, grid.y, 1, 256, 1, 1,
                               static_cast<size_t>(nm) * tkc * 64, (CUstream)st, kp, nullptr)
                    == CUDA_SUCCESS ? 1 : 0;
     }
@@ -277,11 +345,13 @@ extern "C" int inkwell_q4c_moe_gu(const void* bank, long long slot_bytes,
                                   long long ogv, long long out, long long ous,
                                   long long ouv, void* stream) {
     if (!Q4C_READY || np < 1 || np > 4) return 0;
-    const dim3 grid(static_cast<unsigned>(n_items), 2);
+    const dim3 grid(static_cast<unsigned>(n_items), 2, static_cast<unsigned>(n >> 7));
     void* kp[21] = {&bank, &slot_bytes, &item_slot, &item_pairs, &item_np, &seg,
                     &x, &gu, &xh, &rows, &n_use, &k, &n, &ka, &halfk,
                     &ogt, &ogs, &ogv, &out, &ous, &ouv};
-    return cuLaunchKernel(g_q4c.moe_gu[np - 1], grid.x, grid.y, 1, 256, 1, 1,
+    const int rate = exl3::gate_rate_index(ka, halfk);
+    const CUfunction f = rate < 0 ? g_q4c.moe_gu[np - 1] : g_q4c.moe_gu_rate[np - 1][rate];
+    return cuLaunchKernel(f, grid.x, grid.y, grid.z, 256, 1, 1,
                           static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)
                == CUDA_SUCCESS ? 1 : 0;
 }
@@ -308,6 +378,9 @@ extern "C" int inkwell_q4c_moe_dn(const void* bank, long long slot_bytes,
 extern "C" int inkwell_q4c_gemv_f16_b(const void* w, const float* x, float* y,
                                       int m, int n, int k, void* stream) {
     if (!Q4C_READY) return 0;
+    if (m >= 1 && m <= 5 && k > 0 && (k & 7) == 0
+        && (reinterpret_cast<uintptr_t>(w) & 15) == 0
+        && (reinterpret_cast<uintptr_t>(x) & 15) == 0) return 0;
     const dim3 grid(static_cast<unsigned>((n + 7) / 8), static_cast<unsigned>((m + 3) / 4));
     void* kp[6] = {&w, &x, &y, &m, &n, &k};
     return cuLaunchKernel(g_q4c.f16, grid.x, grid.y, 1, 256, 1, 1, 0, (CUstream)stream, kp, nullptr)
@@ -318,7 +391,7 @@ extern "C" int inkwell_q4c_gemv_f16_b(const void* w, const float* x, float* y,
 extern "C" int inkwell_q4c_had_in_pf(const void* x, const void* suh, void* xh,
                                      int m, int k, void* stream) {
     if (!Q4C_READY) return 0;
-    const dim3 grid(static_cast<unsigned>(k / 128), static_cast<unsigned>(m));
+    const dim3 grid(static_cast<unsigned>((k / 128 + 3) / 4), static_cast<unsigned>(m));
     void* kp[5] = {&x, &suh, &xh, &m, &k};
     return cuLaunchKernel(g_q4c.had_in_pf, grid.x, grid.y, 1, 128, 1, 1, 0, (CUstream)stream, kp, nullptr)
                == CUDA_SUCCESS ? 1 : 0;

@@ -18,7 +18,7 @@
 )]
 
 use super::f16_to_f64;
-use crate::qwen4::{NormGate, RouterGate};
+use inkwell_cuda::qwen4::{NormGate, RouterGate};
 
 fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())

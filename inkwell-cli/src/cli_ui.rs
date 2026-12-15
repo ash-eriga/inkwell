@@ -218,6 +218,31 @@ fn handle_command(
 /// # Errors
 ///
 /// A template, encode or generation failure, or an unrecoverable stdin error.
+static CHAT_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn cancel_chat(_: libc::c_int) {
+    CHAT_CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+struct SigintGuard(libc::sighandler_t);
+
+impl SigintGuard {
+    fn install() -> Self {
+        // SAFETY: the handler only stores to a static atomic.
+        Self(unsafe { libc::signal(libc::SIGINT, cancel_chat as *const () as libc::sighandler_t) })
+    }
+}
+
+impl Drop for SigintGuard {
+    fn drop(&mut self) {
+        if self.0 != libc::SIG_ERR {
+            // SAFETY: this is the previous disposition returned by signal.
+            unsafe { libc::signal(libc::SIGINT, self.0); }
+        }
+    }
+}
+
+#[expect(clippy::too_many_lines, reason = "owns the interactive generation session")]
 pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), EngineError> {
     let kind = backend.model_kind();
     let mut history: Vec<ChatMessage> = Vec::new();
@@ -232,6 +257,16 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
     let mut show_stats = opts.show_stats;
     let stdin = io::stdin();
     let interactive = stdin.is_terminal();
+    if crate::theme::interactive() {
+        let cfg = crate::config::UserConfig::load().unwrap_or_default();
+        let family = match kind {
+            inkwell_core::ModelKind::Qwen4_35BA3B => "Qwen4-35B-A3B",
+            inkwell_core::ModelKind::Inkling2Mini => "Inkling-2-Mini",
+        };
+        let header = crate::theme::Theme::detect().accent(&format!("Inkwell v{} · {family}", env!("CARGO_PKG_VERSION")));
+        println!("{header}\n{} · {} MiB VRAM reserve · {} tokens\n/help for commands",
+            cfg.machine_profile.label(), cfg.resources.vram_reserve_mib, opts.ctx);
+    }
     let mut line = String::new();
 
     loop {
@@ -240,6 +275,16 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
             let _ = io::stdout().flush();
         }
         line.clear();
+        #[cfg(unix)]
+        let raw = crate::theme::interactive();
+        #[cfg(not(unix))]
+        let raw = false;
+        #[cfg(unix)]
+        if raw {
+            let Some(text) = crate::theme::chat_line().map_err(|e| EngineError::Decode(e.to_string()))? else { break; };
+            line = text;
+        }
+        if !raw {
         match stdin.lock().read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {}
@@ -249,9 +294,24 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
             }
             Err(e) => return Err(EngineError::Decode(format!("stdin: {e}"))),
         }
+        }
         let text = line.trim();
         if text.is_empty() {
             continue;
+        }
+        match text {
+            "/help" => {
+                println!("/model · /profile · /setup · /stats · /clear · /quit");
+                continue;
+            }
+            "/quit" => break,
+            "/setup" | "/profile" | "/model" => {
+                if let Err(e) = setup_command(text) {
+                    eprintln!("inkwell: {e}");
+                }
+                continue;
+            }
+            _ => {}
         }
         if handle_command(text, &mut history, &mut cache, &mut show_stats) {
             break;
@@ -285,9 +345,10 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
             continue;
         }
 
-        let cancel = std::sync::atomic::AtomicBool::new(false);
+        CHAT_CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _sigint = SigintGuard::install();
         let mut printer = StreamPrinter::new(show_stats);
-        match backend.generate(&ids, &opts.params, &cancel, &mut |chunk| printer.on_chunk(chunk)) {
+        match backend.generate(&ids, &opts.params, &CHAT_CANCEL, &mut |chunk| printer.on_chunk(chunk)) {
             Ok(stats) => {
                 printer.finish();
                 if show_stats {
@@ -303,6 +364,26 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
             }
         }
     }
+    Ok(())
+}
+
+fn setup_command(command: &str) -> io::Result<()> {
+    if !crate::theme::interactive() { return Ok(()); }
+    let mut cfg = crate::config::UserConfig::load()?;
+    let changed = match command {
+        "/setup" => crate::onboarding::run(cfg)?.is_some(),
+        "/profile" => {
+            let hw = crate::hardware::Hardware::probe();
+            if !crate::onboarding::choose_profile("Machine profile", &mut cfg, &hw)? { return Ok(()); }
+            cfg.save()?;
+            true
+        }
+        "/model" => {
+            crate::onboarding::launch_hub(&mut cfg)?.is_some()
+        }
+        _ => false,
+    };
+    if changed { println!("Saved. Restart chat to apply the change."); }
     Ok(())
 }
 

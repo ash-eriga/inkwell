@@ -1,3 +1,4 @@
+#include <cstdlib>
 // Foundational shared kernels (DESIGN §5, group 4).
 //
 // f32 math throughout; no fast-math flags are in force (-ffp-contract=fast
@@ -110,7 +111,7 @@ __global__ void rope_partial_f32_kernel(float* __restrict__ x, int dim,
 // sample's threadFenceReduction) merges the g partials and writes the output.
 // Same-stream ordering makes the scratch safe to reuse on the next launch.
 constexpr int ARGMAX_MAX_BLOCKS = 1024;
-constexpr int ARGMAX_MAX_ROWS = 4;
+constexpr int ARGMAX_MAX_ROWS = 5;
 
 __device__ float ink_argmax_part_val[ARGMAX_MAX_BLOCKS * ARGMAX_MAX_ROWS];
 __device__ unsigned int ink_argmax_part_idx[ARGMAX_MAX_BLOCKS * ARGMAX_MAX_ROWS];
@@ -240,24 +241,26 @@ __global__ void embed_gather_kernel(const unsigned short* __restrict__ table,
 // is independent of m (rows beyond 4 run in the next blockIdx.y group).
 // n == 1 leaves 7 of 8 warps idle instead of faulting, and non-multiple
 // tails fall out of the lane-strided loop and the guard.
+template <int ROWS = 4, int COLS = 8>
 __global__ void gemv_f16_kernel(const unsigned short* __restrict__ w,
                                 const float* __restrict__ x,
                                 float* __restrict__ y, int m, int n, int k) {
-    const int col = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const int rbase = blockIdx.y * 4;
+    const int warp = threadIdx.x >> 5;
+    const int col = blockIdx.x * COLS + warp % COLS;
+    const int rbase = (blockIdx.y * (8 / COLS) + warp / COLS) * ROWS;
     const int lane = threadIdx.x & 31;
     if (col >= n) {
         return;
     }
     const __half2* wr = reinterpret_cast<const __half2*>(w + (size_t)col * k);
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc[ROWS] = {};
     if (k & 1) {
         // odd k: half2/float2 loads would misalign; scalar lane-strided dot
         for (int c = lane; c < k; c += 32) {
             const float wv =
                 __half2float(__ushort_as_half(__ldg(&w[(size_t)col * k + c])));
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < ROWS; ++r) {
                 if (rbase + r >= m) break;
                 acc[r] = fmaf(wv, x[(size_t)(rbase + r) * k + c], acc[r]);
             }
@@ -267,7 +270,7 @@ __global__ void gemv_f16_kernel(const unsigned short* __restrict__ w,
         for (int c = lane; c < k2; c += 32) {
             const float2 wv = __half22float2(__ldg(&wr[c]));
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < ROWS; ++r) {
                 if (rbase + r >= m) break;
                 const float2 xv =
                     *reinterpret_cast<const float2*>(&x[(size_t)(rbase + r) * k + 2 * c]);
@@ -277,7 +280,7 @@ __global__ void gemv_f16_kernel(const unsigned short* __restrict__ w,
         }
     }
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < ROWS; ++r) {
         if (rbase + r >= m) break;
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
@@ -286,6 +289,292 @@ __global__ void gemv_f16_kernel(const unsigned short* __restrict__ w,
         if (lane == 0) {
             y[(size_t)(rbase + r) * n + col] = acc[r];
         }
+    }
+}
+
+template <int ROWS>
+__global__ void gemv_f16_vec_kernel(const unsigned short* __restrict__ w,
+                                   const float* __restrict__ x,
+                                   float* __restrict__ y, int n, int k) {
+    const int col = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (col >= n) return;
+    const auto* weights = reinterpret_cast<const uint4*>(w + static_cast<size_t>(col) * k);
+    float acc[ROWS] = {};
+    const auto dot = [&](int c) {
+        const uint4 pack = __ldg(weights + c / 8);
+        const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+        float2 wv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            wv[j] = __half22float2(__halves2half2(__ushort_as_half(words[j] & 65535u),
+                                                  __ushort_as_half(words[j] >> 16)));
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const auto* at = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k + c);
+            const float4 a = __ldg(at), b = __ldg(at + 1);
+            acc[r] = fmaf(wv[0].x, a.x, acc[r]);
+            acc[r] = fmaf(wv[0].y, a.y, acc[r]);
+            acc[r] = fmaf(wv[1].x, a.z, acc[r]);
+            acc[r] = fmaf(wv[1].y, a.w, acc[r]);
+            acc[r] = fmaf(wv[2].x, b.x, acc[r]);
+            acc[r] = fmaf(wv[2].y, b.y, acc[r]);
+            acc[r] = fmaf(wv[3].x, b.z, acc[r]);
+            acc[r] = fmaf(wv[3].y, b.w, acc[r]);
+        }
+    };
+    const int full = k & ~255;
+    if (k == 256) {
+        dot(lane * 8);
+    } else {
+        for (int base = 0; base < full; base += 256) dot(base + lane * 8);
+        if (full + lane * 8 < k) dot(full + lane * 8);
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], off);
+        if (lane == 0) y[static_cast<size_t>(r) * n + col] = acc[r];
+    }
+}
+
+__device__ __forceinline__ float4 f16_dp4a_load(const float* p) {
+    return *reinterpret_cast<const float4*>(p);
+}
+
+__device__ __forceinline__ float4 f16_dp4a_load(const unsigned short* p) {
+    const auto* h = reinterpret_cast<const __half2*>(p);
+    const float2 a = __half22float2(__ldg(h)), b = __half22float2(__ldg(h + 1));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+template <class T>
+__global__ void quant_to_q8_panel_kernel(const T* src, uint32_t* q, float* d, int rows, int k) {
+    const int panel = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int b = panel / rows, r = panel % rows;
+    if (b >= k / 32) return;
+    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (lane < 8) v = f16_dp4a_load(src + (size_t)r * k + b * 32 + lane * 4);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    for (int off = 4; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    if (lane < 8) {
+        const float scale = amax / 127.f;
+        const float inv = scale > 0.f ? 1.f / scale : 0.f;
+        const float values[4] = {v.x, v.y, v.z, v.w};
+        uint32_t packed = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int byte = __float2int_rn(fminf(127.f, fmaxf(-127.f, values[i] * inv)));
+            packed |= (static_cast<uint32_t>(byte) & 255u) << (8 * i);
+        }
+        q[(size_t)panel * 8 + lane] = packed;
+        if (lane == 0) d[panel] = scale;
+    }
+}
+
+template <int BM, int NTHR>
+__launch_bounds__(NTHR, 2) __global__ void gemm_q8_dp4a_f16_kernel(
+    const uint4* __restrict__ w, const uint4* __restrict__ x,
+    const float* __restrict__ dx, const float* __restrict__ dw, float* __restrict__ out, int n, int k, int m) {
+#if __CUDA_ARCH__ >= 610
+    constexpr int BN = 64, RM = 4, RN = 8;
+    constexpr int SW = BN + 4, SX = BM + 4;
+    __shared__ __align__(16) uint32_t sw[2][8][SW];
+    __shared__ __align__(16) uint32_t sx[2][8][SX];
+    __shared__ float sdx[2][BM], sdw[2][BN];
+
+    const int tid = threadIdx.x;
+    const int ty = tid >> 3;
+    const int tx = tid & 7;
+    const int c0 = blockIdx.x * BN;
+    const int r0 = blockIdx.y * BM;
+    const int nblk = k >> 5;
+
+    float acc[RM][RN];
+    int iacc[RM][RN];
+#pragma unroll
+    for (int i = 0; i < RM; ++i) {
+#pragma unroll
+        for (int j = 0; j < RN; ++j) {
+            acc[i][j] = 0.0f;
+            iacc[i][j] = 0;
+        }
+    }
+
+    // Staging registers: one `uint4` per thread per row half (the split quants plane is
+    // contiguous, so a 32-value block is two LDG.E.128). `PW` counts `uint4`s; the smem
+    // store scatters each one's four words to the same slots the old scalar-`u32` staging
+    // filled, so the compute-side panels (and their conflict-free LDS.128 reads) are
+    // unchanged.
+    constexpr int PW = (BN * 2 + NTHR - 1) / NTHR;
+    constexpr int PX = 2 * BM / NTHR;
+    uint4 pw[PW];
+    uint4 px[PX];
+    auto stage = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < PW; ++i) {
+            const int t = tid + i * NTHR;
+            if (t < BN * 2) {
+                const int gc = c0 + (t >> 1);
+                const int src = gc < n ? gc : c0;
+                pw[i] = w[(static_cast<size_t>(b) * n + src) * 2 + (t & 1)];
+            }
+        }
+        // One uint4 per thread: thread tid stages half (tid&1) of row (tid>>1).
+#pragma unroll
+        for (int i = 0; i < PX; ++i) {
+            const int t = tid + i * NTHR;
+            const int gr = r0 + (t >> 1);
+            const int src = gr < m ? gr : r0;
+            px[i] = x[
+                (static_cast<size_t>(b) * m + src) * 2 + (t & 1)];
+        }
+    };
+    auto store = [&](int b) {
+        const int slot = b & 1;
+#pragma unroll
+        for (int i = 0; i < PW; ++i) {
+            const int t = tid + i * NTHR;
+            if (t < BN * 2) {
+                const int col = t >> 1;
+                const uint32_t v[4] = {pw[i].x, pw[i].y, pw[i].z, pw[i].w};
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int wcol = (col & 7) + (col >> 3) * 4 + ((col & 4) ? 28 : 0);
+                    sw[slot][(t & 1) * 4 + q][wcol] = v[q];
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < PX; ++i) {
+            const int t = tid + i * NTHR;
+            const uint32_t v[4] = {px[i].x, px[i].y, px[i].z, px[i].w};
+#pragma unroll
+            for (int q = 0; q < 4; ++q) sx[slot][4 * (t & 1) + q][t >> 1] = v[q];
+        }
+        if (tid < BN) {
+            const int gc = c0 + tid;
+            sdw[slot][tid] = gc < n ? __ldg(dw + (size_t)b * n + gc) : 0.f;
+        }
+        if (tid < BM) {
+            const int gr = r0 + tid;
+            sdx[slot][tid] = gr < m ? __ldg(dx + (size_t)b * m + gr) : 0.f;
+        }
+    };
+
+    stage(0);
+    store(0);
+    __syncthreads();
+
+    for (int b = 0; b < nblk; ++b) {
+        const int cur = b & 1;
+        const bool more = b + 1 < nblk;
+        if (more) stage(b + 1);
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int4 xv4 = *(const int4*)&sx[cur][q][ty * RM];
+            const int xv[RM] = {xv4.x, xv4.y, xv4.z, xv4.w};
+            const int4 wa4 = *(const int4*)&sw[cur][q][tx * 4];
+            const int4 wb4 = *(const int4*)&sw[cur][q][32 + tx * 4];
+            const uint32_t wv[RN] = {(uint32_t)wa4.x, (uint32_t)wa4.y, (uint32_t)wa4.z,
+                                     (uint32_t)wa4.w, (uint32_t)wb4.x, (uint32_t)wb4.y,
+                                     (uint32_t)wb4.z, (uint32_t)wb4.w};
+#pragma unroll
+            for (int i = 0; i < RM; ++i) {
+#pragma unroll
+                for (int j = 0; j < RN; ++j) {
+                    iacc[i][j] = __dp4a(static_cast<int>(wv[j]), xv[i], iacc[i][j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < RM; ++i) {
+            const float dxv = sdx[cur][ty * RM + i];
+#pragma unroll
+            for (int j = 0; j < RN; ++j) {
+                acc[i][j] = fmaf(static_cast<float>(iacc[i][j]), dxv * sdw[cur][tx * RN + j], acc[i][j]);
+                iacc[i][j] = 0;
+            }
+        }
+        if (more) store(b + 1);
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        const int gr = r0 + ty * RM + i;
+        if (gr >= m) continue;
+#pragma unroll
+        for (int j = 0; j < RN; ++j) {
+            const int gc = c0 + tx * RN + j;
+            if (gc < n) out[(size_t)gr * n + gc] = acc[i][j];
+        }
+    }
+#endif
+}
+
+// Linear FP32 accumulation is deterministic but not bit-equivalent to GEMV.
+template<int BN, bool K32, int BM = 64>
+__global__ void gemm_f16_register_tile(const unsigned short* __restrict__ w,
+                                       const float* __restrict__ x,
+                                       float* __restrict__ y, int m, int n, int k) {
+    constexpr int BK = 32, NT = BM * BN / 16;
+    __shared__ float xs[BM][BK + 4];
+    __shared__ float ws[BN][BK + 4];
+    const int r0 = blockIdx.y * BM, c0 = blockIdx.x * BN;
+    const int tr = (threadIdx.x / (BN / 4)) * 4;
+    const int tc = (threadIdx.x % (BN / 4)) * 4;
+    float acc[4][4] = {};
+    for (int base = 0; base < (K32 ? 32 : k); base += BK) {
+        for (int i = threadIdx.x; i < BM * BK / 4; i += NT) {
+            const int r = i / 8, q = (i % 8) * 4;
+            const float* src = x + static_cast<size_t>(r0 + r) * k;
+            if (r0 + r < m && k % 4 == 0 && base + q + 3 < k) {
+                const float4 v = *reinterpret_cast<const float4*>(src + base + q);
+                xs[r][q] = v.x; xs[r][q+1] = v.y;
+                xs[r][q+2] = v.z; xs[r][q+3] = v.w;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    xs[r][q+j] = r0+r < m && base+q+j < k ? src[base+q+j] : 0.0f;
+            }
+        }
+        for (int i = threadIdx.x; i < BN * BK / 2; i += NT) {
+            const int c = i / 16, q = (i % 16) * 2;
+            const unsigned short* src = w + static_cast<size_t>(c0 + c) * k;
+            if (c0 + c < n && k % 2 == 0 && base + q + 1 < k) {
+                const float2 v = __half22float2(__ldg(reinterpret_cast<const __half2*>(src + base + q)));
+                ws[c][q] = v.x; ws[c][q+1] = v.y;
+            } else {
+#pragma unroll
+                for (int j = 0; j < 2; ++j)
+                    ws[c][q+j] = c0+c < n && base+q+j < k
+                        ? __half2float(__ushort_as_half(src[base+q+j])) : 0.0f;
+            }
+        }
+        __syncthreads();
+#pragma unroll 4
+        for (int q = 0; q < BK; ++q) {
+            if (!K32) {
+                if (base + q >= k) break;
+            }
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c)
+                    acc[r][c] = fmaf(xs[tr+r][q], ws[tc+c][q], acc[r][c]);
+            }
+        }
+        if (!K32) __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int c = 0; c < 4; ++c)
+            if (r0+tr+r < m && c0+tc+c < n)
+                y[static_cast<size_t>(r0+tr+r)*n+c0+tc+c] = acc[r][c];
     }
 }
 
@@ -369,6 +658,7 @@ void inkwell_rope_partial_f32(float* x, int rows, int n_rot, float base,
 
 void inkwell_argmax_f32(const float* x, unsigned int* out_id, float* out_val,
                         int n, int rows, void* stream) {
+    if (rows <= 0 || rows > ARGMAX_MAX_ROWS) return;
     // ~4096 elements (16 KB) per block measured fastest for the 248k vocab
     // on the GTX 1060; smaller rows-per-block counts keep the tail merge short.
     int g = (n + 4095) / 4096;
@@ -401,10 +691,99 @@ void inkwell_gemv_f16(const void* w, const float* x, float* y, int n, int k,
     inkwell_gemv_f16_b(w, x, y, 1, n, k, stream);
 }
 
+int inkwell_try_gemm_f16_dp4a(const void* w, const float* x, float* y, void* scratch,
+                               size_t scratch_bytes, int m, int n, int k, void* stream) {
+    if (!scratch || m < 16 || m > 512 || n < 64 || n > 8192 ||
+        k < 256 || k > 8192 || k % 32 != 0) return 0;
+    if ((reinterpret_cast<size_t>(scratch) & 15) || (reinterpret_cast<size_t>(x) & 15)
+        || (reinterpret_cast<size_t>(w) & 3)) return 0;
+    const size_t wb = (size_t)n * k, xb = (size_t)m * k;
+    if (scratch_bytes < wb + xb + (wb + xb) / 8) return 0;
+    static thread_local int cached_device = -1, supported = 0;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return 0;
+    if (device != cached_device) {
+        int major = 0, minor = 0;
+        supported = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess
+            && cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess
+            && (major > 6 || (major == 6 && minor >= 1));
+        cached_device = device;
+    }
+    if (!supported) return 0;
+    auto* base = static_cast<unsigned char*>(scratch);
+    auto* wq = reinterpret_cast<uint32_t*>(base);
+    auto* xq = reinterpret_cast<uint32_t*>(base + wb);
+    auto* wd = reinterpret_cast<float*>(base + wb + xb);
+    auto* xd = wd + wb / 32;
+    const auto st = static_cast<cudaStream_t>(stream);
+    quant_to_q8_panel_kernel<<<(n * (k / 32) + 3) / 4, 128, 0, st>>>(
+        static_cast<const unsigned short*>(w), wq, wd, n, k);
+    if (cudaPeekAtLastError() != cudaSuccess) return 1;
+    quant_to_q8_panel_kernel<<<(m * (k / 32) + 3) / 4, 128, 0, st>>>(x, xq, xd, m, k);
+    if (cudaPeekAtLastError() != cudaSuccess) return 1;
+    if (m <= 64) {
+        gemm_q8_dp4a_f16_kernel<64, 128><<<dim3((n + 63) / 64, 1), 128, 0, st>>>(
+            reinterpret_cast<const uint4*>(wq), reinterpret_cast<const uint4*>(xq), xd, wd, y, n, k, m);
+    } else {
+        gemm_q8_dp4a_f16_kernel<128, 256><<<dim3((n + 63) / 64, (m + 127) / 128), 256, 0, st>>>(
+            reinterpret_cast<const uint4*>(wq), reinterpret_cast<const uint4*>(xq), xd, wd, y, n, k, m);
+    }
+    return 1;
+}
+
 void inkwell_gemv_f16_b(const void* w, const float* x, float* y, int m, int n,
                         int k, void* stream) {
+    static int cache = -1;
+    int tiled = __atomic_load_n(&cache, __ATOMIC_RELAXED);
+    if (tiled < 0) {
+        const char* value = std::getenv("INKWELL_Q4_HC_F16_GEMM");
+        tiled = value && value[0] == '1' && value[1] == '\0';
+        __atomic_store_n(&cache, tiled, __ATOMIC_RELAXED);
+    }
+    if (m >= 16 && tiled) {
+        if (k == 32 && n >= 16) {
+            gemm_f16_register_tile<64, true><<<dim3((n+63)/64, (m+63)/64), 256, 0, (cudaStream_t)stream>>>(
+                (const unsigned short*)w, x, y, m, n, k);
+            return;
+        }
+        if (n >= 128 && k >= 64) {
+            gemm_f16_register_tile<32, false><<<dim3((n+31)/32, (m+63)/64), 128, 0, (cudaStream_t)stream>>>(
+                (const unsigned short*)w, x, y, m, n, k);
+            return;
+        }
+        if (n == 64 && k == 2048) {
+            gemm_f16_register_tile<32, false, 32><<<dim3(2, (m+31)/32), 64, 0, (cudaStream_t)stream>>>(
+                (const unsigned short*)w, x, y, m, n, k);
+            return;
+        }
+        if (n == 4 && k == 8192) {
+            gemv_f16_kernel<2, 4><<<dim3(1, (m+3)/4), 256, 0, (cudaStream_t)stream>>>(
+                (const unsigned short*)w, x, y, m, n, k);
+            return;
+        }
+        if (n == 1 && k == 2048) {
+            gemv_f16_kernel<1, 1><<<dim3(1, (m+7)/8), 256, 0, (cudaStream_t)stream>>>(
+                (const unsigned short*)w, x, y, m, n, k);
+            return;
+        }
+    }
+    if (m >= 1 && m <= 5 && k > 0 && (k & 7) == 0
+        && (reinterpret_cast<uintptr_t>(w) & 15) == 0
+        && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+        const dim3 g((n + 7) / 8);
+        const auto st = (cudaStream_t)stream;
+        const auto* weights = static_cast<const unsigned short*>(w);
+        switch (m) {
+        case 1: gemv_f16_vec_kernel<1><<<g, 256, 0, st>>>(weights, x, y, n, k); break;
+        case 2: gemv_f16_vec_kernel<2><<<g, 256, 0, st>>>(weights, x, y, n, k); break;
+        case 3: gemv_f16_vec_kernel<3><<<g, 256, 0, st>>>(weights, x, y, n, k); break;
+        case 4: gemv_f16_vec_kernel<4><<<g, 256, 0, st>>>(weights, x, y, n, k); break;
+        case 5: gemv_f16_vec_kernel<5><<<g, 256, 0, st>>>(weights, x, y, n, k); break;
+        }
+        return;
+    }
     const dim3 grid((unsigned)((n + 7) / 8), (unsigned)((m + 3) / 4));
-    gemv_f16_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    gemv_f16_kernel<><<<grid, 256, 0, (cudaStream_t)stream>>>(
         (const unsigned short*)w, x, y, m, n, k);
 }
 

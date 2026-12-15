@@ -80,12 +80,29 @@ fn prefill_bench(engine: &mut inkwell_engine::qwen4::Engine, n: usize) -> Result
     reason = "one bench main: arg parsing, prefill, decode, and the io report"
 )]
 fn run() -> Result<()> {
+    eprintln!("note: engine micro-harness; official speed benchmarks MUST use scripts/official-bench.sh (shipping inkwell bench).");
+    let greedy = flag("--greedy");
+    if greedy { eprintln!("[GREEDY PARITY MODE — NOT AN OFFICIAL SPEED BENCHMARK]"); }
+    let dir = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();
+    let sampler = bench_sampler(&dir, greedy);
+    let mut rng = inkwell_sampler::Rng::new(arg("--seed").and_then(|s| s.parse().ok()).unwrap_or(42));
+    let mut scratch = inkwell_sampler::SamplerScratch::new(sampler.top_k);
+
     let cfg = Qwen4Config::qwen4_35b_a3b();
-    let ids: Vec<u32> = arg("--ids")
+    let mut ids: Vec<u32> = arg("--ids")
         .unwrap_or_else(|| "760,6511,314,9338".to_owned())
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
+    if let Some(len) = arg("--prompt-len") {
+        let len = len.parse::<usize>().ok().filter(|&n| n != 0)
+            .ok_or_else(|| inkwell_core::Error::Invalid("invalid --prompt-len".into()))?;
+        if ids.is_empty() {
+            return Err(inkwell_core::Error::Invalid("--prompt-len needs at least one seed ID".into()));
+        }
+        let seed = std::mem::take(&mut ids);
+        ids = seed.into_iter().cycle().take(len).collect();
+    }
     let n_gen: usize = arg("--n").and_then(|s| s.parse().ok()).unwrap_or(32);
     let m: usize = arg("--m").and_then(|s| s.parse().ok()).unwrap_or(4);
     if let Some(dv) = arg("--draft-vocab") {
@@ -96,7 +113,7 @@ fn run() -> Result<()> {
     }
     // m = 0: pure M=1 greedy (no drafts). m in 1..=3: that many drafts.
     // m >= 4: the full M=4 verify group (MTP-3).
-    std::env::set_var("INKWELL_MTP_DRAFTS", m.min(3).to_string());
+    std::env::set_var("INKWELL_MTP_DRAFTS", m.min(4).to_string());
     if let Some(ctx) = arg("--ctx") {
         std::env::set_var("INKWELL_QWEN4_CTX", ctx);
     }
@@ -106,7 +123,7 @@ fn run() -> Result<()> {
     eprintln!(
         "engine up in {:.2?} (drafts {})",
         t0.elapsed(),
-        m.min(3),
+        m.min(4),
     );
     if std::env::var_os("INKWELL_Q4_MEMDBG").is_some() {
         let (free, total) = inkwell_cuda::sys::mem_info()?;
@@ -147,24 +164,16 @@ fn run() -> Result<()> {
         let (f2, t2) = inkwell_cuda::sys::mem_info()?;
         eprintln!("memdbg[post-prefill]: in use {} MiB", bytes_to_mib(t2 - f2));
     }
-    let argmax = |l: &[f32]| -> u32 {
-        let mut best = 0usize;
-        for (i, v) in l.iter().enumerate() {
-            if *v > l[best] {
-                best = i;
-            }
-        }
-        #[expect(clippy::cast_possible_truncation, reason = "vocab fits u32")]
-        {
-            best as u32
-        }
-    };
-    let mut next = argmax(&logits);
+    let mut next = sampler.sample_into(&logits, &mut rng, &mut scratch);
     let out_start = std::time::Instant::now();
     inkwell_engine::qwen4::profile::start();
     let mut out: Vec<u32> = Vec::with_capacity(n_gen);
     while out.len() < n_gen {
-        let group = inkwell_engine::qwen4::mtp::group(&mut engine, next)?;
+        let group = if greedy {
+            inkwell_engine::qwen4::mtp::group(&mut engine, next)?
+        } else {
+            inkwell_engine::qwen4::mtp::group_sampled(&mut engine, next, n_gen - out.len(), &sampler, &mut rng, &mut scratch, &ids)?
+        };
         out.extend_from_slice(&group.emitted);
         next = group.next;
     }
@@ -223,4 +232,19 @@ fn io_report() {
     eprintln!(
         "io: rchar {rchar} B, disk read_bytes {read_bytes} B, faults min {minflt} maj {majflt}"
     );
+}
+
+fn bench_sampler(dir: &std::path::Path, greedy: bool) -> inkwell_sampler::Sampler {
+    let cfg: serde_json::Value = std::fs::read(dir.join("generation_config.json")).ok()
+        .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    let value = |name: &str, fallback: f32| {
+        #[allow(clippy::cast_possible_truncation)]
+        let v = cfg[name].as_f64().map_or(fallback, |n| n as f32);
+        if v.is_finite() { v } else { fallback }
+    };
+    inkwell_sampler::Sampler {
+        temperature: if greedy { 0.0 } else { let t = value("temperature", 0.7); if t > 0.0 { t } else { 0.7 } },
+        top_k: cfg["top_k"].as_u64().and_then(|k| usize::try_from(k).ok()).unwrap_or(40),
+        top_p: value("top_p", 0.95), min_p: value("min_p", 0.05),
+    }
 }

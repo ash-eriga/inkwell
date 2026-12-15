@@ -4,15 +4,15 @@
 // at M=4 that is ~320 launches per layer, and the launch tax dwarfs the
 // trellis math. These kernels run the whole `had_in -> gemv -> had_out`
 // chain for one expert (all rows that drew it, decode amortized) inside a
-// single block. The GEMV stage is `exl3_sgemv.cuh`'s stream-decode core
+// one block per 128 output columns. The GEMV stage is `exl3_sgemv.cuh`'s stream-decode core
 // (warp per tile column, the item's rows staged as x planes so each lane
 // decodes its 8 windows once per tile row): the same per-row FFMA order as
 // the M=1 sgemv kernel, so batched rows stay bit-equal to serial rows, and
 // the per-row affine epilogue matches the split gemv's `finish` before the
 // output butterfly.
 //
-//   q4_moe_gate_up_kernel: grid (items, 2) — one expert's gate or up
-//     projection (n <= 512) into the pair-adjacent `gu` plane.
+//   q4_moe_gate_up_kernel: grid (items, 2, n/128) — one gate or up chunk
+//     into the pair-adjacent `gu` plane.
 //   q4_moe_down_kernel:    grid (items, n/128) — the down projection, one
 //     128-output chunk per block (n can exceed smem), activations already
 //     silu'd into `act`.
@@ -41,8 +41,20 @@ void launch_gu(const void* bank, long long slot_bytes,
                int n_use, int k, int n, int ka, int halfk, long long ogt,
                long long ogs, long long ogv, long long out, long long ous,
                long long ouv, cudaStream_t st) {
-    const dim3 grid(static_cast<unsigned>(n_items), 2);
-    q4_moe_gate_up_kernel<NP><<<grid, 256, static_cast<size_t>(NP) * k * 4, st>>>(
+    const dim3 grid(static_cast<unsigned>(n_items), 2, static_cast<unsigned>(n >> 7));
+    const size_t bytes = static_cast<size_t>(NP) * k * 4;
+    switch (exl3::gate_rate_index(ka, halfk)) {
+        case 0: exl3::q4_moe_gate_up_rate<NP, 2><<<grid, 256, bytes, st>>>(
+                (const uint8_t*)bank, slot_bytes, item_slot, item_pairs, item_np, seg, x,
+                gu, xh, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous, ouv); return;
+        case 1: exl3::q4_moe_gate_up_rate<NP, 3><<<grid, 256, bytes, st>>>(
+                (const uint8_t*)bank, slot_bytes, item_slot, item_pairs, item_np, seg, x,
+                gu, xh, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous, ouv); return;
+        case 2: exl3::q4_moe_gate_up_rate<NP, 4><<<grid, 256, bytes, st>>>(
+                (const uint8_t*)bank, slot_bytes, item_slot, item_pairs, item_np, seg, x,
+                gu, xh, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous, ouv); return;
+    }
+    q4_moe_gate_up_kernel<NP><<<grid, 256, bytes, st>>>(
         (const uint8_t*)bank, slot_bytes, item_slot, item_pairs, item_np, seg, x,
         gu, xh, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous, ouv);
 }

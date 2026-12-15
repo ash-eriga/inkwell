@@ -253,12 +253,12 @@ extern "C" int inkwell_mix_dev_launch(const float* const* rows_dev, const int* n
 
 // Three-row RMS-norm+multiply through the module. Returns 1/0.
 extern "C" int inkwell_rmsnorm_mul3_launch(const float* const* xs, const float* const* ws,
-                                           float* const* outs, int n, float eps, void* stream) {
+                                           float* const* outs, int rows, int n, float eps, void* stream) {
     if (g_aux.state != 1 || g_aux.rms3 == nullptr) return 0;
-    InkRms3Ptrs p;
-    for (int i = 0; i < 3; ++i) { p.x[i] = xs[i]; p.w[i] = ws[i]; p.o[i] = outs[i]; }
+    InkRms3Ptrs p{};
+    for (int i = 0; i < rows; ++i) { p.x[i] = xs[i]; p.w[i] = ws[i]; p.o[i] = outs[i]; }
     void* kp[3] = {&p, &n, &eps};
-    const CUresult r = cuLaunchKernel(g_aux.rms3, 3, 1, 1, 1024, 1, 1,
+    const CUresult r = cuLaunchKernel(g_aux.rms3, rows, 1, 1, 1024, 1, 1,
                                       0, (CUstream)stream, kp, nullptr);
     return r == CUDA_SUCCESS ? 1 : 0;
 }

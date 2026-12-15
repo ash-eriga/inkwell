@@ -86,6 +86,19 @@ __global__ void q4_moe_route_kernel(const float* __restrict__ logits, int* __res
                     pv[i] = 0.0f;  // mask it for the next slot
                 }
             }
+            if (best == 0) {
+                __syncwarp();
+                if (lane != 0) continue;
+                sh_tmp[s] = 0.0f;
+                int* row = ids + (long long)token * n_use;
+                int candidate = 0;
+                for (; candidate < n_experts; ++candidate) {
+                    bool seen = false;
+                    for (int i = 0; i < s; ++i) seen |= row[i] == candidate;
+                    if (!seen) break;
+                }
+                row[s] = candidate;
+            }
         }
     }
     __syncthreads();
@@ -97,11 +110,8 @@ __global__ void q4_moe_route_kernel(const float* __restrict__ logits, int* __res
         }
         const float norm = acc > 0.0f ? 1.0f / acc : 0.0f;
         for (int i = 0; i < n_use; ++i) {
-            // an all-zero row selects the first `n_use` experts with zero weight
-            if (acc <= 0.0f) {
-                ids[(long long)token * n_use + i] = (i < n_experts) ? i : 0;
-            }
-            weights[(long long)token * n_use + i] = sh_tmp[i] * norm;
+            weights[(long long)token * n_use + i] =
+                isfinite(norm) ? sh_tmp[i] * norm : sh_tmp[i] / acc;
         }
     }
 }
@@ -116,6 +126,13 @@ __global__ void q4_moe_gather_kernel(float* __restrict__ dst, const float* __res
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < ncols; c += blockDim.x * gridDim.x) {
         drow[c] = srow[c];
     }
+}
+
+__global__ void q4_moe_scatter_kernel(float* dst, const float* src, const int* pairs,
+                                       int ncols) {
+    const int r = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c < ncols) dst[(long long)pairs[r] * ncols + c] = src[(long long)r * ncols + c];
 }
 
 // out[r][c] = sum_s w[r][s] * dn[r][s][c] + shared[r][c]. One block per
@@ -145,6 +162,12 @@ __global__ void q4_moe_combine_kernel(const float* __restrict__ dn, const float*
 }
 
 extern "C" {
+
+void inkwell_qwen4_moe_scatter(float* dst, const float* src, const int* pairs, int rows,
+                                int ncols, void* stream) {
+    const dim3 grid((ncols + 255) / 256, rows);
+    q4_moe_scatter_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(dst, src, pairs, ncols);
+}
 
 void inkwell_qwen4_moe_route(const float* logits, int* ids, float* weights, int n_experts,
                              int n_use, int rows, int sigmoid_gate, float* prob_out,

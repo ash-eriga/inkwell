@@ -15,7 +15,7 @@
 
 extern "C" void inkwell_exl3_had_in_pf(const void* x, const void* suh, void* xh, int m, int k,
                                        void* stream) {
-    const dim3 grid(static_cast<unsigned>(k / 128), static_cast<unsigned>(m));
+    const dim3 grid(static_cast<unsigned>((k - 1) / 512 + 1), static_cast<unsigned>(m));
     had_in_pf_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const float*>(x), static_cast<const uint16_t*>(suh), static_cast<float*>(xh), m,
         k);
@@ -27,6 +27,12 @@ extern "C" void inkwell_exl3_had_out_pf(const void* t, const void* svh, void* y,
     had_out_pf_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         static_cast<const float*>(t), static_cast<const uint16_t*>(svh), static_cast<float*>(y), m,
         n);
+}
+
+extern "C" void inkwell_exl3_pf_swiglu(const float* gt, const float* ut,
+    const uint16_t* gs, const uint16_t* us, const uint16_t* ds, float* xh, int rows, void* stream) {
+    had_out_swiglu_had_in_kernel<<<rows, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        gt, ut, gs, us, ds, xh);
 }
 
 // One prefill GEMM stage: t = xh @ dec(W) with the affine epilogue. xh is
@@ -46,4 +52,90 @@ extern "C" void inkwell_exl3_gemm_pf(const void* trel, const void* xh, void* t, 
                                              static_cast<const float*>(xh),
                                              static_cast<float*>(t), m, tk, tn, ka, halfk);
     }
+}
+
+static bool pf_dp4a_supported() {
+    static thread_local int supported = -1;
+    if (supported < 0) {
+        int device = 0, major = 0, minor = 0;
+        supported = cudaGetDevice(&device) == cudaSuccess
+            && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess
+            && cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess
+            && (major > 6 || (major == 6 && minor >= 1));
+    }
+    return supported != 0;
+}
+
+static void launch_dp4a(const uint32_t* trel, const int* q, const float* scales, float* t,
+    int m, int tk, int tn, int ka, int hk, cudaStream_t st) {
+    if (m > 64) {
+        exl3_gemm_pf_dp4a_bm128<<<dim3(tn / 4, (m + 127) / 128), 512, 0, st>>>(
+            trel, q, reinterpret_cast<const float2*>(scales), t, m, tk, tn, ka, hk);
+    } else {
+        exl3_gemm_pf_dp4a<<<dim3(tn / 4, (m + 63) / 64), 256, 0, st>>>(
+            trel, q, reinterpret_cast<const float2*>(scales), t, m, tk, tn, ka, hk);
+    }
+}
+
+extern "C" int inkwell_exl3_try_gemm_pf_dp4a(const uint32_t* trel, const float* x,
+    float* t, int* q, float* scales, int m, int tk, int tn, int ka, int hk, void* stream) {
+    if (!pf_dp4a_supported()) return 0;
+    const auto st = static_cast<cudaStream_t>(stream);
+    const int blocks = m * (tk / 2);
+    exl3_quant_f32_to_q8_k32<<<(blocks + 3) / 4, 128, 0, st>>>(x, q, reinterpret_cast<float2*>(scales), blocks);
+    launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, st);
+    return 1;
+}
+
+extern "C" int inkwell_exl3_try_pf_fused(const uint32_t* trel, const float* x,
+    const float* up, const uint16_t* s0, const uint16_t* s1, const uint16_t* s2,
+    int* q, float* scales, float* t, int m, int tk, int tn, int ka, int hk, uint4* w, void* stream) {
+    if (!pf_dp4a_supported()) return 0;
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (up) {
+        had_out_swiglu_had_in_kernel_q8<<<m, 128, 0, st>>>(
+            x, up, s0, s1, s2, q, reinterpret_cast<float2*>(scales), m, w != nullptr);
+    } else {
+        const dim3 grid((tk + 31) / 32, m);
+        had_in_pf_kernel_q8<<<grid, 128, 0, st>>>(
+            x, s0, q, reinterpret_cast<float2*>(scales), m, tk * 16, w != nullptr);
+    }
+    if (w) {
+        const int n = tn * 16, k = tk * 16;
+        exl3_dequant_to_q8_kernel<<<dim3(tn / 4, tk / 2), 128, 0, st>>>(
+            trel, w, tn, ka, hk);
+        const auto* x8 = reinterpret_cast<const int8_t*>(q);
+        const auto* dx = reinterpret_cast<const float2*>(scales);
+        if (m > 64)
+            exl3_q8_gemm_wide_kernel<128, 256><<<dim3(tn / 4, (m + 127) / 128), 256, 0, st>>>(
+                w, x8, dx, t, n, k, m);
+        else
+            exl3_q8_gemm_wide_kernel<64, 128><<<tn / 4, 128, 0, st>>>(w, x8, dx, t, n, k, m);
+    } else {
+        launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, st);
+    }
+    return 1;
+}
+
+#include "exl3_grouped.cuh"
+
+extern "C" int inkwell_exl3_grouped_supported() { return pf_dp4a_supported(); }
+
+extern "C" void inkwell_exl3_grouped(const float* x, const char* bank,
+    const int* desc, char* xh, float* gu, float* raw, float* dn,
+    const GroupedGeom* geom, int tiles, int n_use, int rows, void* stream) {
+    const auto st = static_cast<cudaStream_t>(stream);
+    if (rows == 64) {
+        grouped_had_in_q8<64><<<dim3(4,64,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
+        grouped_moe_dp4a_wide<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
+        grouped_swiglu_q8<64><<<dim3(64,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
+        grouped_moe_dp4a_wide<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
+        grouped_had_out_scatter<64><<<dim3(4,64,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
+        return;
+    }
+    grouped_had_in_q8<16><<<dim3(4,16,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
+    grouped_moe_dp4a<false><<<dim3(4,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
+    grouped_swiglu_q8<16><<<dim3(16,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
+    grouped_moe_dp4a<true><<<dim3(16,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
+    grouped_had_out_scatter<16><<<dim3(4,16,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
 }

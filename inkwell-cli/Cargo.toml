@@ -13,18 +13,18 @@ path = "src/main.rs"
 # `MockBackend` with no engine and no GPU.
 [features]
 default = ["cuda"]
-cuda = ["dep:inkwell-engine", "dep:inkwell-sampler"]
-server = ["dep:serde"]
+cuda = ["dep:inkwell-cuda", "dep:inkwell-engine", "dep:inkwell-sampler"]
+server = []
 
 [dependencies]
+inkwell-cuda = { workspace = true, optional = true }
 inkwell-core = { workspace = true }
 inkwell-engine = { workspace = true, optional = true }
 inkwell-sampler = { workspace = true, optional = true }
 # serde_json is unconditional: `chat_template` validates tool-call argument JSON
-# on every render, which the REPL needs too. `serde` derive is only used by the
-# HTTP payload structs, so it stays behind `server`.
+# on every render, which the REPL needs too. `serde` also encodes setup settings.
 serde_json = { workspace = true }
-serde = { workspace = true, optional = true }
+serde = { workspace = true }
 # SIGINT for `inkwell serve`: a signal handler can only flip a static atomic.
 libc = "0.2"
 

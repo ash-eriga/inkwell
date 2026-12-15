@@ -82,10 +82,16 @@ unsafe extern "C" {
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
     fn cudaMemsetAsync(ptr: *mut c_void, value: c_int, n: usize, stream: cudaStream_t) -> c_int;
     fn cudaGetErrorString(err: c_int) -> *const c_char;
+    fn cudaPeekAtLastError() -> c_int;
 }
 
 /// `cudaStreamCaptureModeThreadLocal`
 const CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
+
+// Void launchers report through CUDA's non-clearing, per-thread error slot.
+pub(crate) fn check_launch(context: &'static str) -> Result<()> {
+    check(unsafe { cudaPeekAtLastError() }, context)
+}
 
 /// Map a CUDA return code to [`Error::Cuda`], resolving the message string.
 pub fn check(code: c_int, context: &'static str) -> Result<()> {

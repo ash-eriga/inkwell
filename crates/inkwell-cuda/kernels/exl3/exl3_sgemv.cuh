@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <cuda_fp16.h>
 
 #include "exl3_common.cuh"
@@ -105,7 +106,10 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
             a1[tt] = fmaf(xc.y, f[7], a1[tt]);
         }
     };
-    if constexpr (NC == 1) {
+    if constexpr (NC == 5) {
+#pragma unroll 1
+        for (int a = tk_lo; a < tk_hi; ++a) row(a);
+    } else if constexpr (NC == 1) {
 #pragma unroll 4
         for (int a = tk_lo; a < tk_hi; ++a) row(a);
     } else {
@@ -122,8 +126,8 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
 // block 256 = 8 warps = 8 tile columns; writes
 // t[(z*NC + tt) * (tn*16) + tn_i*16 + col(+8)] per z slice. x planes for the
 // block's k range are staged in dynamic smem: NC * tkc * 16 floats.
-template <int NC>
-__global__ void __launch_bounds__(256) gemv_s(const uint32_t* __restrict__ trel,
+template <int NC, int KA, int H>
+__device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                                               const float* __restrict__ xh,
                                               float* __restrict__ t,
                                               int tk, int tn, int ka, int halfk) {
@@ -171,7 +175,9 @@ __global__ void __launch_bounds__(256) gemv_s(const uint32_t* __restrict__ trel,
         a1[tt] = 0.f;
     }
     if (tk_hi > tk_lo && live) {
-        switch (kk) {
+        if constexpr (KA != 0) {
+            run<KA, H, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1);
+        } else switch (kk) {
             case 3: run<1, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
             case 4: run<2, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
             case 5: run<2, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
@@ -179,8 +185,8 @@ __global__ void __launch_bounds__(256) gemv_s(const uint32_t* __restrict__ trel,
             case 7: run<3, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
             case 8: run<4, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
             case 10: run<5, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 11: run<5, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            default: run<6, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+            case 12: run<6, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+            default: return;
         }
     }
 #pragma unroll
@@ -200,6 +206,210 @@ __global__ void __launch_bounds__(256) gemv_s(const uint32_t* __restrict__ trel,
         for (int tt = 0; tt < NC; ++tt) {
             dst[static_cast<size_t>(tt) * n] = fmaf(kinv, a0[tt], koff * sx[tt]);
             dst[static_cast<size_t>(tt) * n + 8] = fmaf(kinv, a1[tt], koff * sx[tt]);
+        }
+    }
+}
+
+template <int NC>
+__global__ void __launch_bounds__(256) gemv_s(const uint32_t* trel, const float* xh, float* t,
+                                              int tk, int tn, int ka, int halfk) {
+    gemv_s_body<NC, 0, 0>(trel, xh, t, tk, tn, ka, halfk);
+}
+
+template <int NC, int KA, int H>
+__global__ void __launch_bounds__(256) gemv_s_rate(const uint32_t* trel, const float* xh, float* t,
+                                                   int tk, int tn) {
+    gemv_s_body<NC, KA, H>(trel, xh, t, tk, tn, KA, H);
+}
+
+inline int dense_rate_index(int ka, int halfk) {
+    if (halfk != 0) return -1;
+    switch (ka) {
+        case 2: return 0;
+        case 3: return 1;
+        case 4: return 2;
+        case 6: return 3;
+        default: return -1;
+    }
+}
+
+template <int NC>
+inline void launch_strict(const uint32_t* trel, const float* xh, float* t,
+                          int tk, int tn, int ka, int halfk, dim3 grid,
+                          size_t bytes, cudaStream_t st) {
+    switch (dense_rate_index(ka, halfk)) {
+        case 0: gemv_s_rate<NC, 2, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
+        case 1: gemv_s_rate<NC, 3, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
+        case 2: gemv_s_rate<NC, 4, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
+        case 3: gemv_s_rate<NC, 6, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
+        default: gemv_s<NC><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn, ka, halfk); break;
+    }
+}
+
+inline bool decode_dp4a_enabled() {
+    static int cached = 0;
+    static int initializing = 0;
+    int state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (state != 0) return state == 2;
+
+    // Constant initialization avoids the C++ runtime guard in CUDA host objects.
+    int idle = 0;
+    if (__atomic_compare_exchange_n(&initializing, &idle, 1, false,
+                                    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+        const char* value = std::getenv("INKWELL_Q4_DECODE_DP4A");
+        state = value && value[0] == '1' && value[1] == '\0' ? 2 : 1;
+        __atomic_store_n(&cached, state, __ATOMIC_RELAXED);
+    } else {
+        do {
+            state = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+        } while (state == 0);
+    }
+    return state == 2;
+}
+
+struct Q8Tile {
+    // Pair k=0,1 with k=8,9, matching the stream decoder's lane layout.
+    int q[4];
+    float scale;
+};
+
+__device__ __forceinline__ int signed_dot4(unsigned a, int b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(static_cast<int>(a), b, 0);
+#else
+    const unsigned bu = static_cast<unsigned>(b);
+    int dot = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int x = static_cast<int>((a >> (8 * i)) & 255u);
+        const int y = static_cast<int>((bu >> (8 * i)) & 255u);
+        dot += (x < 128 ? x : x - 256) * (y < 128 ? y : y - 256);
+    }
+    return dot;
+#endif
+}
+
+template <int KA, int H, int NC>
+__device__ __forceinline__ void run_dp4a(const uint32_t* trel, int tn, int tn_i,
+                                       int tk_lo, int tk_hi, const Q8Tile* xs, int span,
+                                       float (&a0)[NC], float (&a1)[NC]) {
+    constexpr int NW = 8 * KA + 4 * H;
+    const int t = static_cast<int>(threadIdx.x) & 31;
+    constexpr int R = 32 * NW;
+    int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
+    if (B < 0) B += R;
+    const int w0 = B >> 5, o = B & 31;
+    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
+    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const size_t stride = static_cast<size_t>(tn) * NW;
+    const uint32_t* p = trel + static_cast<size_t>(tn_i) * NW;
+    for (int a = tk_lo; a < tk_hi; ++a) {
+        const uint32_t* q = p + static_cast<size_t>(a) * stride;
+        const uint32_t W0 = __ldg(q + w0), W1 = __ldg(q + w1), W2 = __ldg(q + w2);
+        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
+        uint32_t pp[8];
+#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
+        pp[0] = mul16(win<SG_D(0)>(hi, lo));
+        pp[1] = mul16(win<SG_D(1)>(hi, lo));
+        pp[2] = mul16(win<SG_D(2)>(hi, lo));
+        pp[3] = mul16(win<SG_D(3)>(hi, lo));
+        pp[4] = mul16(win<SG_D(4)>(hi, lo));
+        pp[5] = mul16(win<SG_D(5)>(hi, lo));
+        pp[6] = mul16(win<SG_D(6)>(hi, lo));
+        pp[7] = mul16(win<SG_D(7)>(hi, lo));
+#undef SG_D
+        unsigned w0q = 0, w1q = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            w0q |= q8_weight(bytesum_u32(pp[j], 0u)) << (8 * j);
+            w1q |= q8_weight(bytesum_u32(pp[j + 4], 0u)) << (8 * j);
+        }
+#pragma unroll
+        for (int r = 0; r < NC; ++r) {
+            const Q8Tile& tile = xs[r * span + a - tk_lo];
+            const int xv = tile.q[t & 3];
+            const int d0 = signed_dot4(w0q, xv);
+            const int d1 = signed_dot4(w1q, xv);
+            a0[r] = fmaf(static_cast<float>(d0), tile.scale, a0[r]);
+            a1[r] = fmaf(static_cast<float>(d1), tile.scale, a1[r]);
+        }
+    }
+}
+
+template <int NC>
+__global__ void __launch_bounds__(256) gemv_s_dp4a(const uint32_t* trel,
+                                                   const float* xh, float* out,
+                                                   int tk, int tn, int ka, int halfk) {
+    extern __shared__ __align__(16) unsigned char storage[];
+    auto* xs = reinterpret_cast<Q8Tile*>(storage);
+    __shared__ float partial_sum[8][NC];
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int tkc = (tk + gridDim.y - 1) / gridDim.y;
+    const int tk_lo = blockIdx.y * tkc;
+    const int tk_hi = min(tk_lo + tkc, tk);
+    const int span = max(0, tk_hi - tk_lo);
+
+#pragma unroll
+    for (int r = 0; r < NC; ++r) {
+        float sum = 0.f;
+        for (int a = tid >> 4; a < span; a += 16) {
+            const unsigned mask = 0xffffu << (lane & 16);
+            const float v = xh[(static_cast<size_t>(r) * tk + tk_lo + a) * 16 + (lane & 15)];
+            float peak = fabsf(v);
+            for (int d = 8; d; d >>= 1)
+                peak = fmaxf(peak, __shfl_xor_sync(mask, peak, d, 16));
+            const float scale = peak / 127.f;
+            const float inv = peak > 0.f ? 127.f / peak : 0.f;
+            const int q = max(-127, min(127, __float2int_rn(v * inv)));
+            const int base = lane & 6;
+            unsigned packed = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned byte = __shfl_sync(mask, q, base + (j & 1) + (j & 2) * 4, 16);
+                packed |= (byte & 255u) << (8 * j);
+            }
+            Q8Tile& tile = xs[r * span + a];
+            if ((lane & 9) == 0) tile.q[base >> 1] = static_cast<int>(packed);
+            if ((lane & 15) == 0) tile.scale = scale;
+            sum = fmaf(static_cast<float>(q), scale, sum);
+        }
+        for (int d = 16; d; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+        if (lane == 0) partial_sum[tid >> 5][r] = sum;
+    }
+    __syncthreads();
+
+    const int tn_i = blockIdx.x * 8 + (tid >> 5);
+    if (tn_i >= tn) return;
+    float a0[NC] = {}, a1[NC] = {};
+    switch (2 * ka + halfk) {
+        case 3: run_dp4a<1, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, a0, a1); break;
+        case 4: run_dp4a<2, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, a0, a1); break;
+        case 5: run_dp4a<2, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, a0, a1); break;
+        case 6: run_dp4a<3, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, a0, a1); break;
+        case 7: run_dp4a<3, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, a0, a1); break;
+        case 8: run_dp4a<4, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, a0, a1); break;
+        case 10: run_dp4a<5, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, a0, a1); break;
+        case 12: run_dp4a<6, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, a0, a1); break;
+        default: return;
+    }
+    float kinv, koff;
+    affine_consts(kinv, koff);
+    const float residual = fmaf(510.f, kinv, koff);
+    const int n = tn * 16;
+#pragma unroll
+    for (int r = 0; r < NC; ++r) {
+        a0[r] += __shfl_xor_sync(0xffffffffu, a0[r], 1);
+        a1[r] += __shfl_xor_sync(0xffffffffu, a1[r], 1);
+        a0[r] += __shfl_xor_sync(0xffffffffu, a0[r], 2);
+        a1[r] += __shfl_xor_sync(0xffffffffu, a1[r], 2);
+        if ((lane & 3) == 0) {
+            float sum = 0.f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) sum += partial_sum[w][r];
+            float* dst = out + (static_cast<size_t>(blockIdx.y) * NC + r) * n
+                + tn_i * 16 + (lane >> 2);
+            dst[0] = fmaf(4.f * kinv, a0[r], residual * sum);
+            dst[8] = fmaf(4.f * kinv, a1[r], residual * sum);
         }
     }
 }

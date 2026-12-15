@@ -6,7 +6,7 @@ mod common;
 
 use common::{Ctx, assert_parity, cosine_sqnr};
 use inkwell_cuda::kernels;
-use inkwell_cuda::refops;
+
 
 /// Shapes cover the real geometry (2304 = Inkling `n_embd`), a power of two,
 /// and a non-multiple tail.
@@ -287,7 +287,7 @@ fn argmax_full_vocab_batched_matches_reference() {
     common::with_ctx(|c: &mut Ctx| {
         // Qwen4 v2 vocab ceiling 248,320; M = 1..4 rows in one launch.
         let n = 248_320usize;
-        for rows in [1usize, 2, 4] {
+        for rows in [1usize, 2, 4, 5] {
             let mut x = lcg(500 + rows as u64, rows * n);
             // seed extreme rows with +-inf and NaN so the merge path sees them
             for v in x[..n / 7].iter_mut().step_by(3) {
@@ -514,3 +514,7 @@ fn gate_mul_matches_f64_refops() {
         }
     });
 }
+
+#[allow(dead_code)]
+#[path = "../src/refops.rs"]
+mod refops;

@@ -20,6 +20,15 @@
 
 namespace exl3 {
 
+// Quantize a centered integer bytesum to the nearest even multiple of four.
+__device__ __forceinline__ unsigned q8_weight(int raw) {
+    const int v = raw - 510;
+    const int base = v >> 2;
+    const int rem = v & 3;
+    const int q = base + (rem > 2 || (rem == 2 && (base & 1)));
+    return static_cast<unsigned>(max(-127, min(127, q))) & 255u;
+}
+
 // Ring words per 16x16 trellis tile.
 __host__ __device__ constexpr int words_of(int ka, int halfk) {
     return (halfk ? 256 * ka + 128 : 256 * ka) / 32;
