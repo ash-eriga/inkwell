@@ -150,8 +150,12 @@ impl SmartMemory {
 
     fn update(&mut self, pressure: &PressureSample) {
         let avail = if pressure.total == 0 { pressure.available } else { pressure.available.min(pressure.total) };
-        let psi = pressure.some.unwrap_or(0.0).max(pressure.full.unwrap_or(0.0));
         let spare = avail.saturating_sub(self.reserve);
+        // `memory.some` rises during mmap SSD page-faults even with gigabytes of
+        // spare RAM; only treat `some` as RAM pressure when spare headroom is < 1 GiB.
+        let psi_full = pressure.full.unwrap_or(0.0);
+        let psi_some = if spare < 1024 * MIB { pressure.some.unwrap_or(0.0) } else { 0.0 };
+        let psi = psi_full.max(psi_some);
         let old_tier = self.tier;
         let resident = self.keys.len();
         let severe = avail < self.reserve || psi >= 20.0;
@@ -201,7 +205,14 @@ impl SmartMemory {
     }
 
     fn evict(&mut self) {
-        if self.keys.is_empty() || self.slots.is_empty() { return; }
+        if let Some(i) = self.take_victim() {
+            self.slab.release(i);
+            self.free.push(i);
+        }
+    }
+
+    fn take_victim(&mut self) -> Option<usize> {
+        if self.keys.is_empty() { return None; }
         loop {
             let i = self.hand;
             self.hand = (i + 1) % self.slots.len();
@@ -209,10 +220,8 @@ impl SmartMemory {
             if std::mem::replace(touched, false) { continue; }
             self.keys.remove(key);
             self.slots[i] = None;
-            self.slab.release(i);
-            self.free.push(i);
             crate::qwen4::profile::count("smart_ram_evictions", 1);
-            break;
+            return Some(i);
         }
     }
 
@@ -224,9 +233,19 @@ impl SmartMemory {
     }
 
     pub(crate) fn admit(&mut self, key: Key, src: &[u8]) {
-        if self.tier != Some(MemoryTier::RamActive) || self.target == 0 || self.keys.contains_key(&key) { return; }
-        if self.keys.len() >= self.target { self.evict(); }
-        let i = self.free.pop().expect("free slot");
+        if self.target == 0 || self.keys.contains_key(&key) { return; }
+        let full = self.keys.len() >= self.target;
+        match self.tier {
+            Some(MemoryTier::RamActive) => {}
+            Some(MemoryTier::RamConstrained) if full => {}
+            _ => return,
+        }
+        // Replacement reuses the resident pages; only pressure trimming discards them.
+        let i = if full {
+            self.take_victim().expect("full cache has a victim")
+        } else {
+            self.free.pop().expect("free slot")
+        };
         self.slab.write(i, src);
         self.slots[i] = Some((key, false));
         self.keys.insert(key, i);
@@ -245,6 +264,48 @@ impl SmartMemory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacement_reuses_the_cold_slot_in_both_ram_tiers() {
+        for tier in [MemoryTier::RamActive, MemoryTier::RamConstrained] {
+            let mut cache = SmartMemory::new("all", 3, 4096).unwrap();
+            cache.tier = Some(MemoryTier::RamActive);
+            cache.target = 2;
+            assert!(cache.can_preload());
+            cache.admit((0, 0), &[1; 4096]);
+            cache.admit((0, 1), &[2; 4096]);
+            let cold = cache.keys[&(0, 1)];
+            let mut out = [0; 4096];
+            assert!(cache.copy_hit((0, 0), &mut out));
+            cache.tier = Some(tier);
+            assert!(!cache.can_preload());
+            let free = cache.free.clone();
+            cache.admit((0, 2), &[3; 4096]);
+            assert_eq!(cache.keys.len(), 2);
+            assert_eq!(cache.free, free);
+            assert_eq!(cache.keys[&(0, 2)], cold);
+            assert!(!cache.copy_hit((0, 1), &mut out));
+            assert!(cache.copy_hit((0, 2), &mut out));
+            assert_eq!(out, [3; 4096]);
+        }
+    }
+
+    #[test]
+    fn constrained_and_ssd_never_grow() {
+        let mut cache = SmartMemory::new("all", 3, 4096).unwrap();
+        for (tier, target) in [
+            (MemoryTier::RamConstrained, 2),
+            (MemoryTier::RamConstrained, 0),
+            (MemoryTier::SsdOffload, 0),
+        ] {
+            cache.tier = Some(tier);
+            cache.target = target;
+            assert!(!cache.can_preload());
+            cache.admit((0, 1), &[1; 4096]);
+            assert!(cache.keys.is_empty());
+            assert_eq!(cache.free.len(), 3);
+        }
+    }
 
     #[test]
     fn seeded_pressure_stress_and_all_preload() {
