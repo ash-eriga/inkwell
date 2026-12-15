@@ -246,6 +246,39 @@ impl ModelDir {
             .map_err(|e| Error::Io(std::io::Error::other(e)))
     }
 
+    /// Prefetch the mapped pages intersecting a tensor byte range.
+    ///
+    /// # Errors
+    /// Returns an error for invalid ranges or failed advice.
+    pub fn advise_willneed_offset(&self, t: &TensorEntry, off: usize, len: usize) -> Result<()> {
+        let (start, len) = self.advice_offset(t, off, len)?;
+        self.shards[t.shard as usize].mmap.advise_range(Advice::WillNeed, start, len)
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
+    }
+
+    /// Drop the mapped pages intersecting a tensor byte range.
+    ///
+    /// # Errors
+    /// Returns an error for invalid ranges or failed advice.
+    pub fn advise_dontneed_offset(&self, t: &TensorEntry, off: usize, len: usize) -> Result<()> {
+        let (start, len) = self.advice_offset(t, off, len)?;
+        // SAFETY: immutable file-backed mapping; see drop_shard_pages.
+        unsafe { self.shards[t.shard as usize].mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, len) }
+            .map_err(|e| Error::Io(std::io::Error::other(e)))
+    }
+
+    fn advice_offset(&self, t: &TensorEntry, off: usize, len: usize) -> Result<(usize, usize)> {
+        let data = self.data(t)?;
+        if len == 0 || off.checked_add(len).is_none_or(|end| end > data.len()) {
+            return Err(Error::Format("tensor advice range out of bounds".into()));
+        }
+        let shard = &self.shards[t.shard as usize];
+        let start = usize::try_from(shard.data_start.saturating_add(t.offset))
+            .map_err(|_| Error::Format("tensor offset past address space".into()))?;
+        // memmap2 rounds the address down and extends the length by the page offset.
+        Ok((start + off, len))
+    }
+
     /// Drop one tensor's cached pages (its shard range). After the loader
     /// has copied the device-resident weights to VRAM, their host pages are
     /// dead weight against the cgroup's memory cap; the expert tier and the

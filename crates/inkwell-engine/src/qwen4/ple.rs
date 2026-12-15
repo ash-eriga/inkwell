@@ -9,7 +9,7 @@
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing};
 use inkwell_cuda::qwen4 as k;
-use inkwell_cuda::stream::CudaStream;
+use inkwell_cuda::stream::{CudaEvent, CudaStream};
 use inkwell_cuda::sys;
 use inkwell_st::decode_ngram_row;
 
@@ -31,6 +31,10 @@ pub struct PleDev {
     pub hist: [DeviceSlice; 2],
     /// which history is live
     pub live: usize,
+    cache: Vec<Option<(u64, [u8; 66])>>,
+    stage: inkwell_cuda::arena::PinnedBlock,
+    copied: CudaEvent,
+    pending: bool,
 }
 
 impl PleDev {
@@ -44,6 +48,10 @@ impl PleDev {
         Ok(Self {
             hist: [a, b],
             live: 0,
+            cache: vec![None; 65_536],
+            stage: PinnedRing::new(STAGE_BYTES, STAGE_BYTES)?.alloc(STAGE_BYTES)?,
+            copied: CudaEvent::dependency()?,
+            pending: false,
         })
     }
 }
@@ -98,64 +106,68 @@ pub fn indices(
     out
 }
 
-/// Decode the 16 head rows of one window into `out` (`16 * 128` values).
-///
-/// # Errors
-/// [`Error::Format`] on a malformed row; [`Error::Io`] via the mmap.
-pub fn embed(
-    w: &Weights,
-    ctx: &[u32; 3],
-    out: &mut [f32],
+const STAGE_BYTES: usize = super::MAX_ROWS * 2048 * 4;
+
+fn tail(committed: &[u32], prefix: &[u32]) -> ([u32; 2], usize) {
+    let mut out = [0; 2];
+    let mut start = 2;
+    for &token in prefix.iter().rev().chain(committed.iter().rev()).take(2) {
+        start -= 1;
+        out[start] = token;
+    }
+    (out, start)
+}
+
+fn fill(
+    w: &Weights, cache: &mut [Option<(u64, [u8; 66])>], committed: &[u32], tokens: &[u32],
+    first: usize, rows: usize, host: &mut [u8],
 ) -> Result<()> {
-    debug_assert_eq!(out.len(), N_HEADS * HEAD_DIM);
-    let ple_w = w
-        .global
-        .ple
-        .as_ref()
-        .ok_or_else(|| Error::Format("checkpoint has no Engram layer".to_owned()))?;
-    let ng = w
-        .dir
-        .ngram
-        .as_ref()
-        .ok_or_else(|| Error::Format("checkpoint has no ngram table".to_owned()))?;
-    let idx = indices(
-        ctx,
-        &ple_w.layer_multipliers,
-        &ple_w.head_vocab_sizes,
-        &ple_w.head_offsets,
-    );
-    let shard_rows = u64::from(ng.shard_rows);
-    let mut touched: Vec<usize> = Vec::with_capacity(N_HEADS);
-    for (h, &r) in idx.iter().enumerate() {
-        // `indices` already folded `head_offsets[h]` into `r`; adding it again would
-        // address a second copy of every head's rows.
-        let global = u64::from(r);
-        let shard = usize::try_from(global / shard_rows).unwrap_or(0);
-        let local = global % shard_rows;
-        let shard_id = ng.shards[shard.min(ng.shards.len() - 1)] as usize;
-        let tre = &w.dir.tensors()[shard_id];
-        let shard_file = tre.shard as usize;
-        let bytes = w.dir.data(tre)?;
-        let at = nlen(local) * ROW_WORDS * 2;
-        if at + ROW_WORDS * 2 > bytes.len() {
-            return Err(Error::Format(format!("ngram row {global} leaves its shard")));
-        }
-        let bias = &ple_w.head_bias[h * HEAD_DIM..(h + 1) * HEAD_DIM];
-        decode_ngram_row(
-            &bytes[at..at + ROW_WORDS * 2],
-            ng.k,
-            Some(bias),
-            &mut out[h * HEAD_DIM..(h + 1) * HEAD_DIM],
-        )?;
-        if !touched.contains(&shard_file) {
-            touched.push(shard_file);
+    let ple = w.global.ple.as_ref().ok_or_else(|| Error::Format("checkpoint has no Engram layer".into()))?;
+    let ng = w.dir.ngram.as_ref().ok_or_else(|| Error::Format("checkpoint has no ngram table".into()))?;
+    let mut raw = [[[0u8; 66]; N_HEADS]; super::MAX_ROWS];
+    let mut misses = Vec::with_capacity(rows * N_HEADS);
+    for (r, heads) in raw.iter_mut().take(rows).enumerate() {
+        let t = first + r;
+        let (prev, start) = tail(committed, &tokens[..t]);
+        let ctx = window(tokens[t], &prev[start..], ple.eos);
+        let ids = indices(&ctx, &ple.layer_multipliers, &ple.head_vocab_sizes, &ple.head_offsets);
+        for (h, id) in ids.into_iter().enumerate() {
+            let global = u64::from(id);
+            let slot = id as usize % cache.len();
+            if let Some((key, bytes)) = cache[slot] {
+                if key == global {
+                    heads[h] = bytes;
+                    continue;
+                }
+            }
+            let shard_rows = u64::from(ng.shard_rows);
+            let shard = usize::try_from(global / shard_rows).unwrap_or(0);
+            let tre = &w.dir.tensors()[ng.shards[shard.min(ng.shards.len() - 1)] as usize];
+            let at = nlen(global % shard_rows) * ROW_WORDS * 2;
+            misses.push((r, h, global, slot, tre, at));
         }
     }
-    // Keep-out policy: the 10 GB table reads ~500 B/token at random; its
-    // pages must never compete with the 6 GB expert tier for page cache, so
-    // drop what this lookup touched (a repeat pays one 4 KiB read).
-    for shard in touched {
-        w.dir.drop_shard_pages(shard)?;
+    for &(_, _, _, _, tre, at) in &misses {
+        w.dir.advise_willneed_offset(tre, at, 66)?;
+    }
+    for &(r, h, global, slot, tre, at) in &misses {
+        let bytes = w.dir.data(tre)?.get(at..at + 66)
+            .ok_or_else(|| Error::Format(format!("ngram row {global} leaves its shard")))?;
+        raw[r][h].copy_from_slice(bytes);
+        cache[slot] = Some((global, raw[r][h]));
+    }
+    for &(_, _, _, _, tre, at) in &misses {
+        w.dir.advise_dontneed_offset(tre, at, 66)?;
+    }
+    for (r, heads) in raw.iter().take(rows).enumerate() {
+        for (h, packed) in heads.iter().enumerate() {
+            let mut decoded = [0.0; HEAD_DIM];
+            decode_ngram_row(packed, ng.k, Some(&ple.head_bias[h * HEAD_DIM..(h + 1) * HEAD_DIM]), &mut decoded)?;
+            let start = (r * N_HEADS + h) * HEAD_DIM * 4;
+            for (dst, value) in host[start..start + HEAD_DIM * 4].as_chunks_mut::<4>().0.iter_mut().zip(decoded) {
+                *dst = value.to_le_bytes();
+            }
+        }
     }
     Ok(())
 }
@@ -172,7 +184,6 @@ pub fn embed(
 /// Kernel or decode failures surface as [`Error`].
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "one engine pass over the PLE state"
 )]
 pub fn apply(
@@ -194,35 +205,25 @@ pub fn apply(
     let Some(dev) = plan.ple.as_mut() else {
         return Err(Error::Invalid("no PLE device state for a PLE checkpoint".to_owned()));
     };
-    // 1. host decode of each row's window into the pinned staging block.
-    let emb_bytes = rows * 2048 * 4;
-    let mut block = ring.alloc(emb_bytes)?;
-    let host = block.as_mut_slice();
-    for r in 0..rows {
-        let cur = rows_tokens[r];
-        let mut prev = committed.to_vec();
-        prev.extend_from_slice(&rows_tokens[..r]);
-        let tail = prev[prev.len().saturating_sub(2)..].to_vec();
-        let mut head_out = [0.0f32; N_HEADS * HEAD_DIM];
-        let ctx_w = window(cur, &tail, ple_w.eos);
-        embed(w, &ctx_w, &mut head_out)?;
-        let mut row = [0.0f32; 2048];
-        row.copy_from_slice(&head_out);
-        host[r * 2048 * 4..(r + 1) * 2048 * 4].copy_from_slice(&float_bytes(&row));
-    }
     let ple_emb = scratch.all("ple_emb");
-    // The plane holds rows * 2048 f32. The sync bounds the transfer before
-    // the ring rewinds: a later refill of the same pinned bytes must not
-    // race the copy still in flight.
-    sys::memcpy_async(
-        ple_emb.as_ptr().cast(),
-        block.ptr().cast(),
-        emb_bytes,
-        sys::MEMCPY_H2D,
-        compute.raw(),
-    )?;
-    compute.synchronize()?;
-    ring.reset();
+    for first in (0..rows).step_by(super::MAX_ROWS) {
+        let count = (rows - first).min(super::MAX_ROWS);
+        let bytes = count * 2048 * 4;
+        if dev.pending {
+            dev.copied.synchronize()?;
+            dev.pending = false;
+        }
+        fill(w, &mut dev.cache, committed, rows_tokens, first, count, dev.stage.as_mut_slice())?;
+        sys::memcpy_async(
+            ple_emb.range(first * 2048 * 4, bytes).as_ptr().cast(),
+            dev.stage.ptr().cast(), bytes, sys::MEMCPY_H2D, compute.raw(),
+        )?;
+        if let Err(err) = dev.copied.record(compute) {
+            compute.synchronize()?;
+            return Err(err);
+        }
+        dev.pending = true;
+    }
     // 2. the two projections off the same embedding plane.
     let key = scratch.all("ple_key");
     let val = scratch.all("ple_val");
@@ -298,6 +299,20 @@ pub fn apply(
         dev.live = 1 - dev.live;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn tail_matches_concatenation() {
+    for n in [0, 1, 2, 100] {
+        let committed: Vec<_> = (0..n).collect();
+        for r in 0..=5 {
+            let prefix = & [101, 102, 103, 104, 105][..r];
+            let joined = [committed.as_slice(), prefix].concat();
+            let (out, start) = tail(&committed, prefix);
+            assert_eq!(&out[start..], &joined[joined.len().saturating_sub(2)..]);
+        }
+    }
 }
 
 /// Little-endian f32 bytes of a slice.

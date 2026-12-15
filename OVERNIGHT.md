@@ -42,3 +42,8 @@
 - `2026-12-15T00:46-03:00` — **`TASK-19` Step 1 (`H8 + PSI self-eviction fix`) KEPT & COMMITTED:**
   - `Desk32` (`<= 5,100 MiB` VRAM, real `temp=1.0, top_k=20, top_p=0.95`, MTP-4): **`1.1 tok/s` (`5,403` SSD reads) -> `12.4 tok/s` (`0` SSD reads, `4,941 MiB` VRAM) — `+11.27×` speedup!**
   - `D64` (`--profile dedicated`): SSD reads `3,022 -> 1,660`, zero spurious `SsdOffload` wipe messages.
+- `2026-12-15T00:44-03:00` — **`TASK-19` Step 2 (`H1` `ple.rs` Engram fast-path) KEPT & COMMITTED:**
+  - Byte-exact greedy CLI parity (`4e71c6da...` on M4 & M0).
+  - `Desk32` (`<= 5,100 MiB`, `0` SSD reads): **`12.4 -> 13.8 tok/s` median (`15.1` max, `+11.3%`)**.
+  - `D32` (`--profile dedicated`, `0` SSD reads): **`22.5 -> 22.9 tok/s` median (`23.7` max, `0` SSD reads)**.
+  - `sm_61` `cuobjdump` on `exl3_moe_fused`: `down` `80/80/103/122` regs (`0` spills), specialized `gate/up` `48/80-98/95-105/101-118` regs (`0` spills), `NP=4` dynamic+static shared mem `35,968 B` (1 block/SM!).
