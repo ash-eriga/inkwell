@@ -1194,7 +1194,7 @@ pub fn had_in_pf(
     crate::sys::check_launch(ctx)
 }
 
-/// Transform gate/up, apply SwiGLU, and transform the 512-wide down input.
+/// Transform gate/up, apply `SwiGLU`, and transform the 512-wide down input.
 ///
 /// # Errors
 /// Invalid plane size or CUDA launch failure.
@@ -1346,7 +1346,7 @@ pub fn pf_dp4a_mode() -> u8 {
 }
 
 /// Producer feeding a prefill GEMM.
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub enum PfInput<'a> {
     /// Raw activation and input Hadamard scales.
     Had(&'a DeviceSlice, &'a DeviceSlice),
@@ -1360,10 +1360,11 @@ pub enum PfInput<'a> {
 /// Invalid shape or a CUDA launch failure.
 #[allow(clippy::too_many_arguments)]
 pub fn try_pf_fused(
-    src: PfInput<'_>, trel: &DeviceSlice, scratch: &DeviceSlice, t: &DeviceSlice,
+    src: PfInput<'_>, trel: &DeviceSlice, scratch: &DeviceSlice, output: &DeviceSlice,
     w_q8: Option<&DeviceSlice>,
     m: usize, k: usize, n: usize, rate: Rate, stream: &CudaStream,
 ) -> Result<bool> {
+    static STAGED_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     if !pf_dp4a_enabled() || m < 16 || !k.is_multiple_of(128) || !n.is_multiple_of(64) {
         return Ok(false);
     }
@@ -1373,38 +1374,37 @@ pub fn try_pf_fused(
     }
     let ctx = "exl3_try_pf_fused";
     let shape = shape(ctx, k, n, rate)?;
-    let q = scratch.range(bytes * 4, bytes);
+    let quantized = scratch.range(bytes * 4, bytes);
     let scales = scratch.range(bytes * 5, bytes / 4);
-    let (x, up, s0, s1, s2) = match src {
-        PfInput::Had(x, suh) if x.len() >= bytes * 4 && suh.len() >= k * 2 =>
-            (x.as_f32(), core::ptr::null(), suh.as_const_ptr().cast(),
+    let (input, up, s0, s1, s2) = match src {
+        PfInput::Had(input, suh) if input.len() >= bytes * 4 && suh.len() >= k * 2 =>
+            (input.as_f32(), core::ptr::null(), suh.as_const_ptr().cast(),
               core::ptr::null(), core::ptr::null()),
-        PfInput::SwiGlu(g, u, [gs, us, ds]) if k == 512 && g.len() >= bytes * 4
-            && u.len() >= bytes * 4 && [gs, us, ds].iter().all(|s| s.len() >= k * 2) =>
-            (g.as_f32(), u.as_f32().cast_const(), gs.as_const_ptr().cast(),
+        PfInput::SwiGlu(gate_row, up_row, [gs, us, ds]) if k == 512 && gate_row.len() >= bytes * 4
+            && up_row.len() >= bytes * 4 && [gs, us, ds].iter().all(|s| s.len() >= k * 2) =>
+            (gate_row.as_f32(), up_row.as_f32().cast_const(), gs.as_const_ptr().cast(),
              us.as_const_ptr().cast(), ds.as_const_ptr().cast()),
         _ => return Ok(false),
     };
-    static STAGED_MIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let w = w_q8.filter(|w| pf_dp4a_mode() == 2 && m >= *STAGED_MIN.get_or_init(|| {
+    let staged = w_q8.filter(|staged| pf_dp4a_mode() == 2 && m >= *STAGED_MIN.get_or_init(|| {
         std::env::var("INKWELL_EXL3_PF_DP4A_STAGED_MIN").ok()
             .and_then(|v| v.parse().ok()).filter(|v| (16..=129).contains(v)).unwrap_or(129)
     })
-        && k.checked_mul(n).is_some_and(|bytes| bytes <= w.len())
-        && (w.as_ptr() as usize).is_multiple_of(16))
-        .map_or(core::ptr::null_mut(), |w| w.as_ptr().cast());
+        && k.checked_mul(n).is_some_and(|bytes| bytes <= staged.len())
+        && (staged.as_ptr() as usize).is_multiple_of(16))
+        .map_or(core::ptr::null_mut(), |staged| staged.as_ptr().cast());
     // SAFETY: checked producer planes and disjoint Q8 scratch; GEMM uses the
     // same trellis/output contract as gemm_pf. Both launches share a stream.
     let launched = unsafe {
-        inkwell_exl3_try_pf_fused(trel.as_const_ptr().cast(), x, up, s0, s1, s2,
-            q.as_ptr().cast(), scales.as_f32(), t.as_f32(), dim(ctx, "m", m)?,
-            shape.tk, shape.tn, i32::from(rate.ka), i32::from(rate.halfk), w, stream.raw())
+        inkwell_exl3_try_pf_fused(trel.as_const_ptr().cast(), input, up, s0, s1, s2,
+            quantized.as_ptr().cast(), scales.as_f32(), output.as_f32(), dim(ctx, "m", m)?,
+            shape.tk, shape.tn, i32::from(rate.ka), i32::from(rate.halfk), staged, stream.raw())
     };
     if launched != 0 { crate::sys::check_launch(ctx)?; }
     Ok(launched != 0)
 }
 
-/// Slot-relative geometry for the grouped MoE projections.
+/// Slot-relative geometry for the grouped `MoE` projections.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct GroupedProj {
@@ -1438,6 +1438,7 @@ unsafe extern "C" {
 }
 
 /// Whether grouped prefill can launch on the current CUDA device.
+#[must_use]
 pub fn grouped_supported() -> bool {
     // SAFETY: the query has no pointer arguments.
     unsafe { inkwell_exl3_grouped_supported() != 0 }

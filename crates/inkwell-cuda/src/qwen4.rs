@@ -1415,19 +1415,19 @@ pub fn attn_online_fp16_rows(
     kv: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice, q: &DeviceSlice,
     gate: &DeviceSlice, out: &DeviceSlice, pos0: usize, rows: usize, stream: &CudaStream,
 ) -> Result<()> {
+    static PINGPONG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ctx = "qwen4_attn_online_fp16_rows";
     if !(16..=256).contains(&rows)
         || counts.len() < rows * 4 || ids.len() < rows * 2056 * 4
         || [q, gate, out].iter().any(|x| x.len() < rows * N_HEAD * HEAD_DIM * 4)
         || pos0.saturating_add(rows) > kv.len() / (4 * N_HEAD_KV * HEAD_DIM)
         || pos0.saturating_add(rows) > i32::MAX as usize
-        || kv.as_const_ptr() as usize % 16 != 0
+        || !(kv.as_const_ptr() as usize).is_multiple_of(16)
     {
         return Err(Error::Invalid("invalid online attention extents".into()));
     }
     // SAFETY: extents and vector-load alignment were validated above. The
     // kernel clamps list lengths and checks each sparse cell before loading.
-    static PINGPONG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let pingpong = *PINGPONG.get_or_init(|| {
         std::env::var("INKWELL_Q4_ATTN_ONLINE_PP").as_deref() == Ok("1")
     });
@@ -2469,6 +2469,7 @@ pub fn dp_fill(
 ///
 /// # Errors
 /// Invalid buffer extents or CUDA launch failure.
+#[expect(clippy::too_many_arguments, reason = "Thin CUDA wrapper exposes the required device planes and launch dimensions")]
 pub unsafe fn qsa_rows(
     idx: &DeviceSlice, q: &DeviceSlice, pools: &DeviceSlice, scores: &DeviceSlice,
     top: &DeviceSlice, rows: usize, stride: usize, stream: &CudaStream,
@@ -2551,7 +2552,7 @@ pub unsafe fn qsa_expand_rows(
 ) -> Result<()> {
     let ctx = "qwen4_qsa_expand_rows";
     if !(1..=32).contains(&rows) || top.len() / (512 * 4) < rows
-        || ids.len() / (2056 * 4) < rows || ids.as_ptr() as usize % 16 != 0
+        || ids.len() / (2056 * 4) < rows || !(ids.as_ptr() as usize).is_multiple_of(16)
         || [pools, ends, counts].iter().any(|x| x.len() / 4 < rows)
     {
         return Err(Error::Invalid("invalid QSA expansion extents".into()));

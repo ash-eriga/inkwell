@@ -731,7 +731,7 @@ fn e4m3_finite_roundtrips_and_midpoints() {
             let a = e4m3_decode(sign | b);
             assert_eq!(e4m3_encode(a as f32), sign | b);
             if b < 126 {
-                let mid = ((a + e4m3_decode(sign | (b + 1))) / 2.0) as f32;
+                let mid = f64::midpoint(a, e4m3_decode(sign | (b + 1))) as f32;
                 assert_eq!(e4m3_encode(mid), sign | (b + (b & 1)));
             }
         }

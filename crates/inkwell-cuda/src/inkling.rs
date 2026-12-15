@@ -990,10 +990,11 @@ unsafe extern "C" {
         weight: *mut f32, n: i32, omega: f32, hidden: i32, stream: crate::sys::cudaStream_t);
 }
 
-/// Apply LoopCD to a residual or raw logits on the specified stream.
+/// Apply `LoopCD` to a residual or raw logits on the specified stream.
 ///
 /// # Errors
 /// Invalid buffer extents or a CUDA launch failure.
+#[expect(clippy::too_many_arguments, clippy::fn_params_excessive_bools, reason = "Thin wrapper preserves the CUDA launch contract and its hidden-mode flag")]
 pub fn loopcd(z: &DeviceSlice, reference: &DeviceSlice, mask: Option<&DeviceSlice>,
     weight: Option<&DeviceSlice>, n: usize, omega: f32, hidden: bool,
     stream: &CudaStream) -> Result<()> {

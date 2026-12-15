@@ -1508,14 +1508,14 @@ fn nv_golden(k: &[f32], v: &[f32]) -> Vec<u8> {
     const MAG: [f32; 8] = [0., 0.5, 1., 1.5, 2., 3., 4., 6.];
     let mut cell = vec![0; 576];
     for (plane, x) in [k, v].into_iter().enumerate() {
-        for (b, group) in x.chunks_exact(16).enumerate() {
+        for (b, group) in x.as_chunks::<16>().0.iter().enumerate() {
             let max = group.iter().copied().filter(|x| x.is_finite()).map(f32::abs).fold(0., f32::max);
             let s = if max == 0. { 0 } else if max / 6. >= 448. { 126 } else {
                 (1..=126u8).min_by(|a,b| {
                     let da = (f64::from(max / 6.) - f64::from(nv_scale(*a))).abs();
                     let db = (f64::from(max / 6.) - f64::from(nv_scale(*b))).abs();
                     da.total_cmp(&db).then((a & 1).cmp(&(b & 1)))
-                }).unwrap()
+                }).expect("nonempty NVFP4 scale code range")
             };
             cell[512 + plane * 32 + b] = s;
             for (i, &x) in group.iter().enumerate() {
@@ -1523,7 +1523,7 @@ fn nv_golden(k: &[f32], v: &[f32]) -> Vec<u8> {
                 let m = if v >= 6. { 7 } else {
                     (0..8).min_by(|a,b| {
                         (v - MAG[*a]).abs().total_cmp(&(v - MAG[*b]).abs()).then((a & 1).cmp(&(b & 1)))
-                    }).unwrap()
+                    }).expect("nonempty NVFP4 magnitude code range")
                 };
                 let code = if m > 0 && x.is_sign_negative() { m | 8 } else { m };
                 cell[plane * 256 + b * 8 + i / 2] |= (code as u8) << (4 * (i & 1));
@@ -1541,7 +1541,7 @@ fn nv_i32(x: &[i32]) -> Vec<u8> {
 fn nvfp4_pack_scatter_golden() {
     with_ctx(|c| {
         let mut x = vec![0.; 8 * 512];
-        for (b, g) in x.chunks_exact_mut(16).enumerate() {
+        for (b, g) in x.as_chunks_mut::<16>().0.iter_mut().enumerate() {
             let s = nv_scale((b % 127) as u8);
             for (i, v) in g.iter_mut().enumerate() {
                 *v = s * [0., -0.25, 0.75, -1.25, 1.75, -2.5, 3.5, -5., 6., -6., 1., -4., 2., 3., 0., -0.][i];
@@ -1550,7 +1550,7 @@ fn nvfp4_pack_scatter_golden() {
             if b == 128 { g[0] = f32::MAX; }
             if b == 129 { g[0] = 6. * (nv_scale(24) + nv_scale(25)) / 2.; }
         }
-        let golden: Vec<_> = x.chunks_exact(512).flat_map(|g| nv_golden(g, g)).collect();
+        let golden: Vec<_> = x.as_chunks::<512>().0.iter().flat_map(|g| nv_golden(g, g)).collect();
         let d = c.upload_f32(&x);
         let dst = c.arena.alloc(golden.len()).unwrap();
         let slots = c.upload_bytes(&nv_i32(&[7, 6, 5, 4, 3, 2, 1, -1]));
@@ -1561,7 +1561,7 @@ fn nvfp4_pack_scatter_golden() {
         let read = |d| c.download_f32(d, golden.len() / 4, st).into_iter()
             .flat_map(|x| x.to_bits().to_le_bytes()).collect::<Vec<_>>();
         assert_eq!(read(dst), golden);
-        let want = std::iter::repeat_n(0, 576).chain(golden.chunks_exact(576).take(7).rev().flatten().copied()).collect::<Vec<_>>();
+        let want = std::iter::repeat_n(0, 576).chain(golden.as_chunks::<576>().0.iter().take(7).rev().flatten().copied()).collect::<Vec<_>>();
         assert_eq!(read(slab), want);
     });
 }
@@ -1572,7 +1572,7 @@ fn nvfp4_attention_matches_decoded_reference() {
         const G: usize = 4096;
         const N: usize = 64;
         let x: Vec<f32> = (0..N * 512).map(|i| ((i * 17 % 251) as f32 - 125.) / 83.).collect();
-        let packed: Vec<_> = x.chunks_exact(512).rev().zip(x.chunks_exact(512))
+        let packed: Vec<_> = x.as_chunks::<512>().0.iter().rev().zip(x.as_chunks::<512>().0.iter())
             .flat_map(|(k,v)| nv_golden(k, v)).collect();
         let slab = c.upload_bytes(&packed);
         let query: Vec<_> = (0..N * G).map(|i| ((i * 7 % 211) as f32 - 105.) / 83.).collect();

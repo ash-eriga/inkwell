@@ -160,8 +160,8 @@ fn silu_mul_extreme_gates_saturate_like_reference() {
             assert_eq!(r.is_finite(), t.is_finite(), "extreme silu at {i}");
         }
         // The saturation lanes are exact: silu(-100)=0, silu(100)=100.
-        assert_eq!(got[0], 0.0, "silu(-100)");
-        assert_eq!(got[1], 100.0 * y[1], "silu(100)");
+        assert_eq!(got[0].abs().to_bits(), 0, "silu(-100)");
+        assert_eq!(got[1].to_bits(), (100.0 * y[1]).to_bits(), "silu(100)");
     });
 }
 
@@ -263,7 +263,7 @@ fn argmax_matches_reference_with_ties_and_nan() {
         let got_vals = c.download_f32(oval, 4, &c.gpu.streams.compute);
         assert_eq!(got_ids, want_ids, "ids (ties -> lowest index, NaN -> never)");
         for (i, (&w, &g)) in want_vals.iter().zip(got_vals.iter()).enumerate() {
-            assert_eq!(w, g, "value row {i} (exact f32 compare)");
+            assert_eq!(w.to_bits(), g.to_bits(), "value row {i} (exact f32 compare)");
         }
         // all-equal row: every element ties, index 0 wins
         let x = vec![-2.5f32; n];
@@ -383,7 +383,7 @@ fn embed_gather_bit_exact_all_formats() {
                 let got = c.download_f32(out, tokens.len() * n_embd, &c.gpu.streams.compute);
                 let want = refops::embed_gather_ref_f32(&table, &tokens, n_embd, bf16_table);
                 for (i, (&w, &g)) in want.iter().zip(got.iter()).enumerate() {
-                    assert_eq!(w, g, "f32 out bf16_table={bf16_table} at {i} (want bits {:08x}, got bits {:08x})",
+                    assert_eq!(w.to_bits(), g.to_bits(), "f32 out bf16_table={bf16_table} at {i} (want bits {:08x}, got bits {:08x})",
                         w.to_bits(), g.to_bits());
                 }
                 // fp16 output
