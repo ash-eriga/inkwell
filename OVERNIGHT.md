@@ -105,3 +105,16 @@
 - `2026-12-15T04:15-03:00` — **`TASK-19` Step 10 (`H12` NP=5 native fused MoE) DISCARDED (honest regression on `Desk32`, confirmed `40 B` stack/`LDL` cost):**
   - Greedy parity `4e71c6da...` exact on M4 & M0, **but** regressed `Desk32` by `-1.1 tok/s` (`18.8 -> 17.7 tok/s`, `17.2/17.7/18.0`, `0` SSD reads, `+15 MiB` VRAM `4,957 MiB`) and `D32` (`24.2/24.6/24.8`, `0` SSD reads, `5,678 MiB`) did not beat Stage 1 (`24.8`). Reverted cleanly.
   - Note: Stage 2 (`H17 + H19`) hit a new `D32` peak of **`25.5 tok/s`** even with `618` SSD reads, while `Desk32` was `18.2`; bisecting `H17` alone next on the clean `6.9 GiB` RAM / `806 MiB` VRAM window, followed by `H20 + H22` zero-rebuild env sweeps (`FILL_THREADS`, `HC_NORM_F32`, `MTP_DRAFTS`, `MTP_MIN_PROB`).
+
+- `2026-12-15T04:24-03:00` — **`TASK-19` Step 11 (`H17` isolated DeltaNet fold + conv1d verify) DISCARDED:**
+  - Native `deltanet_verify_parity` 2/2 & greedy CLI parity `4e71c6da...` (M4 & M0) exact, **but** `H17` alone regressed `D32` (`24.2 -> 23.2 tok/s`, `23.1/23.2/23.8`, `0` SSD reads, `5,684 MiB`). Reverted cleanly. This isolates **`H19`** (`gemv_f16_b` warp geometry) as the driver behind Stage 2's `25.5 tok/s` `D32` peak!
+- `2026-12-15T05:05-03:00` — **`TASK-19` Step 12 (`H20` exact confidence-gated MTP + `H22` parallel resident fills) KEPT & COMMITTED + 10-arm zero-rebuild sweep:**
+  - Default greedy parity `4e71c6da...` exact on M4 & M0 (`4,942 MiB`).
+  - `HC_NORM_F32=1`: fast (`D32 25.2 med / 26.2 max`, `Desk32 19.5 med`, `0` SSD) **but** changed greedy parity hash (`e1b91b8f...`) due to FP32 vs FP64 RMSNorm rounding -> **kept OFF by default** to preserve exact parity!
+  - `H22 FILL_THREADS=4`: `Desk32` `18.5 -> 19.2 tok/s` (`+0.7`, `0` SSD, `4,938 MiB`).
+  - `H20 MTP_MIN_PROB=0.25` (100% distribution-preserving Leviathan-2023): `D32` `24.9` median (`25.2` max, `0` SSD, `5,671 MiB`).
+  - `MTP=2` (distribution-preserving): `Desk32` `20.7` median (`20.9` max, `0` SSD, `4,967 MiB`).
+  - **Best Combo (`FILL_THREADS=4 + MTP_MIN_PROB=0.25` at `MTP=4`, `HC_NORM_F32=0`):**
+    - **`D32` (`0` SSD reads): `25.0 tok/s` median (`24.4/25.0/25.1`, prefill `45.1`, `5,679 MiB`)!**
+    - **`Desk32` (`<= 5,100 MiB`, `0` SSD reads): `20.5 tok/s` median (`19.8/20.5/20.8`, prefill `43.4`, `4,943 MiB`)!**
+  - Next: test `H19` alone on top of `H20+H22`, plus multi-seed (`seed 42 & 7`) & `D64` verification of `f4 + p0.25` before promoting defaults and certifying `v0.2.0-dev17`.
