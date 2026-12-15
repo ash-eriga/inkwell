@@ -118,3 +118,10 @@
     - **`D32` (`0` SSD reads): `25.0 tok/s` median (`24.4/25.0/25.1`, prefill `45.1`, `5,679 MiB`)!**
     - **`Desk32` (`<= 5,100 MiB`, `0` SSD reads): `20.5 tok/s` median (`19.8/20.5/20.8`, prefill `43.4`, `4,943 MiB`)!**
   - Next: test `H19` alone on top of `H20+H22`, plus multi-seed (`seed 42 & 7`) & `D64` verification of `f4 + p0.25` before promoting defaults and certifying `v0.2.0-dev17`.
+
+- `2026-12-15T05:33-03:00` — **`TASK-19` Step 13 (`H19` isolated & multi-seed/64-token generalization check) + Final Polish & P2 Cleanup:**
+  - `H19` (`gemv_f16_b` geometry) DISCARDED cleanly: exact greedy parity `4e71c6da...`, `D32` `24.0/24.4/25.3` (`0` SSD, did not beat `25.0` median).
+  - Clean zero-SSD controls on committed `e2b214e` (defaults `FILL_THREADS=1`, `MTP_MIN_PROB=0.0`): **`D32 --seed 7 = 26.4 tok/s` median**, **`Desk32 --seed 7 = 18.2 tok/s` median**, **`D64 --seed 42 = 21.6 tok/s` median** (up `+41%` from baseline `D64` `15.3 tok/s` with `3,022` SSD reads -> `0` SSD reads!).
+  - Multi-seed `f4 + p0.25` arms hit external `qemu` SSD reads (`4,393..9,486`), so shipping defaults stay conservative (`FILL_THREADS=1`, `MTP_MIN_PROB=0.0`) with both typed opt-in knobs available cleanly (zero unknown-var warnings!).
+  - Applied and committed `overnight-polish-tests-rebased.zip` (recursive `build.rs` watches + watched-parent test + `PleRowCache` collision test + mmap advice fixture + PSI boundary tests) and `t19-p2-cleanup-no-h17.zip` (single-source CLI env registry, best-effort `ple.rs` `madvise`, dead `m_anchor`/`float_bytes` trim, `step.rs` DP guard alignment).
+  - Dispatched clean-HEAD `v0.2.0-dev17` full `--release` (LTO) certification (`verify-cpu.sh`, native strict CUDA Clippy, atomic install, `verify-gpu.sh` `dirty=false`/`head_matched`, and final release zero-SSD benchmarks).
