@@ -78,3 +78,8 @@
   - Gates: CPU gate 11s rc=0; module budget empty allowlist; engine lib 38/38 (incl. `high_headroom_ignores_partial_stalls_but_not_full_stalls`); stubbed strict Clippy 0 warnings.
   - `t19-stack-check.md` v3; reconcile zip marked superseded. Stack ready for Desktop GPU screens (queued behind RAM recovery).
 
+
+- `2026-12-15T01:48-03:00` — **PSI boundary test added (polish-tests v2):**
+  - `some_threshold_stays_one_gib_independent_of_reserve` pins authoritative semantics at reserve = 2 GiB (spare 1.5 GiB + some=25 stays RamActive; spare 0.5 GiB + some=25 trims; spare 1.5 GiB + full=25 trims). Test-only; engine lib green incl. new test.
+  - Desktop RAM recovering (`3,715,056 kB` at 01:48) but still below 4,500 MiB full-arm threshold; Desktop agent continues self-poll.
+
