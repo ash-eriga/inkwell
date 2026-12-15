@@ -135,6 +135,15 @@ pub struct Engine {
     pub h2d_ev: CudaEvent,
 }
 
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(work) = &self.plan.kv_ram_work {
+            // The writeback stream reads from the persistent arena.
+            let _ = work.synchronize();
+        }
+    }
+}
+
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The arenas, ring and streams own raw handles: report the shape only.

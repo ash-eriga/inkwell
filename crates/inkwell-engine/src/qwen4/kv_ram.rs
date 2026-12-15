@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing, VramArena};
-use inkwell_cuda::{qwen4 as k, stream::CudaStream, sys};
+use inkwell_cuda::{CudaEvent, PinnedBlock, qwen4 as k, stream::CudaStream, sys};
 
 use super::profile;
 
@@ -94,6 +94,49 @@ fn wave(rows: &[Vec<i32>], capacity: usize) -> (usize, BTreeSet<i32>) {
 pub(super) struct Layer {
     bytes: Vec<u8>,
     seats: Seats,
+    pending: [Option<Writeback>; 2],
+    next: usize,
+}
+
+#[derive(Debug)]
+struct Writeback {
+    block: PinnedBlock,
+    done: CudaEvent,
+    live: std::ops::Range<usize>,
+}
+
+impl Writeback {
+    fn retire(&mut self, bytes: &mut [u8]) -> Result<()> {
+        self.done.synchronize()?;
+        let range = self.live.start * B..self.live.end * B;
+        let len = range.len();
+        bytes[range].copy_from_slice(&self.block.as_slice()[..len]);
+        self.live.end = self.live.start;
+        Ok(())
+    }
+}
+
+fn truncate_live(live: &mut std::ops::Range<usize>, end: usize) {
+    live.end = live.end.min(end).max(live.start);
+}
+
+#[test]
+fn writeback_rewind_preserves_only_pending_prefix() {
+    let mut first = 8..12;
+    let mut second = 12..16;
+    truncate_live(&mut first, 10);
+    truncate_live(&mut second, 10);
+    assert_eq!(first, 8..10);
+    assert!(second.is_empty());
+    truncate_live(&mut first, 0);
+    assert!(first.is_empty());
+}
+
+impl Drop for Writeback {
+    fn drop(&mut self) {
+        // A pending DMA still owns the pinned destination, even after rewind.
+        let _ = self.done.synchronize();
+    }
 }
 
 impl Layer {
@@ -106,11 +149,14 @@ impl Layer {
         for page in bytes.chunks_mut(4096) {
             std::hint::black_box(page)[0] = 0;
         }
-        Ok(Self { bytes, seats: Seats::new(cap, SEATS) })
+        Ok(Self { bytes, seats: Seats::new(cap, SEATS), pending: [None, None], next: 0 })
     }
 
     pub(super) fn truncate(&mut self, end: usize) {
         self.seats.invalidate(end);
+        for slot in self.pending.iter_mut().flatten() {
+            truncate_live(&mut slot.live, end);
+        }
     }
 }
 
@@ -122,9 +168,17 @@ pub(super) struct Work {
     ids: DeviceSlice,
     counts: DeviceSlice,
     keep: bool,
+    copy: CudaStream,
+    ready: CudaEvent,
+    copied: CudaEvent,
+    writeback: std::cell::RefCell<PinnedRing>,
 }
 
 impl Work {
+    pub(super) fn synchronize(&self) -> Result<()> {
+        self.copy.synchronize()
+    }
+
     pub(super) fn bytes(&self) -> usize {
         self.packed.len() + self.stage.len() + self.scatter_ids.len()
             + self.ids.len() + self.counts.len()
@@ -138,7 +192,42 @@ impl Work {
             ids: arena.alloc(rows * STRIDE * 4)?,
             counts: arena.alloc(rows * 4)?,
             keep: inkwell_core::runtime_config::startup_var("INKWELL_Q4_KV_CACHE").as_deref() != Ok("0"),
+            copy: CudaStream::new()?,
+            ready: CudaEvent::dependency()?,
+            copied: CudaEvent::dependency()?,
+            writeback: std::cell::RefCell::new(PinnedRing::new(24 * (rows * B + 256), rows * B + 256)?),
         })
+    }
+
+    fn writeback(&self, layer: &mut Layer, packed: &DeviceSlice, pos: usize, rows: usize,
+                 stream: &CudaStream) -> Result<()> {
+        let slot = &mut layer.pending[layer.next];
+        if slot.is_none() {
+            *slot = Some(Writeback {
+                block: self.writeback.borrow_mut().alloc(self.packed.len())?,
+                done: CudaEvent::dependency()?,
+                live: 0..0,
+            });
+        }
+        let slot = slot.as_mut().expect("writeback slot initialized");
+        if slot.live.is_empty() {
+            slot.done.synchronize()?;
+        } else {
+            slot.retire(&mut layer.bytes)?;
+        }
+        self.ready.record(stream)?;
+        self.ready.wait(&self.copy)?;
+        let queued = sys::memcpy_async(slot.block.ptr().cast(), packed.as_const_ptr().cast(),
+            rows * B, sys::MEMCPY_D2H, self.copy.raw())
+            .and_then(|()| slot.done.record(&self.copy))
+            .and_then(|()| self.copied.record(&self.copy));
+        if let Err(error) = queued {
+            self.copy.synchronize()?;
+            return Err(error);
+        }
+        slot.live = pos..pos + rows;
+        layer.next = (layer.next + 1) % layer.pending.len();
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,6 +247,8 @@ impl Work {
             return Err(Error::Invalid("invalid NVFP4 KV selection".into()));
         }
         let packed = self.packed.range(0, rows * B);
+        // The preceding copy can overlap attention, but not overwrite of its source.
+        self.copied.wait(stream)?;
         k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)?;
         if !self.keep { layer.seats.invalidate(0); }
         let first = i32::try_from(pos).map_err(|_| Error::Invalid("KV position exceeds i32".into()))?;
@@ -167,12 +258,7 @@ impl Work {
         debug_assert_eq!(new.len(), rows);
         upload_ids(&self.scatter_ids, new.iter().map(|&(_, s)| s), ring, stream)?;
         k::kv_scatter_nvfp4(&packed, &self.scatter_ids, slab, rows, stream)?;
-        let append = ring.alloc(rows * B)?;
-        sys::memcpy_async(append.ptr().cast(), packed.as_const_ptr().cast(), rows * B,
-            sys::MEMCPY_D2H, stream.raw())?;
-        stream.synchronize()?;
-        layer.bytes[pos * B..end * B].copy_from_slice(&append.as_slice()[..rows * B]);
-        ring.reset();
+        self.writeback(layer, &packed, pos, rows, stream)?;
 
         let row_bytes = k::N_HEAD * k::HEAD_DIM * 4;
         let mut first = 0;
@@ -186,6 +272,11 @@ impl Work {
             let old_count = entrants.iter().take_while(|&&(c, _)| c < pos).count();
             profile::count("kv_ram_bytes_h2d", (old_count * B) as u64);
             if old_count != 0 {
+                for slot in layer.pending.iter_mut().flatten() {
+                    if entrants[..old_count].iter().any(|&(cell, _)| slot.live.contains(&cell)) {
+                        slot.retire(&mut layer.bytes)?;
+                    }
+                }
                 let mut pinned = ring.alloc(old_count * B)?;
                 for (i, &(c, _)) in entrants[..old_count].iter().enumerate() {
                     pinned.as_mut_slice()[i * B..(i + 1) * B]
