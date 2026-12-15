@@ -86,9 +86,9 @@ fn render(theme: Theme, title: &str, subtitle: &str, items: &[(String, String)],
     let mut text = format!("{}\n  {}\n", theme.accent(&clean(title)), theme.ice(&clean(subtitle)));
     for (i, (label, desc)) in items.iter().enumerate() {
         let mark = if i == active { theme.accent("›") } else { " ".into() };
-        let (group, label) = label.split_once('\n').map_or(("", label.as_str()), |v| v);
+        let (group, label) = label.split_once('\n').unwrap_or(("", label.as_str()));
         if !group.is_empty() { let _ = writeln!(text, "  {}", theme.muted(&clean(group))); }
-        let (label, badge) = label.split_once(" | ").map_or((label, ""), |v| v);
+        let (label, badge) = label.split_once(" | ").unwrap_or((label, ""));
         let label = clean(label);
         let label = if i == active { theme.accent(&label) } else { label };
         let marker = checked.map_or_else(|| format!("{}.", i + 1), |flags| {

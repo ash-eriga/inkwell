@@ -417,6 +417,39 @@ fn configured_args(args: &[String], mut cfg: config::UserConfig) -> Result<(Vec<
     Ok((filtered, cfg))
 }
 
+#[cfg(feature = "server")]
+#[test]
+fn bench_and_serve_apply_config_before_loading_backend() {
+    const CHILD: &str = "INKWELL_CONFIG_COMMAND_TEST";
+    let keys = ["INKWELL_Q4_VRAM_RESERVE_MB", "INKWELL_Q4_KV_MODE", "INKWELL_MTP_DRAFTS"];
+    if let Ok(mode) = std::env::var(CHILD) {
+        let (command, explicit) = mode.split_once(':').unwrap();
+        let mut cfg = config::UserConfig::default();
+        cfg.resources.vram_reserve_mib = 777;
+        cfg.defaults.mtp_drafts = Some(4);
+        cfg.save().unwrap();
+        let err = run(&[command.into(), "--invalid-test-option".into()]).unwrap_err();
+        assert!(err.to_string().contains("--invalid-test-option"));
+        let expected = if explicit == "yes" { ["888", "fp16_vram", "2"] } else { ["777", "nvfp4_ram", "4"] };
+        assert_eq!(keys.map(|key| std::env::var(key).unwrap()), expected.map(str::to_owned));
+        return;
+    }
+    let base = std::env::temp_dir().join(format!("inkwell-config-command-{}", std::process::id()));
+    for command in ["bench", "serve"] {
+        for explicit in ["yes", "no"] {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", "bench_and_serve_apply_config_before_loading_backend"])
+                .env(CHILD, format!("{command}:{explicit}"))
+                .env("XDG_CONFIG_HOME", base.join(format!("{command}-{explicit}")));
+            for (key, value) in keys.into_iter().zip(["888", "fp16_vram", "2"]) {
+                if explicit == "yes" { child.env(key, value); } else { child.env_remove(key); }
+            }
+            assert!(child.status().unwrap().success());
+        }
+    }
+    std::fs::remove_dir_all(base).unwrap();
+}
+
 fn configured_opts(args: &[String], prompt: &mut Option<String>, cfg: config::UserConfig) -> Result<CliRunOpts, CliError> {
     let (filtered, cfg) = configured_args(args, cfg)?;
     let mut opts = parse_run_opts(&filtered, prompt)?;
@@ -580,6 +613,7 @@ fn bench_runtime(backend: &dyn Backend) -> Option<(usize, bool, &'static str, us
     { let _ = backend; None }
 }
 
+#[expect(clippy::fn_params_excessive_bools, reason = "mirrors the --require-ram flag")]
 fn check_bench_ram(backend: &dyn Backend, require: bool) -> Result<(), CliError> {
     if !require { return Ok(()); }
     match bench_runtime(backend) {
@@ -641,13 +675,11 @@ fn bench(args: &[String]) -> Result<(), CliError> {
         println!("  warmup {pass}: {:.1} tok/s decode | {:.1} tok/s prefill", stats.decode_tps(), stats.prefill_tps());
         check_bench_ram(backend.as_ref(), require_ram)?;
     }
-    let mut decode = Vec::with_capacity(passes);
-    let mut prefill = 0.0f64;
+    let mut measured = Vec::with_capacity(passes);
     for pass in 0..passes {
         let stats = backend.generate(&ids, &params, &cancel, &mut |_| true)?;
         check_bench_ram(backend.as_ref(), require_ram)?;
-        decode.push(stats.decode_tps());
-        prefill += stats.prefill_tps();
+        measured.push((stats.decode_tps(), stats.prefill_tps()));
         println!(
             "  pass {pass}: {} tok out | {:.1} tok/s decode | {:.1} tok/s prefill | {}",
             stats.completion_tokens,
@@ -656,21 +688,27 @@ fn bench(args: &[String]) -> Result<(), CliError> {
             stats.finish_reason
         );
     }
-    decode.sort_by(f64::total_cmp);
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "pass counts stay far below 2^53"
-    )]
-    let pass_count = passes as f64;
-    let median = decode.get(decode.len() / 2).copied().unwrap_or(0.0);
+    let (min, median, max, prefill) = bench_summary(&mut measured);
     println!(
-        "prefill {:.1} tok/s | decode min {:.1} / median {median:.1} / max {:.1} tok/s over {} passes",
-        prefill / pass_count,
-        decode.first().copied().unwrap_or(0.0),
-        decode.last().copied().unwrap_or(0.0),
-        passes
+        "prefill {prefill:.1} tok/s | decode min {min:.1} / median {median:.1} / max {max:.1} tok/s over {passes} passes"
     );
     Ok(())
+}
+
+#[expect(clippy::cast_precision_loss, reason = "pass count fits in f64")]
+fn bench_summary(measured: &mut [(f64, f64)]) -> (f64, f64, f64, f64) {
+    let prefill = measured.iter().map(|p| p.1).sum::<f64>() / measured.len() as f64;
+    measured.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let pick = |index: usize| measured.get(index).map_or(0.0, |p| p.0);
+    (pick(0), pick(measured.len() / 2), pick(measured.len().saturating_sub(1)), prefill)
+}
+
+#[test]
+fn bench_summary_ignores_warmup() {
+    let mut passes = [(0.1, 9999.0), (40.0, 600.0), (20.0, 300.0), (30.0, 900.0)];
+    let (min, median, max, prefill) = bench_summary(&mut passes[1..]);
+    assert_eq!([min, median, max, prefill].map(f64::to_bits),
+        [20.0_f64, 30.0, 40.0, 600.0].map(f64::to_bits));
 }
 
 /// `inkwell info`: what a checkpoint is, or the local catalog.

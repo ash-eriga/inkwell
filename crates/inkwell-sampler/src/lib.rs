@@ -478,6 +478,7 @@ pub struct SampleDist(Vec<(u32, f64)>);
 
 #[cfg(test)]
 #[test]
+#[allow(clippy::float_cmp, clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn speculative_verification_preserves_target_marginal() {
     let p = SampleDist(vec![(0, 0.2), (1, 0.3), (2, 0.5)]);
     let q = SampleDist(vec![(0, 0.6), (1, 0.4)]);
@@ -639,7 +640,7 @@ impl SamplerScratch {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    #[expect(clippy::many_single_char_names, clippy::wildcard_imports, clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "SIMD lane indexing and exact argmax comparisons")]
+    #[allow(clippy::many_single_char_names, clippy::wildcard_imports, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     unsafe fn scan_top_k_avx2(&mut self, logits: &[f32], mut i: usize) -> usize {
         use core::arch::x86_64::*;
         let mut worst = key_logit((self.heap[0] >> 32) as u32);
@@ -680,7 +681,7 @@ impl SamplerScratch {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "sse2")]
-    #[expect(clippy::many_single_char_names, clippy::wildcard_imports, clippy::cast_sign_loss, clippy::cast_possible_truncation, reason = "SIMD lane indexing and exact argmax comparisons")]
+    #[allow(clippy::many_single_char_names, clippy::wildcard_imports, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
     unsafe fn scan_top_k_sse2(&mut self, logits: &[f32], mut i: usize) -> usize {
         use core::arch::x86_64::*;
         let mut worst = key_logit((self.heap[0] >> 32) as u32);
@@ -896,7 +897,7 @@ fn argmax(logits: &[f32]) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-#[expect(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp, reason = "SIMD lane indexing and exact argmax comparisons")]
+#[allow(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp)]
 unsafe fn argmax_avx512(logits: &[f32]) -> usize {
     use core::arch::x86_64::*;
     const BLOCK: usize = 4096;
@@ -947,7 +948,7 @@ unsafe fn argmax_avx512(logits: &[f32]) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-#[expect(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp, reason = "SIMD lane indexing and exact argmax comparisons")]
+#[allow(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp)]
 unsafe fn argmax_block_avx2(logits: &[f32]) -> usize {
     use core::arch::x86_64::*;
     const BLOCK: usize = 4096;
@@ -990,7 +991,7 @@ unsafe fn argmax_block_avx2(logits: &[f32]) -> usize {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
-#[expect(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp, reason = "SIMD lane indexing and exact argmax comparisons")]
+#[allow(clippy::wildcard_imports, clippy::needless_range_loop, clippy::float_cmp)]
 unsafe fn argmax_block_sse2(logits: &[f32]) -> usize {
     use core::arch::x86_64::*;
     const BLOCK: usize = 4096;
@@ -1251,6 +1252,56 @@ unsafe fn finite_max_avx2(logits: &[f32]) -> f32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn speculative_marginal_with_filters_and_penalties() {
+        let target = test_logits(64);
+        let mut draft = target.clone();
+        draft.rotate_left(3);
+        for (temperature, top_k) in [(1.0, 20), (0.7, 40)] {
+            for penalties in [Penalties::default(), Penalties {
+                repeat: 1.2, presence: 0.25, frequency: 0.15, last_n: 16,
+            }] {
+                let sampler = Sampler { temperature, top_k, top_p: 0.95, min_p: 0.05 };
+                let mut scratch = SamplerScratch::new(top_k);
+                let penalized = |mut logits: Vec<f32>| {
+                    apply_penalties(&mut logits, &[7, 7, 4, 14, 14, 15], &penalties);
+                    logits
+                };
+                let mut p_logits = penalized(target.clone());
+                let mut q_logits = penalized(draft.clone());
+                p_logits[7] = 10.0;
+                q_logits[4] = 10.0;
+                let p = sampler.distribution(&p_logits, &mut scratch);
+                let q = sampler.distribution(&q_logits, &mut scratch);
+                let overlap: f64 = p.0.iter().map(|&(id, mass)| mass.min(q.prob(id))).sum();
+                let residual: f64 = p.0.iter().map(|&(id, mass)| (mass - q.prob(id)).max(0.0)).sum();
+                assert!(residual > 0.0);
+                for &(id, mass) in &p.0 {
+                    let predicted = mass.min(q.prob(id)) + (1.0 - overlap)
+                        * (mass - q.prob(id)).max(0.0) / residual;
+                    assert!((mass - predicted).abs() < 1e-12);
+                }
+                let mut rng = Rng::new(129);
+                let mut counts = [0; 64];
+                for _ in 0..100_000 {
+                    let id = q.sample(&mut rng);
+                    counts[p.verify(&q, id, &mut rng).err().unwrap_or(id) as usize] += 1;
+                }
+                let chi: f64 = (0..64_u32).map(|id| {
+                    let expected = p.prob(id) * 100_000.0;
+                    let observed = f64::from(counts[id as usize]);
+                    if expected == 0.0 {
+                        assert_eq!(counts[id as usize], 0);
+                        0.0
+                    } else {
+                        (observed - expected).powi(2) / expected
+                    }
+                }).sum();
+                assert!(chi < 4.0 * f64::from(u32::try_from(p.0.len()).unwrap()) + 10.0, "chi-square={chi}");
+            }
+        }
+    }
+
     #[expect(clippy::cast_precision_loss, reason = "test data, precision loss wanted")]
     fn test_logits(n: usize) -> Vec<f32> {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
@@ -1323,6 +1374,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::float_cmp, clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     fn rng_streams_are_distinct_and_uniform_below_one() {
         let mut a = Rng::new(1);
         let mut b = Rng::new(2);
@@ -1451,6 +1503,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::float_cmp, clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     fn penalties_count_repeated_tokens_and_ignore_out_of_range() {
         let mut logits = vec![10.0f32; 50];
         let recent = [3u32, 3, 3, 1000, 7];
@@ -1520,6 +1573,7 @@ mod tests {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 #[test]
+#[allow(clippy::float_cmp, clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn sse2_matches_scalar_and_avx2_across_tails() {
     for n in (4096..4160).chain([248_320]) {
         for zero_max in [false, true] {

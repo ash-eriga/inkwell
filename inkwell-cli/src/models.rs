@@ -76,7 +76,7 @@ fn sweep_stale_staging_dirs(dir: &Path) {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
             let name = entry.file_name();
             let Some((slug, pid)) = name.to_str().and_then(|v| v.rsplit_once(".partial.").or_else(|| v.rsplit_once(".old."))) else { continue; };
-            if !slug.contains("--") || pid.parse::<u32>().ok().filter(|&n| n > 0).is_none() { continue; }
+            if !slug.contains("--") || pid.parse::<u32>().ok().is_none_or(|n| n == 0) { continue; }
             if std::fs::metadata(Path::new("/proc").join(pid)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
@@ -116,7 +116,7 @@ fn sha256_hex(data: &[u8]) -> String {
     buf.resize(data.len() + pad_len, 0);
     buf.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in buf.chunks_exact(64) {
+    for chunk in buf.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([

@@ -211,6 +211,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seeded_pressure_stress_and_all_preload() {
+        let mut cache = SmartMemory::new("all", 512, 2 * MIB).unwrap();
+        cache.reserve = 3072 * MIB;
+        cache.tier = None;
+        let mut seed = 42_u32;
+        for step in 0..1000_u32 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (avail, psi) = match step % 10 {
+                0 | 1 => (4096, 0.0),
+                2 => (3072 - 1 - seed as usize % 50, 0.0),
+                3..=6 => (3456 + seed as usize % 256, 0.0),
+                7 => (3900, 20.0),
+                8 => (500, 0.0),
+                _ => (3700, 0.0),
+            };
+            let before = cache.keys.len();
+            let warning = cache.last_warning;
+            cache.update(&PressureSample { available: avail * MIB, some: Some(psi), ..PressureSample::default() });
+            if step % 10 == 2 {
+                let trim = ((3072 - avail + 256) * MIB).div_ceil(cache.slab.stride);
+                assert!(before > trim);
+                assert_eq!(cache.keys.len(), before - trim);
+                assert_eq!(cache.tier, Some(MemoryTier::RamConstrained));
+            }
+            if (avail * MIB) + before * cache.slab.stride < cache.reserve {
+                assert_eq!(cache.tier, Some(MemoryTier::SsdOffload));
+                assert_eq!(cache.target, 0);
+            }
+            if (3..=6).contains(&(step % 10)) {
+                assert_eq!(cache.tier, Some(MemoryTier::RamConstrained));
+                assert_eq!(cache.last_warning, warning);
+            }
+            let mut id = 0;
+            while cache.can_preload() {
+                cache.admit((step, id), &[1]);
+                id += 1;
+            }
+            if step == 0 { assert_eq!(cache.keys.len(), 288); }
+            if step % 10 == 1 { assert_eq!(cache.keys.len(), 512); }
+            assert_eq!(cache.keys.len(), cache.slots.iter().flatten().count());
+            assert_eq!(cache.keys.len() + cache.free.len(), cache.slots.len());
+        }
+    }
+
+    #[test]
     fn explicit_off_does_not_create_cache_and_empty_eviction_returns() {
         assert!(SmartMemory::new("off", 3, 4096).is_none());
         assert!(SmartMemory::new("0", 3, 4096).is_none());

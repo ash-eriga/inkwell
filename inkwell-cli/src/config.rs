@@ -206,11 +206,11 @@ fn my_models_legacy_and_stale_paths() {
     let mut json = serde_json::to_value(UserConfig::default()).unwrap();
     json.as_object_mut().unwrap().remove("my_models");
     let mut cfg: UserConfig = serde_json::from_value(json).unwrap();
-    assert!(cfg.my_models.is_empty());
+    assert_eq!(cfg.my_models, Vec::<std::path::PathBuf>::new());
     cfg.my_models.push(PathBuf::from("/nonexistent-inkwell-test-checkpoint"));
     let cfg: UserConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
     assert_eq!(cfg.my_models.len(), 1);
-    assert!(cfg.effective_my_models().is_empty());
+    assert_eq!(cfg.effective_my_models(), Vec::<std::path::PathBuf>::new());
 }
 
 #[test]

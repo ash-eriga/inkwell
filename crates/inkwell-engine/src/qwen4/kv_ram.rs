@@ -246,6 +246,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn seeded_wave_and_rollback_keep_seat_bijection() {
+        let mut seats = Seats::new(64, 8);
+        let mut seed = 23_u32;
+        for step in 0..200 {
+            let mut needed = BTreeSet::new();
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                needed.insert(i32::try_from(seed >> 26).unwrap());
+            }
+            if step % 3 == 0 { seats.invalidate(step % 64); }
+            let misses = needed.iter().filter(|&&id| seats.cell_to_slot[usize::try_from(id).unwrap()] < 0).count();
+            assert_eq!(seats.plan_wave(&needed).len(), misses);
+            for id in needed {
+                let slot = usize::try_from(seats.cell_to_slot[usize::try_from(id).unwrap()]).unwrap();
+                assert_eq!(seats.slot_owner[slot], id);
+            }
+            for (slot, &id) in seats.slot_owner.iter().enumerate() {
+                if id < 0 {
+                    assert!(seats.free_list.contains(&u32::try_from(slot).unwrap()));
+                } else {
+                    assert_eq!(seats.cell_to_slot[usize::try_from(id).unwrap()], i32::try_from(slot).unwrap());
+                }
+            }
+            assert_eq!(seats.free_list.len(), seats.slot_owner.iter().filter(|&&id| id < 0).count());
+        }
+    }
+
+    #[test]
     fn wave_protects_hits_and_evicts_oldest() {
         let mut s = Seats::new(10, 3);
         assert_eq!(s.plan_wave(&[0, 1, 2].into()), [(0, 0), (1, 1), (2, 2)]);

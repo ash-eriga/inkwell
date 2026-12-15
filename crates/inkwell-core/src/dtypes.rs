@@ -114,7 +114,7 @@ mod tests {
     fn exl3_rates_round_trip() {
         for bpw in [1.5f32, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0] {
             let k = Exl3K::from_bpw(bpw).expect("shipped rate");
-            assert_eq!(k.bpw(), bpw);
+            assert_eq!(k.bpw().to_bits(), bpw.to_bits());
         }
         assert_eq!(Exl3K::K3.trellis_size(), 8);
         assert!(Exl3K::from_bpw(6.0).is_err());

@@ -288,7 +288,7 @@ fn rollback_to(root: &Path, wrapper: &Path) -> Result<(), String> {
             .unwrap_or(std::time::UNIX_EPOCH);
         installed.push((mtime, name));
     }
-    installed.sort_by(|a, b| b.0.cmp(&a.0));
+    installed.sort_by_key(|a| std::cmp::Reverse(a.0));
     let Some((_, prev)) = installed.first() else {
         return Err("no previous version installed to roll back to".to_owned());
     };
@@ -336,7 +336,7 @@ fn prune_old_versions(root: &Path, keep_tag: &str) {
             .unwrap_or(std::time::UNIX_EPOCH);
         list.push((mtime, p, name));
     }
-    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.sort_by_key(|a| std::cmp::Reverse(a.0));
     // Keep current + 1 previous version for instant rollback.
     let mut kept = 0usize;
     for (_, path, name) in list {
