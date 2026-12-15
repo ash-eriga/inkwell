@@ -58,3 +58,12 @@
 - `2026-12-15T01:02-03:00` — **`TASK-19` Step 5 (`H4` `qwen4_topk.cu`) DISCARDED (honest regression on real `sm_61`):**
   - `topk_parity` 1/1 passed & greedy parity `4e71c6da...` exact, **but** two-pass GPU top-k tile sort regressed both arms (`D32: 23.8 -> 23.0 tok/s`, `Desk32: 16.9 -> 16.1 tok/s`, `+4 MiB` VRAM). Discarded cleanly.
   - Kept the 4-line `crates/inkwell-cuda/build.rs` directory `rerun-if-changed` bugfix caught during H4 screening!
+- `2026-12-15T01:09-03:00` — **`TASK-19` Step 6 (`H5` multi-row static CUDA graphs) DISCARDED (honest regression + VRAM cost):**
+  - Greedy parity `4e71c6da...` exact & zero CUDA errors, **but** added `+52–58 MiB` VRAM (`4941 -> 4999`, `5677 -> 5729`), regressed `D32` (`23.8 -> 22.9 tok/s`), and pushed `Desk32` into RAM pressure / `wall_timeout`. Discarded cleanly.
+
+- `2026-12-15T01:36-03:00` — **`TASK-19` candidate stack assembled; Desktop GPU screening paused on `ram_low` (Ash's java/rustc/claude sessions, MemAvailable 3,524 MiB < 4,500 MiB threshold):**
+  - UpCloud verified conflict-free composed stack: `Wave45+H8+H1+H2+H6+H10+H15a+H14+H9+H12` (CPU gate 62s, 148 passed/6 ignored, engine 36/36, empty-allowlist budget, 0 Clippy warnings).
+  - **H17** (fused multi-slot DeltaNet fold + fused conv1d ring verify, 270->30 launches/group, bit-exact) published by d19f5c4a: `integration/h17-deltanet-fold-conv-fused.zip`.
+  - Dispatched d2c6de85 to extend stack check with H17 + overnight-polish-tests (CPU-only, UpCloud).
+  - Queued Desktop screens (when RAM recovers): H10 matched zero-SSD re-check, then H15a -> H14 -> H9 -> H12 -> H17 -> polish-tests, each with hillclimb build + greedy parity `4e71c6da...` (M4 & M0) + D32/Desk32 arms; then MTP=2/3 sweep.
+
