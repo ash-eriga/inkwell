@@ -15,7 +15,7 @@ jobs:
       - run: rustup toolchain install 1.93.1 --profile minimal --component clippy
       - run: rustup run 1.93.1 sh scripts/verify-cpu.sh
   eval-replays:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
