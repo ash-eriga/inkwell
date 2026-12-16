@@ -3,12 +3,37 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from evaluator_fixtures import EVAL_DIR
-from inkwell_eval.sandbox import UnixHttpConnection, official_command
+from inkwell_eval.sandbox import SandboxUnavailable, UnixHttpConnection, official_command
 
 
 class OfficialIsolationTests(unittest.TestCase):
+    def test_cuda_runtime_binding_exposes_only_the_selected_file(self):
+        with tempfile.TemporaryDirectory(prefix="inkwell-cuda-runtime-") as tmp:
+            root = Path(tmp)
+            model, work = root / "model", root / "work"
+            model.mkdir()
+            work.mkdir()
+            runtime = root / "libcudart.so.12"
+            runtime.write_text("runtime")
+            (root / "private").write_text("not mounted")
+            exe = "/usr/bin/python3"
+            program = (
+                "import os; from pathlib import Path;"
+                "assert os.environ['LD_LIBRARY_PATH']=='/inkwell-cuda';"
+                "assert list(Path('/inkwell-cuda').iterdir())==[Path('/inkwell-cuda/libcudart.so.12')];"
+                "assert Path('/inkwell-cuda/libcudart.so.12').read_text()=='runtime';"
+                f"assert not Path({str(root / 'private')!r}).exists()"
+            )
+            args = [exe, "-c", program, "--model", str(model)]
+            with patch.dict("os.environ", {"INKWELL_EVAL_CUDART": str(runtime)}):
+                subprocess.run(official_command(args, exe, str(model), work), check=True, timeout=5)
+            with patch.dict("os.environ", {"INKWELL_EVAL_CUDART": "relative"}):
+                with self.assertRaisesRegex(SandboxUnavailable, "absolute CUDA runtime"):
+                    official_command(args, exe, str(model), work)
+
     def test_run_and_serve_cannot_read_grader_files_or_use_host_network(self):
         with tempfile.TemporaryDirectory(prefix="inkwell-boundary-") as tmp:
             root = Path(tmp)

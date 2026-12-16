@@ -125,9 +125,11 @@ protocol error (no receipt written).
   usage (cross-checked against stderr stats, still untrusted), and `[DONE]` are recorded. Server startup is
   measured separately from episode latency.
 
-On the official runner, the binary needs a CUDA driver and runtime available
-inside the sandbox's system library mounts. A binary whose runtime exists only
-under a developer's home directory is not a deployable input to this runner.
+On the official runner, the sandbox mounts NVIDIA driver module metadata
+read-only. It also mounts only the CUDA 12 runtime library if found under the
+runner's `INKWELL_CUDA_HOME`, `CUDA_HOME`, standard toolkit paths, or the CUDA
+build's default toolkit directory. For another layout, set the trusted
+runner's `INKWELL_EVAL_CUDART` to the absolute path of `libcudart.so.12`.
 Usage agreement checks wire consistency, not an independent token recount.
 The receipt records prefill/decode milliseconds and the configured draft limit.
 The draft limit is not an MTP acceptance measurement.
