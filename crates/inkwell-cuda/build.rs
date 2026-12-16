@@ -47,8 +47,12 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_CUDA_CC));
     let cuda_lib = cuda_home.join("targets/x86_64-linux/lib");
+    let nvcc = env::var_os("NVCC").map_or_else(|| cuda_home.join("bin/nvcc"), PathBuf::from);
+    let gxx = env::var_os("INKWELL_NVCC_CXX").map_or_else(|| PathBuf::from(
+        "/home/ash/.local/share/mise/installs/conda-gxx-linux-64/13.4.0/bin/x86_64-conda-linux-gnu-g++",
+    ), PathBuf::from);
 
-    for name in ["CUDA_HOME", "INKWELL_CUDA_HOME", "INKWELL_CUDA_CC", "INKWELL_CUDA_ARCH", "INKWELL_CUDA_CACHE_DIR", "NVCC"] {
+    for name in ["CUDA_HOME", "INKWELL_CUDA_HOME", "INKWELL_CUDA_CC", "INKWELL_CUDA_ARCH", "INKWELL_CUDA_CACHE_DIR", "NVCC", "INKWELL_NVCC_CXX"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed={}", manifest.join("build.rs").display());
@@ -68,6 +72,8 @@ fn main() {
     if !cuda_lib.join("libcudart.so").exists() {
         panic!("libcudart.so not found under {}", cuda_lib.display());
     }
+    assert!(nvcc.is_file(), "nvcc not found at {}; set NVCC to its path", nvcc.display());
+    assert!(gxx.is_file(), "nvcc host C++ compiler not found at {}; set INKWELL_NVCC_CXX to a compatible compiler", gxx.display());
 
     let kernels = manifest.join("kernels");
     let include = kernels.join("include");
@@ -148,10 +154,6 @@ fn main() {
     }
 
     let archive = out_dir.join("libinkwell_cuda.a");
-    let nvcc = env::var_os("NVCC").map_or_else(|| cuda_home.join("bin/nvcc"), PathBuf::from);
-    let gxx = PathBuf::from(
-        "/home/ash/.local/share/mise/installs/conda-gxx-linux-64/13.4.0/bin/x86_64-conda-linux-gnu-g++",
-    );
     let ch2 = manifest.join("ch2");
     for tool in [&nvcc, &gxx, &ch2.join("build_nopless.py")] {
         if tool.is_file() {
@@ -162,8 +164,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let mut extra_objects = Vec::new();
-    if nvcc.is_file() && gxx.is_file() {
-
+    {
         let env = NVCC_ENV.iter().map(|name| format!("{:?}", env::var_os(name))).collect::<Vec<_>>();
         let env = env.iter().map(String::as_str).collect::<Vec<_>>();
         let version = compiler_version(&nvcc);
