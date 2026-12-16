@@ -58,9 +58,11 @@ fn full_inference_queue_returns_retry_after() {
     let addr = listener.local_addr().unwrap();
     let worker = std::thread::spawn(move || {
         let (tx, rx) = mpsc::sync_channel(MAX_PENDING_JOBS);
+        let mock = crate::backend::MockBackend::new();
         let info = ServerInfo {
             model_id: "inkling-2-mini-mock".into(), max_ctx: 4096,
-            kind: inkwell_core::ModelKind::Inkling2Mini, default_effort: 0.0,
+            default_effort: 0.0,
+            prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
             created: 1, jobs: Some(tx), active_conns: AtomicU64::new(0),
         };
         for _ in 0..64 {
@@ -101,18 +103,19 @@ fn start_server(reply: Vec<GenChunk>) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     listener.set_nonblocking(true).expect("nonblocking listener");
+    let backend = crate::backend::MockBackend::with_reply(reply);
     let info = ServerInfo {
         model_id: "inkling-2-mini-mock".to_owned(),
         max_ctx: 4096,
-        kind: inkwell_core::ModelKind::Inkling2Mini,
         default_effort: 0.0,
+        prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
         created: 1,
         jobs: None,
         active_conns: AtomicU64::new(0),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
-    let backend: Box<dyn Backend> = Box::new(crate::backend::MockBackend::with_reply(reply));
+    let backend: Box<dyn Backend> = Box::new(backend);
     let handle = std::thread::spawn(move || {
         serve_with(listener, backend, info, &stop_thread);
     });

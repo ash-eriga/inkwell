@@ -1,4 +1,12 @@
 use crate::{config, FLAGS, SUBCOMMANDS, CliError, GenParams, run, unknown_runtime_env};
+use crate::backend::{
+    BackendProvenance, DeclaredSampling, ModelSamplingConfig, SamplingConfigProvenance,
+    SamplingConfigState,
+};
+use crate::chat_template::ChatMessage;
+use crate::prepared::{
+    PrepareContext, PrepareError, PreparedRequest, RequestSurface, SamplingFieldSource,
+};
 use super::args::{suggest, nearest, edit_distance, parse_port, parse_ctx, parse_run_opts};
 use super::bench::{parse_bench, resize_prompt, bench_summary};
 #[cfg(not(feature = "cuda"))]
@@ -164,4 +172,235 @@ fn bench_summary_ignores_warmup() {
     #[cfg(not(feature = "cuda"))]
     fn bench_does_not_fall_back_to_mock() {
         assert!(matches!(bench(&args(&["--passes", "2"])), Err(CliError::Runtime(_))));
+    }
+
+    fn loaded_context() -> PrepareContext {
+        let declared = DeclaredSampling {
+            do_sample: Some(true),
+            temperature: Some(1.0),
+            top_k: Some(20),
+            top_p: Some(0.95),
+            min_p: None,
+        };
+        let params = declared.to_params();
+        let model_sampling = ModelSamplingConfig {
+            params,
+            provenance: SamplingConfigProvenance {
+                state: SamplingConfigState::Loaded,
+                path: Some("/models/qwen4/generation_config.json".to_owned()),
+                error: None,
+                do_sample: Some(true),
+                declared_fields: vec!["do_sample", "temperature", "top_k", "top_p"],
+            },
+            declared: Some(declared),
+        };
+        let backend = BackendProvenance {
+            backend: "engine",
+            model_id: "qwen4-test".to_owned(),
+            model_kind: "qwen4_35b_a3b",
+            model_path: Some("/models/qwen4".to_owned()),
+            max_ctx: 4096,
+            sampling_config: model_sampling.provenance.clone(),
+            runtime: None,
+        };
+        PrepareContext {
+            backend,
+            model_sampling,
+            kind: inkwell_core::ModelKind::Qwen4_35BA3B,
+            strict_eval: false,
+        }
+    }
+
+    fn chat_message() -> Vec<ChatMessage> {
+        vec![ChatMessage {
+            role: "user".to_owned(),
+            content: "hello".to_owned(),
+            ..ChatMessage::default()
+        }]
+    }
+
+    #[test]
+    fn prepared_requests_share_template_sampling_and_provenance() {
+        let context = loaded_context();
+        let messages = chat_message();
+        let requested = GenParams::default();
+        let run = PreparedRequest::prepare_chat(
+            &context,
+            &messages,
+            &[],
+            0.0,
+            &requested,
+            RequestSurface::Run,
+        )
+        .unwrap();
+        let serve = PreparedRequest::prepare_chat(
+            &context,
+            &messages,
+            &[],
+            0.0,
+            &requested,
+            RequestSurface::ServeChat,
+        )
+        .unwrap();
+        assert_eq!(run.parts, serve.parts);
+        assert_eq!(run.params.temperature.to_bits(), 1.0f32.to_bits());
+        assert_eq!(run.params.top_k, 20);
+        assert_eq!(run.params.top_p.to_bits(), 0.95f32.to_bits());
+        assert_eq!(run.params.min_p.to_bits(), 0.05f32.to_bits());
+        assert!(run.params.chat_mode);
+        assert_eq!(run.stop_policy.max_tokens, run.params.max_tokens);
+        let fields: Vec<_> = run
+            .provenance
+            .sampling
+            .fields
+            .iter()
+            .map(|field| (field.field, field.source))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("temperature", SamplingFieldSource::CheckpointConfig),
+                ("top_p", SamplingFieldSource::CheckpointConfig),
+                ("top_k", SamplingFieldSource::CheckpointConfig),
+                ("min_p", SamplingFieldSource::EngineDefault),
+            ]
+        );
+
+        let raw = PreparedRequest::prepare_raw(
+            &context,
+            "raw prompt".to_owned(),
+            &requested,
+            RequestSurface::ServeCompletion,
+        )
+        .unwrap();
+        assert_eq!(raw.parts.len(), 1);
+        assert_eq!(raw.parts[0].text, "raw prompt");
+        assert!(!raw.params.chat_mode);
+        assert_eq!(raw.params.top_k, 20);
+        let report = run.eval_report();
+        assert_eq!(report["schema"], 1);
+        assert_eq!(report["surface"], "run");
+        assert_eq!(report["backend"]["model_id"], "qwen4-test");
+        assert_eq!(
+            report["sampling"]["provenance"]["fields"][3]["source"],
+            "engine_default"
+        );
+    }
+
+    #[test]
+    fn strict_eval_rejects_fallback_and_degenerate_sampling() {
+        let mut context = loaded_context();
+        context.strict_eval = true;
+        let messages = chat_message();
+        let ok = PreparedRequest::prepare_chat(
+            &context,
+            &messages,
+            &[],
+            0.0,
+            &GenParams::default(),
+            RequestSurface::Run,
+        )
+        .unwrap();
+        assert!(ok.provenance.strict_eval);
+
+        let greedy = GenParams {
+            temperature: 0.0,
+            sampling_overrides: 1,
+            ..GenParams::default()
+        };
+        let err = PreparedRequest::prepare_chat(
+            &context,
+            &messages,
+            &[],
+            0.0,
+            &greedy,
+            RequestSurface::Run,
+        )
+        .expect_err("greedy is diagnostic, not strict official");
+        assert!(matches!(err, PrepareError::Request(_)), "{err}");
+        assert!(err.to_string().contains("temperature=0.0 from explicit"));
+
+        let degenerate = GenParams {
+            top_p: 0.0,
+            sampling_overrides: 2,
+            ..GenParams::default()
+        };
+        let err = PreparedRequest::prepare_chat(
+            &context,
+            &messages,
+            &[],
+            0.0,
+            &degenerate,
+            RequestSurface::Run,
+        )
+        .expect_err("top_p=0 collapses");
+        assert!(matches!(err, PrepareError::Request(_)), "{err}");
+
+        let top_one = GenParams { top_k: 1, sampling_overrides: 4, ..GenParams::default() };
+        let err = PreparedRequest::prepare_chat(
+            &context, &messages, &[], 0.0, &top_one, RequestSurface::Run,
+        ).expect_err("top_k=1 is greedy regardless of temperature");
+        assert!(err.to_string().contains("top_k=1 from explicit"));
+
+        let mut missing = context.clone();
+        missing.model_sampling = ModelSamplingConfig::built_in();
+        missing.backend.sampling_config = missing.model_sampling.provenance.clone();
+        let err = PreparedRequest::prepare_chat(
+            &missing,
+            &messages,
+            &[],
+            0.0,
+            &GenParams::default(),
+            RequestSurface::Run,
+        )
+        .expect_err("mock or missing config cannot be strict");
+        assert!(matches!(err, PrepareError::ModelConfig(_)), "{err}");
+        assert!(err.to_string().contains("generation_config.json"));
+
+        let mut disabled = context.clone();
+        disabled.model_sampling.provenance.do_sample = Some(false);
+        disabled.backend.sampling_config = disabled.model_sampling.provenance.clone();
+        let err = PreparedRequest::prepare_chat(
+            &disabled,
+            &messages,
+            &[],
+            0.0,
+            &GenParams::default(),
+            RequestSurface::Run,
+        )
+        .expect_err("do_sample=false cannot be strict");
+        assert!(matches!(err, PrepareError::ModelConfig(_)), "{err}");
+    }
+
+    #[test]
+    fn run_accepts_prompt_file_and_stdin_sources() {
+        let mut prompt = None;
+        let opts = parse_run_opts(&args(&["--prompt-file", "/tmp/prompt.txt"]), &mut prompt).unwrap();
+        assert_eq!(opts.prompt_file.as_deref(), Some("/tmp/prompt.txt"));
+        assert!(prompt.is_none());
+
+        let mut prompt = None;
+        let opts = parse_run_opts(&args(&["--stdin", "--strict-eval"]), &mut prompt).unwrap();
+        assert!(opts.read_stdin);
+        assert!(opts.strict_eval);
+        assert!(prompt.is_none());
+
+        let mut prompt = None;
+        assert!(parse_run_opts(&args(&["--prompt-file", "a", "--stdin"]), &mut prompt).is_err());
+        let mut prompt = None;
+        assert!(parse_run_opts(&args(&["-p", "a", "--stdin"]), &mut prompt).is_err());
+
+        let mut reader = std::io::Cursor::new(b"line one\nline two".as_slice());
+        assert_eq!(
+            super::run::read_prompt_from(&mut reader).unwrap(),
+            "line one\nline two"
+        );
+
+        let path = std::env::temp_dir().join(format!("inkwell-prompt-file-{}", std::process::id()));
+        std::fs::write(&path, "from file").unwrap();
+        let path_arg = path.to_string_lossy().into_owned();
+        let mut prompt = None;
+        let opts = parse_run_opts(&args(&["--prompt-file", &path_arg]), &mut prompt).unwrap();
+        assert_eq!(super::run::resolve_prompt(&opts, prompt).unwrap(), "from file");
+        std::fs::remove_file(path).unwrap();
     }

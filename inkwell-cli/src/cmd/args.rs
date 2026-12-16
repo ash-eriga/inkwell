@@ -152,6 +152,9 @@ pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Re
             }
             "--system" => opts.system = Some(next_val(args, &mut index, arg)?),
             "--prompt" | "-p" => *prompt = Some(next_val(args, &mut index, arg)?),
+            "--prompt-file" => opts.prompt_file = Some(next_val(args, &mut index, arg)?),
+            "--stdin" => opts.read_stdin = true,
+            "--strict-eval" => opts.strict_eval = true,
             "--no-stats" => opts.show_stats = false,
             other => {
                 if is_sampling_flag(other) {
@@ -168,6 +171,14 @@ pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Re
             }
         }
         index += 1;
+    }
+    let sources = usize::from(prompt.is_some())
+        + usize::from(opts.prompt_file.is_some())
+        + usize::from(opts.read_stdin);
+    if sources > 1 {
+        return Err(CliError::Usage(
+            "use one prompt source: positional/-p, --prompt-file, or --stdin".to_owned(),
+        ));
     }
     Ok(opts)
 }

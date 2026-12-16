@@ -12,6 +12,7 @@ mod config;
 mod hardware;
 mod models;
 mod onboarding;
+mod prepared;
 mod theme;
 mod update;
 mod cmd;
@@ -34,6 +35,9 @@ const FLAGS: &[&str] = &[
     "--effort",
     "--system",
     "--prompt",
+    "--prompt-file",
+    "--stdin",
+    "--strict-eval",
     "--no-stats",
     "--max-tokens",
     "--temperature",
@@ -218,6 +222,9 @@ OPTIONS:
     --effort <level>   none/low/medium/high/xhigh or 0.0-0.99 (default 0)
     --system <text>    system prompt
     -p, --prompt <t>   prompt, as an alternative to the positional one
+    --prompt-file <p>  read the prompt from a file (run only)
+    --stdin            read the prompt from stdin (run only)
+    --strict-eval      strict sampling/config validation with stderr provenance
     --no-stats         hide reasoning traces and the timing line
     --max-tokens <n>   tokens to generate at most
     --temperature <f>  sampling temperature (0 is greedy)

@@ -1,6 +1,8 @@
 use std::sync::atomic::AtomicBool;
 use inkwell_core::ModelKind;
-use super::types::{EngineError, GenParams, GenChunk, GenStats};
+use super::types::{
+    EngineError, GenParams, GenChunk, GenStats, ModelSamplingConfig, SamplingConfigState,
+};
 use super::mock::MockBackend;
 use super::{Backend, boundary::stream_boundary};
 use super::completion_budget;
@@ -161,4 +163,51 @@ fn generation_json_defaults_respect_explicit_zero() {
     assert_eq!(p.temperature.to_bits(), 0.0f32.to_bits());
     assert_eq!(p.top_k, 20);
     assert_eq!(p.min_p.to_bits(), 0.05f32.to_bits());
+}
+
+#[test]
+fn checkpoint_sampling_config_records_loaded_and_fallback_origins() {
+    let base = std::env::temp_dir().join(format!("inkwell-sampling-config-{}", std::process::id()));
+    let valid = base.join("valid");
+    std::fs::create_dir_all(&valid).unwrap();
+    std::fs::write(
+        valid.join("generation_config.json"),
+        r#"{"do_sample":true,"temperature":1.0,"top_k":20,"top_p":0.95}"#,
+    )
+    .unwrap();
+    let cfg = ModelSamplingConfig::from_checkpoint(&valid);
+    assert_eq!(cfg.provenance.state, SamplingConfigState::Loaded);
+    assert_eq!(cfg.provenance.do_sample, Some(true));
+    assert_eq!(
+        cfg.provenance.declared_fields,
+        vec!["do_sample", "temperature", "top_k", "top_p"]
+    );
+    assert!(cfg
+        .provenance
+        .path
+        .as_deref()
+        .is_some_and(|path| path.ends_with("generation_config.json")));
+    assert_eq!(cfg.params.temperature.to_bits(), 1.0f32.to_bits());
+    assert_eq!(cfg.params.top_k, 20);
+    assert_eq!(cfg.params.top_p.to_bits(), 0.95f32.to_bits());
+    assert_eq!(cfg.params.min_p.to_bits(), 0.05f32.to_bits());
+    assert_eq!(cfg.declared.as_ref().and_then(|d| d.min_p), None);
+
+    let invalid = base.join("invalid");
+    std::fs::create_dir_all(&invalid).unwrap();
+    std::fs::write(invalid.join("generation_config.json"), "{not json").unwrap();
+    let cfg = ModelSamplingConfig::from_checkpoint(&invalid);
+    assert_eq!(cfg.provenance.state, SamplingConfigState::Invalid);
+    assert!(cfg.provenance.error.is_some());
+    assert!(cfg.declared.is_none());
+    assert_eq!(cfg.params.temperature.to_bits(), GenParams::default().temperature.to_bits());
+
+    let missing = base.join("missing");
+    let cfg = ModelSamplingConfig::from_checkpoint(&missing);
+    assert_eq!(cfg.provenance.state, SamplingConfigState::Missing);
+    assert!(cfg.provenance.error.is_some());
+    assert!(cfg.declared.is_none());
+    assert_eq!(cfg.params.top_k, GenParams::default().top_k);
+
+    std::fs::remove_dir_all(&base).unwrap();
 }

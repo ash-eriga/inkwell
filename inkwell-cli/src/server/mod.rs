@@ -21,6 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use crate::backend::{Backend, EngineError};
 use crate::chat_template::parse_effort;
+use crate::prepared::{
+    emit_context_provenance, validate_strict_context, PrepareContext,
+};
 use admission::{ServerInfo, InferJob, dispatch_job};
 use http::write_error;
 use routes::{ROUTES, handle_conn};
@@ -63,6 +66,8 @@ pub struct ServeOpts {
     pub ctx: usize,
     /// Reasoning effort for requests that omit `reasoning_effort`.
     pub default_effort: String,
+    /// Strict evaluation sampling/config mode.
+    pub strict_eval: bool,
 }
 
 /// Serve until SIGINT, loading nothing: the caller passes a ready backend.
@@ -73,6 +78,11 @@ pub struct ServeOpts {
 /// [`EngineError::Internal`] when the listener cannot bind.
 pub fn run_server(opts: &ServeOpts, backend: Box<dyn Backend>) -> Result<(), EngineError> {
     let default_effort = parse_effort(Some(&opts.default_effort))?;
+    let prepare = PrepareContext::from_backend(backend.as_ref(), opts.strict_eval.into());
+    if opts.strict_eval {
+        validate_strict_context(&prepare).map_err(|error| EngineError::Unsupported(error.to_string()))?;
+        emit_context_provenance("serve-startup", &prepare);
+    }
     let addr = format!("{}:{}", opts.host, opts.port);
     let listener = TcpListener::bind(&addr).map_err(|e| {
         eprintln!("inkwell serve: failed to bind {addr}: {e}");
@@ -100,8 +110,8 @@ pub fn run_server(opts: &ServeOpts, backend: Box<dyn Backend>) -> Result<(), Eng
     let info = ServerInfo {
         model_id: backend.model_id().to_owned(),
         max_ctx: backend.max_ctx(),
-        kind: backend.model_kind(),
         default_effort,
+        prepare,
         created: unix_secs(),
         jobs: None,
         active_conns: AtomicU64::new(0),

@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use inkwell_core::ModelKind;
 use super::Backend;
-use super::types::{EngineError, GenParams, GenChunk, GenStats};
+use super::types::{BackendProvenance, EngineError, GenParams, GenChunk, GenStats, model_kind_name};
 
 /// GPU-free backend with a deterministic toy tokenizer and a canned reply.
 ///
@@ -51,6 +51,18 @@ impl Backend for MockBackend {
 
     fn model_kind(&self) -> ModelKind {
         ModelKind::Inkling2Mini
+    }
+
+    fn provenance(&self) -> BackendProvenance {
+        BackendProvenance {
+            backend: "mock",
+            model_id: self.model_id().to_owned(),
+            model_kind: model_kind_name(self.model_kind()),
+            model_path: None,
+            max_ctx: self.ctx,
+            sampling_config: self.sampling_config().provenance,
+            runtime: None,
+        }
     }
 
     fn encode(&self, text: &str, special: bool) -> Result<Vec<u32>, EngineError> {

@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self};
 use std::sync::Arc;
 use serde_json::{json, Value};
-use crate::backend::GenParams;
-use crate::chat_template::{render_parts, ChatMessage, PromptPart};
+use crate::chat_template::ChatMessage;
+use crate::prepared::{PrepareError, PreparedRequest, RequestSurface};
 use super::{MAX_TOKENIZE_BYTES, TOKENIZE_TIMEOUT, DEFAULT_MAX_TOKENS};
 use super::admission::{ServerInfo, PromptInput, InferJob, submit_job, await_tokens};
 use super::http::{HttpRequest, read_request, write_json, write_error_with_headers, write_error, write_no_content};
@@ -168,10 +168,17 @@ pub(super) fn respond_error(stream: &mut TcpStream, error: &HttpError) -> Result
 /// A chat request that passed every check and is ready to queue.
 #[derive(Debug)]
 pub(super) struct PreparedChat {
-    pub(super) parts: Vec<PromptPart>,
-    pub(super) params: GenParams,
+    pub(super) request: PreparedRequest,
     pub(super) stream: bool,
     pub(super) include_usage: bool,
+}
+
+fn prepare_http_error(error: PrepareError) -> HttpError {
+    match error {
+        PrepareError::Engine(error) => invalid_request(error.to_string()),
+        PrepareError::Request(message) => invalid_request(message),
+        PrepareError::ModelConfig(message) => (500, "internal_error", message),
+    }
 }
 
 /// Parse, validate and render a chat request body.
@@ -208,8 +215,6 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
             tool_calls: parse_api_tool_calls(message.tool_calls.as_deref()).map_err(invalid_request)?,
         });
     }
-    let parts =
-        render_parts(&messages, &tools, effort, info.kind).map_err(|e| invalid_request(e.to_string()))?;
     let max_tokens = request
         .max_completion_tokens
         .or(request.sampling.max_tokens)
@@ -220,9 +225,17 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
         .sampling
         .to_gen(PromptKind::Chat, max_tokens)
         .map_err(invalid_request)?;
+    let prepared = PreparedRequest::prepare_chat(
+        &info.prepare,
+        &messages,
+        &tools,
+        effort,
+        &params,
+        RequestSurface::ServeChat,
+    )
+    .map_err(prepare_http_error)?;
     Ok(PreparedChat {
-        parts,
-        params,
+        request: prepared,
         stream: request.stream,
         include_usage: request
             .stream_options
@@ -237,6 +250,7 @@ pub(super) fn handle_chat(stream: &mut TcpStream, body: &[u8], info: &ServerInfo
         Ok(prepared) => prepared,
         Err(error) => return respond_error(stream, &error),
     };
+    prepared.request.emit_eval_provenance_if_strict();
     let id = next_id("chatcmpl");
     let context = ReplyContext {
         id: &id,
@@ -246,9 +260,10 @@ pub(super) fn handle_chat(stream: &mut TcpStream, body: &[u8], info: &ServerInfo
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let job = InferJob {
-        prompt: PromptInput::Chat {
-            parts: prepared.parts,
-            params: prepared.params,
+        prompt: PromptInput::Prepared {
+            parts: prepared.request.parts,
+            params: prepared.request.params,
+            strict_eval: info.prepare.strict_eval,
         },
         cancel: Arc::clone(&cancel),
         reply: tx,
@@ -267,8 +282,7 @@ pub(super) fn handle_chat(stream: &mut TcpStream, body: &[u8], info: &ServerInfo
 /// A completion request that passed every check and is ready to queue.
 #[derive(Debug)]
 pub(super) struct PreparedCompletion {
-    pub(super) prompt: String,
-    pub(super) params: GenParams,
+    pub(super) request: PreparedRequest,
     pub(super) stream: bool,
 }
 
@@ -313,9 +327,15 @@ pub(super) fn prepare_completion(body: &[u8], info: &ServerInfo) -> Result<Prepa
             request.sampling.max_tokens.unwrap_or(DEFAULT_MAX_TOKENS),
         )
         .map_err(invalid_request)?;
-    Ok(PreparedCompletion {
+    let prepared = PreparedRequest::prepare_raw(
+        &info.prepare,
         prompt,
-        params,
+        &params,
+        RequestSurface::ServeCompletion,
+    )
+    .map_err(prepare_http_error)?;
+    Ok(PreparedCompletion {
+        request: prepared,
         stream: request.stream,
     })
 }
@@ -326,6 +346,7 @@ pub(super) fn handle_completions(stream: &mut TcpStream, body: &[u8], info: &Ser
         Ok(prepared) => prepared,
         Err(error) => return respond_error(stream, &error),
     };
+    prepared.request.emit_eval_provenance_if_strict();
     let id = next_id("cmpl");
     let context = ReplyContext {
         id: &id,
@@ -335,9 +356,10 @@ pub(super) fn handle_completions(stream: &mut TcpStream, body: &[u8], info: &Ser
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let job = InferJob {
-        prompt: PromptInput::Raw {
-            text: prepared.prompt,
-            params: prepared.params,
+        prompt: PromptInput::Prepared {
+            parts: prepared.request.parts,
+            params: prepared.request.params,
+            strict_eval: info.prepare.strict_eval,
         },
         cancel: Arc::clone(&cancel),
         reply: tx,

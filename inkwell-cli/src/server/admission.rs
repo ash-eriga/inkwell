@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats};
 use crate::chat_template::{encode_parts, PromptPart};
+use crate::prepared::PrepareContext;
 use super::STOP_SERVER;
 use super::routes::HttpError;
 
@@ -12,8 +13,8 @@ use super::routes::HttpError;
 pub(super) struct ServerInfo {
     pub(super) model_id: String,
     pub(super) max_ctx: usize,
-    pub(super) kind: inkwell_core::ModelKind,
     pub(super) default_effort: f32,
+    pub(super) prepare: PrepareContext,
     pub(super) created: u64,
     pub(super) jobs: Option<SyncSender<InferJob>>,
     pub(super) active_conns: AtomicU64,
@@ -39,19 +40,13 @@ impl ServerInfo {
 /// A queued job, already validated and rendered.
 #[derive(Debug)]
 pub(super) enum PromptInput {
-    /// Chat prompt rendered to template/content parts.
-    Chat {
-        /// Prompt parts.
+    /// Prompt prepared through the shared request path.
+    Prepared {
+        /// Rendered prompt parts.
         parts: Vec<PromptPart>,
-        /// Sampling knobs.
+        /// Resolved sampling knobs.
         params: GenParams,
-    },
-    /// Raw completion prompt text.
-    Raw {
-        /// Prompt text.
-        text: String,
-        /// Sampling knobs.
-        params: GenParams,
+        strict_eval: bool,
     },
     /// Text to tokenize, without generation.
     Tokenize {
@@ -111,23 +106,16 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob) {
         cancel,
         reply,
     } = job;
-    let (ids, params) = match prompt {
-        PromptInput::Chat { parts, params } => {
+    let (ids, params, strict_eval) = match prompt {
+        PromptInput::Prepared { parts, params, strict_eval } => {
             match encode_parts(&|text, special| backend.encode(text, special), &parts) {
-                Ok(ids) => (ids, params),
+                Ok(ids) => (ids, params, strict_eval),
                 Err(error) => {
                     let _ = reply.send(job_error(&error));
                     return;
                 }
             }
         }
-        PromptInput::Raw { text, params } => match backend.encode(&text, false) {
-            Ok(ids) => (ids, params),
-            Err(error) => {
-                let _ = reply.send(job_error(&error));
-                return;
-            }
-        },
         PromptInput::Tokenize { text, special } => {
             let answer = if cancel.load(Ordering::Relaxed) {
                 Err(JobEvent::Err {
@@ -151,6 +139,9 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob) {
     });
     match result {
         Ok(stats) => {
+            if strict_eval {
+                stats.emit_eval_stats();
+            }
             let _ = reply.send(JobEvent::Done(stats));
         }
         Err(error) => {

@@ -15,7 +15,6 @@ mod engine;
 #[cfg(test)]
 mod tests;
 #[cfg(any(feature = "cuda", test))]
-#[cfg(any(feature = "cuda", test))]
 fn completion_budget(ctx: usize, prompt: usize, requested: usize) -> usize {
     requested.min(ctx.saturating_sub(prompt))
 }
@@ -24,7 +23,15 @@ mod boundary;
 
 use std::sync::atomic::AtomicBool;
 use inkwell_core::ModelKind;
-pub use types::{EngineError, GenParams, GenChunk, GenStats};
+pub use types::{
+    model_kind_name, BackendProvenance, EngineError, GenChunk, GenParams,
+    GenStats, ModelSamplingConfig, SamplingConfigProvenance,
+    SamplingConfigState,
+};
+#[cfg(test)]
+pub use types::DeclaredSampling;
+#[cfg(feature = "cuda")]
+use types::RuntimeProvenance;
 #[cfg(test)]
 pub use mock::MockBackend;
 #[cfg(feature = "cuda")]
@@ -48,7 +55,30 @@ pub trait Backend: Send {
 
     /// Checkpoint family, which picks the chat template and stream parser.
     fn model_kind(&self) -> ModelKind;
-    fn sampling_defaults(&self) -> GenParams { GenParams::default() }
+
+    /// Sampling defaults and their checkpoint provenance.
+    fn sampling_config(&self) -> ModelSamplingConfig {
+        ModelSamplingConfig::built_in()
+    }
+
+    /// Effective sampling defaults for omitted request fields.
+    fn sampling_defaults(&self) -> GenParams {
+        self.sampling_config().params
+    }
+
+    /// Backend identity, model path, sampling provenance, and runtime state.
+    fn provenance(&self) -> BackendProvenance {
+        BackendProvenance {
+            backend: "custom",
+            model_id: self.model_id().to_owned(),
+            model_kind: model_kind_name(self.model_kind()),
+            model_path: None,
+            max_ctx: self.max_ctx(),
+            sampling_config: self.sampling_config().provenance,
+            runtime: None,
+        }
+    }
+
     #[cfg(feature = "cuda")]
     fn runtime_summary(&self) -> Option<inkwell_engine::RuntimeSummary> { None }
 

@@ -4,7 +4,8 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 
 use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats};
-use crate::chat_template::{encode_parts, render_parts, ChatMessage, ChatPromptCache};
+use crate::chat_template::{encode_parts, ChatMessage, ChatPromptCache};
+use crate::prepared::{PrepareContext, PreparedRequest, RequestSurface};
 
 /// Options for one CLI run.
 #[derive(Debug, Clone)]
@@ -21,6 +22,12 @@ pub struct CliRunOpts {
     pub system: Option<String>,
     /// Reasoning effort in `[0.0, 0.99]`.
     pub effort: f32,
+    /// `--prompt-file`: read the one-shot prompt from this path.
+    pub prompt_file: Option<String>,
+    /// `--stdin`: read the one-shot prompt from stdin.
+    pub read_stdin: bool,
+    /// `--strict-eval`: fail closed on sampling/config fallback and emit provenance.
+    pub strict_eval: bool,
 }
 
 impl Default for CliRunOpts {
@@ -32,6 +39,9 @@ impl Default for CliRunOpts {
             show_stats: true,
             system: None,
             effort: 0.0,
+            prompt_file: None,
+            read_stdin: false,
+            strict_eval: false,
         }
     }
 }
@@ -150,16 +160,31 @@ pub fn run_oneshot(
         content: prompt.to_owned(),
         ..ChatMessage::default()
     });
-    let parts = render_parts(&messages, &[], opts.effort, backend.model_kind())?;
-    let ids = encode_parts(&|text, special| backend.encode(text, special), &parts)?;
+    let context = PrepareContext::from_backend(&*backend, opts.strict_eval.into());
+    let prepared = PreparedRequest::prepare_chat(
+        &context,
+        &messages,
+        &[],
+        opts.effort,
+        &opts.params,
+        RequestSurface::Run,
+    )?;
+    prepared.emit_eval_provenance_if_strict();
+    let ids = encode_parts(
+        &|text, special| backend.encode(text, special),
+        &prepared.parts,
+    )?;
     check_fits(ids.len(), backend.max_ctx())?;
 
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let mut printer = StreamPrinter::new(opts.show_stats);
-    let stats = backend.generate(&ids, &opts.params, &cancel, &mut |chunk| {
+    let stats = backend.generate(&ids, &prepared.params, &cancel, &mut |chunk| {
         printer.on_chunk(chunk)
     })?;
     printer.finish();
+    if opts.strict_eval {
+        stats.emit_eval_stats();
+    }
     if opts.show_stats {
         print_stats(&stats);
     }
@@ -245,6 +270,7 @@ impl Drop for SigintGuard {
 #[expect(clippy::too_many_lines, reason = "owns the interactive generation session")]
 pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), EngineError> {
     let kind = backend.model_kind();
+    let context = PrepareContext::from_backend(&*backend, opts.strict_eval.into());
     let mut history: Vec<ChatMessage> = Vec::new();
     if let Some(system) = &opts.system {
         history.push(ChatMessage {
@@ -252,6 +278,17 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
             content: system.clone(),
             ..ChatMessage::default()
         });
+    }
+    if opts.strict_eval {
+        let initial = PreparedRequest::prepare_chat(
+            &context,
+            &history,
+            &[],
+            opts.effort,
+            &opts.params,
+            RequestSurface::Chat,
+        )?;
+        initial.emit_eval_provenance_if_strict();
     }
     let mut cache = ChatPromptCache::default();
     let mut show_stats = opts.show_stats;
@@ -326,9 +363,25 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
             content: text.to_owned(),
             ..ChatMessage::default()
         });
-        let ids = match cache.encode(
-            &|part, special| backend.encode(part, special),
+        let prepared = match PreparedRequest::prepare_chat(
+            &context,
             &history,
+            &[],
+            opts.effort,
+            &opts.params,
+            RequestSurface::Chat,
+        ) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                history.pop();
+                eprintln!("inkwell: {e}");
+                continue;
+            }
+        };
+        let ids = match cache.encode_rendered(
+            &|part, special| backend.encode(part, special),
+            &prepared.parts,
+            history.len(),
             opts.effort,
             kind,
         ) {
@@ -348,9 +401,12 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
         CHAT_CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
         let _sigint = SigintGuard::install();
         let mut printer = StreamPrinter::new(show_stats);
-        match backend.generate(&ids, &opts.params, &CHAT_CANCEL, &mut |chunk| printer.on_chunk(chunk)) {
+        match backend.generate(&ids, &prepared.params, &CHAT_CANCEL, &mut |chunk| printer.on_chunk(chunk)) {
             Ok(stats) => {
                 printer.finish();
+                if opts.strict_eval {
+                    stats.emit_eval_stats();
+                }
                 if show_stats {
                     print_stats(&stats);
                 }

@@ -1,7 +1,9 @@
 use inkwell_core::ModelKind;
 use crate::backend::EngineError;
-use super::{ChatMessage, PromptPartKind, PromptPart};
-use super::render::{seed_len, render_parts};
+use super::{PromptPartKind, PromptPart};
+use super::render::seed_len;
+#[cfg(test)]
+use super::{ChatMessage, render_parts};
 
 /// A text encoder: a backend's `encode`, or a byte-level test double.
 pub type TextEncoder<'a> = dyn Fn(&str, bool) -> Result<Vec<u32>, EngineError> + 'a;
@@ -101,6 +103,7 @@ impl ChatPromptCache {
     /// # Errors
     ///
     /// Whatever [`render_parts`] or `enc` reports.
+    #[cfg(test)]
     pub fn encode(
         &mut self,
         enc: &TextEncoder<'_>,
@@ -109,7 +112,23 @@ impl ChatPromptCache {
         kind: ModelKind,
     ) -> Result<Vec<u32>, EngineError> {
         let parts = render_parts(messages, &[], effort, kind)?;
-        let full_len = parts_len(&parts);
+        self.encode_rendered(enc, &parts, messages.len(), effort, kind)
+    }
+
+    /// Encode already-rendered prompt parts, reusing the cached prefix.
+    ///
+    /// # Errors
+    ///
+    /// Whatever `enc` reports.
+    pub fn encode_rendered(
+        &mut self,
+        enc: &TextEncoder<'_>,
+        parts: &[PromptPart],
+        turns: usize,
+        effort: f32,
+        kind: ModelKind,
+    ) -> Result<Vec<u32>, EngineError> {
+        let full_len = parts_len(parts);
         // The seed is the last text the template emits, so the body ends exactly
         // `seed_len` bytes before it. Caching the body (not the seed) keeps the
         // cached prefix a prefix of every later turn's render.
@@ -119,7 +138,7 @@ impl ChatPromptCache {
         if self.kind != Some(kind)
             || self.effort.to_bits() != effort.to_bits()
             || self.text_len > body_len
-            || self.turns >= messages.len()
+            || self.turns >= turns
         {
             self.invalidate();
             self.effort = effort;
@@ -127,13 +146,13 @@ impl ChatPromptCache {
         }
 
         let mut ids = std::mem::take(&mut self.ids);
-        encode_parts_range(enc, &parts, self.text_len, body_len, &mut ids)?;
+        encode_parts_range(enc, parts, self.text_len, body_len, &mut ids)?;
         let mut request = ids.clone();
-        encode_parts_range(enc, &parts, body_len, full_len, &mut request)?;
+        encode_parts_range(enc, parts, body_len, full_len, &mut request)?;
 
         self.ids = ids;
         self.text_len = body_len;
-        self.turns = messages.len();
+        self.turns = turns;
         Ok(request)
     }
 }

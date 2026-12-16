@@ -90,15 +90,36 @@ pub(crate) fn load_backend(model: Option<&str>, ctx: usize) -> Result<Box<dyn Ba
     )))
 }
 
+pub(super) fn read_prompt_from(reader: &mut dyn std::io::Read) -> Result<String, CliError> {
+    let mut prompt = String::new();
+    reader
+        .read_to_string(&mut prompt)
+        .map_err(|error| CliError::Usage(format!("cannot read prompt from stdin: {error}")))?;
+    Ok(prompt)
+}
+
+pub(super) fn resolve_prompt(opts: &CliRunOpts, prompt: Option<String>) -> Result<String, CliError> {
+    if let Some(prompt) = prompt {
+        return Ok(prompt);
+    }
+    if let Some(path) = &opts.prompt_file {
+        return std::fs::read_to_string(path)
+            .map_err(|error| CliError::Usage(format!("cannot read prompt file {path}: {error}")));
+    }
+    if opts.read_stdin {
+        let stdin = std::io::stdin();
+        return read_prompt_from(&mut stdin.lock());
+    }
+    Err(CliError::Usage(
+        "run needs a prompt: pass it as the last argument, -p, --prompt-file, or --stdin".to_owned(),
+    ))
+}
+
 /// `inkwell run`: answer one prompt.
 pub(crate) fn run_prompt(args: &[String]) -> Result<(), CliError> {
     let mut prompt = None;
     let opts = configured_opts(args, &mut prompt, load_config()?)?;
-    let Some(prompt) = prompt else {
-        return Err(CliError::Usage(
-            "run needs a prompt: pass it as the last argument or with -p".to_owned(),
-        ));
-    };
+    let prompt = resolve_prompt(&opts, prompt)?;
     let mut backend = load_backend(opts.model.as_deref(), opts.ctx)?;
     cli_ui::run_oneshot(&opts, backend.as_mut(), &prompt)?;
     Ok(())
@@ -118,6 +139,12 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
         return Ok(());
     }
     let opts = configured_opts(args, &mut prompt, cfg)?;
+    if opts.prompt_file.is_some() || opts.read_stdin {
+        return Err(CliError::Usage(
+            "chat does not accept --prompt-file or --stdin; use `inkwell run` for one-shot input"
+                .to_owned(),
+        ));
+    }
     if let Some(prompt) = prompt {
         return Err(CliError::Usage(format!(
             "chat takes no prompt argument (got {prompt}); use `inkwell run` for one-shot"

@@ -4,7 +4,10 @@ use std::time::Instant;
 use inkwell_core::ModelKind;
 use crate::chat_template;
 use super::Backend;
-use super::types::{EngineError, GenParams, GenChunk, GenStats};
+use super::types::{
+    model_kind_name, BackendProvenance, EngineError, GenChunk, GenParams, GenStats,
+    ModelSamplingConfig, RuntimeProvenance,
+};
 use super::completion_budget;
 
 /// Map an engine failure onto the error the CLI and server surface. A family
@@ -32,8 +35,9 @@ pub(super) const PENALTY_WINDOW: usize = 64;
 #[derive(Debug)]
 pub struct EngineBackend {
     pub(super) engine: inkwell_engine::Engine,
-    pub(super) sampling: GenParams,
+    pub(super) sampling: ModelSamplingConfig,
     pub(super) model_id: String,
+    pub(super) model_path: String,
     pub(super) kind: ModelKind,
     pub(super) ctx: usize,
 }
@@ -71,9 +75,9 @@ impl EngineBackend {
             })?;
         Ok(Self {
             engine,
-            sampling: std::fs::read(model_path.join("generation_config.json"))
-                .map_or_else(|_| GenParams::default(), |b| GenParams::from_generation_json(&b)),
+            sampling: ModelSamplingConfig::from_checkpoint(model_path),
             model_id: label,
+            model_path: model_path.display().to_string(),
             kind,
             ctx: max_ctx,
         })
@@ -159,8 +163,28 @@ pub(super) fn seed_now() -> u64 {
 
 #[cfg(feature = "cuda")]
 impl Backend for EngineBackend {
-    fn sampling_defaults(&self) -> GenParams { self.sampling.clone() }
+    fn sampling_config(&self) -> ModelSamplingConfig { self.sampling.clone() }
+    fn sampling_defaults(&self) -> GenParams { self.sampling.params.clone() }
     fn runtime_summary(&self) -> Option<inkwell_engine::RuntimeSummary> { Some(self.engine.runtime_summary()) }
+    fn provenance(&self) -> BackendProvenance {
+        let summary = self.engine.runtime_summary();
+        BackendProvenance {
+            backend: "engine",
+            model_id: self.model_id.clone(),
+            model_kind: model_kind_name(self.kind),
+            model_path: Some(self.model_path.clone()),
+            max_ctx: self.ctx,
+            sampling_config: self.sampling.provenance.clone(),
+            runtime: Some(RuntimeProvenance {
+                mtp_drafts: summary.mtp_drafts,
+                graphs_enabled: summary.graphs_enabled,
+                kv_mode: summary.kv_mode.to_owned(),
+                experts_resident: summary.experts_resident,
+                experts_total: summary.experts_total,
+                host_ram_mode: summary.host_ram_mode,
+            }),
+        }
+    }
     fn model_id(&self) -> &str {
         &self.model_id
     }
@@ -198,7 +222,7 @@ impl Backend for EngineBackend {
         sink: &mut dyn FnMut(GenChunk) -> bool,
     ) -> Result<GenStats, EngineError> {
         use inkwell_sampler::{Penalties, Rng, Sampler, SamplerScratch};
-        let params = params.with_model_defaults(&self.sampling);
+        let params = params.with_model_defaults(&self.sampling.params);
 
         if prompt.is_empty() {
             return Err(EngineError::EmptyPrompt);
