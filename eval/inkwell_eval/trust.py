@@ -12,9 +12,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import KIND_ANCHOR, KIND_MANIFEST, SCHEMA_VERSION, TASK_SUITE_NAME
+from . import (
+    ALL_FAMILIES, CANONICAL_SUITE_FAMILIES, KIND_ANCHOR, KIND_MANIFEST, LEGACY_SUITE_FAMILIES,
+    SCHEMA_VERSION, SUITE_FAMILIES, TASK_SUITE_NAME, get_suite_name,
+)
 from .protocol import CellSpec, PolicySpec, SamplingSpec
-from .tasks import FAMILIES
 
 
 class TrustError(Exception):
@@ -76,10 +78,26 @@ def fresh_split_from_manifest(manifest: dict[str, Any]) -> FreshSplitSpec | None
         "manifest.fresh_split.families must be a non-empty list",
     )
     _require(
-        all(isinstance(f, str) and f in FAMILIES for f in families),
-        f"manifest.fresh_split.families must be a subset of {list(FAMILIES)}",
+        all(isinstance(f, str) and f in ALL_FAMILIES for f in families),
+        f"manifest.fresh_split.families must be a subset of {list(ALL_FAMILIES)}",
     )
     _require(len(set(families)) == len(families), "manifest.fresh_split.families must not contain duplicates")
+    suite = manifest.get("suite")
+    if isinstance(suite, dict):
+        suite_name = suite.get("name")
+        if suite_name in CANONICAL_SUITE_FAMILIES:
+            expected_families = list(CANONICAL_SUITE_FAMILIES[suite_name])
+            _require(
+                families == expected_families,
+                f"manifest.fresh_split.families must use the same single family "
+                f"{expected_families[0]!r} as canonical suite {suite_name!r}",
+            )
+        elif suite_name == TASK_SUITE_NAME:
+            _require(
+                all(f in LEGACY_SUITE_FAMILIES for f in families),
+                f"legacy suite {suite_name!r} fresh split families must be a subset of "
+                f"{list(LEGACY_SUITE_FAMILIES)}",
+            )
     return FreshSplitSpec(task_count=task_count, families=tuple(families), seed_source=seed_source)
 
 
@@ -243,19 +261,42 @@ def validate_manifest(manifest: dict[str, Any], manifest_path: Path, candidate_r
 
     suite = manifest.get("suite")
     _require(isinstance(suite, dict), "manifest.suite must be an object")
-    _require(isinstance(suite.get("name"), str) and bool(suite["name"].strip()), "suite.name required")
-    if suite["name"] != TASK_SUITE_NAME:
-        raise TrustError(f"unsupported suite name {suite['name']!r}; expected {TASK_SUITE_NAME!r}")
+    suite_name = suite.get("name")
+    _require(isinstance(suite_name, str) and bool(suite_name.strip()), "suite.name required")
+    if suite_name not in SUITE_FAMILIES:
+        raise TrustError(
+            f"unsupported suite name {suite_name!r}; expected one of {list(SUITE_FAMILIES)}"
+        )
     _require(isinstance(suite.get("suite_seed"), int) and not isinstance(suite["suite_seed"], bool),
              "suite.suite_seed must be an integer")
     _require(isinstance(suite.get("task_count"), int) and not isinstance(suite["task_count"], bool)
              and 1 <= suite["task_count"] <= 64, "suite.task_count must be an integer in 1..64")
     families = suite.get("families")
     _require(isinstance(families, list) and bool(families), "suite.families must be a non-empty list")
-    _require(all(isinstance(f, str) and f in FAMILIES for f in families),
-             f"suite.families must be a subset of {list(FAMILIES)}")
+    _require(all(isinstance(f, str) and f in ALL_FAMILIES for f in families),
+             f"suite.families must be a subset of {list(ALL_FAMILIES)}")
     _require(len(set(families)) == len(families), "suite.families must not contain duplicates")
+    if suite_name in CANONICAL_SUITE_FAMILIES:
+        expected_families = list(CANONICAL_SUITE_FAMILIES[suite_name])
+        _require(
+            families == expected_families,
+            f"canonical suite {suite_name!r} requires exactly one family "
+            f"{expected_families[0]!r}",
+        )
+    else:
+        _require(
+            all(f in LEGACY_SUITE_FAMILIES for f in families),
+            f"legacy suite {suite_name!r} families must be a subset of "
+            f"{list(LEGACY_SUITE_FAMILIES)}",
+        )
+    try:
+        derived_suite = get_suite_name(families)
+    except ValueError as exc:
+        raise TrustError(str(exc)) from exc
+    _require(derived_suite == suite_name,
+             f"suite.families {families!r} identify suite {derived_suite!r}, not {suite_name!r}")
     fresh_split_from_manifest(manifest)
+    canonical_suite = suite_name in CANONICAL_SUITE_FAMILIES
 
     model = manifest.get("model")
     _require(isinstance(model, dict), "manifest.model must be an object")
@@ -263,6 +304,9 @@ def validate_manifest(manifest: dict[str, Any], manifest_path: Path, candidate_r
 
     surface = manifest.get("surface")
     _require(surface in ("run", "serve"), "manifest.surface must be 'run' or 'serve'")
+    if canonical_suite:
+        _require(surface == "serve",
+                 f"canonical suite {suite_name!r} requires manifest.surface='serve'")
 
     cells = manifest.get("cells")
     _require(isinstance(cells, list) and 1 <= len(cells) <= 8, "manifest.cells must contain 1..8 cells")
@@ -309,6 +353,8 @@ def validate_manifest(manifest: dict[str, Any], manifest_path: Path, candidate_r
     stop = sampling.get("stop", [])
     _require(isinstance(stop, list) and len(stop) <= 4 and all(isinstance(s, str) and s for s in stop),
              "sampling.stop must be a list of at most 4 non-empty strings")
+    if canonical_suite:
+        _require(not stop, f"canonical suite {suite_name!r} must not set sampling.stop overrides")
 
     policy = manifest.get("policy")
     _require(isinstance(policy, dict), "manifest.policy must be an object")
@@ -325,6 +371,10 @@ def validate_manifest(manifest: dict[str, Any], manifest_path: Path, candidate_r
     margin = policy.get("quality_margin_tasks", 0)
     _require(isinstance(margin, int) and not isinstance(margin, bool) and 0 <= margin <= suite["task_count"],
              "policy.quality_margin_tasks must be an integer in 0..task_count")
+    if canonical_suite:
+        _require(margin == 0,
+                 f"canonical suite {suite_name!r} requires policy.quality_margin_tasks=0 "
+                 "(zero quality loss)")
     threshold = policy.get("speedup_threshold_pct", 0.0)
     _require(isinstance(threshold, (int, float)) and not isinstance(threshold, bool)
              and math.isfinite(float(threshold)) and float(threshold) >= 0.0,

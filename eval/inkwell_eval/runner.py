@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import EVALUATOR_VERSION, KIND_DIAGNOSTIC, KIND_MANIFEST, KIND_OFFICIAL, SCHEMA_VERSION
+from . import EVALUATOR_VERSION, KIND_DIAGNOSTIC, KIND_MANIFEST, KIND_OFFICIAL, SCHEMA_VERSION, get_suite_name
 from .oracle import qualify_and_evaluate
 from .protocol import (
     CellSpec, Episode, PolicySpec, SamplingSpec, ServeSurface, SurfaceError, RunSurface,
@@ -23,7 +23,7 @@ from .protocol import (
 )
 from .sandbox import SandboxUnavailable, validate_sandbox
 from .scoring import compare_cell, overall_verdict, receipt_schema_errors
-from .tasks import Task, generate_tasks
+from .tasks import CANONICAL_FAMILIES, Task, generate_tasks
 from .trust import (
     FreshSplitSpec, certification_block, certification_limits, cells_from_manifest,
     critical_grader_files, fresh_split_from_manifest, generate_fresh_private_seed,
@@ -335,7 +335,8 @@ def _write_logs(log_dir: Path, cell_name: str, variant: str, task: Task, phase: 
             encoding="utf-8",
         )
     if episode.artifact:
-        artifact_dir = log_dir / "artifacts" / cell_name / variant / f"{task.id}.html"
+        suffix = "txt" if task.text_case is not None else "html"
+        artifact_dir = log_dir / "artifacts" / cell_name / variant / f"{task.id}.{suffix}"
         artifact_dir.parent.mkdir(parents=True, exist_ok=True)
         artifact_dir.write_text(episode.artifact, encoding="utf-8")
 
@@ -461,7 +462,11 @@ def _run_split(
                         try:
                             for task in round_tasks:
                                 seed = seed_for_index(sampling.seed_base, task.index)
-                                ep = runners[variant].run_episode(handle, variant, task, seed)
+                                worker = runners[variant]
+                                if task.family == "pi_html":
+                                    ep = worker.run_pi_episode(handle, variant, task, seed)
+                                else:
+                                    ep = worker.run_episode(handle, variant, task, seed)
                                 ep.session_id = session_id
                                 episodes_raw[variant][task.id] = ep
                         finally:
@@ -544,6 +549,12 @@ def _execute(run: OfficialRun | DiagnosticRun) -> dict[str, Any]:
     surface_name = run.surface_name
     if surface_name not in ("run", "serve"):
         raise EvaluationError(f"unknown surface: {surface_name}")
+    try:
+        suite_name = get_suite_name(run.families)
+    except ValueError as exc:
+        raise EvaluationError(str(exc)) from exc
+    if any(family in CANONICAL_FAMILIES for family in run.families) and surface_name != "serve":
+        raise EvaluationError("canonical workloads require the serve surface")
 
     try:
         calibration_tasks = generate_tasks(run.suite_seed, run.task_count, list(run.families))
@@ -603,7 +614,7 @@ def _execute(run: OfficialRun | DiagnosticRun) -> dict[str, Any]:
             "cell_names": list(calibration_cells_receipt.keys()),
             "verdict": calibration_extra["verdict"]["verdict"],
             "suite": {
-                "name": "html-edit-v1",
+                "name": suite_name,
                 "suite_seed": run.suite_seed,
                 "task_count": run.task_count,
                 "families": list(run.families),
@@ -663,7 +674,7 @@ def _execute(run: OfficialRun | DiagnosticRun) -> dict[str, Any]:
                 "cell_names": list(fresh_cells_receipt.keys()),
                 "verdict": fresh_extra["verdict"]["verdict"],
                 "suite": {
-                    "name": "html-edit-v1",
+                    "name": suite_name,
                     "suite_seed": fresh_seed,
                     "task_count": run.fresh_split.task_count,
                     "families": list(run.fresh_split.families),
@@ -747,7 +758,11 @@ def _execute(run: OfficialRun | DiagnosticRun) -> dict[str, Any]:
                 ],
                 "inkwell_env_inherited": False,
                 "manifest_env_keys": sorted(env_extra.keys()),
-                "prompt_delivery": "single prompt file in temporary cwd" if surface_name == "run" else "HTTP chat request",
+                "prompt_delivery": (
+                    "isolated Pi workspace and HTTP chat turns" if run.families == ("pi_html",)
+                    else "single prompt file in temporary cwd" if surface_name == "run"
+                    else "HTTP chat request"
+                ),
             },
         }
         base_receipt: dict[str, Any] = {
@@ -759,7 +774,7 @@ def _execute(run: OfficialRun | DiagnosticRun) -> dict[str, Any]:
             "verdict": overall["verdict"],
             "overall": overall,
             "suite": {
-                "name": "html-edit-v1",
+                "name": suite_name,
                 "suite_seed": run.suite_seed,
                 "task_count": run.task_count,
                 "families": list(run.families),

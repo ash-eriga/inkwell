@@ -79,7 +79,7 @@ def evaluate(task: Task, candidates: list[dict[str, str]], timeout_s: float = DR
 
 
 def build_qualification(task: Task, reference: dict[str, Any], null_page: dict[str, Any],
-                        null_empty: dict[str, Any]) -> dict[str, Any]:
+                        null_empty: dict[str, Any], *, driver_hash: str | None = None) -> dict[str, Any]:
     reference_ok = bool(reference.get("passed")) and not reference.get("failed_checks")
     reference_has_checks = bool(reference.get("checks"))
     null_page_rejected = (not bool(null_page.get("passed"))) and bool(null_page.get("failed_checks"))
@@ -93,7 +93,7 @@ def build_qualification(task: Task, reference: dict[str, Any], null_page: dict[s
         "family": task.family,
         "qualified": qualified,
         "viewports": [v["name"] for v in task.spec.get("viewports", [])],
-        "oracle_driver_sha256": driver_sha256(),
+        "oracle_driver_sha256": driver_hash or driver_sha256(),
         "reference": {
             "passed": bool(reference.get("passed")),
             "check_count": len(reference.get("checks", [])),
@@ -142,9 +142,30 @@ def build_qualification(task: Task, reference: dict[str, Any], null_page: dict[s
 
 
 def qualify_and_evaluate(task: Task, artifacts: list[dict[str, str]]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Qualify the task (reference passes, nulls fail) and score artifacts in one browser run."""
-    qualification, artifact_results = _qualify_and_evaluate(task, artifacts)
-    return qualification, artifact_results
+    """Qualify the task and score artifacts using its trusted oracle."""
+    if task.text_case is None:
+        return _qualify_and_evaluate(task, artifacts)
+    case = task.text_case
+    probes = {
+        "prompt_echo": case.prompt,
+        "truncated_reference": case.reference[:len(case.reference) // 2],
+        "repetition": "unavailable " * 100,
+    }
+    probe_results = {name: case.evaluate(answer) for name, answer in probes.items()}
+    null_page = probe_results["prompt_echo"]
+    empty = case.evaluate("")
+    if not empty["passed"]:
+        empty = {**empty, "error": "empty response"}
+    grader_hash = hashlib.sha256(Path(__file__).with_name("text_workloads.py").read_bytes()).hexdigest()
+    qualification = build_qualification(
+        task, case.evaluate(case.reference), null_page, empty, driver_hash=grader_hash,
+    )
+    qualification["text_probes"] = {
+        name: not result["passed"] and bool(result["failed_checks"])
+        for name, result in probe_results.items()
+    }
+    qualification["qualified"] &= all(qualification["text_probes"].values())
+    return qualification, {row["label"]: case.evaluate(row["html"]) for row in artifacts}
 
 
 def _qualify_and_evaluate(task: Task, artifacts: list[dict[str, str]]) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
@@ -178,6 +199,8 @@ def _qualify_and_evaluate(task: Task, artifacts: list[dict[str, str]]) -> tuple[
 
 def qualify_task(task: Task) -> dict[str, Any]:
     """Qualify a single task: reference must pass and both null responses must fail."""
+    if task.text_case is not None:
+        return qualify_and_evaluate(task, [])[0]
     results = evaluate(task, [
         {"label": "__reference__", "html": task.reference_html},
         {"label": "__null_page__", "html": task.broken_html},

@@ -32,7 +32,7 @@ from inkwell_eval.runner import (  # noqa: E402
 from inkwell_eval.scoring import (  # noqa: E402
     ReceiptValidationError, receipt_schema_errors, validate_receipt, write_receipt_atomic,
 )
-from inkwell_eval.tasks import FAMILIES, generate_tasks  # noqa: E402
+from inkwell_eval.tasks import ALL_FAMILIES, CANONICAL_FAMILIES, generate_tasks  # noqa: E402
 from inkwell_eval.trust import (  # noqa: E402
     TrustError, is_under, load_trust,
 )
@@ -43,8 +43,8 @@ def _parse_families(text: str) -> list[str]:
     if not families:
         raise EvaluationError("families list is empty")
     for family in families:
-        if family not in FAMILIES:
-            raise EvaluationError(f"unknown family {family!r}; expected one of {list(FAMILIES)}")
+        if family not in ALL_FAMILIES:
+            raise EvaluationError(f"unknown family {family!r}; expected one of {list(ALL_FAMILIES)}")
     if len(set(families)) != len(families):
         raise EvaluationError("duplicate family in --families")
     return families
@@ -89,6 +89,9 @@ def _summary(receipt: dict[str, Any]) -> str:
         lines.append(
             f"  timing: baseline sum={b['sum_latency_ms']} ms, candidate sum={c['sum_latency_ms']} ms"
         )
+        focused = metrics.get("workload_timing")
+        if focused is not None:
+            lines.append(f"  workload timing (paired resolved episodes): {json.dumps(focused, sort_keys=True)}")
     qual = receipt.get("qualification", {})
     lines.append(
         f"oracle qualification: {'all tasks qualified' if qual.get('all_qualified') else 'NOT QUALIFIED'} "
@@ -324,7 +327,7 @@ def build_parser() -> argparse.ArgumentParser:
     diagnostic.add_argument("--surface", choices=("run", "serve"), default="serve")
     diagnostic.add_argument("--suite-seed", type=int, default=1)
     diagnostic.add_argument("--task-count", type=int, default=3)
-    diagnostic.add_argument("--families", default=",".join(FAMILIES))
+    diagnostic.add_argument("--families", default="pi_html")
     diagnostic.add_argument("--temperature", type=float, default=0.7)
     diagnostic.add_argument("--top-p", type=float, default=0.95)
     diagnostic.add_argument("--top-k", type=int, default=40)
@@ -350,7 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     qualify = sub.add_parser("qualify", help="qualify generated tasks: reference passes, nulls fail")
     qualify.add_argument("--suite-seed", type=int, default=1)
     qualify.add_argument("--task-count", type=int, default=3)
-    qualify.add_argument("--families", default=",".join(FAMILIES))
+    qualify.add_argument("--families", default=",".join(CANONICAL_FAMILIES))
     qualify.add_argument("--out", default=None)
     qualify.set_defaults(func=cmd_qualify)
 

@@ -10,7 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-    EVALUATOR_VERSION, KIND_DIAGNOSTIC, KIND_OFFICIAL, SCHEMA_VERSION, TASK_SUITE_NAME,
+    ALL_FAMILIES, CANONICAL_SUITE_FAMILIES, EVALUATOR_VERSION, KIND_DIAGNOSTIC,
+    KIND_OFFICIAL, SCHEMA_VERSION, SUITE_FAMILIES, get_suite_name,
 )
 
 
@@ -103,6 +104,14 @@ def _paired_contract_issues(baseline: list[dict[str, Any]], candidate: list[dict
     if len(b_by) != len(baseline) or len(c_by) != len(candidate):
         issues.append("duplicate task episodes")
         return issues
+    families = list(dict.fromkeys(
+        task.get("family") for task in task_public if task.get("family") is not None
+    ))
+    if families:
+        try:
+            get_suite_name(families)
+        except ValueError as exc:
+            issues.append(f"suite task families cannot be pooled across types: {exc}")
     for task in task_public:
         tid = task["id"]
         b, c = b_by[tid], c_by[tid]
@@ -156,6 +165,75 @@ def _paired_metrics(baseline_eps: list[dict[str, Any]], candidate_eps: list[dict
     }
 
 
+def _canonical_text_family(task_public: list[dict[str, Any]]) -> str | None:
+    families = {
+        task.get("family") for task in task_public
+        if isinstance(task, dict) and task.get("family") is not None
+    }
+    if len(families) == 1:
+        family = next(iter(families))
+        if family in ("decode", "prefill"):
+            return family
+    return None
+
+
+def _episode_workload_timing_ms(row: dict[str, Any], family: str) -> float | None:
+    elapsed = row.get("elapsed_ms")
+    ttft = row.get("ttft_visible_ms")
+    stats = row.get("stream_stats")
+    last_visible = stats.get("last_visible_ms") if isinstance(stats, dict) else None
+    if not all(_finite_number(value) for value in (ttft, last_visible, elapsed)):
+        return None
+    ttft_ms, last_ms, elapsed_ms = float(ttft), float(last_visible), float(elapsed)
+    if not (0.0 < ttft_ms <= last_ms <= elapsed_ms):
+        return None
+    if family == "decode":
+        return last_ms - ttft_ms if last_ms > ttft_ms else None
+    return ttft_ms
+
+
+def _paired_workload_timing(
+    baseline_eps: list[dict[str, Any]], candidate_eps: list[dict[str, Any]],
+    task_public: list[dict[str, Any]], family: str,
+) -> tuple[dict[str, Any] | None, float | None]:
+    b_by = {ep.get("task_id"): ep for ep in baseline_eps}
+    c_by = {ep.get("task_id"): ep for ep in candidate_eps}
+    task_ids: list[str] = []
+    baseline_values: list[float] = []
+    candidate_values: list[float] = []
+    for task in task_public:
+        tid = task.get("id")
+        bep, cep = b_by.get(tid), c_by.get(tid)
+        if bep is None or cep is None:
+            continue
+        if bep.get("resolved") is not True or cep.get("resolved") is not True:
+            continue
+        baseline_ms = _episode_workload_timing_ms(bep, family)
+        candidate_ms = _episode_workload_timing_ms(cep, family)
+        if baseline_ms is None or candidate_ms is None:
+            raise ValueError(
+                f"canonical {family} workload timing evidence is missing or invalid for {tid}"
+            )
+        task_ids.append(str(tid))
+        baseline_values.append(baseline_ms)
+        candidate_values.append(candidate_ms)
+    if not baseline_values:
+        return None, None
+    baseline_median = float(percentile(baseline_values, 0.5))
+    candidate_median = float(percentile(candidate_values, 0.5))
+    delta = (candidate_median / baseline_median - 1.0) * 100.0
+    block = {
+        "family": family,
+        "metric": "visible_decode_ms" if family == "decode" else "ttft_visible_ms",
+        "jointly_resolved_tasks": len(task_ids),
+        "baseline_median_ms": round(baseline_median, 3),
+        "candidate_median_ms": round(candidate_median, 3),
+        "paired_delta_pct": round(delta, 4),
+        "tasks": task_ids,
+    }
+    return block, delta
+
+
 def compare_cell(*, baseline_eps: list[dict[str, Any]], candidate_eps: list[dict[str, Any]],
                  task_public: list[dict[str, Any]], quality_margin_tasks: int,
                  speedup_threshold_pct: float, pairing_issues: list[str] | None = None) -> dict[str, Any]:
@@ -188,6 +266,24 @@ def compare_cell(*, baseline_eps: list[dict[str, Any]], candidate_eps: list[dict
             "contract_match": True,
             "metrics": metrics,
         }
+    workload_family = _canonical_text_family(task_public)
+    workload_block: dict[str, Any] | None = None
+    workload_delta: float | None = None
+    if workload_family is not None:
+        try:
+            workload_block, workload_delta = _paired_workload_timing(
+                baseline_eps, candidate_eps, task_public, workload_family
+            )
+        except ValueError as exc:
+            reasons.append(str(exc))
+            return {
+                "verdict": "REJECT (NO_METRIC)",
+                "reasons": reasons,
+                "contract_match": True,
+                "metrics": metrics,
+            }
+        if workload_block is not None:
+            metrics["workload_timing"] = workload_block
     if b_res - c_res > quality_margin_tasks or len(metrics["quality_regression_tasks"]) > quality_margin_tasks:
         reasons.append(
             f"candidate resolved {c_res}/{len(candidate_eps)} vs baseline {b_res}/{len(baseline_eps)}; "
@@ -223,7 +319,38 @@ def compare_cell(*, baseline_eps: list[dict[str, Any]], candidate_eps: list[dict
     metrics["decision_cost_delta_pct"] = round(delta, 4)
     threshold = float(speedup_threshold_pct)
     eps = 1e-9
-    if delta > threshold + eps:
+    if workload_family is not None:
+        if workload_block is None or workload_delta is None:
+            reasons.append(
+                f"canonical {workload_family} workload timing delta is undefined for jointly resolved rows"
+            )
+            return {
+                "verdict": "REJECT (NO_METRIC)",
+                "reasons": reasons,
+                "contract_match": True,
+                "metrics": metrics,
+            }
+        decision_delta = max(delta, workload_delta)
+        metrics["decision_workload_delta_pct"] = round(workload_delta, 4)
+        metrics["decision_delta_pct"] = round(decision_delta, 4)
+        scope = (
+            f"cost per solved task changed {delta:+.3f}% (E2E guard) and "
+            f"{workload_family} workload timing changed {workload_delta:+.3f}% across "
+            f"{workload_block['jointly_resolved_tasks']} jointly resolved task(s); "
+            f"decision delta is max {decision_delta:+.3f}%"
+        )
+        if decision_delta > threshold + eps:
+            verdict = "REJECT (REGRESSION)"
+            reasons.append(f"{scope} above threshold {threshold:.3f}%")
+        elif decision_delta < -threshold - eps:
+            verdict = "ACCEPT (SPEEDUP)"
+            reasons.append(
+                f"{scope} below -{threshold:.3f}% with quality preserved"
+            )
+        else:
+            verdict = "ACCEPT (NEUTRAL)"
+            reasons.append(f"{scope} within noise threshold {threshold:.3f}%")
+    elif delta > threshold + eps:
         verdict = "REJECT (REGRESSION)"
         reasons.append(
             f"cost per solved task increased by {delta:+.3f}% (threshold {threshold:.3f}%)"
@@ -324,6 +451,26 @@ def _expected_tasks_for_suite(suite: Any, seed_base: Any) -> list[dict[str, Any]
             or any(not isinstance(family, str) for family in families)
             or len(set(families)) != len(families)):
         raise ValueError("suite.families must be a non-empty unique string list")
+    if any(family not in ALL_FAMILIES for family in families):
+        raise ValueError(f"suite.families must be a subset of {list(ALL_FAMILIES)}")
+    suite_name = suite.get("name")
+    if suite_name not in SUITE_FAMILIES:
+        raise ValueError(f"unsupported suite name {suite_name!r}")
+    if suite_name in CANONICAL_SUITE_FAMILIES:
+        expected_families = list(CANONICAL_SUITE_FAMILIES[suite_name])
+        if families != expected_families:
+            raise ValueError(
+                f"canonical suite {suite_name!r} requires exactly one family "
+                f"{expected_families[0]!r}"
+            )
+    try:
+        derived_suite = get_suite_name(families)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
+    if derived_suite != suite_name:
+        raise ValueError(
+            f"suite.families {families!r} identify suite {derived_suite!r}, not {suite_name!r}"
+        )
     if not _is_int(seed_base) or seed_base < 0:
         raise ValueError("sampling.seed_base must be an integer >= 0")
     tasks = generate_tasks(suite_seed, task_count, families)
@@ -398,8 +545,51 @@ def _task_row_errors(errors: list[str], stored: list[Any], expected: list[dict[s
             )
 
 
+def _canonical_qualification_errors(prefix: str, index: int, row: dict[str, Any],
+                                    family: str) -> list[str]:
+    errors: list[str] = []
+    where = f"{prefix}.tasks[{index}]"
+    if row.get("family") != family:
+        errors.append(f"{where}.family {row.get('family')!r} does not match task family {family!r}")
+    if not _is_sha256_hex(row.get("oracle_driver_sha256")):
+        errors.append(f"{where}.oracle_driver_sha256 must be a sha256 hex digest")
+    if family == "pi_html":
+        viewports = row.get("viewports")
+        if (not isinstance(viewports, list) or not viewports
+                or any(not isinstance(viewport, str) or not viewport for viewport in viewports)
+                or len(set(viewports)) != len(viewports)):
+            errors.append(f"{where}.viewports must list unique browser viewports")
+    elif family in ("decode", "prefill"):
+        probes = row.get("text_probes")
+        required_probes = {"prompt_echo", "truncated_reference", "repetition"}
+        if (not isinstance(probes, dict)
+                or not required_probes <= set(probes)
+                or any(probes.get(name) is not True for name in required_probes)):
+            errors.append(
+                f"{where}.text_probes must prove prompt echo, truncated reference, and "
+                "repetition are rejected"
+            )
+    reference = row.get("reference")
+    check_count = reference.get("check_count") if isinstance(reference, dict) else None
+    if (not isinstance(reference, dict) or reference.get("passed") is not True
+            or not _is_int(check_count) or check_count <= 0
+            or reference.get("failed_check_count") != 0):
+        errors.append(f"{where}.reference qualification evidence is missing or failed")
+    null_page = row.get("null_page")
+    if (not isinstance(null_page, dict) or null_page.get("passed") is not False
+            or not _is_int(null_page.get("failed_check_count"))
+            or null_page.get("failed_check_count") <= 0):
+        errors.append(f"{where}.null_page qualification evidence is missing or not rejected")
+    null_empty = row.get("null_empty")
+    if (not isinstance(null_empty, dict) or null_empty.get("passed") is not False
+            or not null_empty.get("error")):
+        errors.append(f"{where}.null_empty qualification evidence is missing or not rejected")
+    return errors
+
+
 def _qualification_row_errors(
     errors: list[str], prefix: str, qualification: Any, expected_tasks: list[dict[str, Any]] | None,
+    *, suite_name: str | None = None,
 ) -> None:
     if not isinstance(qualification, dict):
         errors.append(f"{prefix} missing")
@@ -419,9 +609,457 @@ def _qualification_row_errors(
     ]
     if qualification_ids != expected_ids:
         errors.append(f"{prefix}.tasks rows are swapped, reordered, or mismatched")
+    canonical = suite_name in CANONICAL_SUITE_FAMILIES
     for index, row in enumerate(qualification_tasks):
-        if isinstance(row, dict) and row.get("qualified") is not True:
+        if not isinstance(row, dict):
+            continue
+        if row.get("qualified") is not True:
             errors.append(f"{prefix}.tasks[{index}] is not qualified")
+        if canonical and index < len(expected_tasks):
+            expected_family = expected_tasks[index].get("family")
+            if expected_family:
+                errors.extend(_canonical_qualification_errors(prefix, index, row, expected_family))
+
+
+def _matches_float(actual: Any, expected: float) -> bool:
+    return type(actual) in (int, float) and expected - 1e-6 < actual < expected + 1e-6
+
+
+def _pi_usage_totals(usage: Any, max_tokens: int) -> dict[str, int] | None:
+    if not isinstance(usage, dict):
+        return None
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    total = usage.get("total_tokens")
+    if not all(_is_int(value) and value >= 0 for value in (prompt, completion, total)):
+        return None
+    if total != prompt + completion or completion > max_tokens:
+        return None
+    return {
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    }
+
+
+def _strict_pi_request_errors(request: Any, *, expected_seed: Any, max_tokens: int) -> list[str]:
+    if not isinstance(request, dict):
+        return ["request evidence is missing"]
+    required = {
+        "model", "cap_field", "cap_value", "seed", "reasoning_effort",
+        "sampling_overrides", "stream", "include_usage", "messages_count",
+        "roles", "tool_names", "request_bytes", "assistant_tool_calls", "tool_call_associations",
+    }
+    if set(request) != required:
+        return ["request evidence does not match validate_chat_request output"]
+    errors: list[str] = []
+    if not isinstance(request.get("model"), str) or not request["model"]:
+        errors.append("request model must be a non-empty string")
+    if request.get("cap_field") not in ("max_completion_tokens", "max_tokens"):
+        errors.append("request cap_field must be max_completion_tokens or max_tokens")
+    if not _is_int(request.get("cap_value")) or request["cap_value"] != max_tokens:
+        errors.append("request cap_value must match the manifest max_tokens")
+    if not _is_int(request.get("seed")) or request["seed"] != expected_seed:
+        errors.append("request seed must match the task request seed")
+    if request.get("reasoning_effort") is not None:
+        errors.append("request reasoning_effort must be absent or null")
+    if request.get("sampling_overrides") != []:
+        errors.append("request sampling_overrides must be empty")
+    if request.get("stream") is not True or request.get("include_usage") is not True:
+        errors.append("request must enable stream and include_usage")
+    messages_count = request.get("messages_count")
+    roles = request.get("roles")
+    if (not _is_int(messages_count) or messages_count < 1
+            or not isinstance(roles, list)
+            or len(roles) != messages_count
+            or any(not isinstance(role, str) or not role for role in roles)):
+        errors.append("request must carry non-empty message roles")
+    if request.get("tool_names") != ["read", "edit"]:
+        errors.append("request tool_names must be read and edit")
+    request_bytes = request.get("request_bytes")
+    if not _is_int(request_bytes) or request_bytes <= 0:
+        errors.append("request_bytes must be a positive integer")
+    return errors
+
+
+def _strict_pi_response_errors(
+    response: Any, *, expected_finish_reason: str | None, max_tokens: int,
+) -> tuple[list[str], dict[str, int] | None]:
+    if not isinstance(response, dict):
+        return ["response evidence is missing"], None
+    required = {
+        "status", "content_type", "wire_bytes", "content_bytes", "reasoning_bytes",
+        "sse_events", "done_sentinel", "finish_reason", "usage", "terminal_ok", "tool_calls",
+    }
+    errors: list[str] = []
+    if not required <= set(response) or not set(response) <= required | {"client_error"}:
+        errors.append("response evidence does not match the native relay record")
+    if response.get("status") != 200 or not _is_int(response.get("status")):
+        errors.append("response status must be 200")
+    content_type = response.get("content_type")
+    if not isinstance(content_type, str) or "text/event-stream" not in content_type.lower():
+        errors.append("response content_type must be text/event-stream")
+    if not _is_int(response.get("wire_bytes")) or response["wire_bytes"] <= 0:
+        errors.append("response wire_bytes must be positive")
+    for key in ("content_bytes", "reasoning_bytes"):
+        if not _is_int(response.get(key)) or response[key] < 0:
+            errors.append(f"response {key} must be a non-negative integer")
+    if expected_finish_reason == "stop" and response.get("content_bytes") == 0:
+        errors.append("Pi final response must contain visible text")
+    if not _is_int(response.get("sse_events")) or response["sse_events"] <= 0:
+        errors.append("response sse_events must be positive")
+    if response.get("done_sentinel") is not True:
+        errors.append("response done_sentinel must be true")
+    if response.get("terminal_ok") is not True:
+        errors.append("response terminal_ok must be true")
+    if "client_error" in response and not isinstance(response["client_error"], str):
+        errors.append("response client_error must be a string")
+    if expected_finish_reason is not None and response.get("finish_reason") != expected_finish_reason:
+        errors.append(f"response finish_reason must be {expected_finish_reason}")
+    usage = response.get("usage")
+    totals = _pi_usage_totals(usage, max_tokens)
+    if totals is None:
+        errors.append("response usage must contain valid token counts within max_tokens")
+    return errors, totals
+
+
+def _strict_pi_candidate_stats_errors(
+    stats: Any, usage_totals: dict[str, int] | None, *, max_tokens: int,
+) -> list[str]:
+    expected = {
+        "schema", "finish_reason", "prompt_tokens", "prefilled_tokens",
+        "completion_tokens", "prefill_ms", "decode_ms", "trusted",
+    }
+    if not isinstance(stats, dict) or set(stats) != expected:
+        return ["per-turn candidate_reported_stats is missing native oracle stats"]
+    errors: list[str] = []
+    if stats.get("trusted") is not False:
+        errors.append("per-turn candidate_reported_stats must be untrusted")
+    if stats.get("schema") != 1 or stats.get("finish_reason") != "stop":
+        errors.append("per-turn candidate_reported_stats must record schema 1 and natural stop")
+    prompt = stats.get("prompt_tokens")
+    completion = stats.get("completion_tokens")
+    prefilled = stats.get("prefilled_tokens")
+    if not _is_int(prompt) or prompt <= 0 or not _is_int(completion) or completion <= 0:
+        errors.append("per-turn candidate_reported_stats token counts must be positive")
+    elif completion > max_tokens:
+        errors.append("per-turn candidate_reported_stats completion exceeds max_tokens")
+    if (prompt is not None and _is_int(prompt) and prompt > 0
+            and (not _is_int(prefilled) or not 0 <= prefilled <= prompt)):
+        errors.append("per-turn candidate_reported_stats prefilled_tokens is invalid")
+    for key in ("prefill_ms", "decode_ms"):
+        value = stats.get(key)
+        if not _finite_number(value) or value < 0:
+            errors.append(f"per-turn candidate_reported_stats {key} must be finite and non-negative")
+    if usage_totals is not None and _is_int(prompt) and _is_int(completion) and _is_int(prefilled):
+        expected_usage = {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        }
+        if usage_totals != expected_usage:
+            errors.append("response usage must match per-turn candidate_reported_stats")
+    return errors
+
+
+def _strict_pi_provenance_errors(
+    report: Any, *, expected_seed: Any, sampling_spec: Any,
+    expected_cell: dict[str, Any], checkpoint_path: str | None,
+) -> list[str]:
+    if not isinstance(report, dict):
+        return ["per-turn request_provenance is missing"]
+    errors: list[str] = []
+    if (report.get("schema") != 1 or report.get("surface") != "serve_chat"
+            or report.get("strict_eval") is not True or report.get("trusted") is not False):
+        errors.append("per-turn request_provenance is not a strict untrusted serve_chat report")
+    effort_value = expected_cell.get("effort")
+    effort_map = {
+        "none": 0.0, "off": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7,
+        "high": 0.9, "xhigh": 0.99, "max": 0.99,
+    }
+    if isinstance(effort_value, str) and effort_value in effort_map:
+        expected_effort = effort_map[effort_value]
+    else:
+        try:
+            expected_effort = float(effort_value)
+        except (TypeError, ValueError):
+            expected_effort = None
+    if expected_effort is None or not _matches_float(report.get("effort"), expected_effort):
+        errors.append("per-turn request_provenance effort does not match the manifest cell")
+    expected_model = (
+        f"/inkwell-model/{Path(checkpoint_path).name}"
+        if isinstance(checkpoint_path, str) and checkpoint_path else None
+    )
+    backend = report.get("backend")
+    if not isinstance(backend, dict):
+        errors.append("per-turn request_provenance backend is missing")
+    else:
+        config = backend.get("sampling_config")
+        runtime = backend.get("runtime")
+        if (backend.get("backend") != "engine"
+                or expected_model is None
+                or backend.get("model_path") != expected_model
+                or not _is_int(backend.get("max_ctx"))
+                or backend.get("max_ctx") != expected_cell.get("ctx")
+                or not isinstance(config, dict)
+                or config.get("state") != "loaded"
+                or config.get("do_sample") is not True
+                or not isinstance(runtime, dict)
+                or (expected_cell.get("kv_mode") is not None
+                    and runtime.get("kv_mode") != expected_cell.get("kv_mode"))):
+            errors.append("per-turn request_provenance backend does not match the manifest cell/model")
+    sampling = report.get("sampling")
+    resolved = sampling.get("resolved") if isinstance(sampling, dict) else None
+    if not isinstance(resolved, dict):
+        errors.append("per-turn request_provenance sampling is missing")
+    else:
+        temperature = resolved.get("temperature")
+        top_p = resolved.get("top_p")
+        min_p = resolved.get("min_p")
+        sampling_ok = (
+            _is_int(resolved.get("seed")) and resolved["seed"] == expected_seed
+            and _is_int(resolved.get("max_tokens"))
+            and resolved["max_tokens"] == sampling_spec.max_tokens
+            and _is_int(resolved.get("top_k")) and resolved["top_k"] == sampling_spec.top_k
+            and isinstance(resolved.get("stop"), list)
+            and resolved["stop"] == list(sampling_spec.stop)
+            and resolved.get("chat_mode") is True
+            and type(resolved.get("repeat_penalty")) in (int, float)
+            and resolved["repeat_penalty"] == 1.0
+            and type(resolved.get("presence_penalty")) in (int, float)
+            and resolved["presence_penalty"] == 0.0
+            and type(resolved.get("frequency_penalty")) in (int, float)
+            and resolved["frequency_penalty"] == 0.0
+            and _matches_float(temperature, sampling_spec.temperature)
+            and type(temperature) in (int, float) and float(temperature) > 0
+            and _matches_float(top_p, sampling_spec.top_p)
+            and type(top_p) in (int, float) and 0.0 < float(top_p) <= 1.0
+            and _matches_float(min_p, sampling_spec.min_p)
+            and type(min_p) in (int, float) and 0.0 <= float(min_p) < 1.0
+        )
+        if not sampling_ok:
+            errors.append("per-turn request_provenance sampling does not match the manifest")
+    origins = sampling.get("provenance") if isinstance(sampling, dict) else None
+    fields = origins.get("fields") if isinstance(origins, dict) else None
+    sources = (
+        {
+            item.get("field"): item.get("source") for item in fields
+            if isinstance(item, dict) and isinstance(item.get("field"), str)
+        }
+        if isinstance(fields, list) else {}
+    )
+    if (not isinstance(fields, list) or len(fields) != 4
+            or set(sources) != {"temperature", "top_p", "top_k", "min_p"}
+            or any(value not in ("checkpoint_config", "engine_default")
+                   for value in sources.values())):
+        errors.append("per-turn request_provenance sampling origins are invalid")
+    return errors
+
+
+def _strict_pi_agent_proof_errors(row: dict[str, Any]) -> list[str]:
+    proof = row.get("agent_proof")
+    if not isinstance(proof, dict):
+        return ["Pi agent_proof is missing"]
+    errors: list[str] = []
+    if set(proof) != {"version", "tools"}:
+        errors.append("Pi agent_proof must contain only version and tools")
+    if proof.get("version") != "1.10.0":
+        errors.append("Pi agent_proof version must be 1.10.0")
+    tools = proof.get("tools")
+    if not isinstance(tools, list) or len(tools) != 2:
+        errors.append("Pi agent_proof tools must be successful read and edit in that order")
+        return errors
+    call_ids: list[str] = []
+    for index, expected_name in enumerate(("read", "edit")):
+        tool = tools[index]
+        if not isinstance(tool, dict):
+            errors.append("Pi agent_proof tools must be tool event objects")
+            continue
+        required = {"toolCallId", "toolName", "isError", "ended_ms"}
+        if not required <= set(tool) or not set(tool) <= required | {"args", "started_toolName"}:
+            errors.append("Pi agent_proof tool does not match the native tool_event shape")
+        call_id = tool.get("toolCallId")
+        if not isinstance(call_id, str) or not call_id:
+            errors.append("Pi agent_proof toolCallId must be a non-empty string")
+        else:
+            call_ids.append(call_id)
+        if tool.get("toolName") != expected_name:
+            errors.append("Pi agent_proof tools must be read then edit")
+        if tool.get("isError") is not False:
+            errors.append("Pi agent_proof tools must all be successful")
+        ended_ms = tool.get("ended_ms")
+        if not _finite_number(ended_ms) or ended_ms < 0:
+            errors.append("Pi agent_proof tool ended_ms must be finite and non-negative")
+        args = tool.get("args")
+        if (not isinstance(args, dict)
+                or args.get("path") not in ("index.html", "./index.html", "/workspace/index.html")
+                or (index == 1 and (not _is_int(args.get("edit_count")) or args["edit_count"] != 1))):
+            errors.append("Pi agent_proof must show a read and one replacement on index.html")
+        if tool.get("started_toolName") != expected_name:
+            errors.append("Pi agent_proof tool start and end must agree")
+    if len(call_ids) == 2 and len(set(call_ids)) != 2:
+        errors.append("Pi agent_proof toolCallId values must be distinct")
+    return errors
+
+
+def _strict_pi_replay_errors(turns: list[Any], row: dict[str, Any]) -> list[str]:
+    proof = row.get("agent_proof")
+    tools = proof.get("tools") if isinstance(proof, dict) else None
+    if (len(turns) != 3 or not isinstance(tools, list) or len(tools) != 2
+            or not all(isinstance(tool, dict) for tool in tools)):
+        return ["Pi replay requires three turns and two executed tool calls"]
+    assistant_calls, tool_results = [], []
+    roles = ["system", "user"]
+    for index, turn in enumerate(turns):
+        if (not isinstance(turn, dict) or not isinstance(turn.get("request"), dict)
+                or not isinstance(turn.get("response"), dict)):
+            return ["Pi replay is missing request or response evidence"]
+        request, response = turn["request"], turn["response"]
+        if (request.get("roles") != roles or request.get("assistant_tool_calls") != assistant_calls
+                or request.get("tool_call_associations") != tool_results):
+            return [f"Pi turn {index} does not replay the preceding executed calls"]
+        if index == 2:
+            if response.get("tool_calls") != []:
+                return ["Pi final turn cannot emit tool calls"]
+            break
+        call_id, name = tools[index].get("toolCallId"), tools[index].get("toolName")
+        if response.get("tool_calls") != [{"index": 0, "id": call_id, "name": name}]:
+            return [f"Pi turn {index} wire call does not match its executed tool"]
+        assistant_calls.append({"message_index": len(roles), "id": call_id, "name": name})
+        tool_results.append({"message_index": len(roles) + 1, "tool_call_id": call_id,
+                             "assistant_message_index": len(roles), "name": name})
+        roles.extend(("assistant", "tool"))
+    return []
+
+
+def _strict_pi_episode_evidence_errors(
+    row: dict[str, Any], *, expected_seed: Any, sampling_spec: Any,
+    expected_cell: dict[str, Any], checkpoint_path: str | None,
+) -> list[str]:
+    errors: list[str] = []
+    turns = row.get("wire_turns")
+    if not isinstance(turns, list):
+        errors.append("Pi wire_turns must be the native request list")
+        turns = []
+    elif len(turns) != 3:
+        errors.append("Pi wire_turns must contain exactly 3 turns")
+    expected_reasons = ("tool_calls", "tool_calls", "stop")
+    models: list[str] = []
+    usage_totals: list[dict[str, int] | None] = []
+    for index, turn in enumerate(turns):
+        if not isinstance(turn, dict):
+            errors.append("Pi wire turn must be an object")
+            usage_totals.append(None)
+            continue
+        required_record = {
+            "path", "errors", "index", "request_bytes", "request", "response",
+            "request_provenance", "candidate_reported_stats",
+        }
+        if set(turn) != required_record:
+            errors.append("Pi wire turn does not match the native relay request record")
+        if turn.get("path") != "/v1/chat/completions":
+            errors.append("Pi wire turn path must be /v1/chat/completions")
+        if turn.get("errors") != []:
+            errors.append("Pi wire turn errors must be empty")
+        if not _is_int(turn.get("index")) or turn.get("index") != index:
+            errors.append("Pi wire turn index must match its order")
+        request = turn.get("request")
+        errors.extend(
+            _strict_pi_request_errors(request, expected_seed=expected_seed,
+                                      max_tokens=sampling_spec.max_tokens)
+        )
+        if isinstance(request, dict):
+            if isinstance(request.get("model"), str) and request["model"]:
+                models.append(request["model"])
+            if (not _is_int(turn.get("request_bytes"))
+                    or turn.get("request_bytes") != request.get("request_bytes")):
+                errors.append("Pi wire turn request_bytes must match its request evidence")
+        expected_reason = expected_reasons[index] if index < 3 else None
+        response = turn.get("response")
+        response_errors, totals = _strict_pi_response_errors(
+            response, expected_finish_reason=expected_reason,
+            max_tokens=sampling_spec.max_tokens,
+        )
+        errors.extend(response_errors)
+        usage_totals.append(totals)
+        errors.extend(
+            _strict_pi_candidate_stats_errors(
+                turn.get("candidate_reported_stats"), totals,
+                max_tokens=sampling_spec.max_tokens,
+            )
+        )
+        errors.extend(
+            _strict_pi_provenance_errors(
+                turn.get("request_provenance"), expected_seed=expected_seed,
+                sampling_spec=sampling_spec, expected_cell=expected_cell,
+                checkpoint_path=checkpoint_path,
+            )
+        )
+    if len(set(models)) > 1:
+        errors.append("Pi wire turn models must agree")
+    errors.extend(_strict_pi_agent_proof_errors(row))
+    errors.extend(_strict_pi_replay_errors(turns, row))
+    if row.get("finish_reason") != "stop":
+        errors.append("Pi episode final finish_reason must be stop")
+    top_provenance = row.get("request_provenance")
+    if not isinstance(top_provenance, dict):
+        errors.append("Pi request_provenance is missing")
+    elif turns and isinstance(turns[-1], dict) and turns[-1].get("request_provenance") != top_provenance:
+        errors.append("Pi request_provenance must match the final wire turn provenance")
+    aggregate = row.get("usage_reported")
+    if (not isinstance(aggregate, dict)
+            or set(aggregate) != {"prompt_tokens", "completion_tokens", "total_tokens"}):
+        errors.append("Pi usage_reported must be the 3-key aggregate token usage")
+    elif len(turns) != 3 or any(totals is None for totals in usage_totals):
+        errors.append("Pi usage_reported cannot be summed from valid wire turn usages")
+    else:
+        sums = {
+            key: sum(totals[key] for totals in usage_totals if totals is not None)
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+        }
+        if any(not _is_int(aggregate.get(key)) or aggregate[key] != sums[key]
+               for key in sums):
+            errors.append("Pi usage_reported must equal the sum of the 3 response usages")
+    return errors
+
+
+def _episode_evidence_errors(
+    row: dict[str, Any], family: str, *, expected_seed: Any = None,
+    sampling_spec: Any = None, expected_cell: dict[str, Any] | None = None,
+    checkpoint_path: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    if not _is_sha256_hex(row.get("artifact_sha256")):
+        errors.append("artifact_sha256 is not a sha256 hex digest")
+    if not _finite_number(row.get("elapsed_ms")) or row["elapsed_ms"] <= 0:
+        errors.append("elapsed_ms must be finite and positive")
+    if family == "pi_html":
+        if sampling_spec is None or expected_seed is None:
+            errors.append("canonical Pi evidence requires manifest sampling and seed context")
+        else:
+            errors.extend(
+                _strict_pi_episode_evidence_errors(
+                    row, expected_seed=expected_seed, sampling_spec=sampling_spec,
+                    expected_cell=expected_cell or {}, checkpoint_path=checkpoint_path,
+                )
+            )
+    else:
+        if not isinstance(row.get("request_provenance"), dict):
+            errors.append("request_provenance is missing")
+        if row.get("finish_reason") != "stop":
+            errors.append("finish_reason must be stop")
+        if family in ("decode", "prefill"):
+            ttft = row.get("ttft_visible_ms")
+            stream_stats = row.get("stream_stats")
+            last_visible = stream_stats.get("last_visible_ms") if isinstance(stream_stats, dict) else None
+            elapsed = row.get("elapsed_ms")
+            if (not all(_finite_number(value) for value in (ttft, last_visible, elapsed))
+                    or not (0.0 < float(ttft) <= float(last_visible) <= float(elapsed))):
+                errors.append(
+                    "canonical text timing must satisfy 0 < ttft_visible_ms <= "
+                    "stream_stats.last_visible_ms <= elapsed_ms"
+                )
+    return errors
 
 
 def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
@@ -480,6 +1118,7 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
         "serve_tasks_per_round": policy_spec.serve_tasks_per_round,
     }
     manifest_suite = manifest["suite"]
+    manifest_suite_name = manifest_suite.get("name")
     manifest_surface = manifest["surface"]
     manifest_baseline_sha = manifest["baseline"]["binary_sha256"]
     manifest_checkpoint_sha = manifest["model"]["checkpoint_sha256"]
@@ -525,7 +1164,7 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
             if not isinstance(split_suite, dict):
                 errors.append("splits.calibration.suite missing")
             elif calibration_tasks is not None:
-                if split_suite.get("name") != TASK_SUITE_NAME:
+                if split_suite.get("name") != manifest_suite_name:
                     errors.append("splits.calibration.suite.name does not match task suite name")
                 if split_suite.get("suite_seed") != manifest_suite.get("suite_seed"):
                     errors.append("splits.calibration.suite seed does not match manifest suite seed")
@@ -541,6 +1180,7 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
             _qualification_row_errors(
                 errors, "splits.calibration.qualification",
                 calibration_block.get("qualification"), calibration_tasks,
+                suite_name=manifest_suite_name,
             )
             split_expected["calibration"] = {
                 "cells": calibration_names,
@@ -567,7 +1207,7 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
             if not isinstance(fresh_suite, dict):
                 errors.append("splits.fresh.suite missing")
             else:
-                if fresh_suite.get("name") != TASK_SUITE_NAME:
+                if fresh_suite.get("name") != manifest_suite_name:
                     errors.append("splits.fresh.suite.name does not match task suite name")
                 if fresh_suite.get("suite_seed") != fresh_seed:
                     errors.append("splits.fresh.suite seed does not match splits.fresh.suite_seed")
@@ -592,6 +1232,7 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
             _qualification_row_errors(
                 errors, "splits.fresh.qualification",
                 fresh_block.get("qualification"), fresh_tasks,
+                suite_name=manifest_suite_name,
             )
             split_expected["fresh"] = {
                 "cells": fresh_names,
@@ -602,6 +1243,7 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
             errors.append("official receipt splits.fresh missing")
 
     provenance = receipt.get("provenance")
+    checkpoint_path: str | None = None
     if not isinstance(provenance, dict):
         errors.append("official receipt missing provenance block")
     else:
@@ -613,6 +1255,9 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
             errors.append("provenance.sampling does not match manifest sampling")
         if provenance.get("policy") != expected_policy:
             errors.append("provenance.policy does not match manifest policy")
+        checkpoint_block = provenance.get("checkpoint")
+        if isinstance(checkpoint_block, dict) and isinstance(checkpoint_block.get("path"), str):
+            checkpoint_path = checkpoint_block["path"]
 
     trust = receipt.get("trust")
     if isinstance(trust, dict):
@@ -658,8 +1303,10 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
     if not isinstance(suite, dict):
         errors.append("official receipt missing suite block")
     else:
-        if suite.get("name") != TASK_SUITE_NAME:
-            errors.append(f"suite.name {suite.get('name')!r} does not match {TASK_SUITE_NAME!r}")
+        if suite.get("name") != manifest_suite_name:
+            errors.append(
+                f"suite.name {suite.get('name')!r} does not match {manifest_suite_name!r}"
+            )
         if suite.get("suite_seed") != manifest_suite.get("suite_seed"):
             errors.append("suite.suite_seed does not match manifest suite seed")
         if suite.get("task_count") != manifest_suite.get("task_count"):
@@ -674,7 +1321,10 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
                 _task_row_errors(errors, stored_tasks, calibration_tasks)
 
     qualification = receipt.get("qualification")
-    _qualification_row_errors(errors, "qualification", qualification, combined_qualification_tasks)
+    _qualification_row_errors(
+        errors, "qualification", qualification, combined_qualification_tasks,
+        suite_name=manifest_suite_name,
+    )
 
     cells = receipt.get("cells")
     if not isinstance(cells, dict) or not cells:
@@ -780,12 +1430,12 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
                     if row.get("resolved") is not passed:
                         errors.append(f"cells.{name}.episodes.{variant}[{index}] resolution contradicts oracle or status")
                         episodes_ok = False
-                    if passed and (
-                        not _is_sha256_hex(row.get("artifact_sha256"))
-                        or not isinstance(row.get("request_provenance"), dict)
-                        or row.get("finish_reason") != "stop"
-                        or not _finite_number(row.get("elapsed_ms"))
-                        or row["elapsed_ms"] <= 0
+                    if passed and _episode_evidence_errors(
+                        row, expected_task["family"],
+                        expected_seed=expected_task.get("request_seed"),
+                        sampling_spec=sampling_spec,
+                        expected_cell=evaluated_cell_by_name.get(name),
+                        checkpoint_path=checkpoint_path,
                     ):
                         errors.append(f"cells.{name}.episodes.{variant}[{index}] resolved without complete episode evidence")
                         episodes_ok = False

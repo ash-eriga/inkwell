@@ -18,9 +18,14 @@ import hashlib
 import html
 import random
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-FAMILIES = ("filter_state", "form_validation", "accordion_nav")
+from . import ALL_FAMILIES, CANONICAL_FAMILIES, LEGACY_SUITE_FAMILIES
+
+if TYPE_CHECKING:
+    from .text_workloads import TextCase
+
+FAMILIES = LEGACY_SUITE_FAMILIES
 
 DEFAULT_VIEWPORTS = (
     {"name": "desktop", "width": 1280, "height": 800},
@@ -48,6 +53,7 @@ class Task:
     reference_html: str
     request: str
     spec: dict[str, Any] = field(default_factory=dict)
+    text_case: TextCase | None = None
 
     def prompt_sha256(self) -> str:
         return hashlib.sha256(self.prompt.encode("utf-8")).hexdigest()
@@ -77,7 +83,8 @@ def _render(template: str, values: dict[str, Any]) -> str:
 
 
 def _seed_for(suite_seed: int, index: int, family: str) -> int:
-    material = f"inkwell-html-edit-v1:{suite_seed}:{index}:{family}".encode("utf-8")
+    domain = "inkwell-real-turn-v1" if family in CANONICAL_FAMILIES else "inkwell-html-edit-v1"
+    material = f"{domain}:{suite_seed}:{index}:{family}".encode("utf-8")
     return int.from_bytes(hashlib.sha256(material).digest()[:8], "big")
 
 
@@ -1160,9 +1167,19 @@ def generate_task(suite_seed: int, index: int, family: str | None = None,
     fam_list = list(families) if families else list(FAMILIES)
     if family is None:
         family = fam_list[index % len(fam_list)]
-    if family not in FAMILIES:
+    if family not in ALL_FAMILIES:
         raise ValueError(f"unknown task family: {family}")
     task_seed = _seed_for(suite_seed, index, family)
+    if family == "pi_html":
+        from .pi_workload import make_case
+
+        return make_case(index, task_seed)
+    if family in ("decode", "prefill"):
+        from .text_workloads import make_case
+
+        case = make_case(family, task_seed)
+        return Task(f"{family}-{index:04d}-{task_seed:016x}", family, index, task_seed,
+                    case.prompt, "", "", case.prompt, text_case=case)
     rng = random.Random(task_seed)
     if family == "filter_state":
         return _gen_filter(rng, index, task_seed)
@@ -1181,7 +1198,7 @@ def generate_tasks(suite_seed: int, count: int, families: list[str] | None = Non
     if count <= 0:
         raise ValueError("count must be positive")
     for fam in fam_list:
-        if fam not in FAMILIES:
+        if fam not in ALL_FAMILIES:
             raise ValueError(f"unknown task family: {fam}")
     return [
         generate_task(suite_seed, index, family=fam_list[index % len(fam_list)], families=fam_list)

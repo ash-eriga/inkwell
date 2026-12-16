@@ -142,9 +142,11 @@ class Episode:
     candidate_reported_stats: dict[str, Any] | None = None
     request_provenance: dict[str, Any] | None = None
     session_id: str | None = None
+    agent_proof: dict[str, Any] | None = None
+    wire_turns: list[dict[str, Any]] = field(default_factory=list)
 
     def receipt_dict(self) -> dict[str, Any]:
-        return {
+        record = {
             "variant": self.variant,
             "task_id": self.task_id,
             "seed": self.seed,
@@ -165,6 +167,10 @@ class Episode:
             "request_provenance": self.request_provenance,
             "session_id": self.session_id,
         }
+        if self.agent_proof is not None:
+            record["agent_proof"] = self.agent_proof
+            record["wire_turns"] = self.wire_turns
+        return record
 
 
 def _base_env(home: Path, extra: dict[str, str]) -> dict[str, str]:
@@ -758,6 +764,87 @@ class ServeSurface:
             payload["stop"] = list(self.sampling.stop)
         return json.dumps(payload).encode("utf-8")
 
+    def run_pi_episode(self, handle: ServerHandle, variant: str, task: Task, seed: int) -> Episode:
+        from .pi_agent import run_pi
+        from .pi_workload import workspace_files
+
+        stderr_start = handle.stderr_position()
+        with tempfile.TemporaryDirectory(prefix="pi-work-", dir=self.work_root) as temporary:
+            work = Path(temporary)
+            for name, content in workspace_files(task).items():
+                (work / name).write_text(content, encoding="utf-8")
+            result = run_pi(
+                handle, work, task.prompt, seed=seed, max_tokens=self.sampling.max_tokens,
+                timeout=self.policy.timeout_s, max_output_bytes=self.policy.max_output_bytes,
+            )
+        calls = result.tool_events
+        episode = Episode(
+            variant=variant, task_id=task.id, seed=seed, status=result.status,
+            error=result.error, elapsed_ms=result.elapsed_ms, session_id=handle.session_id,
+            finish_reason=result.finish_reason, exit_code=result.exit_code,
+            stderr_excerpt=result.stderr_excerpt, output_bytes=result.output_bytes,
+            output_sha256=result.output_sha256, stream_stats=result.stream_stats,
+            agent_proof={"version": result.pi_version, "tools": calls},
+            wire_turns=result.requests,
+        )
+        if not result.ok:
+            return episode
+
+        def fail(category: str, message: str) -> Episode:
+            episode.status = "error"
+            episode.error = {"category": category, "message": message}
+            return episode
+
+        responses = [turn["response"] for turn in result.requests]
+        if ([r["finish_reason"] for r in responses] != ["tool_calls", "tool_calls", "stop"]
+                or [event.get("toolName") for event in calls] != ["read", "edit"]
+                or not all(event.get("isError") is False for event in calls)
+                or not result.assistant_messages
+                or not (result.assistant_messages[-1].get("text_excerpt") or "").strip()):
+            return fail("agent_roundtrip", "expected a successful read, edit, and natural final answer")
+        for index, call in enumerate(calls):
+            args = call.get("args", {})
+            outgoing = responses[index]["tool_calls"]
+            replay = result.requests[index + 1]["request"]["tool_call_associations"]
+            if (not isinstance(args, dict)
+                    or args.get("path") not in ("index.html", "./index.html", "/workspace/index.html")
+                    or (index == 1 and args.get("edit_count") != 1)
+                    or len(outgoing) != 1
+                    or (outgoing[0]["id"], outgoing[0]["name"]) != (call["toolCallId"], call["toolName"])
+                    or not any((row["tool_call_id"], row["name"]) == (call["toolCallId"], call["toolName"])
+                               for row in replay)):
+                return fail("agent_roundtrip", "tool execution must match its wire call and replay on index.html")
+        keys = ("prompt_tokens", "completion_tokens", "total_tokens")
+        episode.usage_reported = {key: sum(r["usage"][key] for r in responses) for key in keys}
+        if self.official:
+            stderr = handle.stderr_text(stderr_start)
+            reports = _structured_lines(stderr, "inkwell-eval-provenance: ")
+            stats = _structured_lines(stderr, "inkwell-eval-stats: ")
+            encoded = [json.dumps(report) for report in reports]
+            provenances = [
+                _matching_provenance("inkwell-eval-provenance: " + report,
+                                     "serve_chat", self.sampling, seed, self.cell, self.model)
+                for report in encoded
+            ]
+            if (len(provenances) != len(responses) or len(stats) != len(responses)
+                    or any(p is None for p in provenances)):
+                return fail("contract_mismatch", "missing or divergent strict Pi turn provenance")
+            for turn, server_stats, provenance in zip(episode.wire_turns, stats, provenances, strict=True):
+                if (server_stats.get("finish_reason") != "stop"
+                        or not _valid_stats(server_stats, self.sampling.max_tokens)
+                        or not _usage_matches_stats(turn["response"]["usage"], server_stats)):
+                    return fail("contract_mismatch", "Pi turn usage diverges from strict server stats")
+                turn["request_provenance"] = provenance
+                turn["candidate_reported_stats"] = {**server_stats, "trusted": False}
+            episode.request_provenance = provenances[-1]
+            episode.stream_stats["usage_matches_reported_stats"] = True
+        try:
+            episode.artifact = parse_artifact(result.artifact or "", self.policy.max_output_bytes)
+        except ArtifactError as exc:
+            return fail(exc.category, exc.message)
+        episode.artifact_sha256 = hashlib.sha256(episode.artifact.encode("utf-8")).hexdigest()
+        return episode
+
     def run_episode(self, handle: ServerHandle, variant: str, task: Task, seed: int) -> Episode:
         episode = Episode(variant=variant, task_id=task.id, seed=seed, session_id=handle.session_id)
         if handle.proc.poll() is not None:
@@ -781,6 +868,7 @@ class ServeSurface:
         usage_reported: dict[str, Any] | None = None
         finish_reason: str | None = None
         ttft_visible: float | None = None
+        last_visible: float | None = None
         ttft_reasoning: float | None = None
         done_sentinel = False
         error: dict[str, Any] | None = None
@@ -899,8 +987,10 @@ class ServeSurface:
                                 continue
                             content = delta.get("content")
                             if isinstance(content, str) and content != "":
-                                if ttft_visible is None:
-                                    ttft_visible = (time.monotonic() - t0) * 1000.0
+                                if task.text_case is None or content.strip():
+                                    last_visible = (time.monotonic() - t0) * 1000.0
+                                    if ttft_visible is None:
+                                        ttft_visible = last_visible
                                 content_chunks += 1
                                 chunk_bytes.extend(content.encode("utf-8"))
                                 if len(chunk_bytes) > max_bytes:
@@ -950,6 +1040,10 @@ class ServeSurface:
             "usage_reported_trusted": False,
             "chunks_are_not_tokens": True,
         }
+        if task.text_case is not None:
+            episode.stream_stats["last_visible_ms"] = (
+                round(last_visible, 3) if last_visible is not None else None
+            )
         if error is not None:
             episode.status = "error"
             episode.error = error
@@ -989,7 +1083,7 @@ class ServeSurface:
             episode.error = {"category": "invalid_artifact", "message": decode_error or "decode error"}
             return episode
         try:
-            artifact = parse_artifact(text, max_bytes)
+            artifact = text if task.text_case is not None else parse_artifact(text, max_bytes)
         except ArtifactError as exc:
             episode.status = "error"
             episode.error = {"category": exc.category, "message": exc.message}

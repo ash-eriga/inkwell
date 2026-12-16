@@ -243,14 +243,14 @@ class EvaluatorEndToEndTests(unittest.TestCase):
         self.assertEqual(comp["metrics"]["candidate"]["errors_by_category"], {"empty_response": 1})
         self.assertEqual(comp["metrics"]["baseline"]["resolved"], 1)
 
-        # Timeout candidate: external timeout is counted and no cost is invented.
+        # Leave room for interpreter startup under load without letting the slow candidate finish.
         slow = self._wrap("slow", tasks, {"FAKE_DELAY_MS": "3000"})
         out_timeout = self.tmp / "timeout.json"
         proc2 = run_cli([
             "diagnostic", "--baseline-bin", str(base), "--candidate-bin", str(slow),
             "--model", str(self.model), "--surface", "run", "--task-count", "1",
             "--suite-seed", "999", "--families", "accordion_nav",
-            "--out", str(out_timeout), "--timeout", "0.3",
+            "--out", str(out_timeout), "--timeout", "1.0",
         ])
         self.assertEqual(proc2.returncode, 10, proc2.stderr + proc2.stdout)
         receipt2 = json.loads(out_timeout.read_text(encoding="utf-8"))
@@ -260,7 +260,7 @@ class EvaluatorEndToEndTests(unittest.TestCase):
         self.assertEqual(comp2["metrics"]["candidate"]["errors_by_category"], {"timeout": 1})
         cand_ep = receipt2["cells"]["diagnostic"]["episodes"]["candidate"][0]
         self.assertEqual(cand_ep["error"]["category"], "timeout")
-        self.assertGreaterEqual(cand_ep["elapsed_ms"], 250.0)
+        self.assertGreaterEqual(cand_ep["elapsed_ms"], 900.0)
 
     def test_diagnostic_allows_greedy_temperature_but_labels_it(self):
         tasks = self._tasks(1001, 1, ["filter_state"])
@@ -351,6 +351,42 @@ class EvaluatorEndToEndTests(unittest.TestCase):
         row = json.loads(out_truncated.read_text())["cells"]["dedicated"]["episodes"]["candidate"][0]
         self.assertEqual(row["error"]["category"], "truncated")
         self.assertFalse(row["resolved"])
+
+    def test_canonical_text_serve_keeps_quality_gate_and_external_timing(self):
+        for family, suite_name in (("decode", "decode-turn-v1"), ("prefill", "prefill-turn-v1")):
+            with self.subTest(family=family):
+                task, = self._tasks(3131, 1, [family])
+                base = self._wrap(
+                    f"{family}-base", [task], {"FAKE_STREAM_CHUNK_SIZE": "16"},
+                    map_override={task.prompt_sha256(): task.text_case.reference},
+                )
+                bad = self._wrap(
+                    f"{family}-truncated", [task],
+                    map_override={task.prompt_sha256(): task.text_case.reference[:12]},
+                )
+                manifest = make_manifest(
+                    self.model, base, surface="serve",
+                    suite={"name": suite_name, "suite_seed": 3131, "task_count": 1,
+                           "families": [family]},
+                )
+                manifest_path, anchor_path = write_manifest_and_anchor(self.tmp, manifest)
+                proc = run_cli([
+                    "official", "--manifest", str(manifest_path), "--trust-anchor", str(anchor_path),
+                    "--baseline-bin", str(base), "--candidate-bin", str(bad),
+                    "--model", str(self.model), "--out", str(self.out),
+                ])
+                self.assertEqual(proc.returncode, 10, proc.stderr + proc.stdout)
+                receipt = validate_receipt(json.loads(self.out.read_text()))
+                self.assertEqual(receipt["suite"]["name"], suite_name)
+                self.assertEqual(receipt["verdict"], "REJECT (NO_SOLUTIONS)")
+                episode = receipt["cells"]["dedicated"]["episodes"]["baseline"][0]
+                self.assertTrue(episode["resolved"])
+                self.assertGreater(episode["ttft_visible_ms"], 0)
+                self.assertLessEqual(episode["ttft_visible_ms"], episode["stream_stats"]["last_visible_ms"])
+                self.assertLessEqual(episode["stream_stats"]["last_visible_ms"], episode["elapsed_ms"])
+                mutant = receipt["cells"]["dedicated"]["episodes"]["candidate"][0]
+                self.assertFalse(mutant["resolved"])
+                self.assertGreater(mutant["oracle"]["failed_check_count"], 0)
 
     def test_official_serve_e2e_and_diagnostic_schema_separation(self):
         tasks = self._tasks(3131, 1, ["form_validation"])

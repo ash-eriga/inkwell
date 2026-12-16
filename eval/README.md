@@ -1,17 +1,29 @@
 # External Inkwell evaluation harness
 
 `eval/` is an external, black-box paired evaluator for Inkwell. It drives the
-production `inkwell run --prompt-file` and/or `inkwell serve` surfaces, measures
-time with its own monotonic clock, and judges generated HTML-editing tasks in an
-isolated browser. It imports no engine crate, calls no `bench`/example binary,
-and performs no build or CUDA work.
+production `inkwell serve` surface, measures time with its own monotonic
+clock, and grades completed artifacts outside the candidate process. It imports
+no engine crate, calls no `bench`/example binary, and does not build Inkwell.
+
+Use one manifest for each canonical workload:
+
+| Suite | `--families` | Output checked |
+| --- | --- | --- |
+| `pi-html-v1` | `pi_html` | The page Pi 1.10.0 actually edits, against Chromium behavior and preservation checks |
+| `decode-turn-v1` | `decode` | A grounded, complete incident briefing from a seeded digest |
+| `prefill-turn-v1` | `prefill` | A short answer grounded in distant sections of a seeded packet |
+
+Record Pi wall time, visible response interval for decode, and time to first
+visible output for prefill. Keep each metric paired with its quality result;
+do not pool suites. `html-edit-v1` and the `run` surface remain available for
+legacy regression checks.
 
 ## Layout
 
 - `evaluator.py` - CLI (`official`, `diagnostic`, `qualify`, `replay`).
-- `inkwell_eval/tasks.py` - deterministic fresh task generator (`filter_state`,
-  `form_validation`, `accordion_nav`) with private reference solutions and oracle
-  specifications.
+- `inkwell_eval/tasks.py` - seeded workload selection. Canonical task definitions
+  live in `pi_workload.py` and `text_workloads.py`; references stay in the grader.
+- `inkwell_eval/pi_agent.py` - isolated Pi process and trusted HTTP/SSE relay.
 - `inkwell_eval/browser_driver.js` - Playwright/CDP browser oracle. Fresh offline
   browser context per viewport/candidate, network requests aborted, assertions in
   a CDP isolated world, real mouse/keyboard input.
@@ -67,14 +79,17 @@ same command. The evaluator draws a private seed for the fresh split at runtime
 and uses the resulting tasks for both binaries. Both splits must pass to accept
 the candidate. Keep receipts and logs private if they contain calibration seeds
 or task artifacts. Calibration-only manifests are supported for setup checks.
+For either text suite, change `suite.name` and both splits' `families` to the
+matching names above. Set the context, token cap, and timeout for the checkpoint
+and cell before pinning the manifest.
 
 ### Diagnostic (never an official result)
 
 ```sh
 python3 eval/evaluator.py diagnostic \
   --baseline-bin ... --candidate-bin ... --model ... \
-  --surface serve|run --task-count 3 --suite-seed 1 \
-  --out /path/to/diagnostic_receipt.json [--temperature 0] \
+  --surface serve --families pi_html --task-count 1 --suite-seed 1 \
+  --max-tokens 256 --timeout 900 --out /path/to/diagnostic_receipt.json \
   [--log-dir ...] [--label ...]
 ```
 
@@ -149,7 +164,7 @@ never need to fit in memory together).
 
 - Primary serial metric: `cost_per_solved_ms = sum(elapsed_ms including failures
   and timeouts) / resolved_tasks`; undefined (`null`) when zero tasks resolve.
-  Resolution requires valid artifact + all browser oracle checks passing.
+  Resolution requires a complete artifact that passes its trusted oracle.
 - Quality is compared first: fewer resolutions than baseline beyond
   `policy.quality_margin_tasks` (default 0) yields `REJECT (QUALITY_DROP)`;
   speed can never buy quality loss.
@@ -157,6 +172,12 @@ never need to fit in memory together).
   `policy.speedup_threshold_pct` yields `ACCEPT (SPEEDUP)` / `REJECT (REGRESSION)`;
   within threshold yields `ACCEPT (NEUTRAL)`. Multiple cells: any reject rejects
   overall; overall speedup requires every cell to be a speedup.
+- For canonical text, use the worse of adjusted cost change and the change
+  in median focused time on jointly solved tasks. Decode uses first to last
+  visible text; a buffered single visible event has no measurable interval.
+  Prefill uses request start to first non-whitespace visible text. Pi uses
+  external wall time for the whole agent turn, excluding server startup and
+  Chromium grading.
 - Receipts report resolved counts, cost per solved, p50/p95 when sample
   permits, TTFT visible/reasoning, finish reasons, errors by category, output
   bytes/hashes, candidate-reported usage/stats (marked untrusted), session
@@ -212,5 +233,7 @@ python3 eval/evaluator.py qualify --suite-seed 1 --task-count 3
 Requirements: Python 3.10+ stdlib; Node.js + Playwright module (default lookup
 `/usr/lib/node_modules/@playwright/cli/node_modules/playwright`, override with
 `PLAYWRIGHT_MODULE`) and Chromium headless shell in the Playwright cache; `node`
-via `PATH` or `INKWELL_EVAL_NODE`. No CUDA, build, or internal engine is needed.
-Tests use `eval/tests/fake_inkwell.py` shims, never real weights.
+via `PATH` or `INKWELL_EVAL_NODE`. The Pi integration tests also require
+trusted Pi 1.10.0 at `/usr/bin/pi`, bubblewrap with user namespaces, and `socat`.
+CI checks the digest of the upstream release archive before installing Pi.
+No CUDA or engine build is needed: tests use fake servers, never real weights.

@@ -802,6 +802,170 @@ async function runAccordionViewport(page, ctx, rec, spec) {
 }
 
 /* ------------------------------------------------------------------ */
+/* pi_html                                                             */
+/* ------------------------------------------------------------------ */
+
+async function piSnapshot(ctx, spec) {
+  return evalInPage(ctx, `
+    const plans = ${JSON.stringify(spec.plans)};
+    const out = { activeId: __activeId(), plans: {}, qty: null, total: null, detail: null, qtyLabel: null };
+    for (const plan of plans) {
+      const el = __byId(plan.id);
+      out.plans[plan.plan] = el ? {
+        ariaPressed: el.getAttribute("aria-pressed"),
+        tag: el.tagName,
+        type: el.getAttribute("type"),
+        text: __normText(el),
+        dataPlan: el.getAttribute("data-plan"),
+        dataPrice: el.getAttribute("data-price"),
+      } : null;
+    }
+    const qty = __byId("qty");
+    out.qty = qty ? qty.value : null;
+    const total = __byId("quote-total");
+    out.total = total ? {
+      text: __normText(total),
+      role: total.getAttribute("role"),
+      ariaLive: total.getAttribute("aria-live"),
+    } : null;
+    const detail = __byId("quote-detail");
+    out.detail = detail ? __normText(detail) : null;
+    const labels = document.querySelectorAll("label[for='qty']");
+    out.qtyLabel = labels.length === 1 ? __normText(labels[0]) : null;
+    return out;
+  `);
+}
+
+function piPlan(spec, key) {
+  return spec.plans.find((plan) => plan.plan === key);
+}
+
+function piExpected(spec, planKey, qty) {
+  const plan = piPlan(spec, planKey);
+  return {
+    total: "$" + Number(plan.price) * Number(qty) + "/mo",
+    detail: Number(qty) + " seats - " + plan.label,
+  };
+}
+
+function checkPiState(rec, label, snap, spec, planKey, qty) {
+  const ariaIssues = [];
+  for (const plan of spec.plans) {
+    const state = snap.plans[plan.plan];
+    if (!state) {
+      ariaIssues.push(plan.plan + ":missing");
+      continue;
+    }
+    const expected = plan.plan === planKey ? "true" : "false";
+    if (state.ariaPressed !== expected) {
+      ariaIssues.push(plan.plan + ":aria-pressed=" + state.ariaPressed + " expected=" + expected);
+    }
+  }
+  rec.add(label + ":aria_pressed", ariaIssues.length === 0, ariaIssues.join("; "));
+  rec.add(
+    label + ":qty_value",
+    String(snap.qty) === String(qty),
+    "got=" + JSON.stringify(snap.qty) + " expected=" + JSON.stringify(String(qty))
+  );
+  const expected = piExpected(spec, planKey, qty);
+  rec.add(
+    label + ":total_text",
+    Boolean(snap.total) && snap.total.text === expected.total,
+    snap.total
+      ? "got=" + JSON.stringify(snap.total.text) + " expected=" + JSON.stringify(expected.total)
+      : "total element missing"
+  );
+  rec.add(
+    label + ":detail_text",
+    snap.detail === expected.detail,
+    "got=" + JSON.stringify(snap.detail) + " expected=" + JSON.stringify(expected.detail)
+  );
+}
+
+async function runPiViewport(page, ctx, rec, spec) {
+  await checkLayoutAndOverflow(ctx, rec, page.baseLayout, spec);
+  rec.add("page_errors_empty", ctx.pageErrors.length === 0, ctx.pageErrors.join(" | "));
+
+  let snap = await piSnapshot(ctx, spec);
+  checkPiState(rec, "initial", snap, spec, spec.initial_plan, spec.initial_qty);
+  const inventoryIssues = [];
+  for (const plan of spec.plans) {
+    const state = snap.plans[plan.plan];
+    if (!state) {
+      inventoryIssues.push(plan.plan + ":missing");
+      continue;
+    }
+    if (state.tag !== "BUTTON") inventoryIssues.push(plan.plan + ":tag=" + state.tag);
+    if (state.type !== "button") inventoryIssues.push(plan.plan + ":type=" + state.type);
+    if (state.text !== plan.label) inventoryIssues.push(plan.plan + ":text=" + JSON.stringify(state.text));
+    if (state.dataPlan !== plan.plan) inventoryIssues.push(plan.plan + ":data-plan=" + state.dataPlan);
+    if (state.dataPrice !== String(plan.price)) inventoryIssues.push(plan.plan + ":data-price=" + state.dataPrice);
+  }
+  rec.add("initial:control_inventory", inventoryIssues.length === 0, inventoryIssues.join("; "));
+  const statusIssues = [];
+  if (!snap.total) {
+    statusIssues.push("total:missing");
+  } else {
+    if (snap.total.role !== "status") statusIssues.push("role=" + snap.total.role);
+    if (snap.total.ariaLive !== "polite") statusIssues.push("aria-live=" + snap.total.ariaLive);
+  }
+  rec.add("initial:status_contract", statusIssues.length === 0, statusIssues.join("; "));
+  rec.add("initial:qty_label", snap.qtyLabel === "Seats", "got=" + JSON.stringify(snap.qtyLabel));
+
+  // Clicking the plan that is already pressed must keep the state intact.
+  await doAction(rec, "click_initial_plan", async () => {
+    await ctx.page.locator("#" + piPlan(spec, spec.click_initial_plan).id).click({ timeout: 3000 });
+    await ctx.page.waitForTimeout(20);
+  });
+  snap = await piSnapshot(ctx, spec);
+  checkPiState(rec, "click_initial", snap, spec, spec.click_initial_plan, spec.initial_qty);
+
+  // Click a different seeded plan; the pressed state and quote must follow.
+  await doAction(rec, "click_target_plan", async () => {
+    await ctx.page.locator("#" + piPlan(spec, spec.target_plan).id).click({ timeout: 3000 });
+    await ctx.page.waitForTimeout(20);
+  });
+  snap = await piSnapshot(ctx, spec);
+  checkPiState(rec, "click_target", snap, spec, spec.target_plan, spec.initial_qty);
+
+  // Change the quantity after switching plans.
+  await doAction(rec, "fill_target_qty", async () => {
+    await ctx.page.locator("#qty").fill(String(spec.target_qty), { timeout: 3000 });
+    await ctx.page.waitForTimeout(20);
+  });
+  snap = await piSnapshot(ctx, spec);
+  checkPiState(rec, "change_qty", snap, spec, spec.target_plan, spec.target_qty);
+
+  // Keyboard activation reaches the same click behavior and keeps focus.
+  const keyboardPlan = piPlan(spec, spec.keyboard_plan);
+  let ok = await doAction(rec, "focus_keyboard_plan", async () => {
+    await ctx.page.locator("#" + keyboardPlan.id).focus({ timeout: 3000 });
+  });
+  if (ok) {
+    ok = await doAction(rec, "press_enter_on_plan", async () => {
+      await ctx.page.keyboard.press("Enter");
+      await ctx.page.waitForTimeout(20);
+    });
+  }
+  snap = await piSnapshot(ctx, spec);
+  rec.add(
+    "keyboard_plan:focus_on_button",
+    ok && snap.activeId === keyboardPlan.id,
+    "active=" + snap.activeId + " expected=" + keyboardPlan.id
+  );
+  checkPiState(rec, "keyboard_plan", snap, spec, spec.keyboard_plan, spec.target_qty);
+
+  // A second quantity change confirms the quote still follows the input.
+  await doAction(rec, "fill_keyboard_qty", async () => {
+    await ctx.page.locator("#qty").fill(String(spec.keyboard_qty), { timeout: 3000 });
+    await ctx.page.waitForTimeout(20);
+  });
+  snap = await piSnapshot(ctx, spec);
+  checkPiState(rec, "final_qty", snap, spec, spec.keyboard_plan, spec.keyboard_qty);
+  rec.add("final:page_errors_empty", ctx.pageErrors.length === 0, ctx.pageErrors.join(" | "));
+}
+
+/* ------------------------------------------------------------------ */
 /* driver                                                              */
 /* ------------------------------------------------------------------ */
 
@@ -823,6 +987,18 @@ async function evaluateCandidate(browser, candidate, task) {
     out.error = "empty_html";
     return out;
   }
+  if (family === "pi_html") {
+    const before = task.broken_html.trim().split("\n");
+    const after = candidate.html.trim().split("\n");
+    const selectorLine = before.findIndex((line) => line.includes(
+      `document.querySelectorAll("${spec.broken_button_selector}")`
+    ));
+    const preserved = selectorLine >= 0 && before.length === after.length
+      && before.every((line, index) => index === selectorLine || line === after[index]);
+    const rec = new Recorder(candidate.label, "source");
+    rec.add("focused_selector_edit", preserved, "Only the faulty selector line may change");
+    out.checks.push(...rec.checks);
+  }
   for (const viewport of spec.viewports) {
     const rec = new Recorder(candidate.label, viewport.name);
     let ctx = null;
@@ -836,6 +1012,8 @@ async function evaluateCandidate(browser, candidate, task) {
         await runFormViewport(ctx.page, ctx, rec, spec);
       } else if (family === "accordion_nav") {
         await runAccordionViewport(ctx.page, ctx, rec, spec);
+      } else if (family === "pi_html") {
+        await runPiViewport(ctx.page, ctx, rec, spec);
       } else {
         rec.add("family_supported", false, `unknown family ${family}`);
       }
