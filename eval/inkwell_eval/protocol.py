@@ -21,10 +21,42 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict
 
+from . import WARMUP_TIMEOUT_S
 from .tasks import Task
 from .sandbox import SandboxUnavailable, UnixHttpConnection, checkpoint_mount, official_command
+
+WARMUP_MAX_TOKENS = 12
+
+
+class WarmupEvidence(TypedDict):
+    elapsed_ms: float
+    status: Literal["ok", "error"]
+    timeout_s: float
+    error: dict[str, Any] | None
+
+
+_WARMUP_DOMAINS = (
+    "classical architecture",
+    "tidal pools",
+    "sourdough baking",
+    "paper folding",
+    "glacier geology",
+    "jazz harmony",
+    "botanical gardens",
+    "sailing knots",
+)
+
+
+def _warmup_prompt() -> str:
+    entropy = os.urandom(16)
+    domain = _WARMUP_DOMAINS[int.from_bytes(entropy[:2], "big") % len(_WARMUP_DOMAINS)]
+    nonce = entropy[2:].hex()
+    return (
+        f"Warmup request {nonce}. Reply with one short plain-text sentence about {domain}. "
+        "Do not use tools and do not include markup."
+    )
 
 
 class ArtifactError(Exception):
@@ -713,26 +745,42 @@ class ServeSurface:
                         "serve_exit",
                         f"inkwell serve exited before health check passed: {handle.stderr_text()[-1500:]}",
                     )
-                try:
-                    conn = handle.connect_http(timeout=1.0)
-                    conn.request("GET", "/health")
-                    resp = conn.getresponse()
-                    body = resp.read(4096)
-                    status = resp.status
-                    conn.close()
-                    if status == 200:
-                        break
-                except (OSError, http.client.HTTPException):
-                    pass
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise SurfaceError(
                         "serve_health_timeout",
                         f"inkwell serve health endpoint did not answer 200 within "
                         f"{self.policy.server_startup_timeout_s}s",
                     )
-                time.sleep(0.02)
-            handle.startup_ms = (time.monotonic() - t0) * 1000.0
-            return handle
+                conn = handle.connect_http(timeout=min(1.0, remaining))
+                timer = None
+                try:
+                    conn.connect()
+                    sock = conn.sock
+
+                    def interrupt_health() -> None:
+                        try:
+                            if sock is not None:
+                                sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+
+                    timer = threading.Timer(max(0.0, deadline - time.monotonic()), interrupt_health)
+                    timer.start()
+                    conn.request("GET", "/health")
+                    with conn.getresponse() as response:
+                        now = time.monotonic()
+                        if response.status == 200 and now < deadline:
+                            handle.startup_ms = (now - t0) * 1000.0
+                            return handle
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    if timer is not None:
+                        timer.cancel()
+                        timer.join()
+                    conn.close()
+                time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
         except Exception:
             self.stop(handle)
             raise
@@ -749,20 +797,58 @@ class ServeSurface:
         handle.thread.join(timeout=1)
         shutil.rmtree(handle.session_dir, ignore_errors=True)
 
-    def _request_body(self, prompt: str, seed: int) -> bytes:
+    def _request_body(self, prompt: str, seed: int, *, max_tokens: int | None = None,
+                      strict_shape: bool = False) -> bytes:
         payload: dict[str, Any] = {
             "messages": [{"role": "user", "content": prompt}],
             "stream": True,
             "stream_options": {"include_usage": True},
-            "max_tokens": self.sampling.max_tokens,
+            "max_tokens": self.sampling.max_tokens if max_tokens is None else int(max_tokens),
             "seed": seed,
         }
-        if not self.official:
+        if not self.official and not strict_shape:
             payload.update(temperature=self.sampling.temperature, top_p=self.sampling.top_p,
                            top_k=self.sampling.top_k, min_p=self.sampling.min_p)
         if self.sampling.stop:
             payload["stop"] = list(self.sampling.stop)
         return json.dumps(payload).encode("utf-8")
+
+    def warmup(self, handle: ServerHandle, seed: int) -> WarmupEvidence:
+        """Send one short unrelated streaming chat request to warm the server."""
+        timeout_s = float(WARMUP_TIMEOUT_S)
+        sampling = SamplingSpec(
+            temperature=self.sampling.temperature,
+            top_p=self.sampling.top_p,
+            top_k=self.sampling.top_k,
+            min_p=self.sampling.min_p,
+            max_tokens=WARMUP_MAX_TOKENS,
+            seed_base=self.sampling.seed_base,
+            stop=self.sampling.stop,
+        )
+        started = time.monotonic()
+        episode = self._run_chat_episode(
+            handle,
+            variant="warmup",
+            task_id="warmup",
+            prompt=_warmup_prompt(),
+            seed=seed,
+            max_tokens=WARMUP_MAX_TOKENS,
+            timeout_s=timeout_s,
+            sampling=sampling,
+            strict_body=True,
+            warmup=True,
+            text_case=None,
+        )
+        measured = (time.monotonic() - started) * 1000.0
+        error = episode.error
+        if error is None and measured >= timeout_s * 1000.0:
+            error = {"category": "timeout", "message": f"warmup exceeded {timeout_s}s"}
+        return {
+            "elapsed_ms": round(measured, 3),
+            "status": "error" if error is not None else "ok",
+            "timeout_s": timeout_s,
+            "error": error,
+        }
 
     def run_pi_episode(self, handle: ServerHandle, variant: str, task: Task, seed: int) -> Episode:
         from .pi_agent import run_pi
@@ -832,6 +918,7 @@ class ServeSurface:
             for turn, server_stats, provenance in zip(episode.wire_turns, stats, provenances, strict=True):
                 if (server_stats.get("finish_reason") != "stop"
                         or not _valid_stats(server_stats, self.sampling.max_tokens)
+                        or server_stats.get("prefilled_tokens") != server_stats.get("prompt_tokens")
                         or not _usage_matches_stats(turn["response"]["usage"], server_stats)):
                     return fail("contract_mismatch", "Pi turn usage diverges from strict server stats")
                 turn["request_provenance"] = provenance
@@ -846,7 +933,36 @@ class ServeSurface:
         return episode
 
     def run_episode(self, handle: ServerHandle, variant: str, task: Task, seed: int) -> Episode:
-        episode = Episode(variant=variant, task_id=task.id, seed=seed, session_id=handle.session_id)
+        return self._run_chat_episode(
+            handle,
+            variant=variant,
+            task_id=task.id,
+            prompt=task.prompt,
+            seed=seed,
+            max_tokens=self.sampling.max_tokens,
+            timeout_s=self.policy.timeout_s,
+            sampling=self.sampling,
+            strict_body=False,
+            warmup=False,
+            text_case=task.text_case,
+        )
+
+    def _run_chat_episode(
+        self,
+        handle: ServerHandle,
+        *,
+        variant: str,
+        task_id: str,
+        prompt: str,
+        seed: int,
+        max_tokens: int,
+        timeout_s: float,
+        sampling: SamplingSpec,
+        strict_body: bool,
+        warmup: bool,
+        text_case: Any,
+    ) -> Episode:
+        episode = Episode(variant=variant, task_id=task_id, seed=seed, session_id=handle.session_id)
         if handle.proc.poll() is not None:
             episode.status = "error"
             episode.error = {
@@ -856,10 +972,10 @@ class ServeSurface:
             }
             return episode
 
-        body = self._request_body(task.prompt, seed)
+        body = self._request_body(prompt, seed, max_tokens=max_tokens, strict_shape=strict_body)
         stderr_start = handle.stderr_position()
         max_bytes = self.policy.max_output_bytes
-        timeout = self.policy.timeout_s
+        timeout = timeout_s
         conn = handle.connect_http(timeout=timeout)
         chunk_bytes = bytearray()
         content_chunks = 0
@@ -871,6 +987,7 @@ class ServeSurface:
         last_visible: float | None = None
         ttft_reasoning: float | None = None
         done_sentinel = False
+        saw_visible_text = False
         error: dict[str, Any] | None = None
         headers_received_ms: float | None = None
         watchdog: threading.Timer | None = None
@@ -987,7 +1104,14 @@ class ServeSurface:
                                 continue
                             content = delta.get("content")
                             if isinstance(content, str) and content != "":
-                                if task.text_case is None or content.strip():
+                                nonempty = bool(content.strip())
+                                if nonempty:
+                                    saw_visible_text = True
+                                if nonempty and (warmup or text_case is not None):
+                                    last_visible = (time.monotonic() - t0) * 1000.0
+                                    if ttft_visible is None:
+                                        ttft_visible = last_visible
+                                elif not warmup and text_case is None:
                                     last_visible = (time.monotonic() - t0) * 1000.0
                                     if ttft_visible is None:
                                         ttft_visible = last_visible
@@ -1040,7 +1164,7 @@ class ServeSurface:
             "usage_reported_trusted": False,
             "chunks_are_not_tokens": True,
         }
-        if task.text_case is not None:
+        if text_case is not None or warmup:
             episode.stream_stats["last_visible_ms"] = (
                 round(last_visible, 3) if last_visible is not None else None
             )
@@ -1049,16 +1173,21 @@ class ServeSurface:
             episode.error = error
             episode.output_sha256 = hashlib.sha256(bytes(chunk_bytes)).hexdigest() if chunk_bytes else None
             return episode
-        if finish_reason != "stop" and (self.official or finish_reason == "length"):
+        if warmup:
+            if finish_reason not in ("stop", "length"):
+                episode.status = "error"
+                episode.error = {"category": "truncated", "message": f"unexpected finish_reason={finish_reason}"}
+                return episode
+        elif finish_reason != "stop" and (self.official or finish_reason == "length"):
             episode.status = "error"
             episode.error = {"category": "truncated", "message": f"unexpected finish_reason={finish_reason}"}
             return episode
         if self.official:
-            until = time.monotonic() + 0.2
+            until = min(time.monotonic() + 0.2, deadline) if warmup else time.monotonic() + 0.2
             while True:
                 stderr_text = handle.stderr_text(stderr_start)
                 episode.request_provenance = _matching_provenance(
-                    stderr_text, "serve_chat", self.sampling, seed, self.cell, self.model)
+                    stderr_text, "serve_chat", sampling, seed, self.cell, self.model)
                 stats_records = _structured_lines(stderr_text, "inkwell-eval-stats: ")
                 if episode.request_provenance is not None and stats_records:
                     break
@@ -1069,10 +1198,16 @@ class ServeSurface:
                 time.sleep(0.005)
             stats = stats_records[-1]
             episode.candidate_reported_stats = {**stats, "trusted": False}
-            if (stats.get("finish_reason") != finish_reason or not _valid_stats(stats, self.sampling.max_tokens)
+            if (stats.get("finish_reason") != finish_reason or not _valid_stats(stats, max_tokens)
+                    or ((warmup or text_case is not None)
+                        and stats.get("prefilled_tokens") != stats.get("prompt_tokens"))
                     or not _usage_matches_stats(usage_reported, stats)):
                 episode.status = "error"
                 episode.error = {"category": "contract_mismatch", "message": "SSE finish or usage diverges from strict stats"}
+                return episode
+            if warmup and finish_reason == "length" and stats.get("completion_tokens") != max_tokens:
+                episode.status = "error"
+                episode.error = {"category": "contract_mismatch", "message": "warmup cap completion did not reach the token cap"}
                 return episode
             episode.stream_stats["usage_matches_reported_stats"] = True
         raw = bytes(chunk_bytes)
@@ -1082,8 +1217,20 @@ class ServeSurface:
             episode.status = "error"
             episode.error = {"category": "invalid_artifact", "message": decode_error or "decode error"}
             return episode
+        if warmup:
+            if time.monotonic() >= deadline:
+                episode.status = "error"
+                episode.error = {"category": "timeout", "message": f"warmup exceeded {timeout}s"}
+                return episode
+            if not saw_visible_text or not text.strip():
+                episode.status = "error"
+                episode.error = {"category": "empty_response", "message": "warmup produced no visible content"}
+                return episode
+            episode.artifact = text
+            episode.artifact_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            return episode
         try:
-            artifact = text if task.text_case is not None else parse_artifact(text, max_bytes)
+            artifact = text if text_case is not None else parse_artifact(text, max_bytes)
         except ArtifactError as exc:
             episode.status = "error"
             episode.error = {"category": exc.category, "message": exc.message}

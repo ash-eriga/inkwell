@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import shutil
+import time
 import unittest
+from unittest import mock
 
 from evaluator_fixtures import (
     broken_map, make_isolated_fixture, make_manifest, make_model, make_wrapper, reference_map, run_cli,
@@ -144,6 +148,173 @@ class EvaluatorEndToEndTests(unittest.TestCase):
     def _wrap(self, name, tasks, env=None, map_override=None):
         mapping = map_override if map_override is not None else reference_map(tasks)
         return make_isolated_fixture(self.tmp, name, env or {}, mapping)
+
+    def _decode_fixture(self, name, task, env):
+        return self._wrap(
+            name, [task], env,
+            map_override={task.prompt_sha256(): task.text_case.reference},
+        )
+
+    def _decode_manifest(self, seed, baseline):
+        return make_manifest(
+            self.model, baseline, surface="serve",
+            suite={"name": "decode-turn-v1", "suite_seed": seed, "task_count": 1,
+                   "families": ["decode"]},
+        )
+
+    def _session_requests(self, session):
+        markers = [
+            line for line in (session.get("stderr_excerpt") or "").splitlines()
+            if line.startswith("FAKE_REQUESTS ")
+        ]
+        self.assertTrue(markers, session.get("stderr_excerpt"))
+        return json.loads(markers[-1][len("FAKE_REQUESTS "):])
+
+    def test_official_canonical_warmup_once_before_task_and_excluded_from_timing(self):
+        from inkwell_eval.protocol import seed_for_index
+
+        seed = 5151
+        task, = self._tasks(seed, 1, ["decode"])
+        base = self._decode_fixture("warm-base", task, {
+            "FAKE_WARMUP_DELAY_MS": "250", "FAKE_DELAY_MS": "40", "FAKE_CHUNK_DELAY_MS": "8",
+        })
+        cand = self._decode_fixture("warm-cand", task, {
+            "FAKE_WARMUP_DELAY_MS": "250", "FAKE_DELAY_MS": "0",
+        })
+        manifest = self._decode_manifest(seed, base)
+        manifest_path, anchor_path = write_manifest_and_anchor(self.tmp, manifest)
+        proc = run_cli([
+            "official", "--manifest", str(manifest_path), "--trust-anchor", str(anchor_path),
+            "--baseline-bin", str(base), "--candidate-bin", str(cand),
+            "--model", str(self.model), "--out", str(self.out),
+        ])
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        receipt = validate_receipt(json.loads(self.out.read_text(encoding="utf-8")))
+        self.assertEqual(receipt["verdict"], "ACCEPT (SPEEDUP)")
+
+        expected_warmup_seed = seed_for_index(42, 0x80000000)
+        task_sha = task.prompt_sha256()[:16]
+        for variant in ("baseline", "candidate"):
+            with self.subTest(variant=variant):
+                sessions = receipt["cells"]["dedicated"]["sessions"][variant]
+                self.assertEqual(len(sessions), 1)
+                session = sessions[0]
+                self.assertIsNone(session["error"])
+                requests = self._session_requests(session)
+                self.assertEqual(len(requests), 2, requests)
+                warmup, measured = requests
+                self.assertTrue(warmup["w"])
+                self.assertEqual(warmup["cap"], 12)
+                self.assertTrue(warmup["stream"])
+                self.assertTrue(warmup["usage"])
+                self.assertEqual(warmup["seed"], expected_warmup_seed)
+                self.assertTrue(warmup["head"].startswith("Warmup request"))
+                self.assertNotEqual(warmup["sha"], task_sha)
+                self.assertFalse(measured["w"])
+                self.assertEqual(measured["cap"], 1024)
+                self.assertEqual(measured["sha"], task_sha)
+                self.assertEqual(measured["seed"], seed_for_index(42, task.index))
+                self.assertEqual(sum(1 for row in requests if row["w"]), 1)
+
+                evidence = session["warmup"]
+                self.assertEqual(
+                    set(evidence), {"elapsed_ms", "status", "timeout_s", "error"})
+                self.assertEqual(evidence["status"], "ok")
+                self.assertIsNone(evidence["error"])
+                self.assertEqual(evidence["timeout_s"], 60.0)
+                self.assertGreaterEqual(evidence["elapsed_ms"], 200.0)
+                self.assertLess(session["startup_ms"], evidence["elapsed_ms"])
+
+                episode = receipt["cells"]["dedicated"]["episodes"][variant][0]
+                self.assertEqual(episode["status"], "ok", episode["error"])
+                self.assertTrue(episode["resolved"])
+                self.assertNotIn("warmup", episode)
+                self.assertLess(episode["elapsed_ms"], 200.0)
+                self.assertLess(episode["elapsed_ms"], evidence["elapsed_ms"])
+                metrics = receipt["cells"]["dedicated"]["comparison"]["metrics"][variant]
+                self.assertLess(metrics["sum_latency_ms"], 200.0)
+        baseline_ep = receipt["cells"]["dedicated"]["episodes"]["baseline"][0]
+        self.assertGreaterEqual(baseline_ep["elapsed_ms"], 30.0)
+
+    def test_official_canonical_warmup_failure_rejects_without_measured_requests(self):
+        seed = 5252
+        task, = self._tasks(seed, 1, ["decode"])
+        base = self._decode_fixture("fail-base", task, {})
+        manifest = self._decode_manifest(seed, base)
+        manifest_path, anchor_path = write_manifest_and_anchor(self.tmp, manifest)
+        cases = [("http_500", "http_error"), ("stats_mismatch", "contract_mismatch")]
+        for index, (mode, category) in enumerate(cases):
+            with self.subTest(mode=mode):
+                candidate = self._decode_fixture(
+                    f"warm-fail-{index}", task, {"FAKE_WARMUP_ERROR": mode},
+                )
+                out = self.tmp / f"warm-fail-{index}.json"
+                proc = run_cli([
+                    "official", "--manifest", str(manifest_path), "--trust-anchor", str(anchor_path),
+                    "--baseline-bin", str(base), "--candidate-bin", str(candidate),
+                    "--model", str(self.model), "--out", str(out),
+                ])
+                self.assertEqual(proc.returncode, 10, proc.stderr + proc.stdout)
+                receipt = validate_receipt(json.loads(out.read_text(encoding="utf-8")))
+                self.assertEqual(receipt["status"], "fail")
+                self.assertTrue(receipt["verdict"].startswith("REJECT"))
+                sessions = receipt["cells"]["dedicated"]["sessions"]
+                self.assertEqual(sessions["baseline"][0]["warmup"]["status"], "ok")
+                self.assertEqual(
+                    len(self._session_requests(sessions["baseline"][0])), 2)
+                failed = sessions["candidate"][0]
+                self.assertEqual(failed["warmup"]["status"], "error")
+                self.assertEqual(failed["warmup"]["error"]["category"], category)
+                self.assertEqual(failed["error"]["category"], category)
+                rows = receipt["cells"]["dedicated"]["episodes"]["candidate"]
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["status"], "error")
+                self.assertEqual(rows[0]["error"]["category"], "serve_preparation")
+                self.assertFalse(rows[0]["resolved"])
+                baseline_row = receipt["cells"]["dedicated"]["episodes"]["baseline"][0]
+                self.assertTrue(baseline_row["resolved"])
+                requests = self._session_requests(failed)
+                self.assertEqual(len(requests), 1, requests)
+                self.assertTrue(requests[0]["w"])
+                self.assertEqual(requests[0]["cap"], 12)
+                self.assertEqual(requests[0]["err"], mode)
+
+    def test_official_canonical_warmup_timeout_uses_bounded_deadline(self):
+        import evaluator
+        from inkwell_eval import protocol
+
+        seed = 5353
+        task, = self._tasks(seed, 1, ["decode"])
+        base = self._decode_fixture("timeout-base", task, {})
+        candidate = self._decode_fixture(
+            "timeout-cand", task, {"FAKE_WARMUP_DELAY_MS": "5000"})
+        manifest = self._decode_manifest(seed, base)
+        manifest_path, anchor_path = write_manifest_and_anchor(self.tmp, manifest)
+        out = self.tmp / "warm-timeout.json"
+        started = time.monotonic()
+        with mock.patch.object(protocol, "WARMUP_TIMEOUT_S", 0.2):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                rc = evaluator.main([
+                    "official", "--manifest", str(manifest_path),
+                    "--trust-anchor", str(anchor_path),
+                    "--baseline-bin", str(base), "--candidate-bin", str(candidate),
+                    "--model", str(self.model), "--out", str(out),
+                ])
+        elapsed = time.monotonic() - started
+        self.assertEqual(rc, 10)
+        self.assertLess(elapsed, 10.0)
+        receipt = validate_receipt(json.loads(out.read_text(encoding="utf-8")))
+        failed = receipt["cells"]["dedicated"]["sessions"]["candidate"][0]
+        evidence = failed["warmup"]
+        self.assertEqual(evidence["status"], "error")
+        self.assertEqual(evidence["error"]["category"], "timeout")
+        self.assertEqual(evidence["timeout_s"], 0.2)
+        self.assertLess(evidence["elapsed_ms"], 1000.0)
+        self.assertEqual(failed["error"]["category"], "timeout")
+        self.assertEqual(receipt["cells"]["dedicated"]["sessions"]["baseline"][0]["warmup"]["status"], "ok")
+        row = receipt["cells"]["dedicated"]["episodes"]["candidate"][0]
+        self.assertEqual(row["error"]["category"], "serve_preparation")
+        self.assertFalse(row["resolved"])
 
     def test_diagnostic_serve_speedup_alternating_order_and_logs(self):
         tasks = self._tasks(777, 2, ["filter_state", "form_validation"])

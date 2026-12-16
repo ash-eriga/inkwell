@@ -18,6 +18,16 @@ visible output for prefill. Keep each metric paired with its quality result;
 do not pool suites. `html-edit-v1` and the `run` surface remain available for
 legacy regression checks.
 
+Every canonical server session makes one short, unrelated streaming chat
+request after `/health` and before any timed work. It uses the checkpoint's
+sampling policy without a task prompt, tool schema, or conversation history.
+The shipping backend resets its inference session and prefills the full
+prompt on every chat request. The receipts report startup and warmup
+separately; the canonical startup limit is the lower of the manifest's
+limit and 240 seconds, and warmup has a separate 60-second deadline. A
+failed startup or warmup rejects the run, even when other sessions solve
+their tasks.
+
 ## Layout
 
 - `evaluator.py` - CLI (`official`, `diagnostic`, `qualify`, `replay`).
@@ -177,7 +187,11 @@ never need to fit in memory together).
   visible text; a buffered single visible event has no measurable interval.
   Prefill uses request start to first non-whitespace visible text. Pi uses
   external wall time for the whole agent turn, excluding server startup and
-  Chromium grading.
+  Chromium grading. Pi also records external request-local timings for
+  visible text on each upstream turn; tool-only turns have no visible-text
+  TTFT or decode interval. Effective rates using reported token counts and
+  external clocks are descriptive, not independently counted tokens or
+  trusted kernel timings.
 - Receipts report resolved counts, cost per solved, p50/p95 when sample
   permits, TTFT visible/reasoning, finish reasons, errors by category, output
   bytes/hashes, candidate-reported usage/stats (marked untrusted), session

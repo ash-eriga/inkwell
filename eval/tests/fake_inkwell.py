@@ -67,6 +67,54 @@ def _emit_stats() -> None:
         sys.stderr.flush()
 
 
+_WARMUP_CAP = 12
+_SESSION_REQUESTS: list[dict] = []
+
+
+def _is_warmup(request: dict) -> bool:
+    return request.get("max_tokens") == _WARMUP_CAP
+
+
+def _emit_request_summary() -> None:
+    sys.stderr.write("FAKE_REQUESTS " + json.dumps(_SESSION_REQUESTS, sort_keys=True) + "\n")
+    sys.stderr.flush()
+
+
+def _log_request(entry: dict) -> None:
+    _SESSION_REQUESTS.append({
+        "w": entry["warmup"],
+        "cap": entry["max_tokens"],
+        "seed": entry["seed"],
+        "stream": entry["stream"],
+        "usage": entry["include_usage"],
+        "head": str(entry["prompt"])[:32],
+        "sha": hashlib.sha256(str(entry["prompt"]).encode("utf-8")).hexdigest()[:16],
+        "err": entry["error"],
+    })
+    _emit_request_summary()
+    path = os.environ.get("FAKE_REQUEST_LOG")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(entry, sort_keys=True) + "\n")
+    except OSError:
+        pass
+
+
+def _counts_for_cap(max_tokens: object) -> tuple[int, int]:
+    cap = max_tokens if isinstance(max_tokens, int) and max_tokens > 0 else 1024
+    return 1, min(999, cap)
+
+
+def _usage_for(prompt_tokens: int, completion_tokens: int) -> dict:
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens,
+    }
+
+
 def _read_prompt_from_args(argv: list[str]) -> str | None:
     prompt_file = None
     prompt = None
@@ -155,6 +203,12 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": {"message": "not found", "code": "not_found"}})
 
     def do_POST(self) -> None:  # noqa: N802
+        try:
+            self._handle_post()
+        finally:
+            _emit_request_summary()
+
+    def _handle_post(self) -> None:
         if self.path not in ("/v1/chat/completions", "/v1/completions"):
             self._send_json(404, {"error": {"message": "not found", "code": "not_found"}})
             return
@@ -165,8 +219,6 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self._send_json(400, {"error": {"message": "invalid json", "code": "invalid_request"}})
             return
-        if _STRICT_CONFIG is not None:
-            _emit_resolved(_STRICT_CONFIG, "serve_chat", request.get("seed"), request.get("max_tokens"))
         if self.path == "/v1/chat/completions":
             messages = request.get("messages") or []
             prompt = messages[-1].get("content", "") if messages else ""
@@ -174,17 +226,53 @@ class Handler(BaseHTTPRequestHandler):
             prompt = request.get("prompt", "")
             if isinstance(prompt, list):
                 prompt = prompt[0] if prompt else ""
-        response = _response_for(prompt if isinstance(prompt, str) else "")
+        prompt = prompt if isinstance(prompt, str) else ""
+        max_tokens = request.get("max_tokens")
+        warmup = _is_warmup(request)
+        warmup_error = os.environ.get("FAKE_WARMUP_ERROR", "") if warmup else ""
+        _log_request({
+            "path": self.path,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "seed": request.get("seed"),
+            "stream": bool(request.get("stream")),
+            "include_usage": bool((request.get("stream_options") or {}).get("include_usage")),
+            "warmup": warmup,
+            "error": warmup_error or None,
+            "pid": os.getpid(),
+        })
+        if warmup and warmup_error == "http_500":
+            delay = float(os.environ.get("FAKE_WARMUP_DELAY_MS", "0")) / 1000.0
+            if delay > 0:
+                time.sleep(delay)
+            self._send_json(500, {"error": {"message": "warmup failed", "code": "warmup_failed"}})
+            return
+        if _STRICT_CONFIG is not None:
+            _emit_resolved(_STRICT_CONFIG, "serve_chat", request.get("seed"), max_tokens)
+        response = os.environ.get("FAKE_WARMUP_RESPONSE", "OK") if warmup else _response_for(prompt)
         if response is None:
             self._send_json(500, {"error": {"message": "prompt not in fake map", "code": "missing_prompt"}})
             return
+        prompt_tokens, completion_tokens = _counts_for_cap(max_tokens)
+        stats_completion_tokens = completion_tokens
+        if warmup and warmup_error == "stats_mismatch":
+            stats_completion_tokens = max(1, completion_tokens - 1)
+        usage_json = os.environ.get("FAKE_WARMUP_USAGE_JSON" if warmup else "FAKE_USAGE_JSON")
+        if usage_json:
+            usage = json.loads(usage_json)
+        else:
+            usage = _usage_for(prompt_tokens, completion_tokens)
         stream = bool(request.get("stream"))
+        if warmup:
+            delay = float(os.environ.get("FAKE_WARMUP_DELAY_MS", "0")) / 1000.0
+            if delay > 0:
+                time.sleep(delay)
         if not stream:
             self._send_json(200, {
                 "id": "fake", "object": "chat.completion", "created": 0, "model": "fake",
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": response},
                              "finish_reason": os.environ.get("FAKE_FINISH_REASON", "stop")}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 999, "total_tokens": 1000},
+                "usage": usage,
             })
             return
         self.send_response(200)
@@ -205,17 +293,23 @@ class Handler(BaseHTTPRequestHandler):
 
         base = {"id": "fake", "object": "chat.completion.chunk", "created": 0, "model": "fake"}
         try:
+            if warmup and warmup_error == "stream_error":
+                event({**base, "error": {"message": "warmup stream failed", "code": "warmup_failed"}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
             if not event({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}):
                 return
-            delay = float(os.environ.get("FAKE_DELAY_MS", "0")) / 1000.0
-            if delay > 0:
-                time.sleep(delay)
-            reasoning = os.environ.get("FAKE_REASONING")
+            if not warmup:
+                delay = float(os.environ.get("FAKE_DELAY_MS", "0")) / 1000.0
+                if delay > 0:
+                    time.sleep(delay)
+            reasoning = None if warmup else os.environ.get("FAKE_REASONING")
             if reasoning:
                 if not event({**base, "choices": [{"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": None}]}):
                     return
             chunk_size = int(os.environ.get("FAKE_STREAM_CHUNK_SIZE", "96"))
-            chunk_delay = float(os.environ.get("FAKE_CHUNK_DELAY_MS", "0")) / 1000.0
+            chunk_delay = 0.0 if warmup else float(os.environ.get("FAKE_CHUNK_DELAY_MS", "0")) / 1000.0
             for index in range(0, len(response), max(1, chunk_size)):
                 piece = response[index:index + chunk_size]
                 if not event({**base, "choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}]}):
@@ -224,15 +318,13 @@ class Handler(BaseHTTPRequestHandler):
                     time.sleep(chunk_delay)
             finish_reason = os.environ.get("FAKE_FINISH_REASON", "stop")
             if _STRICT_CONFIG is not None:
-                _emit_strict_stats(finish_reason)
+                _emit_strict_stats(
+                    finish_reason, max_tokens=max_tokens if isinstance(max_tokens, int) else 1024,
+                    prompt_tokens=prompt_tokens, completion_tokens=stats_completion_tokens,
+                )
             if not event({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}):
                 return
             if include_usage:
-                usage_json = os.environ.get("FAKE_USAGE_JSON")
-                if usage_json:
-                    usage = json.loads(usage_json)
-                else:
-                    usage = {"prompt_tokens": 1, "completion_tokens": 999, "total_tokens": 1000}
                 if not event({**base, "choices": [], "usage": usage}):
                     return
             self.wfile.write(b"data: [DONE]\n\n")
@@ -310,10 +402,13 @@ def _emit_resolved(config, surface, seed, max_tokens):
     })
 
 
-def _emit_strict_stats(finish_reason):
+def _emit_strict_stats(finish_reason, max_tokens=1024, prompt_tokens=1, completion_tokens=None):
+    if completion_tokens is None:
+        prompt_tokens, completion_tokens = _counts_for_cap(max_tokens)
     _emit_json("inkwell-eval-stats: ", {
-        "schema": 1, "finish_reason": finish_reason, "prompt_tokens": 1,
-        "prefilled_tokens": 1, "completion_tokens": 999, "prefill_ms": 1.0, "decode_ms": 1.0,
+        "schema": 1, "finish_reason": finish_reason, "prompt_tokens": prompt_tokens,
+        "prefilled_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+        "prefill_ms": 1.0, "decode_ms": 1.0,
     })
 
 

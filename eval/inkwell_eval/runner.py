@@ -10,19 +10,22 @@ import socket
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import EVALUATOR_VERSION, KIND_DIAGNOSTIC, KIND_MANIFEST, KIND_OFFICIAL, SCHEMA_VERSION, get_suite_name
+from . import (
+    CANONICAL_STARTUP_CAP_S, EVALUATOR_VERSION, KIND_DIAGNOSTIC, KIND_MANIFEST,
+    KIND_OFFICIAL, SCHEMA_VERSION, get_suite_name,
+)
 from .oracle import qualify_and_evaluate
 from .protocol import (
     CellSpec, Episode, PolicySpec, SamplingSpec, ServeSurface, SurfaceError, RunSurface,
     seed_for_index,
 )
 from .sandbox import SandboxUnavailable, validate_sandbox
-from .scoring import compare_cell, overall_verdict, receipt_schema_errors
+from .scoring import canonical_preparation_issues, compare_cell, overall_verdict, receipt_schema_errors
 from .tasks import CANONICAL_FAMILIES, Task, generate_tasks
 from .trust import (
     FreshSplitSpec, certification_block, certification_limits, cells_from_manifest,
@@ -374,6 +377,10 @@ def _run_split(
     speedup_threshold_pct: float,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     """Run one task split across every cell; returns per-cell reports + qualification."""
+    canonical = bool(tasks) and tasks[0].family in CANONICAL_FAMILIES
+    serve_policy = replace(
+        policy, server_startup_timeout_s=min(policy.server_startup_timeout_s, CANONICAL_STARTUP_CAP_S),
+    ) if canonical else policy
     qualification_by_task: dict[str, dict[str, Any]] = {}
     cells_receipt: dict[str, Any] = {}
     for cell in cells:
@@ -422,8 +429,8 @@ def _run_split(
             alternating = _order_alternating_run(pair_orders)
         else:
             runners = {
-                "baseline": ServeSurface(baseline_bin, model, sampling, cell, policy, root, env_extra, official),
-                "candidate": ServeSurface(candidate_bin, model, sampling, cell, policy, root, env_extra, official),
+                "baseline": ServeSurface(baseline_bin, model, sampling, cell, serve_policy, root, env_extra, official),
+                "candidate": ServeSurface(candidate_bin, model, sampling, cell, serve_policy, root, env_extra, official),
             }
             if policy.serve_tasks_per_round:
                 round_size = min(policy.serve_tasks_per_round, len(tasks))
@@ -453,38 +460,46 @@ def _run_split(
                         "stderr_excerpt": None,
                     }
                     handle = None
+                    worker = runners[variant]
+                    if canonical:
+                        session_record["warmup"] = None
                     try:
-                        handle = runners[variant].start(session_id)
+                        handle = worker.start(session_id)
                         session_record["startup_ms"] = round(handle.startup_ms, 3)
                     except SurfaceError as exc:
                         session_record["error"] = {"category": exc.category, "message": exc.message}
-                    if handle is not None:
-                        try:
+                    try:
+                        if handle is not None and canonical:
+                            warmup = worker.warmup(handle, seed_for_index(sampling.seed_base, 0x80000000 + round_index))
+                            session_record["warmup"] = warmup
+                            if warmup["status"] != "ok":
+                                session_record["error"] = warmup["error"]
+                        if handle is not None and session_record["error"] is None:
                             for task in round_tasks:
                                 seed = seed_for_index(sampling.seed_base, task.index)
-                                worker = runners[variant]
                                 if task.family == "pi_html":
                                     ep = worker.run_pi_episode(handle, variant, task, seed)
                                 else:
                                     ep = worker.run_episode(handle, variant, task, seed)
                                 ep.session_id = session_id
                                 episodes_raw[variant][task.id] = ep
-                        finally:
+                        else:
+                            err = session_record["error"] or {"category": "serve_start", "message": "unknown"}
+                            for task in round_tasks:
+                                episodes_raw[variant][task.id] = Episode(
+                                    variant=variant, task_id=task.id,
+                                    seed=seed_for_index(sampling.seed_base, task.index),
+                                    status="error",
+                                    error={"category": "serve_preparation", "message": err["message"]}
+                                    if canonical else {"category": "serve_start", **err},
+                                    session_id=session_id,
+                                )
+                    finally:
+                        if handle is not None:
                             session_record["stderr_bytes"] = handle.stderr_total[0]
                             excerpt = handle.stderr_text()
                             session_record["stderr_excerpt"] = excerpt[-2000:] if excerpt else None
                             runners[variant].stop(handle)
-                    else:
-                        err = session_record["error"] or {"category": "serve_start", "message": "unknown"}
-                        for task in round_tasks:
-                            episodes_raw[variant][task.id] = Episode(
-                                variant=variant,
-                                task_id=task.id,
-                                seed=seed_for_index(sampling.seed_base, task.index),
-                                status="error",
-                                error={"category": "serve_start", **err},
-                                session_id=session_id,
-                            )
                     sessions_receipt[variant].append(session_record)
                 for task in round_tasks:
                     process_oracle(task)
@@ -501,6 +516,8 @@ def _run_split(
                 if log_dir is not None:
                     _write_logs(Path(log_dir), cell.name, variant, task, surface_name, ep, oracle_res)
         pairing_issues: list[str] = []
+        if canonical:
+            pairing_issues.extend(canonical_preparation_issues(baseline_eps + candidate_eps))
         pairing_issues.extend(
             f"{ep['task_id']} failed runtime contract validation"
             for ep in baseline_eps + candidate_eps

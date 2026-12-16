@@ -7,6 +7,8 @@ HTML edits in an isolated browser.
 
 SCHEMA_VERSION = 1
 EVALUATOR_VERSION = "1.0.0"
+WARMUP_TIMEOUT_S = 60
+CANONICAL_STARTUP_CAP_S = 240
 
 KIND_OFFICIAL = "inkwell-eval-official"
 KIND_DIAGNOSTIC = "inkwell-eval-diagnostic"

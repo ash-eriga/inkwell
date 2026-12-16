@@ -8,11 +8,13 @@ from pathlib import Path
 
 import evaluator_fixtures  # noqa: F401  (adds eval/ to sys.path)
 from inkwell_eval import (
-    EVALUATOR_VERSION, KIND_MANIFEST, KIND_OFFICIAL, KIND_QUALIFICATION, SCHEMA_VERSION,
-    get_suite_name,
+    CANONICAL_STARTUP_CAP_S, EVALUATOR_VERSION, KIND_MANIFEST, KIND_OFFICIAL,
+    KIND_QUALIFICATION, SCHEMA_VERSION, WARMUP_TIMEOUT_S, get_suite_name,
 )
 from inkwell_eval.protocol import seed_for_index
-from inkwell_eval.scoring import compare_cell, overall_verdict, receipt_schema_errors
+from inkwell_eval.scoring import (
+    canonical_preparation_issues, compare_cell, overall_verdict, receipt_schema_errors,
+)
 from inkwell_eval.tasks import generate_task
 from inkwell_eval.trust import TrustError, fresh_split_from_manifest, validate_manifest
 
@@ -202,7 +204,7 @@ def _pi_turn(index: int, seed: int) -> dict:
         "status": 200,
         "content_type": "text/event-stream",
         "wire_bytes": 1000 + index * 100,
-        "content_bytes": 40,
+        "content_bytes": 40 if index == 2 else 0,
         "reasoning_bytes": 0,
         "sse_events": 5,
         "done_sentinel": True,
@@ -210,6 +212,9 @@ def _pi_turn(index: int, seed: int) -> dict:
         "tool_calls": [{"index": 0, "id": call_ids[index], "name": names[index]}] if index < 2 else [],
         "usage": usage,
         "terminal_ok": True,
+        "elapsed_ms": 300.0 + index * 100,
+        "ttft_visible_ms": 100.0 if index == 2 else None,
+        "last_visible_ms": 250.0 if index == 2 else None,
     }
     return {
         "path": "/v1/chat/completions",
@@ -269,7 +274,8 @@ def _episode(task, family: str, variant: str, elapsed_ms: float) -> dict:
         "stream_stats": {},
         "stderr_excerpt": None,
         "exit_code": 0,
-        "candidate_reported_stats": {"completion_tokens": 20, "trusted": False},
+        "candidate_reported_stats": {"prompt_tokens": 30, "prefilled_tokens": 30,
+                                     "completion_tokens": 20, "trusted": False},
         "request_provenance": {"surface": "serve_chat", "backend": {}, "trusted": False},
         "session_id": f"dedicated-round0-{variant}",
         "oracle": {
@@ -309,6 +315,26 @@ def _episode(task, family: str, variant: str, elapsed_ms: float) -> dict:
         row["ttft_visible_ms"] = elapsed_ms / 2
         row["stream_stats"] = {"last_visible_ms": round(elapsed_ms * 0.8, 3)}
     return row
+
+
+def _serve_session(cell_name: str, variant: str, round_index: int, task_ids: list[str]) -> dict:
+    return {
+        "session_id": f"{cell_name}-round{round_index}-{variant}",
+        "variant": variant,
+        "surface": "serve",
+        "round": round_index,
+        "task_ids": list(task_ids),
+        "startup_ms": 12.5,
+        "warmup": {
+            "elapsed_ms": 250.0,
+            "status": "ok",
+            "timeout_s": 60,
+            "error": None,
+        },
+        "error": None,
+        "stderr_bytes": 0,
+        "stderr_excerpt": None,
+    }
 
 
 def _receipt(family: str) -> dict:
@@ -411,7 +437,10 @@ def _receipt(family: str) -> dict:
                 "cell": dict(cell_meta),
                 "surface": "serve",
                 "episodes": {"baseline": [baseline], "candidate": [candidate]},
-                "sessions": {"baseline": [], "candidate": []},
+                "sessions": {
+                    "baseline": [_serve_session("dedicated", "baseline", 0, [task.id])],
+                    "candidate": [_serve_session("dedicated", "candidate", 0, [task.id])],
+                },
                 "order": [],
                 "alternating_order": True,
                 "comparison": comparison,
@@ -709,6 +738,53 @@ class CanonicalReceiptTests(unittest.TestCase):
             "response_content_type": lambda r: r["wire_turns"][1]["response"].__setitem__(
                 "content_type", "application/json"
             ),
+            "response_elapsed_missing": lambda r: r["wire_turns"][0]["response"].pop("elapsed_ms"),
+            "response_elapsed_bool": lambda r: r["wire_turns"][0]["response"].__setitem__(
+                "elapsed_ms", True
+            ),
+            "response_elapsed_zero": lambda r: r["wire_turns"][0]["response"].__setitem__(
+                "elapsed_ms", 0.0
+            ),
+            "response_elapsed_nonfinite": lambda r: r["wire_turns"][1]["response"].__setitem__(
+                "elapsed_ms", float("nan")
+            ),
+            "response_ttft_key_missing": lambda r: r["wire_turns"][1]["response"].pop(
+                "ttft_visible_ms"
+            ),
+            "response_last_key_missing": lambda r: r["wire_turns"][1]["response"].pop(
+                "last_visible_ms"
+            ),
+            "response_tool_ttft_type": lambda r: r["wire_turns"][0]["response"].__setitem__(
+                "ttft_visible_ms", "10"
+            ),
+            "response_tool_ttft_half_present": lambda r: r["wire_turns"][0]["response"].__setitem__(
+                "ttft_visible_ms", 10.0
+            ),
+            "response_tool_ttft_after_last": lambda r: (
+                r["wire_turns"][0]["response"].__setitem__("ttft_visible_ms", 50.0),
+                r["wire_turns"][0]["response"].__setitem__("last_visible_ms", 40.0),
+            ),
+            "response_final_ttft_missing": lambda r: r["wire_turns"][2]["response"].__setitem__(
+                "ttft_visible_ms", None
+            ),
+            "response_final_last_missing": lambda r: r["wire_turns"][2]["response"].__setitem__(
+                "last_visible_ms", None
+            ),
+            "response_final_ttft_bool": lambda r: r["wire_turns"][2]["response"].__setitem__(
+                "ttft_visible_ms", True
+            ),
+            "response_final_ttft_zero": lambda r: r["wire_turns"][2]["response"].__setitem__(
+                "ttft_visible_ms", 0.0
+            ),
+            "response_final_ttft_after_last": lambda r: r["wire_turns"][2]["response"].__setitem__(
+                "ttft_visible_ms", 300.0
+            ),
+            "response_final_last_after_elapsed": lambda r: r["wire_turns"][2]["response"].__setitem__(
+                "last_visible_ms", 600.0
+            ),
+            "response_final_elapsed_before_last": lambda r: r["wire_turns"][2]["response"].__setitem__(
+                "elapsed_ms", 200.0
+            ),
             "response_done": lambda r: r["wire_turns"][1]["response"].__setitem__("done_sentinel", False),
             "response_terminal": terminal_false,
             "response_error_key": lambda r: r["wire_turns"][1]["response"].__setitem__(
@@ -729,6 +805,9 @@ class CanonicalReceiptTests(unittest.TestCase):
             ),
             "stats_prompt": lambda r: r["wire_turns"][1]["candidate_reported_stats"].__setitem__(
                 "prompt_tokens", 0
+            ),
+            "cached_prompt": lambda r: r["wire_turns"][1]["candidate_reported_stats"].__setitem__(
+                "prefilled_tokens", 10
             ),
             "aggregate_usage_missing": lambda r: r.pop("usage_reported"),
             "aggregate_usage_mismatch": lambda r: r["usage_reported"].__setitem__(
@@ -1022,6 +1101,221 @@ class CanonicalReceiptTests(unittest.TestCase):
         self.assertNotIn("decision_workload_delta_pct", comp["metrics"])
         self.assertEqual(comp["metrics"]["decision_cost_delta_pct"], -50.0)
         self.assertEqual(comp["verdict"], "ACCEPT (SPEEDUP)")
+
+    def test_canonical_session_inventory_and_episode_associations(self):
+        def set_session(field, value):
+            def mutate(receipt):
+                receipt["cells"]["dedicated"]["sessions"]["baseline"][0][field] = value
+            return mutate
+
+        mutations = {
+            "missing_sessions": lambda r: r["cells"]["dedicated"].pop("sessions"),
+            "sessions_missing_variant": lambda r: r["cells"]["dedicated"]["sessions"].pop(
+                "candidate"
+            ),
+            "sessions_extra_variant": lambda r: r["cells"]["dedicated"]["sessions"].__setitem__(
+                "other", []
+            ),
+            "candidate_session_missing": lambda r: r["cells"]["dedicated"]["sessions"][
+                "candidate"
+            ].clear(),
+            "candidate_round_duplicated": lambda r: r["cells"]["dedicated"]["sessions"][
+                "candidate"
+            ].append(copy.deepcopy(r["cells"]["dedicated"]["sessions"]["candidate"][0])),
+            "session_id": set_session("session_id", "dedicated-round1-baseline"),
+            "variant": set_session("variant", "candidate"),
+            "surface": set_session("surface", "run"),
+            "round": set_session("round", 1),
+            "round_bool": set_session("round", True),
+            "task_ids": set_session("task_ids", ["other-task"]),
+            "episode_session_id": lambda r: r["cells"]["dedicated"]["episodes"]["candidate"][0].__setitem__(
+                "session_id", "dedicated-round1-candidate"
+            ),
+            "both_episodes_wrong_session": lambda r: [
+                r["cells"]["dedicated"]["episodes"][variant][0].__setitem__(
+                    "session_id", None
+                )
+                for variant in ("baseline", "candidate")
+            ],
+        }
+        for label, mutate in mutations.items():
+            receipt = _receipt("decode")
+            mutate(receipt)
+            with self.subTest(label=label):
+                errors = receipt_schema_errors(receipt)
+                self.assertTrue(errors, (label, errors))
+
+    def test_canonical_sessions_require_startup_and_warmup_evidence(self):
+        self.assertEqual(WARMUP_TIMEOUT_S, 60)
+        self.assertEqual(CANONICAL_STARTUP_CAP_S, 240)
+
+        def mutate_warmup(update):
+            def mutate(receipt):
+                receipt["cells"]["dedicated"]["sessions"]["baseline"][0]["warmup"].update(update)
+            return mutate
+
+        def set_session_field(**fields):
+            def mutate(receipt):
+                receipt["cells"]["dedicated"]["sessions"]["baseline"][0].update(fields)
+            return mutate
+
+        def status_error(receipt):
+            error = {"category": "serve_warmup", "message": "warmup failed"}
+            session = receipt["cells"]["dedicated"]["sessions"]["baseline"][0]
+            session["warmup"].update({"status": "error", "error": error})
+            session["error"] = error
+
+        mutations = {
+            "warmup_missing_key": lambda r: r["cells"]["dedicated"]["sessions"]["baseline"][
+                0
+            ].pop("warmup"),
+            "warmup_null_after_startup": set_session_field(warmup=None),
+            "warmup_not_object": set_session_field(warmup=[]),
+            "warmup_extra_key": mutate_warmup({"extra": 1}),
+            "warmup_missing_error_key": lambda r: r["cells"]["dedicated"]["sessions"][
+                "baseline"
+            ][0]["warmup"].pop("error"),
+            "warmup_timeout_over_cap": mutate_warmup({"timeout_s": 61}),
+            "warmup_timeout_zero": mutate_warmup({"timeout_s": 0}),
+            "warmup_timeout_bool": mutate_warmup({"timeout_s": True}),
+            "warmup_timeout_nonfinite": mutate_warmup({"timeout_s": float("nan")}),
+            "warmup_elapsed_over_timeout": mutate_warmup({"elapsed_ms": 61000.0}),
+            "warmup_elapsed_zero": mutate_warmup({"elapsed_ms": 0.0}),
+            "warmup_elapsed_bool": mutate_warmup({"elapsed_ms": True}),
+            "warmup_status_invalid": mutate_warmup({"status": "forged"}),
+            "warmup_ok_with_error": mutate_warmup({"error": {"category": "serve_warmup"}}),
+            "warmup_failed_without_error": mutate_warmup({"status": "timeout"}),
+            "warmup_failed_for_resolved_episode": status_error,
+            "startup_missing_key": lambda r: r["cells"]["dedicated"]["sessions"]["baseline"][
+                0
+            ].pop("startup_ms"),
+            "startup_zero": set_session_field(startup_ms=0.0),
+            "startup_bool": set_session_field(startup_ms=True),
+            "startup_nonfinite": set_session_field(startup_ms=float("nan")),
+            "startup_over_manifest_cap": set_session_field(startup_ms=60001.0),
+            "startup_null_without_error": set_session_field(startup_ms=None, error=None),
+            "startup_null_still_has_warmup": set_session_field(
+                startup_ms=None,
+                error={"category": "serve_start_timeout", "message": "timed out"},
+            ),
+        }
+        for label, mutate in mutations.items():
+            receipt = _receipt("decode")
+            mutate(receipt)
+            with self.subTest(label=label):
+                errors = receipt_schema_errors(receipt)
+                self.assertTrue(
+                    any("warmup" in error or "startup_ms" in error for error in errors),
+                    (label, errors),
+                )
+
+        receipt = _receipt("decode")
+        receipt["manifest"]["policy"]["server_startup_timeout_s"] = 300
+        receipt["provenance"]["policy"]["server_startup_timeout_s"] = 300.0
+        receipt["cells"]["dedicated"]["sessions"]["baseline"][0]["startup_ms"] = 240001.0
+        errors = receipt_schema_errors(receipt)
+        self.assertTrue(
+            any("capped manifest startup timeout" in error for error in errors), errors
+        )
+        receipt = _receipt("decode")
+        receipt["manifest"]["policy"]["server_startup_timeout_s"] = 300
+        receipt["provenance"]["policy"]["server_startup_timeout_s"] = 300.0
+        receipt["cells"]["dedicated"]["sessions"]["baseline"][0]["startup_ms"] = 239000.0
+        self.assertEqual(receipt_schema_errors(receipt), [])
+
+    def test_canonical_preparation_issues_reject_failed_serve_preparation(self):
+        episodes = [
+            {"task_id": "a", "error": {"category": "serve_preparation", "message": "x"}},
+            {"task_id": "b", "error": {"category": "serve_warmup", "message": "x"}},
+            {"task_id": "c", "error": {"category": "serve_start_timeout", "message": "x"}},
+            {"task_id": "d", "error": {"category": "serve_start", "message": "x"}},
+            {"task_id": "e", "error": {"category": "timeout", "message": "x"}},
+            {"task_id": "f", "error": None},
+        ]
+        self.assertEqual(
+            canonical_preparation_issues(episodes),
+            [
+                "a failed serve preparation",
+                "b failed serve preparation",
+                "c failed serve preparation",
+                "d failed serve preparation",
+            ],
+        )
+        task0 = _timed_task("task-0", "decode", 42)
+        task1 = _timed_task("task-1", "decode", 43)
+        baseline = [
+            _timed_episode(task0, "baseline", 200.0, 50.0, 150.0),
+            _timed_episode(
+                task1, "baseline", None, None, None, resolved=False,
+                error={"category": "serve_preparation", "message": "warmup failed"},
+            ),
+        ]
+        candidate = [
+            _timed_episode(task0, "candidate", 200.0, 50.0, 150.0),
+            _timed_episode(
+                task1, "candidate", None, None, None, resolved=False,
+                error={"category": "serve_warmup", "message": "warmup failed"},
+            ),
+        ]
+        neutral = compare_cell(
+            baseline_eps=baseline, candidate_eps=candidate, task_public=[task0, task1],
+            quality_margin_tasks=0, speedup_threshold_pct=0.0,
+        )
+        self.assertEqual(neutral["verdict"], "ACCEPT (NEUTRAL)")
+        rejected = compare_cell(
+            baseline_eps=baseline, candidate_eps=candidate, task_public=[task0, task1],
+            quality_margin_tasks=0, speedup_threshold_pct=0.0,
+            pairing_issues=canonical_preparation_issues(baseline + candidate),
+        )
+        self.assertEqual(rejected["verdict"], "REJECT (CONTRACT_MISMATCH)")
+        self.assertIn("task-1 failed serve preparation", rejected["reasons"])
+
+        receipt = _receipt("decode")
+        cell = receipt["cells"]["dedicated"]
+        failed = cell["episodes"]["candidate"][0]
+        failed.update({
+            "status": "error",
+            "error": {"category": "serve_preparation", "message": "warmup failed"},
+            "elapsed_ms": None,
+            "resolved": False,
+            "oracle": {
+                "evaluated": False,
+                "passed": False,
+                "failed_check_count": None,
+                "failed_checks": [],
+                "reason": "no valid artifact",
+            },
+        })
+        tampered_errors = receipt_schema_errors(receipt)
+        self.assertTrue(
+            any("comparison does not match recomputation" in error for error in tampered_errors),
+            tampered_errors,
+        )
+        self.assertTrue(any("preparation outcome contradicts episode" in error for error in tampered_errors))
+        session = cell["sessions"]["candidate"][0]
+        error = {"category": "timeout", "message": "warmup failed"}
+        session["error"] = error
+        session["warmup"].update({"status": "error", "error": error, "elapsed_ms": 60000.25})
+        recomputed = compare_cell(
+            baseline_eps=cell["episodes"]["baseline"],
+            candidate_eps=cell["episodes"]["candidate"],
+            task_public=receipt["suite"]["tasks"],
+            quality_margin_tasks=0,
+            speedup_threshold_pct=0.0,
+            pairing_issues=canonical_preparation_issues(
+                cell["episodes"]["baseline"] + cell["episodes"]["candidate"]
+            ),
+        )
+        self.assertEqual(recomputed["verdict"], "REJECT (CONTRACT_MISMATCH)")
+        self.assertIn(
+            f"{failed['task_id']} failed serve preparation", recomputed["reasons"]
+        )
+        cell["comparison"] = recomputed
+        overall = overall_verdict({"dedicated": recomputed})
+        receipt["overall"] = overall
+        receipt["verdict"] = overall["verdict"]
+        receipt["status"] = "fail"
+        self.assertEqual(receipt_schema_errors(receipt), [])
 
     def test_canonical_manifest_mutations_rejected_through_receipt(self):
         for label, mutate in (

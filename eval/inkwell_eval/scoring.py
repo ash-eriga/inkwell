@@ -10,8 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-    ALL_FAMILIES, CANONICAL_SUITE_FAMILIES, EVALUATOR_VERSION, KIND_DIAGNOSTIC,
-    KIND_OFFICIAL, SCHEMA_VERSION, SUITE_FAMILIES, get_suite_name,
+    ALL_FAMILIES, CANONICAL_STARTUP_CAP_S, CANONICAL_SUITE_FAMILIES, EVALUATOR_VERSION,
+    KIND_DIAGNOSTIC, KIND_OFFICIAL, SCHEMA_VERSION, SUITE_FAMILIES, WARMUP_TIMEOUT_S,
+    get_suite_name,
 )
 
 
@@ -434,6 +435,219 @@ def _is_sha256_hex(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
+def _valid_error_block(error: Any) -> bool:
+    return (
+        isinstance(error, dict)
+        and isinstance(error.get("category"), str)
+        and bool(error["category"])
+        and (error.get("message") is None or isinstance(error.get("message"), str))
+    )
+
+
+def canonical_preparation_issues(episodes: list[dict[str, Any]]) -> list[str]:
+    """Return pairing issues for canonical episodes whose serve preparation failed."""
+    issues: list[str] = []
+    for ep in episodes:
+        if not isinstance(ep, dict):
+            continue
+        error = ep.get("error")
+        category = error.get("category") if isinstance(error, dict) else None
+        if not isinstance(category, str):
+            continue
+        if not (category in ("serve_preparation", "serve_warmup")
+                or category.startswith("serve_start")):
+            continue
+        issue = f"{ep.get('task_id')} failed serve preparation"
+        if issue not in issues:
+            issues.append(issue)
+    return issues
+
+
+def _expected_serve_rounds(
+    expected_tasks: list[dict[str, Any]], policy: Any,
+) -> list[list[dict[str, Any]]]:
+    per_round = policy.get("serve_tasks_per_round") if isinstance(policy, dict) else None
+    if per_round:
+        round_size = min(int(per_round), len(expected_tasks))
+    elif len(expected_tasks) == 1:
+        round_size = 1
+    else:
+        round_size = max(1, (len(expected_tasks) + 1) // 2)
+    return [
+        expected_tasks[index:index + round_size]
+        for index in range(0, len(expected_tasks), round_size)
+    ]
+
+
+def _canonical_warmup_errors(
+    where: str, session: dict[str, Any], *, has_measured: bool,
+) -> list[str]:
+    errors: list[str] = []
+    if "warmup" not in session:
+        errors.append(f"{where}.warmup is missing from the canonical session record")
+        return errors
+    warmup = session.get("warmup")
+    startup = session.get("startup_ms")
+    if warmup is None:
+        if startup is not None:
+            errors.append(f"{where}.warmup must not be null after successful server startup")
+        if has_measured:
+            errors.append(
+                f"{where}.warmup evidence is missing for resolved or measured episodes"
+            )
+        return errors
+    if not isinstance(warmup, dict):
+        errors.append(f"{where}.warmup must be null or an object")
+        return errors
+    if startup is None:
+        errors.append(f"{where}.warmup must be null when server startup failed")
+    required = {"elapsed_ms", "status", "timeout_s", "error"}
+    if set(warmup) != required:
+        errors.append(
+            f"{where}.warmup must contain exactly elapsed_ms, status, timeout_s, and error"
+        )
+    elapsed = warmup.get("elapsed_ms")
+    timeout_s = warmup.get("timeout_s")
+    status = warmup.get("status")
+    error = warmup.get("error")
+    if not _finite_number(elapsed) or float(elapsed) <= 0:
+        errors.append(f"{where}.warmup.elapsed_ms must be finite and positive")
+    if (not _finite_number(timeout_s) or not 0 < float(timeout_s) <= WARMUP_TIMEOUT_S):
+        errors.append(
+            f"{where}.warmup.timeout_s must be in (0, {WARMUP_TIMEOUT_S}]"
+        )
+    elif status == "ok" and _finite_number(elapsed) and float(elapsed) > float(timeout_s) * 1000.0:
+        errors.append(f"{where}.warmup.elapsed_ms exceeds its declared timeout")
+    if status not in ("ok", "error"):
+        errors.append(f"{where}.warmup.status must be ok or error")
+    session_error = session.get("error")
+    if status == "ok":
+        if error is not None:
+            errors.append(f"{where}.warmup.error must be null when status is ok")
+        if session_error is not None:
+            errors.append(f"{where}.error must be null when warmup succeeded")
+    else:
+        if not _valid_error_block(error):
+            errors.append(f"{where}.warmup.error must describe the warmup failure")
+        if not _valid_error_block(session_error):
+            errors.append(f"{where}.error must describe the warmup failure")
+        elif (_valid_error_block(error)
+              and session_error.get("category") != error.get("category")):
+            errors.append(f"{where}.error must match the warmup failure category")
+        if has_measured:
+            errors.append(
+                f"{where}.warmup must have status ok for resolved or measured episodes"
+            )
+    return errors
+
+
+def _canonical_session_errors(
+    cell_name: str, cell: dict[str, Any], rows_by_variant: dict[str, list[Any]],
+    expected_tasks: list[dict[str, Any]], *, policy: Any, surface: Any,
+) -> list[str]:
+    errors: list[str] = []
+    sessions = cell.get("sessions")
+    if not isinstance(sessions, dict):
+        return [f"cells.{cell_name}.sessions missing"]
+    if set(sessions) != {"baseline", "candidate"}:
+        errors.append(
+            f"cells.{cell_name}.sessions must contain exactly baseline and candidate lists"
+        )
+    rounds = _expected_serve_rounds(expected_tasks, policy)
+    episode_by_id = {
+        variant: {
+            row.get("task_id"): row
+            for row in rows_by_variant.get(variant, [])
+            if isinstance(row, dict)
+        }
+        for variant in ("baseline", "candidate")
+    }
+    startup_timeout_s = float(
+        policy.get("server_startup_timeout_s", 240.0)
+        if isinstance(policy, dict) else 240.0
+    )
+    startup_cap_ms = min(startup_timeout_s, CANONICAL_STARTUP_CAP_S) * 1000.0
+    for variant in ("baseline", "candidate"):
+        rows = sessions.get(variant)
+        if not isinstance(rows, list):
+            errors.append(f"cells.{cell_name}.sessions.{variant} must be a list")
+            continue
+        if len(rows) != len(rounds):
+            errors.append(
+                f"cells.{cell_name}.sessions.{variant} round inventory mismatch: "
+                f"expected {len(rounds)} session(s), got {len(rows)}"
+            )
+        for round_index, round_tasks in enumerate(rounds):
+            if round_index >= len(rows):
+                break
+            session = rows[round_index]
+            where = f"cells.{cell_name}.sessions.{variant}[{round_index}]"
+            if not isinstance(session, dict):
+                errors.append(f"{where} must be an object")
+                continue
+            expected_session_id = f"{cell_name}-round{round_index}-{variant}"
+            expected_task_ids = [task["id"] for task in round_tasks]
+            if session.get("session_id") != expected_session_id:
+                errors.append(
+                    f"{where}.session_id must be {expected_session_id!r}"
+                )
+            if session.get("variant") != variant:
+                errors.append(f"{where}.variant must be {variant!r}")
+            if session.get("surface") != surface:
+                errors.append(f"{where}.surface must be {surface!r}")
+            if not _is_int(session.get("round")) or session.get("round") != round_index:
+                errors.append(f"{where}.round must be {round_index}")
+            if session.get("task_ids") != expected_task_ids:
+                errors.append(
+                    f"{where}.task_ids must be the round task inventory {expected_task_ids!r}"
+                )
+            if "startup_ms" not in session:
+                errors.append(f"{where}.startup_ms is missing")
+            startup = session.get("startup_ms")
+            if startup is None:
+                if not _valid_error_block(session.get("error")):
+                    errors.append(
+                        f"{where}.startup_ms is null without a server startup error"
+                    )
+            elif not _finite_number(startup) or float(startup) <= 0:
+                errors.append(f"{where}.startup_ms must be finite and positive")
+            elif float(startup) > startup_cap_ms:
+                errors.append(
+                    f"{where}.startup_ms exceeds the capped manifest startup timeout "
+                    f"{startup_cap_ms} ms"
+                )
+            session_error = session.get("error")
+            if session_error is not None and not _valid_error_block(session_error):
+                errors.append(f"{where}.error must be null or an error object")
+            measured = []
+            warmup = session.get("warmup")
+            prepared = startup is not None and isinstance(warmup, dict) and warmup.get("status") == "ok"
+            for task in round_tasks:
+                ep = episode_by_id[variant].get(task["id"])
+                if ep is None:
+                    continue
+                if ep.get("session_id") != expected_session_id:
+                    errors.append(
+                        f"{where} does not match episode {task['id']} session_id "
+                        f"{ep.get('session_id')!r}"
+                    )
+                if bool(canonical_preparation_issues([ep])) == prepared:
+                    errors.append(f"{where} preparation outcome contradicts episode {task['id']}")
+                if (ep.get("resolved") is True
+                        or ep.get("status") == "ok"
+                        or _finite_number(ep.get("elapsed_ms"))):
+                    measured.append(task["id"])
+            has_measured = bool(measured)
+            if startup is None and has_measured:
+                errors.append(
+                    f"{where}.startup_ms is missing for resolved or measured episodes"
+                )
+            errors.extend(
+                _canonical_warmup_errors(where, session, has_measured=has_measured)
+            )
+    return errors
+
+
 def _expected_tasks_for_suite(suite: Any, seed_base: Any) -> list[dict[str, Any]]:
     from .protocol import seed_for_index
     from .tasks import generate_tasks
@@ -690,6 +904,7 @@ def _strict_pi_response_errors(
     required = {
         "status", "content_type", "wire_bytes", "content_bytes", "reasoning_bytes",
         "sse_events", "done_sentinel", "finish_reason", "usage", "terminal_ok", "tool_calls",
+        "elapsed_ms", "ttft_visible_ms", "last_visible_ms",
     }
     errors: list[str] = []
     if not required <= set(response) or not set(response) <= required | {"client_error"}:
@@ -704,8 +919,31 @@ def _strict_pi_response_errors(
     for key in ("content_bytes", "reasoning_bytes"):
         if not _is_int(response.get(key)) or response[key] < 0:
             errors.append(f"response {key} must be a non-negative integer")
-    if expected_finish_reason == "stop" and response.get("content_bytes") == 0:
+    elapsed = response.get("elapsed_ms")
+    if not _finite_number(elapsed) or float(elapsed) <= 0:
+        errors.append("response elapsed_ms must be finite and positive")
+    ttft_visible = response.get("ttft_visible_ms")
+    last_visible = response.get("last_visible_ms")
+    for key, value in (("ttft_visible_ms", ttft_visible), ("last_visible_ms", last_visible)):
+        if value is not None and (not _finite_number(value) or float(value) <= 0):
+            errors.append(f"response {key} must be null or a finite positive number")
+    if (ttft_visible is None) != (last_visible is None):
+        errors.append(
+            "response ttft_visible_ms and last_visible_ms must be both present or both null"
+        )
+    content_bytes = response.get("content_bytes")
+    is_final = expected_finish_reason == "stop"
+    if is_final and content_bytes == 0:
         errors.append("Pi final response must contain visible text")
+    if is_final and (ttft_visible is None or last_visible is None):
+        errors.append("Pi final response requires ttft_visible_ms and last_visible_ms")
+    elif (_finite_number(ttft_visible) and _finite_number(last_visible)
+          and _finite_number(elapsed)
+          and not (0.0 < float(ttft_visible) <= float(last_visible) <= float(elapsed))):
+        errors.append(
+            "response timing must satisfy 0 < ttft_visible_ms <= "
+            "last_visible_ms <= elapsed_ms"
+        )
     if not _is_int(response.get("sse_events")) or response["sse_events"] <= 0:
         errors.append("response sse_events must be positive")
     if response.get("done_sentinel") is not True:
@@ -745,8 +983,8 @@ def _strict_pi_candidate_stats_errors(
     elif completion > max_tokens:
         errors.append("per-turn candidate_reported_stats completion exceeds max_tokens")
     if (prompt is not None and _is_int(prompt) and prompt > 0
-            and (not _is_int(prefilled) or not 0 <= prefilled <= prompt)):
-        errors.append("per-turn candidate_reported_stats prefilled_tokens is invalid")
+            and (not _is_int(prefilled) or prefilled != prompt)):
+        errors.append("per-turn candidate_reported_stats must show full prompt prefill")
     for key in ("prefill_ms", "decode_ms"):
         value = stats.get(key)
         if not _finite_number(value) or value < 0:
@@ -1049,6 +1287,11 @@ def _episode_evidence_errors(
         if row.get("finish_reason") != "stop":
             errors.append("finish_reason must be stop")
         if family in ("decode", "prefill"):
+            report = row.get("candidate_reported_stats")
+            if (not isinstance(report, dict) or not _is_int(report.get("prompt_tokens"))
+                    or report["prompt_tokens"] <= 0 or not _is_int(report.get("prefilled_tokens"))
+                    or report["prefilled_tokens"] != report["prompt_tokens"]):
+                errors.append("canonical text stats must show full prompt prefill")
             ttft = row.get("ttft_visible_ms")
             stream_stats = row.get("stream_stats")
             last_visible = stream_stats.get("last_visible_ms") if isinstance(stream_stats, dict) else None
@@ -1439,6 +1682,11 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
                     ):
                         errors.append(f"cells.{name}.episodes.{variant}[{index}] resolved without complete episode evidence")
                         episodes_ok = False
+        if cell_expected_tasks is not None and manifest_suite_name in CANONICAL_SUITE_FAMILIES:
+            errors.extend(_canonical_session_errors(
+                name, cell, rows_by_variant, cell_expected_tasks,
+                policy=manifest.get("policy"), surface=manifest_surface,
+            ))
         if cell_expected_tasks is None or not episodes_ok:
             continue
         baseline_rows = rows_by_variant.get("baseline", [])
@@ -1448,6 +1696,8 @@ def _official_receipt_errors(receipt: dict[str, Any]) -> list[str]:
             row_error = row.get("error")
             if isinstance(row_error, dict) and row_error.get("category") == "contract_mismatch":
                 pairing_issues.append(f"{row.get('task_id')} failed runtime contract validation")
+        if manifest_suite_name in CANONICAL_SUITE_FAMILIES:
+            pairing_issues.extend(canonical_preparation_issues(baseline_rows + candidate_rows))
         if alternating is not True and len(cell_expected_tasks) > 1:
             pairing_issues.append("task order did not alternate between variants")
         policy = manifest["policy"]

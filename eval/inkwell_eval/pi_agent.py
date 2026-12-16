@@ -176,6 +176,24 @@ def _error(category: str, message: str, **extra: Any) -> dict[str, Any]:
     return {"category": category, "message": message, **extra}
 
 
+def _timing_evidence(started: float | None, ended: float | None,
+                     ttft_visible: float | None, last_visible: float | None) -> dict[str, Any]:
+    if started is None:
+        return {"elapsed_ms": None, "ttft_visible_ms": None, "last_visible_ms": None}
+    end = ended if ended is not None else time.monotonic()
+    return {
+        "elapsed_ms": round(max(0.0, (end - started) * 1000.0), 3),
+        "ttft_visible_ms": (
+            round(max(0.0, (ttft_visible - started) * 1000.0), 3)
+            if ttft_visible is not None else None
+        ),
+        "last_visible_ms": (
+            round(max(0.0, (last_visible - started) * 1000.0), 3)
+            if last_visible is not None else None
+        ),
+    }
+
+
 def _add_error(result: PiRunResult, category: str, message: str, **extra: Any) -> dict[str, Any]:
     err = _error(category, message, **extra)
     if result.error is None:
@@ -652,8 +670,13 @@ class _RelayBridge:
         conn: http.client.HTTPConnection | None = None
         sock: socket.socket | None = None
         headers_sent = False
+        upstream_started: float | None = None
+        done_at: float | None = None
+        ttft_visible_at: float | None = None
+        last_visible_at: float | None = None
         try:
             conn = self.handle.connect_http(timeout=max(0.001, remaining))
+            upstream_started = time.monotonic()
             conn.connect()
             sock = getattr(conn, "sock", None)
             self.track_socket(sock)
@@ -670,16 +693,28 @@ class _RelayBridge:
                 message = raw.decode("utf-8", errors="replace")[:1500]
                 err = _error("chat_http_error", f"upstream returned HTTP {status}: {message}",
                              status=status)
-                self.update_request(record, response={"status": status, "content_type": ctype},
-                                    error=err)
+                self.update_request(
+                    record,
+                    response={
+                        "status": status, "content_type": ctype,
+                        **_timing_evidence(upstream_started, None, None, None),
+                    },
+                    error=err,
+                )
                 self._fail(err["category"], err["message"], status=status)
                 _send_json(handler, 502, {"error": {"message": err["message"], "code": "upstream_error"}})
                 return
             if "text/event-stream" not in ctype.lower():
                 message = f"upstream Content-Type is {ctype!r}, expected text/event-stream"
                 err = _error("stream_error", message)
-                self.update_request(record, response={"status": status, "content_type": ctype},
-                                    error=err)
+                self.update_request(
+                    record,
+                    response={
+                        "status": status, "content_type": ctype,
+                        **_timing_evidence(upstream_started, None, None, None),
+                    },
+                    error=err,
+                )
                 self._fail("stream_error", message)
                 _send_json(handler, 502, {"error": {"message": message, "code": "stream_error"}})
                 return
@@ -737,6 +772,7 @@ class _RelayBridge:
                                 stream_error = _error("stream_error", "duplicate [DONE] sentinel")
                                 break
                             done = True
+                            done_at = time.monotonic()
                         else:
                             if done:
                                 stream_error = _error("stream_error", "SSE data after [DONE]")
@@ -804,6 +840,11 @@ class _RelayBridge:
                                                 )
                                             if isinstance(content, str):
                                                 content_bytes += len(content.encode("utf-8"))
+                                                if content.strip():
+                                                    visible_at = time.monotonic()
+                                                    if ttft_visible_at is None:
+                                                        ttft_visible_at = visible_at
+                                                    last_visible_at = visible_at
                                             reasoning = delta.get("reasoning_content")
                                             if reasoning is not None and not isinstance(reasoning, str):
                                                 raise ChatContractError(
@@ -869,6 +910,9 @@ class _RelayBridge:
                 "usage": usage,
                 "tool_calls": response_tool_calls,
                 "terminal_ok": stream_error is None,
+                **_timing_evidence(
+                    upstream_started, done_at, ttft_visible_at, last_visible_at
+                ),
             }
             if client_error is not None:
                 response_evidence["client_error"] = client_error[-500:]
