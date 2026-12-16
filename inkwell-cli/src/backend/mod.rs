@@ -60,6 +60,10 @@ pub use engine::{EngineBackend};
 /// crash.
 #[allow(dead_code)]
 pub trait Backend: Send {
+    /// Permit reuse only on a server bound to a local listener.
+    #[cfg(feature = "server")]
+    fn enable_local_prefix_reuse(&mut self) {}
+
     /// Identifier reported as the `OpenAI` `model` field.
     fn model_id(&self) -> &str;
 

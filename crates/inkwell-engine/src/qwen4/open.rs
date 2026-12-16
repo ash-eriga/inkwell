@@ -221,6 +221,7 @@ impl Engine {
             mtp_pager,
             mtp_sources,
             sess: Sess::default(),
+            prefix: None,
             sampler: Sampler::default(),
             penalties: Penalties::default(),
             rng: Rng::new(0x5154_4f4b_454e_3535),

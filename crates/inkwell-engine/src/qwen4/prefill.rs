@@ -17,6 +17,7 @@ use inkwell_cuda::qwen4 as k;
 use inkwell_pager::Pager;
 
 use super::mtp;
+use super::prefix::Checkpoint;
 use super::state::Scratch;
 use super::{Engine, MAX_ROWS};
 mod draft_batch;
@@ -44,6 +45,13 @@ pub fn pf_rows() -> usize {
 /// # Errors
 /// Any kernel, loader, or arena failure surfaces as [`Error`].
 pub fn run(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
+    e.prefix = None;
+    run_with_checkpoint(e, tokens, None)
+}
+
+pub(super) fn run_with_checkpoint(
+    e: &mut Engine, tokens: &[u32], capture: Option<(&mut Checkpoint, usize)>,
+) -> Result<Vec<f32>> {
     let pf_rows = e.prefill_rows;
     let pos0 = e.sess.tokens.len();
     super::check_context(e.plan.ctx_cap, pos0, tokens.len())?;
@@ -59,7 +67,7 @@ pub fn run(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
     if pf_rows <= MAX_ROWS {
         return run_legacy(e, tokens, pf_rows, pos0);
     }
-    run_tiled(e, tokens, pf_rows, pos0)
+    run_tiled(e, tokens, pf_rows, pos0, capture)
 }
 
 /// The Engram window needs at most the two IDs before the chunk.
@@ -125,6 +133,7 @@ fn run_tiled(
     tokens: &[u32],
     rows: usize,
     pos0: usize,
+    mut capture: Option<(&mut Checkpoint, usize)>,
 ) -> Result<Vec<f32>> {
     // The trunk slots are device-pager-managed between prefills (its tags
     // and the host pager's slot map have drifted apart): reset the host
@@ -173,6 +182,11 @@ fn run_tiled(
         warm_drafter(e, Some(&pf_scratch), &tokens[i..i + b], pos0 + i, pos0 + tokens.len())?;
         super::profile::prefill_event("warm_drafter", &e.gpu.streams.compute)?;
         i += b;
+        if let Some((slot, at)) = &mut capture {
+            if pos0 + i == *at {
+                slot.capture(e, *at)?;
+            }
+        }
     }
     // the head runs on the decode scratch: bring the final row's residual
     // into its row 0

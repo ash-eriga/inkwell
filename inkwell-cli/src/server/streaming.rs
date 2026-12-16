@@ -31,12 +31,13 @@ pub(super) fn next_id(prefix: &str) -> String {
 /// One request summary line, shared by both completion routes.
 pub(super) fn log_stats(route: &str, stats: &GenStats) {
     eprintln!(
-        "{route} prompt={} ({:.1} tok/s) gen={} ({:.1} tok/s) finish={}",
+        "{route} prompt={} ({:.1} tok/s) gen={} ({:.1} tok/s) finish={} cached_prompt_tokens={}",
         stats.prefilled_tokens,
         stats.prefill_tps(),
         stats.completion_tokens,
         stats.decode_tps(),
-        stats.finish_reason
+        stats.finish_reason,
+        stats.prompt_tokens - stats.prefilled_tokens
     );
 }
 

@@ -91,6 +91,13 @@ inkwell serve                   # uses the checkpoint if exactly one is found lo
 inkwell serve --model ~/models/inkling --host 127.0.0.1 --port 8080 --ctx 4096
 ```
 
+On loopback, Qwen4 chat can reuse the last complete tiled prefill chunk when
+the new prompt exactly extends the previous one. This uses one host
+checkpoint of at most 64 MiB, subject to the host RAM reserve, and requires a
+configured context of at most 8,192 tokens. Non-loopback listeners do not
+reuse checkpoints. Do not expose a loopback listener through a multi-tenant
+proxy.
+
 Test with `curl`:
 
 ```bash

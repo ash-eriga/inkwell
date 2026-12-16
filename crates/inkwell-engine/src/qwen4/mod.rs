@@ -116,6 +116,7 @@ pub struct Engine {
     pub mtp_sources: ExpertSources,
     /// session state
     pub sess: Sess,
+    prefix: Option<prefix::Checkpoint>,
     /// the token sampler
     pub sampler: Sampler,
     /// repetition and presence penalties applied before sampling
@@ -218,6 +219,7 @@ pub struct Sess {
 }
 
 mod open;
+mod prefix;
 mod session;
 
 /// Greedy argmax (first index on ties), matching the sampler's greedy arm.

@@ -20,6 +20,7 @@ impl Engine {
     /// Reset to an empty sequence: every piece of recurrent state returns to
     /// zero, on the device and in the session.
     pub fn reset_sequence(&mut self) {
+        self.prefix = None;
         let _ = self.clear_recurrent_state();
         for at in self.plan.attn.iter_mut().flatten() {
             if let Some(kv) = &mut at.kv_ram {

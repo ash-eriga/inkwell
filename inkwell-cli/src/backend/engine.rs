@@ -29,8 +29,7 @@ pub(super) const PENALTY_WINDOW: usize = 64;
 /// Adapter over the real engine, available in `cuda` builds only: it drives
 /// either family through the engine facade's `prefill` / `step` logits, owns
 /// the sampling chain, and streams detokenized text through the chat-frame
-/// parser. Every request resets the session and prefills its full prompt, so
-/// the backend is stateless between calls.
+/// parser. Only local chat requests may reuse a committed prompt checkpoint.
 #[cfg(feature = "cuda")]
 #[derive(Debug)]
 pub struct EngineBackend {
@@ -40,6 +39,7 @@ pub struct EngineBackend {
     pub(super) model_path: String,
     pub(super) kind: ModelKind,
     pub(super) ctx: usize,
+    local_prefix_reuse: bool,
 }
 
 #[cfg(feature = "cuda")]
@@ -80,6 +80,7 @@ impl EngineBackend {
             model_path: model_path.display().to_string(),
             kind,
             ctx: max_ctx,
+            local_prefix_reuse: false,
         })
     }
 }
@@ -119,6 +120,11 @@ pub(super) fn seed_now() -> u64 {
 
 #[cfg(feature = "cuda")]
 impl Backend for EngineBackend {
+    #[cfg(feature = "server")]
+    fn enable_local_prefix_reuse(&mut self) {
+        self.local_prefix_reuse = true;
+    }
+
     fn sampling_config(&self) -> ModelSamplingConfig { self.sampling.clone() }
     fn sampling_defaults(&self) -> GenParams { self.sampling.params.clone() }
     fn runtime_summary(&self) -> Option<inkwell_engine::RuntimeSummary> { Some(self.engine.runtime_summary()) }
@@ -205,14 +211,21 @@ impl Backend for EngineBackend {
         let mut rng = Rng::new(params.seed.unwrap_or_else(seed_now));
         let mut scratch = SamplerScratch::new(sampler.top_k.max(64));
 
-        self.engine.reset();
+        let reuse = self.local_prefix_reuse && params.chat_mode && self.kind == ModelKind::Qwen4_35BA3B;
+        if !reuse {
+            self.engine.reset();
+        }
         let prefill_start = Instant::now();
-        let logits = self.engine.prefill(prompt).map_err(|ref e| engine_error(e))?;
+        let (logits, prefilled_tokens) = if reuse {
+            self.engine.prefill_continuation(prompt)
+        } else {
+            self.engine.prefill(prompt).map(|logits| (logits, prompt.len()))
+        }.map_err(|ref e| engine_error(e))?;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         if max_completion == 0 {
             return Ok(GenStats {
                 prompt_tokens: prompt.len(),
-                prefilled_tokens: prompt.len(),
+                prefilled_tokens,
                 completion_tokens: 0,
                 prefill_ms,
                 decode_ms: 0.0,
@@ -312,7 +325,7 @@ impl Backend for EngineBackend {
         }
         Ok(GenStats {
             prompt_tokens: prompt.len(),
-            prefilled_tokens: prompt.len(),
+            prefilled_tokens,
             completion_tokens,
             prefill_ms,
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,

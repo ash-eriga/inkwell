@@ -76,16 +76,17 @@ pub struct ServeOpts {
 ///
 /// [`EngineError::Unsupported`] for an invalid default effort,
 /// [`EngineError::Internal`] when the listener cannot bind.
-pub fn run_server(opts: &ServeOpts, backend: Box<dyn Backend>) -> Result<(), EngineError> {
+pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(), EngineError> {
     let default_effort = parse_effort(Some(&opts.default_effort))?;
     let prepare = PrepareContext::from_backend(backend.as_ref(), opts.strict_eval.into());
     if opts.strict_eval {
         validate_strict_context(&prepare).map_err(|error| EngineError::Unsupported(error.to_string()))?;
         emit_context_provenance("serve-startup", &prepare);
     }
-    let addr = format!("{}:{}", opts.host, opts.port);
-    let listener = TcpListener::bind(&addr).map_err(|e| {
-        eprintln!("inkwell serve: failed to bind {addr}: {e}");
+    let host = opts.host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']')).unwrap_or(&opts.host);
+    let listener = TcpListener::bind((host, opts.port)).map_err(|e| {
+        eprintln!("inkwell serve: failed to bind {}:{}: {e}", opts.host, opts.port);
         EngineError::Internal("server bind failed")
     })?;
     listener.set_nonblocking(true).map_err(|e| {
@@ -95,6 +96,9 @@ pub fn run_server(opts: &ServeOpts, backend: Box<dyn Backend>) -> Result<(), Eng
     let bound = listener
         .local_addr()
         .map_err(|_| EngineError::Internal("server listener has no local address"))?;
+    if bound.ip().is_loopback() {
+        backend.enable_local_prefix_reuse();
+    }
     eprintln!(
         "\ninkwell server listening on http://{bound}\n  model:     {}\n  max_ctx:   {}\n  served as: {}\n  endpoints: {}\n",
         opts.model,

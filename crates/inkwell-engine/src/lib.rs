@@ -202,6 +202,22 @@ impl Engine {
         }
     }
 
+    /// Start a request on a trusted local server. Reuse a complete prefill
+    /// chunk from an exact continuation when the model supports it.
+    /// Returns logits and the number of rows actually prefilled.
+    ///
+    /// # Errors
+    /// Any forward or CUDA failure.
+    pub fn prefill_continuation(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+        match self {
+            Self::Qwen4(q) => q.engine.prefill_continuation(ids),
+            Self::Inkling(_) => {
+                self.reset();
+                self.prefill(ids).map(|logits| (logits, ids.len()))
+            }
+        }
+    }
+
     /// Feed one token at the session's next position; returns the logits of
     /// the token that follows it.
     ///

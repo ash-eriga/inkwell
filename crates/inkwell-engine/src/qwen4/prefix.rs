@@ -1,0 +1,188 @@
+use inkwell_core::{Result, runtime_config::RuntimeConfig};
+use inkwell_cuda::{arena::DeviceSlice, sys};
+
+use super::{Engine, MAX_ROWS, MTP_KV_POS, moe, prefill, state::QsaMark};
+
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct Checkpoint {
+    prompt: Vec<u32>,
+    boundary: usize,
+    bytes: Vec<u8>,
+    qsa: Vec<(QsaMark, bool)>,
+    ple_live: Option<usize>,
+    mtp: (usize, usize, usize),
+}
+
+fn reusable_boundary(previous: &[u32], incoming: &[u32], boundary: usize) -> usize {
+    // A shared system prompt is not a continuation of the previous request.
+    if boundary != 0 && boundary <= previous.len() && incoming.len() > previous.len()
+        && incoming.starts_with(previous)
+    {
+        boundary
+    } else {
+        0
+    }
+}
+
+fn fits(bytes: usize, allocated: usize, available: usize, reserve: usize) -> bool {
+    bytes <= MAX_BYTES && available >= reserve.saturating_add(bytes.saturating_sub(allocated))
+}
+
+impl Checkpoint {
+    fn planes(&self, e: &Engine) -> Vec<DeviceSlice> {
+        let mut planes: Vec<_> = e.plan.rec.iter().flatten().flat_map(|s| [s.state, s.conv]).collect();
+        for (layer, (mark, on_device)) in e.plan.attn.iter().flatten().zip(&self.qsa) {
+            if *on_device && mark.acc_n != 0 {
+                planes.push(layer.acc_dev);
+            }
+        }
+        if let Some(live) = self.ple_live {
+            planes.push(e.plan.ple.as_ref().expect("checkpoint PLE").hist[live]);
+        }
+        if !e.reclaim_mtp {
+            planes.push(e.scratch.row("m_res_in", 0));
+        }
+        planes
+    }
+
+    fn transfer(&mut self, e: &mut Engine, restore: bool) -> Result<()> {
+        let stream = &e.gpu.streams.compute;
+        stream.synchronize()?;
+        e.ring.reset();
+        let mut offset = 0;
+        for plane in self.planes(e) {
+            let len = plane.len();
+            let bytes = &mut self.bytes[offset..offset + len];
+            let mut stage = e.ring.alloc(len)?;
+            if restore {
+                stage.as_mut_slice()[..len].copy_from_slice(bytes);
+                sys::memcpy_async(plane.as_ptr().cast(), stage.ptr().cast(),
+                    len, sys::MEMCPY_H2D, stream.raw())?;
+                stream.synchronize()?;
+            } else {
+                sys::memcpy_async(stage.ptr().cast(), plane.as_const_ptr().cast(),
+                    len, sys::MEMCPY_D2H, stream.raw())?;
+                stream.synchronize()?;
+                bytes.copy_from_slice(&stage.as_slice()[..len]);
+            }
+            e.ring.reset();
+            offset += len;
+        }
+        Ok(())
+    }
+
+    pub(super) fn capture(&mut self, e: &mut Engine, pos: usize) -> Result<()> {
+        self.qsa.clear();
+        self.qsa.extend(e.plan.attn.iter().flatten().map(|at| (at.mark(), at.acc_on_device)));
+        self.ple_live = e.plan.ple.as_ref().map(|ple| ple.live);
+        self.mtp = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
+        self.transfer(e, false)?;
+        self.boundary = pos;
+        Ok(())
+    }
+
+    fn restore(&mut self, e: &mut Engine) -> Result<()> {
+        self.transfer(e, true)?;
+        for (at, &(mark, on_device)) in e.plan.attn.iter_mut().flatten().zip(&self.qsa) {
+            // Backing cells and completed QSA pools are append-only; discard
+            // later seats and pending writeback without copying the prefix.
+            at.restore(mark);
+            // Batched prefill leaves the host accumulator stale; acc_dev is
+            // authoritative when the restored pool has a device-side carry.
+            at.acc_on_device = on_device;
+        }
+        if let (Some(ple), Some(live)) = (&mut e.plan.ple, self.ple_live) {
+            ple.live = live;
+        }
+        // Context <= ring capacity, so neither decode nor verify can wrap
+        // and overwrite a prefix cell. Only the coordinates need rewinding.
+        (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = self.mtp;
+        e.sess.tokens.truncate(self.boundary);
+        Ok(())
+    }
+}
+
+impl Engine {
+    pub(crate) fn prefill_continuation(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize)> {
+        if tokens.is_empty() {
+            return Err(inkwell_core::Error::Invalid("empty prompt".into()));
+        }
+        super::check_context(self.plan.ctx_cap, 0, tokens.len())?;
+        let rows = self.prefill_rows;
+        let capture_at = tokens.len() / rows * rows;
+        if rows <= MAX_ROWS || self.plan.ctx_cap > MTP_KV_POS || capture_at == 0 {
+            self.reset_sequence();
+            return self.prefill(tokens).map(|logits| (logits, tokens.len()));
+        }
+        self.sources.sample_memory(crate::smart_mem::Sample::Immediate);
+        let device_bytes = self.plan.rec.iter().flatten().map(|s| s.state.len() + s.conv.len()).sum::<usize>()
+            + self.plan.attn.iter().flatten().map(|at| at.acc_dev.len()).sum::<usize>()
+            + self.plan.ple.as_ref().map_or(0, |ple| ple.hist[0].len())
+            + if self.reclaim_mtp { 0 } else { self.scratch.row("m_res_in", 0).len() };
+        let attention_layers = self.plan.attn.iter().flatten().count();
+        let required = device_bytes + self.plan.ctx_cap * size_of::<u32>()
+            + attention_layers * size_of::<(QsaMark, bool)>()
+            + size_of::<Checkpoint>();
+        let reserve = RuntimeConfig::global()?.resources().host_ram_reserve_mib.saturating_mul(1024 * 1024);
+        if !fits(required, self.prefix.as_ref().map_or(0, |_| required), moe::mem_available(), reserve) {
+            self.reset_sequence();
+            return prefill::run(self, tokens).map(|logits| (logits, tokens.len()));
+        }
+        let mut slot = self.prefix.take().unwrap_or_default();
+        let boundary = reusable_boundary(&slot.prompt, tokens, slot.boundary);
+        if boundary == 0 {
+            self.reset_sequence();
+        } else {
+            slot.restore(self)?;
+        }
+        let capture = if capture_at == boundary {
+            None
+        } else if slot.bytes.try_reserve_exact(device_bytes.saturating_sub(slot.bytes.len())).is_ok()
+            && slot.prompt.try_reserve_exact(self.plan.ctx_cap.saturating_sub(slot.prompt.len())).is_ok()
+            && slot.qsa.try_reserve_exact(attention_layers.saturating_sub(slot.qsa.len())).is_ok()
+        {
+            slot.bytes.resize(device_bytes, 0);
+            Some((&mut slot, capture_at))
+        } else {
+            slot.boundary = 0;
+            None
+        };
+        let logits = prefill::run_with_checkpoint(self, &tokens[boundary..], capture)?;
+        if slot.boundary != 0 {
+            slot.prompt.clear();
+            slot.prompt.extend_from_slice(tokens);
+            self.prefix = Some(slot);
+        }
+        Ok((logits, tokens.len() - boundary))
+    }
+}
+
+#[test]
+fn exact_extension_reuses_only_the_checkpoint_boundary() {
+    let previous: Vec<_> = (0..808).collect();
+    let incoming: Vec<_> = (0..1047).collect();
+    let third: Vec<_> = (0..1147).collect();
+    assert_eq!(reusable_boundary(&previous, &incoming, 768), 768);
+    assert_eq!(reusable_boundary(&incoming, &third, 1024), 1024);
+    assert_eq!(reusable_boundary(&previous, &incoming, 0), 0);
+    assert_eq!(reusable_boundary(&previous, &incoming, 809), 0);
+    assert_eq!(reusable_boundary(&previous, &incoming[..808], 768), 0);
+    assert_eq!(reusable_boundary(&previous, &incoming[..807], 768), 0);
+    let mut unrelated = incoming.clone();
+    unrelated[807] = 2048;
+    assert_eq!(reusable_boundary(&previous, &unrelated, 768), 0);
+    unrelated[0] = 2048;
+    assert_eq!(reusable_boundary(&previous, &unrelated, 768), 0);
+}
+
+#[test]
+fn snapshot_requires_both_a_bounded_slot_and_spare_ram() {
+    let reserve = 3072 * 1024 * 1024;
+    assert!(fits(MAX_BYTES, 0, reserve + MAX_BYTES, reserve));
+    assert!(!fits(MAX_BYTES, 0, reserve + MAX_BYTES - 1, reserve));
+    assert!(!fits(MAX_BYTES + 1, 0, usize::MAX, reserve));
+    assert!(fits(MAX_BYTES, MAX_BYTES, reserve, reserve));
+    assert!(!fits(MAX_BYTES, MAX_BYTES, reserve - 1, reserve));
+}
