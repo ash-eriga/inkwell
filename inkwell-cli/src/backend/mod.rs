@@ -30,8 +30,6 @@ pub use types::{
 };
 #[cfg(test)]
 pub use types::DeclaredSampling;
-#[cfg(feature = "cuda")]
-use types::RuntimeProvenance;
 #[cfg(test)]
 pub use mock::MockBackend;
 #[cfg(feature = "cuda")]

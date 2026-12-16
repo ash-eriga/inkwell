@@ -288,6 +288,69 @@ fn bench_summary_ignores_warmup() {
     }
 
     #[test]
+    fn strict_eval_report_matches_shared_protocol() {
+        let mut context = loaded_context();
+        context.strict_eval = true;
+        let requested = GenParams {
+            max_tokens: 64,
+            seed: Some(42),
+            stop: vec!["</html>".to_owned()],
+            ..GenParams::default()
+        };
+        let report = PreparedRequest::prepare_chat(
+            &context,
+            &chat_message(),
+            &[],
+            0.0,
+            &requested,
+            RequestSurface::Run,
+        )
+        .unwrap()
+        .eval_report();
+        assert_eq!(report["schema"], 1);
+        assert_eq!(report["surface"], "run");
+        assert_eq!(report["strict_eval"], true);
+        assert_eq!(report["effort"], 0.0);
+        assert_eq!(report["backend"]["backend"], "engine");
+        assert_eq!(report["backend"]["sampling_config"]["state"], "loaded");
+        assert_eq!(report["backend"]["sampling_config"]["do_sample"], true);
+        let resolved = &report["sampling"]["resolved"];
+        for (field, expected) in [("temperature", 1.0), ("top_p", 0.95), ("min_p", 0.05)] {
+            let actual = resolved[field].as_f64().expect("numeric sampling field");
+            assert!((actual - expected).abs() < 1e-6, "{field}={actual}");
+        }
+        assert_eq!(resolved["top_k"], 20);
+        assert_eq!(resolved["max_tokens"], 64);
+        assert_eq!(resolved["seed"], 42);
+        assert_eq!(resolved["stop"], serde_json::json!(["</html>"]));
+        assert_eq!(resolved["chat_mode"], true);
+        assert_eq!(resolved["repeat_penalty"], 1.0);
+        assert_eq!(resolved["presence_penalty"], 0.0);
+        assert_eq!(resolved["frequency_penalty"], 0.0);
+        let fields = report["sampling"]["provenance"]["fields"]
+            .as_array()
+            .expect("provenance fields");
+        let sources: std::collections::BTreeMap<&str, &str> = fields
+            .iter()
+            .map(|field| {
+                (
+                    field["field"].as_str().expect("field name"),
+                    field["source"].as_str().expect("field source"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            sources,
+            std::collections::BTreeMap::from([
+                ("temperature", "checkpoint_config"),
+                ("top_p", "checkpoint_config"),
+                ("top_k", "checkpoint_config"),
+                ("min_p", "engine_default"),
+            ])
+        );
+    }
+
+    #[test]
     fn strict_eval_rejects_fallback_and_degenerate_sampling() {
         let mut context = loaded_context();
         context.strict_eval = true;
