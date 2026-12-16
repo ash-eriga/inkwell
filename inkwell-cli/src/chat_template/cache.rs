@@ -129,10 +129,12 @@ impl ChatPromptCache {
         kind: ModelKind,
     ) -> Result<Vec<u32>, EngineError> {
         let full_len = parts_len(parts);
-        // The seed is the last text the template emits, so the body ends exactly
-        // `seed_len` bytes before it. Caching the body (not the seed) keeps the
-        // cached prefix a prefix of every later turn's render.
-        let body_len = full_len - seed_len(kind, effort);
+        // The seed, when present, is the last text the template emits, so the
+        // body ends exactly `seed_len` bytes before it. Caching the body (not
+        // the seed) keeps the cached prefix a prefix of every later turn's
+        // render; templates that emit no trailing seed (Inkling with tools at
+        // effort zero) cache the full render.
+        let body_len = full_len.saturating_sub(seed_len(parts));
         // Exact bit comparison on purpose: the effort comes from `parse_effort`
         // and any change to it changes the rendered text.
         if self.kind != Some(kind)

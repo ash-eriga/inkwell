@@ -2,8 +2,8 @@ use super::boundary::stream_boundary;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use inkwell_core::ModelKind;
-use crate::chat_template;
 use super::Backend;
+use super::framing::{Flush, ReplyFraming, TokenFraming};
 use super::types::{
     model_kind_name, BackendProvenance, EngineError, GenChunk, GenParams, GenStats,
     ModelSamplingConfig, RuntimeProvenance,
@@ -96,50 +96,6 @@ pub(super) fn sample_token(
 ) -> u32 {
     inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
     sampler.sample_into(&logits, rng, scratch)
-}
-
-/// Route one piece of generated text through the chat-frame parser (or
-/// straight to content when `parser` is off), reporting `false` when the
-/// consumer is gone.
-#[cfg(feature = "cuda")]
-pub(super) fn route_text(
-    text: &str,
-    parser: Option<&mut chat_template::ChatStreamParser>,
-    sink: &mut dyn FnMut(GenChunk) -> bool,
-) -> bool {
-    if text.is_empty() {
-        return true;
-    }
-    match parser {
-        Some(parser) => {
-            for event in parser.push_text(text) {
-                if !route_event(event, sink) {
-                    return false;
-                }
-            }
-            true
-        }
-        None => sink(GenChunk::Content(text.to_owned())),
-    }
-}
-
-/// Route one parser event to its chunk; `false` when the consumer is gone.
-#[cfg(feature = "cuda")]
-pub(super) fn route_event(
-    event: chat_template::StreamEvent,
-    sink: &mut dyn FnMut(GenChunk) -> bool,
-) -> bool {
-    use chat_template::{StreamChannel, StreamEvent};
-    match event {
-        // A tool payload that failed to parse falls back to visible content.
-        StreamEvent::Text(StreamChannel::Content | StreamChannel::ToolJson, text) => {
-            sink(GenChunk::Content(text))
-        }
-        StreamEvent::Text(StreamChannel::Reasoning, text) => sink(GenChunk::Reasoning(text)),
-        // Tool-frame header text (the tool name) stays out of the reply.
-        StreamEvent::Text(StreamChannel::Header, _) | StreamEvent::Done => true,
-        StreamEvent::ToolCall(call) => sink(GenChunk::ToolCall(call)),
-    }
 }
 
 /// Drain `bytes` up to the last UTF-8 boundary into a fresh `String`, keeping
@@ -267,6 +223,7 @@ impl Backend for EngineBackend {
 
         self.engine.profile_start();
         let eos = self.engine.eos_id();
+        let eot = params.chat_mode.then(|| self.engine.token_id("<|endoftext|>")).flatten();
         let holdback = params
             .stop
             .iter()
@@ -274,9 +231,15 @@ impl Backend for EngineBackend {
             .max()
             .unwrap_or(0)
             .saturating_sub(1);
-        let mut parser = params
-            .chat_mode
-            .then(|| chat_template::ChatStreamParser::new(self.kind));
+        let mut framing = match (params.chat_mode, self.kind) {
+            (false, _) => ReplyFraming::Raw,
+            (true, ModelKind::Inkling2Mini) => ReplyFraming::Inkling(TokenFraming::new(
+                |marker| self.engine.token_id(marker), prompt,
+            )),
+            (true, ModelKind::Qwen4_35BA3B) => ReplyFraming::Qwen(TokenFraming::new(
+                |marker| self.engine.token_id(marker), prompt,
+            )),
+        };
         let mut recent: Vec<u32> = prompt.to_vec();
         let mut bytes: Vec<u8> = Vec::new();
         let mut text = String::new();
@@ -289,7 +252,7 @@ impl Backend for EngineBackend {
             && penalties.frequency == 0.0 && penalties.presence == 0.0;
         let mut pending = Vec::new().into_iter();
         loop {
-            if next == eos {
+            if next == eos || eot == Some(next) {
                 break;
             }
             if completion_tokens >= max_completion {
@@ -301,28 +264,24 @@ impl Backend for EngineBackend {
             }
             recent.push(next);
             completion_tokens += 1;
-            if self.engine.detokenize_into(next, &mut bytes).is_err() {
-                return Err(EngineError::Internal(
-                    "generated token id is outside the vocabulary",
-                ));
+            let before = text.len();
+            if !framing.write_control(next, &mut text, &mut bytes) {
+                self.engine.detokenize_into(next, &mut bytes).map_err(|_| {
+                    EngineError::Internal("generated token id is outside the vocabulary")
+                })?;
+                text.push_str(&utf8_take(&mut bytes));
             }
-            let piece = utf8_take(&mut bytes);
-            if !piece.is_empty() {
-                text.push_str(&piece);
+            if text.len() > before {
                 let (safe, stopped) = stream_boundary(&mut text, &params.stop, holdback);
-                if stopped {
-                    if !route_text(&text[streamed..safe], parser.as_mut(), sink) {
-                        disconnected = true;
-                    }
-                    streamed = safe;
-                    break;
-                }
+                let flush = if stopped { Flush::Final } else { Flush::Pending };
                 if safe > streamed
-                    && !route_text(&text[streamed..safe], parser.as_mut(), sink)
+                    && !framing.forward(&text, &mut streamed, safe, flush, sink)
                 {
                     disconnected = true;
                 }
-                streamed = streamed.max(safe);
+                if stopped {
+                    break;
+                }
             }
             if disconnected {
                 break;
@@ -348,16 +307,8 @@ impl Backend for EngineBackend {
             };
         }
         self.engine.profile_finish(completion_tokens as u64);
-        if !disconnected {
-            let rest = &text[streamed.min(text.len())..];
-            let _ = route_text(rest, parser.as_mut(), sink);
-            if let Some(parser) = parser.take() {
-                for event in parser.finish() {
-                    if !route_event(event, sink) {
-                        break;
-                    }
-                }
-            }
+        if !disconnected && framing.forward(&text, &mut streamed, text.len(), Flush::Final, sink) {
+            framing.finish(sink);
         }
         Ok(GenStats {
             prompt_tokens: prompt.len(),

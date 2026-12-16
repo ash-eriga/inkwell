@@ -1,15 +1,15 @@
 use inkwell_core::ModelKind;
 use crate::backend::EngineError;
 use super::{ToolSpec, ChatMessage, PromptPartKind, PromptPart};
-use super::tools::{validate_tools, inkling_tool_json, qwen_tool_json, inkling_tool_payload, qwen_tool_payload, ToolCallNames};
+use super::tools::{validate_tools, inkling_tool_json, inkling_tool_payload, ToolCallNames};
+use super::qwen_render::{qwen_parts, QWEN_SEED_OFF, QWEN_SEED_THINK};
 
 /// Render `effort` the way the template spells it: `0`, `0.2`, `0.99`.
 pub(super) fn format_effort(effort: f32) -> String {
     if effort == 0.0 {
         return "0".to_owned();
     }
-    let s = format!("{effort:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    effort.to_string()
 }
 
 /// Append `text` to `parts`, merging into the previous run when the mode matches.
@@ -40,36 +40,38 @@ pub(super) const CONTENT_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 pub(super) const END_MESSAGE: &str = "<|end_message|>";
 pub(super) const MODEL_END_SAMPLING: &str = "<|content_model_end_sampling|>";
 
-/// Assistant opener the template appends so the model starts writing. Constant,
-/// so the incremental encoder can strip it, encode the body once, and put it back.
-pub(super) const ASSISTANT_SEED: &str = "<|message_model|><|content_text|>";
-
-// Qwen4 ChatML framing.
-pub(super) const IM_START: &str = "<|im_start|>";
-pub(super) const IM_END: &str = "<|im_end|>";
+// Qwen4 ChatML framing shared with the stream parser.
 pub(super) const THINK_OPEN: &str = "\u{3c}think\u{3e}";
 pub(super) const THINK_CLOSE: &str = "\u{3c}/think\u{3e}";
-pub(super) const TOOL_OPEN: &str = "\n<tool_call>\n";
-pub(super) const TOOL_CLOSE: &str = "\n</tool_call>\n";
 
-/// Qwen assistant opener with thinking soft-disabled (effort `0.0`).
-pub(super) const QWEN_SEED: &str = "<|im_start|>assistant\n\u{3c}think\u{3e}\n\n\u{3c}/think\u{3e}\n\n";
-
-/// Instruction block that teaches Qwen4 the tool-call framing.
-pub(super) const QWEN_TOOL_PREAMBLE: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
-/// Text after the tool signatures in [`QWEN_TOOL_PREAMBLE`].
-pub(super) const QWEN_TOOL_EPILOGUE: &str = "\n</tools>\n\nFor each function call, return a JSON object with function name and arguments within <tool_call ></tool_call > XML tags:\n<tool_call >\n{\"name\": <name>, \"arguments\": <args>}\n</tool_call >\n\n";
-
-/// Bytes the trailing assistant seed occupies for `effort` and `kind` (zero when
-/// the template appends none).
-pub(super) fn seed_len(kind: ModelKind, effort: f32) -> usize {
-    if effort != 0.0 {
-        return 0;
+/// Bytes the trailing assistant seed occupies in `parts` (zero when the
+/// template appends none, as for Inkling).
+pub(super) fn seed_len(parts: &[PromptPart]) -> usize {
+    if parts_end_with(parts, QWEN_SEED_OFF) {
+        QWEN_SEED_OFF.len()
+    } else if parts_end_with(parts, QWEN_SEED_THINK) {
+        QWEN_SEED_THINK.len()
+    } else {
+        0
     }
-    match kind {
-        ModelKind::Inkling2Mini => ASSISTANT_SEED.len(),
-        ModelKind::Qwen4_35BA3B => QWEN_SEED.len(),
+}
+
+fn parts_end_with(parts: &[PromptPart], suffix: &str) -> bool {
+    let mut remaining = suffix.as_bytes();
+    for part in parts.iter().rev() {
+        let bytes = part.text.as_bytes();
+        let take = remaining.len().min(bytes.len());
+        let (suffix_head, suffix_tail) = remaining.split_at(remaining.len() - take);
+        let (_, bytes_tail) = bytes.split_at(bytes.len() - take);
+        if bytes_tail != suffix_tail {
+            return false;
+        }
+        remaining = suffix_head;
+        if remaining.is_empty() {
+            return true;
+        }
     }
+    remaining.is_empty()
 }
 
 /// Reject a tool declaration the template cannot name.
@@ -177,7 +179,10 @@ pub(super) fn inkling_parts(
                 push_part(&mut parts, PromptPartKind::Template, END_MESSAGE);
             }
         }
-        if !msg.content.is_empty() || msg.role != "assistant" {
+        if !msg.content.is_empty()
+            || msg.role != "assistant"
+            || (reasoning.is_none() && msg.tool_calls.is_empty())
+        {
             push_header(&mut parts, role_tok, header_name, CONTENT_TEXT);
             push_part(&mut parts, PromptPartKind::Content, &msg.content);
             push_part(&mut parts, PromptPartKind::Template, END_MESSAGE);
@@ -195,11 +200,7 @@ pub(super) fn inkling_parts(
                 push_part(&mut parts, PromptPartKind::Template, END_MESSAGE);
             }
         }
-        // An assistant turn that emitted nothing must not leave a stray
-        // end-sampling token behind.
-        if msg.role == "assistant"
-            && (!msg.content.is_empty() || reasoning.is_some() || !msg.tool_calls.is_empty())
-        {
+        if msg.role == "assistant" {
             push_part(&mut parts, PromptPartKind::Template, MODEL_END_SAMPLING);
         }
         names.record(msg);
@@ -208,9 +209,6 @@ pub(super) fn inkling_parts(
     if !effort_emitted {
         push_part(&mut parts, PromptPartKind::Template, &effort_block);
     }
-    if effort == 0.0 && tools.is_empty() {
-        push_part(&mut parts, PromptPartKind::Template, ASSISTANT_SEED);
-    }
     Ok(parts)
 }
 
@@ -218,124 +216,11 @@ pub(super) fn inkling_parts(
 pub(super) fn qwen_role(index: usize, role: &str) -> Result<&'static str, EngineError> {
     match role {
         "system" | "developer" => Ok("system"),
-        "user" | "tool" => Ok("user"),
+        "user" => Ok("user"),
         "assistant" => Ok("assistant"),
+        "tool" => Ok("tool"),
         _ => Err(EngineError::Unsupported(format!(
             "messages[{index}]: unsupported message role: {role}"
         ))),
     }
-}
-
-/// Render the Qwen4-35B-A3B `ChatML` prompt.
-pub(super) fn qwen_parts(
-    messages: &[ChatMessage],
-    tools: &[ToolSpec],
-    effort: f32,
-) -> Result<Vec<PromptPart>, EngineError> {
-    let mut parts = Vec::new();
-    let tools_json = (!tools.is_empty()).then(|| qwen_tool_json(tools));
-    let has_system = messages
-        .iter()
-        .any(|m| m.role == "system" || m.role == "developer");
-    let mut tools_emitted = false;
-
-    if let (Some(json), false) = (tools_json.as_deref(), has_system) {
-        push_part(&mut parts, PromptPartKind::Template, IM_START);
-        push_part(&mut parts, PromptPartKind::Template, "system\n");
-        push_tools_block(&mut parts, json);
-        push_part(&mut parts, PromptPartKind::Template, IM_END);
-        push_part(&mut parts, PromptPartKind::Template, "\n");
-        tools_emitted = true;
-    }
-
-    let mut names = ToolCallNames::default();
-    for (index, msg) in messages.iter().enumerate() {
-        let role = qwen_role(index, &msg.role)?;
-        let header_name = names.header_name(msg);
-        if role == "system" {
-            push_part(&mut parts, PromptPartKind::Template, IM_START);
-            push_part(&mut parts, PromptPartKind::Template, "system\n");
-            if let (Some(json), false) = (tools_json.as_deref(), tools_emitted) {
-                push_tools_block(&mut parts, json);
-                tools_emitted = true;
-            }
-            push_part(&mut parts, PromptPartKind::Content, &msg.content);
-            push_part(&mut parts, PromptPartKind::Template, IM_END);
-            push_part(&mut parts, PromptPartKind::Template, "\n");
-        } else if msg.role == "tool" {
-            push_part(&mut parts, PromptPartKind::Template, IM_START);
-            push_part(&mut parts, PromptPartKind::Template, "user\n");
-            push_part(
-                &mut parts,
-                PromptPartKind::Content,
-                header_name.unwrap_or("tool"),
-            );
-            push_part(
-                &mut parts,
-                PromptPartKind::Template,
-                "\n<tool_response>\n",
-            );
-            push_part(&mut parts, PromptPartKind::Content, &msg.content);
-            push_part(
-                &mut parts,
-                PromptPartKind::Template,
-                "\n</tool_response>",
-            );
-            push_part(&mut parts, PromptPartKind::Template, IM_END);
-            push_part(&mut parts, PromptPartKind::Template, "\n");
-        } else if msg.role == "assistant" {
-            let reasoning = msg
-                .reasoning_content
-                .as_deref()
-                .filter(|rc| !rc.is_empty());
-            if msg.content.is_empty()
-                && reasoning.is_none()
-                && msg.tool_calls.is_empty()
-            {
-                names.record(msg);
-                continue;
-            }
-            push_part(&mut parts, PromptPartKind::Template, IM_START);
-            push_part(&mut parts, PromptPartKind::Template, "assistant\n");
-            if let Some(reasoning) = reasoning {
-                push_part(&mut parts, PromptPartKind::Template, THINK_OPEN);
-                push_part(&mut parts, PromptPartKind::Template, "\n");
-                push_part(&mut parts, PromptPartKind::Content, reasoning);
-                push_part(&mut parts, PromptPartKind::Template, "\n");
-                push_part(&mut parts, PromptPartKind::Template, THINK_CLOSE);
-                push_part(&mut parts, PromptPartKind::Template, "\n\n");
-            }
-            push_part(&mut parts, PromptPartKind::Content, &msg.content);
-            for tc in &msg.tool_calls {
-                push_part(&mut parts, PromptPartKind::Template, TOOL_OPEN);
-                push_part(
-                    &mut parts,
-                    PromptPartKind::Content,
-                    &qwen_tool_payload(index, tc, header_name)?,
-                );
-                push_part(&mut parts, PromptPartKind::Template, TOOL_CLOSE);
-            }
-            push_part(&mut parts, PromptPartKind::Template, IM_END);
-            push_part(&mut parts, PromptPartKind::Template, "\n");
-        } else {
-            push_part(&mut parts, PromptPartKind::Template, IM_START);
-            push_part(&mut parts, PromptPartKind::Template, "user\n");
-            push_part(&mut parts, PromptPartKind::Content, &msg.content);
-            push_part(&mut parts, PromptPartKind::Template, IM_END);
-            push_part(&mut parts, PromptPartKind::Template, "\n");
-        }
-        names.record(msg);
-    }
-
-    if effort == 0.0 {
-        push_part(&mut parts, PromptPartKind::Template, QWEN_SEED);
-    }
-    Ok(parts)
-}
-
-/// Push the `<tools>` instruction block, with the JSON specs as content.
-pub(super) fn push_tools_block(parts: &mut Vec<PromptPart>, tools_json: &str) {
-    push_part(parts, PromptPartKind::Template, QWEN_TOOL_PREAMBLE);
-    push_part(parts, PromptPartKind::Content, tools_json);
-    push_part(parts, PromptPartKind::Template, QWEN_TOOL_EPILOGUE);
 }

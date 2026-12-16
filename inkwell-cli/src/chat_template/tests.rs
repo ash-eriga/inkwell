@@ -3,8 +3,8 @@ use crate::backend::EngineError;
 use super::{ToolSpec, ToolCall, ChatMessage, parse_effort, PromptPartKind, PromptPart};
 use super::render::{seed_len, render_parts};
 use super::cache::{encode_parts, ChatPromptCache};
-use super::stream::{StreamChannel, TokenAction, InklingSpecialIds, InklingStreamParser, StreamEvent, InklingTextParser};
-use super::qwen_stream::{QwenStreamParser, parse_tool_invocation};
+use super::stream::{StreamChannel, StreamEvent, InklingTextParser};
+use super::qwen_stream::QwenStreamParser;
 
 fn msg(role: &str, content: &str) -> ChatMessage {
     ChatMessage {
@@ -89,7 +89,7 @@ fn inkling_render_matches_the_template() {
     );
     assert_eq!(text_of(&parts), expected);
 
-    // Effort 0 without tools appends the assistant seed and nothing else.
+    // The checkpoint generates the first assistant header itself.
     let plain = render_parts(&[msg("user", "hi")], &[], 0.0, ModelKind::Inkling2Mini)
         .expect("render");
     assert_eq!(
@@ -97,17 +97,21 @@ fn inkling_render_matches_the_template() {
         concat!(
             "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
             "<|message_user|><|content_text|>hi<|end_message|>",
-            "<|message_model|><|content_text|>",
         )
     );
 }
 
 #[test]
-fn qwen_render_matches_the_chatml_template() {
+fn qwen_render_matches_the_authoritative_encoder() {
     let tools = vec![weather_tool()];
-    let mut assistant = msg("assistant", "");
-    assistant.reasoning_content = Some("Let me check.".to_owned());
-    assistant.tool_calls = vec![call("call_1", "get_weather", r#"{"city":"Paris"}"#)];
+    let mut assistant = msg("assistant", "  Hi  ");
+    assistant.reasoning_content = Some(" Let me check. ".to_owned());
+    assistant.name = Some("get_weather".to_owned());
+    assistant.tool_calls = vec![call(
+        "call_1",
+        "get_weather",
+        r#"{"city":"Paris","days":2,"opts":{"a":[1,2],"b":true,"c":null}}"#,
+    )];
     let mut tool_result = msg("tool", "18C");
     tool_result.tool_call_id = Some("call_1".to_owned());
     let messages = vec![
@@ -118,41 +122,154 @@ fn qwen_render_matches_the_chatml_template() {
         msg("assistant", "It is 18C."),
     ];
     let parts =
-        render_parts(&messages, &tools, 0.7, ModelKind::Qwen4_35BA3B).expect("render parts");
+        render_parts(&messages, &tools, 0.9, ModelKind::Qwen4_35BA3B).expect("render parts");
     let expected = concat!(
         "<|im_start|>system\n",
+        "Reasoning effort is set to high.\n\n",
         "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n",
         "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
-        r#"[{"function":{"description":"Current weather","name":"get_weather","parameters":{"properties":{"city":{"type":"string"}},"type":"object"}},"type":"function"}]"#,
-        "\n</tools>\n\nFor each function call, return a JSON object with function name and arguments within <tool_call ></tool_call > XML tags:\n<tool_call >\n",
-        "{\"name\": <name>, \"arguments\": <args>}\n</tool_call >\n\n",
-        "You are terse.<|im_end|>\n",
-        "<|im_start|>user\nWeather in Paris?<|im_end|>\n",
-        "<|im_start|>assistant\n\u{3c}think\u{3e}\nLet me check.\n\u{3c}/think\u{3e}\n\n\n",
+        r#"{"type": "function", "function": {"name": "get_weather", "description": "Current weather", "parameters": {"properties": {"city": {"type": "string"}}, "type": "object"}}}"#,
+        "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n",
         "<tool_call>\n",
-        r#"{"arguments":{"city":"Paris"},"name":"get_weather"}"#,
-        "\n</tool_call>\n<|im_end|>\n",
-        "<|im_start|>user\nget_weather\n<tool_response>\n18C\n</tool_response><|im_end|>\n",
-        "<|im_start|>assistant\nIt is 18C.<|im_end|>\n",
+        "<function={function-name}>\n",
+        "<parameter={parameter-name}>\n",
+        "{parameter-value}\n",
+        "</parameter>\n",
+        "</function>\n",
+        "</tool_call><|im_end|>\n",
+        "<|im_start|>system\nYou are terse.<|im_end|>\n",
+        "<|im_start|>user\nWeather in Paris?<|im_end|>\n",
+        "<|im_start|>assistant\n<think>Let me check.</think>Hi",
+        "<tool_call>\n<function=get_weather>\n",
+        "<parameter=city>\nParis\n</parameter>\n",
+        "<parameter=days>\n2\n</parameter>\n",
+        "<parameter=opts>\n{\"a\": [1, 2], \"b\": true, \"c\": null}\n</parameter>\n",
+        "</function>\n</tool_call><|im_end|>\n",
+        "<|im_start|>tool\n18C\n<|im_end|>\n",
+        "<|im_start|>assistant\n<think></think>It is 18C.<|im_end|>\n",
+        "<|im_start|>assistant\n<think>",
     );
     assert_eq!(text_of(&parts), expected);
 
-    // Effort 0 soft-disables thinking with a seed; no system message means
-    // the tools block gets a synthesized system turn.
-    let seeded = render_parts(&[msg("user", "hi")], &[], 0.0, ModelKind::Qwen4_35BA3B)
+    // Off still emits its system instruction and closes the think block
+    // tightly in the generation seed.
+    let off = render_parts(&[msg("user", "hi")], &[], 0.0, ModelKind::Qwen4_35BA3B)
         .expect("render");
     assert_eq!(
-        text_of(&seeded),
-        "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n\u{3c}think\u{3e}\n\n\u{3c}/think\u{3e}\n\n"
+        text_of(&off),
+        concat!(
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+            "<|im_start|>user\nhi<|im_end|>\n",
+            "<|im_start|>assistant\n<think></think>",
+        )
     );
-    let synthetic = render_parts(&[msg("user", "hi")], &tools, 0.7, ModelKind::Qwen4_35BA3B)
+    // With no user system message, tools still attach to the first system
+    // turn: the reasoning-effort instruction.
+    let synthetic = render_parts(&[msg("user", "hi")], &tools, 0.9, ModelKind::Qwen4_35BA3B)
         .expect("render");
     let text = text_of(&synthetic);
     assert!(
-        text.starts_with("<|im_start|>system\n# Tools\n"),
-        "tools block must be synthesized at index 0: {text}"
+        text.starts_with(
+            "<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n"
+        ),
+        "tools block must be in the first system turn: {text}"
     );
     assert!(text.contains("<|im_start|>user\nhi<|im_end|>\n"), "{text}");
+    assert!(text.ends_with("<|im_start|>assistant\n<think>"), "{text}");
+
+    // Empty assistant turns still get a tight empty think block.
+    let empty = render_parts(
+        &[msg("user", "hi"), msg("assistant", "")],
+        &[],
+        0.7,
+        ModelKind::Qwen4_35BA3B,
+    )
+    .expect("render");
+    assert_eq!(
+        text_of(&empty),
+        concat!(
+            "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+            "<|im_start|>user\nhi<|im_end|>\n",
+            "<|im_start|>assistant\n<think></think><|im_end|>\n",
+            "<|im_start|>assistant\n<think>",
+        )
+    );
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn qwen_effort_scalar_maps_to_checkpoint_levels() {
+    for (effort, level, seed) in [
+        (0.0f32, "off", "<|im_start|>assistant\n<think></think>"),
+        (0.01, "low", "<|im_start|>assistant\n<think>"),
+        (0.1, "low", "<|im_start|>assistant\n<think>"),
+        (0.2, "low", "<|im_start|>assistant\n<think>"),
+        (0.21, "high", "<|im_start|>assistant\n<think>"),
+        (0.7, "high", "<|im_start|>assistant\n<think>"),
+        (0.9, "high", "<|im_start|>assistant\n<think>"),
+        (0.91, "xhigh", "<|im_start|>assistant\n<think>"),
+        (0.99, "xhigh", "<|im_start|>assistant\n<think>"),
+    ] {
+        let parts = render_parts(&[msg("user", "hi")], &[], effort, ModelKind::Qwen4_35BA3B)
+            .expect("render");
+        let expected = format!(
+            "<|im_start|>system\nReasoning effort is set to {level}.<|im_end|>\n\
+             <|im_start|>user\nhi<|im_end|>\n{seed}"
+        );
+        assert_eq!(text_of(&parts), expected, "effort={effort}");
+    }
+}
+
+#[test]
+fn qwen_tool_results_reorder_for_matched_calls() {
+    let mut assistant = msg("assistant", "");
+    assistant.reasoning_content = Some("r".to_owned());
+    assistant.tool_calls = vec![
+        call("call_a", "fa", r#"{"zeta":1,"alpha":2}"#),
+        call("call_b", "fb", "{}"),
+    ];
+    let mut result_b = msg("tool", "B");
+    result_b.tool_call_id = Some("call_b".to_owned());
+    let mut result_a = msg("tool", "A");
+    result_a.tool_call_id = Some("call_a".to_owned());
+    let messages = vec![msg("user", "q"), assistant, result_b, result_a];
+    let parts = render_parts(&messages, &[], 0.9, ModelKind::Qwen4_35BA3B).expect("render");
+    let text = text_of(&parts);
+    assert!(
+        text.contains(concat!(
+            "<tool_call>\n<function=fa>\n",
+            "<parameter=zeta>\n1\n</parameter>\n",
+            "<parameter=alpha>\n2\n</parameter>\n",
+            "</function>\n</tool_call>",
+        )),
+        "argument insertion order must be preserved: {text}"
+    );
+    assert!(text.contains("<function=fb>"), "{text}");
+    let a_pos = text.find("<|im_start|>tool\nA\n<|im_end|>\n").expect("result A");
+    let b_pos = text.find("<|im_start|>tool\nB\n<|im_end|>\n").expect("result B");
+    assert!(a_pos < b_pos, "results must follow call order: {text}");
+
+    // A run that cannot be fully matched keeps its original order.
+    let mut result_unknown = msg("tool", "U");
+    result_unknown.tool_call_id = Some("missing".to_owned());
+    let mut assistant = msg("assistant", "");
+    assistant.tool_calls = vec![call("call_a", "fa", "{}")];
+    let mut first = msg("tool", "first");
+    first.tool_call_id = Some("call_a".to_owned());
+    let mut second = msg("tool", "second");
+    second.tool_call_id = Some("missing".to_owned());
+    let parts = render_parts(
+        &[msg("user", "q"), assistant, first, second, result_unknown],
+        &[],
+        0.9,
+        ModelKind::Qwen4_35BA3B,
+    )
+    .expect("render");
+    let text = text_of(&parts);
+    let first_pos = text.find("<|im_start|>tool\nfirst\n<|im_end|>\n").expect("first");
+    let second_pos = text.find("<|im_start|>tool\nsecond\n<|im_end|>\n").expect("second");
+    let unknown_pos = text.find("<|im_start|>tool\nU\n<|im_end|>\n").expect("unknown");
+    assert!(first_pos < second_pos && second_pos < unknown_pos, "{text}");
 }
 
 #[test]
@@ -216,7 +333,7 @@ fn tool_call_ids_resolve_to_the_latest_preceding_assistant_turn() {
 }
 
 #[test]
-fn an_empty_assistant_turn_emits_nothing() {
+fn an_empty_inkling_assistant_turn_keeps_its_native_boundaries() {
     let parts = render_parts(
         &[msg("user", "hi"), msg("assistant", ""), msg("user", "again")],
         &[],
@@ -225,8 +342,9 @@ fn an_empty_assistant_turn_emits_nothing() {
     )
     .expect("render");
     let text = text_of(&parts);
-    assert!(!text.contains("<|content_model_end_sampling|>"), "{text}");
-    assert_eq!(text.matches("<|message_model|>").count(), 0, "{text}");
+    assert!(text.contains(
+        "<|message_model|><|content_text|><|end_message|><|content_model_end_sampling|>"
+    ), "{text}");
     assert_eq!(text.matches("<|message_user|>").count(), 2, "{text}");
 }
 
@@ -298,20 +416,17 @@ fn cache_encode_matches_a_full_encode_turn_for_turn() {
             let incremental = cache
                 .encode(&toy_enc, &messages, effort, kind)
                 .expect("incremental encode");
-            let full = encode_parts(
-                &toy_enc,
-                &render_parts(&messages, &[], effort, kind).expect("render"),
-            )
-            .expect("full encode");
+            let parts = render_parts(&messages, &[], effort, kind).expect("render");
+            let full = encode_parts(&toy_enc, &parts).expect("full encode");
             assert_eq!(
                 incremental, full,
                 "{kind:?} effort={effort} turn={turn}: ids must match a full encode"
             );
             if turn > 0 {
                 // The cache holds the conversation body, so the previous
-                // request minus its assistant seed is the token prefix. The
-                // Qwen seed closes a thinking block and so is not repeated.
-                let body = previous.len() - seed_len(kind, effort);
+                // request minus its trailing assistant seed is the token
+                // prefix of the next turn.
+                let body = previous.len() - seed_len(&parts);
                 assert!(
                     incremental.starts_with(&previous[..body]),
                     "{kind:?} turn={turn}: the previous body must be a token prefix"
@@ -319,6 +434,47 @@ fn cache_encode_matches_a_full_encode_turn_for_turn() {
             }
             previous = incremental;
             messages.push(msg("assistant", &format!("answer {turn}: hello world")));
+        }
+    }
+}
+
+#[test]
+fn cache_seed_slicing_handles_tools_and_seedless_inkling() {
+    let tools = vec![weather_tool()];
+    for (kind, effort) in [
+        (ModelKind::Inkling2Mini, 0.0f32),
+        (ModelKind::Inkling2Mini, 0.7),
+        (ModelKind::Qwen4_35BA3B, 0.0),
+        (ModelKind::Qwen4_35BA3B, 0.7),
+        (ModelKind::Qwen4_35BA3B, 0.99),
+    ] {
+        let mut cache = ChatPromptCache::default();
+        let mut messages = vec![msg("system", "be terse")];
+        let mut previous: Vec<u32> = Vec::new();
+        for turn in 0..4 {
+            messages.push(msg("user", &format!("question {turn}")));
+            let parts = render_parts(&messages, &tools, effort, kind).expect("render");
+            let seed = seed_len(&parts);
+            if kind == ModelKind::Inkling2Mini && effort == 0.0 {
+                assert_eq!(seed, 0, "Inkling with tools appends no assistant seed");
+            }
+            let incremental = cache
+                .encode_rendered(&toy_enc, &parts, messages.len(), effort, kind)
+                .expect("incremental encode");
+            let full = encode_parts(&toy_enc, &parts).expect("full encode");
+            assert_eq!(
+                incremental, full,
+                "{kind:?} effort={effort} turn={turn}: ids must match a full encode"
+            );
+            if turn > 0 {
+                let body = previous.len() - seed;
+                assert!(
+                    incremental.starts_with(&previous[..body]),
+                    "{kind:?} effort={effort} turn={turn}: previous body must be a prefix"
+                );
+            }
+            previous = incremental;
+            messages.push(msg("assistant", &format!("answer {turn}")));
         }
     }
 }
@@ -399,11 +555,12 @@ fn cache_invalidates_on_rewrite_effort_and_kind_change() {
 #[test]
 fn qwen_stream_parser_splits_thinking_and_tool_fences() {
     let mut parser = QwenStreamParser::new();
-    let mut events = parser.feed("Hello ");
-    events.extend(parser.feed("there<thi"));
+    let mut events = parser.feed("<thi");
     events.extend(parser.feed("nk>step 1</thi"));
     events.extend(parser.feed("nk>answer<tool_"));
-    events.extend(parser.feed(r#"call>{"name":"get_weather","arguments":{"city":"Paris"}}</tool_call>"#));
+    events.extend(parser.feed(
+        "call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>",
+    ));
     events.extend(parser.feed("!"));
     events.extend(parser.finish());
 
@@ -417,7 +574,7 @@ fn qwen_stream_parser_splits_thinking_and_tool_fences() {
             })
             .collect()
     };
-    assert_eq!(text(StreamChannel::Content), "Hello thereanswer!");
+    assert_eq!(text(StreamChannel::Content), "answer!");
     assert_eq!(text(StreamChannel::Reasoning), "step 1");
     let calls: Vec<&ToolCall> = events
         .iter()
@@ -467,57 +624,6 @@ fn inkling_text_parser_classifies_channels_and_parses_tool_calls() {
     );
 }
 
-#[test]
-fn inkling_id_parser_classifies_tokens() {
-    let ids = InklingSpecialIds {
-        eos_id: 0,
-        eot_id: Some(1),
-        msg_model_id: Some(3),
-        content_text_id: Some(4),
-        content_thinking_id: Some(5),
-        content_invoke_tool_json_id: Some(6),
-        end_message_id: Some(7),
-    };
-    let mut parser = InklingStreamParser::from_ids(ids);
-    assert_eq!(parser.feed(3), TokenAction::Skip);
-    assert_eq!(parser.feed(900), TokenAction::Emit(StreamChannel::Header));
-    assert_eq!(parser.feed(5), TokenAction::Skip);
-    assert_eq!(parser.feed(901), TokenAction::Emit(StreamChannel::Reasoning));
-    assert_eq!(parser.feed(7), TokenAction::EndMessage(StreamChannel::Reasoning));
-    assert_eq!(parser.feed(6), TokenAction::Skip);
-    assert_eq!(parser.feed(902), TokenAction::Emit(StreamChannel::ToolJson));
-    assert_eq!(parser.feed(4), TokenAction::Skip);
-    assert_eq!(parser.feed(903), TokenAction::Emit(StreamChannel::Content));
-    assert_eq!(parser.feed(1), TokenAction::Stop);
-    assert_eq!(parser.feed(0), TokenAction::Stop);
-}
-
-#[test]
-fn parse_tool_invocation_handles_wrapped_and_bare_payloads() {
-    let wrapped = parse_tool_invocation(
-        StreamChannel::ToolJson,
-        "fallback",
-        r#"{"name":"get_time","args":{"tz":"UTC"}}"#,
-    )
-    .expect("wrapped payload");
-    assert_eq!(wrapped.name, "get_time");
-    assert_eq!(wrapped.arguments, r#"{"tz":"UTC"}"#);
-
-    let bare = parse_tool_invocation(
-        StreamChannel::ToolJson,
-        "get_weather",
-        r#"{"city":"Paris"}"#,
-    )
-    .expect("bare payload keeps the header name");
-    assert_eq!(bare.name, "get_weather");
-    assert_eq!(bare.arguments, r#"{"city":"Paris"}"#);
-
-    assert!(parse_tool_invocation(StreamChannel::ToolJson, "x", "{oops").is_none());
-    assert!(parse_tool_invocation(StreamChannel::ToolJson, "", "{}").is_none());
-    let as_text = parse_tool_invocation(StreamChannel::Content, "get_time", "now please")
-        .expect("text payload");
-    assert_eq!(as_text.arguments, r#"{"input":"now please"}"#);
-}
 
 #[test]
 fn bench_chat_template_render_cache() {
@@ -609,4 +715,235 @@ fn bench_chat_template_render_cache() {
         cached_time <= full_time * 10,
         "the cached path regressed ({cached_time:?} vs {full_time:?})"
     );
+}
+
+mod qwen_responses {
+    use serde_json::Value;
+    use super::super::qwen_stream::{QwenControl, QwenStreamParser};
+    use super::super::{StreamChannel, StreamEvent, ToolCall};
+    use serde_json::json;
+
+    fn channel_text(events: &[StreamEvent], channel: StreamChannel) -> String {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Text(actual, text) if *actual == channel => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tool_calls(events: &[StreamEvent]) -> Vec<&ToolCall> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn typed_path_parses_fenced_tool_calls_with_json_and_raw_values() {
+        let mut parser = QwenStreamParser::with_reasoning(true);
+        let mut events = parser.push_data("Let me check.");
+        events.extend(parser.push_control(QwenControl::ThinkClose));
+        events.extend(parser.push_data("\n\n"));
+        events.extend(parser.push_control(QwenControl::ToolOpen));
+        events.extend(parser.push_data(concat!(
+            "\n<function=get_weather>\n",
+            "<parameter=city>\nParis\n</parameter>\n",
+            "<parameter=days>\n3\n</parameter>\n",
+            "<parameter=options>\n{\"unit\":\"c\"}\n</parameter>\n",
+            "<parameter=note>\nline one\nline two\n</parameter>\n",
+            "<parameter=empty>\n\n</parameter>\n",
+            "</function>\n",
+        )));
+        events.extend(parser.push_control(QwenControl::ToolClose));
+        events.extend(parser.finish());
+
+        assert_eq!(
+            channel_text(&events, StreamChannel::Reasoning),
+            "Let me check."
+        );
+        assert_eq!(channel_text(&events, StreamChannel::Content), "\n\n");
+        let calls = tool_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0].name, "get_weather");
+        let arguments: Value =
+            serde_json::from_str(&calls[0].arguments).expect("arguments must be JSON");
+        assert_eq!(
+            arguments,
+            json!({
+                "city": "Paris",
+                "days": 3,
+                "options": {"unit": "c"},
+                "note": "line one\nline two",
+                "empty": "",
+            })
+        );
+        assert!(events.contains(&StreamEvent::Done));
+    }
+
+    #[test]
+    fn typed_data_never_recognizes_control_looking_bytes() {
+        let mut parser = QwenStreamParser::with_reasoning(true);
+        let literal = concat!(
+            "<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter>\n",
+            "</function>\n</tool_call></think><think>",
+        );
+        let events = parser.push_data(literal);
+        assert_eq!(
+            events,
+            vec![StreamEvent::Text(
+                StreamChannel::Reasoning,
+                literal.to_owned()
+            )]
+        );
+        assert_eq!(tool_calls(&events), [] as [&ToolCall; 0]);
+
+        let mut content = QwenStreamParser::with_reasoning(false);
+        let plain = "<function=read>\n<parameter=path>\na\n</parameter>\n</function>";
+        let events = content.push_data(plain);
+        assert_eq!(
+            events,
+            vec![StreamEvent::Text(
+                StreamChannel::Content,
+                plain.to_owned()
+            )]
+        );
+        assert_eq!(tool_calls(&events), [] as [&ToolCall; 0]);
+    }
+
+    #[test]
+    fn textual_feed_handles_partial_markers_and_utf8_chunks() {
+        let mut parser = QwenStreamParser::new();
+        let mut events = parser.feed("<thi");
+        events.extend(parser.feed("nk>réfléchir 😀</thi"));
+        events.extend(parser.feed("nk>café 😀<tool_"));
+        events.extend(parser.feed(concat!(
+            "call>\n<function=echo>\n",
+            "<parameter=text>\nhola 😀\n</parameter>\n",
+            "</function>\n</tool_",
+        )));
+        events.extend(parser.feed("call>"));
+        events.extend(parser.finish());
+
+        assert_eq!(
+            channel_text(&events, StreamChannel::Reasoning),
+            "réfléchir 😀"
+        );
+        assert_eq!(channel_text(&events, StreamChannel::Content), "café 😀");
+        let calls = tool_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0].name, "echo");
+        let arguments: Value =
+            serde_json::from_str(&calls[0].arguments).expect("arguments must be JSON");
+        assert_eq!(arguments, json!({"text": "hola 😀"}));
+        assert!(events.contains(&StreamEvent::Done));
+    }
+
+    #[test]
+    fn textual_feed_matches_crlf_fences_and_multiline_values() {
+        let mut parser = QwenStreamParser::new();
+        let mut events = parser.feed(concat!(
+            "<think>\nplan\n</think>\n",
+            "<tool_call>\r\n<function=multi>\r\n",
+            "<parameter=body>\r\nline 1\r\nline 2\r\n</parameter>\r\n",
+            "<parameter=count>\r\n2\r\n</parameter>\r\n",
+            "</function>\r\n</tool_call>",
+        ));
+        events.extend(parser.finish());
+
+        assert_eq!(channel_text(&events, StreamChannel::Reasoning), "\nplan\n");
+        assert_eq!(channel_text(&events, StreamChannel::Content), "\n");
+        let calls = tool_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(calls[0].name, "multi");
+        let arguments: Value =
+            serde_json::from_str(&calls[0].arguments).expect("arguments must be JSON");
+        assert_eq!(
+            arguments,
+            json!({"body": "line 1\r\nline 2", "count": 2})
+        );
+    }
+
+    #[test]
+    fn qwen_tool_block_rejects_json_only_payloads_and_bad_markup() {
+        let mut parser = QwenStreamParser::with_reasoning(false);
+        let json_payload = r#"{"name":"get_weather","arguments":{"city":"Paris"}}"#;
+        let mut events = parser.push_control(QwenControl::ToolOpen);
+        events.extend(parser.push_data(&format!("\n{json_payload}\n")));
+        events.extend(parser.push_control(QwenControl::ToolClose));
+        events.extend(parser.finish());
+
+        assert!(tool_calls(&events).is_empty(), "{events:?}");
+        assert_eq!(
+            channel_text(&events, StreamChannel::Content),
+            format!("<tool_call>\n{json_payload}\n</tool_call>")
+        );
+
+        let mut invalid = QwenStreamParser::with_reasoning(false);
+        let raw = "\n<function=read>\n<parameter=path>\n";
+        let mut events = invalid.push_control(QwenControl::ToolOpen);
+        events.extend(invalid.push_data(raw));
+        events.extend(invalid.push_control(QwenControl::ToolClose));
+        events.extend(invalid.finish());
+
+        assert!(tool_calls(&events).is_empty(), "{events:?}");
+        assert_eq!(
+            channel_text(&events, StreamChannel::Content),
+            format!("<tool_call>{raw}</tool_call>")
+        );
+    }
+
+    #[test]
+    fn incomplete_tool_blocks_and_stray_controls_stay_visible() {
+        let mut incomplete = QwenStreamParser::with_reasoning(false);
+        let mut events = incomplete.push_control(QwenControl::ToolOpen);
+        events.extend(incomplete.push_data("\n<function=read>"));
+        events.extend(incomplete.finish());
+        assert!(tool_calls(&events).is_empty(), "{events:?}");
+        assert_eq!(
+            channel_text(&events, StreamChannel::Content),
+            "<tool_call>\n<function=read>"
+        );
+        assert!(events.contains(&StreamEvent::Done));
+
+        let mut stray = QwenStreamParser::with_reasoning(false);
+        let mut events = stray.push_data("hi");
+        events.extend(stray.push_control(QwenControl::ThinkClose));
+        events.extend(stray.push_data("!"));
+        events.extend(stray.push_control(QwenControl::ToolOpen));
+        events.extend(stray.push_data("plain "));
+        events.extend(stray.push_control(QwenControl::ThinkOpen));
+        events.extend(stray.push_control(QwenControl::ToolClose));
+        events.extend(stray.finish());
+        assert!(tool_calls(&events).is_empty(), "{events:?}");
+        let content = channel_text(&events, StreamChannel::Content);
+        assert!(content.starts_with("hi</think>!<tool_call>plain "), "{content}");
+        assert!(content.contains("<think>"), "{content}");
+        assert!(content.ends_with("</tool_call>"), "{content}");
+    }
+
+    #[test]
+    fn plain_function_markup_and_stray_close_tags_remain_text_in_feed() {
+        let mut plain = QwenStreamParser::new();
+        let mut events = plain.feed("<function=read>\n<parameter=path>\n");
+        events.extend(plain.feed("a\n</parameter>\n</function>"));
+        events.extend(plain.finish());
+        assert!(tool_calls(&events).is_empty(), "{events:?}");
+        assert_eq!(
+            channel_text(&events, StreamChannel::Content),
+            "<function=read>\n<parameter=path>\na\n</parameter>\n</function>"
+        );
+
+        let mut stray = QwenStreamParser::new();
+        let mut events = stray.feed("text</think>");
+        events.extend(stray.finish());
+        assert_eq!(
+            channel_text(&events, StreamChannel::Content),
+            "text</think>"
+        );
+    }
 }

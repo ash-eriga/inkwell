@@ -20,6 +20,21 @@ fn completion_budget(ctx: usize, prompt: usize, requested: usize) -> usize {
 }
 #[cfg(any(feature = "cuda", test))]
 mod boundary;
+#[cfg(any(feature = "cuda", test))]
+mod framing;
+
+#[cfg(any(feature = "cuda", all(feature = "server", test)))]
+pub(crate) fn chat_event_chunk(event: crate::chat_template::StreamEvent) -> Option<GenChunk> {
+    use crate::chat_template::{StreamChannel, StreamEvent};
+    match event {
+        StreamEvent::Text(StreamChannel::Content | StreamChannel::ToolJson, text) => {
+            Some(GenChunk::Content(text))
+        }
+        StreamEvent::Text(StreamChannel::Reasoning, text) => Some(GenChunk::Reasoning(text)),
+        StreamEvent::Text(StreamChannel::Header, _) | StreamEvent::Done => None,
+        StreamEvent::ToolCall(call) => Some(GenChunk::ToolCall(call)),
+    }
+}
 
 use std::sync::atomic::AtomicBool;
 use inkwell_core::ModelKind;

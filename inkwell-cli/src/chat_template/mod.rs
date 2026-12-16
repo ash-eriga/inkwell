@@ -7,6 +7,7 @@
 //! injecting a control token and closing a turn early.
 
 mod render;
+mod qwen_render;
 mod tools;
 mod cache;
 mod stream;
@@ -18,9 +19,13 @@ pub use render::{render_parts, inkling_role_token};
 #[allow(unused_imports)]
 pub use cache::{TextEncoder, encode_parts, ChatPromptCache};
 #[allow(unused_imports)]
-pub use stream::{StreamChannel, TokenAction, InklingSpecialIds, InklingStreamParser, StreamEvent, InklingTextParser};
+pub use stream::{StreamChannel, StreamEvent, InklingTextParser};
 #[allow(unused_imports)]
-pub use qwen_stream::{QwenStreamParser, ChatStreamParser, parse_tool_invocation};
+pub use qwen_stream::{QwenStreamParser, ChatStreamParser};
+#[cfg(any(feature = "cuda", test))]
+pub(crate) use qwen_stream::QwenControl;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) use stream::{InklingControl, INKLING_CONTROLS};
 use serde_json::Value;
 use crate::backend::EngineError;
 

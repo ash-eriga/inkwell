@@ -4,9 +4,15 @@ use super::ToolCall;
 use super::render::{THINK_OPEN, THINK_CLOSE};
 use super::stream::{StreamChannel, StreamEvent, InklingTextParser};
 
-/// Every marker the Qwen parser splits on.
+const TOOL_OPEN_TAG: &str = "<tool_call>";
+const TOOL_CLOSE_TAG: &str = "</tool_call>";
+
+/// Every marker the Qwen text parser splits on.
 #[allow(dead_code)] // the P1 GPU path and the tests are its consumers
-pub(super) const QWEN_MARKERS: &[&str] = &["<tool_call>", "</tool_call>", THINK_OPEN, THINK_CLOSE];
+pub(super) const QWEN_MARKERS: &[&str] = &[TOOL_OPEN_TAG, TOOL_CLOSE_TAG, THINK_OPEN, THINK_CLOSE];
+
+const REASONING_MARKERS: &[&str] = &[THINK_CLOSE];
+const TOOL_MARKERS: &[&str] = &[TOOL_CLOSE_TAG];
 
 /// Position and text of the earliest marker in `buf`.
 #[allow(dead_code)] // the P1 GPU path and the tests are its consumers
@@ -23,8 +29,8 @@ pub(super) fn first_marker<'a>(buf: &str, markers: &[&'a str]) -> Option<(usize,
 pub(super) fn partial_marker_len(buf: &str, markers: &[&str]) -> usize {
     let mut keep = 0usize;
     for marker in markers {
-        let max = marker.len().min(buf.len());
-        for len in 1..max {
+        let max = (marker.len() - 1).min(buf.len());
+        for len in 1..=max {
             if buf.ends_with(marker.get(..len).unwrap_or_default()) {
                 keep = keep.max(len);
             }
@@ -33,13 +39,58 @@ pub(super) fn partial_marker_len(buf: &str, markers: &[&str]) -> usize {
     keep
 }
 
+/// One explicit Qwen4 protocol control token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QwenControl {
+    /// Opening `<think>` tag.
+    ThinkOpen,
+    /// Closing `</think>` tag.
+    ThinkClose,
+    /// Opening `<tool_call>` tag.
+    ToolOpen,
+    /// Closing `</tool_call>` tag.
+    ToolClose,
+}
+
+impl QwenControl {
+    /// Textual spelling of the control marker.
+    fn marker(self) -> &'static str {
+        match self {
+            Self::ThinkOpen => THINK_OPEN,
+            Self::ThinkClose => THINK_CLOSE,
+            Self::ToolOpen => TOOL_OPEN_TAG,
+            Self::ToolClose => TOOL_CLOSE_TAG,
+        }
+    }
+}
+
+/// Where the parser currently is in the Qwen4 assistant response grammar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Start of a textual response, before any data or leading think block.
+    Start,
+    /// Inside an open `<think>` block.
+    Reasoning,
+    /// Visible content; outside both think and tool blocks.
+    Content,
+    /// Inside a `<tool_call>` block, buffering the function markup.
+    Tool,
+}
+
 /// Byte-level parser for Qwen4's `ChatML` thinking and tool fences.
+///
+/// The typed path (`with_reasoning`, `push_data`, `push_control`) takes decoded
+/// token text plus explicit control-token events, so control-looking ordinary
+/// bytes are always data. `feed` is the textual fixture path: it scans decoded
+/// text for control markers while tolerating markers split across chunks.
 #[allow(dead_code)] // the P1 GPU path and the tests are its consumers
 #[derive(Debug)]
 pub struct QwenStreamParser {
     pub(super) buf: String,
     pub(super) channel: StreamChannel,
     pub(super) tool: String,
+    phase: Phase,
+    tool_invalid: bool,
 }
 
 impl Default for QwenStreamParser {
@@ -50,76 +101,286 @@ impl Default for QwenStreamParser {
 
 #[allow(dead_code)] // the P1 GPU path and the tests are its consumers
 impl QwenStreamParser {
-    /// New parser positioned in the content channel.
+    /// New textual parser positioned before any leading think block.
     #[must_use]
     pub fn new() -> Self {
         Self {
             buf: String::new(),
             channel: StreamChannel::Content,
             tool: String::new(),
+            phase: Phase::Start,
+            tool_invalid: false,
         }
     }
 
-    /// Feed decoded output; returns every event that became complete.
+    /// New parser for the typed token path, positioned after the prompt prefill.
+    ///
+    /// `reasoning` is true when the prompt ended with an open `<think>` control
+    /// token, so the first data belongs to reasoning until a `ThinkClose`
+    /// control arrives.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "the public constructor takes the prefilled reasoning state directly"
+    )]
+    #[must_use]
+    pub fn with_reasoning(reasoning: bool) -> Self {
+        let phase = if reasoning {
+            Phase::Reasoning
+        } else {
+            Phase::Content
+        };
+        let mut parser = Self::new();
+        parser.set_phase(phase);
+        parser
+    }
+
+    fn set_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.channel = match phase {
+            Phase::Start | Phase::Content => StreamChannel::Content,
+            Phase::Reasoning => StreamChannel::Reasoning,
+            Phase::Tool => StreamChannel::ToolJson,
+        };
+    }
+
+    fn active_markers(&self) -> &'static [&'static str] {
+        match self.phase {
+            Phase::Reasoning => REASONING_MARKERS,
+            Phase::Tool => TOOL_MARKERS,
+            Phase::Start | Phase::Content => QWEN_MARKERS,
+        }
+    }
+
+    /// Feed ordinary decoded text on the typed path.
+    ///
+    /// Control-looking bytes such as `<tool_call>` or `<function=...>` are data
+    /// here; only [`Self::push_control`] changes parsing state.
+    pub fn push_data(&mut self, text: &str) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        self.data_into(text, &mut events);
+        events
+    }
+
+    /// Apply one explicit protocol control token on the typed path.
+    ///
+    /// Invalid, incomplete, or stray controls are retained as visible text
+    /// instead of being dropped or turned into a tool call.
+    pub fn push_control(&mut self, control: QwenControl) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        self.control_into(control, &mut events);
+        events
+    }
+
+    /// Feed decoded textual output and split on textual control markers.
+    ///
+    /// Markers split across chunks are buffered; ordinary UTF-8 text is
+    /// emitted as soon as it is complete.
     pub fn feed(&mut self, text: &str) -> Vec<StreamEvent> {
         self.buf.push_str(text);
         let mut events = Vec::new();
+        self.scan_buf(&mut events);
+        events
+    }
+
+    fn scan_buf(&mut self, events: &mut Vec<StreamEvent>) {
         loop {
-            let Some((pos, marker)) = first_marker(&self.buf, QWEN_MARKERS) else {
-                let keep = partial_marker_len(&self.buf, QWEN_MARKERS);
+            let markers = self.active_markers();
+            let Some((pos, marker)) = first_marker(&self.buf, markers) else {
+                let keep = partial_marker_len(&self.buf, markers);
                 let take = self.buf.len() - keep;
                 if take > 0 {
                     let chunk: String = self.buf.drain(..take).collect();
-                    self.emit(chunk, &mut events);
+                    self.data_into(&chunk, events);
                 }
-                return events;
+                return;
             };
             if pos > 0 {
                 let chunk: String = self.buf.drain(..pos).collect();
-                self.emit(chunk, &mut events);
+                self.data_into(&chunk, events);
             }
             self.buf.drain(..marker.len());
-            match marker {
-                "<tool_call>" => {
-                    self.tool.clear();
-                    self.channel = StreamChannel::ToolJson;
-                }
-                "</tool_call>" => {
-                    let raw = std::mem::take(&mut self.tool);
-                    self.channel = StreamChannel::Content;
-                    match parse_tool_invocation(StreamChannel::ToolJson, "", &raw) {
-                        Some(call) => events.push(StreamEvent::ToolCall(call)),
-                        None => {
-                            events.push(StreamEvent::Text(StreamChannel::ToolJson, raw));
-                        }
+            let control = if marker == THINK_OPEN {
+                QwenControl::ThinkOpen
+            } else if marker == THINK_CLOSE {
+                QwenControl::ThinkClose
+            } else if marker == TOOL_OPEN_TAG {
+                QwenControl::ToolOpen
+            } else {
+                QwenControl::ToolClose
+            };
+            self.control_into(control, events);
+        }
+    }
+
+    fn data_into(&mut self, text: &str, events: &mut Vec<StreamEvent>) {
+        if text.is_empty() {
+            return;
+        }
+        match self.phase {
+            Phase::Tool => self.tool.push_str(text),
+            Phase::Reasoning => {
+                events.push(StreamEvent::Text(StreamChannel::Reasoning, text.to_owned()));
+            }
+            Phase::Content => {
+                events.push(StreamEvent::Text(StreamChannel::Content, text.to_owned()));
+            }
+            Phase::Start => {
+                self.set_phase(Phase::Content);
+                events.push(StreamEvent::Text(StreamChannel::Content, text.to_owned()));
+            }
+        }
+    }
+
+    fn control_into(&mut self, control: QwenControl, events: &mut Vec<StreamEvent>) {
+        match (self.phase, control) {
+            (Phase::Tool, QwenControl::ToolClose) => {
+                let raw = std::mem::take(&mut self.tool);
+                let invalid = std::mem::take(&mut self.tool_invalid);
+                self.set_phase(Phase::Content);
+                if !invalid {
+                    if let Some(call) = parse_qwen_tool_call(&raw) {
+                        events.push(StreamEvent::ToolCall(call));
+                        return;
                     }
                 }
-                THINK_OPEN => self.channel = StreamChannel::Reasoning,
-                _ => self.channel = StreamChannel::Content,
+                let mut visible =
+                    String::with_capacity(TOOL_OPEN_TAG.len() + raw.len() + TOOL_CLOSE_TAG.len());
+                visible.push_str(TOOL_OPEN_TAG);
+                visible.push_str(&raw);
+                visible.push_str(TOOL_CLOSE_TAG);
+                events.push(StreamEvent::Text(StreamChannel::Content, visible));
+            }
+            (Phase::Tool, other) => {
+                self.tool_invalid = true;
+                self.tool.push_str(other.marker());
+            }
+            (Phase::Start, QwenControl::ThinkOpen) => {
+                self.set_phase(Phase::Reasoning);
+            }
+            (Phase::Start | Phase::Reasoning, QwenControl::ThinkClose) => {
+                self.set_phase(Phase::Content);
+            }
+            (Phase::Start | Phase::Content, QwenControl::ToolOpen) => {
+                self.tool.clear();
+                self.tool_invalid = false;
+                self.set_phase(Phase::Tool);
+            }
+            (phase, stray) => {
+                if phase == Phase::Start {
+                    self.set_phase(Phase::Content);
+                }
+                let channel = if phase == Phase::Reasoning {
+                    StreamChannel::Reasoning
+                } else {
+                    StreamChannel::Content
+                };
+                events.push(StreamEvent::Text(channel, stray.marker().to_owned()));
             }
         }
     }
 
     /// Flush whatever is buffered and close the turn.
+    ///
+    /// An unfinished tool block or a partial trailing marker is preserved as
+    /// visible content.
     #[must_use]
     pub fn finish(mut self) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         let rest = std::mem::take(&mut self.buf);
-        self.emit(rest, &mut events);
+        self.data_into(&rest, &mut events);
+        if self.phase == Phase::Tool {
+            let raw = std::mem::take(&mut self.tool);
+            let mut visible = String::with_capacity(TOOL_OPEN_TAG.len() + raw.len());
+            visible.push_str(TOOL_OPEN_TAG);
+            visible.push_str(&raw);
+            events.push(StreamEvent::Text(StreamChannel::Content, visible));
+        }
         events.push(StreamEvent::Done);
         events
     }
+}
 
-    /// Route one text run to the active channel.
-    pub(super) fn emit(&mut self, text: String, events: &mut Vec<StreamEvent>) {
-        if text.is_empty() {
-            return;
+/// Split text at the first `>` that is followed by an LF or CRLF line break.
+fn split_line_after_gt(text: &str) -> Option<(&str, &str)> {
+    let mut offset = 0usize;
+    while let Some(rel) = text.get(offset..)?.find('>') {
+        let gt = offset + rel;
+        let after = &text[gt + 1..];
+        if let Some(rest) = after.strip_prefix("\r\n") {
+            return Some((&text[..gt], rest));
         }
-        match self.channel {
-            StreamChannel::ToolJson => self.tool.push_str(&text),
-            other => events.push(StreamEvent::Text(other, text)),
+        if let Some(rest) = after.strip_prefix('\n') {
+            return Some((&text[..gt], rest));
         }
+        offset = gt + 1;
     }
+    None
+}
+
+/// Find the next `<parameter=` that begins the body or follows a newline.
+fn find_parameter_start(body: &str, from: usize) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut search = from;
+    while let Some(rel) = body.get(search..)?.find("<parameter=") {
+        let pos = search + rel;
+        if pos == 0 || bytes.get(pos - 1) == Some(&b'\n') {
+            return Some(pos);
+        }
+        search = pos + 1;
+    }
+    None
+}
+
+/// Parse `<parameter=key>\nvalue\n</parameter>` pairs out of a function body.
+fn parse_qwen_parameters(body: &str) -> Map<String, Value> {
+    let mut args = Map::new();
+    let mut search = 0usize;
+    while let Some(start) = find_parameter_start(body, search) {
+        let key_start = start + "<parameter=".len();
+        let key_and_after = body.get(key_start..).and_then(split_line_after_gt);
+        if let Some((key, after_key)) = key_and_after {
+            let value_start = body.len() - after_key.len();
+            if let Some((value, after_close)) = find_parameter_value(body, value_start) {
+                let parsed = serde_json::from_str::<Value>(value)
+                    .unwrap_or_else(|_| Value::String(value.to_owned()));
+                args.insert(key.to_owned(), parsed);
+                search = after_close;
+                continue;
+            }
+        }
+        search = start + 1;
+    }
+    args
+}
+
+/// Find the next `\n</parameter>` close for a parameter value.
+fn find_parameter_value(body: &str, value_start: usize) -> Option<(&str, usize)> {
+    let rel = body.get(value_start..)?.find("\n</parameter>")?;
+    let newline = value_start + rel;
+    let mut end = newline;
+    if end > value_start && body.as_bytes().get(end - 1) == Some(&b'\r') {
+        end -= 1;
+    }
+    let after = newline + 1 + "</parameter>".len();
+    Some((&body[value_start..end], after))
+}
+
+/// Parse the markup between real `<tool_call>` and `</tool_call>` controls.
+fn parse_qwen_tool_call(raw: &str) -> Option<ToolCall> {
+    let rest = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n'))?;
+    let rest = rest.strip_prefix("<function=")?;
+    let (name, after_header) = split_line_after_gt(rest)?;
+    if name.is_empty() || name.contains(['\n', '\r', '>']) {
+        return None;
+    }
+    let body = after_header.strip_suffix("</function>\r\n")
+        .or_else(|| after_header.strip_suffix("</function>\n"))?;
+    let args = parse_qwen_parameters(body);
+    Some(ToolCall {
+        id: String::new(),
+        name: name.to_owned(),
+        arguments: Value::Object(args).to_string(),
+    })
 }
 
 /// Family-agnostic text parser: the seam a backend that only sees decoded text
@@ -160,68 +421,4 @@ impl ChatStreamParser {
             Self::Qwen(parser) => parser.finish(),
         }
     }
-}
-
-/// Parse one completed tool-invocation payload into a [`ToolCall`].
-///
-/// Returns `None` when the payload is not a usable invocation: for
-/// [`StreamChannel::ToolJson`] that means it is not a JSON object with a name or
-/// a header name to fall back on. Any other channel treats the payload as text
-/// and wraps it under `input`.
-#[allow(dead_code)] // the P1 GPU path and the tests are its consumers
-#[must_use]
-pub fn parse_tool_invocation(
-    channel: StreamChannel,
-    header_name: &str,
-    raw_payload: &str,
-) -> Option<ToolCall> {
-    let header_name = header_name.trim();
-    let trimmed = raw_payload.trim();
-    if channel == StreamChannel::ToolJson {
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
-            return None;
-        };
-        let wrapped = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        let name = obj
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(header_name);
-        if name.is_empty() {
-            return None;
-        }
-        let arguments = match obj.get("args").or_else(|| obj.get("arguments")) {
-            Some(Value::String(s)) => s.clone(),
-            Some(value) => value.to_string(),
-            None if !wrapped && !header_name.is_empty() => trimmed.to_owned(),
-            None => "{}".to_owned(),
-        };
-        return Some(ToolCall {
-            id: String::new(),
-            name: name.to_owned(),
-            arguments,
-        });
-    }
-    if header_name.is_empty() {
-        return None;
-    }
-    let arguments = if serde_json::from_str::<Value>(trimmed).is_ok_and(|v| v.is_object()) {
-        trimmed.to_owned()
-    } else {
-        Value::Object(Map::from_iter([(
-            "input".to_owned(),
-            Value::String(raw_payload.to_owned()),
-        )]))
-        .to_string()
-    };
-    Some(ToolCall {
-        id: String::new(),
-        name: header_name.to_owned(),
-        arguments,
-    })
 }

@@ -13,6 +13,7 @@ use super::types::{BackendProvenance, EngineError, GenParams, GenChunk, GenStats
 pub struct MockBackend {
     pub(super) reply: Vec<GenChunk>,
     pub(super) ctx: usize,
+    kind: ModelKind,
 }
 
 impl Default for MockBackend {
@@ -29,6 +30,7 @@ impl MockBackend {
         Self {
             reply: Vec::new(),
             ctx: 4096,
+            kind: ModelKind::Inkling2Mini,
         }
     }
 
@@ -36,7 +38,13 @@ impl MockBackend {
     /// the server tests drive a tool-call or reasoning stream.
     #[must_use]
     pub fn with_reply(reply: Vec<GenChunk>) -> Self {
-        Self { reply, ctx: 4096 }
+        Self { reply, ..Self::new() }
+    }
+
+    #[cfg(all(test, feature = "server"))]
+    pub fn with_model_kind(mut self, kind: ModelKind) -> Self {
+        self.kind = kind;
+        self
     }
 }
 
@@ -50,7 +58,7 @@ impl Backend for MockBackend {
     }
 
     fn model_kind(&self) -> ModelKind {
-        ModelKind::Inkling2Mini
+        self.kind
     }
 
     fn provenance(&self) -> BackendProvenance {

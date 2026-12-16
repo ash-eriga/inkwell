@@ -5,8 +5,9 @@ use std::sync::mpsc::{self};
 use std::sync::Arc;
 use std::time::Duration;
 use serde_json::{json, Value};
-use crate::backend::{Backend, GenChunk};
-use crate::chat_template::ToolCall;
+use inkwell_core::ModelKind;
+use crate::backend::{chat_event_chunk, Backend, GenChunk};
+use crate::chat_template::{ChatStreamParser, ToolCall};
 use super::{MAX_PENDING_JOBS, MAX_TOKENIZE_BYTES, try_admit_connection, serve_with};
 use super::admission::{ServerInfo, PromptInput, JobEvent, InferJob, submit_job};
 use super::http::{read_request, reason_phrase, error_type};
@@ -100,10 +101,14 @@ impl Drop for TestServer {
 }
 
 fn start_server(reply: Vec<GenChunk>) -> TestServer {
+    start_family_server(ModelKind::Inkling2Mini, reply)
+}
+
+fn start_family_server(kind: ModelKind, reply: Vec<GenChunk>) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     listener.set_nonblocking(true).expect("nonblocking listener");
-    let backend = crate::backend::MockBackend::with_reply(reply);
+    let backend = crate::backend::MockBackend::with_reply(reply).with_model_kind(kind);
     let info = ServerInfo {
         model_id: "inkling-2-mini-mock".to_owned(),
         max_ctx: 4096,
@@ -165,6 +170,254 @@ fn chat_body(extra: &str) -> String {
     format!(
         r#"{{"model":"inkling-2-mini-mock","messages":[{{"role":"user","content":"hi"}}]{extra}}}"#
     )
+}
+
+const QWEN_TOOL_CALL_FRAGMENTS: &[&str] = &[
+    "<tool_",
+    "call>\n<function=",
+    "read>\n<parameter=",
+    "path>\nnote.",
+    "txt\n</parameter>\n",
+    "<parameter=offset>",
+    "\n1\n</parameter>\n",
+    "</function>\n</tool",
+    "_call>",
+];
+
+const INKLING_TOOL_CALL_FRAGMENTS: &[&str] = &[
+    "<|mess",
+    "age_model|>read",
+    "<|content_invoke_",
+    "tool_json|>{\"name\":\"read\",\"args\":{\"path\":\"note.",
+    "txt\",\"offset\":1}}",
+    "<|end_",
+    "message|><|content_model_",
+    "end_sampling|>",
+];
+
+const QWEN_VISIBLE_TEXT_FRAGMENTS: &[&str] = &["Hel", "lo from Qw", "en."];
+
+const INKLING_VISIBLE_TEXT_FRAGMENTS: &[&str] = &[
+    "<|message_",
+    "model|><|content_",
+    "text|>Hello from ",
+    "Inkling.<|end_",
+    "message|><|content_model_",
+    "end_sampling|>",
+];
+
+/// Run fragmented model output through the real parser, then the same
+/// `StreamEvent -> GenChunk` mapping the GPU backend uses.
+fn parsed_chunks(kind: ModelKind, fragments: &[&str]) -> Vec<GenChunk> {
+    let mut parser = ChatStreamParser::new(kind);
+    let mut events = Vec::new();
+    for fragment in fragments {
+        events.extend(parser.push_text(fragment));
+    }
+    events.extend(parser.finish());
+    events.into_iter().filter_map(chat_event_chunk).collect()
+}
+
+fn sse_chunks(response: &str) -> Vec<Value> {
+    let data: Vec<&str> = response
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect();
+    let (last, events) = data.split_last().expect("SSE response has events");
+    assert_eq!(*last, "[DONE]", "{response}");
+    events.iter().map(|data| json_body(data)).collect()
+}
+
+fn streamed_content(chunks: &[Value]) -> String {
+    chunks
+        .iter()
+        .filter_map(|chunk| chunk["choices"][0]["delta"]["content"].as_str())
+        .collect()
+}
+
+fn finish_reason(chunks: &[Value]) -> Option<&str> {
+    chunks
+        .iter()
+        .find_map(|chunk| chunk["choices"][0]["finish_reason"].as_str())
+}
+
+fn assert_note_arguments(arguments: &str) {
+    let parsed: Value = serde_json::from_str(arguments).expect("arguments are JSON");
+    let object = parsed.as_object().expect("arguments are an object");
+    assert_eq!(object.len(), 2, "{arguments}");
+    assert_eq!(
+        object.get("path").and_then(Value::as_str),
+        Some("note.txt"),
+        "{arguments}"
+    );
+    assert_eq!(object.get("offset").and_then(Value::as_u64), Some(1), "{arguments}");
+}
+
+fn assert_call_shape(call: &Value) {
+    assert_eq!(call["type"], "function", "{call}");
+    assert_eq!(call["function"]["name"], "read", "{call}");
+    let call_id = call["id"].as_str().expect("tool call id");
+    assert!(call_id.starts_with("call_chatcmpl-"), "{call_id}");
+    assert!(call_id.ends_with("_0"), "{call_id}");
+    let arguments = call["function"]["arguments"]
+        .as_str()
+        .expect("arguments string");
+    assert_note_arguments(arguments);
+}
+
+fn replay_chat_body(call_id: &str, name: &str, arguments: &str) -> String {
+    json!({
+        "model": "inkling-2-mini-mock",
+        "messages": [
+            {"role": "user", "content": "read note.txt"},
+            {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments}
+                }]
+            },
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": name,
+                "content": "note body"
+            }
+        ],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "read",
+                "description": "Read a file",
+                "parameters": {"type": "object"}
+            }
+        }]
+    })
+    .to_string()
+}
+
+fn assert_tool_call_round_trip(kind: ModelKind, fragments: &[&str]) {
+    let chunks = parsed_chunks(kind, fragments);
+    assert!(
+        chunks.iter().any(|chunk| matches!(chunk, GenChunk::ToolCall(_))),
+        "parser produced no tool call: {chunks:?}"
+    );
+    let server = start_family_server(kind, chunks);
+
+    let (status, _, response) = exchange(
+        server.addr,
+        "POST",
+        "/v1/chat/completions",
+        &chat_body(r#","stream":true"#),
+    );
+    assert_eq!(status, 200, "{response}");
+    let events = sse_chunks(&response);
+    assert_eq!(streamed_content(&events), "", "{response}");
+    assert_eq!(finish_reason(&events), Some("tool_calls"), "{response}");
+    let delta_call = events
+        .iter()
+        .find_map(|event| event["choices"][0]["delta"]["tool_calls"].get(0))
+        .expect("streamed tool call delta");
+    assert_call_shape(delta_call);
+
+    let (status, _, body) = exchange(
+        server.addr,
+        "POST",
+        "/v1/chat/completions",
+        &chat_body(""),
+    );
+    assert_eq!(status, 200, "{body}");
+    let reply = json_body(&body);
+    let message = &reply["choices"][0]["message"];
+    assert_eq!(message["content"], Value::Null, "{reply}");
+    let calls = message["tool_calls"].as_array().expect("tool_calls array");
+    assert_eq!(calls.len(), 1, "{reply}");
+    assert_call_shape(&calls[0]);
+    assert_eq!(reply["choices"][0]["finish_reason"], "tool_calls", "{reply}");
+
+    let call = &calls[0];
+    let call_id = call["id"].as_str().expect("tool call id");
+    let name = call["function"]["name"].as_str().expect("tool name");
+    let arguments = call["function"]["arguments"]
+        .as_str()
+        .expect("tool arguments");
+    let follow_up = replay_chat_body(call_id, name, arguments);
+    let (status, _, body) = exchange(server.addr, "POST", "/v1/chat/completions", &follow_up);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["choices"][0]["finish_reason"],
+        "tool_calls",
+        "{body}"
+    );
+}
+
+fn assert_visible_text_stops(kind: ModelKind, fragments: &[&str], expected: &str) {
+    let chunks = parsed_chunks(kind, fragments);
+    assert!(
+        chunks.iter().all(|chunk| matches!(chunk, GenChunk::Content(_))),
+        "{chunks:?}"
+    );
+    let server = start_family_server(kind, chunks);
+
+    let (status, _, response) = exchange(
+        server.addr,
+        "POST",
+        "/v1/chat/completions",
+        &chat_body(r#","stream":true"#),
+    );
+    assert_eq!(status, 200, "{response}");
+    let events = sse_chunks(&response);
+    assert_eq!(streamed_content(&events), expected, "{response}");
+    assert_eq!(finish_reason(&events), Some("stop"), "{response}");
+    assert!(
+        events
+            .iter()
+            .all(|event| event["choices"][0]["delta"]["tool_calls"].is_null()),
+        "{response}"
+    );
+
+    let (status, _, body) = exchange(
+        server.addr,
+        "POST",
+        "/v1/chat/completions",
+        &chat_body(""),
+    );
+    assert_eq!(status, 200, "{body}");
+    let reply = json_body(&body);
+    let message = &reply["choices"][0]["message"];
+    assert_eq!(message["content"], expected, "{reply}");
+    assert!(message.get("tool_calls").is_none(), "{reply}");
+    assert_eq!(reply["choices"][0]["finish_reason"], "stop", "{reply}");
+}
+
+#[test]
+fn qwen_fragmented_tool_call_round_trips_through_streaming_and_non_streaming() {
+    assert_tool_call_round_trip(ModelKind::Qwen4_35BA3B, QWEN_TOOL_CALL_FRAGMENTS);
+}
+
+#[test]
+fn inkling_fragmented_tool_call_round_trips_through_streaming_and_non_streaming() {
+    assert_tool_call_round_trip(ModelKind::Inkling2Mini, INKLING_TOOL_CALL_FRAGMENTS);
+}
+
+#[test]
+fn qwen_visible_text_stops_without_tool_calls() {
+    assert_visible_text_stops(
+        ModelKind::Qwen4_35BA3B,
+        QWEN_VISIBLE_TEXT_FRAGMENTS,
+        "Hello from Qwen.",
+    );
+}
+
+#[test]
+fn inkling_visible_text_stops_without_tool_calls() {
+    assert_visible_text_stops(
+        ModelKind::Inkling2Mini,
+        INKLING_VISIBLE_TEXT_FRAGMENTS,
+        "Hello from Inkling.",
+    );
 }
 
 #[test]
