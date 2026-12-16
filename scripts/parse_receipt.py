@@ -4,11 +4,20 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 NUM = r"(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"
+REQUIRED_CUDA_PARITY = frozenset({
+    "rmsnorm_matches_f64_refops",
+    "kv_pack_f16_bit_exact_qwen4_geometry",
+    "m4_batched_matches_m1_serial_all_rates",
+    "prefill_gemm_matches_f64_all_rates",
+    "moe_fused_gold_oracle_gate",
+    "qkvr_prep_matches_f64_refops",
+})
 
 
 def unique(pattern, source):
@@ -156,18 +165,23 @@ def write(path, data, create=False):
 
 def gpu_receipt(a):
     read = lambda name: (a.work / name).read_text() if (a.work / name).exists() else ""
+    cuda_log = read("cuda")
     statuses = re.findall(
-        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", read("cuda"), re.M
+        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) filtered out;", cuda_log, re.M
     )
     counts = {k: sum(int(row[i]) for row in statuses)
               for i, k in enumerate(("passed", "failed", "ignored"), 1)}
     cuda_ok = counts["passed"] > 0 and counts["failed"] == 0 and all(row[0] == "ok" for row in statuses)
+    passed_ids = re.findall(r"^test ([\w:]+) \.\.\. ok$", cuda_log, re.M)
+    missing = sorted(REQUIRED_CUDA_PARITY.difference(passed_ids)) if not a.op else []
+    incomplete = not a.op and (missing or counts["ignored"] or any(int(row[4]) for row in statuses)
+                               or len(passed_ids) != counts["passed"])
     devices = []
     for line in read("gpu").splitlines():
         name, total, free = line.rsplit(",", 2)
         devices.append(dict(name=name.strip(), total_mib=int(total), free_mib=int(free)))
     memory = re.search(r"^MemAvailable:\s+(\d+)", read("mem"), re.M)
-    status = "pass" if a.reason == "ok" and cuda_ok and devices and memory else "fail"
+    status = "pass" if a.reason == "ok" and cuda_ok and not incomplete and devices and memory else "fail"
     result = dict(schema_version=1, commit=a.commit, dirty=a.dirty == "true",
                   git_status=read("git-status"), timestamp_utc=timestamp(), gpu=devices,
                   nvcc=read("nvcc").strip(), mem_available_kib=int(memory[1]) if memory else None,
@@ -179,7 +193,10 @@ def gpu_receipt(a):
                   binary_version=read("binary-version").strip() or None,
                   binary_provenance=read("binary-provenance").strip() or None)
     if status == "fail" and a.reason == "ok":
-        result["reason"] = "missing GPU metadata or no passing native CUDA tests"
+        result["reason"] = (
+            f"incomplete native CUDA test inventory; missing required IDs: {', '.join(missing) or 'none'}"
+            if incomplete else "missing GPU metadata or no passing native CUDA tests"
+        )
     write(a.out, result)
     return 0 if status == "pass" else 1
 
@@ -252,7 +269,23 @@ def main():
         hill.add_argument("--" + field)
     for field, typ in (("cap", int), ("band", float), ("ctx", int), ("build-s", float), ("bench-peak", int)):
         hill.add_argument("--" + field, type=typ, required=True)
+    diagnostic = commands.add_parser("diagnostic")
+    diagnostic.add_argument("--ram", action="store_true")
+    diagnostic.add_argument("--mtp", type=int)
     args = parser.parse_args()
+    if args.command == "diagnostic":
+        try:
+            row = bench(sys.stdin.read())
+            if row["temp"] <= 0.0:
+                raise ValueError("sampling temperature must be positive")
+            if args.ram and (row["ram_total"] <= 0 or row["ram_resident"] != row["ram_total"] or row["ssd_reads"] != 0):
+                raise ValueError("full RAM residency with zero SSD reads was not demonstrated")
+            if args.mtp is not None and row["mtp"] != args.mtp:
+                raise ValueError(f"expected MTP {args.mtp}, got {row['mtp']}")
+        except ValueError as exc:
+            print(f"Invalid diagnostic evidence: {exc}", file=sys.stderr)
+            return 2
+        return 0
     return gpu_receipt(args) if args.command == "gpu" else hill_receipt(args)
 
 

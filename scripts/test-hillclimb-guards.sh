@@ -8,6 +8,15 @@ bash "$scripts/hillclimb.sh" --record-baseline "$work/baseline.json" --fast-link
 [[ $rc == 2 && ! -e $work/baseline.json ]]
 grep -Fq -- '--record-baseline cannot be combined with --fast-link' "$work/fast-link"
 echo "PASS fast-link rejects baseline recording"
+for profile in dedicated desktop; do
+    args=()
+    if [[ $profile == desktop ]]; then args+=(--desktop-offload); fi
+    rc=0
+    INKWELL_BIN=/bin/echo bash "$scripts/official-bench.sh" "${args[@]}" >"$work/empty" 2>&1 || rc=$?
+    [[ $rc == 2 ]]
+    grep -Fq 'Invalid diagnostic evidence' "$work/empty"
+done
+echo "PASS no-op binary cannot produce a diagnostic result"
 for s in verify-gpu hillclimb test-hillclimb-guards; do bash -n "$scripts/$s.sh"; done
 PYTHONPYCACHEPREFIX="$work/cache" python3 -m py_compile "$scripts/parse_receipt.py"
 python3 -B - "$scripts" <<'PY'
@@ -129,6 +138,18 @@ assert r["cuda_tests"]["passed"] == 3 and r["cuda_tests"]["ignored"] == 1
 print("PASS targeted receipt records parity skipped, never passed")
 PY
 
+cat > "$work/bin/cargo" <<'SH'
+#!/bin/bash
+for id in rmsnorm_matches_f64_refops kv_pack_f16_bit_exact_qwen4_geometry \
+    m4_batched_matches_m1_serial_all_rates prefill_gemm_matches_f64_all_rates \
+    moe_fused_gold_oracle_gate qkvr_prep_matches_f64_refops; do
+    if [[ ${OMIT:-0} != 1 || $id != qkvr_prep_matches_f64_refops ]]; then
+        printf 'test %s ... ok\n' "$id"
+    fi
+done
+printf 'test result: ok. %s passed; 0 failed; 0 ignored; 0 filtered out; finished in 0.02s\n' "$((6 - ${OMIT:-0}))"
+SH
+
 for tool in sleep; do
     ln -s "$(command -v "$tool")" "$work/bin/$tool"
 done
@@ -157,6 +178,16 @@ assert r["status"] == "pass" and r["cli_parity"] == "passed"
 assert r["peak_vram_mib"] == 5100
 assert r["parity_stdout_sha256"] == hashlib.sha256(b"Paris\n").hexdigest()
 print("PASS identical greedy stdout hash and sampled VRAM")
+PY
+rc=0
+OMIT=1 PATH="$work/bin" bash "$verify" --out "$work/gpu.json" --model "$work/model" \
+    --inkwell-bin "$work/missing" || rc=$?
+[[ $rc == 1 ]]
+python3 - "$work/gpu.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+assert r["status"] == "fail" and "qkvr_prep_matches_f64_refops" in r["reason"]
+print("PASS omitted native parity test rejects a green cargo exit")
 PY
 rc=0
 DIVERGE=1 PATH="$work/bin" bash "$verify" --out "$work/gpu.json" --model "$work/model" \
