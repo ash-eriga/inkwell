@@ -118,7 +118,7 @@ fn run() -> Result<()> {
         println!("{}", tokenizer.encode(&prose).iter().map(u32::to_string).collect::<Vec<_>>().join(","));
         return Ok(());
     }
-    eprintln!("note: engine micro-harness; official speed benchmarks MUST use scripts/official-bench.sh (shipping inkwell bench).");
+    eprintln!("note: engine micro-harness; diagnostic only, not an end-to-end reward.");
     let greedy = flag("--greedy");
     if greedy { eprintln!("[GREEDY PARITY MODE — NOT AN OFFICIAL SPEED BENCHMARK]"); }
     let dir = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();

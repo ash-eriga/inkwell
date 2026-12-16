@@ -112,20 +112,20 @@ Run the CPU tests, strict Clippy, and baseline ISA checks without CUDA:
 sh scripts/verify-cpu.sh
 ```
 
-On a CUDA host, verify native tests and greedy CLI parity, then run a sampled official benchmark with full expert RAM residency:
+On a CUDA host, verify native tests and greedy CLI parity. Build with an nvcc-compatible host C++ compiler; set `INKWELL_NVCC_CXX` to its path when the default is unavailable.
 
 ```sh
 scripts/verify-gpu.sh --model /path/to/checkpoint --inkwell-bin ./target/release/inkwell
-INKWELL_BIN=./target/release/inkwell bash scripts/official-bench.sh --model /path/to/checkpoint --ctx 65536
 ```
 
-The GPU parity check is not a speed benchmark. Use the same checkpoint and workload when comparing changes to a frozen baseline:
+For low-level diagnostics only, use the legacy benchmark or compare with a frozen diagnostic baseline:
 
 ```sh
+INKWELL_BIN=./target/release/inkwell bash scripts/official-bench.sh --model /path/to/checkpoint --ctx 65536
 scripts/hillclimb.sh --model /path/to/checkpoint --ctx 65536 --baseline benchmarks/baselines/gtx1060-qwen4-64k.json
 ```
 
-See [the benchmark policy](docs/BENCHMARK_POLICY.md) and [baseline recording instructions](benchmarks/baselines/README.md).
+For the paired HTML-edit evaluation, see [the official developer loop](docs/BENCHMARK_POLICY.md#developer-loop). The [diagnostic baseline instructions](benchmarks/baselines/README.md) cover the legacy kernel loop.
 
 ## Workspace Layout
 

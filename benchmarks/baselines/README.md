@@ -1,6 +1,6 @@
 # Frozen benchmark baselines
 
-Record on a quiet single-GPU CUDA host. Start from a clean Git tree and put the candidate receipt outside the tree. Recording uses the official runner with full expert residency required, and refuses existing baseline paths or desktop offload. Use one baseline per GPU, checkpoint, context, prompt length, and runtime contract.
+These baselines are for kernel and engine diagnostics, not official user-facing rewards. Record on a quiet single-GPU CUDA host. Start from a clean Git tree and put the candidate receipt outside the tree. Recording requires full expert residency and refuses existing baseline paths or desktop offload. Use one baseline per GPU, checkpoint, context, prompt and runtime contract. Older receipts without `prompt_kind` must be recorded again; do not add the field to existing receipts by hand.
 
 ```sh
 scripts/hillclimb.sh --record-baseline benchmarks/baselines/gtx1060-qwen4-64k.json \
@@ -9,7 +9,7 @@ scripts/hillclimb.sh --baseline benchmarks/baselines/gtx1060-qwen4-64k.json \
   --ctx 65536 --op qsa --target-dir "$HOME/.cache/inkwell-gpu/p9cd-target"
 ```
 
-For Inkling use the matching checkpoint and context (for example 4096) and a separate file. A frozen baseline conforms to [schema.json](schema.json). Candidate receipts also represent failed and incomplete runs, and are not frozen baselines. Keep the original baseline immutable; record a new named baseline and review the old/new receipts together when hardware, checkpoint, or contract deliberately changes. Never use desktop-offload output as an official baseline.
+For Inkling use the matching checkpoint and context (for example 4096) and a separate file. A frozen baseline conforms to [schema.json](schema.json). Candidate receipts also represent failed and incomplete runs, and are not frozen baselines. Keep the original baseline immutable; record a new named baseline and review the old/new receipts together when hardware, checkpoint, or contract deliberately changes. Compare desktop offload separately.
 
 The verdict uses decode median and prefill mean over measured passes. Each may vary within the noise band; a speedup must exceed the band on at least one metric without going below it on the other. Repeat A/A on the target host to choose the band. Compare the same workload and sampling contract. The checkpoint field records the absolute path, not a content hash: do not change weights in place. The parity arms are greedy correctness checks only.
 

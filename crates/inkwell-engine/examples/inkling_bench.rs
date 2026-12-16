@@ -18,7 +18,7 @@ use inkwell_engine::inkling::InklingEngine;
 )]
 #[expect(clippy::too_many_lines, reason = "Keep benchmark warm and cold timing in the same entry point")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    eprintln!("note: engine micro-harness; official speed benchmarks MUST use scripts/official-bench.sh (shipping inkwell bench).");
+    eprintln!("note: engine micro-harness; diagnostic only, not an end-to-end reward.");
     let mut greedy = false;
     let mut seed = 42;
     let mut input = std::env::args();
