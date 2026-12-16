@@ -22,6 +22,7 @@
     "gpu_name",
     "gpu_total_mib",
     "model",
+    "prompt_kind",
     "prompt_len",
     "warmup",
     "pass_count",
@@ -246,6 +247,9 @@
     "model": {
       "type": "string",
       "minLength": 1
+    },
+    "prompt_kind": {
+      "enum": ["built-in", "prose-file"]
     },
     "prompt_len": {
       "type": "integer",

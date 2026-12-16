@@ -15,7 +15,7 @@ import sys
 sys.path.insert(0, sys.argv[1])
 from parse_receipt import bench, resources, resource_diff, compare
 
-source = """bench qwen4: 128 prompt tokens, 1 warmup + 2 passes of <= 128 tokens | temp=0.7 top_k=40 top_p=0.95 min_p=0.05 seed=Some(42) | mtp=4 graphs=on kv=nvfp4_ram ram=256/256 (all)
+source = """bench qwen4: 128 prompt tokens, 1 warmup + 2 passes of <= 128 tokens | prompt=built-in temp=0.7 top_k=40 top_p=0.95 min_p=0.05 seed=Some(42) | mtp=4 graphs=on kv=nvfp4_ram ram=256/256 (all)
   warmup 0: 999.0 tok/s decode | 999.0 tok/s prefill
   pass 0: 128 tok out | 40.0 tok/s decode | 220.0 tok/s prefill | length
   pass 1: 128 tok out | 41.0 tok/s decode | 230.0 tok/s prefill | length
@@ -23,7 +23,8 @@ prefill 225.0 tok/s | decode min 40.0 / median 41.0 / max 41.0 tok/s over 2 pass
 """
 parsed = bench(source)
 assert parsed["prefill"] == 225 and parsed["decode_median"] == 41 and parsed["temp"] == 0.7
-for broken in (source + source, source.replace("pass 1:", "pass 0:"), source.replace("median 41", "median 42")):
+for broken in (source + source, source.replace("pass 1:", "pass 0:"), source.replace("median 41", "median 42"),
+               source.replace("prompt=built-in ", ""), source.replace("128 tok out", "0 tok out")):
     try:
         bench(broken)
     except ValueError:
@@ -177,7 +178,7 @@ printf 'pass\n' > "$work/repo/scripts/check_no_fast_math.py"
 cat > "$work/repo/scripts/official-bench.sh" <<'SH'
 sleep .2
 cat <<'BENCH'
-bench qwen4: 128 prompt tokens, 1 warmup + 1 passes of <= 128 tokens | temp=0.7 top_k=40 top_p=0.95 min_p=0.05 seed=Some(42) | mtp=4 graphs=on kv=nvfp4_ram ram=256/256 (all)
+bench qwen4: 128 prompt tokens, 1 warmup + 1 passes of <= 128 tokens | prompt=built-in temp=0.7 top_k=40 top_p=0.95 min_p=0.05 seed=Some(42) | mtp=4 graphs=on kv=nvfp4_ram ram=256/256 (all)
   warmup 0: 999.0 tok/s decode | 999.0 tok/s prefill
   pass 0: 128 tok out | 40.0 tok/s decode | 220.0 tok/s prefill | length
 prefill 220.0 tok/s | decode min 40.0 / median 40.0 / max 40.0 tok/s over 1 passes | ssd_reads=0

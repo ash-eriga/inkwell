@@ -19,8 +19,8 @@ def unique(pattern, source):
 
 
 def bench(source):
-    model, prompt, warmup, count, tokens, temp, k, p, minimum, seed, mtp, graphs, kv, resident, total, mode = unique(
-        rf"^bench (.+): (\d+) prompt tokens, (\d+) warmup \+ (\d+) passes of <= (\d+) tokens \| temp={NUM} top_k=(\d+) top_p={NUM} min_p={NUM} seed=Some\((\d+)\) \| mtp=(\d+) graphs=(on|off) kv=(\S+) ram=(\d+)/(\d+) \(([^)]*)\)$",
+    model, prompt, warmup, count, tokens, kind, temp, k, p, minimum, seed, mtp, graphs, kv, resident, total, mode = unique(
+        rf"^bench (.+): (\d+) prompt tokens, (\d+) warmup \+ (\d+) passes of <= (\d+) tokens \| prompt=(built-in|prose-file|synthetic-cyclic|resized) temp={NUM} top_k=(\d+) top_p={NUM} min_p={NUM} seed=Some\((\d+)\) \| mtp=(\d+) graphs=(on|off) kv=(\S+) ram=(\d+)/(\d+) \(([^)]*)\)$",
         source,
     )
     passes = [
@@ -35,6 +35,8 @@ def bench(source):
     )
     if not passes or int(count) != int(measured) or [p["index"] for p in passes] != list(range(int(count))):
         raise ValueError("incomplete measured pass sequence")
+    if any(not 0 < p["tokens"] <= int(tokens) for p in passes):
+        raise ValueError("invalid measured completion length")
     warms = re.findall(r"^  warmup (\d+):", source, re.M)
     if list(map(int, warms)) != list(range(int(warmup))):
         raise ValueError("incomplete warmup sequence")
@@ -43,7 +45,7 @@ def bench(source):
         raise ValueError("decode summary disagrees with measured passes")
     if abs(float(pf) - sum(p["prefill_tps"] for p in passes) / len(passes)) > 0.101:
         raise ValueError("prefill summary disagrees with measured passes")
-    result = dict(model=model, prompt_len=int(prompt), warmup=int(warmup), pass_count=int(count),
+    result = dict(model=model, prompt_kind=kind, prompt_len=int(prompt), warmup=int(warmup), pass_count=int(count),
                   max_tokens=int(tokens), temp=float(temp), top_k=int(k), top_p=float(p),
                   min_p=float(minimum), seed=int(seed), mtp=int(mtp), graphs=graphs, kv=kv,
                   ram_resident=int(resident), ram_total=int(total), host_ram_mode=mode,
@@ -94,7 +96,7 @@ def resource_diff(candidate, baseline):
 def contract(r):
     return {name: r[name] for name in (
         "temp", "mtp", "graphs", "kv", "ram_mode", "top_k", "top_p", "min_p", "seed",
-        "model", "prompt_len", "ctx", "warmup", "pass_count", "max_tokens",
+        "model", "prompt_kind", "prompt_len", "ctx", "warmup", "pass_count", "max_tokens",
         "ram_total", "checkpoint", "gpu_name", "gpu_total_mib"
     )}
 
@@ -105,7 +107,7 @@ def gate(r, cap):
     peak = r["peak_vram_mib"]
     if type(peak) is not int or not 0 < peak <= cap:
         return "REJECT (VRAM_CAP)"
-    if r["temp"] <= 0 or r["kv"] == "unknown":
+    if r["temp"] <= 0 or r["kv"] == "unknown" or r.get("prompt_kind") not in {"built-in", "prose-file"}:
         return "REJECT (NON_STANDARD_BENCH)"
     if r["ram_mode"] == "all-in-ram" and (r["ram_total"] <= 0 or r["ram_resident"] != r["ram_total"] or r.get("ssd_reads") != 0):
         return "REJECT (RAM_RESIDENCY)"

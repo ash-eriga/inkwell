@@ -108,6 +108,7 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
         None
     };
     let prompt_kind = if prompt_tokens.is_some() { "synthetic-cyclic" }
+        else if prompt_len.is_some() { "resized" }
         else if prompt_file.is_some() { "prose-file" } else { "built-in" };
     let content = prompt_file.as_ref().map_or_else(
         || Ok("Explain in three sentences why a KV cache makes long-context decoding cheaper than recomputing the prefix.".to_owned()),
@@ -145,13 +146,8 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     let (mtp, graphs, kv, resident, total, mode) = bench_runtime(backend.as_ref())
         .unwrap_or((0, false, "unknown", 0, 0, "unknown".into()));
     let graph = if graphs { "on" } else { "off" };
-    println!(
-        "bench {}: {} prompt tokens, {warmup} warmup + {} passes of <= {} tokens | prompt={prompt_kind} temp={:?} top_k={} top_p={} min_p={} seed={:?} | mtp={mtp} graphs={graph} kv={kv} ram={resident}/{total} ({mode})",
-        backend.model_id(),
-        ids.len(),
-        passes,
-        params.max_tokens, params.temperature, params.top_k, params.top_p, params.min_p, params.seed
-    );
+    println!("{}", benchmark_header(backend.model_id(),
+        (ids.len(), warmup, passes), &params, (prompt_kind, graph, kv, &mode), (mtp, resident, total)));
     if parity.is_some() {
         eprintln!("inkwell: warning: NON-STANDARD GREEDY temp=0.0 — parity/debug only, NOT an official speed benchmark");
     }
@@ -195,6 +191,39 @@ fn ssd_reads(backend: &dyn Backend) -> u64 {
 
 fn ram_proven(residency: Option<(usize, usize)>, ssd_reads: u64) -> bool {
     residency.is_some_and(|(resident, total)| total > 0 && resident == total) && ssd_reads == 0
+}
+
+fn benchmark_header(
+    model: &str,
+    (prompt_len, warmup, passes): (usize, usize, usize),
+    params: &GenParams,
+    (prompt_kind, graph, kv, mode): (&str, &str, &str, &str),
+    (mtp, resident, total): (usize, usize, usize),
+) -> String {
+    format!(
+        "bench {model}: {prompt_len} prompt tokens, {warmup} warmup + {passes} passes of <= {} tokens | prompt={prompt_kind} temp={:?} top_k={} top_p={} min_p={} seed={:?} | mtp={mtp} graphs={graph} kv={kv} ram={resident}/{total} ({mode})",
+        params.max_tokens, params.temperature, params.top_k, params.top_p, params.min_p, params.seed
+    )
+}
+
+#[test]
+fn benchmark_header_matches_hillclimb_consumer() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let params = GenParams { seed: Some(42), max_tokens: 128, ..GenParams::default() };
+    let header = benchmark_header(
+        "qwen4", (128, 0, 1), &params,
+        ("built-in", "on", "nvfp4_ram", "all"), (4, 256, 256),
+    );
+    let mut parser = Command::new("python3")
+        .arg("-B").arg("-c")
+        .arg("import sys; from parse_receipt import bench; assert bench(sys.stdin.read())['prompt_kind'] == 'built-in'")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../scripts"))
+        .stdin(Stdio::piped()).spawn().expect("start receipt parser");
+    writeln!(parser.stdin.take().expect("parser stdin"),
+        "{header}\n  pass 0: 128 tok out | 40.0 tok/s decode | 220.0 tok/s prefill | length\nprefill 220.0 tok/s | decode min 40.0 / median 40.0 / max 40.0 tok/s over 1 passes | ssd_reads=0"
+    ).expect("send benchmark receipt");
+    assert!(parser.wait().expect("receipt parser status").success());
 }
 
 #[test]
