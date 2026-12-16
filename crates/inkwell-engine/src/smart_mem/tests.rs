@@ -1,18 +1,16 @@
 use super::*;
 
 #[test]
-fn page_cache_advice_requires_pressure_or_less_than_one_gib_spare() {
-    let mut cache = SmartMemory::new("all", 2, 4096).expect("cache");
+fn admission_preserves_file_cache_headroom() {
+    let mut cache = SmartMemory::new("all", 4, 2 * MIB).expect("cache");
+    cache.reserve = 3072 * MIB;
     cache.tier = Some(MemoryTier::RamActive);
-    cache.spare = 1024 * MIB;
-    assert!(!cache.should_advise_dontneed());
-    cache.spare -= 1;
-    assert!(cache.should_advise_dontneed());
-    cache.spare += 1;
-    for tier in [MemoryTier::RamConstrained, MemoryTier::SsdOffload] {
-        cache.tier = Some(tier);
-        assert!(cache.should_advise_dontneed());
-    }
+    cache.update(&PressureSample { available: 4100 * MIB, ..PressureSample::default() });
+    assert_eq!(cache.target, 1);
+    cache.admit((0, 0), &[1]);
+    cache.update(&PressureSample { available: 4096 * MIB, ..PressureSample::default() });
+    assert_eq!(cache.target, 1);
+    assert_eq!(cache.resident(), 1);
 }
 
 #[test]
@@ -24,7 +22,7 @@ fn high_headroom_ignores_partial_stalls_but_not_full_stalls() {
     ] {
         let mut cache = SmartMemory::new("all", 192, 2 * MIB).unwrap();
         cache.reserve = 1024 * MIB;
-        cache.update(&PressureSample { available: 2048 * MIB, ..PressureSample::default() });
+        cache.update(&PressureSample { available: 2560 * MIB, ..PressureSample::default() });
         for id in 0..192 {
             cache.admit((0, id), &[1]);
         }
@@ -118,7 +116,7 @@ fn seeded_pressure_stress_and_all_preload() {
     for step in 0..1000_u32 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let (avail, psi) = match step % 10 {
-            0 | 1 => (4096, 0.0),
+            0 | 1 => (4864, 0.0),
             2 => (3072 - 1 - seed as usize % 50, 0.0),
             3..=6 => (3456 + seed as usize % 256, 0.0),
             7 => (3900, 20.0),
@@ -171,7 +169,7 @@ fn pressure_hysteresis_and_clock_trim() {
     let sample = |spare: usize, psi| PressureSample {
         available: (3072 + spare) * MIB, some: Some(psi), ..PressureSample::default()
     };
-    cache.update(&sample(800, 0.0));
+    cache.update(&sample(1100, 0.0));
     assert_eq!(cache.tier, Some(MemoryTier::RamActive));
     for id in 0..3 { cache.admit((0, id), &[u8::try_from(id).expect("fixture ID fits"); 4096]); }
     assert!(cache.copy_hit((0, 0), &mut [0; 4096]));

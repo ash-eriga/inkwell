@@ -131,18 +131,19 @@ pub(crate) fn stage_fills(
                     enqueue(slot, &block)?;
                 }
             }
-            for (expert, slot) in cold {
-                let mut block = ring.alloc(slot_bytes)?;
-                let host = block.as_mut_slice();
-                host.fill(0);
-                if fill_block(md, sources, geom, layer, expert, host)? {
-                    sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            for wave in cold.chunks(8) {
+                #[cfg(target_os = "linux")]
+                md.prefetch_tensors(wave.iter().flat_map(|&(expert, _)| sources.get(layer, expert)));
+                for &(expert, slot) in wave {
+                    let mut block = ring.alloc(slot_bytes)?;
+                    let host = block.as_mut_slice();
+                    host.fill(0);
+                    if fill_block(md, sources, geom, layer, expert, host)? {
+                        sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    guard.admit((layer, expert), host);
+                    enqueue(slot, &block)?;
                 }
-                guard.admit((layer, expert), host);
-                if guard.should_advise_dontneed() {
-                    for piece in sources.get(layer, expert) { md.advise_dontneed_range(piece); }
-                }
-                enqueue(slot, &block)?;
             }
             Ok(())
         };

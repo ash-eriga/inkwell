@@ -44,6 +44,29 @@ pub(super) fn whole_pages(start: u64, end: u64, page: u64) -> Option<(i64, i64)>
     Some((i64::try_from(start).ok()?, i64::try_from(end - start).ok()?))
 }
 
+#[cfg(target_os = "linux")]
+fn coalesced_spans(mut spans: Vec<(u32, usize, usize)>) -> impl Iterator<Item = (u32, usize, usize)> {
+    spans.sort_unstable();
+    let mut spans = spans.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let (shard, start, mut end) = spans.next()?;
+        while let Some((_, _, next_end)) = spans.next_if(|&(s, a, _)| s == shard && a <= end) {
+            end = end.max(next_end);
+        }
+        Some((shard, start, end))
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prefetch_coalesces_touching_pages_not_gaps_or_shards() {
+    let unit = 4096;
+    let spans = vec![(0, 4 * unit, 5 * unit), (0, unit, 3 * unit),
+        (1, 0, unit), (0, 0, 2 * unit), (0, unit, 2 * unit)];
+    assert_eq!(coalesced_spans(spans).collect::<Vec<_>>(),
+        [(0, 0, 3 * unit), (0, 4 * unit, 5 * unit), (1, 0, unit)]);
+}
+
 impl ModelDir {
 /// Open a checkpoint directory: map every `*.safetensors` file, parse all  headers in parallel, and classify the EXL3 tensors in one walk.
 ///  # Errors
@@ -279,6 +302,26 @@ impl ModelDir {
         let (start, len) = self.advice_offset(t, off, len)?;
         self.shards[t.shard as usize].mmap.advise_range(Advice::WillNeed, start, len)
             .map_err(|e| Error::Io(std::io::Error::other(e)))
+    }
+
+    /// Best-effort prefetch of just the pages intersecting the supplied tensors.
+    #[cfg(target_os = "linux")]
+    pub fn prefetch_tensors<'a>(&self, tensors: impl IntoIterator<Item = &'a TensorEntry>) {
+        extern "C" { fn getpagesize() -> std::ffi::c_int; }
+        // SAFETY: getpagesize has no preconditions.
+        let Ok(page) = usize::try_from(unsafe { getpagesize() }) else { return; };
+        if page == 0 { return; }
+        let spans = tensors.into_iter().filter_map(|t| {
+            let map = self.shards.get(t.shard as usize)?;
+            let start = usize::try_from(map.data_start.checked_add(t.offset)?).ok()?;
+            let len = usize::try_from(t.len).ok()?;
+            let end = start.checked_add(len)?;
+            if len == 0 || end > map.mmap.len() { return None; }
+            Some((t.shard, start / page * page, end.checked_next_multiple_of(page)?.min(map.mmap.len())))
+        }).collect();
+        for (shard, start, end) in coalesced_spans(spans) {
+            let _ = self.shards[shard as usize].mmap.advise_range(Advice::WillNeed, start, end - start);
+        }
     }
 
     /// Drop the mapped pages intersecting a tensor byte range.

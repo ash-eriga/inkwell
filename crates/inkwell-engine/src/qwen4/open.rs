@@ -185,6 +185,8 @@ impl Engine {
             gpu.streams.h2d.synchronize()?;
             ring.reset();
         }
+        #[cfg(target_os = "linux")]
+        sources.configure_demand_reads(&w);
         let scratch = Scratch::new(&mut scratch_a, MAX_ROWS)?;
         if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
             let (free, total) = inkwell_cuda::sys::mem_info()?;

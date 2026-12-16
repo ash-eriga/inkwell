@@ -6,6 +6,7 @@ mod direct;
 pub(crate) enum Sample { Immediate, Throttled }
 
 const MIB: usize = 1 << 20;
+const FILE_CACHE_HEADROOM: usize = 1024 * MIB;
 type Key = (u32, u32);
 
 pub(crate) fn expert_pin_budget(available: usize, resources: &inkwell_core::runtime_config::ResourceConfig) -> usize {
@@ -121,7 +122,6 @@ pub(crate) struct SmartMemory {
     free: Vec<usize>,
     hand: usize,
     reserve: usize,
-    spare: usize,
     target: usize,
     tier: Option<MemoryTier>,
     last: Instant,
@@ -139,7 +139,7 @@ impl SmartMemory {
         };
         if max == 0 { return None; }
         let mut cache = Self { direct: direct::Direct::default(), slab: SmartRamSlab::new(max, bytes)?, keys: HashMap::new(),
-            slots: vec![None; max], free: (0..max).rev().collect(), hand: 0, reserve, spare: 0,
+            slots: vec![None; max], free: (0..max).rev().collect(), hand: 0, reserve,
             target: 0, tier: None, last: Instant::now(), last_warning: None };
         cache.sample(Sample::Immediate);
         Some(cache)
@@ -155,11 +155,10 @@ impl SmartMemory {
     fn update(&mut self, pressure: &PressureSample) {
         let avail = if pressure.total == 0 { pressure.available } else { pressure.available.min(pressure.total) };
         let spare = avail.saturating_sub(self.reserve);
-        self.spare = spare;
         // `memory.some` rises during mmap SSD page-faults even with gigabytes of
         // spare RAM; only treat `some` as RAM pressure when spare headroom is < 1 GiB.
         let psi_full = pressure.full.unwrap_or(0.0);
-        let psi_some = if spare < 1024 * MIB { pressure.some.unwrap_or(0.0) } else { 0.0 };
+        let psi_some = if spare < FILE_CACHE_HEADROOM { pressure.some.unwrap_or(0.0) } else { 0.0 };
         let psi = psi_full.max(psi_some);
         let old_tier = self.tier;
         let resident = self.keys.len();
@@ -184,7 +183,7 @@ impl SmartMemory {
                 Some(MemoryTier::RamConstrained) if spare < 640 * MIB || psi >= 8.0 => MemoryTier::RamConstrained,
                 _ if spare < 384 * MIB || psi >= 12.0 => MemoryTier::RamConstrained,
                 _ => {
-                    let grow = spare.saturating_sub(256 * MIB).saturating_mul(3) / 4 / self.slab.stride;
+                    let grow = spare.saturating_sub(FILE_CACHE_HEADROOM).saturating_mul(3) / 4 / self.slab.stride;
                     target = resident.saturating_add(grow).saturating_add(self.direct.free_slots()).min(self.slots.len());
                     MemoryTier::RamActive
                 }
@@ -261,10 +260,6 @@ impl SmartMemory {
         self.slots[i] = Some((key, false));
         self.keys.insert(key, i);
         crate::qwen4::profile::count("smart_ram_promotions", 1);
-    }
-
-    pub(crate) fn should_advise_dontneed(&self) -> bool {
-        self.tier != Some(MemoryTier::RamActive) || self.spare < 1024 * MIB
     }
 
     pub(crate) fn can_preload(&self) -> bool {

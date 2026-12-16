@@ -124,6 +124,17 @@ pub(in crate::qwen4) fn mem_available() -> usize {
 }
 
 impl ExpertSources {
+    #[cfg(target_os = "linux")]
+    pub(in crate::qwen4) fn configure_demand_reads(&self, w: &Weights) {
+        if self.smart.is_some() {
+            let shards: std::collections::BTreeSet<_> = self.pieces.iter().flatten()
+                .map(|t| t.shard).collect();
+            for shard in shards {
+                let _ = w.dir.advise_shard(shard as usize, memmap2::Advice::Random);
+            }
+        }
+    }
+
     pub(in crate::qwen4) fn sample_memory(&self, sample: crate::smart_mem::Sample) {
         if let Some(cache) = &self.smart {
             cache.lock().expect("smart cache poisoned").sample(sample);
@@ -148,9 +159,6 @@ impl ExpertSources {
                         image.fill(0);
                         fill_block(&w.dir, self, &w.expert_geom[l as usize], l, e, &mut image)?;
                         cache.admit((l, e), &image);
-                        if cache.should_advise_dontneed() {
-                            for piece in self.get(l, e) { w.dir.advise_dontneed_range(piece); }
-                        }
                     }
                 }
                 self.fill_threads = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.fill_threads;
