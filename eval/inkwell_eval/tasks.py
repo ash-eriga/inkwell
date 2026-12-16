@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from . import ALL_FAMILIES, CANONICAL_FAMILIES, LEGACY_SUITE_FAMILIES
 
 if TYPE_CHECKING:
+    from .code_workload import CodeCase
     from .text_workloads import TextCase
 
 FAMILIES = LEGACY_SUITE_FAMILIES
@@ -53,7 +54,7 @@ class Task:
     reference_html: str
     request: str
     spec: dict[str, Any] = field(default_factory=dict)
-    text_case: TextCase | None = None
+    text_case: TextCase | CodeCase | None = None
 
     def prompt_sha256(self) -> str:
         return hashlib.sha256(self.prompt.encode("utf-8")).hexdigest()
@@ -83,7 +84,10 @@ def _render(template: str, values: dict[str, Any]) -> str:
 
 
 def _seed_for(suite_seed: int, index: int, family: str) -> int:
-    domain = "inkwell-real-turn-v1" if family in CANONICAL_FAMILIES else "inkwell-html-edit-v1"
+    if family == "decode":
+        domain = "inkwell-code-turn-v1"
+    else:
+        domain = "inkwell-real-turn-v1" if family in CANONICAL_FAMILIES else "inkwell-html-edit-v1"
     material = f"{domain}:{suite_seed}:{index}:{family}".encode("utf-8")
     return int.from_bytes(hashlib.sha256(material).digest()[:8], "big")
 
@@ -1175,9 +1179,14 @@ def generate_task(suite_seed: int, index: int, family: str | None = None,
 
         return make_case(index, task_seed)
     if family in ("decode", "prefill"):
-        from .text_workloads import make_case
+        if family == "decode":
+            from .code_workload import make_case as make_code_case
 
-        case = make_case(family, task_seed)
+            case = make_code_case(task_seed)
+        else:
+            from .text_workloads import make_case as make_text_case
+
+            case = make_text_case(family, task_seed)
         return Task(f"{family}-{index:04d}-{task_seed:016x}", family, index, task_seed,
                     case.prompt, "", "", case.prompt, text_case=case)
     rng = random.Random(task_seed)

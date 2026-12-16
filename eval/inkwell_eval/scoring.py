@@ -776,12 +776,13 @@ def _canonical_qualification_errors(prefix: str, index: int, row: dict[str, Any]
     elif family in ("decode", "prefill"):
         probes = row.get("text_probes")
         required_probes = {"prompt_echo", "truncated_reference", "repetition"}
+        if family == "decode":
+            required_probes |= {"stub", "buggy"}
         if (not isinstance(probes, dict)
                 or not required_probes <= set(probes)
                 or any(probes.get(name) is not True for name in required_probes)):
             errors.append(
-                f"{where}.text_probes must prove prompt echo, truncated reference, and "
-                "repetition are rejected"
+                f"{where}.text_probes must reject {sorted(required_probes)}"
             )
     reference = row.get("reference")
     check_count = reference.get("check_count") if isinstance(reference, dict) else None

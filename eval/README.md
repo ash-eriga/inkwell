@@ -10,7 +10,7 @@ Use one manifest for each canonical workload:
 | Suite | `--families` | Output checked |
 | --- | --- | --- |
 | `pi-html-v1` | `pi_html` | The page Pi 1.10.0 actually edits, against Chromium behavior and preservation checks |
-| `decode-turn-v1` | `decode` | A grounded, complete incident briefing from a seeded digest |
+| `decode-turn-v1` | `decode` | A complete Python utility that passes seeded functional cases in an isolated process |
 | `prefill-turn-v1` | `prefill` | A short answer grounded in distant sections of a seeded packet |
 
 Record Pi wall time, visible response interval for decode, and time to first
@@ -32,7 +32,8 @@ their tasks.
 
 - `evaluator.py` - CLI (`official`, `diagnostic`, `qualify`, `replay`).
 - `inkwell_eval/tasks.py` - seeded workload selection. Canonical task definitions
-  live in `pi_workload.py` and `text_workloads.py`; references stay in the grader.
+  live in `pi_workload.py`, `code_workload.py`, and `text_workloads.py`.
+  References and expected results stay in the grader.
 - `inkwell_eval/pi_agent.py` - isolated Pi process and trusted HTTP/SSE relay.
 - `inkwell_eval/browser_driver.js` - Playwright/CDP browser oracle. Fresh offline
   browser context per viewport/candidate, network requests aborted, assertions in
@@ -199,6 +200,13 @@ never need to fit in memory together).
   when `--log-dir` is given.
 
 ## Oracle and isolation
+
+Decode executes generated Python in a network-isolated subprocess. The
+trusted evaluator compares its results against seeded functional cases,
+including malformed input and edge cases. An empty answer, stub, or runnable
+but incorrect implementation cannot qualify. There is no word or line target.
+Receipts for the previous decode briefing are not comparable to this workload.
+Prefill checks the requested labels and grounded IDs, not the answer's length.
 
 Tasks are generated from `suite_seed` + index and never put the reference or
 oracle spec in the model prompt. Each task is qualified before scoring:

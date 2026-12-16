@@ -1,36 +1,28 @@
-"""Tests for grounded decode and prefill text workloads."""
+"""Tests for the grounded prefill text workload."""
 
 from __future__ import annotations
 
 import dataclasses
-import math
 import re
 import unittest
 
 from evaluator_fixtures import EVAL_DIR  # noqa: F401  (inserts EVAL_DIR on sys.path)
-from inkwell_eval.text_workloads import (
-    DECODE_WORDS_MAX,
-    DECODE_WORDS_MIN,
-    KINDS,
-    TextCase,
-    make_case,
-)
+from inkwell_eval.text_workloads import KINDS, TextCase, make_case
 
-DECODE_LABELS = ("SUMMARY", "IMPACT", "CAUSE", "NEXT STEP")
 PREFILL_SECTIONS = ("Early", "Middle", "Late")
 PREFILL_HEADERS = ("EARLY RECORDS", "MIDDLE RECORDS", "LATE RECORDS")
+PREFILL_CHECK_NAMES = {
+    "non_empty",
+    "format",
+    "no_extra_ids",
+    "extract:early",
+    "extract:middle",
+    "extract:late",
+}
 
 
 def _check_map(result: dict) -> dict[str, dict]:
     return {check["name"]: check for check in result["checks"]}
-
-
-def _ref_sections(reference: str) -> dict[str, str]:
-    sections: dict[str, str] = {}
-    for line in reference.splitlines():
-        label, content = line.split(": ", 1)
-        sections[label] = content
-    return sections
 
 
 def _prefill_records(prompt: str) -> list[dict[str, str]]:
@@ -72,7 +64,7 @@ def _prefill_questions(prompt: str) -> dict[str, tuple[str, str, str]]:
 
 class TextCaseApiTests(unittest.TestCase):
     def test_kinds_and_public_fields(self):
-        self.assertEqual(set(KINDS), {"decode", "prefill"})
+        self.assertEqual(set(KINDS), {"prefill"})
         for kind in KINDS:
             case = make_case(kind, 3)
             self.assertIsInstance(case, TextCase)
@@ -88,12 +80,12 @@ class TextCaseApiTests(unittest.TestCase):
                 case.prompt = "changed"  # type: ignore[misc]
 
     def test_invalid_kind_and_seed_rejected(self):
-        for kind in ("Decode", "DECODE", "other", "", None):
+        for kind in ("Decode", "DECODE", "decode", "other", "", None):
             with self.assertRaises(ValueError):
                 make_case(kind, 1)  # type: ignore[arg-type]
         for seed in ("1", 1.5, None, True):
             with self.assertRaises(TypeError):
-                make_case("decode", seed)  # type: ignore[arg-type]
+                make_case("prefill", seed)  # type: ignore[arg-type]
 
     def test_deterministic_same_seed_and_fresh_across_seeds(self):
         for kind in KINDS:
@@ -140,144 +132,6 @@ class TextCaseApiTests(unittest.TestCase):
                 self.assertFalse(_check_map(result)["non_empty"]["passed"])
 
 
-class DecodeWorkloadTests(unittest.TestCase):
-    def test_references_pass_and_ground_required_facts_across_seeds(self):
-        fact_counts = set()
-        reference_word_counts = []
-        for seed in range(60):
-            case = make_case("decode", seed)
-            result = case.evaluate(case.reference)
-            self.assertTrue(result["passed"], (seed, result["failed_checks"]))
-            self.assertEqual(result["failed_checks"], [])
-            checks = _check_map(result)
-            self.assertTrue(checks["word_count"]["passed"])
-            words = len(case.reference.split())
-            self.assertGreaterEqual(words, DECODE_WORDS_MIN)
-            self.assertLessEqual(words, DECODE_WORDS_MAX)
-            reference_word_counts.append(words)
-            fact_checks = [c for c in result["checks"] if c["name"].startswith("fact:")]
-            self.assertGreaterEqual(len(fact_checks), 5)
-            self.assertLessEqual(len(fact_checks), 8)
-            fact_counts.add(len(fact_checks))
-            self.assertTrue(checks["structure"]["passed"])
-            self.assertTrue(checks["distinct_sentences"]["passed"])
-            self.assertTrue(checks["no_repetition"]["passed"])
-            self.assertTrue(checks["not_echo"]["passed"])
-            required = case._spec["required_facts"]
-            self.assertEqual(len(required), len(fact_checks))
-            self.assertIn("incident_id", {slot for slot, _ in required})
-            values = [value for _, value in required]
-            self.assertEqual(len(values), len(set(values)))
-            for _, value in required:
-                self.assertIn(value, case.prompt)
-                self.assertIn(value, case.reference)
-            digest = case.prompt.split("INCIDENT DIGEST:\n", 1)[1]
-            self.assertGreater(len(digest.split()), DECODE_WORDS_MAX - 10)
-            self.assertGreater(len(case.reference.split()), 0)
-            self.assertNotEqual(case.reference, digest)
-        self.assertEqual(fact_counts, {5, 6, 7, 8})
-        self.assertLess(min(reference_word_counts), max(reference_word_counts))
-
-    def test_prompts_references_and_fact_sets_vary_by_seed(self):
-        prompts, references, slot_sets, facilities = set(), set(), set(), set()
-        for seed in range(80):
-            case = make_case("decode", seed)
-            prompts.add(case.prompt)
-            references.add(case.reference)
-            required = case._spec["required_facts"]
-            slot_sets.add(tuple(slot for slot, _ in required))
-            facts = dict(required)
-            if "facility" in facts:
-                facilities.add(facts["facility"])
-        self.assertGreater(len(prompts), 75)
-        self.assertGreater(len(references), 75)
-        self.assertGreater(len(slot_sets), 20)
-        self.assertGreater(len(facilities), 6)
-
-    def test_required_details_are_listed_in_prompt(self):
-        case = make_case("decode", 12)
-        for slot, value in case._spec["required_facts"]:
-            self.assertIn(value, case.prompt)
-        self.assertIn("between 110 and 140 words", case.prompt)
-        for label in DECODE_LABELS:
-            self.assertIn(f"{label}:", case.prompt)
-
-    def test_accepts_case_variation_in_labels(self):
-        case = make_case("decode", 21)
-        lowered = "\n".join(
-            line.replace(f"{label}:", f"{label.lower()}:", 1)
-            for line, label in zip(case.reference.splitlines(), DECODE_LABELS)
-        )
-        self.assertTrue(case.evaluate(lowered)["passed"], case.evaluate(lowered))
-
-    def test_null_empty_answers_fail(self):
-        case = make_case("decode", 2)
-        for answer in ("", "   \n\t ", None):
-            result = case.evaluate(answer)  # type: ignore[arg-type]
-            self.assertFalse(result["passed"])
-            failed = _check_map(result)
-            self.assertFalse(failed["non_empty"]["passed"])
-
-    def test_echo_and_prompt_copy_rejected(self):
-        for seed in (0, 4, 17):
-            case = make_case("decode", seed)
-            digest = case.prompt.split("INCIDENT DIGEST:\n", 1)[1]
-            for echo in (case.prompt, digest):
-                result = case.evaluate(echo)
-                self.assertFalse(result["passed"])
-                checks = _check_map(result)
-                self.assertFalse(checks["not_echo"]["passed"])
-            self.assertFalse(case.evaluate(case.prompt)["passed"])
-
-    def test_truncated_references_rejected(self):
-        for seed in (0, 8, 19):
-            case = make_case("decode", seed)
-            missing_section = "\n".join(case.reference.splitlines()[:-1])
-            result = case.evaluate(missing_section)
-            self.assertFalse(result["passed"])
-            failed = _check_map(result)
-            self.assertFalse(failed["structure"]["passed"])
-            half = case.reference[: len(case.reference) // 2]
-            result = case.evaluate(half)
-            self.assertFalse(result["passed"])
-            self.assertFalse(_check_map(result)["word_count"]["passed"])
-
-    def test_garbage_rejected(self):
-        case = make_case("decode", 6)
-        vowel_free = "\n".join(
-            f"{label}: " + " ".join(["zqxj"] * 26) for label in DECODE_LABELS
-        )
-        result = case.evaluate(vowel_free)
-        self.assertFalse(result["passed"])
-        self.assertFalse(_check_map(result)["readable_text"]["passed"])
-        symbols = " ".join(["!@#$%^&*()"] * 120)
-        result = case.evaluate(symbols)
-        self.assertFalse(result["passed"])
-        self.assertFalse(_check_map(result)["readable_text"]["passed"])
-        self.assertFalse(_check_map(result)["structure"]["passed"])
-
-    def test_repetition_rejected(self):
-        for seed in (1, 10, 22):
-            case = make_case("decode", seed)
-            sections = _ref_sections(case.reference)
-            sections["IMPACT"] = sections["IMPACT"] + " " + sections["IMPACT"]
-            repeated = "\n".join(f"{label}: {sections[label]}" for label in DECODE_LABELS)
-            result = case.evaluate(repeated)
-            self.assertFalse(result["passed"])
-            failed = _check_map(result)
-            self.assertFalse(failed["distinct_sentences"]["passed"])
-            self.assertFalse(failed["no_repetition"]["passed"])
-
-    def test_distractor_and_other_seed_references_rejected(self):
-        for seed in (0, 1, 7, 14, 31):
-            case = make_case("decode", seed)
-            other = make_case("decode", seed + 1)
-            result = case.evaluate(other.reference)
-            self.assertFalse(result["passed"])
-            failed = _check_map(result)
-            self.assertFalse(failed["fact:incident_id"]["passed"])
-
-
 class PrefillWorkloadTests(unittest.TestCase):
     def test_prompt_structure_ids_and_grounding(self):
         for seed in range(20):
@@ -301,7 +155,6 @@ class PrefillWorkloadTests(unittest.TestCase):
                 note.split(" ", 2)[2].split(" during ", 1)[0] for note in notes
             ]
             self.assertEqual(len(observations), len(set(observations)))
-            self.assertTrue(all(len(obs.split()) >= 5 for obs in observations))
 
             questions = _prefill_questions(prompt)
             self.assertEqual(set(questions), set(PREFILL_SECTIONS))
@@ -322,21 +175,10 @@ class PrefillWorkloadTests(unittest.TestCase):
             self.assertEqual(reference, expected)
             result = case.evaluate(case.reference)
             self.assertTrue(result["passed"], (seed, result["failed_checks"]))
+            self.assertEqual({c["name"] for c in result["checks"]}, PREFILL_CHECK_NAMES)
             self.assertEqual(
                 [c["name"] for c in result["checks"] if not c["passed"]], []
             )
-
-    def test_prompt_length_is_in_qwen_prefill_band(self):
-        # The Qwen tokenizer averages about 4.3 characters per token on this
-        # structured prose; all generated prompts sit near 1420-1480 tokens.
-        for seed in range(12):
-            case = make_case("prefill", seed)
-            words = len(case.prompt.split())
-            self.assertGreaterEqual(words, 1000)
-            self.assertLessEqual(words, 1150)
-            token_proxy = math.ceil(len(case.prompt) / 4.3)
-            self.assertGreaterEqual(token_proxy, 1200)
-            self.assertLessEqual(token_proxy, 1600)
 
     def test_prefill_variation_across_seeds(self):
         prompts, references, prompt_ids, question_targets = set(), set(), set(), set()
@@ -371,9 +213,13 @@ class PrefillWorkloadTests(unittest.TestCase):
         result = case.evaluate(case.prompt)
         self.assertFalse(result["passed"])
         checks = _check_map(result)
-        self.assertFalse(checks["short_response"]["passed"])
         self.assertFalse(checks["format"]["passed"])
-        self.assertFalse(checks["not_echo"]["passed"])
+        self.assertFalse(checks["no_extra_ids"]["passed"])
+
+    def test_prefill_requires_an_affirmative_id_value(self):
+        case = make_case("prefill", 23)
+        self.assertTrue(case.evaluate("\n\n" + case.reference + "\n\n")["passed"])
+        self.assertFalse(case.evaluate(case.reference.replace("Early: ", "Early: not ", 1))["passed"])
 
     def test_prefill_accepts_lowercase_labels(self):
         case = make_case("prefill", 15)

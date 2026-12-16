@@ -151,12 +151,16 @@ def qualify_and_evaluate(task: Task, artifacts: list[dict[str, str]]) -> tuple[d
         "truncated_reference": case.reference[:len(case.reference) // 2],
         "repetition": "unavailable " * 100,
     }
+    driver = "text_workloads.py"
+    if task.family == "decode":
+        probes = case.probes
+        driver = "code_workload.py"
     probe_results = {name: case.evaluate(answer) for name, answer in probes.items()}
     null_page = probe_results["prompt_echo"]
     empty = case.evaluate("")
     if not empty["passed"]:
         empty = {**empty, "error": "empty response"}
-    grader_hash = hashlib.sha256(Path(__file__).with_name("text_workloads.py").read_bytes()).hexdigest()
+    grader_hash = hashlib.sha256(Path(__file__).with_name(driver).read_bytes()).hexdigest()
     qualification = build_qualification(
         task, case.evaluate(case.reference), null_page, empty, driver_hash=grader_hash,
     )

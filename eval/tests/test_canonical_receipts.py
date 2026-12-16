@@ -102,6 +102,8 @@ def _qualification_row(task, family: str) -> dict:
             "truncated_reference": True,
             "repetition": True,
         }
+        if family == "decode":
+            row["text_probes"].update({"stub": True, "buggy": True})
     return row
 
 
@@ -635,6 +637,14 @@ class CanonicalReceiptTests(unittest.TestCase):
                 row.pop("text_probes")
                 errors = receipt_schema_errors(receipt)
                 self.assertTrue(any("text_probes" in error for error in errors), errors)
+
+    def test_code_qualification_requires_stub_and_buggy_probes(self):
+        for name in ("stub", "buggy"):
+            with self.subTest(probe=name):
+                receipt = _receipt("decode")
+                receipt["qualification"]["tasks"][0]["text_probes"].pop(name)
+                errors = receipt_schema_errors(receipt)
+                self.assertTrue(any("text_probes" in error and name in error for error in errors), errors)
 
     def test_pi_qualification_requires_viewports_and_browser_checks(self):
         receipt = _receipt("pi_html")

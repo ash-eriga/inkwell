@@ -25,7 +25,7 @@ Run each canonical workload in a separate `serve` manifest. Do not average them 
 | Manifest suite | Family | Work |
 | --- | --- | --- |
 | `pi-html-v1` | `pi_html` | Pi 1.10.0 reads and edits a seeded site. Chromium checks the fix and preserves the rest of the page. The host times the complete Pi turn. |
-| `decode-turn-v1` | `decode` | Produce a grounded incident update from a seeded digest. Record the visible response interval and reject incomplete or degenerate answers. |
+| `decode-turn-v1` | `decode` | Implement a Python utility. Record the visible response interval and require the implementation to pass hidden functional cases in an isolated process. |
 | `prefill-turn-v1` | `prefill` | Answer a short question using a seeded long packet. Record time to the first visible output and check the finished answer. |
 
 The receipt pairs quality with external time and marks model-reported statistics as diagnostics. The legacy `html-edit-v1` suite is retained for comparing older receipts and replaying fraud cases. A developer can use `diagnostic` without an anchor, but its result carries no official reward.
