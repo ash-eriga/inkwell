@@ -1,0 +1,56 @@
+{
+  "_comment": "Example official manifest template only. Fill every sha256 from real artifacts and place the filled manifest and its anchor OUTSIDE the candidate repository. This file is not itself an official manifest.",
+  "schema_version": 1,
+  "kind": "inkwell-eval-manifest",
+  "official": true,
+  "manifest_id": "2026-12-html-edit-official-v1",
+  "suite": {
+    "name": "html-edit-v1",
+    "suite_seed": 20261216,
+    "task_count": 9,
+    "families": ["filter_state", "form_validation", "accordion_nav"]
+  },
+  "fresh_split": {
+    "enabled": true,
+    "task_count": 6,
+    "families": ["filter_state", "form_validation", "accordion_nav"],
+    "seed_source": "cryptographic"
+  },
+  "model": {
+    "checkpoint_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "surface": "serve",
+  "cells": [
+    {
+      "name": "dedicated",
+      "profile": "dedicated",
+      "ctx": 8192,
+      "effort": "none",
+      "kv_mode": null
+    }
+  ],
+  "sampling": {
+    "temperature": 0.7,
+    "top_p": 0.95,
+    "top_k": 40,
+    "min_p": 0.05,
+    "max_tokens": 1024,
+    "seed_base": 42,
+    "stop": []
+  },
+  "policy": {
+    "timeout_s": 120,
+    "max_output_bytes": 262144,
+    "server_startup_timeout_s": 240,
+    "serve_tasks_per_round": 5,
+    "quality_margin_tasks": 0,
+    "speedup_threshold_pct": 0.0,
+    "require_reference_qualification": true,
+    "require_trust_anchor": true,
+    "allow_diagnostic_overrides": false
+  },
+  "baseline": {
+    "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
+  "env": {}
+}
