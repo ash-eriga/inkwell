@@ -454,7 +454,6 @@ __device__ __forceinline__ void hc_up_stage(float4* staged, const float* __restr
         const int rem = j & 63;
         staged[r * 96 + (rem >> 1) * 3 + (rem & 1)] = reinterpret_cast<const float4*>(lo)[j];
     }
-    __syncthreads();
 }
 
 // Each column is owned by 8 lanes, one per bit-3..4 reduction group. Lanes
@@ -465,12 +464,28 @@ __global__ void q4_hc_up_pre_fused(const unsigned short* __restrict__ w,
     const float* __restrict__ lo, const float* __restrict__ xn, float* __restrict__ mixed) {
     __shared__ float4 staged[M * 96];
     hc_up_stage<M>(staged, lo);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    // The 256-thread launch owns 32 consecutive columns per CTA.
+    __shared__ float4 xn_sh[M * 32];
+    for (int k = threadIdx.x; k < M * 32; k += blockDim.x) {
+        const int seg = k >> 3;
+        const int chunk = k & 7;
+        const size_t off = (size_t)(seg >> 2) * 8192 + (size_t)(seg & 3) * 2048
+            + (size_t)blockIdx.x * 32 + chunk * 4;
+        xn_sh[k] = __ldg(reinterpret_cast<const float4*>(xn + off));
+    }
+    const float* xns = reinterpret_cast<const float*>(xn_sh);
+#endif
+    __syncthreads();
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int g = lane & 7;
     const int warp = tid >> 5;
     const int wib = blockDim.x >> 5;
     const int i = ((blockIdx.x * wib + warp) << 2) + (lane >> 3);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+    const int ilocal = i - blockIdx.x * 32;
+#endif
     const auto* colbase = reinterpret_cast<const uint4*>(w) + static_cast<size_t>(i) * 32;
     float acc = 0.0f;
 #pragma unroll
@@ -548,10 +563,17 @@ __global__ void q4_hc_up_pre_fused(const unsigned short* __restrict__ w,
         float logit0 = a0[0];
 #pragma unroll
         for (int r = 1; r < M; ++r) logit0 = (g == r) ? a0[r] : logit0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        {
+            const float gate = 1.0f / (1.0f + expf(-logit0));
+            if (g < M) acc += xns[(g * 4 + s0) * 32 + ilocal] * gate;
+        }
+#else
         if (g < M) {
             const float gate = 1.0f / (1.0f + expf(-logit0));
             acc += xn[g * 8192 + s0 * 2048 + i] * gate;
         }
+#endif
 #pragma unroll
         for (int r = 0; r < M; ++r) {
             float v = b0[r] + b1[r];
@@ -563,10 +585,17 @@ __global__ void q4_hc_up_pre_fused(const unsigned short* __restrict__ w,
         float logit1 = b0[0];
 #pragma unroll
         for (int r = 1; r < M; ++r) logit1 = (g == r) ? b0[r] : logit1;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+        {
+            const float gate = 1.0f / (1.0f + expf(-logit1));
+            if (g < M) acc += xns[(g * 4 + s1) * 32 + ilocal] * gate;
+        }
+#else
         if (g < M) {
             const float gate = 1.0f / (1.0f + expf(-logit1));
             acc += xn[g * 8192 + s1 * 2048 + i] * gate;
         }
+#endif
     }
     if (g < M) mixed[g * 2048 + i] = acc * 0.25f;
 }
