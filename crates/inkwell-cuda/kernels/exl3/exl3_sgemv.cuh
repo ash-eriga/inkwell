@@ -122,10 +122,86 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
     }
 }
 
+// Per-m x stride in floats: NC*4 keeps each lane group's token floats
+// 16-byte aligned; NC=4 would land m and m+2 on the same shared banks, so it
+// gets one extra 16-byte slot.
+__host__ __device__ constexpr int sgemv_xpad(int NC) { return NC == 4 ? 20 : NC * 4; }
+
+// Dense variant of the stream core: same decode and per-row FFMA order, but
+// the weight and x pointers advance by the row stride instead of remultiplying
+// the running row index, and each (row, m) block holds NC tokens' four x
+// values contiguously so a token's values land in one 16-byte shared load.
+template <int KA, int H, int NC>
+__device__ __forceinline__ void run_dense(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                          int tk_lo, int tk_hi, const float* __restrict__ xs,
+                                          int xstride, float (&a0)[NC], float (&a1)[NC]) {
+    constexpr int NW = 8 * KA + 4 * H;
+    const int t = static_cast<int>(threadIdx.x) & 31;
+    constexpr int R = 32 * NW;
+    int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
+    if (B < 0) B += R;
+    const int w0 = B >> 5, o = B & 31;
+    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
+    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const size_t stride = static_cast<size_t>(tn) * NW;
+    const uint32_t* q = tb + static_cast<size_t>(tn_i) * NW
+                           + static_cast<size_t>(tk_lo) * stride;
+    constexpr int XP = sgemv_xpad(NC);
+    constexpr int XROW = 4 * XP;
+    const float* xp = xs + (t & 3) * XP;
+    const auto row = [&](const uint32_t* qrow, const float* xrow) {
+        const uint32_t W0 = __ldg(qrow + w0), W1 = __ldg(qrow + w1), W2 = __ldg(qrow + w2);
+        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
+        uint32_t pp[8];
+#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
+        pp[0] = mul16(win<SG_D(0)>(hi, lo));
+        pp[1] = mul16(win<SG_D(1)>(hi, lo));
+        pp[2] = mul16(win<SG_D(2)>(hi, lo));
+        pp[3] = mul16(win<SG_D(3)>(hi, lo));
+        pp[4] = mul16(win<SG_D(4)>(hi, lo));
+        pp[5] = mul16(win<SG_D(5)>(hi, lo));
+        pp[6] = mul16(win<SG_D(6)>(hi, lo));
+        pp[7] = mul16(win<SG_D(7)>(hi, lo));
+#undef SG_D
+        float f[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) f[j] = static_cast<float>(static_cast<int>(bytesum_u32(pp[j], 0u)));
+#pragma unroll
+        for (int tt = 0; tt < NC; ++tt) {
+            const float4 xv = *reinterpret_cast<const float4*>(xrow + tt * 4);
+            a0[tt] = fmaf(xv.x, f[0], a0[tt]);
+            a0[tt] = fmaf(xv.y, f[1], a0[tt]);
+            a0[tt] = fmaf(xv.z, f[2], a0[tt]);
+            a0[tt] = fmaf(xv.w, f[3], a0[tt]);
+            a1[tt] = fmaf(xv.x, f[4], a1[tt]);
+            a1[tt] = fmaf(xv.y, f[5], a1[tt]);
+            a1[tt] = fmaf(xv.z, f[6], a1[tt]);
+            a1[tt] = fmaf(xv.w, f[7], a1[tt]);
+        }
+    };
+    int nrows = tk_hi - tk_lo;
+    if (nrows & 1) {
+        row(q, xp);
+        q += stride;
+        xp += XROW;
+        --nrows;
+    }
+    for (int r = 0; r < nrows; r += 2) {
+        row(q, xp);
+        row(q + stride, xp + XROW);
+        q += 2 * stride;
+        xp += 2 * XROW;
+    }
+}
+
 // Dense M-token GEMV, same contract as `gemv_batch`: grid (ceil(tn/8), nky),
 // block 256 = 8 warps = 8 tile columns; writes
-// t[(z*NC + tt) * (tn*16) + tn_i*16 + col(+8)] per z slice. x planes for the
-// block's k range are staged in dynamic smem: NC * tkc * 16 floats.
+// t[(z*NC + tt) * (tn*16) + tn_i*16 + col(+8)] per z slice. x planes are
+// staged in dynamic smem in chunks of CH rows (NC tokens per row, permuted
+// for the float4 x reads in `run_dense`); the host reserves
+// sgemv_dense_smem_bytes rows' worth of shared memory.
+// M=1 keeps the original token-major layout and unrolled row loop; the
+// interleaved chunked layout is used for batched M=2..5.
 template <int NC, int KA, int H>
 __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                                               const float* __restrict__ xh,
@@ -133,92 +209,195 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                                               int tk, int tn, int ka, int halfk) {
     extern __shared__ __align__(16) float xs[];
     __shared__ float red[8 * NC];
-    const int n = tn * 16;
-    const int tkc = (tk + gridDim.y - 1) / gridDim.y;
-    const int tk_lo = blockIdx.y * tkc;
-    const int tk_hi = min(tk_lo + tkc, tk);
-    const int kk = ka * 2 + halfk;
-    const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
-    const int span = e_hi - e_lo;
-    // prologue: stage this block's k range of every x row and reduce each
-    // row's sum(x) (the affine epilogue applies row tt's sum to row tt's
-    // columns once per z slice)
-    float sx[NC];
-#pragma unroll
-    for (int tt = 0; tt < NC; ++tt) {
-        float s = 0.f;
-        float* dst = xs + tt * span;
-        for (int e = e_lo + static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
-            const float v = xh[static_cast<size_t>(tt) * tk * 16 + e];
-            s += v;
-            dst[e - e_lo] = v;
-        }
-#pragma unroll
-        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-        if ((threadIdx.x & 31) == 0) red[(threadIdx.x >> 5) * NC + tt] = s;
-        sx[tt] = 0.f;  // block-wide value assembled after the barrier
-    }
-    __syncthreads();
-#pragma unroll
-    for (int tt = 0; tt < NC; ++tt) {
-        float a = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) a += red[i * NC + tt];
-        sx[tt] = a;
-    }
-    const int tn_i = blockIdx.x * 8 + static_cast<int>(threadIdx.x >> 5);
-    const bool live = tn_i < tn;
-    float a0[NC], a1[NC];
-#pragma unroll
-    for (int tt = 0; tt < NC; ++tt) {
-        a0[tt] = 0.f;
-        a1[tt] = 0.f;
-    }
-    if (tk_hi > tk_lo && live) {
-        if constexpr (KA != 0) {
-            run<KA, H, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1);
-        } else switch (kk) {
-            case 3: run<1, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 4: run<2, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 5: run<2, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 6: run<3, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 7: run<3, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 8: run<4, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 10: run<5, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            case 12: run<6, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-            default: return;
-        }
-    }
-#pragma unroll
-    for (int tt = 0; tt < NC; ++tt) {
-        a0[tt] += __shfl_xor_sync(0xffffffffu, a0[tt], 1);
-        a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 1);
-        a0[tt] += __shfl_xor_sync(0xffffffffu, a0[tt], 2);
-        a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 2);
-    }
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-    if ((lane & 3) == 0) {
-        float kinv, koff;
-        affine_consts(kinv, koff);
-        float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n
-                        + static_cast<size_t>(tn_i) * 16 + static_cast<size_t>(lane >> 2)];
-#pragma unroll
+    if constexpr (NC == 1) {
+        const int n = tn * 16;
+        const int tkc = (tk + gridDim.y - 1) / gridDim.y;
+        const int tk_lo = blockIdx.y * tkc;
+        const int tk_hi = min(tk_lo + tkc, tk);
+        const int kk = ka * 2 + halfk;
+        const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
+        const int span = e_hi - e_lo;
+        // prologue: stage this block's k range of every x row and reduce each
+        // row's sum(x) (the affine epilogue applies row tt's sum to row tt's
+        // columns once per z slice)
+        float sx[NC];
+    #pragma unroll
         for (int tt = 0; tt < NC; ++tt) {
-            dst[static_cast<size_t>(tt) * n] = fmaf(kinv, a0[tt], koff * sx[tt]);
-            dst[static_cast<size_t>(tt) * n + 8] = fmaf(kinv, a1[tt], koff * sx[tt]);
+            float s = 0.f;
+            float* dst = xs + tt * span;
+            for (int e = e_lo + static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
+                const float v = xh[static_cast<size_t>(tt) * tk * 16 + e];
+                s += v;
+                dst[e - e_lo] = v;
+            }
+    #pragma unroll
+            for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+            if ((threadIdx.x & 31) == 0) red[(threadIdx.x >> 5) * NC + tt] = s;
+            sx[tt] = 0.f;  // block-wide value assembled after the barrier
+        }
+        __syncthreads();
+    #pragma unroll
+        for (int tt = 0; tt < NC; ++tt) {
+            float a = 0.f;
+    #pragma unroll
+            for (int i = 0; i < 8; ++i) a += red[i * NC + tt];
+            sx[tt] = a;
+        }
+        const int tn_i = blockIdx.x * 8 + static_cast<int>(threadIdx.x >> 5);
+        const bool live = tn_i < tn;
+        float a0[NC], a1[NC];
+    #pragma unroll
+        for (int tt = 0; tt < NC; ++tt) {
+            a0[tt] = 0.f;
+            a1[tt] = 0.f;
+        }
+        if (tk_hi > tk_lo && live) {
+            if constexpr (KA != 0) {
+                run<KA, H, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1);
+            } else switch (kk) {
+                case 3: run<1, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 4: run<2, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 5: run<2, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 6: run<3, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 7: run<3, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 8: run<4, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 10: run<5, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 12: run<6, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                default: return;
+            }
+        }
+    #pragma unroll
+        for (int tt = 0; tt < NC; ++tt) {
+            a0[tt] += __shfl_xor_sync(0xffffffffu, a0[tt], 1);
+            a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 1);
+            a0[tt] += __shfl_xor_sync(0xffffffffu, a0[tt], 2);
+            a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 2);
+        }
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        if ((lane & 3) == 0) {
+            float kinv, koff;
+            affine_consts(kinv, koff);
+            float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n
+                            + static_cast<size_t>(tn_i) * 16 + static_cast<size_t>(lane >> 2)];
+    #pragma unroll
+            for (int tt = 0; tt < NC; ++tt) {
+                dst[static_cast<size_t>(tt) * n] = fmaf(kinv, a0[tt], koff * sx[tt]);
+                dst[static_cast<size_t>(tt) * n + 8] = fmaf(kinv, a1[tt], koff * sx[tt]);
+            }
+        }
+    } else {
+        const int n = tn * 16;
+        const int tkc = (tk + gridDim.y - 1) / gridDim.y;
+        const int tk_lo = blockIdx.y * tkc;
+        const int tk_hi = min(tk_lo + tkc, tk);
+        const int kk = ka * 2 + halfk;
+        const int tid = static_cast<int>(threadIdx.x);
+        const int xr = tid & 15;
+        const int xm = (xr & 7) >> 1;
+        const int xj = (xr & 1) + ((xr & 8) ? 2 : 0);
+        constexpr int XP = sgemv_xpad(NC);
+        const int xbase = ((tid >> 4) * 4 + xm) * XP + xj;
+        const int tn_i = blockIdx.x * 8 + static_cast<int>(threadIdx.x >> 5);
+        const bool live = tn_i < tn;
+        float sx[NC];
+        float a0[NC], a1[NC];
+    #pragma unroll
+        for (int tt = 0; tt < NC; ++tt) {
+            sx[tt] = 0.f;
+            a0[tt] = 0.f;
+            a1[tt] = 0.f;
+        }
+        constexpr int CH = (KA == 6 ? 32 : 64);
+        constexpr int NK = CH / 16;
+        if (tk_hi > tk_lo) {
+            for (int c = tk_lo; c < tk_hi; c += CH) {
+                const int rows = min(CH, tk_hi - c);
+    #pragma unroll
+                for (int k = 0; k < NK; ++k) {
+                    if (tid + k * 256 < rows * 16) {
+                        const int e = c * 16 + tid + k * 256;
+                        const int xo = xbase + k * 64 * XP;
+    #pragma unroll
+                        for (int tt = 0; tt < NC; ++tt) {
+                            const float v = xh[static_cast<size_t>(tt) * tk * 16 + e];
+                            sx[tt] += v;
+                            xs[xo + tt * 4] = v;
+                        }
+                    }
+                }
+                const bool last = c + CH >= tk_hi;
+                if (last) {
+    #pragma unroll
+                    for (int tt = 0; tt < NC; ++tt) {
+                        float s = sx[tt];
+    #pragma unroll
+                        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+                        if ((threadIdx.x & 31) == 0) red[(threadIdx.x >> 5) * NC + tt] = s;
+                    }
+                }
+                __syncthreads();
+                if (live) {
+                    if constexpr (KA != 0) {
+                        run_dense<KA, H, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1);
+                    } else switch (kk) {
+                        case 3: run_dense<1, 1, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 4: run_dense<2, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 5: run_dense<2, 1, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 6: run_dense<3, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 7: run_dense<3, 1, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 8: run_dense<4, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 10: run_dense<5, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 12: run_dense<6, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        default: break;
+                    }
+                }
+                if (!last) __syncthreads();
+            }
+        } else {
+            if ((threadIdx.x & 31) == 0) {
+    #pragma unroll
+                for (int tt = 0; tt < NC; ++tt) red[(threadIdx.x >> 5) * NC + tt] = 0.f;
+            }
+            __syncthreads();
+        }
+    #pragma unroll
+        for (int tt = 0; tt < NC; ++tt) {
+            float a = 0.f;
+    #pragma unroll
+            for (int i = 0; i < 8; ++i) a += red[i * NC + tt];
+            sx[tt] = a;
+        }
+    #pragma unroll
+        for (int tt = 0; tt < NC; ++tt) {
+            a0[tt] += __shfl_xor_sync(0xffffffffu, a0[tt], 1);
+            a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 1);
+            a0[tt] += __shfl_xor_sync(0xffffffffu, a0[tt], 2);
+            a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 2);
+        }
+        const int lane = static_cast<int>(threadIdx.x) & 31;
+        if ((lane & 3) == 0) {
+            float kinv, koff;
+            affine_consts(kinv, koff);
+            float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n
+                            + static_cast<size_t>(tn_i) * 16 + static_cast<size_t>(lane >> 2)];
+    #pragma unroll
+            for (int tt = 0; tt < NC; ++tt) {
+                dst[static_cast<size_t>(tt) * n] = fmaf(kinv, a0[tt], koff * sx[tt]);
+                dst[static_cast<size_t>(tt) * n + 8] = fmaf(kinv, a1[tt], koff * sx[tt]);
+            }
         }
     }
 }
 
 template <int NC>
-__global__ void __launch_bounds__(256) gemv_s(const uint32_t* trel, const float* xh, float* t,
-                                              int tk, int tn, int ka, int halfk) {
+__global__ void __launch_bounds__(256, NC == 1 ? 5 : 4) gemv_s(const uint32_t* trel, const float* xh, float* t,
+                                                 int tk, int tn, int ka, int halfk) {
     gemv_s_body<NC, 0, 0>(trel, xh, t, tk, tn, ka, halfk);
 }
 
 template <int NC, int KA, int H>
-__global__ void __launch_bounds__(256) gemv_s_rate(const uint32_t* trel, const float* xh, float* t,
-                                                   int tk, int tn) {
+__global__ void __launch_bounds__(256, NC == 1 ? 8 : 4) gemv_s_rate(const uint32_t* trel, const float* xh, float* t,
+                                                      int tk, int tn) {
     gemv_s_body<NC, KA, H>(trel, xh, t, tk, tn, KA, H);
 }
 
@@ -233,10 +412,21 @@ inline int dense_rate_index(int ka, int halfk) {
     }
 }
 
+// Shared bytes reserved for gemv_s/gemv_s_rate: NC=1 keeps the full
+// token-major stage, batched kernels use at most CH rows per block.
+inline size_t sgemv_dense_smem_bytes(int nc, int ka, int halfk, int tk, int nky) {
+    const int tkc = (tk + nky - 1) / nky;
+    if (nc == 1) return static_cast<size_t>(tkc) * 64;
+    const int ch = (ka == 6 && halfk == 0) ? 32 : 64;
+    const int rows = tkc < ch ? tkc : ch;
+    return static_cast<size_t>(rows) * 16 * sgemv_xpad(nc);
+}
+
 template <int NC>
 inline void launch_strict(const uint32_t* trel, const float* xh, float* t,
                           int tk, int tn, int ka, int halfk, dim3 grid,
-                          size_t bytes, cudaStream_t st) {
+                          cudaStream_t st) {
+    const size_t bytes = sgemv_dense_smem_bytes(NC, ka, halfk, tk, grid.y);
     switch (dense_rate_index(ka, halfk)) {
         case 0: gemv_s_rate<NC, 2, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 1: gemv_s_rate<NC, 3, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;

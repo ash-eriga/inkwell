@@ -34,7 +34,7 @@ extern "C" void inkwell_exl3_gemv_m1(const void* trel, const void* xh, void* t,
     if (64LL * tkc + 32 <= 48 * 1024
         && tn >= 64) {
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
-        exl3::sgemv::launch_strict<1>(tr, x, out, tk, tn, ka, halfk, grid, static_cast<size_t>(tkc) * 64, st);
+        exl3::sgemv::launch_strict<1>(tr, x, out, tk, tn, ka, halfk, grid, st);
         return;
     }
     const dim3 grid(static_cast<unsigned>(tn + 3) / 4, static_cast<unsigned>(nky));

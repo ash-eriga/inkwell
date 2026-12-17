@@ -356,55 +356,150 @@ __global__ void gemv_f16_vec_kernel(const unsigned short* __restrict__ w,
     }
 }
 
+__device__ __forceinline__ void hc_up_unpack_w(const uint4& pack, float2 wt[4]) {
+    const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        wt[j] = __half22float2(__halves2half2(__ushort_as_half(words[j] & 65535u),
+                                             __ushort_as_half(words[j] >> 16)));
+}
+
+__device__ __forceinline__ float hc_up_dot8(const float2 wt[4], const float4& a, const float4& b) {
+    float v = fmaf(wt[0].x, a.x, 0.0f);
+    v = fmaf(wt[0].y, a.y, v);
+    v = fmaf(wt[1].x, a.z, v);
+    v = fmaf(wt[1].y, a.w, v);
+    v = fmaf(wt[2].x, b.x, v);
+    v = fmaf(wt[2].y, b.y, v);
+    v = fmaf(wt[3].x, b.z, v);
+    v = fmaf(wt[3].y, b.w, v);
+    return v;
+}
+
+// Shared staging slots are padded from 2 to 3 float4 per lane so the 8 lanes
+// of a reduction group hit disjoint banks.
+template<int M>
+__device__ __forceinline__ void hc_up_stage(float4* staged, const float* __restrict__ lo) {
+    for (int j = threadIdx.x; j < M * 64; j += blockDim.x) {
+        const int r = j >> 6;
+        const int rem = j & 63;
+        staged[r * 96 + (rem >> 1) * 3 + (rem & 1)] = reinterpret_cast<const float4*>(lo)[j];
+    }
+    __syncthreads();
+}
+
+// Each column is owned by 8 lanes, one per bit-3..4 reduction group. Lanes
+// g..g+24 form the same xor tree as the 32-lane reduction, then the last
+// three shuffles combine lanes g = 0..7.
 template<int M>
 __global__ void q4_hc_up_pre_fused(const unsigned short* __restrict__ w,
     const float* __restrict__ lo, const float* __restrict__ xn, float* __restrict__ mixed) {
-    __shared__ float4 staged[M * 64];
-    for (int j = threadIdx.x; j < M * 64; j += 256)
-        staged[j] = reinterpret_cast<const float4*>(lo)[j];
-    __syncthreads();
-    const int lane = threadIdx.x & 31;
-    const int i = blockIdx.x * 8 + (threadIdx.x >> 5);
-    const auto* src = reinterpret_cast<const uint4*>(w) + i * 32 + lane;
-    uint4 pack = __ldg(src);
-    float sum = 0.0f;
-#pragma unroll 1
-    for (int s = 0; s < 4; ++s) {
-        const int col = s * 2048 + i;
-        uint4 next = {};
-        if (s < 3) next = __ldg(src + (s + 1) * 2048 * 32);
-        const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
-        float2 wt[4];
+    __shared__ float4 staged[M * 96];
+    hc_up_stage<M>(staged, lo);
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int g = lane & 7;
+    const int warp = tid >> 5;
+    const int wib = blockDim.x >> 5;
+    const int i = ((blockIdx.x * wib + warp) << 2) + (lane >> 3);
+    const auto* colbase = reinterpret_cast<const uint4*>(w) + static_cast<size_t>(i) * 32;
+    float acc = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            wt[j] = __half22float2(__halves2half2(__ushort_as_half(words[j] & 65535u),
-                                                 __ushort_as_half(words[j] >> 16)));
-        float row_logit = 0.0f;
+    for (int sp = 0; sp < 2; ++sp) {
+        const int s0 = 2 * sp;
+        const int s1 = s0 + 1;
+        float a0[M], b0[M], a1[M], b1[M];
+        {
+            const uint4 p0 = __ldg(colbase + g + s0 * 65536);
+            const uint4 p1 = __ldg(colbase + g + s1 * 65536);
+            float2 w0[4], w1[4];
+            hc_up_unpack_w(p0, w0);
+            hc_up_unpack_w(p1, w1);
+#pragma unroll
+            for (int r = 0; r < M; ++r) {
+                const float4 x = staged[r * 96 + g * 3];
+                const float4 y = staged[r * 96 + g * 3 + 1];
+                a0[r] = hc_up_dot8(w0, x, y);
+                b0[r] = hc_up_dot8(w1, x, y);
+            }
+        }
+        {
+            const int l = g + 16;
+            const uint4 p0 = __ldg(colbase + l + s0 * 65536);
+            const uint4 p1 = __ldg(colbase + l + s1 * 65536);
+            float2 w0[4], w1[4];
+            hc_up_unpack_w(p0, w0);
+            hc_up_unpack_w(p1, w1);
+#pragma unroll
+            for (int r = 0; r < M; ++r) {
+                const float4 x = staged[r * 96 + l * 3];
+                const float4 y = staged[r * 96 + l * 3 + 1];
+                a0[r] = a0[r] + hc_up_dot8(w0, x, y);
+                b0[r] = b0[r] + hc_up_dot8(w1, x, y);
+            }
+        }
+        {
+            const int l = g + 8;
+            const uint4 p0 = __ldg(colbase + l + s0 * 65536);
+            const uint4 p1 = __ldg(colbase + l + s1 * 65536);
+            float2 w0[4], w1[4];
+            hc_up_unpack_w(p0, w0);
+            hc_up_unpack_w(p1, w1);
+#pragma unroll
+            for (int r = 0; r < M; ++r) {
+                const float4 x = staged[r * 96 + l * 3];
+                const float4 y = staged[r * 96 + l * 3 + 1];
+                a1[r] = hc_up_dot8(w0, x, y);
+                b1[r] = hc_up_dot8(w1, x, y);
+            }
+        }
+        {
+            const int l = g + 24;
+            const uint4 p0 = __ldg(colbase + l + s0 * 65536);
+            const uint4 p1 = __ldg(colbase + l + s1 * 65536);
+            float2 w0[4], w1[4];
+            hc_up_unpack_w(p0, w0);
+            hc_up_unpack_w(p1, w1);
+#pragma unroll
+            for (int r = 0; r < M; ++r) {
+                const float4 x = staged[r * 96 + l * 3];
+                const float4 y = staged[r * 96 + l * 3 + 1];
+                a1[r] = a1[r] + hc_up_dot8(w0, x, y);
+                b1[r] = b1[r] + hc_up_dot8(w1, x, y);
+            }
+        }
 #pragma unroll
         for (int r = 0; r < M; ++r) {
-            const float4 a = staged[r * 64 + lane * 2];
-            const float4 b = staged[r * 64 + lane * 2 + 1];
-            float v = fmaf(wt[0].x, a.x, 0.0f);
-            v = fmaf(wt[0].y, a.y, v);
-            v = fmaf(wt[1].x, a.z, v);
-            v = fmaf(wt[1].y, a.w, v);
-            v = fmaf(wt[2].x, b.x, v);
-            v = fmaf(wt[2].y, b.y, v);
-            v = fmaf(wt[3].x, b.z, v);
-            v = fmaf(wt[3].y, b.w, v);
+            float v = a0[r] + a1[r];
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            a0[r] = v;
+        }
+        float logit0 = a0[0];
 #pragma unroll
-            for (int off = 16; off > 0; off >>= 1)
-                v += __shfl_xor_sync(0xffffffffu, v, off);
-            const float logit = __shfl_sync(0xffffffffu, v, 0);
-            if (lane == r) row_logit = logit;
+        for (int r = 1; r < M; ++r) logit0 = (g == r) ? a0[r] : logit0;
+        if (g < M) {
+            const float gate = 1.0f / (1.0f + expf(-logit0));
+            acc += xn[g * 8192 + s0 * 2048 + i] * gate;
         }
-        if (lane < M) {
-            const float gate = 1.0f / (1.0f + expf(-row_logit));
-            sum += xn[lane * 8192 + col] * gate;
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+            float v = b0[r] + b1[r];
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 2);
+            v += __shfl_xor_sync(0xffffffffu, v, 1);
+            b0[r] = v;
         }
-        pack = next;
+        float logit1 = b0[0];
+#pragma unroll
+        for (int r = 1; r < M; ++r) logit1 = (g == r) ? b0[r] : logit1;
+        if (g < M) {
+            const float gate = 1.0f / (1.0f + expf(-logit1));
+            acc += xn[g * 8192 + s1 * 2048 + i] * gate;
+        }
     }
-    if (lane < M) mixed[lane * 2048 + i] = sum * 0.25f;
+    if (g < M) mixed[g * 2048 + i] = acc * 0.25f;
 }
 
 __device__ __forceinline__ float4 f16_dp4a_load(const float* p) {
@@ -955,11 +1050,11 @@ void inkwell_qwen4_hc_up_pre_fused(const void* w, const float* lo, const float* 
     const auto* wt = static_cast<const unsigned short*>(w);
     const auto st = static_cast<cudaStream_t>(stream);
     switch (m) {
-        case 1: q4_hc_up_pre_fused<1><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
-        case 2: q4_hc_up_pre_fused<2><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
-        case 3: q4_hc_up_pre_fused<3><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
-        case 4: q4_hc_up_pre_fused<4><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
-        case 5: q4_hc_up_pre_fused<5><<<256, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 1: q4_hc_up_pre_fused<1><<<64, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 2: q4_hc_up_pre_fused<2><<<64, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 3: q4_hc_up_pre_fused<3><<<64, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 4: q4_hc_up_pre_fused<4><<<64, 256, 0, st>>>(wt, lo, xn, mixed); break;
+        case 5: q4_hc_up_pre_fused<5><<<64, 256, 0, st>>>(wt, lo, xn, mixed); break;
     }
 }
 

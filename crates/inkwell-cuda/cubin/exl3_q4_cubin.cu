@@ -25,6 +25,7 @@
 #include "../kernels/exl3/exl3_common.cuh"
 #include "../kernels/exl3/exl3_sgemv.cuh"
 #include "../kernels/exl3/exl3_moe_fused_k.cuh"
+#include "../kernels/exl3/exl3_moe_pascal.cuh"
 #include "../kernels/exl3/exl3_prefill_k.cuh"
 
 // hc batched f16 GEMV: copied verbatim from kernels/shared/elementwise.cu
@@ -176,6 +177,8 @@ struct Q4cState {
     CUfunction moe_dn[4] = {};
     CUfunction gemv_rate[5][4] = {};
     CUfunction moe_gu_rate[4][3] = {};
+    CUfunction moe_gu_split[4][2] = {};
+    CUfunction moe_dn_fast[4][2] = {};
     CUfunction f16 = nullptr;
     CUfunction had_in_pf = nullptr;
     CUfunction had_out_pf = nullptr;
@@ -270,6 +273,35 @@ extern "C" int inkwell_q4c_init() {
     for (int row = 0; row < 4; ++row)
         for (int rate = 0; rate < 3; ++rate)
             ok &= (g_q4c.moe_gu_rate[row][rate] = find(g_q4c.mod, gate_rate_names[row][rate])) != nullptr;
+    static const char* split_gu_names[4][2] = {
+        {"_Z10gate_splitILi1ELi512ELi2EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx",
+         "_Z10gate_splitILi1ELi512ELi4EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx"},
+        {"_Z10gate_splitILi2ELi512ELi2EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx",
+         "_Z10gate_splitILi2ELi512ELi4EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx"},
+        {"_Z10gate_splitILi3ELi512ELi2EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx",
+         "_Z10gate_splitILi3ELi512ELi4EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx"},
+        {"_Z10gate_splitILi4ELi512ELi2EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx",
+         "_Z10gate_splitILi4ELi512ELi4EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx"},
+    };
+    static const char* fast_dn_names[4][2] = {
+        {"_Z16down_specializedILi1ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
+         "_Z16down_specializedILi1ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
+        {nullptr,
+         "_Z16down_specializedILi2ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
+        {nullptr,
+         "_Z16down_specializedILi3ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
+        {nullptr,
+         nullptr},
+    };
+    if (prop.minor == 1) {
+        for (int row = 0; row < 4; ++row) {
+            for (int bit = 0; bit < 2; ++bit) {
+                g_q4c.moe_gu_split[row][bit] = find(g_q4c.mod, split_gu_names[row][bit]);
+                if (const char* name = fast_dn_names[row][bit])
+                    g_q4c.moe_dn_fast[row][bit] = find(g_q4c.mod, name);
+            }
+        }
+    }
     if (!ok) {
         fprintf(stderr, "q4c: disabled: cuModuleGetFunction failed\n");
         cuModuleUnload(g_q4c.mod);
@@ -300,7 +332,8 @@ extern "C" int inkwell_q4c_gemv_m1(const void* trel, const void* xh, void* t,
         const int rate = exl3::sgemv::dense_rate_index(ka, halfk);
         const CUfunction f = rate < 0 ? g_q4c.gemv_m1_s : g_q4c.gemv_rate[0][rate];
         return cuLaunchKernel(f, grid.x, grid.y, 1, 256, 1, 1,
-                              static_cast<size_t>(tkc) * 64, (CUstream)st, kp, nullptr)
+                              exl3::sgemv::sgemv_dense_smem_bytes(1, ka, halfk, tk, nky),
+                              (CUstream)st, kp, nullptr)
                    == CUDA_SUCCESS ? 1 : 0;
     }
     const dim3 grid(static_cast<unsigned>(tn + 3) / 4, static_cast<unsigned>(nky));
@@ -325,7 +358,8 @@ extern "C" int inkwell_q4c_gemv_mb(const void* trel, const void* xh, void* t, in
         const int rate = exl3::sgemv::dense_rate_index(ka, halfk);
         const CUfunction f = rate < 0 ? g_q4c.gemv_mb_s[i] : g_q4c.gemv_rate[nm - 1][rate];
         return cuLaunchKernel(f, grid.x, grid.y, 1, 256, 1, 1,
-                              static_cast<size_t>(nm) * tkc * 64, (CUstream)st, kp, nullptr)
+                              exl3::sgemv::sgemv_dense_smem_bytes(nm, ka, halfk, tk, nky),
+                              (CUstream)st, kp, nullptr)
                    == CUDA_SUCCESS ? 1 : 0;
     }
     const dim3 grid(static_cast<unsigned>(tn + 3) / 4, static_cast<unsigned>(nky));
@@ -350,6 +384,12 @@ extern "C" int inkwell_q4c_moe_gu(const void* bank, long long slot_bytes,
                     &x, &gu, &xh, &rows, &n_use, &k, &n, &ka, &halfk,
                     &ogt, &ogs, &ogv, &out, &ous, &ouv};
     const int rate = exl3::gate_rate_index(ka, halfk);
+    if (k == 2048 && n == 512 && halfk == 0 && (ka == 2 || ka == 4)) {
+        const CUfunction split = g_q4c.moe_gu_split[np - 1][ka / 2 - 1];
+        if (split && cuLaunchKernel(split, grid.x, grid.y, grid.z, 512, 1, 1,
+                                    static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)
+                         == CUDA_SUCCESS) return 1;
+    }
     const CUfunction f = rate < 0 ? g_q4c.moe_gu[np - 1] : g_q4c.moe_gu_rate[np - 1][rate];
     return cuLaunchKernel(f, grid.x, grid.y, grid.z, 256, 1, 1,
                           static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)
@@ -369,6 +409,12 @@ extern "C" int inkwell_q4c_moe_dn(const void* bank, long long slot_bytes,
                     static_cast<unsigned>(n >> 7));
     void* kp[17] = {&bank, &slot_bytes, &item_slot, &item_pairs, &item_np, &seg,
                     &act, &dn, &rows, &n_use, &k, &n, &ka, &halfk, &ot, &os, &ov};
+    if (k == 512 && n == 2048 && halfk == 0 && (ka == 2 || ka == 4)) {
+        const CUfunction fast = g_q4c.moe_dn_fast[np - 1][ka / 2 - 1];
+        if (fast && cuLaunchKernel(fast, grid.x, grid.y, 1, 256, 1, 1,
+                                   static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)
+                        == CUDA_SUCCESS) return 1;
+    }
     return cuLaunchKernel(g_q4c.moe_dn[np - 1], grid.x, grid.y, 1, 256, 1, 1,
                           static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)
                == CUDA_SUCCESS ? 1 : 0;
