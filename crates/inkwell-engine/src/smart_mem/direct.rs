@@ -23,6 +23,7 @@ pub(super) struct Direct {
 impl Direct {
     pub(super) fn free_slots(&self) -> usize { self.free.len() }
     pub(super) fn resident_slots(&self) -> usize { self.slots.len() }
+    pub(super) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
 
     fn configure(&mut self, slots: usize, stride: usize) {
         if slots == 0 { return; }
@@ -101,6 +102,29 @@ fn pool_budget_preserves_reserve_and_cache_cap() {
     assert_eq!(pinned_slots(Some(1800), 300, MIB, 4096 * MIB, 3072 * MIB), 300);
     assert_eq!(pinned_slots(Some(1800), 900, MIB, 4096 * MIB, 3072 * MIB), 512);
     assert_eq!(pinned_slots(Some(0), 900, MIB, 4096 * MIB, 3072 * MIB), 0);
+}
+
+#[test]
+fn pressure_discards_anonymous_slots_before_pinned_slots() {
+    let _gpu = inkwell_cuda::GpuContext::open(0).expect("native CUDA test");
+    let mut cache = SmartMemory::new("auto", 4, 4096).expect("cache");
+    cache.direct.configure(2, cache.slab.stride);
+    assert_eq!(cache.direct.free_slots(), 2);
+    cache.reserve = 3072 * MIB;
+    cache.tier = Some(super::MemoryTier::RamActive);
+    cache.target = 4;
+    for expert in 0..4 {
+        assert!(cache.admit((0, expert), &[u8::try_from(expert).unwrap(); 4096]));
+    }
+    cache.update(&super::PressureSample { available: 3071 * MIB, ..Default::default() });
+    assert_eq!(cache.target, 2);
+    assert_eq!(cache.resident(), 2);
+    assert_eq!(cache.direct.resident_slots(), 2);
+    let mut out = [0; 4096];
+    assert!(cache.copy_hit((0, 1), &mut out));
+    assert_eq!(out, [1; 4096]);
+    assert!(!cache.has_hit((0, 2)));
+    assert!(!cache.has_hit((0, 3)));
 }
 
 pub(crate) struct Lease {

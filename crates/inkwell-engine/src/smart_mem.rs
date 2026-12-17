@@ -172,7 +172,9 @@ impl SmartMemory {
             if psi >= 20.0 {
                 deficit = deficit.max(resident.saturating_mul(self.slab.stride) / 4).max(256 * MIB);
             }
-            target = resident.saturating_sub(deficit.div_ceil(self.slab.stride));
+            // Removing a pinned expert only returns its buffer to the pool.
+            target = resident.saturating_sub(deficit.div_ceil(self.slab.stride))
+                .max(self.direct.resident_slots());
             if target == 0 { MemoryTier::SsdOffload } else { MemoryTier::RamConstrained }
         } else {
             match old_tier {
@@ -209,18 +211,18 @@ impl SmartMemory {
     }
 
     fn evict(&mut self) {
-        if let Some(i) = self.take_victim() {
+        if let Some(i) = self.take_victim(false) {
             self.slab.release(i);
             self.free.push(i);
         }
     }
 
-    fn take_victim(&mut self) -> Option<usize> {
+    fn take_victim(&mut self, allow_pinned: bool) -> Option<usize> {
         if self.keys.is_empty() { return None; }
         for _ in 0..self.slots.len().saturating_mul(2) {
             let i = self.hand;
             self.hand = (i + 1) % self.slots.len();
-            if self.direct.leased(i) { continue; }
+            if if allow_pinned { self.direct.leased(i) } else { self.direct.is_pinned(i) } { continue; }
             let Some((key, touched)) = self.slots[i].as_mut() else { continue; };
             if std::mem::replace(touched, false) { continue; }
             self.keys.remove(key);
@@ -250,7 +252,7 @@ impl SmartMemory {
         }
         // Replacement reuses the resident pages; only pressure trimming discards them.
         let i = if full {
-            let Some(i) = self.take_victim() else { return false; };
+            let Some(i) = self.take_victim(true) else { return false; };
             i
         } else {
             self.free.pop().expect("free slot")
