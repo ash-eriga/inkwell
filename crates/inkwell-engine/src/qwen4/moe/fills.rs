@@ -141,7 +141,9 @@ pub(crate) fn stage_fills(
                     if fill_block(md, sources, geom, layer, expert, host)? {
                         sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    guard.admit((layer, expert), host);
+                    if guard.admit((layer, expert), host) {
+                        md.advise_dontneed_tensors(sources.get(layer, expert).iter());
+                    }
                     enqueue(slot, &block)?;
                 }
             }

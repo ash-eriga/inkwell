@@ -158,7 +158,9 @@ impl ExpertSources {
                         let e = u32::try_from(i % self.n_expert).expect("expert index");
                         image.fill(0);
                         fill_block(&w.dir, self, &w.expert_geom[l as usize], l, e, &mut image)?;
-                        cache.admit((l, e), &image);
+                        if cache.admit((l, e), &image) {
+                            w.dir.advise_dontneed_tensors(self.get(l, e).iter());
+                        }
                     }
                 }
                 self.fill_threads = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.fill_threads;

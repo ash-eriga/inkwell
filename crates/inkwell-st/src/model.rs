@@ -33,6 +33,30 @@ fn offset_advice_crosses_pages_and_stops_at_tensor_end() {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn releasing_tensor_pages_preserves_data_on_refault() {
+    let root = std::env::temp_dir().join(format!("inkwell-release-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let mut header = br#"{"row":{"dtype":"U8","shape":[8193],"data_offsets":[0,8193]}}"#.to_vec();
+    header.resize(4088, b' ');
+    let mut file = 4088_u64.to_le_bytes().to_vec();
+    file.extend(header);
+    file.resize(4096 + 8193, 0x5a);
+    std::fs::write(root.join("test.safetensors"), file).unwrap();
+    let model = ModelDir::open(&root).unwrap();
+    let tensor = &model.tensors()[0];
+    let before = model.data(tensor).unwrap().to_vec();
+    assert_eq!(before.len(), 8193);
+    assert!(before.iter().all(|&b| b == 0x5a));
+    model.advise_dontneed_tensors([tensor]);
+    assert_eq!(model.data(tensor).unwrap(), before.as_slice());
+    model.advise_dontneed_tensors([tensor]);
+    assert_eq!(model.data(tensor).unwrap(), before.as_slice());
+    drop(model);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(super) fn whole_pages(start: u64, end: u64, page: u64) -> Option<(i64, i64)> {
     if !page.is_power_of_two() {
         return None;
@@ -45,7 +69,7 @@ pub(super) fn whole_pages(start: u64, end: u64, page: u64) -> Option<(i64, i64)>
 }
 
 #[cfg(target_os = "linux")]
-fn coalesced_spans(mut spans: Vec<(u32, usize, usize)>) -> impl Iterator<Item = (u32, usize, usize)> {
+fn coalesced_spans<T: Ord + Copy>(mut spans: Vec<(u32, T, T)>) -> impl Iterator<Item = (u32, T, T)> {
     spans.sort_unstable();
     let mut spans = spans.into_iter().peekable();
     std::iter::from_fn(move || {
@@ -322,6 +346,42 @@ impl ModelDir {
         for (shard, start, end) in coalesced_spans(spans) {
             let _ = self.shards[shard as usize].mmap.advise_range(Advice::WillNeed, start, end - start);
         }
+    }
+
+    /// Best-effort release of the full file pages wholly inside the supplied
+    /// tensors: `MADV_DONTNEED` on the immutable mapping clears our PTEs, then
+    /// `POSIX_FADV_DONTNEED` drops the clean page cache for the same spans.
+    pub fn advise_dontneed_tensors<'a>(&self, tensors: impl IntoIterator<Item = &'a TensorEntry>) {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn getpagesize() -> std::ffi::c_int;
+                fn posix_fadvise(fd: std::ffi::c_int, offset: i64, len: i64, advice: std::ffi::c_int) -> std::ffi::c_int;
+            }
+            // SAFETY: getpagesize has no preconditions.
+            let Ok(page) = u64::try_from(unsafe { getpagesize() }) else { return; };
+            if page == 0 { return; }
+            let spans = tensors.into_iter().filter_map(|t| {
+                let shard = self.shards.get(t.shard as usize)?;
+                let start = shard.data_start.checked_add(t.offset)?;
+                let end = start.checked_add(t.len)?;
+                if t.len == 0 || end > shard.mmap.len() as u64 { return None; }
+                let (start, len) = whole_pages(start, end, page)?;
+                Some((t.shard, start, start.checked_add(len)?))
+            }).collect();
+            for (shard, start, end) in coalesced_spans(spans) {
+                let Some(map) = self.shards.get(shard as usize) else { continue; };
+                let Ok(off) = usize::try_from(start) else { continue; };
+                let Ok(len) = usize::try_from(end - start) else { continue; };
+                // SAFETY: immutable file-backed mapping; whole pages inside the mapped file.
+                let _ = unsafe { map.mmap.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, off, len) };
+                // SAFETY: live fd, validated file-relative range; advice is nonbinding.
+                let _ = unsafe { posix_fadvise(map.file.as_raw_fd(), start, end - start, 4) };
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        let _ = tensors;
     }
 
     /// Drop the mapped pages intersecting a tensor byte range.

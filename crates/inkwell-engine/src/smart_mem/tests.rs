@@ -101,10 +101,41 @@ fn constrained_and_ssd_never_grow() {
         cache.tier = Some(tier);
         cache.target = target;
         assert!(!cache.can_preload());
-        cache.admit((0, 1), &[1; 4096]);
+        assert!(!cache.admit((0, 1), &[1; 4096]));
         assert!(cache.keys.is_empty());
         assert_eq!(cache.free.len(), 3);
     }
+}
+
+#[test]
+fn admission_reports_only_newly_stored_experts() {
+    let mut cache = SmartMemory::new("all", 3, 4096).unwrap();
+    cache.tier = Some(MemoryTier::RamActive);
+    cache.target = 0;
+    assert!(!cache.admit((0, 0), &[1; 4096]));
+    cache.target = 2;
+    cache.tier = Some(MemoryTier::SsdOffload);
+    assert!(!cache.admit((0, 0), &[1; 4096]));
+    assert!(cache.keys.is_empty());
+    cache.tier = Some(MemoryTier::RamActive);
+    assert!(cache.admit((0, 0), &[1; 4096]));
+    assert!(!cache.admit((0, 0), &[9; 4096]));
+    let mut out = [0; 4096];
+    assert!(cache.copy_hit((0, 0), &mut out));
+    assert_eq!(out, [1; 4096]);
+    assert!(cache.admit((0, 1), &[2; 4096]));
+    assert!(!cache.can_preload());
+    cache.tier = Some(MemoryTier::RamConstrained);
+    cache.target = 3;
+    assert!(!cache.admit((0, 2), &[3; 4096]));
+    assert_eq!(cache.resident(), 2);
+    cache.target = 2;
+    assert!(cache.admit((0, 2), &[3; 4096]));
+    assert_eq!(cache.resident(), 2);
+    assert!(cache.has_hit((0, 0)));
+    assert!(!cache.has_hit((0, 1)));
+    assert!(cache.copy_hit((0, 2), &mut out));
+    assert_eq!(out, [3; 4096]);
 }
 
 #[test]

@@ -240,17 +240,17 @@ impl SmartMemory {
         true
     }
 
-    pub(crate) fn admit(&mut self, key: Key, src: &[u8]) {
-        if self.target == 0 || self.keys.contains_key(&key) { return; }
+    pub(crate) fn admit(&mut self, key: Key, src: &[u8]) -> bool {
+        if self.target == 0 || self.keys.contains_key(&key) { return false; }
         let full = self.keys.len() >= self.target;
         match self.tier {
             Some(MemoryTier::RamActive) => {}
             Some(MemoryTier::RamConstrained) if full => {}
-            _ => return,
+            _ => return false,
         }
         // Replacement reuses the resident pages; only pressure trimming discards them.
         let i = if full {
-            let Some(i) = self.take_victim() else { return; };
+            let Some(i) = self.take_victim() else { return false; };
             i
         } else {
             self.free.pop().expect("free slot")
@@ -260,6 +260,7 @@ impl SmartMemory {
         self.slots[i] = Some((key, false));
         self.keys.insert(key, i);
         crate::qwen4::profile::count("smart_ram_promotions", 1);
+        true
     }
 
     pub(crate) fn can_preload(&self) -> bool {
