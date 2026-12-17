@@ -183,7 +183,7 @@ impl SmartMemory {
                 Some(MemoryTier::RamConstrained) if spare < 640 * MIB || psi >= 8.0 => MemoryTier::RamConstrained,
                 _ if spare < 384 * MIB || psi >= 12.0 => MemoryTier::RamConstrained,
                 _ => {
-                    let grow = spare.saturating_sub(FILE_CACHE_HEADROOM).saturating_mul(3) / 4 / self.slab.stride;
+                    let grow = spare.saturating_sub(512 * MIB).saturating_mul(3) / 4 / self.slab.stride;
                     target = resident.saturating_add(grow).saturating_add(self.direct.free_slots()).min(self.slots.len());
                     MemoryTier::RamActive
                 }
@@ -266,11 +266,24 @@ impl SmartMemory {
     pub(crate) fn can_preload(&self) -> bool {
         self.tier == Some(MemoryTier::RamActive) && self.keys.len() < self.target
     }
+
+    pub(crate) fn admit_scan(&mut self, key: Key, src: &[u8]) -> bool {
+        self.can_preload() && self.admit(key, src)
+    }
 }
 
 
 impl SmartMemory {
     pub(crate) fn resident(&self) -> usize { self.keys.len() }
+
+    pub(crate) fn audit(&self, gpu: impl Iterator<Item = Key>) -> (usize, usize, usize, usize, usize, usize) {
+        let (gpu, shared) = gpu.fold((0, 0), |(count, shared), key| {
+            (count + 1, shared + usize::from(self.keys.contains_key(&key)))
+        });
+        let pinned = self.direct.free_slots();
+        let payload = self.direct.resident_slots();
+        (gpu, shared, self.keys.len(), self.target, pinned + payload, payload)
+    }
 }
 #[cfg(test)]
 mod tests;

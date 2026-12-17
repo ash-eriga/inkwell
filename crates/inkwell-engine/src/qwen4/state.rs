@@ -206,8 +206,19 @@ impl Scratch {
         })
     }
 
-    pub(super) fn new_tiled(arena: &mut inkwell_cuda::arena::VramArena, rows: usize) -> Result<Self> {
-        Self::from_specs(arena, rows, Self::tiled_specs(rows))
+    #[expect(clippy::fn_params_excessive_bools, reason = "compact is restricted to checked expert geometry")]
+    pub(super) fn new_tiled(arena: &mut inkwell_cuda::arena::VramArena, rows: usize, compact: bool) -> Result<Self> {
+        Self::from_specs(arena, rows, Self::tiled_specs(rows).map(|(name, elems, eb)| {
+            // Grouped tiles and the single-expert fallback reuse this plane.
+            // The small-NP gate/up kernel keeps its transform in shared memory.
+            (name, if compact && name == "moe_xh" { rows * 9216 } else { elems }, eb)
+        }))
+    }
+
+    pub(super) fn set_res(&mut self, res: DeviceSlice) {
+        let (_, plane) = self.planes.iter_mut().find(|(name, _)| *name == "res").expect("residual plane");
+        debug_assert_eq!(plane.s.len(), res.len());
+        plane.s = res;
     }
 
     pub(super) fn has_head(&self) -> bool {

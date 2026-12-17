@@ -27,7 +27,7 @@ pub(super) fn run_fused(
         if mask.contains(&false) {
             run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,
                 ring, h2d, compute, ev, scratch, dp, Some((&mask, false)))?;
-            stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d, dp)?;
+            stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d, dp, route.scan)?;
             ev.record(h2d)?;
             compute.wait_event(ev)?;
             return run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,
@@ -118,7 +118,7 @@ fn run_fused_wave(
     }
     // stage the misses on the h2d stream (parallel host copies)
     if wave.is_none() && !route.staged {
-        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp)?;
+        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, route.scan)?;
     }
     let n_items = items.len();
     let descriptors = scratch.all("moe_host_desc");

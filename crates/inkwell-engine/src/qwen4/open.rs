@@ -45,7 +45,11 @@ impl Engine {
         let prefill_rows = prefill::pf_rows();
         let resources = runtime.resources();
         let ceiling = vram_ceiling(total, resources.vram_cap_mib, resources.vram_reserve_mib);
-        let fixed_scratch = SCRATCH_CAP + prefill::scratch_budget(prefill_rows);
+        let nvfp4 = resources.kv_mode == inkwell_core::runtime_config::KvMode::Nvfp4Ram;
+        // CUDA free memory falls after opening the context as modules and
+        // host mappings are used. Do not spend that headroom on the bank.
+        let driver_headroom = if nvfp4 && prefill_rows > MAX_ROWS { mib(384) } else { 0 };
+        let fixed_scratch = SCRATCH_CAP + prefill::scratch_budget(prefill_rows) + driver_headroom;
         let perm_cap = perm_budget(free, total, ceiling, fixed_scratch);
         if perm_cap == 0 {
             let used_mib = total.saturating_sub(free) / mib(1);
@@ -70,7 +74,6 @@ impl Engine {
             &gpu.streams.h2d,
         )?;
         let cap = ctx_capacity();
-        let nvfp4 = resources.kv_mode == inkwell_core::runtime_config::KvMode::Nvfp4Ram;
         let mut plan = build_plan(&w, &mut perm, &mut ring, &gpu, cap, nvfp4, prefill_rows)?;
         let mut sources = ExpertSources::build(&w.dir, w.config.n_layer, w.config.n_expert as usize)?;
         let mtp_sources = ExpertSources::build_mtp(&w.dir, w.config.n_expert as usize)?;
@@ -139,10 +142,21 @@ impl Engine {
                 mib_display(total.saturating_sub(free)), mib_display(perm_cap),
                 plan.bank.len() / plan.slot_bytes);
         }
-        let pager = Pager::new(
+        let layers = w.config.n_layer as usize;
+        let rolling = w.config.n_expert as usize * 2;
+        let fixed_per_layer = if dp.is_none() && sources.smart_enabled()
+            && inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() != Ok("1")
+        {
+            (plan.bank.len() / plan.slot_bytes).saturating_sub(rolling) / layers
+        } else {
+            0
+        };
+        sources.exclusive_slots = fixed_per_layer * layers;
+        let pager = Pager::partitioned(
             w.pager_layout(),
-            w.config.n_layer as usize,
+            layers,
             plan.bank.len(),
+            fixed_per_layer,
         );
         let mut mtp_pager = Pager::new(
             inkwell_pager::ExpertLayout {
@@ -184,6 +198,8 @@ impl Engine {
             mtp_pager.drain_fills(&mut Vec::new());
             gpu.streams.h2d.synchronize()?;
             ring.reset();
+            w.dir.advise_dontneed_tensors(w.dir.tensors().iter()
+                .filter(|t| t.name.starts_with("mtp.layers.") && t.name.contains(".mlp.experts.")));
         }
         #[cfg(target_os = "linux")]
         sources.configure_demand_reads(&w);

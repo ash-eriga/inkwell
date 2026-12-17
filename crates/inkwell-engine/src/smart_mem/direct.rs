@@ -22,6 +22,7 @@ pub(super) struct Direct {
 
 impl Direct {
     pub(super) fn free_slots(&self) -> usize { self.free.len() }
+    pub(super) fn resident_slots(&self) -> usize { self.slots.len() }
 
     fn configure(&mut self, slots: usize, stride: usize) {
         if slots == 0 { return; }

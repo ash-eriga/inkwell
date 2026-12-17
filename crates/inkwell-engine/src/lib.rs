@@ -310,8 +310,13 @@ impl Engine {
 
     /// Print Qwen4 decode profiling counters when enabled.
     pub fn profile_finish(&self, tokens: u64) {
-        if matches!(self, Self::Qwen4(_)) {
+        if let Self::Qwen4(q) = self {
             qwen4::profile::tokens(tokens);
+            if inkwell_core::runtime_config::RuntimeConfig::global()
+                .is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg)
+            {
+                let _ = q.engine.runtime_summary();
+            }
             qwen4::profile::dump();
             if let Err(error) = qwen4::profile::dump_events() {
                 eprintln!("decode timing: {error}");

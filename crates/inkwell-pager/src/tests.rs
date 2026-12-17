@@ -12,6 +12,27 @@ fn pager(n_slots: usize) -> Pager {
     Pager::new(layout(4, 8), 4, n_slots * 1024)
 }
 
+#[test]
+fn fixed_slots_choose_ranked_demand_and_survive_rolling_eviction() {
+    let mut p = Pager::partitioned(layout(4, 8), 4, 12 * 1024, 1);
+    assert_eq!(p.resolve(0, &[2, 3, 3]), [4, 0, 0]);
+    assert_eq!(p.fixed_resident(), 1);
+    assert_eq!((p.hits, p.misses), (1, 2));
+    assert_eq!(p.take_fills(), [(0, 3, 0), (0, 2, 4)]);
+    for layer in [1, 2, 3, 0, 1, 2, 3] {
+        assert!(!p.resolve(layer, &[0, 1, 2, 3, 4, 5, 6, 7]).contains(&NONE));
+        p.take_fills();
+    }
+    assert_eq!(p.fixed_resident(), 4);
+    assert_eq!(p.resolve(0, &[3]), [0]);
+    assert_eq!(p.take_fills(), [] as [(u32, u32, u32); 0]);
+    assert!(!p.take_evictions().contains(&(0, 3)));
+    p.clear_rolling();
+    assert_eq!(p.resident_keys().count(), 4);
+    assert_eq!(p.resolve(0, &[3, 2]), [0, 4]);
+    assert_eq!(p.take_fills(), [(0, 2, 4)]);
+}
+
 /// `slot_map[layer][expert]`, over the pager's flattened map.
 fn slot_at(p: &Pager, l: usize, e: usize) -> u32 {
     p.slot_map[l * p.layout.n_expert + e]

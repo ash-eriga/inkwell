@@ -3,6 +3,7 @@ use super::{TensorEntry, Weights, Result, fill_block, ModelDir, Error};
 /// Per-layer routed-expert tensors, cached for the demand fills.
 #[derive(Debug)]
 pub struct ExpertSources {
+    pub(in crate::qwen4) exclusive_slots: usize,
     pub(super) smart: Option<std::sync::Mutex<crate::smart_mem::SmartMemory>>,
     pub(super) fill_threads: usize,
     pub(super) fill_pool: Option<std::sync::Mutex<crate::smart_mem::fill::CopyPool>>,
@@ -87,6 +88,7 @@ mod host_ram_tests {
     #[test]
     fn partial_prefix_returns_exact_bytes_or_misses() {
         let sources = ExpertSources {
+            exclusive_slots: 0,
             smart: None,
             fill_threads: 1,
             fill_pool: None,
@@ -124,6 +126,10 @@ pub(in crate::qwen4) fn mem_available() -> usize {
 }
 
 impl ExpertSources {
+    pub(in crate::qwen4) fn smart_enabled(&self) -> bool {
+        self.smart.is_some()
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::qwen4) fn configure_demand_reads(&self, w: &Weights) {
         if self.smart.is_some() {
@@ -258,6 +264,7 @@ impl ExpertSources {
             }
         }
         Ok(Self {
+            exclusive_slots: 0,
             smart: None,
             fill_threads: 1,
             fill_pool: None,
@@ -280,6 +287,7 @@ impl ExpertSources {
             pieces.push(Self::one(md, &base)?);
         }
         Ok(Self {
+            exclusive_slots: 0,
             smart: None,
             fill_threads: 1,
             fill_pool: None,

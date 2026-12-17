@@ -257,6 +257,11 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
 
 impl Engine {
     pub(crate) fn runtime_summary(&self) -> crate::RuntimeSummary {
+        if self.dp.is_none() && inkwell_core::runtime_config::RuntimeConfig::global()
+            .is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg)
+        {
+            self.sources.log_residency(&self.pager);
+        }
         let (resident, total) = self.sources.residency();
         crate::RuntimeSummary {
             mtp_drafts: self.drafts, graphs_enabled: self.plan.graphs.on(),

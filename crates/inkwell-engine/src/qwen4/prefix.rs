@@ -10,6 +10,7 @@ pub(super) struct Checkpoint {
     prompt: Vec<u32>,
     boundary: usize,
     bytes: Vec<u8>,
+    captured: usize,
     qsa: Vec<(QsaMark, bool)>,
     ple_live: Option<usize>,
     mtp: (usize, usize, usize),
@@ -32,14 +33,21 @@ fn fits(bytes: usize, allocated: usize, available: usize, reserve: usize) -> boo
 
 impl Checkpoint {
     fn planes(&self, e: &Engine) -> Vec<DeviceSlice> {
-        let mut planes: Vec<_> = e.plan.rec.iter().flatten().flat_map(|s| [s.state, s.conv]).collect();
-        for (layer, (mark, on_device)) in e.plan.attn.iter().flatten().zip(&self.qsa) {
-            if *on_device && mark.acc_n != 0 {
-                planes.push(layer.acc_dev);
+        let mut planes = Vec::new();
+        let mut qsa = self.qsa.iter();
+        for (layer, (rec, attn)) in e.plan.rec.iter().zip(&e.plan.attn).enumerate() {
+            if let Some(live) = self.ple_live.filter(|_| layer == 1) {
+                planes.push(e.plan.ple.as_ref().expect("checkpoint PLE").hist[live]);
             }
-        }
-        if let Some(live) = self.ple_live {
-            planes.push(e.plan.ple.as_ref().expect("checkpoint PLE").hist[live]);
+            if let Some(rec) = rec {
+                planes.extend([rec.state, rec.conv]);
+            }
+            if let Some(attn) = attn {
+                let (mark, on_device) = qsa.next().expect("checkpoint attention layer");
+                if *on_device && mark.acc_n != 0 {
+                    planes.push(attn.acc_dev);
+                }
+            }
         }
         if !e.reclaim_mtp {
             planes.push(e.scratch.row("m_res_in", 0));
@@ -47,44 +55,76 @@ impl Checkpoint {
         planes
     }
 
-    fn transfer(&mut self, e: &mut Engine, restore: bool) -> Result<()> {
+    pub(super) fn begin_capture(&mut self) {
+        self.qsa.clear();
+        self.ple_live = None;
+        self.captured = 0;
+    }
+
+    fn capture_plane(&mut self, e: &mut Engine, plane: DeviceSlice) -> Result<()> {
+        let stream = &e.gpu.streams.compute;
+        let len = plane.len();
+        let stage = e.ring.alloc(len)?;
+        sys::memcpy_async(stage.ptr().cast(), plane.as_const_ptr().cast(), len,
+            sys::MEMCPY_D2H, stream.raw())?;
+        stream.synchronize()?;
+        let end = self.captured + len;
+        self.bytes[self.captured..end].copy_from_slice(&stage.as_slice()[..len]);
+        self.captured = end;
+        e.ring.reset();
+        Ok(())
+    }
+
+    pub(super) fn capture_layer(&mut self, e: &mut Engine, layer: usize) -> Result<()> {
+        e.gpu.streams.compute.synchronize()?;
+        e.ring.reset();
+        if let Some(ple) = e.plan.ple.as_ref().filter(|_| layer == 1) {
+            self.ple_live = Some(ple.live);
+            self.capture_plane(e, ple.hist[ple.live])?;
+        }
+        if let Some(rec) = &e.plan.rec[layer] {
+            for plane in [rec.state, rec.conv] {
+                self.capture_plane(e, plane)?;
+            }
+        }
+        if let Some(attn) = &e.plan.attn[layer] {
+            let mark = attn.mark();
+            let on_device = attn.acc_on_device;
+            self.qsa.push((mark, on_device));
+            if on_device && mark.acc_n != 0 {
+                self.capture_plane(e, attn.acc_dev)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_capture(&mut self, e: &mut Engine, pos: usize) -> Result<()> {
+        self.mtp = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
+        if !e.reclaim_mtp {
+            e.gpu.streams.compute.synchronize()?;
+            e.ring.reset();
+            self.capture_plane(e, e.scratch.row("m_res_in", 0))?;
+        }
+        self.boundary = pos;
+        Ok(())
+    }
+
+    fn restore(&mut self, e: &mut Engine) -> Result<()> {
         let stream = &e.gpu.streams.compute;
         stream.synchronize()?;
         e.ring.reset();
         let mut offset = 0;
         for plane in self.planes(e) {
             let len = plane.len();
-            let bytes = &mut self.bytes[offset..offset + len];
             let mut stage = e.ring.alloc(len)?;
-            if restore {
-                stage.as_mut_slice()[..len].copy_from_slice(bytes);
-                sys::memcpy_async(plane.as_ptr().cast(), stage.ptr().cast(),
-                    len, sys::MEMCPY_H2D, stream.raw())?;
-                stream.synchronize()?;
-            } else {
-                sys::memcpy_async(stage.ptr().cast(), plane.as_const_ptr().cast(),
-                    len, sys::MEMCPY_D2H, stream.raw())?;
-                stream.synchronize()?;
-                bytes.copy_from_slice(&stage.as_slice()[..len]);
-            }
+            stage.as_mut_slice()[..len].copy_from_slice(&self.bytes[offset..offset + len]);
+            sys::memcpy_async(plane.as_ptr().cast(), stage.ptr().cast(), len,
+                sys::MEMCPY_H2D, stream.raw())?;
+            stream.synchronize()?;
             e.ring.reset();
             offset += len;
         }
-        Ok(())
-    }
-
-    pub(super) fn capture(&mut self, e: &mut Engine, pos: usize) -> Result<()> {
-        self.qsa.clear();
-        self.qsa.extend(e.plan.attn.iter().flatten().map(|at| (at.mark(), at.acc_on_device)));
-        self.ple_live = e.plan.ple.as_ref().map(|ple| ple.live);
-        self.mtp = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
-        self.transfer(e, false)?;
-        self.boundary = pos;
-        Ok(())
-    }
-
-    fn restore(&mut self, e: &mut Engine) -> Result<()> {
-        self.transfer(e, true)?;
+        debug_assert_eq!(offset, self.captured);
         for (at, &(mark, on_device)) in e.plan.attn.iter_mut().flatten().zip(&self.qsa) {
             // Backing cells and completed QSA pools are append-only; discard
             // later seats and pending writeback without copying the prefix.

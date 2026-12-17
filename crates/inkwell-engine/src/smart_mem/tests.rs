@@ -1,14 +1,16 @@
 use super::*;
 
 #[test]
-fn admission_preserves_file_cache_headroom() {
-    let mut cache = SmartMemory::new("all", 4, 2 * MIB).expect("cache");
+fn admission_keeps_cushion_before_using_three_quarters_of_spare_ram() {
+    let mut cache = SmartMemory::new("all", 512, 2 * MIB).expect("cache");
     cache.reserve = 3072 * MIB;
     cache.tier = Some(MemoryTier::RamActive);
     cache.update(&PressureSample { available: 4100 * MIB, ..PressureSample::default() });
-    assert_eq!(cache.target, 1);
-    cache.admit((0, 0), &[1]);
-    cache.update(&PressureSample { available: 4096 * MIB, ..PressureSample::default() });
+    assert_eq!(cache.target, 193);
+    assert!(cache.admit((0, 0), &[1]));
+    cache.update(&PressureSample { available: 4000 * MIB, ..PressureSample::default() });
+    assert_eq!(cache.target, 157);
+    cache.update(&PressureSample { available: 3572 * MIB, ..PressureSample::default() });
     assert_eq!(cache.target, 1);
     assert_eq!(cache.resident(), 1);
 }
@@ -91,6 +93,32 @@ fn replacement_reuses_the_cold_slot_in_both_ram_tiers() {
 }
 
 #[test]
+fn scan_admits_only_into_active_headroom() {
+    let mut cache = SmartMemory::new("all", 3, 4096).unwrap();
+    cache.tier = Some(MemoryTier::RamActive);
+    cache.target = 2;
+    cache.admit((0, 0), &[1; 4096]);
+    cache.admit_scan((1, 0), &[2; 4096]);
+    let original = cache.keys.clone();
+    for tier in [MemoryTier::RamActive, MemoryTier::RamConstrained, MemoryTier::SsdOffload] {
+        cache.tier = Some(tier);
+        for id in 1..10 { cache.admit_scan((1, id), &[3; 4096]); }
+        assert_eq!(cache.keys, original);
+        assert_eq!(cache.hand, 0);
+    }
+    let mut out = [0; 4096];
+    assert!(cache.copy_hit((1, 0), &mut out));
+    assert_eq!(out, [2; 4096]);
+    cache.tier = Some(MemoryTier::RamConstrained);
+    cache.admit((2, 0), &[3; 4096]);
+    assert!(!cache.has_hit((0, 0)));
+    assert!(cache.has_hit((2, 0)));
+    cache.target = 3;
+    cache.admit_scan((2, 1), &[4; 4096]);
+    assert!(!cache.has_hit((2, 1)));
+}
+
+#[test]
 fn constrained_and_ssd_never_grow() {
     let mut cache = SmartMemory::new("all", 3, 4096).unwrap();
     for (tier, target) in [
@@ -147,7 +175,8 @@ fn seeded_pressure_stress_and_all_preload() {
     for step in 0..1000_u32 {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         let (avail, psi) = match step % 10 {
-            0 | 1 => (4864, 0.0),
+            0 => (3840, 0.0),
+            1 => (4864, 0.0),
             2 => (3072 - 1 - seed as usize % 50, 0.0),
             3..=6 => (3456 + seed as usize % 256, 0.0),
             7 => (3900, 20.0),
@@ -176,7 +205,7 @@ fn seeded_pressure_stress_and_all_preload() {
             cache.admit((step, id), &[1]);
             id += 1;
         }
-        if step == 0 { assert_eq!(cache.keys.len(), 288); }
+        if step == 0 { assert_eq!(cache.keys.len(), 96); }
         if step % 10 == 1 { assert_eq!(cache.keys.len(), 512); }
         assert_eq!(cache.keys.len(), cache.slots.iter().flatten().count());
         assert_eq!(cache.keys.len() + cache.free.len(), cache.slots.len());

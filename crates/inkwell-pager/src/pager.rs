@@ -26,6 +26,8 @@ pub struct Pager {
     tail: [u32; N_CLASS],
     /// head of the singly-linked free list (slot indices), NONE if full
     free_head: u32,
+    fixed_next: Vec<u32>,
+    fixed_slots: u32,
     /// flattened `slot_map[layer * n_expert + expert]` -> slot or NONE,
     /// one contiguous allocation so a lookup is a single indexed load
     slot_map: Vec<u32>,
@@ -69,8 +71,21 @@ impl Pager {
     /// `bytes_per_expert` does not cover every layer.
     #[must_use]
     pub fn new(layout: ExpertLayout, n_layers: usize, cache_bytes: usize) -> Self {
+        Self::partitioned(layout, n_layers, cache_bytes, 0)
+    }
+
+    /// Reserve an equal number of non-evictable demand slots per layer.
+    /// At least one full layer must fit in the rolling bank.
+    ///
+    /// # Panics
+    /// Invalid pool geometry or insufficient rolling slots.
+    #[must_use]
+    pub fn partitioned(layout: ExpertLayout, n_layers: usize, cache_bytes: usize, fixed_per_layer: usize) -> Self {
         let slot_bytes = layout.slot_bytes().max(1);
         let n_slots = cache_bytes / slot_bytes;
+        let fixed = n_layers * fixed_per_layer;
+        assert!(fixed_per_layer == 0 || (fixed_per_layer <= layout.n_expert &&
+            n_slots.saturating_sub(fixed) >= layout.n_expert));
         assert!(
             n_slots >= 1,
             "pager needs >= 1 slot: cache_bytes {cache_bytes} < slot_bytes {slot_bytes}"
@@ -93,7 +108,9 @@ impl Pager {
             slots,
             head: [NONE; N_CLASS],
             tail: [NONE; N_CLASS],
-            free_head: 0,
+            free_head: fixed as u32,
+            fixed_next: (0..n_layers).filter(|_| fixed != 0).map(|l| (l * fixed_per_layer) as u32).collect(),
+            fixed_slots: fixed as u32,
             slot_map,
             class_len: [0; N_CLASS],
             class_layer: vec![0; N_CLASS * n_layers],
@@ -112,6 +129,69 @@ impl Pager {
     #[must_use]
     pub fn n_slots(&self) -> usize {
         self.slots.len()
+    }
+
+    /// Iterate over the currently assigned slot keys.
+    pub fn resident_keys(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.slots.iter().filter(|s| s.layer != NONE).map(|s| (s.layer, s.expert))
+    }
+
+    /// Count live assignments, not reserved capacity, in the fixed bank.
+    #[must_use]
+    pub fn fixed_resident(&self) -> usize {
+        self.slots[..self.fixed_slots as usize].iter().filter(|s| s.layer != NONE).count()
+    }
+
+    /// Reset request-local rolling assignments, leaving fixed weights live.
+    /// The caller must have completed all queued fills.
+    pub fn clear_rolling(&mut self) {
+        let n = self.n_expert as usize;
+        let len = self.slots.len();
+        for i in self.fixed_slots as usize..len {
+            let slot = &mut self.slots[i];
+            if slot.layer != NONE {
+                self.slot_map[slot.layer as usize * n + slot.expert as usize] = NONE;
+            }
+            *slot = Slot { layer: NONE, expert: NONE, lru_prev: NONE, lru_next: NONE,
+                free_next: if i + 1 < len { (i + 1) as u32 } else { NONE }, uses: 0 };
+        }
+        self.free_head = self.fixed_slots;
+        self.head.fill(NONE);
+        self.tail.fill(NONE);
+        self.class_len.fill(0);
+        self.class_layer.fill(0);
+        self.evictions.clear();
+        self.fills.clear();
+        self.pending_fill.fill(NONE);
+        self.hits = 0;
+        self.misses = 0;
+        self.prefetch_bytes = 0;
+    }
+
+    fn populate_fixed(&mut self, layer: u32, ids: &[u32]) {
+        let l = layer as usize;
+        let Some(&start) = self.fixed_next.get(l) else { return; };
+        let end = self.fixed_slots / self.n_layers() as u32 * (layer + 1);
+        if start == end { return; }
+        let n = self.n_expert as usize;
+        let base = l * n;
+        let mut counts = vec![0usize; n];
+        for &id in ids {
+            if let Some(count) = counts.get_mut(id as usize) { *count += 1; }
+        }
+        let mut ranked: Vec<_> = counts.into_iter().enumerate()
+            .filter(|&(e, count)| count > 0 && self.slot_map[base + e] == NONE)
+            .collect();
+        ranked.sort_unstable_by_key(|&(e, count)| (std::cmp::Reverse(count), e));
+        for (slot, (expert, _)) in (start..end).zip(ranked) {
+            let i = slot as usize;
+            self.slots[i].layer = layer;
+            self.slots[i].expert = expert as u32;
+            self.slot_map[base + expert] = slot;
+            self.pending_fill[i] = self.fills.len() as u32;
+            self.fills.push((layer, expert as u32, slot));
+            self.fixed_next[l] = slot + 1;
+        }
     }
 
     /// Pop the head of the free list — O(1).
@@ -286,6 +366,7 @@ impl Pager {
         }
         let n_e = self.n_expert;
         let base = l * n_e as usize;
+        self.populate_fixed(layer, ids);
         for &e in ids {
             if e >= n_e {
                 out.push(NONE);
@@ -300,6 +381,14 @@ impl Pager {
                 };
                 self.evict_into(v, layer, e);
                 out.push(v);
+            } else if slot < self.fixed_slots {
+                if self.slots[slot as usize].uses == 0 {
+                    self.slots[slot as usize].uses = 1;
+                    self.misses += 1;
+                } else {
+                    self.hits += 1;
+                }
+                out.push(slot);
             } else {
                 self.hits += 1;
                 self.touch(slot);

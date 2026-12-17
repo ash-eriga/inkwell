@@ -168,11 +168,14 @@ impl Weights {
         // MTP expert tier (pager fills) and the embedding table (per-token
         // gathers) are re-read from the mmaps; drop the rest so the expert
         // tier keeps the page cache.
-        for t in md.tensors() {
-            let keep = t.name.contains(".mlp.experts.") || t.name.contains("embed_tokens");
-            if !keep {
-                md.drop_tensor_pages(t)?;
-            }
+        let uploaded = md.tensors().iter().filter(|t| {
+            !t.name.contains(".mlp.experts.") && !t.name.contains("embed_tokens")
+        });
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        md.advise_dontneed_tensors(uploaded);
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        for t in uploaded {
+            md.drop_tensor_pages(t)?;
         }
         // (A WILLNEED prefault of the expert tier was tried here and
         // reverted: under the 9 GiB cgroup cap the kernel evicts the pages

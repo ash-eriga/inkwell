@@ -44,6 +44,7 @@ pub(crate) fn stage_fills(
     ring: &mut PinnedRing,
     h2d: &CudaStream,
     dp: Option<&Dp>,
+    scan: bool,
 ) -> Result<()> {
     if fills.is_empty() {
         return Ok(());
@@ -141,7 +142,10 @@ pub(crate) fn stage_fills(
                     if fill_block(md, sources, geom, layer, expert, host)? {
                         sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    if guard.admit((layer, expert), host) {
+                    let admitted = if (slot as usize) < sources.exclusive_slots { false }
+                        else if scan { guard.admit_scan((layer, expert), host) }
+                        else { guard.admit((layer, expert), host) };
+                    if admitted || (slot as usize) < sources.exclusive_slots {
                         md.advise_dontneed_tensors(sources.get(layer, expert).iter());
                     }
                     enqueue(slot, &block)?;

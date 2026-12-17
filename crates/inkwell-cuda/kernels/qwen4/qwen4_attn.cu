@@ -686,9 +686,6 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
     int pos0, int n_qh, int n_kvh, float scale) {
     static_assert(DH == 256 && TILE == 4, "FP16 staging geometry");
     const int ratio = n_qh / n_kvh;
-    __shared__ float sk[2][TILE][DH];
-    __shared__ float sv[2][TILE][DH];
-    __shared__ int valid[2][TILE];
     const int row = blockIdx.x;
     const int kh = blockIdx.y;
     const int warp = threadIdx.x >> 5;
@@ -697,9 +694,6 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
     const int h = kh * ratio + warp;
     const bool active = warp < ratio;
     const int count = counts[row];
-    const int end = NVFP4 ? pos0 : pos0 + row + 1;
-    const bool dense = !NVFP4 && count < 0;
-    const int T = dense ? end : max(0, min(count, 2056));
     const long long q_pitch = (long long)n_qh * DH;
 
     float qreg[ELEMS];
@@ -715,81 +709,115 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
     float m = -INFINITY;
     float l = 0.0f;
 
-    auto shared_index = [](int i) { return NVFP4 ? i ^ (i >> 5) : i; };
-    auto stage = [&](int start, int bank) {
-        const int buf = warp >> 1;
-        const int j = start + buf;
-        const int t = j >= T ? -1 : dense ? j : __ldg(ids + (long long)row * 2056 + j);
-        const bool live = t >= 0 && t < end;
-        // One producer publishes validity; the tile barrier also publishes K/V.
-        if ((warp & 1) == 0 && lane == 0) {
-            valid[bank][buf] = live;
-        }
-        if (live) {
-            if (NVFP4) {
-                const auto* cell = reinterpret_cast<const unsigned char*>(kv)
-                    + (long long)t * q4_nvfp4::cell_bytes;
-                const bool value = (warp & 1) != 0;
-                float* dst = value ? sv[bank][buf] : sk[bank][buf];
-                const int at = lane * 8;
-                const unsigned char* codes = cell + (value ? 256 : 0) + kh * 128;
-                const float scale = q4_nvfp4::scale(__ldg(cell + (value ? 544 : 512) + kh * 16 + lane / 2));
-                const unsigned packed = __ldg(reinterpret_cast<const unsigned*>(codes) + lane);
-#pragma unroll
-                for (int i = 0; i < 8; ++i)
-                    dst[shared_index(at + i)] = q4_nvfp4::decode((packed >> (4 * i)) & 15, scale);
-                return;
-            }
-            const __half* cell = kv + ((long long)t * 2 * n_kvh + kh) * DH;
-            const bool value = (warp & 1) != 0;
-            const __half* src = cell + (value ? n_kvh * DH : 0);
-            float* dst = value ? sv[bank][buf] : sk[bank][buf];
-            const uint4 packed = __ldg(reinterpret_cast<const uint4*>(src) + lane);
-            const unsigned words[4] = {packed.x, packed.y, packed.z, packed.w};
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                __half2_raw pair;
-                pair.x = static_cast<unsigned short>(words[i]);
-                pair.y = static_cast<unsigned short>(words[i] >> 16);
-                const float2 converted = __half22float2(__half2(pair));
-                dst[lane * 8 + i * 2] = converted.x;
-                dst[lane * 8 + i * 2 + 1] = converted.y;
-            }
-        }
-    };
+    if constexpr (NVFP4) {
+        static_assert(TILE == 4);
+        constexpr int PAD = 34;
+        __shared__ __align__(16) float sk[2][TILE][8 * PAD];
+        __shared__ __align__(16) float sv[2][TILE][8 * PAD];
+        __shared__ __align__(16) int valid[2][TILE];
 
-    if (T > 0) {
-        stage(0, 0);
-        __syncthreads();
-    }
-    for (int j0 = 0; j0 < T; j0 += TILE) {
-        const int bank = (j0 / TILE) & 1;
-        if (!NVFP4 && !(valid[bank][0] | valid[bank][1] | valid[bank][2] | valid[bank][3])) {
-            break;
-        }
-        if (j0 + TILE < T) {
-            stage(j0 + TILE, bank ^ 1);
-        }
-        if constexpr (NVFP4) {
-            static_assert(TILE == 4);
-            const auto dot = [&](int u) {
-                float v = -INFINITY;
-                if (valid[bank][u] && active) {
-                    v = 0.0f;
+        const int end = pos0;
+        const int T = max(0, min(count, 2056));
+        const int buf = warp >> 1;
+        const bool is_value = (warp & 1) != 0;
+        const int base_slot = (lane >> 2) * PAD + (lane & 3) * 8;
+        const unsigned char* kv_u8 = reinterpret_cast<const unsigned char*>(kv);
+        const int codes_off = (is_value ? 256 : 0) + kh * 128 + lane * 4;
+        const int scale_off = (is_value ? 544 : 512) + kh * 16 + lane / 2;
+        const int* ids_row = ids + (long long)row * 2056;
+
+        const auto fetch_id = [&](int start) -> int {
+            const int j = start + buf;
+            return j >= T ? -1 : __ldg(ids_row + j);
+        };
+        const auto load_cell = [&](int t, unsigned& packed, unsigned& scale_byte) {
+            const unsigned char* cell = kv_u8 + static_cast<unsigned>(t) * q4_nvfp4::cell_bytes;
+            packed = __ldg(reinterpret_cast<const unsigned*>(cell + codes_off));
+            scale_byte = __ldg(cell + scale_off);
+        };
+        const auto publish_valid = [&](int bank, bool live) {
+            if ((warp & 1) == 0 && lane == 0) {
+                valid[bank][buf] = live;
+            }
+        };
+        const auto store_cell = [&](int bank, unsigned packed, unsigned scale_byte) {
+            const float sc = q4_nvfp4::scales[min(scale_byte, 127u)];
+            float* dst = is_value ? sv[bank][buf] : sk[bank][buf];
+            float2* dst2 = reinterpret_cast<float2*>(dst + base_slot);
 #pragma unroll
-                    for (int i = 0; i < ELEMS; ++i)
-                        v = fmaf(qreg[i], sk[bank][u][shared_index(i * 32 + lane)], v);
-                    v = q4_warp_sum(v) * scale;
-                    if (!isfinite(v)) v = -INFINITY;
-                }
-                return v;
-            };
-            const float l0 = dot(0), l1 = dot(1), l2 = dot(2), l3 = dot(3);
+            for (int j = 0; j < 4; ++j) {
+                const float v0 = q4_nvfp4::decode((packed >> (8 * j)) & 15u, sc);
+                const float v1 = q4_nvfp4::decode((packed >> (8 * j + 4)) & 15u, sc);
+                dst2[j] = make_float2(v0, v1);
+            }
+        };
+
+        int pending_id = -1;
+        if (T > 0) {
+            pending_id = fetch_id(TILE);
+            const int t0 = fetch_id(0);
+            const bool live0 = t0 >= 0 && t0 < end;
+            unsigned packed0 = 0;
+            unsigned sc0 = 0;
+            if (live0) load_cell(t0, packed0, sc0);
+            publish_valid(0, live0);
+            if (live0) store_cell(0, packed0, sc0);
+            __syncthreads();
+        }
+
+        for (int j0 = 0; j0 < T; j0 += TILE) {
+            const int bank = (j0 / TILE) & 1;
+            const bool has_next = (j0 + TILE < T);
+            int next_live = 0;
+            unsigned next_packed = 0;
+            unsigned next_sc = 0;
+            int next2_id = -1;
+            if (has_next) {
+                const int t = pending_id;
+                next_live = t >= 0 && t < end;
+                if (next_live) load_cell(t, next_packed, next_sc);
+                next2_id = fetch_id(j0 + 2 * TILE);
+            }
+            // All four cells are evaluated unconditionally; invalid cells are
+            // masked to -inf below, matching the per-cell skip exactly.
+            const int4 vv = *reinterpret_cast<const int4*>(&valid[bank][0]);
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+            for (int i = 0; i < ELEMS; ++i) {
+                const int idx = i * PAD + lane;
+                a0 = fmaf(qreg[i], sk[bank][0][idx], a0);
+                a1 = fmaf(qreg[i], sk[bank][1][idx], a1);
+                a2 = fmaf(qreg[i], sk[bank][2][idx], a2);
+                a3 = fmaf(qreg[i], sk[bank][3][idx], a3);
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float t0 = __shfl_xor_sync(0xffffffffu, a0, off);
+                const float t1 = __shfl_xor_sync(0xffffffffu, a1, off);
+                const float t2 = __shfl_xor_sync(0xffffffffu, a2, off);
+                const float t3 = __shfl_xor_sync(0xffffffffu, a3, off);
+                a0 += t0;
+                a1 += t1;
+                a2 += t2;
+                a3 += t3;
+            }
+            float l0 = a0 * scale;
+            float l1 = a1 * scale;
+            float l2 = a2 * scale;
+            float l3 = a3 * scale;
+            if (!isfinite(l0)) l0 = -INFINITY;
+            if (!isfinite(l1)) l1 = -INFINITY;
+            if (!isfinite(l2)) l2 = -INFINITY;
+            if (!isfinite(l3)) l3 = -INFINITY;
+            if (!vv.x) l0 = -INFINITY;
+            if (!vv.y) l1 = -INFINITY;
+            if (!vv.z) l2 = -INFINITY;
+            if (!vv.w) l3 = -INFINITY;
             const float tile_m = fmaxf(fmaxf(fmaxf(fmaxf(m, l0), l1), l2), l3);
             if (tile_m != -INFINITY) {
                 if (tile_m != m) {
-                    const float corr = __shfl_sync(0xffffffffu,
-                        lane == 0 ? expf(m - tile_m) : 0.0f, 0);
+                    float corr = expf(m - tile_m);
+                    asm volatile("" : "+f"(corr));
                     l *= corr;
 #pragma unroll
                     for (int i = 0; i < ELEMS; ++i) acc[i] *= corr;
@@ -797,56 +825,125 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
                 }
                 const auto accumulate = [&](int u, float logit) {
                     if (logit == -INFINITY) return;
-                    const float w = __shfl_sync(0xffffffffu,
-                        lane == 0 ? expf(logit - m) : 0.0f, 0);
-                    l += w;
-#pragma unroll
-                    for (int i = 0; i < ELEMS; ++i)
-                        acc[i] = fmaf(w, sv[bank][u][shared_index(i * 32 + lane)], acc[i]);
-                };
-                accumulate(0, l0); accumulate(1, l1);
-                accumulate(2, l2); accumulate(3, l3);
-            }
-        } else {
-        for (int u = 0; u < TILE; ++u) {
-            if (!valid[bank][u] || !active) {
-                continue;
-            }
-            float logit = 0.0f;
-#pragma unroll
-            for (int i = 0; i < ELEMS; ++i) {
-                logit = __fadd_rn(logit, __fmul_rn(qreg[i], sk[bank][u][shared_index(i * 32 + lane)]));
-            }
-            // Broadcast warp sum: every lane needs the same logit, or each lane
-            // runs its own softmax state.
-            logit = q4_warp_sum(logit);
-            logit *= scale;
-            if (!isfinite(logit)) {
-                logit = -INFINITY;
-            }
-            if (logit != -INFINITY) {
-                if (logit <= m) {
-                    const float w = __shfl_sync(0xffffffffu, lane == 0 ? expf(logit - m) : 0.0f, 0);
+                    float w = expf(logit - m);
+                    asm volatile("" : "+f"(w));
                     l += w;
 #pragma unroll
                     for (int i = 0; i < ELEMS; ++i) {
-                        acc[i] = fmaf(w, sv[bank][u][shared_index(i * 32 + lane)], acc[i]);
+                        acc[i] = fmaf(w, sv[bank][u][i * PAD + lane], acc[i]);
                     }
-                } else {
-                    const float corr = __shfl_sync(0xffffffffu, lane == 0 ? expf(m - logit) : 0.0f, 0);
-                    m = logit;
-                    l = l * corr + 1.0f;
+                };
+                if (l0 != -INFINITY && l1 != -INFINITY && l2 != -INFINITY && l3 != -INFINITY) {
+                    const auto accum_all = [&](int u, float logit) {
+                        float w = expf(logit - m);
+                        asm volatile("" : "+f"(w));
+                        l += w;
 #pragma unroll
-                    for (int i = 0; i < ELEMS; ++i) {
-                        acc[i] = fmaf(acc[i], corr, sv[bank][u][shared_index(i * 32 + lane)]);
+                        for (int i = 0; i < ELEMS; ++i) {
+                            acc[i] = fmaf(w, sv[bank][u][i * PAD + lane], acc[i]);
+                        }
+                    };
+                    accum_all(0, l0);
+                    accum_all(1, l1);
+                    accum_all(2, l2);
+                    accum_all(3, l3);
+                } else {
+                    accumulate(0, l0);
+                    accumulate(1, l1);
+                    accumulate(2, l2);
+                    accumulate(3, l3);
+                }
+            }
+            if (has_next) {
+                publish_valid(bank ^ 1, next_live != 0);
+                if (next_live) store_cell(bank ^ 1, next_packed, next_sc);
+                __syncthreads();
+            }
+            pending_id = next2_id;
+        }
+    } else {
+        __shared__ float sk[2][TILE][DH];
+        __shared__ float sv[2][TILE][DH];
+        __shared__ int valid[2][TILE];
+        const int end = pos0 + row + 1;
+        const bool dense = count < 0;
+        const int T = dense ? end : max(0, min(count, 2056));
+        const auto stage = [&](int start, int bank) {
+            const int buf = warp >> 1;
+            const int j = start + buf;
+            const int t = j >= T ? -1 : dense ? j : __ldg(ids + (long long)row * 2056 + j);
+            const bool live = t >= 0 && t < end;
+            if ((warp & 1) == 0 && lane == 0) {
+                valid[bank][buf] = live;
+            }
+            if (live) {
+                const __half* cell = kv + ((long long)t * 2 * n_kvh + kh) * DH;
+                const bool value = (warp & 1) != 0;
+                const __half* src = cell + (value ? n_kvh * DH : 0);
+                float* dst = value ? sv[bank][buf] : sk[bank][buf];
+                const uint4 packed = __ldg(reinterpret_cast<const uint4*>(src) + lane);
+                const unsigned words[4] = {packed.x, packed.y, packed.z, packed.w};
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    __half2_raw pair;
+                    pair.x = static_cast<unsigned short>(words[i]);
+                    pair.y = static_cast<unsigned short>(words[i] >> 16);
+                    const float2 converted = __half22float2(__half2(pair));
+                    dst[lane * 8 + i * 2] = converted.x;
+                    dst[lane * 8 + i * 2 + 1] = converted.y;
+                }
+            }
+        };
+
+        if (T > 0) {
+            stage(0, 0);
+            __syncthreads();
+        }
+        for (int j0 = 0; j0 < T; j0 += TILE) {
+            const int bank = (j0 / TILE) & 1;
+            if (!(valid[bank][0] | valid[bank][1] | valid[bank][2] | valid[bank][3])) {
+                break;
+            }
+            if (j0 + TILE < T) {
+                stage(j0 + TILE, bank ^ 1);
+            }
+            for (int u = 0; u < TILE; ++u) {
+                if (!valid[bank][u] || !active) {
+                    continue;
+                }
+                float logit = 0.0f;
+#pragma unroll
+                for (int i = 0; i < ELEMS; ++i) {
+                    logit = __fadd_rn(logit, __fmul_rn(qreg[i], sk[bank][u][i * 32 + lane]));
+                }
+                logit = q4_warp_sum(logit);
+                logit *= scale;
+                if (!isfinite(logit)) {
+                    logit = -INFINITY;
+                }
+                if (logit != -INFINITY) {
+                    if (logit <= m) {
+                        const float w = __shfl_sync(0xffffffffu, lane == 0 ? expf(logit - m) : 0.0f, 0);
+                        l += w;
+#pragma unroll
+                        for (int i = 0; i < ELEMS; ++i) {
+                            acc[i] = fmaf(w, sv[bank][u][i * 32 + lane], acc[i]);
+                        }
+                    } else {
+                        const float corr = __shfl_sync(0xffffffffu, lane == 0 ? expf(m - logit) : 0.0f, 0);
+                        m = logit;
+                        l = l * corr + 1.0f;
+#pragma unroll
+                        for (int i = 0; i < ELEMS; ++i) {
+                            acc[i] = fmaf(acc[i], corr, sv[bank][u][i * 32 + lane]);
+                        }
                     }
                 }
             }
-        }
-        }
-        if (j0 + TILE < T) {
-            // Publish the next bank and retire all reads of the current bank.
-            __syncthreads();
+            if (j0 + TILE < T) {
+                // Publish the next bank and retire all reads of the current bank.
+                __syncthreads();
+            }
         }
     }
 

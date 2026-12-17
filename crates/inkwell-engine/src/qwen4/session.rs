@@ -33,12 +33,14 @@ impl Engine {
             at.pools = 0;
         }
         // Only the host-only path has a single authoritative slot map.
-        if self.dp.is_some() || !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().residency_policy.keep_residency) {
+        if self.dp.is_some() {
             self.pager = Pager::new(
                 self.w.pager_layout(),
                 self.w.config.n_layer as usize,
                 self.plan.bank.len(),
             );
+        } else if !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().residency_policy.keep_residency) {
+            self.pager.clear_rolling();
         }
         self.sess = Sess::default();
     }

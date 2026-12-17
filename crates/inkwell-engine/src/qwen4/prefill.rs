@@ -12,7 +12,7 @@
 //! prefill returns, returning its VRAM to the decode budget.
 
 use inkwell_core::Result;
-use inkwell_cuda::arena::VramArena;
+use inkwell_cuda::arena::{DeviceSlice, VramArena};
 use inkwell_cuda::qwen4 as k;
 use inkwell_pager::Pager;
 
@@ -147,57 +147,114 @@ fn run_tiled(
         );
     }
     let mut pf_arena = VramArena::with_capacity(e.gpu.device, scratch_budget(rows))?;
-    let pf_scratch = Scratch::new_tiled(&mut pf_arena, rows)?;
-    let mut i = 0usize;
+    let compact = e.w.expert_geom.iter().all(|g| {
+        g.gate.k <= k::N_EMBD && g.gate.n <= 512 && g.down.n <= k::N_EMBD
+    });
+    let mut scratch = Scratch::new_tiled(&mut pf_arena, rows, compact)?;
+    let first_res = scratch.all("res");
+    let extra_chunks = if tokens.len() / rows >= 2
+        && e.dp.is_none() && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT
+    {
+        let alignment = inkwell_cuda::arena::ARENA_ALIGN;
+        let spare = pf_arena.cap().saturating_sub(pf_arena.used().next_multiple_of(alignment));
+        (spare / first_res.len()).min(tokens.len().div_ceil(rows) - 1)
+    } else {
+        0
+    };
+    let mut residuals = vec![first_res];
+    for _ in 0..extra_chunks {
+        residuals.push(pf_arena.alloc(first_res.len())?);
+    }
+    let mut i = 0;
     while i < tokens.len() {
-        let b = (tokens.len() - i).min(rows);
-        {
-            let res = pf_scratch.all("res");
-            e.place_embeddings_into(&tokens[i..i + b], &res)?;
-            super::profile::prefill_event("embeddings", &e.gpu.streams.compute)?;
-            let mut ctx = super::step::Ctx {
-                w: &e.w,
-                scratch: &pf_scratch,
-                ring: &mut e.ring,
-                compute: &e.gpu.streams.compute,
-                h2d: &e.gpu.streams.h2d,
-                h2d_ev: &e.h2d_ev,
-            };
-            let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
-            super::step::run_layers(
-                &mut ctx,
-                &mut e.plan,
-                &mut e.pager,
-                &e.sources,
-                e.dp.as_ref(),
-                b,
-                pos0 + i,
-                &history[start..],
-                &tokens[i..i + b],
-                None,
-                None,
-                super::step::HeadMode::Skip,
-            )?;
-        }
-        warm_drafter(e, Some(&pf_scratch), &tokens[i..i + b], pos0 + i, pos0 + tokens.len())?;
-        super::profile::prefill_event("warm_drafter", &e.gpu.streams.compute)?;
-        i += b;
-        if let Some((slot, at)) = &mut capture {
-            if pos0 + i == *at {
-                slot.capture(e, *at)?;
-            }
-        }
+        let end = (i + residuals.len() * rows).min(tokens.len());
+        let block_capture = capture.as_mut().filter(|(_, at)| (pos0 + i + 1..=pos0 + end).contains(at))
+            .map(|(slot, at)| (&mut **slot, *at));
+        run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture)?;
+        i = end;
     }
     // the head runs on the decode scratch: bring the final row's residual
     // into its row 0
     let last_at = (tokens.len() - 1) % rows;
-    let last = pf_scratch.row("res", last_at);
+    let last = scratch.row("res", last_at);
     let res0 = e.scratch.row("res", 0);
     k::conv_copy(&res0, &last, 8192, &e.gpu.streams.compute)?;
     if let Some(d) = &e.dp {
         d.invalidate(&e.gpu.streams.compute)?;
     }
     finish_head(e, tokens)
+}
+
+fn run_tiled_block(
+    e: &mut Engine,
+    scratch: &mut Scratch,
+    residuals: &[DeviceSlice],
+    tokens: &[u32],
+    block: std::ops::Range<usize>,
+    mut capture: Option<(&mut Checkpoint, usize)>,
+) -> Result<()> {
+    let rows = e.prefill_rows;
+    let pos0 = e.sess.tokens.len();
+    let chunks = (block.start..block.end).step_by(rows).enumerate();
+    for (tile, i) in chunks.clone() {
+        let end = (i + rows).min(block.end);
+        e.place_embeddings_into(&tokens[i..end], &residuals[tile])?;
+        super::profile::prefill_event("embeddings", &e.gpu.streams.compute)?;
+    }
+    if let Some((slot, _)) = &mut capture {
+        slot.begin_capture();
+    }
+    let device_pager = e.dp.is_some();
+    let scan = block.len() > rows;
+    let layers = if device_pager { 1 } else { e.w.config.n_layer };
+    for layer in 0..layers {
+        for (tile, i) in chunks.clone() {
+            scratch.set_res(residuals[tile]);
+            let chunk = &tokens[i..(i + rows).min(block.end)];
+            let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
+            let mut ctx = super::step::Ctx {
+                w: &e.w,
+                scratch,
+                ring: &mut e.ring,
+                compute: &e.gpu.streams.compute,
+                h2d: &e.gpu.streams.h2d,
+                h2d_ev: &e.h2d_ev,
+            };
+            if device_pager {
+                super::step::run_layers(
+                    &mut ctx, &mut e.plan, &mut e.pager, &e.sources, e.dp.as_ref(),
+                    chunk.len(), pos0 + i, &history[start..], chunk, None, None, super::step::HeadMode::Skip,
+                )?;
+            } else {
+                super::step::run_layer(
+                    &mut ctx, &mut e.plan, &mut e.pager, &e.sources, None,
+                    super::step::LayerBatch { layer, rows: chunk.len(), pos0: pos0 + i,
+                        committed: &history[start..], tokens: chunk },
+                    None, None, super::step::LayerMode::Prefill { scan },
+                )?;
+            }
+            if let Some((slot, _)) = capture.as_mut().filter(|(_, at)| pos0 + i + chunk.len() == *at) {
+                // Snapshot before the next tile advances this layer's recurrent state.
+                if device_pager {
+                    for il in 0..e.w.config.n_layer {
+                        slot.capture_layer(e, il as usize)?;
+                    }
+                } else {
+                    slot.capture_layer(e, layer as usize)?;
+                }
+            }
+        }
+    }
+    for (tile, i) in chunks {
+        scratch.set_res(residuals[tile]);
+        let end = (i + rows).min(block.end);
+        warm_drafter(e, Some(scratch), &tokens[i..end], pos0 + i, pos0 + tokens.len())?;
+        super::profile::prefill_event("warm_drafter", &e.gpu.streams.compute)?;
+        if let Some((slot, at)) = capture.as_mut().filter(|(_, at)| pos0 + end == *at) {
+            slot.finish_capture(e, *at)?;
+        }
+    }
+    Ok(())
 }
 
 /// One `push_cell` per prompt token, each conditioned on the trunk residual

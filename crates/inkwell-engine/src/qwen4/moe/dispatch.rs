@@ -10,6 +10,7 @@ pub struct Route {
     /// `(layer, expert, slot)` misses to stage
     pub fills: Vec<(u32, u32, u32)>,
     pub(crate) staged: bool,
+    pub(crate) scan: bool,
 }
 
 impl Route {
@@ -22,7 +23,7 @@ impl Route {
 #[test]
 fn fill_waves_cover_original_pairs_and_hits_do_not_alias_writes() {
     let route = Route { ids: vec![7, 8, 7, 9, 8], slots: vec![3, 5, 3, 4, 5],
-        fills: vec![(0, 8, 5)] , staged: true };
+        fills: vec![(0, 8, 5)], staged: true, scan: false };
     let mask = route.fill_mask();
     let (hits, misses): (Vec<_>, Vec<_>) = (0..route.slots.len()).partition(|&i| !mask[i]);
     assert_eq!(hits, [0, 2, 3]);
@@ -64,6 +65,7 @@ pub fn route_ids(
         slots,
         fills,
         staged: false,
+        scan: false,
     })
 }
 
@@ -163,7 +165,7 @@ pub fn experts_forward(
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream,
     // host copies in parallel).
     if !route.staged {
-        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp)?;
+        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, route.scan)?;
     }
     // The bank writes land on the h2d stream; the event the compute stream
     // waits on orders them before the miss decodes below read the bank, and

@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include "exl3_prefill_k.cuh"
+#include "exl3_pf_fused.cuh"
 
 extern "C" void inkwell_exl3_had_in_pf(const void* x, const void* suh, void* xh, int m, int k,
                                        void* stream) {
@@ -54,17 +55,19 @@ extern "C" void inkwell_exl3_gemm_pf(const void* trel, const void* xh, void* t, 
     }
 }
 
-static bool pf_dp4a_supported() {
-    static thread_local int supported = -1;
-    if (supported < 0) {
+static int pf_dp4a_capability() {
+    static thread_local int capability = -1;
+    if (capability < 0) {
         int device = 0, major = 0, minor = 0;
-        supported = cudaGetDevice(&device) == cudaSuccess
+        capability = cudaGetDevice(&device) == cudaSuccess
             && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess
             && cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess
-            && (major > 6 || (major == 6 && minor >= 1));
+            ? major * 10 + minor : 0;
     }
-    return supported != 0;
+    return capability;
 }
+
+static bool pf_dp4a_supported() { return pf_dp4a_capability() >= 61; }
 
 static void launch_dp4a(const uint32_t* trel, const int* q, const float* scales, float* t,
     int m, int tk, int tn, int ka, int hk, cudaStream_t st) {
@@ -102,15 +105,39 @@ extern "C" int inkwell_exl3_try_pf_fused(const uint32_t* trel, const float* x,
     }
     if (w) {
         const int n = tn * 16, k = tk * 16;
-        exl3_dequant_to_q8_kernel<<<dim3(tn / 4, tk / 2), 128, 0, st>>>(
-            trel, w, tn, ka, hk);
         const auto* x8 = reinterpret_cast<const int8_t*>(q);
         const auto* dx = reinterpret_cast<const float2*>(scales);
-        if (m > 64)
-            exl3_q8_gemm_wide_kernel<128, 256><<<dim3(tn / 4, (m + 127) / 128), 256, 0, st>>>(
-                w, x8, dx, t, n, k, m);
-        else
-            exl3_q8_gemm_wide_kernel<64, 128><<<tn / 4, 128, 0, st>>>(w, x8, dx, t, n, k, m);
+        const bool paired = pf_dp4a_capability() == 61 && hk == 0 && ka >= 2 && ka <= 5;
+        bool fused = false;
+        if (m > 64 && paired) {
+            switch (ka) {
+                case 2: exl3_pf::launch_fused<2>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
+                case 3: exl3_pf::launch_fused<3>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
+                case 4: exl3_pf::launch_fused<4>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
+                case 5: exl3_pf::launch_fused<5>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
+                default: break;
+            }
+        }
+        if (!fused) {
+            bool deq = false;
+            if (paired) {
+                switch (ka) {
+                    case 2: exl3_pf::dequant_q8<2><<<dim3(tn / 4, tk / 2), 128, 0, st>>>(trel, w, tn); deq = true; break;
+                    case 3: exl3_pf::dequant_q8<3><<<dim3(tn / 4, tk / 2), 128, 0, st>>>(trel, w, tn); deq = true; break;
+                    case 4: exl3_pf::dequant_q8<4><<<dim3(tn / 4, tk / 2), 128, 0, st>>>(trel, w, tn); deq = true; break;
+                    case 5: exl3_pf::dequant_q8<5><<<dim3(tn / 4, tk / 2), 128, 0, st>>>(trel, w, tn); deq = true; break;
+                    default: break;
+                }
+            }
+            if (!deq)
+                exl3_dequant_to_q8_kernel<<<dim3(tn / 4, tk / 2), 128, 0, st>>>(
+                    trel, w, tn, ka, hk);
+            if (m > 64)
+                exl3_q8_gemm_wide_kernel<128, 256><<<dim3(tn / 4, (m + 127) / 128), 256, 0, st>>>(
+                    w, x8, dx, t, n, k, m);
+            else
+                exl3_q8_gemm_wide_kernel<64, 128><<<tn / 4, 128, 0, st>>>(w, x8, dx, t, n, k, m);
+        }
     } else {
         launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, st);
     }
@@ -118,6 +145,7 @@ extern "C" int inkwell_exl3_try_pf_fused(const uint32_t* trel, const float* x,
 }
 
 #include "exl3_grouped.cuh"
+#include "exl3_grouped_k2.cuh"
 
 extern "C" int inkwell_exl3_grouped_supported() { return pf_dp4a_supported(); }
 
@@ -125,17 +153,37 @@ extern "C" void inkwell_exl3_grouped(const float* x, const char* bank,
     const int* desc, char* xh, float* gu, float* raw, float* dn,
     const GroupedGeom* geom, int tiles, int n_use, int rows, void* stream) {
     const auto st = static_cast<cudaStream_t>(stream);
+    const bool pascal = pf_dp4a_capability() == 61;
+    const bool gu_k2 = pascal && geom->p[0].ka == 2 && geom->p[0].hk == 0
+                              && geom->p[1].ka == 2 && geom->p[1].hk == 0;
+    const bool down_k2 = pascal && geom->p[2].ka == 2 && geom->p[2].hk == 0;
     if (rows == 64) {
         grouped_had_in_q8<64><<<dim3(4,64,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
-        grouped_moe_dp4a_wide<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
+        if (gu_k2) {
+            grouped_moe_dp4a_wide_k2<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
+        } else {
+            grouped_moe_dp4a_wide<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
+        }
         grouped_swiglu_q8<64><<<dim3(64,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
-        grouped_moe_dp4a_wide<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
+        if (down_k2) {
+            grouped_moe_dp4a_wide_k2<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
+        } else {
+            grouped_moe_dp4a_wide<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
+        }
         grouped_had_out_scatter<64><<<dim3(4,64,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
         return;
     }
     grouped_had_in_q8<16><<<dim3(4,16,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
-    grouped_moe_dp4a<false><<<dim3(4,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
+    if (gu_k2) {
+        grouped_moe_dp4a_k2<false><<<dim3(8,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
+    } else {
+        grouped_moe_dp4a<false><<<dim3(4,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
+    }
     grouped_swiglu_q8<16><<<dim3(16,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
-    grouped_moe_dp4a<true><<<dim3(16,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
+    if (down_k2) {
+        grouped_moe_dp4a_k2<true><<<dim3(32,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
+    } else {
+        grouped_moe_dp4a<true><<<dim3(16,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
+    }
     grouped_had_out_scatter<16><<<dim3(4,16,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
 }
