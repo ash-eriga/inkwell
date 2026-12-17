@@ -1,4 +1,4 @@
-use super::{CudaStream, DELTANET_PENDING, DeviceSlice, Error, NormGate, Result, SSM_CONV_CHANNELS, SSM_D_STATE, SSM_N_K_HEAD, SSM_N_V_HEAD, c_void, check, dim, inkwell_qwen4_deltanet_chunk, inkwell_qwen4_deltanet_fold, inkwell_qwen4_deltanet_gate, inkwell_qwen4_deltanet_step, inkwell_qwen4_deltanet_step_multi, inkwell_qwen4_deltanet_step_pending, inkwell_qwen4_gated_rmsnorm, pitch};
+use super::{CudaStream, DELTANET_PENDING, DeviceSlice, Error, NormGate, Result, SSM_CONV_CHANNELS, SSM_D_STATE, SSM_N_K_HEAD, SSM_N_V_HEAD, c_void, check, dim, inkwell_qwen4_deltanet_chunk, inkwell_qwen4_deltanet_fold, inkwell_qwen4_deltanet_fold_layers, inkwell_qwen4_deltanet_gate, inkwell_qwen4_deltanet_step, inkwell_qwen4_deltanet_step_multi, inkwell_qwen4_deltanet_step_pending, inkwell_qwen4_gated_rmsnorm, pitch};
 
 /// The two per-head scalars of the delta rule over `rows` tokens:
 /// `beta = sigmoid(ba[v])`, `gate = softplus(ba[n + v] + dt_bias[v]) * a[v]`.
@@ -346,6 +346,71 @@ pub fn deltanet_fold(
             pending.as_f32(),
             nkh,
             nvh,
+            dim(ctx, "dk", SSM_D_STATE)?,
+            dim(ctx, "dv", SSM_D_STATE)?,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+#[repr(C)]
+pub(super) struct DnFoldLayer {
+    state: *mut f32,
+    pending: *const f32,
+}
+
+/// Fold the accepted prefix of withheld updates across several recurrent layers
+/// in one pass over each layer's state.
+///
+/// Each layer's state bits equal `n_slots` sequential [`deltanet_fold`] calls
+/// over slots `0..n_slots` in ascending order; `n_slots == 0` launches nothing.
+///
+/// # Errors
+/// [`Error::Invalid`] on a bad shape, [`Error::Cuda`] on launch failure.
+pub fn deltanet_fold_layers(
+    layers: &[(&DeviceSlice, &DeviceSlice)],
+    n_slots: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_deltanet_fold_layers";
+    if n_slots == 0 || layers.is_empty() {
+        return Ok(());
+    }
+    if n_slots > 4 {
+        return Err(Error::Invalid(format!("{ctx}: n_slots {n_slots} outside 1..=4")));
+    }
+    const WORD: usize = std::mem::size_of::<f32>();
+    const STATE_BYTES: usize = SSM_N_V_HEAD * SSM_D_STATE * SSM_D_STATE * WORD;
+    let pending_bytes = n_slots * DELTANET_PENDING * WORD;
+    let mut raw = Vec::with_capacity(layers.len());
+    let mut ranges = Vec::with_capacity(layers.len().saturating_mul(2));
+    for &(state, pending) in layers {
+        for (buffer, bytes) in [(state, STATE_BYTES), (pending, pending_bytes)] {
+            let addr = buffer.as_ptr() as usize;
+            if buffer.len() < bytes || !addr.is_multiple_of(WORD) {
+                return Err(Error::Invalid(format!("{ctx}: short or unaligned layer buffer")));
+            }
+            let end = addr.checked_add(bytes)
+                .ok_or_else(|| Error::Invalid(format!("{ctx}: layer buffer address overflow")))?;
+            ranges.push((addr, end));
+        }
+        raw.push(DnFoldLayer { state: state.as_f32(), pending: pending.as_f32() });
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(Error::Invalid(format!("{ctx}: overlapping layer buffers")));
+    }
+    // SAFETY: validated disjoint live buffers; CUDA copies the pointer array
+    // into the launch parameters before the wrapper returns.
+    unsafe {
+        inkwell_qwen4_deltanet_fold_layers(
+            raw.as_ptr(),
+            dim(ctx, "layers", layers.len())?,
+            dim(ctx, "pending_stride", DELTANET_PENDING)?,
+            dim(ctx, "n_slots", n_slots)?,
+            dim(ctx, "n_kh", SSM_N_K_HEAD)?,
+            dim(ctx, "n_vh", SSM_N_V_HEAD)?,
             dim(ctx, "dk", SSM_D_STATE)?,
             dim(ctx, "dv", SSM_D_STATE)?,
             stream.raw(),

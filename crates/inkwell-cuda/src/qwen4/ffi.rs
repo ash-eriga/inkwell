@@ -110,6 +110,17 @@ unsafe extern "C" {
         dv: i32,
         stream: cudaStream_t,
     );
+    pub(super) fn inkwell_qwen4_deltanet_fold_layers(
+        layers: *const super::delta::DnFoldLayer,
+        n_layers: i32,
+        pending_stride: i32,
+        n_slots: i32,
+        n_kh: i32,
+        n_vh: i32,
+        dk: i32,
+        dv: i32,
+        stream: cudaStream_t,
+    );
     pub(super) fn inkwell_qwen4_attn_qk_prep(
         qfull: *const f32,
         qn: *const f32,

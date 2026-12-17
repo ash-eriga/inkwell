@@ -553,7 +553,7 @@ fn deltanet_step_multi_real_geometry_matches_serial() {
     });
 }
 
-/// The same exactness for `M = 2, 3, 4` at a narrow head split, so every prefix
+/// The same exactness for `M = 2, 3, 4, 5` at a narrow head split, so every prefix
 /// case and the whole fold chain fit the pinned download ring in one context.
 /// The kernel's per-row, per-head code is the same at any head count; the real
 /// split is covered by the test above and by `deltanet_pending_fold_equals_commit`.
@@ -562,7 +562,7 @@ fn deltanet_step_multi_prefix_cases_narrow() {
     let (nk, nv) = (2usize, 4usize);
     let thin = nv * DK * DK;
     with_ctx(|ctx| {
-        for m in [2usize, 3, 4] {
+        for m in [2usize, 3, 4, 5] {
             let host = DnHost::new(500 + m as u64, m, 1.0, nk, nv);
             let (q, k, v, g, b) = dn_upload(ctx, &host);
             let init = host.state(900 + m as u64);
@@ -669,6 +669,46 @@ fn deltanet_step_multi_prefix_cases_narrow() {
             parity_gate(&ref_state, &chain, &format!("narrow multi<{m}> refop"));
         }
     });
+}
+
+#[test]
+fn deltanet_batched_fold_matches_sequential_prefixes() {
+    let stride = q::DELTANET_PENDING;
+    let state_len = NVH * DK * DK;
+    let states = [vec![0.125; state_len], vec![-0.25; state_len]];
+    let pending = [0.125_f32, -0.25].map(|v| {
+        (0..4).flat_map(|slot| {
+            let factor = [0.5, 0.25, 0.75, 0.875][slot];
+            std::iter::repeat_n(factor, NVH)
+                .chain(std::iter::repeat_n(v * factor, stride - NVH))
+        }).collect::<Vec<_>>()
+    });
+    for accepted in 0..=4 {
+        with_ctx(|ctx| {
+            let blocks = pending.each_ref().map(|p| upload(ctx, p));
+            let serial = states.each_ref().map(|s| upload(ctx, s));
+            let batched = states.each_ref().map(|s| upload(ctx, s));
+            let stream = &ctx.gpu.streams.compute;
+            if accepted == 0 {
+                assert!(q::deltanet_fold_layers(&[(&batched[0], &blocks[0]); 2], 1, stream).is_err());
+                assert!(q::deltanet_fold_layers(&[(&blocks[0], &blocks[1])], 1, stream).is_err());
+            }
+            for layer in 0..2 {
+                for slot in 0..accepted {
+                    let update = blocks[layer].range(slot * stride * 4, stride * 4);
+                    q::deltanet_fold(&serial[layer], &update, NKH, NVH, stream)
+                        .expect("sequential fold");
+                }
+            }
+            let layers = [(&batched[0], &blocks[0]), (&batched[1], &blocks[1])];
+            q::deltanet_fold_layers(&layers, accepted, stream).expect("batched fold");
+            for layer in 0..2 {
+                let expected = ctx.download_f32(serial[layer], state_len, &ctx.gpu.streams.compute);
+                let actual = ctx.download_f32(batched[layer], state_len, &ctx.gpu.streams.compute);
+                assert_close_bits(&expected, &actual, &format!("layer {layer}, accepted {accepted}"));
+            }
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------

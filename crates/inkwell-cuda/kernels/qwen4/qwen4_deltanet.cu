@@ -660,6 +660,271 @@ __global__ void q4_deltanet_fold_kernel(float* __restrict__ state,
 
 static int q4_blocks(int n, int threads) { return (n + threads - 1) / threads; }
 
+
+// ---------------------------------------------------------------------------
+// Fold the accepted prefix of withheld updates across several recurrent layers
+// in one pass over each layer's state. Per element and layer, the NS updates are
+// chained in ascending slot order with the single-slot fold's exact fmaf
+// expression, so the state bits equal NS sequential `q4_deltanet_fold_kernel`
+// launches while the state is read and written once instead of NS times.
+// ---------------------------------------------------------------------------
+#define Q4_DN_MAX_LAYERS 64
+
+struct Q4DnFoldLayer {
+    float* state;
+    const float* pending;
+};
+
+struct Q4DnFoldArgs {
+    Q4DnFoldLayer layer[Q4_DN_MAX_LAYERS];
+};
+
+template <int DK, int DV, int NS>
+__global__ void q4_deltanet_fold_layers_kernel(Q4DnFoldArgs layers, int n_layers,
+                                               int pending_stride, int n_vh, int n_kh) {
+    constexpr int WARPS = 8;
+    constexpr int ROWS_PER_WARP = DV / WARPS;
+
+    __shared__ float ks[NS][DK];
+
+    const int l = blockIdx.y;
+    if (l >= n_layers) {
+        return;
+    }
+    float* state = layers.layer[l].state;
+    const float* pending = layers.layer[l].pending;
+    const int vh = blockIdx.x;
+    // The checkpoint's value heads are grouped in pairs per key head (the HF
+    // repeat-interleave order), not tiled: v slot j reads key head j / rep.
+    const int kh = vh / (n_vh / n_kh);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    if (threadIdx.x < DK) {
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            ks[s][threadIdx.x] = pending[(long long)s * pending_stride + n_vh + n_vh * DV +
+                                         (long long)kh * DK + threadIdx.x];
+        }
+    }
+    __syncthreads();
+    float decay[NS];
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+        decay[s] = pending[(long long)s * pending_stride + vh];
+    }
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int j = warp * ROWS_PER_WARP + r;
+        float* row = state + ((long long)vh * DV + j) * DK;
+        float dj[NS];
+#pragma unroll
+        for (int s = 0; s < NS; ++s) {
+            dj[s] = pending[(long long)s * pending_stride + n_vh + (long long)vh * DV + j];
+        }
+#pragma unroll
+        for (int q = 0; q < DK / 32; ++q) {
+            const int i = lane + 32 * q;
+            float v = row[i];
+#pragma unroll
+            for (int s = 0; s < NS; ++s) {
+                v = fmaf(v, decay[s], ks[s][i] * dj[s]);
+            }
+            row[i] = v;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The M = 5 withheld step with the same rows and arithmetic as
+// q4_deltanet_multi<128, 128, 5, false>, but a prologue that keeps the original
+// reduction tree while doing each piece once per block instead of once per
+// warp:
+//   * the four 32-lane q/k partials keep the baseline q4_warp_sum tree, and the
+//     final sum folds the four partials with zeros in the remaining lanes;
+//   * normalized q/k, kappa, decay and beta live in shared memory (kappa is a
+//     per-row fmaf chain over the normalized row, one lane per row);
+//   * the main row loop is the baseline expression sequence unchanged.
+// The prologue's register/latency reduction drops the kernel from 80 to 62
+// registers, so four 256-thread blocks fit per SM and the 32-block launch runs
+// in one wave on a 10-SM part.
+// ---------------------------------------------------------------------------
+template <int DK, int DV, int M, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+q4_deltanet_step_multi5_kernel(float* __restrict__ state, Q4DnRows rows,
+                               float* __restrict__ pending, int pending_stride,
+                               int n_kh, int n_vh, float l2_eps) {
+    constexpr int ROWS_PER_WARP = 16;
+    const int vh = blockIdx.x;
+    // The checkpoint's value heads are grouped in pairs per key head (the HF
+    // repeat-interleave order), not tiled: v slot j reads key head j / rep.
+    const int kh = vh / (n_vh / n_kh);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    __shared__ float qs[M][DK];
+    __shared__ float ks[M][DK];
+    __shared__ float red_q[M][4];
+    __shared__ float red_k[M][4];
+    __shared__ float inv_q[M];
+    __shared__ float inv_k[M];
+    __shared__ float kappa_s[M];
+    __shared__ float decay_s[M];
+    __shared__ float beta_s[M];
+
+    // Raw q/k in shared plus the four per-chunk square sums, same tree as the
+    // baseline warp partials (chunks 4..7 were zero there and stay implicit).
+    for (int c = warp; c < 4; c += WARPS) {
+        const int idx = c * 32 + lane;
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+            const float qv = rows.q[r][(long long)kh * DK + idx];
+            const float kv = rows.k[r][(long long)kh * DK + idx];
+            const float sq = q4_warp_sum(qv * qv);
+            const float sk = q4_warp_sum(kv * kv);
+            if (lane == 0) {
+                red_q[r][c] = sq;
+                red_k[r][c] = sk;
+            }
+            qs[r][idx] = qv;
+            ks[r][idx] = kv;
+        }
+    }
+    __syncthreads();
+    for (int r = warp; r < M; r += WARPS) {
+        const float tq = (lane < 4) ? red_q[r][lane] : 0.0f;
+        const float tk = (lane < 4) ? red_k[r][lane] : 0.0f;
+        const float sq = q4_warp_sum(tq);
+        const float sk = q4_warp_sum(tk);
+        if (lane == 0) {
+            inv_q[r] = 1.0f / fmaxf(sqrtf(sq), l2_eps);
+            inv_k[r] = 1.0f / fmaxf(sqrtf(sk), l2_eps);
+            decay_s[r] = expf(rows.gate[r][vh]);
+            beta_s[r] = rows.beta[r][vh];
+        }
+    }
+    __syncthreads();
+    for (int c = warp; c < 4; c += WARPS) {
+        const int idx = c * 32 + lane;
+#pragma unroll
+        for (int r = 0; r < M; ++r) {
+            qs[r][idx] = qs[r][idx] * inv_q[r];
+            ks[r][idx] = ks[r][idx] * inv_k[r];
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < M) {
+        const int r = lane;
+        float kp = 0.0f;
+#pragma unroll 8
+        for (int i = 0; i < DK; ++i) {
+            kp = fmaf(ks[r][i], qs[r][i], kp);
+        }
+        kappa_s[r] = kp;
+    }
+    __syncthreads();
+
+    float decay[M];
+    float betav[M];
+#pragma unroll
+    for (int r = 0; r < M; ++r) {
+        decay[r] = decay_s[r];
+        betav[r] = beta_s[r];
+    }
+    // Rows 1..M-1 withhold; slot r-1 holds row r's update.
+    if (blockIdx.y == 0 && threadIdx.x == 0) {
+#pragma unroll
+        for (int r = 1; r < M; ++r) {
+            pending[(long long)(r - 1) * pending_stride + vh] = decay[r];
+        }
+    }
+    if (blockIdx.y == 0 && vh % (n_vh / n_kh) == 0) {
+        for (int i = threadIdx.x; i < DK; i += (int)blockDim.x) {
+#pragma unroll
+            for (int r = 1; r < M; ++r) {
+                pending[(long long)(r - 1) * pending_stride + n_vh + n_vh * DV +
+                        (long long)kh * DK + i] = ks[r][i];
+            }
+        }
+    }
+
+    const int j0 = blockIdx.y * (WARPS * ROWS_PER_WARP) + warp * ROWS_PER_WARP;
+    for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
+        const int j = j0 + rr;
+        float* row = state + ((long long)vh * DV + j) * DK;
+        float s0 = row[lane];
+        float s1 = row[lane + 32];
+        float s2 = row[lane + 64];
+        float s3 = row[lane + 96];
+
+        float acc_k = 0.0f;
+        float acc_q = 0.0f;
+        {
+            const float d0 = s0 * decay[0];
+            const float d1 = s1 * decay[0];
+            const float d2 = s2 * decay[0];
+            const float d3 = s3 * decay[0];
+            acc_k += d0 * ks[0][lane];
+            acc_q += d0 * qs[0][lane];
+            acc_k += d1 * ks[0][lane + 32];
+            acc_q += d1 * qs[0][lane + 32];
+            acc_k += d2 * ks[0][lane + 64];
+            acc_q += d2 * qs[0][lane + 64];
+            acc_k += d3 * ks[0][lane + 96];
+            acc_q += d3 * qs[0][lane + 96];
+            const float ak = q4_warp_sum(acc_k);
+            const float aq = q4_warp_sum(acc_q);
+            const float dj = (rows.v[0][(long long)vh * DV + j] - ak) * betav[0];
+            s0 = fmaf(s0, decay[0], ks[0][lane] * dj);
+            s1 = fmaf(s1, decay[0], ks[0][lane + 32] * dj);
+            s2 = fmaf(s2, decay[0], ks[0][lane + 64] * dj);
+            s3 = fmaf(s3, decay[0], ks[0][lane + 96] * dj);
+            if (lane == 0) {
+                rows.out[0][(long long)vh * DV + j] = (aq + dj * kappa_s[0]) * rsqrtf((float)DK);
+            }
+        }
+        const float t0 = s0;
+        const float t1 = s1;
+        const float t2 = s2;
+        const float t3 = s3;
+
+#pragma unroll
+        for (int r = 1; r < M; ++r) {
+            const float e0 = s0 * decay[r];
+            const float e1 = s1 * decay[r];
+            const float e2 = s2 * decay[r];
+            const float e3 = s3 * decay[r];
+            acc_k = 0.0f;
+            acc_q = 0.0f;
+            acc_k += e0 * ks[r][lane];
+            acc_q += e0 * qs[r][lane];
+            acc_k += e1 * ks[r][lane + 32];
+            acc_q += e1 * qs[r][lane + 32];
+            acc_k += e2 * ks[r][lane + 64];
+            acc_q += e2 * qs[r][lane + 64];
+            acc_k += e3 * ks[r][lane + 96];
+            acc_q += e3 * qs[r][lane + 96];
+            const float ak = q4_warp_sum(acc_k);
+            const float aq = q4_warp_sum(acc_q);
+            const float dj = (rows.v[r][(long long)vh * DV + j] - ak) * betav[r];
+            if (lane == 0) {
+                pending[(long long)(r - 1) * pending_stride + n_vh + (long long)vh * DV + j] = dj;
+                rows.out[r][(long long)vh * DV + j] = (aq + dj * kappa_s[r]) * rsqrtf((float)DK);
+            }
+            if (r + 1 < M) {
+                s0 = fmaf(s0, decay[r], ks[r][lane] * dj);
+                s1 = fmaf(s1, decay[r], ks[r][lane + 32] * dj);
+                s2 = fmaf(s2, decay[r], ks[r][lane + 64] * dj);
+                s3 = fmaf(s3, decay[r], ks[r][lane + 96] * dj);
+            }
+        }
+
+        row[lane] = t0;
+        row[lane + 32] = t1;
+        row[lane + 64] = t2;
+        row[lane + 96] = t3;
+    }
+}
+
 extern "C" {
 
 void inkwell_qwen4_conv1d_ring(float* state, const float* x, const float* w, float* out,
@@ -796,7 +1061,7 @@ void inkwell_qwen4_deltanet_step_multi(float* state, const void* const* ptrs, fl
                 state, r, pending, pending_stride, n_kh, n_vh, l2_eps);
             break;
         default:
-            q4_deltanet_step_multi_kernel<128, 128, 5><<<grid, 256, 0, s>>>(
+            q4_deltanet_step_multi5_kernel<128, 128, 5, 8><<<grid, 256, 0, s>>>(
                 state, r, pending, pending_stride, n_kh, n_vh, l2_eps);
             break;
     }
@@ -830,6 +1095,51 @@ void inkwell_qwen4_deltanet_fold(float* state, const float* pending, int n_kh, i
     }
     q4_deltanet_fold_kernel<128, 128><<<n_vh, 256, 0, (cudaStream_t)stream>>>(state, pending, n_vh,
                                                                              n_kh);
+}
+
+void inkwell_qwen4_deltanet_fold_layers(const Q4DnFoldLayer* layers, int n_layers,
+                                        int pending_stride, int n_slots, int n_kh, int n_vh,
+                                        int dk, int dv, void* stream) {
+    if (layers == nullptr || n_layers <= 0 || n_slots <= 0 || n_slots > 4 || n_kh <= 0 ||
+        n_vh <= 0 || n_vh % n_kh != 0) {
+        return;
+    }
+    if (dk != 128 || dv != 128) {
+        return;
+    }
+    if (pending_stride < n_vh + n_vh * dv + n_kh * dk) {
+        return;
+    }
+    const cudaStream_t st = (cudaStream_t)stream;
+    for (int base = 0; base < n_layers; base += Q4_DN_MAX_LAYERS) {
+        const int m = n_layers - base < Q4_DN_MAX_LAYERS ? n_layers - base : Q4_DN_MAX_LAYERS;
+        Q4DnFoldArgs a{};
+        for (int i = 0; i < m; ++i) {
+            if (layers[base + i].state == nullptr || layers[base + i].pending == nullptr) {
+                return;
+            }
+            a.layer[i] = layers[base + i];
+        }
+        const dim3 grid((unsigned)n_vh, (unsigned)m);
+        switch (n_slots) {
+            case 1:
+                q4_deltanet_fold_layers_kernel<128, 128, 1><<<grid, 256, 0, st>>>(
+                    a, m, pending_stride, n_vh, n_kh);
+                break;
+            case 2:
+                q4_deltanet_fold_layers_kernel<128, 128, 2><<<grid, 256, 0, st>>>(
+                    a, m, pending_stride, n_vh, n_kh);
+                break;
+            case 3:
+                q4_deltanet_fold_layers_kernel<128, 128, 3><<<grid, 256, 0, st>>>(
+                    a, m, pending_stride, n_vh, n_kh);
+                break;
+            default:
+                q4_deltanet_fold_layers_kernel<128, 128, 4><<<grid, 256, 0, st>>>(
+                    a, m, pending_stride, n_vh, n_kh);
+                break;
+        }
+    }
 }
 
 }  // extern "C"

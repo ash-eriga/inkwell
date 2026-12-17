@@ -131,22 +131,12 @@ pub fn reset(e: &mut Engine) {
 /// # Errors
 /// Any kernel failure.
 pub fn fold(e: &mut Engine, n_slots: usize) -> Result<()> {
-    let s = &e.gpu.streams.compute;
-    for st in e.plan.rec.iter_mut().flatten() {
-        for slot in 0..n_slots {
-            k::deltanet_fold(
-                &st.state,
-                &st.pending.range(
-                    slot * k::DELTANET_PENDING * 4,
-                    k::DELTANET_PENDING * 4,
-                ),
-                k::SSM_N_K_HEAD,
-                k::SSM_N_V_HEAD,
-                s,
-            )?;
-        }
+    if n_slots == 0 {
+        return Ok(());
     }
-    Ok(())
+    let s = &e.gpu.streams.compute;
+    let layers: Vec<_> = e.plan.rec.iter().flatten().map(|st| (&st.state, &st.pending)).collect();
+    k::deltanet_fold_layers(&layers, n_slots, s)
 }
 
 /// Give back everything rows `a + 1..` of the last verify batch wrote,
