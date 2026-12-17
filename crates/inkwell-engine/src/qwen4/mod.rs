@@ -168,6 +168,7 @@ pub struct Plan {
     pub attn: Vec<Option<state::AttnState>>,
     /// trunk expert bank
     pub bank: DeviceSlice,
+    shared_bank: Option<DeviceSlice>,
     /// byte stride of one trunk expert's bank slot
     pub slot_bytes: usize,
     /// MTP expert bank
@@ -207,6 +208,7 @@ pub struct Plan {
 pub struct Sess {
     /// committed tokens
     pub tokens: Vec<u32>,
+    prefilled_until: usize,
     /// the last committed residual (host copy, for tooling)
     pub last_res: Vec<f32>,
     /// the drafter's ring: oldest retained slot, retained entries, and the

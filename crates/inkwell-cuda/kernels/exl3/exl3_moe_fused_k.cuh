@@ -32,24 +32,38 @@ __device__ __forceinline__ float butterfly128(float* sm, int t, float v) {
     return (t & 64) ? lo - hi : lo + hi;
 }
 
-// out[j][e] = H128 * (suh .* x[row_of(pairs[j])]) / sqrt(128) over the
-// item's np rows; two 128-blocks per pass (block halves h). `x` is
-// row-indexed ([rows][k]), so a pair id divides by `n_use`. Precondition:
-// k/128 is even (both halves take the same number of passes).
+// Keep the four warp-sized quarters in registers so each H128 block can
+// complete without sharing intermediate values with another warp.
 __device__ __forceinline__ void had_in_pairs(const float* x, const int* pairs,
                                              int n_use, const uint16_t* suh,
-                                             float* out, int k, int np,
-                                             float (*sm)[128]) {
-    const int t = static_cast<int>(threadIdx.x);
-    const int h = t >> 7, tt = t & 127;
+                                             float* out, int k, int np) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
     for (int j = 0; j < np; ++j) {
         const float* xr = x + static_cast<size_t>(pairs[j] / n_use) * k;
         float* orow = out + static_cast<size_t>(j) * k;
-        for (int blk = h; blk < (k >> 7); blk += 2) {
-            const int e = blk * 128 + tt;
-            const float v = xr[e] * __half2float(__ushort_as_half(suh[e]));
-            orow[e] = butterfly128(sm[h], tt, v) * kInvSqrt128;
-            __syncthreads();
+        for (int blk = warp; blk < (k >> 7); blk += 8) {
+            const int e = blk * 128 + lane;
+            float v[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int col = e + q * 32;
+                v[q] = xr[col] * __half2float(__ushort_as_half(suh[col]));
+            }
+#pragma unroll
+            for (int s = 1; s < 32; s <<= 1) {
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const float peer = __shfl_xor_sync(0xffffffffu, v[q], s);
+                    v[q] = (lane & s) ? peer - v[q] : v[q] + peer;
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float lo = (q & 1) ? v[0] - v[1] : v[0] + v[1];
+                const float hi = (q & 1) ? v[2] - v[3] : v[2] + v[3];
+                orow[e + q * 32] = ((q & 2) ? lo - hi : lo + hi) * kInvSqrt128;
+            }
         }
     }
 }
@@ -171,7 +185,7 @@ __device__ __forceinline__ void q4_moe_gate_up_body(
     float kinv, koff;
     exl3::affine_consts(kinv, koff);
     (void)xh_buf;  // Kept in the launch ABI; chunks must not share writable scratch.
-    had_in_pairs(x, pairs, n_use, suh, xs, k, np, sm2);
+    had_in_pairs(x, pairs, n_use, suh, xs, k, np);
     __syncthreads();
 
     // stage the item's rows as sgemv x planes; per-z sum(x) exactly as the
@@ -287,19 +301,7 @@ __global__ void __launch_bounds__(256) q4_moe_down_kernel(
 
     // the item's activations, had-transformed straight into the sgemv x
     // planes (down's k never reaches the engine's tk >= 128 split rule)
-    {
-        const int h = tid >> 7, tt = tid & 127;
-        for (int j = 0; j < np; ++j) {
-            const float* xr = act + static_cast<size_t>(pairs[j]) * k;
-            float* xrow = xs + static_cast<size_t>(j) * k;
-            for (int blk = h; blk < (k >> 7); blk += 2) {
-                const int e = blk * 128 + tt;
-                const float v = xr[e] * __half2float(__ushort_as_half(suh[e]));
-                xrow[e] = butterfly128(sm2[h], tt, v) * kInvSqrt128;
-                __syncthreads();
-            }
-        }
-    }
+    had_in_pairs(act, pairs, 1, suh, xs, k, np);
     __syncthreads();
 
     float sx0[NP], sx[NP][2];

@@ -206,13 +206,18 @@ impl Scratch {
         })
     }
 
-    #[expect(clippy::fn_params_excessive_bools, reason = "compact is restricted to checked expert geometry")]
-    pub(super) fn new_tiled(arena: &mut inkwell_cuda::arena::VramArena, rows: usize, compact: bool) -> Result<Self> {
-        Self::from_specs(arena, rows, Self::tiled_specs(rows).map(|(name, elems, eb)| {
-            // Grouped tiles and the single-expert fallback reuse this plane.
-            // The small-NP gate/up kernel keeps its transform in shared memory.
+    pub(super) fn new_tiled_in(slice: &DeviceSlice, rows: usize, compact: bool) -> Result<(Self, usize)> {
+        let mut offset = 0usize;
+        let specs = Self::tiled_specs(rows).map(|(name, elems, eb)| {
+            // The small-NP gate/up keeps its transform in shared memory.
             (name, if compact && name == "moe_xh" { rows * 9216 } else { elems }, eb)
-        }))
+        });
+        let scratch = Self::from_specs(rows, specs, |bytes| {
+            let start = offset.next_multiple_of(inkwell_cuda::arena::ARENA_ALIGN);
+            offset = start + bytes;
+            Ok(slice.range(start, bytes))
+        })?;
+        Ok((scratch, offset))
     }
 
     pub(super) fn set_res(&mut self, res: DeviceSlice) {
@@ -229,16 +234,17 @@ impl Scratch {
     /// # Errors
     /// [`Error::Invalid`] when the arena is full.
     pub fn new(arena: &mut inkwell_cuda::arena::VramArena, rows: usize) -> Result<Self> {
-        Self::from_specs(arena, rows, plane_specs(rows))
+        Self::from_specs(rows, plane_specs(rows), |bytes| arena.alloc(bytes))
     }
 
     fn from_specs(
-        arena: &mut inkwell_cuda::arena::VramArena, rows: usize,
+        rows: usize,
         specs: impl IntoIterator<Item = (&'static str, usize, usize)>,
+        mut alloc: impl FnMut(usize) -> Result<DeviceSlice>,
     ) -> Result<Self> {
         let mut planes = Vec::new();
         for (name, elems, eb) in specs {
-            let s = arena.alloc(elems * eb)?;
+            let s = alloc(elems * eb)?;
             planes.push((
                 name,
                 Plane {

@@ -140,6 +140,7 @@ impl Checkpoint {
         // and overwrite a prefix cell. Only the coordinates need rewinding.
         (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = self.mtp;
         e.sess.tokens.truncate(self.boundary);
+        e.sess.prefilled_until = self.boundary;
         Ok(())
     }
 }

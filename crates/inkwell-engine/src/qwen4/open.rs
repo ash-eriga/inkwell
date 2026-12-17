@@ -49,7 +49,8 @@ impl Engine {
         // CUDA free memory falls after opening the context as modules and
         // host mappings are used. Do not spend that headroom on the bank.
         let driver_headroom = if nvfp4 && prefill_rows > MAX_ROWS { mib(384) } else { 0 };
-        let fixed_scratch = SCRATCH_CAP + prefill::scratch_budget(prefill_rows) + driver_headroom;
+        let prefill_bytes = prefill::scratch_budget(prefill_rows);
+        let fixed_scratch = SCRATCH_CAP + prefill_bytes + driver_headroom;
         let perm_cap = perm_budget(free, total, ceiling, fixed_scratch);
         if perm_cap == 0 {
             let used_mib = total.saturating_sub(free) / mib(1);
@@ -65,7 +66,15 @@ impl Engine {
         // token slot) plus the batched verdict readback, and the accepted
         // re-appends stay on `ring`
         let chain_ring = PinnedRing::new(512 * 1024, 512 * 1024)?;
-        let mut perm = VramArena::with_capacity(gpu.device, perm_cap)?;
+        // The device pager owns its own slot map and cannot use this tail.
+        let host_pager = drafts == MAX_DRAFTS
+            || inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HOST_RAM_MB").is_some();
+        let shared_bytes = if nvfp4 && host_pager && prefill_bytes != 0 {
+            prefill_bytes + inkwell_cuda::arena::ARENA_ALIGN - 1
+        } else {
+            0
+        };
+        let mut perm = VramArena::with_capacity(gpu.device, perm_cap + shared_bytes)?;
         let mut scratch_a = VramArena::with_capacity(gpu.device, SCRATCH_CAP)?;
         let w = Weights::load(
             std::path::Path::new(dir),
@@ -92,13 +101,13 @@ impl Engine {
         // first (the bank takes what remains), then the pinned expert pool
         // is filled so every miss fills in-stream from pinned memory.
         let bank_budget = if nvfp4 {
-            perm.free().saturating_sub(perm.used().next_multiple_of(256) - perm.used())
+            perm.free().saturating_sub(shared_bytes + perm.used().next_multiple_of(256) - perm.used())
         } else {
             perm.free().min(1960 * 1024 * 1024 + if reclaim_mtp { mtp_pool } else { 0 })
         };
         // Five verify rows use the host pager's NP4 + NP1 split.
         // Do not switch pager owners between groups as context trims drafts.
-        let (dp, bank_budget) = if drafts == MAX_DRAFTS || inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HOST_RAM_MB").is_some() {
+        let (dp, bank_budget) = if host_pager {
             (None, bank_budget)
         } else { dp::Dp::build(
             &mut perm,
@@ -125,7 +134,12 @@ impl Engine {
         if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
             eprintln!("dpdbg: pre-bank free {} need {}", perm.free(), pool);
         }
-        plan.bank = perm.alloc(pool)?;
+        let bank = perm.alloc(pool + shared_bytes)?;
+        plan.bank = bank.range(0, pool);
+        if shared_bytes != 0 {
+            let permanent = pool / plan.slot_bytes * plan.slot_bytes;
+            plan.shared_bank = Some(bank.range(0, permanent + shared_bytes));
+        }
         if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
             let layers = plan.attn.iter().flatten().count();
             let slab_bytes: usize = plan.attn.iter().flatten().map(|a| a.kv.len()).sum();

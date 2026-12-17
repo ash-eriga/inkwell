@@ -11,6 +11,10 @@ struct Slot {
     uses: u32,      // demand hits — drives the class
 }
 
+const FREE_SLOT: Slot = Slot {
+    layer: NONE, expert: NONE, lru_prev: NONE, lru_next: NONE, free_next: NONE, uses: 0,
+};
+
 const N_CLASS: usize = 8;
 
 /// Frequency-class LRU over expert slots.
@@ -96,10 +100,7 @@ impl Pager {
             "bytes_per_expert must cover every layer"
         );
         let slot_map = vec![NONE; n_layers * layout.n_expert];
-        let mut slots = vec![
-            Slot { layer: NONE, expert: NONE, lru_prev: NONE, lru_next: NONE, free_next: NONE, uses: 0 };
-            n_slots
-        ];
+        let mut slots = vec![FREE_SLOT; n_slots];
         // free list: 0 -> 1 -> ... -> n_slots-1 -> NONE
         for (i, s) in slots.iter_mut().enumerate() {
             s.free_next = if i + 1 < n_slots { (i + 1) as u32 } else { NONE };
@@ -191,6 +192,35 @@ impl Pager {
             self.pending_fill[i] = self.fills.len() as u32;
             self.fills.push((layer, expert as u32, slot));
             self.fixed_next[l] = slot + 1;
+        }
+    }
+
+    /// Change the usable bank size, invalidating only the removed tail.
+    ///
+    /// # Panics
+    /// If `n_slots` leaves no rolling slots.
+    pub fn resize(&mut self, n_slots: usize) {
+        assert!(n_slots > self.fixed_slots as usize);
+        if n_slots == self.n_slots() {
+            return;
+        }
+        if n_slots < self.n_slots() {
+            for slot in n_slots..self.n_slots() {
+                self.remove_resident(slot as u32);
+            }
+            self.fills.retain(|&(_, _, slot)| (slot as usize) < n_slots);
+            for (index, &(_, _, slot)) in self.fills.iter().enumerate() {
+                self.pending_fill[slot as usize] = index as u32;
+            }
+        }
+        self.slots.resize(n_slots, FREE_SLOT);
+        self.pending_fill.resize(n_slots, NONE);
+        self.free_head = NONE;
+        for (index, slot) in self.slots.iter_mut().enumerate().skip(self.fixed_slots as usize).rev() {
+            if slot.layer == NONE {
+                slot.free_next = self.free_head;
+                self.free_head = index as u32;
+            }
         }
     }
 
@@ -303,6 +333,20 @@ impl Pager {
         None
     }
 
+    fn remove_resident(&mut self, slot: u32) {
+        let n_layers = self.n_layers();
+        let old_layer = self.slots[slot as usize].layer;
+        let old_expert = self.slots[slot as usize].expert;
+        if old_layer != NONE {
+            self.evictions.push((old_layer, old_expert));
+            self.slot_map[old_layer as usize * self.n_expert as usize + old_expert as usize] = NONE;
+            let c = class_of(self.slots[slot as usize].uses);
+            self.unlink(slot, c);
+            self.class_len[c] -= 1;
+            self.class_layer[c * n_layers + old_layer as usize] -= 1;
+        }
+    }
+
     /// Point `slot` at `(layer, expert)` and update the fill plan.
     ///
     /// A slot that already carries a pending fill keeps exactly one entry
@@ -310,25 +354,14 @@ impl Pager {
     /// the caller weights for an expert that has already been evicted from
     /// that slot.
     fn evict_into(&mut self, slot: u32, layer: u32, expert: u32) {
-        let n_e = self.n_expert as usize;
-        let n_layers = self.n_layers();
-        let old_layer = self.slots[slot as usize].layer;
-        let old_expert = self.slots[slot as usize].expert;
-        if old_layer != NONE {
-            self.evictions.push((old_layer, old_expert));
-            self.slot_map[old_layer as usize * n_e + old_expert as usize] = NONE;
-            let c = class_of(self.slots[slot as usize].uses);
-            self.unlink(slot, c);
-            self.class_len[c] -= 1;
-            self.class_layer[c * n_layers + old_layer as usize] -= 1;
-        }
+        self.remove_resident(slot);
         self.slots[slot as usize].layer = layer;
         self.slots[slot as usize].expert = expert;
         self.slots[slot as usize].uses = 0;
         self.link_mru(slot, 0);
         self.class_len[0] += 1;
         self.class_layer[layer as usize] += 1;
-        self.slot_map[layer as usize * n_e + expert as usize] = slot;
+        self.slot_map[layer as usize * self.n_expert as usize + expert as usize] = slot;
 
         let pending = self.pending_fill[slot as usize];
         if pending == NONE {

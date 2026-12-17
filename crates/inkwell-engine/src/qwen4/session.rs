@@ -1,6 +1,14 @@
 use super::{Engine, Result, DeviceSlice, Pager, Sess, prefill, check_context, profile, argmax, mtp, state, step, MAX_ROWS, Error, k, bf16_to_f32};
 
+// Short decodes should not load experts into slots the next prefill will overwrite.
+const DECODE_BORROW_AFTER: usize = 16;
+
 impl Engine {
+    pub(super) fn fence_shared_bank(&self) -> Result<()> {
+        self.gpu.streams.h2d.synchronize()?;
+        self.gpu.streams.compute.synchronize()
+    }
+
     pub(super) fn clear_recurrent_state(&mut self) -> Result<()> {
         let stream = self.gpu.streams.compute.raw();
         let zero = |buf: &DeviceSlice| {
@@ -172,6 +180,15 @@ impl Engine {
         head_mode: step::HeadMode,
     ) -> Result<()> {
         let rows = tokens.len();
+        if let Some(bank) = self.plan.shared_bank {
+            let decoded = pos0.saturating_sub(self.sess.prefilled_until);
+            let bytes = if decoded < DECODE_BORROW_AFTER { self.plan.bank.len() } else { bank.len() };
+            let slots = bytes / self.plan.slot_bytes;
+            if slots != self.pager.n_slots() {
+                self.fence_shared_bank()?;
+                self.pager.resize(slots);
+            }
+        }
         self.place_embeddings(tokens)?;
         let snaps = self.plan.ple_snaps.clone();
         let mut ctx = step::Ctx {

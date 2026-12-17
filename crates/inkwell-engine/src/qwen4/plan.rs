@@ -108,6 +108,7 @@ pub(super) fn build_plan(
         ple,
         ple_snaps,
         draft_head,
+        shared_bank: None,
         graphs: step::GraphCache::from_env(),
     })
 }

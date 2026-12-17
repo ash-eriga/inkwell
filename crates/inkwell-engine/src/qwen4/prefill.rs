@@ -8,8 +8,7 @@
 //!
 //! The drafter's window warms alongside, one `push_cell` per prompt token,
 //! so the first speculative group conditions on the prompt the way the
-//! trunk does. The wide scratch is a transient arena: it is dropped when
-//! prefill returns, returning its VRAM to the decode budget.
+//! trunk does. The host pager can reuse the wide scratch for decode slots.
 
 use inkwell_core::Result;
 use inkwell_cuda::arena::{DeviceSlice, VramArena};
@@ -146,24 +145,36 @@ fn run_tiled(
             e.plan.bank.len(),
         );
     }
-    let mut pf_arena = VramArena::with_capacity(e.gpu.device, scratch_budget(rows))?;
+    let mut pf_arena;
+    let alignment = inkwell_cuda::arena::ARENA_ALIGN;
+    let storage = if let Some(bank) = e.plan.shared_bank {
+        e.fence_shared_bank()?;
+        let permanent = e.plan.bank.len() / e.plan.slot_bytes;
+        e.pager.resize(permanent);
+        let offset = (permanent * e.plan.slot_bytes).next_multiple_of(alignment);
+        bank.range(offset, bank.len() - offset)
+    } else {
+        pf_arena = VramArena::with_capacity(e.gpu.device, scratch_budget(rows))?;
+        pf_arena.alloc(scratch_budget(rows))?
+    };
     let compact = e.w.expert_geom.iter().all(|g| {
         g.gate.k <= k::N_EMBD && g.gate.n <= 512 && g.down.n <= k::N_EMBD
     });
-    let mut scratch = Scratch::new_tiled(&mut pf_arena, rows, compact)?;
+    let (mut scratch, used) = Scratch::new_tiled_in(&storage, rows, compact)?;
+    let start = used.next_multiple_of(alignment);
     let first_res = scratch.all("res");
     let extra_chunks = if tokens.len() / rows >= 2
         && e.dp.is_none() && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT
     {
-        let alignment = inkwell_cuda::arena::ARENA_ALIGN;
-        let spare = pf_arena.cap().saturating_sub(pf_arena.used().next_multiple_of(alignment));
+        let spare = storage.len().saturating_sub(start);
         (spare / first_res.len()).min(tokens.len().div_ceil(rows) - 1)
     } else {
         0
     };
+    let res_len = first_res.len();
     let mut residuals = vec![first_res];
-    for _ in 0..extra_chunks {
-        residuals.push(pf_arena.alloc(first_res.len())?);
+    for tile in 0..extra_chunks {
+        residuals.push(storage.range(start + tile * res_len, res_len));
     }
     let mut i = 0;
     while i < tokens.len() {
@@ -331,6 +342,7 @@ fn finish_head(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
         super::step::head(&mut ctx, 1, super::step::HeadMode::Argmax)?;
     }
     e.sess.tokens.extend_from_slice(tokens);
+    e.sess.prefilled_until = e.sess.tokens.len();
     let last_res = e.read_res(0)?;
     e.sess.last_res = last_res;
     e.read_logits(0)

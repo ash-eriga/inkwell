@@ -107,7 +107,7 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
         }
     };
     if constexpr (NC == 5) {
-#pragma unroll 1
+#pragma unroll 2
         for (int a = tk_lo; a < tk_hi; ++a) row(a);
     } else if constexpr (NC == 1) {
 #pragma unroll 4

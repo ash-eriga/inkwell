@@ -299,7 +299,8 @@ pub(super) fn run_layer(
     profile::mark("moe_shared", ctx.compute)?;
     // ---- the miss fills + the fused routed-expert launches ----
     let dn = ctx.scratch.all("moe_dn");
-    let bank = plan.bank;
+    let bank = plan.shared_bank.filter(|_| pager.n_slots() > plan.bank.len() / plan.slot_bytes)
+        .unwrap_or(plan.bank);
     if let (Some(d), true) = (dp, dp_on) {
         moe::experts_forward_dp(
             d,

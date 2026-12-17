@@ -39,6 +39,44 @@ fn slot_at(p: &Pager, l: usize, e: usize) -> u32 {
 }
 
 #[test]
+fn next_prefill_preserves_permanent_residency_but_forgets_borrowed_slots() {
+    let mut p = pager(2);
+    assert_eq!(p.resolve(0, &[0, 1]), [0, 1]);
+    p.take_fills();
+    p.resolve(0, &[0, 0]);
+
+    p.resize(4);
+    assert_eq!(p.resolve(1, &[0, 1]), [2, 3]);
+    p.take_fills();
+    p.resolve(1, &[0, 0]);
+
+    // A prefix hit preserves the pager, but prefill overwrites its tail.
+    p.resize(2);
+    assert_eq!(p.resolve(0, &[0, 1]), [0, 1]);
+    assert_eq!(p.take_fills(), [] as [(u32, u32, u32); 0]);
+    assert_eq!(slot_at(&p, 1, 0), NONE);
+    assert_eq!(slot_at(&p, 1, 1), NONE);
+    assert_eq!(p.class_len.iter().sum::<u32>(), 2);
+    assert_eq!(p.class_layer.iter().sum::<u32>(), 2);
+
+    p.resize(4);
+    assert_eq!(p.resolve(1, &[0, 1]), [2, 3]);
+    assert_eq!(p.take_fills(), [(1, 0, 2), (1, 1, 3)]);
+}
+
+#[test]
+fn shrink_discards_only_pending_fills_for_removed_slots() {
+    let mut p = pager(1);
+    p.resize(3);
+    assert_eq!(p.resolve(0, &[0, 1]), [0, 1]);
+    p.resize(1);
+    assert_eq!(p.resolve(1, &[2]), [0]);
+    assert_eq!(p.take_fills(), [(1, 2, 0)]);
+    p.resize(3);
+    assert_eq!(p.resolve(2, &[0, 1]), [1, 2]);
+}
+
+#[test]
 fn free_slots_are_allocated_in_order() {
     let mut p = pager(4);
     assert_eq!(p.free_head, 0);
