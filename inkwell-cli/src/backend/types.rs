@@ -419,6 +419,7 @@ impl GenStats {
             "schema": 1,
             "prompt_tokens": self.prompt_tokens,
             "prefilled_tokens": self.prefilled_tokens,
+            "cached_prompt_tokens": self.prompt_tokens - self.prefilled_tokens,
             "completion_tokens": self.completion_tokens,
             "prefill_ms": self.prefill_ms,
             "decode_ms": self.decode_ms,

@@ -626,6 +626,64 @@ class CanonicalReceiptTests(unittest.TestCase):
                     self.assertNotIn("decision_workload_delta_pct", metrics)
                     self.assertNotIn("decision_delta_pct", metrics)
 
+    def test_canonical_stats_accept_legacy_absent_and_honest_cache_accounting(self):
+        for family in ("decode", "prefill"):
+            with self.subTest(family=family):
+                receipt = _receipt(family)
+                self.assertEqual(receipt_schema_errors(receipt), [])
+                for variant in ("baseline", "candidate"):
+                    report = receipt["cells"]["dedicated"]["episodes"][variant][0][
+                        "candidate_reported_stats"
+                    ]
+                    report["cached_prompt_tokens"] = 0
+                self.assertEqual(receipt_schema_errors(receipt), [])
+        receipt = _receipt("pi_html")
+        for variant in ("baseline", "candidate"):
+            for turn, (prefilled, cached) in zip(
+                receipt["cells"]["dedicated"]["episodes"][variant][0]["wire_turns"],
+                ((10, 0), (10, 10), (12, 18)),
+                strict=True,
+            ):
+                turn["candidate_reported_stats"].update(
+                    {"prefilled_tokens": prefilled, "cached_prompt_tokens": cached}
+                )
+        self.assertEqual(receipt_schema_errors(receipt), [])
+
+    def test_canonical_text_stats_reject_cache_fraud_and_bad_types(self):
+        def set_report(updates):
+            def mutate(receipt):
+                report = receipt["cells"]["dedicated"]["episodes"]["candidate"][0][
+                    "candidate_reported_stats"
+                ]
+                report.update(updates)
+            return mutate
+
+        mutations = {
+            "cached_balanced_nonzero": set_report(
+                {"prefilled_tokens": 25, "cached_prompt_tokens": 5}),
+            "cached_without_prefill_adjust": set_report({"cached_prompt_tokens": 5}),
+            "legacy_partial_prefill": set_report({"prefilled_tokens": 29}),
+            "cached_negative": set_report({"cached_prompt_tokens": -1}),
+            "cached_bool": set_report({"cached_prompt_tokens": True}),
+            "cached_float": set_report({"cached_prompt_tokens": 0.0}),
+            "cached_string": set_report({"cached_prompt_tokens": "0"}),
+            "cached_null": set_report({"cached_prompt_tokens": None}),
+            "prefilled_bool": set_report({"prefilled_tokens": True}),
+            "prefilled_float": set_report({"prefilled_tokens": 30.0}),
+            "prefilled_negative": set_report({"prefilled_tokens": -1}),
+            "prompt_zero": set_report({"prompt_tokens": 0, "prefilled_tokens": 0}),
+        }
+        for family in ("decode", "prefill"):
+            for label, mutate in mutations.items():
+                receipt = _receipt(family)
+                mutate(receipt)
+                with self.subTest(family=family, label=label):
+                    errors = receipt_schema_errors(receipt)
+                    self.assertTrue(
+                        any("resolved without complete episode evidence" in error for error in errors),
+                        (family, label, errors),
+                    )
+
     def test_text_qualification_requires_text_probes(self):
         for family in ("decode", "prefill"):
             with self.subTest(family=family):
@@ -818,6 +876,36 @@ class CanonicalReceiptTests(unittest.TestCase):
             ),
             "cached_prompt": lambda r: r["wire_turns"][1]["candidate_reported_stats"].__setitem__(
                 "prefilled_tokens", 10
+            ),
+            "cached_first_turn": lambda r: r["wire_turns"][0]["candidate_reported_stats"].update(
+                {"prefilled_tokens": 5, "cached_prompt_tokens": 5}
+            ),
+            "cached_continuation_sum": lambda r: r["wire_turns"][1][
+                "candidate_reported_stats"
+            ].__setitem__("cached_prompt_tokens", 5),
+            "cached_over_previous_prompt": lambda r: r["wire_turns"][1][
+                "candidate_reported_stats"
+            ].update({"prefilled_tokens": 9, "cached_prompt_tokens": 11}),
+            "cached_third_over_previous_prompt": lambda r: r["wire_turns"][2][
+                "candidate_reported_stats"
+            ].update({"prefilled_tokens": 9, "cached_prompt_tokens": 21}),
+            "cached_bool": lambda r: r["wire_turns"][1]["candidate_reported_stats"].__setitem__(
+                "cached_prompt_tokens", True
+            ),
+            "cached_float": lambda r: r["wire_turns"][1]["candidate_reported_stats"].__setitem__(
+                "cached_prompt_tokens", 0.0
+            ),
+            "cached_string": lambda r: r["wire_turns"][1]["candidate_reported_stats"].__setitem__(
+                "cached_prompt_tokens", "0"
+            ),
+            "cached_null": lambda r: r["wire_turns"][1]["candidate_reported_stats"].__setitem__(
+                "cached_prompt_tokens", None
+            ),
+            "cached_negative": lambda r: r["wire_turns"][1]["candidate_reported_stats"].update(
+                {"prefilled_tokens": 21, "cached_prompt_tokens": -1}
+            ),
+            "stats_extra_field": lambda r: r["wire_turns"][1]["candidate_reported_stats"].__setitem__(
+                "extra", 1
             ),
             "aggregate_usage_missing": lambda r: r.pop("usage_reported"),
             "aggregate_usage_mismatch": lambda r: r["usage_reported"].__setitem__(

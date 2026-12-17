@@ -329,15 +329,68 @@ def _matches_float(actual: Any, expected: float) -> bool:
     return type(actual) in (int, float) and expected - 1e-6 < actual < expected + 1e-6
 
 
+_STATS_REQUIRED_KEYS = frozenset({
+    "schema", "finish_reason", "prompt_tokens", "prefilled_tokens",
+    "completion_tokens", "prefill_ms", "decode_ms",
+})
+_STATS_OPTIONAL_KEYS = frozenset({"cached_prompt_tokens"})
+
+
+def _stats_cached_tokens(stats: dict[str, Any]) -> int | None:
+    if "cached_prompt_tokens" not in stats:
+        return 0
+    cached = stats["cached_prompt_tokens"]
+    if type(cached) is not int or cached < 0:
+        return None
+    return cached
+
+
 def _valid_stats(stats: dict[str, Any], max_tokens: int) -> bool:
+    if not isinstance(stats, dict):
+        return False
+    keys = set(stats)
+    if (not _STATS_REQUIRED_KEYS <= keys
+            or not keys <= _STATS_REQUIRED_KEYS | _STATS_OPTIONAL_KEYS):
+        return False
+    finish_reason = stats.get("finish_reason")
+    if stats.get("schema") != 1 or not isinstance(finish_reason, str) or not finish_reason:
+        return False
+    if not all(type(stats.get(key)) is int and stats[key] > 0
+               for key in ("prompt_tokens", "completion_tokens")):
+        return False
+    prompt = stats["prompt_tokens"]
+    completion = stats["completion_tokens"]
+    prefilled = stats.get("prefilled_tokens")
+    cached = _stats_cached_tokens(stats)
+    if (completion > max_tokens
+            or type(prefilled) is not int or prefilled < 0
+            or cached is None
+            or prefilled + cached != prompt):
+        return False
+    return all(type(stats.get(key)) in (int, float) and 0 <= stats[key] < float("inf")
+               for key in ("prefill_ms", "decode_ms"))
+
+
+def _valid_single_turn_stats(stats: dict[str, Any], max_tokens: int) -> bool:
     return (
-        all(type(stats.get(key)) is int and stats[key] > 0
-            for key in ("prompt_tokens", "completion_tokens"))
-        and type(stats.get("prefilled_tokens")) is int
-        and 0 <= stats["prefilled_tokens"] <= stats["prompt_tokens"]
-        and stats["completion_tokens"] <= max_tokens
-        and all(type(stats.get(key)) in (int, float) and 0 <= stats[key] < float("inf")
-                for key in ("prefill_ms", "decode_ms"))
+        _valid_stats(stats, max_tokens)
+        and stats.get("cached_prompt_tokens", 0) == 0
+    )
+
+
+def _valid_pi_turn_stats(
+    stats: dict[str, Any], max_tokens: int, *, turn_index: int,
+    previous_prompt_tokens: int | None,
+) -> bool:
+    if not _valid_stats(stats, max_tokens):
+        return False
+    cached = stats.get("cached_prompt_tokens", 0)
+    if turn_index == 0:
+        return cached == 0
+    return (
+        type(previous_prompt_tokens) is int
+        and previous_prompt_tokens > 0
+        and cached <= previous_prompt_tokens
     )
 
 
@@ -552,7 +605,8 @@ class RunSurface:
                 reports = _structured_lines(stderr_text, "inkwell-eval-stats: ")
                 episode.request_provenance = _matching_provenance(
                     stderr_text, "run", self.sampling, seed, self.cell, self.model)
-                if episode.request_provenance is None or len(reports) != 1 or not _valid_stats(reports[0], self.sampling.max_tokens):
+                if (episode.request_provenance is None or len(reports) != 1
+                        or not _valid_single_turn_stats(reports[0], self.sampling.max_tokens)):
                     episode.status = "error"
                     episode.error = {"category": "contract_mismatch", "message": "missing or divergent strict run provenance"}
                     return episode
@@ -915,12 +969,18 @@ class ServeSurface:
             if (len(provenances) != len(responses) or len(stats) != len(responses)
                     or any(p is None for p in provenances)):
                 return fail("contract_mismatch", "missing or divergent strict Pi turn provenance")
-            for turn, server_stats, provenance in zip(episode.wire_turns, stats, provenances, strict=True):
+            previous_prompt_tokens: int | None = None
+            for index, (turn, server_stats, provenance) in enumerate(
+                    zip(episode.wire_turns, stats, provenances, strict=True)):
                 if (server_stats.get("finish_reason") != "stop"
-                        or not _valid_stats(server_stats, self.sampling.max_tokens)
-                        or server_stats.get("prefilled_tokens") != server_stats.get("prompt_tokens")
+                        or not _valid_pi_turn_stats(
+                            server_stats, self.sampling.max_tokens,
+                            turn_index=index,
+                            previous_prompt_tokens=previous_prompt_tokens,
+                        )
                         or not _usage_matches_stats(turn["response"]["usage"], server_stats)):
                     return fail("contract_mismatch", "Pi turn usage diverges from strict server stats")
+                previous_prompt_tokens = server_stats["prompt_tokens"]
                 turn["request_provenance"] = provenance
                 turn["candidate_reported_stats"] = {**server_stats, "trusted": False}
             episode.request_provenance = provenances[-1]
@@ -1198,9 +1258,8 @@ class ServeSurface:
                 time.sleep(0.005)
             stats = stats_records[-1]
             episode.candidate_reported_stats = {**stats, "trusted": False}
-            if (stats.get("finish_reason") != finish_reason or not _valid_stats(stats, max_tokens)
-                    or ((warmup or text_case is not None)
-                        and stats.get("prefilled_tokens") != stats.get("prompt_tokens"))
+            if (stats.get("finish_reason") != finish_reason
+                    or not _valid_single_turn_stats(stats, max_tokens)
                     or not _usage_matches_stats(usage_reported, stats)):
                 episode.status = "error"
                 episode.error = {"category": "contract_mismatch", "message": "SSE finish or usage diverges from strict stats"}

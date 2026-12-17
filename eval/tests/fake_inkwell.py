@@ -177,7 +177,7 @@ def cmd_run(argv: list[str]) -> int:
     if "--strict-eval" in argv:
         _emit_resolved(_load_config(argv), "run", int(argv[argv.index("--seed") + 1]),
                        int(argv[argv.index("--max-tokens") + 1]))
-        _emit_strict_stats(os.environ.get("FAKE_FINISH_REASON", "stop"))
+        _emit_strict_stats(os.environ.get("FAKE_FINISH_REASON", "stop"), warmup=False)
     code = int(os.environ.get("FAKE_EXIT_CODE", "0"))
     return code
 
@@ -321,6 +321,7 @@ class Handler(BaseHTTPRequestHandler):
                 _emit_strict_stats(
                     finish_reason, max_tokens=max_tokens if isinstance(max_tokens, int) else 1024,
                     prompt_tokens=prompt_tokens, completion_tokens=stats_completion_tokens,
+                    warmup=warmup,
                 )
             if not event({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]}):
                 return
@@ -402,14 +403,23 @@ def _emit_resolved(config, surface, seed, max_tokens):
     })
 
 
-def _emit_strict_stats(finish_reason, max_tokens=1024, prompt_tokens=1, completion_tokens=None):
+def _emit_strict_stats(finish_reason, max_tokens=1024, prompt_tokens=1,
+                       completion_tokens=None, *, warmup=False):
     if completion_tokens is None:
         prompt_tokens, completion_tokens = _counts_for_cap(max_tokens)
-    _emit_json("inkwell-eval-stats: ", {
+    stats = {
         "schema": 1, "finish_reason": finish_reason, "prompt_tokens": prompt_tokens,
         "prefilled_tokens": prompt_tokens, "completion_tokens": completion_tokens,
         "prefill_ms": 1.0, "decode_ms": 1.0,
-    })
+    }
+    overrides = os.environ.get(
+        "FAKE_WARMUP_STATS_OVERRIDES" if warmup else "FAKE_STATS_OVERRIDES"
+    )
+    if overrides:
+        parsed = json.loads(overrides)
+        if isinstance(parsed, dict):
+            stats.update(parsed)
+    _emit_json("inkwell-eval-stats: ", stats)
 
 
 def main() -> int:

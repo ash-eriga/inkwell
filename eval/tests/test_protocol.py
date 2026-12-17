@@ -12,7 +12,8 @@ from evaluator_fixtures import (
 )
 from inkwell_eval.protocol import (
     ArtifactError, CellSpec, PolicySpec, RunSurface, SamplingSpec, ServeSurface,
-    SurfaceError, parse_artifact,
+    SurfaceError, _valid_pi_turn_stats, _valid_single_turn_stats, _valid_stats,
+    parse_artifact,
 )
 from inkwell_eval.tasks import generate_task
 
@@ -58,6 +59,88 @@ class ArtifactParserTests(unittest.TestCase):
                 with self.assertRaises(ArtifactError) as ctx:
                     parse_artifact(text, 1024)
                 self.assertEqual(ctx.exception.category, category)
+
+
+class StrictStatsContractTests(unittest.TestCase):
+    def _stats(self, **overrides):
+        stats = {
+            "schema": 1,
+            "finish_reason": "stop",
+            "prompt_tokens": 10,
+            "prefilled_tokens": 10,
+            "completion_tokens": 5,
+            "prefill_ms": 1.0,
+            "decode_ms": 1.0,
+        }
+        stats.update(overrides)
+        return stats
+
+    def test_accepts_legacy_absent_and_explicit_zero_cached_single_turn(self):
+        legacy = self._stats()
+        self.assertTrue(_valid_stats(legacy, 1024))
+        self.assertTrue(_valid_single_turn_stats(legacy, 1024))
+        explicit = self._stats(cached_prompt_tokens=0)
+        self.assertTrue(_valid_stats(explicit, 1024))
+        self.assertTrue(_valid_single_turn_stats(explicit, 1024))
+
+    def test_rejects_cached_single_turn_and_bounds_pi_continuations(self):
+        cached = self._stats(prefilled_tokens=4, cached_prompt_tokens=6)
+        self.assertTrue(_valid_stats(cached, 1024))
+        self.assertFalse(_valid_single_turn_stats(cached, 1024))
+        self.assertFalse(
+            _valid_pi_turn_stats(cached, 1024, turn_index=0, previous_prompt_tokens=None)
+        )
+        self.assertTrue(
+            _valid_pi_turn_stats(cached, 1024, turn_index=1, previous_prompt_tokens=6)
+        )
+        self.assertFalse(
+            _valid_pi_turn_stats(cached, 1024, turn_index=1, previous_prompt_tokens=5)
+        )
+        for previous in (None, True, 0, -1, "6", 6.0):
+            with self.subTest(previous=previous):
+                self.assertFalse(
+                    _valid_pi_turn_stats(
+                        cached, 1024, turn_index=1, previous_prompt_tokens=previous
+                    )
+                )
+
+    def test_rejects_bad_types_sums_schema_and_unknown_fields(self):
+        cases = {
+            "cached_bool": self._stats(cached_prompt_tokens=True),
+            "cached_float": self._stats(cached_prompt_tokens=0.0),
+            "cached_string": self._stats(cached_prompt_tokens="0"),
+            "cached_null": self._stats(cached_prompt_tokens=None),
+            "cached_negative": self._stats(cached_prompt_tokens=-1),
+            "cached_over_prompt": self._stats(prompt_tokens=10, prefilled_tokens=1,
+                                              cached_prompt_tokens=10),
+            "prefilled_bool": self._stats(prefilled_tokens=True),
+            "prefilled_float": self._stats(prefilled_tokens=10.0),
+            "prefilled_string": self._stats(prefilled_tokens="10"),
+            "prefilled_null": self._stats(prefilled_tokens=None),
+            "prefilled_negative": self._stats(prefilled_tokens=-1),
+            "prefilled_short_legacy": self._stats(prefilled_tokens=9),
+            "prefilled_over_prompt": self._stats(prefilled_tokens=11),
+            "prompt_bool": self._stats(prompt_tokens=True),
+            "prompt_float": self._stats(prompt_tokens=10.0),
+            "prompt_string": self._stats(prompt_tokens="10"),
+            "prompt_zero": self._stats(prompt_tokens=0, prefilled_tokens=0),
+            "completion_bool": self._stats(completion_tokens=True),
+            "completion_over_cap": self._stats(completion_tokens=1025),
+            "schema_two": self._stats(schema=2),
+            "finish_missing_type": self._stats(finish_reason=None),
+            "prefill_ms_bool": self._stats(prefill_ms=True),
+            "decode_ms_negative": self._stats(decode_ms=-1.0),
+            "decode_ms_infinite": self._stats(decode_ms=float("inf")),
+            "unknown_field": self._stats(extra=1),
+        }
+        for key in ("schema", "finish_reason", "prompt_tokens", "prefilled_tokens",
+                    "completion_tokens", "prefill_ms", "decode_ms"):
+            missing = self._stats()
+            missing.pop(key)
+            cases[f"missing_{key}"] = missing
+        for label, stats in cases.items():
+            with self.subTest(label=label):
+                self.assertFalse(_valid_stats(stats, 1024))
 
 
 class RunSurfaceTests(unittest.TestCase):

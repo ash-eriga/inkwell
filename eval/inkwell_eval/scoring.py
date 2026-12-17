@@ -964,12 +964,15 @@ def _strict_pi_response_errors(
 
 def _strict_pi_candidate_stats_errors(
     stats: Any, usage_totals: dict[str, int] | None, *, max_tokens: int,
+    turn_index: int, previous_prompt_tokens: int | None,
 ) -> list[str]:
-    expected = {
+    required = {
         "schema", "finish_reason", "prompt_tokens", "prefilled_tokens",
         "completion_tokens", "prefill_ms", "decode_ms", "trusted",
     }
-    if not isinstance(stats, dict) or set(stats) != expected:
+    if (not isinstance(stats, dict)
+            or not required <= set(stats)
+            or not set(stats) <= required | {"cached_prompt_tokens"}):
         return ["per-turn candidate_reported_stats is missing native oracle stats"]
     errors: list[str] = []
     if stats.get("trusted") is not False:
@@ -979,18 +982,43 @@ def _strict_pi_candidate_stats_errors(
     prompt = stats.get("prompt_tokens")
     completion = stats.get("completion_tokens")
     prefilled = stats.get("prefilled_tokens")
-    if not _is_int(prompt) or prompt <= 0 or not _is_int(completion) or completion <= 0:
+    cached = stats.get("cached_prompt_tokens", 0)
+    prompt_ok = _is_int(prompt) and prompt > 0
+    if not prompt_ok or not _is_int(completion) or completion <= 0:
         errors.append("per-turn candidate_reported_stats token counts must be positive")
     elif completion > max_tokens:
         errors.append("per-turn candidate_reported_stats completion exceeds max_tokens")
-    if (prompt is not None and _is_int(prompt) and prompt > 0
-            and (not _is_int(prefilled) or prefilled != prompt)):
-        errors.append("per-turn candidate_reported_stats must show full prompt prefill")
+    if not _is_int(prefilled) or prefilled < 0:
+        errors.append(
+            "per-turn candidate_reported_stats prefilled_tokens must be a non-negative integer"
+        )
+    if not _is_int(cached) or cached < 0:
+        errors.append(
+            "per-turn candidate_reported_stats cached_prompt_tokens must be a non-negative integer"
+        )
+    if (prompt_ok and _is_int(prefilled) and prefilled >= 0
+            and _is_int(cached) and cached >= 0):
+        if prefilled + cached != prompt:
+            errors.append(
+                "per-turn candidate_reported_stats must satisfy "
+                "prefilled_tokens + cached_prompt_tokens == prompt_tokens"
+            )
+        if turn_index == 0:
+            if cached != 0:
+                errors.append(
+                    "per-turn candidate_reported_stats turn 1 must report zero cached prompt tokens"
+                )
+        elif (not _is_int(previous_prompt_tokens) or previous_prompt_tokens <= 0
+              or cached > previous_prompt_tokens):
+            errors.append(
+                "per-turn candidate_reported_stats cached prompt tokens cannot exceed "
+                "the previous turn prompt"
+            )
     for key in ("prefill_ms", "decode_ms"):
         value = stats.get(key)
         if not _finite_number(value) or value < 0:
             errors.append(f"per-turn candidate_reported_stats {key} must be finite and non-negative")
-    if usage_totals is not None and _is_int(prompt) and _is_int(completion) and _is_int(prefilled):
+    if usage_totals is not None and prompt_ok and _is_int(completion):
         expected_usage = {
             "prompt_tokens": prompt,
             "completion_tokens": completion,
@@ -1185,10 +1213,12 @@ def _strict_pi_episode_evidence_errors(
     expected_reasons = ("tool_calls", "tool_calls", "stop")
     models: list[str] = []
     usage_totals: list[dict[str, int] | None] = []
+    previous_prompt_tokens: int | None = None
     for index, turn in enumerate(turns):
         if not isinstance(turn, dict):
             errors.append("Pi wire turn must be an object")
             usage_totals.append(None)
+            previous_prompt_tokens = None
             continue
         required_record = {
             "path", "errors", "index", "request_bytes", "request", "response",
@@ -1221,12 +1251,20 @@ def _strict_pi_episode_evidence_errors(
         )
         errors.extend(response_errors)
         usage_totals.append(totals)
+        stats = turn.get("candidate_reported_stats")
         errors.extend(
             _strict_pi_candidate_stats_errors(
-                turn.get("candidate_reported_stats"), totals,
+                stats, totals,
                 max_tokens=sampling_spec.max_tokens,
+                turn_index=index,
+                previous_prompt_tokens=previous_prompt_tokens,
             )
         )
+        if (isinstance(stats, dict) and _is_int(stats.get("prompt_tokens"))
+                and stats["prompt_tokens"] > 0):
+            previous_prompt_tokens = stats["prompt_tokens"]
+        else:
+            previous_prompt_tokens = None
         errors.extend(
             _strict_pi_provenance_errors(
                 turn.get("request_provenance"), expected_seed=expected_seed,
@@ -1289,9 +1327,15 @@ def _episode_evidence_errors(
             errors.append("finish_reason must be stop")
         if family in ("decode", "prefill"):
             report = row.get("candidate_reported_stats")
-            if (not isinstance(report, dict) or not _is_int(report.get("prompt_tokens"))
-                    or report["prompt_tokens"] <= 0 or not _is_int(report.get("prefilled_tokens"))
-                    or report["prefilled_tokens"] != report["prompt_tokens"]):
+            prompt = report.get("prompt_tokens") if isinstance(report, dict) else None
+            prefilled = report.get("prefilled_tokens") if isinstance(report, dict) else None
+            cached = report.get("cached_prompt_tokens", 0) if isinstance(report, dict) else None
+            if (not isinstance(report, dict)
+                    or not _is_int(prompt) or prompt <= 0
+                    or not _is_int(prefilled) or prefilled < 0
+                    or not _is_int(cached) or cached < 0
+                    or prefilled + cached != prompt
+                    or cached != 0):
                 errors.append("canonical text stats must show full prompt prefill")
             ttft = row.get("ttft_visible_ms")
             stream_stats = row.get("stream_stats")

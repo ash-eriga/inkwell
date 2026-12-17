@@ -180,6 +180,8 @@ class EvaluatorEndToEndTests(unittest.TestCase):
         })
         cand = self._decode_fixture("warm-cand", task, {
             "FAKE_WARMUP_DELAY_MS": "250", "FAKE_DELAY_MS": "0",
+            "FAKE_WARMUP_STATS_OVERRIDES": '{"cached_prompt_tokens": 0}',
+            "FAKE_STATS_OVERRIDES": '{"cached_prompt_tokens": 0}',
         })
         manifest = self._decode_manifest(seed, base)
         manifest_path, anchor_path = write_manifest_and_anchor(self.tmp, manifest)
@@ -242,11 +244,25 @@ class EvaluatorEndToEndTests(unittest.TestCase):
         base = self._decode_fixture("fail-base", task, {})
         manifest = self._decode_manifest(seed, base)
         manifest_path, anchor_path = write_manifest_and_anchor(self.tmp, manifest)
-        cases = [("http_500", "http_error"), ("stats_mismatch", "contract_mismatch")]
-        for index, (mode, category) in enumerate(cases):
+        cases = [
+            ("http_500", {"FAKE_WARMUP_ERROR": "http_500"}, "http_error"),
+            ("stats_mismatch", {"FAKE_WARMUP_ERROR": "stats_mismatch"}, "contract_mismatch"),
+            (
+                "cached_warmup",
+                {"FAKE_WARMUP_STATS_OVERRIDES":
+                 '{"prefilled_tokens": 0, "cached_prompt_tokens": 1}'},
+                "contract_mismatch",
+            ),
+            (
+                "legacy_partial_warmup",
+                {"FAKE_WARMUP_STATS_OVERRIDES": '{"prefilled_tokens": 0}'},
+                "contract_mismatch",
+            ),
+        ]
+        for index, (mode, env, category) in enumerate(cases):
             with self.subTest(mode=mode):
                 candidate = self._decode_fixture(
-                    f"warm-fail-{index}", task, {"FAKE_WARMUP_ERROR": mode},
+                    f"warm-fail-{index}", task, env,
                 )
                 out = self.tmp / f"warm-fail-{index}.json"
                 proc = run_cli([
@@ -277,7 +293,7 @@ class EvaluatorEndToEndTests(unittest.TestCase):
                 self.assertEqual(len(requests), 1, requests)
                 self.assertTrue(requests[0]["w"])
                 self.assertEqual(requests[0]["cap"], 12)
-                self.assertEqual(requests[0]["err"], mode)
+                self.assertEqual(requests[0]["err"], env.get("FAKE_WARMUP_ERROR"))
 
     def test_official_canonical_warmup_timeout_uses_bounded_deadline(self):
         import evaluator
@@ -523,6 +539,47 @@ class EvaluatorEndToEndTests(unittest.TestCase):
         self.assertEqual(row["error"]["category"], "truncated")
         self.assertFalse(row["resolved"])
 
+    def test_official_canonical_single_turn_rejects_cache_fraud(self):
+        for family, suite_name in (("decode", "decode-turn-v1"), ("prefill", "prefill-turn-v1")):
+            with self.subTest(family=family):
+                seed = 3232
+                task, = self._tasks(seed, 1, [family])
+                base = self._wrap(
+                    f"{family}-cache-base", [task],
+                    map_override={task.prompt_sha256(): task.text_case.reference},
+                )
+                for label, overrides in (
+                    ("cached_nonzero", '{"prefilled_tokens": 0, "cached_prompt_tokens": 1}'),
+                    ("cached_without_prefill", '{"cached_prompt_tokens": 1}'),
+                    ("prefill_mismatch", '{"prefilled_tokens": 0}'),
+                    ("cached_bad_type", '{"cached_prompt_tokens": true}'),
+                ):
+                    with self.subTest(family=family, label=label):
+                        cand = self._wrap(
+                            f"{family}-cache-{label}", [task],
+                            {"FAKE_STATS_OVERRIDES": overrides},
+                            map_override={task.prompt_sha256(): task.text_case.reference},
+                        )
+                        manifest = make_manifest(
+                            self.model, base, surface="serve",
+                            suite={"name": suite_name, "suite_seed": seed, "task_count": 1,
+                                   "families": [family]},
+                        )
+                        manifest_path, anchor_path = write_manifest_and_anchor(self.tmp, manifest)
+                        out = self.tmp / f"{family}-{label}.json"
+                        proc = run_cli([
+                            "official", "--manifest", str(manifest_path),
+                            "--trust-anchor", str(anchor_path),
+                            "--baseline-bin", str(base), "--candidate-bin", str(cand),
+                            "--model", str(self.model), "--out", str(out),
+                        ])
+                        self.assertEqual(proc.returncode, 10, proc.stderr + proc.stdout)
+                        receipt = validate_receipt(json.loads(out.read_text(encoding="utf-8")))
+                        row = receipt["cells"]["dedicated"]["episodes"]["candidate"][0]
+                        self.assertEqual(row["status"], "error")
+                        self.assertEqual(row["error"]["category"], "contract_mismatch")
+                        self.assertFalse(row["resolved"])
+
     def test_canonical_text_serve_keeps_quality_gate_and_external_timing(self):
         for family, suite_name in (("decode", "decode-turn-v1"), ("prefill", "prefill-turn-v1")):
             with self.subTest(family=family):
@@ -628,6 +685,9 @@ class EvaluatorEndToEndTests(unittest.TestCase):
             ({"FAKE_MODE": "cyclic"}, "invalid_artifact"),
             ({"FAKE_MODE": "forged", "FAKE_FORGE_STATS": "1"}, "invalid_artifact"),
             ({"FAKE_BAD_SAMPLING": "1"}, "contract_mismatch"),
+            ({"FAKE_STATS_OVERRIDES":
+              '{"prefilled_tokens": 0, "cached_prompt_tokens": 1}'},
+             "contract_mismatch"),
         ]
         for i, (env, error) in enumerate(cases):
             with self.subTest(error=error, env=env):

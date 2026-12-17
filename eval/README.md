@@ -21,12 +21,17 @@ legacy regression checks.
 Every canonical server session makes one short, unrelated streaming chat
 request after `/health` and before any timed work. It uses the checkpoint's
 sampling policy without a task prompt, tool schema, or conversation history.
-The shipping backend resets its inference session and prefills the full
-prompt on every chat request. The receipts report startup and warmup
-separately; the canonical startup limit is the lower of the manifest's
-limit and 240 seconds, and warmup has a separate 60-second deadline. A
-failed startup or warmup rejects the run, even when other sessions solve
-their tasks.
+The receipts report startup and warmup separately; the canonical startup limit
+is the lower of the manifest's limit and 240 seconds, and warmup has a separate
+60-second deadline. A failed startup or warmup rejects the run, even when other
+sessions solve their tasks.
+
+Strict stats must account for prefill honestly. `prefilled_tokens` plus
+`cached_prompt_tokens` must equal `prompt_tokens`; legacy reports without
+`cached_prompt_tokens` default it to 0. Warmup, single-turn canonical suites,
+and Pi's first turn require zero cached tokens and a full prompt prefill. Pi
+continuation turns may report cached tokens only up to the previous turn's
+prompt length.
 
 ## Layout
 
@@ -132,8 +137,9 @@ protocol error (no receipt written).
   The prompt file is the only task input; stdout is the assistant response
   artifact and must be a complete HTML document (`<!DOCTYPE html>` ...
   `</html>`). Strict mode emits versioned JSON provenance and generation stats
-  on stderr. The evaluator verifies the reported contract, but measures time
-  and grades the HTML independently.
+  on stderr, including optional `cached_prompt_tokens` in the `schema: 1` stats
+  record. The evaluator verifies the reported contract, but measures time and
+  grades the HTML independently.
 - `serve` surface:
   ```
   inkwell serve --model PATH --host 127.0.0.1 --port 0 --ctx N --effort E \

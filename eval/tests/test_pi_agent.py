@@ -627,7 +627,8 @@ def _strict_serve_chat_provenance(seed: int, *, max_tokens: int, model_path: str
 
 
 def _emit_strict_turn_stderr(handler, *, seed: int, max_tokens: int, model_path: str,
-                             ctx: int, usage: dict) -> None:
+                             ctx: int, usage: dict,
+                             stats_overrides: dict | None = None) -> None:
     provenance = _strict_serve_chat_provenance(
         seed, max_tokens=max_tokens, model_path=model_path, ctx=ctx,
     )
@@ -640,6 +641,8 @@ def _emit_strict_turn_stderr(handler, *, seed: int, max_tokens: int, model_path:
         "prefill_ms": 1.0,
         "decode_ms": 0.5,
     }
+    if stats_overrides:
+        stats.update(stats_overrides)
     handler.server.stderr.extend((
         "inkwell-eval-provenance: " + json.dumps(provenance) + "\n"
         "inkwell-eval-stats: " + json.dumps(stats) + "\n"
@@ -790,58 +793,78 @@ class RunPiIntegrationTests(unittest.TestCase):
         new_text = f'querySelectorAll(".{right_selector}")'
         self.assertIn(old_text, task.broken_html)
 
-        def responder(body, handler):
-            count = len(handler.server.requests)
-            usage = usages[count - 1]
-            _emit_strict_turn_stderr(
-                handler, seed=seed, max_tokens=sampling.max_tokens,
-                model_path=model_path, ctx=cell.ctx, usage=usage,
-            )
-            if count == 1:
-                events = [
-                    _tool_call_chunk("call_read", "read", {
-                        "path": "index.html", "limit": 15,
-                    }),
-                    *_finish_chunks("tool_calls", usage),
-                ]
-                return 200, "text/event-stream", _sse(events)
-            if count == 2:
-                events = [
-                    _tool_call_chunk("call_edit", "edit", {
-                        "path": "index.html",
-                        "edits": [{"oldText": old_text, "newText": new_text}],
-                    }),
-                    *_finish_chunks("tool_calls", usage),
-                ]
-                return 200, "text/event-stream", _sse(events)
-            events = [
-                {"choices": [{"index": 0, "delta": {
-                    "role": "assistant", "content": "Fixed.",
-                }, "finish_reason": None}]},
-                *_finish_chunks("stop", usage),
-            ]
-            return 200, "text/event-stream", _sse(events)
+        modes = (
+            ("legacy_absent", (None, None, None)),
+            (
+                "explicit_cached_continuation",
+                (
+                    {"cached_prompt_tokens": 0},
+                    {"prefilled_tokens": 10, "cached_prompt_tokens": 10},
+                    {"prefilled_tokens": 12, "cached_prompt_tokens": 18},
+                ),
+            ),
+        )
+        for label, stats_overrides in modes:
+            with self.subTest(mode=label):
+                if self.fake is not None:
+                    self.fake.close()
+                    self.fake = None
 
-        self.fake = _FakeInkwell(self.root, responder, model=model_path)
-        surface = ServeSurface(
-            binary="/usr/bin/inkwell", model=model_path, sampling=sampling,
-            cell=cell, policy=policy, work_root=self.root, env_extra={},
-            official=True,
-        )
-        episode = surface.run_pi_episode(self.fake.handle(), "candidate", task, seed)
-        self.assertEqual(episode.status, "ok", episode.error)
-        self.assertEqual(episode.artifact, task.reference_html)
-        self.assertEqual(len(episode.wire_turns), 3)
-        errors = _strict_pi_episode_evidence_errors(
-            episode.receipt_dict(),
-            expected_seed=seed,
-            sampling_spec=sampling,
-            expected_cell={
-                "effort": cell.effort, "ctx": cell.ctx, "kv_mode": cell.kv_mode,
-            },
-            checkpoint_path=checkpoint_path,
-        )
-        self.assertEqual(errors, [])
+                def responder(body, handler, stats_overrides=stats_overrides):
+                    count = len(handler.server.requests)
+                    usage = usages[count - 1]
+                    _emit_strict_turn_stderr(
+                        handler, seed=seed, max_tokens=sampling.max_tokens,
+                        model_path=model_path, ctx=cell.ctx, usage=usage,
+                        stats_overrides=stats_overrides[count - 1],
+                    )
+                    if count == 1:
+                        events = [
+                            _tool_call_chunk("call_read", "read", {
+                                "path": "index.html", "limit": 15,
+                            }),
+                            *_finish_chunks("tool_calls", usage),
+                        ]
+                        return 200, "text/event-stream", _sse(events)
+                    if count == 2:
+                        events = [
+                            _tool_call_chunk("call_edit", "edit", {
+                                "path": "index.html",
+                                "edits": [{"oldText": old_text, "newText": new_text}],
+                            }),
+                            *_finish_chunks("tool_calls", usage),
+                        ]
+                        return 200, "text/event-stream", _sse(events)
+                    events = [
+                        {"choices": [{"index": 0, "delta": {
+                            "role": "assistant", "content": "Fixed.",
+                        }, "finish_reason": None}]},
+                        *_finish_chunks("stop", usage),
+                    ]
+                    return 200, "text/event-stream", _sse(events)
+
+                self.fake = _FakeInkwell(self.root, responder, model=model_path)
+                surface = ServeSurface(
+                    binary="/usr/bin/inkwell", model=model_path, sampling=sampling,
+                    cell=cell, policy=policy, work_root=self.root, env_extra={},
+                    official=True,
+                )
+                episode = surface.run_pi_episode(self.fake.handle(), "candidate", task, seed)
+                self.assertEqual(episode.status, "ok", episode.error)
+                self.assertEqual(episode.artifact, task.reference_html)
+                self.assertEqual(len(episode.wire_turns), 3)
+                errors = _strict_pi_episode_evidence_errors(
+                    episode.receipt_dict(),
+                    expected_seed=seed,
+                    sampling_spec=sampling,
+                    expected_cell={
+                        "effort": cell.effort, "ctx": cell.ctx, "kv_mode": cell.kv_mode,
+                    },
+                    checkpoint_path=checkpoint_path,
+                )
+                self.assertEqual(errors, [])
+                self.fake.close()
+                self.fake = None
 
     def test_malformed_or_unrecognized_sse_tool_call_is_not_forwarded(self):
         cases = [
