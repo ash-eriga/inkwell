@@ -293,20 +293,21 @@ __global__ void gemv_f16_kernel(const unsigned short* __restrict__ w,
     }
 }
 
-template <int ROWS, bool HC_ACT = false, int OUT = 1>
+template <int ROWS, bool HC_ACT = false, int OUT = 1, int FIXED_K = 0>
 __global__ void gemv_f16_vec_kernel(const unsigned short* __restrict__ w,
                                    const float* __restrict__ x,
                                    float* __restrict__ y, int n, int k) {
     const int col = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * OUT;
     const int lane = threadIdx.x & 31;
     if (col >= n) return;
-    const auto* weights = reinterpret_cast<const uint4*>(w + static_cast<size_t>(col) * k);
+    const int kk = FIXED_K ? FIXED_K : k;
+    const auto* weights = reinterpret_cast<const uint4*>(w + static_cast<size_t>(col) * kk);
     float acc[OUT][ROWS] = {};
     const auto dot = [&](int c) {
         float2 wv[OUT][4];
 #pragma unroll
         for (int o = 0; o < OUT; ++o) {
-            const uint4 pack = __ldg(weights + o * (k / 8) + c / 8);
+            const uint4 pack = __ldg(weights + o * (kk / 8) + c / 8);
             const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
 #pragma unroll
             for (int j = 0; j < 4; ++j)
@@ -315,7 +316,7 @@ __global__ void gemv_f16_vec_kernel(const unsigned short* __restrict__ w,
         }
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
-            const auto* at = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * k + c);
+            const auto* at = reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * kk + c);
             const float4 a = __ldg(at), b = __ldg(at + 1);
 #pragma unroll
             for (int o = 0; o < OUT; ++o) {
@@ -330,30 +331,98 @@ __global__ void gemv_f16_vec_kernel(const unsigned short* __restrict__ w,
             }
         }
     };
-    const int full = k & ~255;
-    if (k == 256) {
+    const int full = kk & ~255;
+    if (kk == 256) {
         dot(lane * 8);
     } else {
         for (int base = 0; base < full; base += 256) dot(base + lane * 8);
-        if (full + lane * 8 < k) dot(full + lane * 8);
+        if (full + lane * 8 < kk) dot(full + lane * 8);
+    }
+    if constexpr (FIXED_K == 0) {
+#pragma unroll
+        for (int o = 0; o < OUT; ++o) {
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1)
+                    acc[o][r] += __shfl_xor_sync(0xffffffffu, acc[o][r], off);
+                if (lane == 0) {
+                    float v = acc[o][r];
+                    if constexpr (HC_ACT) {
+                        v *= 0.25f;
+                        v = v / (1.0f + expf(-v));
+                    }
+                    y[static_cast<size_t>(r) * n + col + o] = v;
+                }
+            }
+        }
+        return;
     }
 #pragma unroll
-    for (int o = 0; o < OUT; ++o) {
+    for (int o = 0; o < OUT; ++o)
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1)
                 acc[o][r] += __shfl_xor_sync(0xffffffffu, acc[o][r], off);
-            if (lane == 0) {
-                float v = acc[o][r];
-                if constexpr (HC_ACT) {
-                    v *= 0.25f;
-                    v = v / (1.0f + expf(-v));
-                }
-                y[static_cast<size_t>(r) * n + col + o] = v;
-            }
+            // Preserve the serial epilogue's lane-zero result even for NaNs.
+            acc[o][r] = __shfl_sync(0xffffffffu, acc[o][r], 0);
         }
+    float v = 0.0f;
+#pragma unroll
+    for (int o = 0; o < OUT; ++o)
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r)
+            v = (lane == o * ROWS + r) ? acc[o][r] : v;
+    if (lane < OUT * ROWS) {
+        const int o = lane / ROWS;
+        const int r = lane - o * ROWS;
+        if constexpr (HC_ACT) {
+            v *= 0.25f;
+            v = v / (1.0f + expf(-v));
+        }
+        y[static_cast<size_t>(r) * n + col + o] = v;
     }
+}
+
+// Narrow launches need more CTAs without changing the per-lane sum or xor tree.
+template <int ROWS, int K>
+__global__ void gemv_f16_rowsplit(const unsigned short* __restrict__ w,
+                                  const float* __restrict__ x,
+                                  float* __restrict__ y, int n, int k) {
+    const int lane = threadIdx.x & 31;
+    const int idx = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int col = idx / ROWS;
+    const int row = idx - col * ROWS;
+    if (col >= n) return;
+    const auto* weights = reinterpret_cast<const uint4*>(w + static_cast<size_t>(col) * K);
+    const auto* xr = reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * K);
+    float acc = 0.0f;
+#pragma unroll
+    for (int it = 0; it < K / 256; ++it) {
+        const uint4 pack = __ldg(weights + it * 32 + lane);
+        const uint32_t words[4] = {pack.x, pack.y, pack.z, pack.w};
+        float2 wv[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            wv[j] = __half22float2(__halves2half2(__ushort_as_half(words[j] & 65535u),
+                                                 __ushort_as_half(words[j] >> 16)));
+        const int q = it * 64 + lane * 2;
+        const float4 a = __ldg(xr + q);
+        const float4 b = __ldg(xr + q + 1);
+        acc = fmaf(wv[0].x, a.x, acc);
+        acc = fmaf(wv[0].y, a.y, acc);
+        acc = fmaf(wv[1].x, a.z, acc);
+        acc = fmaf(wv[1].y, a.w, acc);
+        acc = fmaf(wv[2].x, b.x, acc);
+        acc = fmaf(wv[2].y, b.y, acc);
+        acc = fmaf(wv[3].x, b.z, acc);
+        acc = fmaf(wv[3].y, b.w, acc);
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) y[static_cast<size_t>(row) * n + col] = acc;
 }
 
 __device__ __forceinline__ void hc_up_unpack_w(const uint4& pack, float2 wt[4]) {
@@ -1059,7 +1128,7 @@ void inkwell_qwen4_hc_up_pre_fused(const void* w, const float* lo, const float* 
 }
 
 void inkwell_qwen4_hc_down_m5(const void* w, const float* x, float* y, void* stream) {
-    gemv_f16_vec_kernel<5, true, 2><<<128, 32, 0, (cudaStream_t)stream>>>(
+    gemv_f16_vec_kernel<5, true, 2, 8192><<<128, 32, 0, (cudaStream_t)stream>>>(
         static_cast<const unsigned short*>(w), x, y, 256, 8192);
 }
 
@@ -1105,6 +1174,14 @@ void inkwell_gemv_f16_b(const void* w, const float* x, float* y, int m, int n,
         const dim3 g((n + 7) / 8);
         const auto st = (cudaStream_t)stream;
         const auto* weights = static_cast<const unsigned short*>(w);
+        if (m == 5 && n == 4 && k == 8192) {
+            gemv_f16_rowsplit<5, 8192><<<20, 32, 0, st>>>(weights, x, y, n, k);
+            return;
+        }
+        if (m == 5 && n == 1 && k == 2048) {
+            gemv_f16_rowsplit<5, 2048><<<5, 32, 0, st>>>(weights, x, y, n, k);
+            return;
+        }
         switch (m) {
         case 1: gemv_f16_vec_kernel<1><<<g, 256, 0, st>>>(weights, x, y, n, k); break;
         case 2: gemv_f16_vec_kernel<2><<<g, 256, 0, st>>>(weights, x, y, n, k); break;
