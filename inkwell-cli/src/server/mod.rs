@@ -68,6 +68,8 @@ pub struct ServeOpts {
     pub default_effort: String,
     /// Strict evaluation sampling/config mode.
     pub strict_eval: bool,
+    /// Report the bound port on stdout for a parent launcher.
+    pub announce_port: bool,
 }
 
 /// Serve until SIGINT or SIGTERM, with an already loaded backend.
@@ -122,6 +124,13 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
         jobs: None,
         active_conns: AtomicU64::new(0),
     };
+    if opts.announce_port {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "inkwell-ready {}", bound.port())
+            .and_then(|()| out.flush())
+            .map_err(|_| EngineError::Internal("cannot announce the server port"))?;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     serve_with(listener, backend, info, &stop);
     eprintln!("\ninkwell server stopped.");

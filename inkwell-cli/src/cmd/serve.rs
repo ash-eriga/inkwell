@@ -17,6 +17,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
     let mut ctx = cfg.defaults.ctx;
     let mut effort = cfg.defaults.effort;
     let mut strict_eval = false;
+    let mut announce_port = false;
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -27,6 +28,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
             "--ctx" => ctx = parse_ctx(&next_val(args, &mut index, arg)?)?,
             "--effort" => effort = next_val(args, &mut index, arg)?,
             "--strict-eval" => strict_eval = true,
+            "--announce-port" => announce_port = true,
             other => {
                 return Err(CliError::Usage(format!(
                     "unknown flag {other}{}",
@@ -45,6 +47,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
         ctx,
         default_effort: effort,
         strict_eval,
+        announce_port,
     };
     server::run_server(&opts, backend)?;
     Ok(())

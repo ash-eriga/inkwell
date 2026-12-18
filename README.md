@@ -64,6 +64,19 @@ inkwell chat                    # uses the checkpoint if exactly one is found lo
 inkwell chat --model ~/models/inkling --ctx 4096 --effort none
 ```
 
+### Open a model in Pi Agent
+
+With `pi` on your `PATH` and Inkwell built with `--features server`, run:
+
+```bash
+inkwell open ~/models/inkling --harness pi --ctx 32768
+```
+
+From the **My Models** picker, select a checkpoint and choose **Start local server**.
+Once it is ready, select **Pi Agent** under **Open in:**. Inkwell updates Pi's
+model context and loopback URL in `models.json`, then stops the server when Pi
+exits. It respects `PI_CODING_AGENT_DIR` and backs up any Pi config file it replaces.
+
 ### One-Shot Generation
 
 ```bash

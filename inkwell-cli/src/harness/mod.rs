@@ -1,0 +1,209 @@
+use std::ffi::OsStr;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+mod managed;
+mod pi;
+#[cfg(test)]
+mod tests;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Pi,
+}
+
+impl Kind {
+    const ALL: [Self; 1] = [Self::Pi];
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.executable() == name)
+    }
+
+    const fn executable(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+        }
+    }
+
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Pi => "Pi Agent",
+        }
+    }
+
+    fn probe(self, path: &Path) -> bool {
+        let mut command = Command::new(path);
+        match self {
+            Self::Pi => command.args(["--offline", "--no-extensions", "--no-approve", "--help"]),
+        };
+        command.stdin(Stdio::null()).stderr(Stdio::null());
+        managed::probe_output(&mut command, Duration::from_secs(2)).is_ok_and(|help| match self {
+            Self::Pi => [
+                "AI coding assistant",
+                "--list-models",
+                "--model",
+                "--thinking",
+            ]
+            .iter()
+            .all(|marker| help.contains(marker)),
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Installed {
+    pub(crate) kind: Kind,
+    path: PathBuf,
+}
+
+impl Installed {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "harnesses are discovered on the shell PATH"
+    )]
+    pub(crate) fn find(kind: Kind) -> Option<Self> {
+        Self::find_in(kind, &std::env::var_os("PATH")?)
+    }
+
+    fn find_in(kind: Kind, path: &OsStr) -> Option<Self> {
+        std::env::split_paths(path).find_map(|dir| {
+            let path = std::path::absolute(dir.join(kind.executable())).ok()?;
+            let meta = path.metadata().ok()?;
+            (meta.is_file() && meta.permissions().mode() & 0o111 != 0 && kind.probe(&path))
+                .then_some(Self { kind, path })
+        })
+    }
+
+    pub(crate) fn all() -> Vec<Self> {
+        Kind::ALL.into_iter().filter_map(Self::find).collect()
+    }
+
+    pub(crate) fn launch(
+        &self,
+        model: &Path,
+        ctx: usize,
+        port: u16,
+        effort: &str,
+    ) -> io::Result<()> {
+        let agent_dir = match self.kind {
+            Kind::Pi => pi::agent_dir()?,
+        };
+        self.launch_with(
+            &mut serve_command(model, ctx, port, effort)?,
+            &agent_dir,
+            ctx,
+        )
+    }
+
+    fn launch_with(&self, command: &mut Command, agent_dir: &Path, ctx: usize) -> io::Result<()> {
+        let signals = managed::Signals::install()?;
+        let (mut server, ready) = managed::Server::start(command, ctx)?;
+        self.run_client(&signals, &ready, agent_dir)?;
+        server.stop()
+    }
+
+    fn run_client(
+        &self,
+        signals: &managed::Signals,
+        ready: &managed::Ready,
+        agent_dir: &Path,
+    ) -> io::Result<()> {
+        // A warmup belongs here only if the harness supplies its exact rendered request prefix.
+        let mut client = Command::new(&self.path);
+        match self.kind {
+            Kind::Pi => {
+                pi::sync(agent_dir, &ready.model, ready.ctx, ready.port)?;
+                client
+                    .env("PI_CODING_AGENT_DIR", agent_dir)
+                    .args(["--model", &format!("inkwell/{}", ready.model)]);
+            }
+        }
+        let status = signals.run_client(&mut client)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "{} exited with {status}",
+                self.kind.label()
+            )))
+        }
+    }
+}
+
+fn serve_command(model: &Path, ctx: usize, port: u16, effort: &str) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .args(["serve", "--model"])
+        .arg(model)
+        .args(["--host", "127.0.0.1", "--port", &port.to_string()])
+        .args([
+            "--ctx",
+            &ctx.to_string(),
+            "--effort",
+            effort,
+            "--announce-port",
+        ]);
+    Ok(command)
+}
+
+pub(crate) fn offer_server(model: &Path, ctx: usize, effort: &str) -> io::Result<bool> {
+    offer_server_with(&Installed::all(), ctx, || {
+        serve_command(model, ctx, 0, effort)
+    })
+}
+
+fn offer_server_with(
+    installed: &[Installed],
+    ctx: usize,
+    make_command: impl FnOnce() -> io::Result<Command>,
+) -> io::Result<bool> {
+    if installed.is_empty() {
+        return Ok(false);
+    }
+    let actions = [
+        ("Chat in Inkwell".into(), "Open the interactive REPL".into()),
+        (
+            "Start local server".into(),
+            "Serve the model and open it in a harness".into(),
+        ),
+    ];
+    match crate::theme::select_one("Launch model", "Choose how to run this model", &actions, 0)? {
+        Some(0) => return Ok(false),
+        None => return Ok(true),
+        Some(_) => {}
+    }
+    let signals = managed::Signals::install()?;
+    let (mut server, ready) = managed::Server::start(&mut make_command()?, ctx)?;
+    let mut items: Vec<_> = installed
+        .iter()
+        .map(|harness| {
+            (
+                harness.kind.label().into(),
+                "Open the model in this harness".into(),
+            )
+        })
+        .collect();
+    items.push((
+        "Keep serving".into(),
+        "Leave the loopback server running until Ctrl-C".into(),
+    ));
+    let summary = format!(
+        "{} · {} tokens · http://127.0.0.1:{}",
+        ready.model, ready.ctx, ready.port
+    );
+    if let Some(index) = crate::theme::select_one("Open in:", &summary, &items, 0)? {
+        if let Some(harness) = installed.get(index) {
+            let agent_dir = match harness.kind {
+                Kind::Pi => pi::agent_dir()?,
+            };
+            harness.run_client(&signals, &ready, &agent_dir)?;
+        } else {
+            server.wait_for_interrupt()?;
+        }
+    }
+    server.stop()?;
+    Ok(true)
+}

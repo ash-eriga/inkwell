@@ -133,8 +133,9 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
         let Some(saved) = onboarding::run(cfg).map_err(setup_error)? else { return Ok(()); };
         cfg = saved;
     }
-    if cfg.onboarding_complete && theme::interactive() && !args.iter().any(|arg| arg == "--model")
-        && onboarding::launch_hub(&mut cfg).map_err(setup_error)?.is_none()
+    let picking_model =
+        cfg.onboarding_complete && theme::interactive() && !args.iter().any(|arg| arg == "--model");
+    if picking_model && onboarding::launch_hub(&mut cfg).map_err(setup_error)?.is_none()
     {
         return Ok(());
     }
@@ -149,6 +150,16 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
         return Err(CliError::Usage(format!(
             "chat takes no prompt argument (got {prompt}); use `inkwell run` for one-shot"
         )));
+    }
+    #[cfg(all(feature = "server", unix))]
+    if picking_model {
+        if let Some(path) = opts.model.as_deref() {
+            if crate::harness::offer_server(
+                std::path::Path::new(path), opts.ctx, &opts.effort.to_string(),
+            ).map_err(setup_error)? {
+                return Ok(());
+            }
+        }
     }
     if theme::interactive() {
         use std::io::Write as _;

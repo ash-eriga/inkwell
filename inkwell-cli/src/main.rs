@@ -10,6 +10,8 @@ mod chat_template;
 mod cli_ui;
 mod config;
 mod hardware;
+#[cfg(all(feature = "server", unix))]
+mod harness;
 mod models;
 mod onboarding;
 mod prepared;
@@ -24,7 +26,7 @@ use std::process::ExitCode;
 use backend::{Backend, EngineError, GenParams};
 
 /// Subcommands, for `--help` and for flag/command suggestions.
-const SUBCOMMANDS: &[&str] = &["serve", "run", "chat", "bench", "info", "models", "setup", "profile", "update", "help"];
+const SUBCOMMANDS: &[&str] = &["serve", "open", "run", "chat", "bench", "info", "models", "setup", "profile", "update", "help"];
 
 /// Flags `run` and `chat` accept, for the nearest-flag suggestion.
 const FLAGS: &[&str] = &[
@@ -132,6 +134,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         "serve" => serve(rest),
+        "open" => cmd::open::open(rest),
         "setup" => {
             if theme::interactive() {
                 onboarding::run(load_config()?).map_err(setup_error)?;
@@ -215,6 +218,7 @@ COMMANDS:
     update         check, install, or roll back an Inkwell release
     info           classify one checkpoint (--model <dir>)
     serve          OpenAI-compatible HTTP + SSE server
+    open <model>   launch an installed harness with a managed local server
 
 OPTIONS:
     --model <dir>      checkpoint directory (default: the single local one)
@@ -238,7 +242,12 @@ OPTIONS:
 SERVE OPTIONS:
     --host <addr>      bind address (default 127.0.0.1)
     --port <n>         bind port (default 8080, 0 picks one)
-    --effort also sets the server default when a request omits it",
+    --effort also sets the server default when a request omits it
+
+OPEN OPTIONS:
+    --harness pi       use Pi Agent (default)
+    --port <n>         loopback port (default 0, picked by the OS)
+    --ctx <n>          context window (default: Inkwell config)",
         version = env!("CARGO_PKG_VERSION")
     );
 }

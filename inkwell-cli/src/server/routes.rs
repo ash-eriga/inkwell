@@ -46,6 +46,8 @@ pub(super) fn model_object(info: &ServerInfo) -> Value {
         "object": "model",
         "created": info.created,
         "owned_by": "inkwell",
+        "context_length": info.max_ctx,
+        "max_model_len": info.max_ctx,
     })
 }
 

@@ -43,6 +43,7 @@ fn signals_stop_idle_and_active_server() {
         let opts = super::ServeOpts {
             model: "mock".to_owned(), host: "127.0.0.1".to_owned(), port: 0,
             ctx: 4096, default_effort: "none".to_owned(), strict_eval: false,
+            announce_port: false,
         };
         super::run_server(&opts, Box::new(backend)).unwrap();
         return;
@@ -751,6 +752,8 @@ fn health_models_and_tokenize_answer_their_contracts() {
     assert_eq!(models["object"], "list");
     assert_eq!(models["data"][0]["id"], "inkling-2-mini-mock");
     assert_eq!(models["data"][0]["object"], "model");
+    assert_eq!(models["data"][0]["context_length"], 4096);
+    assert_eq!(models["data"][0]["max_model_len"], 4096);
 
     let (status, _, body) = exchange(
         server.addr,
@@ -759,7 +762,10 @@ fn health_models_and_tokenize_answer_their_contracts() {
         "",
     );
     assert_eq!(status, 200);
-    assert_eq!(json_body(&body)["id"], "inkling-2-mini-mock");
+    let model = json_body(&body);
+    assert_eq!(model["id"], "inkling-2-mini-mock");
+    assert_eq!(model["context_length"], 4096);
+    assert_eq!(model["max_model_len"], 4096);
     let (status, _, _) = exchange(server.addr, "GET", "/v1/models/other", "");
     assert_eq!(status, 404);
 

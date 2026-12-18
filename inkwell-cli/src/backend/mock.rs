@@ -50,6 +50,12 @@ impl MockBackend {
         self.kind = kind;
         self
     }
+
+    #[cfg(all(unix, test, feature = "server"))]
+    pub(crate) fn with_context(mut self, ctx: usize) -> Self {
+        self.ctx = ctx;
+        self
+    }
 }
 
 impl Backend for MockBackend {
