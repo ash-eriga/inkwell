@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use crate::backend::{GenChunk, GenStats};
-use crate::chat_template::ToolCall;
+use crate::chat_template::{ToolCall, ToolProgress};
 use super::{REQ_SEQ, PEER_POLL_INTERVAL};
 use super::admission::JobEvent;
 use super::http::{write_json, error_payload, write_sse_headers};
@@ -62,6 +62,7 @@ pub(super) fn stream_chat(
         return;
     }
     let mut streamed_tool_calls = 0usize;
+    let mut tool_in_progress = false;
     for event in rx {
         match event {
             JobEvent::Chunk(chunk) => {
@@ -69,10 +70,39 @@ pub(super) fn stream_chat(
                 let delta = match &chunk {
                     GenChunk::Content(text) => ChatDelta::content(text),
                     GenChunk::Reasoning(text) => ChatDelta::reasoning(text),
+                    GenChunk::ToolProgress(ToolProgress::Begin(name)) => {
+                        tool_in_progress = true;
+                        ChatDelta::tool_call(json!({
+                            "index": streamed_tool_calls,
+                            "id": format!("call_{}_{streamed_tool_calls}", context.id),
+                            "type": "function",
+                            "function": { "name": name, "arguments": "" },
+                        }))
+                    }
+                    GenChunk::ToolProgress(ToolProgress::Arguments(fragment)) => {
+                        ChatDelta::tool_arguments(streamed_tool_calls, fragment)
+                    }
+                    GenChunk::ToolProgress(ToolProgress::Abort(closing)) => {
+                        let delta = ChatDelta::tool_arguments(streamed_tool_calls, closing);
+                        if sse.event(stream, &context.chat_chunk(delta, None)) {
+                            // OpenAI SSE has no retraction. Fail the turn rather than
+                            // let a client execute a provisional call.
+                            let _ = sse.event(stream, &error_payload(
+                                500, "incomplete_tool_call", "generated tool call did not complete",
+                            ));
+                            let _ = sse.done(stream);
+                        }
+                        sse.cancel.store(true, Ordering::Relaxed);
+                        return;
+                    }
                     GenChunk::ToolCall(call) => {
                         let index = streamed_tool_calls;
                         streamed_tool_calls += 1;
-                        ChatDelta::tool_call(format_tool_call_json(context.id, index, call))
+                        if std::mem::take(&mut tool_in_progress) {
+                            ChatDelta::tool_arguments(index, "}")
+                        } else {
+                            ChatDelta::tool_call(format_tool_call_json(context.id, index, call))
+                        }
                     }
                 };
                 if !sse.event(stream, &context.chat_chunk(delta, None)) {
@@ -189,7 +219,8 @@ pub(super) fn collect_reply(
             Ok(JobEvent::Chunk(GenChunk::Content(text))) => content.push_str(&text),
             Ok(JobEvent::Chunk(GenChunk::Reasoning(text))) => reasoning.push_str(&text),
             Ok(JobEvent::Chunk(GenChunk::ToolCall(call))) => tool_calls.push(call),
-            Ok(JobEvent::Tokens(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Ok(JobEvent::Chunk(GenChunk::ToolProgress(_)) | JobEvent::Tokens(_))
+            | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(JobEvent::Done(stats)) => {
                 return Ok(CollectedReply {
                     content,
@@ -283,7 +314,7 @@ pub(super) fn stream_completion(
                     return;
                 }
             }
-            JobEvent::Chunk(GenChunk::Reasoning(_) | GenChunk::ToolCall(_))
+            JobEvent::Chunk(GenChunk::Reasoning(_) | GenChunk::ToolCall(_) | GenChunk::ToolProgress(_))
             | JobEvent::Tokens(_) => {}
             JobEvent::Done(stats) => {
                 let _ = sse.event(stream, &context.completion_chunk("", Some(stats.finish_reason)));

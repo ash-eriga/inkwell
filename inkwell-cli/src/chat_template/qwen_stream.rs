@@ -3,6 +3,7 @@ use serde_json::{Map, Value};
 use super::ToolCall;
 use super::render::{THINK_OPEN, THINK_CLOSE};
 use super::stream::{StreamChannel, StreamEvent, InklingTextParser};
+use super::qwen_tool_stream::{PARAMETER_CLOSE, PARAMETER_OPEN, QwenToolStream};
 
 const TOOL_OPEN_TAG: &str = "<tool_call>";
 const TOOL_CLOSE_TAG: &str = "</tool_call>";
@@ -73,7 +74,7 @@ enum Phase {
     Reasoning,
     /// Visible content; outside both think and tool blocks.
     Content,
-    /// Inside a `<tool_call>` block, buffering the function markup.
+    /// Inside a `<tool_call>` block.
     Tool,
 }
 
@@ -91,6 +92,7 @@ pub struct QwenStreamParser {
     pub(super) tool: String,
     phase: Phase,
     tool_invalid: bool,
+    tool_stream: QwenToolStream,
 }
 
 impl Default for QwenStreamParser {
@@ -110,6 +112,7 @@ impl QwenStreamParser {
             tool: String::new(),
             phase: Phase::Start,
             tool_invalid: false,
+            tool_stream: QwenToolStream::default(),
         }
     }
 
@@ -217,7 +220,12 @@ impl QwenStreamParser {
             return;
         }
         match self.phase {
-            Phase::Tool => self.tool.push_str(text),
+            Phase::Tool => {
+                self.tool.push_str(text);
+                if !self.tool_invalid {
+                    self.tool_stream.advance(&self.tool, events);
+                }
+            }
             Phase::Reasoning => {
                 events.push(StreamEvent::Text(StreamChannel::Reasoning, text.to_owned()));
             }
@@ -236,9 +244,13 @@ impl QwenStreamParser {
             (Phase::Tool, QwenControl::ToolClose) => {
                 let raw = std::mem::take(&mut self.tool);
                 let invalid = std::mem::take(&mut self.tool_invalid);
+                let tool_stream = std::mem::take(&mut self.tool_stream);
                 self.set_phase(Phase::Content);
                 if !invalid {
                     if let Some(call) = parse_qwen_tool_call(&raw) {
+                        if tool_stream.incomplete_field() {
+                            tool_stream.abort(events);
+                        }
                         events.push(StreamEvent::ToolCall(call));
                         return;
                     }
@@ -249,6 +261,7 @@ impl QwenStreamParser {
                 visible.push_str(&raw);
                 visible.push_str(TOOL_CLOSE_TAG);
                 events.push(StreamEvent::Text(StreamChannel::Content, visible));
+                tool_stream.abort(events);
             }
             (Phase::Tool, other) => {
                 self.tool_invalid = true;
@@ -294,6 +307,7 @@ impl QwenStreamParser {
             visible.push_str(TOOL_OPEN_TAG);
             visible.push_str(&raw);
             events.push(StreamEvent::Text(StreamChannel::Content, visible));
+            self.tool_stream.abort(&mut events);
         }
         events.push(StreamEvent::Done);
         events
@@ -301,7 +315,7 @@ impl QwenStreamParser {
 }
 
 /// Split text at the first `>` that is followed by an LF or CRLF line break.
-fn split_line_after_gt(text: &str) -> Option<(&str, &str)> {
+pub(super) fn split_line_after_gt(text: &str) -> Option<(&str, &str)> {
     let mut offset = 0usize;
     while let Some(rel) = text.get(offset..)?.find('>') {
         let gt = offset + rel;
@@ -321,7 +335,7 @@ fn split_line_after_gt(text: &str) -> Option<(&str, &str)> {
 fn find_parameter_start(body: &str, from: usize) -> Option<usize> {
     let bytes = body.as_bytes();
     let mut search = from;
-    while let Some(rel) = body.get(search..)?.find("<parameter=") {
+    while let Some(rel) = body.get(search..)?.find(PARAMETER_OPEN) {
         let pos = search + rel;
         if pos == 0 || bytes.get(pos - 1) == Some(&b'\n') {
             return Some(pos);
@@ -336,7 +350,7 @@ fn parse_qwen_parameters(body: &str) -> Map<String, Value> {
     let mut args = Map::new();
     let mut search = 0usize;
     while let Some(start) = find_parameter_start(body, search) {
-        let key_start = start + "<parameter=".len();
+        let key_start = start + PARAMETER_OPEN.len();
         let key_and_after = body.get(key_start..).and_then(split_line_after_gt);
         if let Some((key, after_key)) = key_and_after {
             let value_start = body.len() - after_key.len();
@@ -355,24 +369,29 @@ fn parse_qwen_parameters(body: &str) -> Map<String, Value> {
 
 /// Find the next `\n</parameter>` close for a parameter value.
 fn find_parameter_value(body: &str, value_start: usize) -> Option<(&str, usize)> {
-    let rel = body.get(value_start..)?.find("\n</parameter>")?;
+    let rel = body.get(value_start..)?.find(PARAMETER_CLOSE)?;
     let newline = value_start + rel;
     let mut end = newline;
     if end > value_start && body.as_bytes().get(end - 1) == Some(&b'\r') {
         end -= 1;
     }
-    let after = newline + 1 + "</parameter>".len();
+    let after = newline + PARAMETER_CLOSE.len();
     Some((&body[value_start..end], after))
 }
 
-/// Parse the markup between real `<tool_call>` and `</tool_call>` controls.
-fn parse_qwen_tool_call(raw: &str) -> Option<ToolCall> {
+pub(super) fn function_header(raw: &str) -> Option<(&str, &str)> {
     let rest = raw.strip_prefix("\r\n").or_else(|| raw.strip_prefix('\n'))?;
     let rest = rest.strip_prefix("<function=")?;
     let (name, after_header) = split_line_after_gt(rest)?;
     if name.is_empty() || name.contains(['\n', '\r', '>']) {
         return None;
     }
+    Some((name, after_header))
+}
+
+/// Parse the markup between real `<tool_call>` and `</tool_call>` controls.
+fn parse_qwen_tool_call(raw: &str) -> Option<ToolCall> {
+    let (name, after_header) = function_header(raw)?;
     let body = after_header.strip_suffix("</function>\r\n")
         .or_else(|| after_header.strip_suffix("</function>\n"))?;
     let args = parse_qwen_parameters(body);

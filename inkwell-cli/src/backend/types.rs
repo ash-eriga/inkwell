@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::Path;
 use inkwell_core::ModelKind;
 use serde::Serialize;
-use crate::chat_template::ToolCall;
+use crate::chat_template::{ToolCall, ToolProgress};
 
 /// Where a checkpoint's sampling defaults came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -394,6 +394,8 @@ pub enum GenChunk {
     Reasoning(String),
     /// A parsed tool invocation.
     ToolCall(ToolCall),
+    /// Progress on a tool invocation before its closing fence.
+    ToolProgress(ToolProgress),
 }
 
 /// What one generation cost, in the units the CLI and the API report.

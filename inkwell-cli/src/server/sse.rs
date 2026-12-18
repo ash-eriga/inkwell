@@ -157,6 +157,13 @@ impl<'a> ChatDelta<'a> {
             ..Self::default()
         }
     }
+
+    pub(super) fn tool_arguments(index: usize, arguments: &str) -> Self {
+        Self::tool_call(serde_json::json!({
+            "index": index,
+            "function": { "arguments": arguments },
+        }))
+    }
 }
 
 impl<'a> ReplyContext<'a> {

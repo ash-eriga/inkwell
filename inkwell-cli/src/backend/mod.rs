@@ -33,6 +33,7 @@ pub(crate) fn chat_event_chunk(event: crate::chat_template::StreamEvent) -> Opti
         StreamEvent::Text(StreamChannel::Reasoning, text) => Some(GenChunk::Reasoning(text)),
         StreamEvent::Text(StreamChannel::Header, _) | StreamEvent::Done => None,
         StreamEvent::ToolCall(call) => Some(GenChunk::ToolCall(call)),
+        StreamEvent::ToolProgress(progress) => Some(GenChunk::ToolProgress(progress)),
     }
 }
 

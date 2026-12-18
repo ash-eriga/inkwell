@@ -786,6 +786,45 @@ mod qwen_responses {
     }
 
     #[test]
+    fn typed_tool_fragments_match_final_arguments_at_every_character_boundary() {
+        use super::super::ToolProgress;
+
+        let raw = concat!(
+            "\r\n<function=edit>\r\n",
+            "<parameter=path>\r\nold/path\r\n</parameter>\r\n",
+            "<parameter=path>\nnew/path\n</parameter>\n",
+            "<parameter=oldText>\nnull is text\n</parameter>\n",
+            "<parameter=newText>\n\"文字\\n😀\"\n</parameter>\n",
+            "<parameter=data>\n{\"array\": [0.5, false, null]}\n</parameter>\n",
+            "<parameter=command>\n{ printf \"\\\\\"; }\r\n</parameter>\r\n",
+            "</function>\r\n",
+        );
+        for (split, _) in raw.char_indices() {
+            let mut parser = QwenStreamParser::with_reasoning(false);
+            let mut events = parser.push_control(QwenControl::ToolOpen);
+            events.extend(parser.push_data(&raw[..split]));
+            events.extend(parser.push_data(&raw[split..]));
+            assert!(tool_calls(&events).is_empty(), "{events:?}");
+            assert!(events.iter().any(|event|
+                matches!(event, StreamEvent::ToolProgress(ToolProgress::Begin(name)) if name == "edit")
+            ));
+            let mut fragments: String = events.iter().filter_map(|event| match event {
+                StreamEvent::ToolProgress(ToolProgress::Arguments(fragment)) => Some(fragment.as_str()),
+                _ => None,
+            }).collect();
+            fragments.push('}');
+            events.extend(parser.push_control(QwenControl::ToolClose));
+            let calls = tool_calls(&events);
+            let complete: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&fragments).unwrap(), complete, "split at {split}");
+            assert_eq!(complete, json!({
+                "path": "new/path", "oldText": "null is text", "newText": "文字\n😀",
+                "data": {"array": [0.5, false, null]}, "command": "{ printf \"\\\\\"; }",
+            }));
+        }
+    }
+
+    #[test]
     fn typed_data_never_recognizes_control_looking_bytes() {
         let mut parser = QwenStreamParser::with_reasoning(true);
         let literal = concat!(

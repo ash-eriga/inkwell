@@ -72,8 +72,18 @@ pub enum StreamEvent {
     Text(StreamChannel, String),
     /// A complete, parsed tool invocation.
     ToolCall(ToolCall),
+    /// Progress on a tool call that has not yet been validated.
+    ToolProgress(ToolProgress),
     /// The turn ended.
     Done,
+}
+
+/// An incremental tool call is provisional until a matching `ToolCall` arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolProgress {
+    Begin(String),
+    Arguments(String),
+    Abort(&'static str),
 }
 
 /// Every special token either text parser splits on, longest first so a marker

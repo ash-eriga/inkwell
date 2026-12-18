@@ -12,6 +12,7 @@ mod tools;
 mod cache;
 mod stream;
 mod qwen_stream;
+mod qwen_tool_stream;
 #[cfg(test)]
 mod tests;
 #[allow(unused_imports)]
@@ -19,7 +20,7 @@ pub use render::{render_parts, inkling_role_token};
 #[allow(unused_imports)]
 pub use cache::{TextEncoder, encode_parts, ChatPromptCache};
 #[allow(unused_imports)]
-pub use stream::{StreamChannel, StreamEvent, InklingTextParser};
+pub use stream::{StreamChannel, StreamEvent, InklingTextParser, ToolProgress};
 #[allow(unused_imports)]
 pub use qwen_stream::{QwenStreamParser, ChatStreamParser};
 #[cfg(any(feature = "cuda", test))]

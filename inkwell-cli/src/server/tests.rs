@@ -1,4 +1,4 @@
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self};
@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use inkwell_core::ModelKind;
 use crate::backend::{chat_event_chunk, Backend, GenChunk};
-use crate::chat_template::{ChatStreamParser, ToolCall};
+use crate::chat_template::{ChatStreamParser, QwenStreamParser, ToolCall};
 use super::{MAX_PENDING_JOBS, MAX_TOKENIZE_BYTES, try_admit_connection, serve_with};
 use super::admission::{ServerInfo, PromptInput, JobEvent, InferJob, submit_job};
 use super::http::{read_request, reason_phrase, error_type};
@@ -15,7 +15,7 @@ use super::sse::ReplyContext;
 use super::routes::handle_conn;
 use super::types::{ApiToolCallFunction, ApiToolCall, SamplingParams};
 use super::validation::{parse_effort_value, parse_stop, extract_content_text, parse_chat_tools, parse_api_tool_calls, format_tool_call_json};
-use super::streaming::finish_chat;
+use super::streaming::{finish_chat, stream_chat};
 
 use std::net::{Shutdown, SocketAddr};
 use std::thread::JoinHandle;
@@ -241,6 +241,14 @@ fn finish_reason(chunks: &[Value]) -> Option<&str> {
         .find_map(|chunk| chunk["choices"][0]["finish_reason"].as_str())
 }
 
+fn tool_deltas(chunks: &[Value]) -> Vec<&Value> {
+    chunks.iter().filter_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"].get(0)).collect()
+}
+
+fn joined_arguments(deltas: &[&Value]) -> String {
+    deltas.iter().map(|delta| delta["function"]["arguments"].as_str().unwrap()).collect()
+}
+
 fn assert_note_arguments(arguments: &str) {
     let parsed: Value = serde_json::from_str(arguments).expect("arguments are JSON");
     let object = parsed.as_object().expect("arguments are an object");
@@ -316,11 +324,14 @@ fn assert_tool_call_round_trip(kind: ModelKind, fragments: &[&str]) {
     let events = sse_chunks(&response);
     assert_eq!(streamed_content(&events), "", "{response}");
     assert_eq!(finish_reason(&events), Some("tool_calls"), "{response}");
-    let delta_call = events
-        .iter()
-        .find_map(|event| event["choices"][0]["delta"]["tool_calls"].get(0))
-        .expect("streamed tool call delta");
-    assert_call_shape(delta_call);
+    let deltas = tool_deltas(&events);
+    let mut call = deltas[0].clone();
+    if kind == ModelKind::Qwen4_35BA3B {
+        assert_eq!(call["function"]["arguments"], "");
+        assert!(deltas.len() > 2);
+    }
+    call["function"]["arguments"] = Value::String(joined_arguments(&deltas));
+    assert_call_shape(&call);
 
     let (status, _, body) = exchange(
         server.addr,
@@ -395,6 +406,119 @@ fn assert_visible_text_stops(kind: ModelKind, fragments: &[&str], expected: &str
 #[test]
 fn qwen_fragmented_tool_call_round_trips_through_streaming_and_non_streaming() {
     assert_tool_call_round_trip(ModelKind::Qwen4_35BA3B, QWEN_TOOL_CALL_FRAGMENTS);
+}
+
+#[test]
+fn qwen_write_sse_arrives_before_tool_close_and_keeps_typed_arguments_and_indexes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let context = ReplyContext { id: "test", model: "qwen-mock", created: 1 };
+        stream_chat(&mut stream, &context, false, Arc::new(AtomicBool::new(false)), &rx);
+    });
+    let mut socket = BufReader::new(TcpStream::connect(addr).unwrap());
+    socket.get_ref().set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut read_frame = || loop {
+        let mut line = String::new();
+        assert_ne!(socket.read_line(&mut line).unwrap(), 0, "premature EOF");
+        if let Some(data) = line.strip_prefix("data: ") {
+            break data.trim_end().to_owned();
+        }
+    };
+    let mut parser = QwenStreamParser::new();
+    let mut send = |fragment: &str| {
+        for chunk in parser.feed(fragment).into_iter().filter_map(chat_event_chunk) {
+            tx.send(JobEvent::Chunk(chunk)).unwrap();
+        }
+    };
+    send("<think>plan</think><tool_call>\n<function=write>\r\n");
+    let _opening = read_frame();
+    let reasoning = json_body(&read_frame());
+    assert_eq!(reasoning["choices"][0]["delta"]["reasoning_content"], "plan");
+    let begin = json_body(&read_frame());
+    assert_eq!(tool_deltas(std::slice::from_ref(&begin))[0], &json!({
+        "index": 0, "id": "call_test_0", "type": "function",
+        "function": {"name": "write", "arguments": ""}
+    }));
+    let mut events = vec![begin, json_body(&read_frame())];
+    send("<parameter=content>\nlet s = \"ação 😀\";\r");
+    events.push(json_body(&read_frame()));
+    let value = "\\path\t\u{1}\r\nλ\n";
+    for _ in 0..256 {
+        let mut fragment = value.to_owned();
+        fragment.push(' ');
+        send(&fragment);
+        let frame = json_body(&read_frame());
+        let deltas = tool_deltas(std::slice::from_ref(&frame));
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0]["index"], 0);
+        assert!(deltas[0].get("id").is_none());
+        assert!(deltas[0]["function"].get("name").is_none());
+        events.push(frame);
+    }
+    send("\r\n</param");
+    send(concat!("eter>\n<parameter=offset>\n-2.5e2\n</parameter>\n",
+                 "<parameter=enabled>\ntrue\n</parameter>\n",
+                 "<parameter=options>\n{\"a\":[1,null]}\n</parameter>\n",
+                 "<parameter=quoted>\n\"literal\"\n</parameter>\n",
+                 "<parameter=path>\nnotes.txt\n</parameter>\n</function>\n"));
+    events.push(json_body(&read_frame()));
+    assert!(!joined_arguments(&tool_deltas(&events)).ends_with('}'));
+    send("</tool_call><tool_call>\n<function=edit>\n</function>\n</tool_call>");
+    tx.send(JobEvent::Done(crate::backend::GenStats {
+        prompt_tokens: 0, prefilled_tokens: 0, completion_tokens: 0,
+        prefill_ms: 0.0, decode_ms: 0.0, finish_reason: "stop",
+    })).unwrap();
+    loop {
+        let frame = read_frame();
+        if frame == "[DONE]" { break; }
+        events.push(json_body(&frame));
+    }
+    server.join().unwrap();
+    let deltas = tool_deltas(&events);
+    let (first, second) = deltas.split_at(deltas.iter().position(|d| d["index"] == 1).unwrap());
+    assert_eq!(first.last().unwrap()["function"]["arguments"], "}");
+    let expected_content = format!("let s = \"ação 😀\";\r{}", format!("{value} ").repeat(256));
+    assert_eq!(json_body(&joined_arguments(first)), json!({
+        "content": expected_content, "offset": -250.0, "enabled": true,
+        "options": {"a": [1, null]}, "quoted": "literal", "path": "notes.txt",
+    }));
+    assert_eq!(second[0]["id"], "call_test_1");
+    assert_eq!(second[0]["function"]["name"], "edit");
+    assert_eq!(joined_arguments(second), "{}");
+    assert_eq!(finish_reason(&events), Some("tool_calls"));
+}
+
+#[test]
+fn qwen_malformed_tool_sse_falls_back_or_aborts_without_committing_partial_arguments() {
+    for (raw, started) in [
+        ("<tool_call>\n{\"name\":\"write\"}</tool_call>", false),
+        ("<tool_call>\n<function=write>", false),
+        ("<tool_call>\n<function=write>\n<parameter=content>\nabc", true),
+        ("<tool_call>\n<function=write>\n<parameter=content>\nabc</tool_call>", true),
+    ] {
+        let chunks = parsed_chunks(ModelKind::Qwen4_35BA3B, &[raw]);
+        let server = start_family_server(ModelKind::Qwen4_35BA3B, chunks);
+        let (status, _, response) = exchange(server.addr, "POST", "/v1/chat/completions", &chat_body(r#","stream":true"#));
+        assert_eq!(status, 200);
+        let events = sse_chunks(&response);
+        assert_eq!(streamed_content(&events), raw);
+        if started {
+            assert_eq!(events.last().unwrap()["error"]["code"], "incomplete_tool_call");
+            assert_eq!(finish_reason(&events), None);
+            assert_eq!(json_body(&joined_arguments(&tool_deltas(&events))), json!({"content": "abc"}));
+        } else {
+            assert_eq!(tool_deltas(&events), [] as [&Value; 0]);
+            assert_eq!(finish_reason(&events), Some("stop"));
+        }
+        let (status, _, response) = exchange(server.addr, "POST", "/v1/chat/completions", &chat_body(""));
+        assert_eq!(status, 200);
+        let reply = json_body(&response);
+        assert_eq!(reply["choices"][0]["message"]["content"], raw);
+        assert!(reply["choices"][0]["message"].get("tool_calls").is_none());
+    }
 }
 
 #[test]
