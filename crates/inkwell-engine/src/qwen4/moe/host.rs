@@ -147,6 +147,22 @@ impl ExpertSources {
         }
     }
 
+    pub(in crate::qwen4) fn make_room_for_kv(&self, bytes: usize) -> Result<()> {
+        let reserve = inkwell_core::runtime_config::RuntimeConfig::global()?
+            .resources().host_ram_reserve_mib.saturating_mul(MIB);
+        let needed = reserve.saturating_add(bytes);
+        let avail = mem_available();
+        if avail >= needed { return Ok(()); }
+        if let Some(cache) = &self.smart {
+            cache.lock().expect("smart cache poisoned").reclaim_bytes(needed - avail);
+            if mem_available() >= needed { return Ok(()); }
+        }
+        Err(inkwell_core::Error::Invalid(format!(
+            "cannot grow NVFP4 RAM KV by {} MiB while preserving the {} MiB host reserve",
+            bytes.div_ceil(MIB), reserve / MIB,
+        )))
+    }
+
     pub(in crate::qwen4) fn preload_host_ram(&mut self, w: &Weights) -> Result<()> {
         let slot = w.pager_layout().slot_bytes();
         if let Ok(value) = inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB") {

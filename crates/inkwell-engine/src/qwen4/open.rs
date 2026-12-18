@@ -144,13 +144,15 @@ impl Engine {
             let layers = plan.attn.iter().flatten().count();
             let slab_bytes: usize = plan.attn.iter().flatten().map(|a| a.kv.len()).sum();
             let work_bytes = plan.kv_ram_work.as_ref().map_or(0, kv_ram::Work::bytes);
-            let ram = if nvfp4 { layers * cap * k::KV_NVFP4_CELL_BYTES } else { 0 };
+            let ram = layers * plan.kv_ram_rows * k::KV_NVFP4_CELL_BYTES;
+            let ram_virtual = if nvfp4 { layers * cap * k::KV_NVFP4_CELL_BYTES } else { 0 };
             let mode = if nvfp4 { "nvfp4_ram" } else { "fp16_vram" };
             #[expect(clippy::cast_precision_loss, reason = "byte counters are rounded for informational MiB output")]
             let mib_display = |bytes: usize| bytes as f64 / 1_048_576.0;
             eprintln!("kv_mode={mode} kv_vram_mib={:.6} kv_ram_mib={:.6} bank_slots={}",
                 mib_display(slab_bytes + work_bytes), mib_display(ram),
                 plan.bank.len() / plan.slot_bytes);
+            eprintln!("kv_ram_virtual_mib={:.6}", mib_display(ram_virtual));
             eprintln!("vram_ceiling_mib={:.3} vram_used_now_mib={:.3} perm_cap_mib={:.3} bank_slots={}",
                 mib_display(ceiling),
                 mib_display(total.saturating_sub(free)), mib_display(perm_cap),

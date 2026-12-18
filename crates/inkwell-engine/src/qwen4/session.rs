@@ -40,6 +40,8 @@ impl Engine {
             at.acc_on_device = false;
             at.pools = 0;
         }
+        #[cfg(target_os = "linux")]
+        self.plan.release_host_kv();
         // Only the host-only path has a single authoritative slot map.
         if self.dp.is_some() {
             self.pager = Pager::new(

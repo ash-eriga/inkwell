@@ -161,6 +161,7 @@ impl std::fmt::Debug for Engine {
 #[derive(Debug)]
 pub struct Plan {
     kv_ram_work: Option<kv_ram::Work>,
+    kv_ram_rows: usize,
     ctx_cap: usize,
     /// recurrent layers' `DeltaNet` state / conv ring / pending / snapshots
     pub rec: Vec<Option<state::RecState>>,

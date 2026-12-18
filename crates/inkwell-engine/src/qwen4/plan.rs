@@ -89,6 +89,7 @@ pub(super) fn build_plan(
     };
     Ok(Plan {
         kv_ram_work: if nvfp4 { Some(kv_ram::Work::new(perm, prefill_rows.max(MAX_ROWS), seats)?) } else { None },
+        kv_ram_rows: if nvfp4 && cap <= kv_ram::HOST_TILE_ROWS { cap } else { 0 },
         ctx_cap: cap,
         rec,
         attn,
@@ -111,6 +112,35 @@ pub(super) fn build_plan(
         shared_bank: None,
         graphs: step::GraphCache::from_env(),
     })
+}
+
+impl Plan {
+    pub(super) fn ensure_host_kv(&mut self, end: usize, sources: &super::ExpertSources) -> Result<()> {
+        if self.kv_ram_work.is_none() || end <= self.kv_ram_rows { return Ok(()); }
+        let end = kv_ram::host_tile_end(end, self.ctx_cap);
+        let layers = self.attn.iter().flatten().count();
+        let growth = (end - self.kv_ram_rows) * layers * k::KV_NVFP4_CELL_BYTES;
+        sources.make_room_for_kv(growth)?;
+        for ram in self.attn.iter_mut().flatten().filter_map(|at| at.kv_ram.as_mut()) {
+            ram.bytes.commit(self.kv_ram_rows, end);
+        }
+        self.kv_ram_rows = end;
+        sources.sample_memory(crate::smart_mem::Sample::Immediate);
+        if inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().telemetry_policy.memdbg {
+            let bytes = end * layers * k::KV_NVFP4_CELL_BYTES;
+            eprintln!("host_kv: committed_rows={end} bytes={bytes}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn release_host_kv(&mut self) {
+        if self.ctx_cap <= kv_ram::HOST_TILE_ROWS || self.kv_ram_rows == 0 { return; }
+        for ram in self.attn.iter_mut().flatten().filter_map(|at| at.kv_ram.as_mut()) {
+            ram.bytes.release();
+        }
+        self.kv_ram_rows = 0;
+    }
 }
 
 pub(super) fn context_fits(cap: usize, pos: usize, rows: usize) -> bool {

@@ -5,6 +5,8 @@ use inkwell_cuda::arena::{DeviceSlice, PinnedRing, VramArena};
 use inkwell_cuda::{CudaEvent, PinnedBlock, qwen4 as k, stream::CudaStream, sys};
 
 use super::profile;
+mod backing;
+pub(super) use backing::{host_tile_end, HOST_TILE_ROWS};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Attention { Split, Online }
@@ -130,7 +132,7 @@ fn wave(rows: &[Vec<i32>], capacity: usize) -> (usize, BTreeSet<i32>) {
 
 #[derive(Debug)]
 pub(super) struct Layer {
-    bytes: Vec<u8>,
+    pub(super) bytes: backing::Bytes,
     seats: Seats,
     pending: [Option<Writeback>; 2],
     next: usize,
@@ -179,15 +181,10 @@ impl Drop for Writeback {
 
 impl Layer {
     pub(super) fn new(cap: usize, seats: usize) -> Result<Self> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(cap * B)
-            .map_err(|_| Error::Invalid("NVFP4 RAM KV allocation failed".into()))?;
-        bytes.resize(cap * B, 0);
-        // Account for physical backing before sizing the expert preload.
-        for page in bytes.chunks_mut(4096) {
-            std::hint::black_box(page)[0] = 0;
-        }
-        Ok(Self { bytes, seats: Seats::new(cap, seats), pending: [None, None], next: 0 })
+        Ok(Self {
+            bytes: backing::Bytes::new(cap)?, seats: Seats::new(cap, seats),
+            pending: [None, None], next: 0,
+        })
     }
 
     pub(super) fn truncate(&mut self, end: usize) {

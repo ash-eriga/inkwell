@@ -23,80 +23,61 @@
 // registers here makes the scores the host's scores to the bit, so the selection
 // fed identical scores makes identical decisions.
 //
-// One pooled key row is 128 values as `4 * 34` bytes, a multiple of eight, so a
-// block of 32 rows stages with 4-byte loads and no alignment case.
-// ---------------------------------------------------------------------------
-template <int NH, int NB>
 __global__ void q4_qsa_score_q8_kernel(const unsigned char* __restrict__ idx,
-                                       const float* __restrict__ q,
-                                       float* __restrict__ score, int n_pool, float scale, const int* pools = nullptr, int rows = 1) {
-    constexpr int DH = NB * 32;
-    constexpr int ROW = NB * 34;
-    constexpr int POOLS = 32;
-
+                                     const float* __restrict__ q,
+                                     float* __restrict__ score, int n_pool, float scale,
+                                     const int* pools, int rows) {
+    constexpr int DH = 128, ROW = 136, LANES = 8, POOLS = 16;
     __align__(16) __shared__ unsigned char srow[POOLS * ROW];
-    __shared__ float sq[NH * DH];
-    __shared__ float shead[POOLS * NH];
-
-    const int base_pool = blockIdx.x * POOLS;
-    if (base_pool >= n_pool) return;
-    const int live = min(POOLS, n_pool - base_pool);
-    const int nbytes = live * ROW;
-    const unsigned char* src = idx + (long long)base_pool * ROW;
-    for (int i = threadIdx.x * 4; i < nbytes; i += blockDim.x * 4) {
+    __shared__ float sq[4 * DH];
+    const int base = blockIdx.x * POOLS;
+    const int bytes = min(POOLS, n_pool - base) * ROW;
+    const unsigned char* src = idx + (long long)base * ROW;
+    const int t = threadIdx.x, lane = t & (LANES - 1), slot = t / LANES;
+    const int p = base + slot;
+    for (int i = t * 4; i < bytes; i += POOLS * LANES * 4) {
         *reinterpret_cast<unsigned int*>(&srow[i]) =
             *reinterpret_cast<const unsigned int*>(&src[i]);
     }
     for (int r = 0; r < rows; ++r) {
         const int visible = pools ? pools[r] : n_pool;
-        if (base_pool >= visible) continue;
-        for (int i = threadIdx.x; i < NH * DH; i += blockDim.x) {
-            sq[i] = q[(long long)r * NH * DH + i];
+        if (base >= visible) continue;
+        for (int i = t; i < 4 * DH; i += POOLS * LANES) {
+            sq[i] = q[(long long)r * 4 * DH + i];
         }
         __syncthreads();
-
-        const int head = threadIdx.x & (NH - 1);
-        const int slot = threadIdx.x / NH;
-        const int p = base_pool + slot;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
         if (p < visible) {
             const unsigned char* row = &srow[slot * ROW];
-            const float* qh = &sq[head * DH];
-            float acc[8];
 #pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                acc[l] = 0.0f;
-            }
-#pragma unroll
-            for (int b = 0; b < NB; ++b) {
+            for (int b = 0; b < 4; ++b) {
                 const unsigned char* blk = row + b * 34;
                 const float d = __half2float(*reinterpret_cast<const __half*>(blk));
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
-                    const int off = b * 32 + g * 8;
-#pragma unroll
-                    for (int l = 0; l < 8; ++l) {
-                        const float kv =
-                            __fmul_rn((float)*(const signed char*)(blk + 2 + g * 8 + l), d);
-                        acc[l] = __fadd_rn(acc[l], __fmul_rn(qh[off + l], kv));
-                    }
+                    const int i = b * 32 + g * 8 + lane;
+                    const float kv = __fmul_rn((float)*(const signed char*)(blk + 2 + g * 8 + lane), d);
+                    a0 = __fadd_rn(a0, __fmul_rn(sq[0 * DH + i], kv));
+                    a1 = __fadd_rn(a1, __fmul_rn(sq[1 * DH + i], kv));
+                    a2 = __fadd_rn(a2, __fmul_rn(sq[2 * DH + i], kv));
+                    a3 = __fadd_rn(a3, __fmul_rn(sq[3 * DH + i], kv));
                 }
             }
-            float s = 0.0f;
-#pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                s = __fadd_rn(s, acc[l]);
-            }
-            shead[slot * NH + head] = s;
         }
-        __syncthreads();  // every thread reaches it: the rectified head sum reads all four
-        if (p < visible && head == 0) {
-            const float* h = &shead[slot * NH];
-            float total = 0.0f;
+        float h0 = 0.f, h1 = 0.f, h2 = 0.f, h3 = 0.f;
 #pragma unroll
-            for (int i = 0; i < NH; ++i) {
-                total = __fadd_rn(total, fmaxf(h[i], 0.0f));
-            }
-            score[(long long)r * n_pool + p] = __fmul_rn(total, scale);
+        for (int i = 0; i < LANES; ++i) {
+            h0 = __fadd_rn(h0, __shfl_sync(0xffffffffu, a0, i, LANES));
+            h1 = __fadd_rn(h1, __shfl_sync(0xffffffffu, a1, i, LANES));
+            h2 = __fadd_rn(h2, __shfl_sync(0xffffffffu, a2, i, LANES));
+            h3 = __fadd_rn(h3, __shfl_sync(0xffffffffu, a3, i, LANES));
+        }
+        if (p < visible && lane == 0) {
+            float sum = __fadd_rn(0.f, fmaxf(h0, 0.f));
+            sum = __fadd_rn(sum, fmaxf(h1, 0.f));
+            sum = __fadd_rn(sum, fmaxf(h2, 0.f));
+            sum = __fadd_rn(sum, fmaxf(h3, 0.f));
+            score[(long long)r * n_pool + p] = __fmul_rn(sum, scale);
         }
         __syncthreads();
     }
@@ -375,10 +356,8 @@ void inkwell_qwen4_qsa_score_q8(const void* idx, const float* q, float* score, i
     if (idx == nullptr || q == nullptr || score == nullptr || n_pool <= 0) {
         return;
     }
-    constexpr int POOLS = 32;
-    q4_qsa_score_q8_kernel<4, 4><<<q4_blocks(n_pool, POOLS), POOLS * 4, 0,
-                                  (cudaStream_t)stream>>>((const unsigned char*)idx, q, score,
-                                                          n_pool, scale);
+    q4_qsa_score_q8_kernel<<<q4_blocks(n_pool, 16), 128, 0, (cudaStream_t)stream>>>(
+        (const unsigned char*)idx, q, score, n_pool, scale, nullptr, 1);
 }
 
 void inkwell_qwen4_qsa_topk(const float* scores, int n_pool, int n_top, int* out, void* stream) {
@@ -392,7 +371,7 @@ void inkwell_qwen4_qsa_rows(const void* idx, const float* q, const int* pools,
                              float* scores, int* top, int rows, int stride, float scale,
                              void* stream) {
     const auto s = (cudaStream_t)stream;
-    q4_qsa_score_q8_kernel<4, 4><<<q4_blocks(stride, 32), 128, 0, s>>>(
+    q4_qsa_score_q8_kernel<<<q4_blocks(stride, 16), 128, 0, s>>>(
         (const unsigned char*)idx, q, scores, stride, scale, pools, rows);
     q4_qsa_topk_kernel<<<rows, 1024, 0, s>>>(scores, stride, 512, top, pools);
 }

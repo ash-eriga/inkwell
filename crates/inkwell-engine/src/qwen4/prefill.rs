@@ -57,6 +57,7 @@ pub(super) fn run_with_checkpoint(
     if tokens.is_empty() {
         return Err(inkwell_core::Error::Invalid("empty prompt".into()));
     }
+    e.plan.ensure_host_kv(pos0 + tokens.len(), &e.sources)?;
     // the drafter's entry residual: the embedding broadcast at position 0,
     // otherwise the residual after the previous committed token (still in
     // the drafter's input plane from the last pass)

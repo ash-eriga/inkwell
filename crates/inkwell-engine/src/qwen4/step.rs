@@ -149,6 +149,7 @@ pub(crate) fn run_layers(
 ) -> Result<()> {
     let with_head = head_mode != HeadMode::Skip;
     super::check_context(plan.ctx_cap, pos0, rows)?;
+    plan.ensure_host_kv(pos0 + rows, sources)?;
     if with_head && !ctx.scratch.has_head() {
         return Err(Error::Invalid("tiled prefill scratch does not support the head".into()));
     }

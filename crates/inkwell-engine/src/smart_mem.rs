@@ -206,14 +206,26 @@ impl SmartMemory {
             crate::qwen4::profile::count("smart_tier", match tier { MemoryTier::RamActive => 1, MemoryTier::RamConstrained => 2, MemoryTier::SsdOffload => 3 });
         }
         self.target = target;
-        for _ in 0..resident.saturating_sub(target) { self.evict(); }
+        for _ in 0..resident.saturating_sub(target) {
+            if !self.evict() { break; }
+        }
         crate::qwen4::profile::count("smart_ram_slots", self.keys.len() as u64);
     }
 
-    fn evict(&mut self) {
+    pub(crate) fn reclaim_bytes(&mut self, bytes: usize) {
+        for _ in 0..bytes.div_ceil(self.slab.stride).min(self.keys.len()) {
+            if !self.evict() { break; }
+        }
+        self.target = self.target.min(self.keys.len());
+    }
+
+    fn evict(&mut self) -> bool {
         if let Some(i) = self.take_victim(false) {
             self.slab.release(i);
             self.free.push(i);
+            true
+        } else {
+            false
         }
     }
 
