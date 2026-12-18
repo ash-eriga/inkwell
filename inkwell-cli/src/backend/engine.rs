@@ -211,7 +211,7 @@ impl Backend for EngineBackend {
         let mut rng = Rng::new(params.seed.unwrap_or_else(seed_now));
         let mut scratch = SamplerScratch::new(sampler.top_k.max(64));
 
-        let reuse = self.local_prefix_reuse && params.chat_mode && self.kind == ModelKind::Qwen4_35BA3B;
+        let reuse = self.local_prefix_reuse && params.chat_mode;
         if !reuse {
             self.engine.reset();
         }

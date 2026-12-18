@@ -17,7 +17,7 @@ pub(super) fn pool_bytes(slot_stride: usize) -> usize {
     if let Some(mib) = resources.and_then(|cfg| cfg.pool_mb) {
         return (mib << 20).min(cap);
     }
-    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1024) << 20;
+    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1504) << 20;
     let free = sys::device_info(0).map_or(0, |i| i.free_mem);
     // 90% cap: free_mem drifts (desktop spikes, internal driver pools) and a
     // failed pool alloc aborts the load

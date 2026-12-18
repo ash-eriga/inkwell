@@ -89,7 +89,6 @@ fn inkling_render_matches_the_template() {
     );
     assert_eq!(text_of(&parts), expected);
 
-    // The checkpoint generates the first assistant header itself.
     let plain = render_parts(&[msg("user", "hi")], &[], 0.0, ModelKind::Inkling2Mini)
         .expect("render");
     assert_eq!(
@@ -97,8 +96,10 @@ fn inkling_render_matches_the_template() {
         concat!(
             "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>",
             "<|message_user|><|content_text|>hi<|end_message|>",
+            "<|message_model|><|content_text|>",
         )
     );
+    assert_eq!(seed_len(&plain), "<|message_model|><|content_text|>".len());
 }
 
 #[test]

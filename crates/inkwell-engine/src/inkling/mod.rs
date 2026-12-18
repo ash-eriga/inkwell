@@ -16,6 +16,7 @@ mod visit_body;
 mod moe;
 mod moe_forward;
 mod decode;
+mod prefix;
 #[cfg(test)]
 mod tests;
 mod helpers;
@@ -69,6 +70,7 @@ pub struct InklingEngine {
     tokenizer: Tokenizer,
     eos: u32,
     pos: u32,
+    prefix: Option<prefix::Checkpoint>,
     /// device argmax of the last greedy step
     greedy_id: u32,
     /// token-mode scalar array: per visit tau | nkv | kvoff, uploaded once
@@ -222,6 +224,9 @@ impl InklingEngine {
     /// # Panics
     /// On a CUDA failure while zeroing the device conv states.
     pub fn reset(&mut self) {
+        if let Some(prefix) = &mut self.prefix {
+            prefix.invalidate();
+        }
         self.pos = 0;
         self.block_slots.clear();
         self.prelude_slots.clear();

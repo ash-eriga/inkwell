@@ -328,19 +328,20 @@ impl InklingEngine {
         // is left. Pinned blobs replace the per-projection zero-copy reads:
         // misses stage through one bulk H2D per projection instead of the
         // gemv streaming its weights over PCIe.
-        let pool = ExpertPool::load(&md)?;
-        // everything is copied into pinned/device memory now; drop the mmap
-        // page cache in one pass so decode never reclaims against it
-        drop_shard_cache(dir);
-        let pool_cache_bytes = pool.cache.len();
-        let pool_host_bytes = pool.total_host_bytes();
-
         let conv_a = (0..cfg.n_visits() as usize)
             .map(|_| alloc_f32(3 * 2304))
             .collect::<Result<Vec<_>>>()?;
         let conv_f = (0..cfg.n_visits() as usize)
             .map(|_| alloc_f32(3 * 2304))
             .collect::<Result<Vec<_>>>()?;
+        let prefix_bytes = kv_conv.iter().chain(&conv_a).chain(&conv_f).map(DeviceSlice::len).sum();
+        let prefix = super::prefix::Checkpoint::new(prefix_bytes)?;
+        let prefix_bytes = prefix.bytes();
+        let pool = ExpertPool::load(&md)?;
+        // Drop the shard page cache after the last expert is pinned.
+        drop_shard_cache(dir);
+        let pool_cache_bytes = pool.cache.len();
+        let pool_host_bytes = pool.total_host_bytes();
         let visits_vec: Vec<(u32, u32)> = cfg.visits().collect();
 
         let eng = Self {
@@ -368,6 +369,7 @@ impl InklingEngine {
             tokenizer,
             eos,
             pos: 0,
+            prefix: Some(prefix),
             greedy_id: 0,
             route_pin: pin_host_uninit(128 * 64)?,
             route_ev: (0..128).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>()?,
@@ -383,7 +385,7 @@ impl InklingEngine {
             bank_out_active: None,
             bank_next: 0,
             visits: visits_vec,
-            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes,
+            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes,
             pinned_bytes: pool_host_bytes,
             ev_t0: CudaEvent::timing()?,
             ev_t1: CudaEvent::timing()?,

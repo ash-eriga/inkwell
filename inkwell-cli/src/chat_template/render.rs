@@ -39,18 +39,20 @@ pub(super) const CONTENT_XML: &str = "<|content_xml|>";
 pub(super) const CONTENT_TOOL_JSON: &str = "<|content_invoke_tool_json|>";
 pub(super) const END_MESSAGE: &str = "<|end_message|>";
 pub(super) const MODEL_END_SAMPLING: &str = "<|content_model_end_sampling|>";
+const INKLING_SEED_TEXT: &str = "<|message_model|><|content_text|>";
 
 // Qwen4 ChatML framing shared with the stream parser.
 pub(super) const THINK_OPEN: &str = "\u{3c}think\u{3e}";
 pub(super) const THINK_CLOSE: &str = "\u{3c}/think\u{3e}";
 
-/// Bytes the trailing assistant seed occupies in `parts` (zero when the
-/// template appends none, as for Inkling).
+/// Bytes the trailing assistant seed occupies in `parts`.
 pub(super) fn seed_len(parts: &[PromptPart]) -> usize {
     if parts_end_with(parts, QWEN_SEED_OFF) {
         QWEN_SEED_OFF.len()
     } else if parts_end_with(parts, QWEN_SEED_THINK) {
         QWEN_SEED_THINK.len()
+    } else if parts_end_with(parts, INKLING_SEED_TEXT) {
+        INKLING_SEED_TEXT.len()
     } else {
         0
     }
@@ -208,6 +210,9 @@ pub(super) fn inkling_parts(
 
     if !effort_emitted {
         push_part(&mut parts, PromptPartKind::Template, &effort_block);
+    }
+    if effort == 0.0 && tools.is_empty() {
+        push_part(&mut parts, PromptPartKind::Template, INKLING_SEED_TEXT);
     }
     Ok(parts)
 }

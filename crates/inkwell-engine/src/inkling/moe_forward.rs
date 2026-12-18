@@ -127,7 +127,7 @@ impl InklingEngine {
                     pool.fill_bytes.as_f32().cast::<u64>(),
                     key_base,
                     slot_base,
-                    16,
+                    8,
                     ring_i,
                     stream.raw(),
                 );

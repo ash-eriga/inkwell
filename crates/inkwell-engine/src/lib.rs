@@ -191,13 +191,7 @@ impl Engine {
             return Err(Error::Invalid("empty prompt".to_owned()));
         }
         match self {
-            // The Inkling head runs per fed token: prefill everything but
-            // the last, then feed the last through the head.
-            Self::Inkling(e) => {
-                let last = ids[ids.len() - 1];
-                e.prefill(&ids[..ids.len() - 1])?;
-                e.step_logits(last)
-            }
+            Self::Inkling(e) => e.prefill_logits(ids),
             Self::Qwen4(q) => q.engine.prefill(ids),
         }
     }
@@ -211,10 +205,7 @@ impl Engine {
     pub fn prefill_continuation(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
         match self {
             Self::Qwen4(q) => q.engine.prefill_continuation(ids),
-            Self::Inkling(_) => {
-                self.reset();
-                self.prefill(ids).map(|logits| (logits, ids.len()))
-            }
+            Self::Inkling(e) => e.prefill_continuation(ids),
         }
     }
 

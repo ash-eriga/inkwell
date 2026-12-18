@@ -181,7 +181,8 @@ impl UserConfig {
             HostRamBudget::Megabytes(n) => n.to_string(),
         });
         set("INKWELL_Q4_HOST_RAM_RESERVE_MB", r.host_ram_reserve_mib.to_string());
-        set("INKWELL_POOL_RESERVE_MB", r.vram_reserve_mib.to_string());
+        // Inkling graph capture and desktop allocations can peak after pool sizing.
+        set("INKWELL_POOL_RESERVE_MB", r.vram_reserve_mib.saturating_add(384).to_string());
         if let Some(drafts) = self.defaults.mtp_drafts {
             set("INKWELL_MTP_DRAFTS", drafts.to_string());
         }
@@ -222,6 +223,7 @@ fn explicit_environment_wins() {
     if std::env::var_os(CHILD).is_some() {
         UserConfig::default().apply_env_defaults();
         assert_eq!(std::env::var("INKWELL_Q4_VRAM_RESERVE_MB").unwrap(), "999");
+        assert_eq!(std::env::var("INKWELL_POOL_RESERVE_MB").unwrap(), "1408");
         assert_eq!(std::env::var("INKWELL_Q4_KV_MODE").unwrap(), "fp16_vram");
         assert_eq!(std::env::var("INKWELL_Q4_NO_DP").unwrap(), "1");
         assert_eq!(std::env::var("INKWELL_Q4_GRAPHS").unwrap(), "1");
@@ -231,6 +233,7 @@ fn explicit_environment_wins() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "config::explicit_environment_wins"])
         .env(CHILD, "1").env("INKWELL_Q4_VRAM_RESERVE_MB", "999")
+        .env("INKWELL_POOL_RESERVE_MB", "1408")
         .env("INKWELL_Q4_KV_MODE", "fp16_vram").env_remove("INKWELL_Q4_NO_DP")
         .env_remove("INKWELL_Q4_GRAPHS").env_remove("INKWELL_EXL3_PF_DP4A").status().unwrap();
     assert!(status.success());
