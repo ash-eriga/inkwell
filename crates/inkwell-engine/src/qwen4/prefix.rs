@@ -8,7 +8,7 @@ const MTP_RING_BYTES: usize = MTP_KV_POS * MTP_CELL;
 
 #[derive(Default)]
 pub(super) struct Checkpoint {
-    prompt: Vec<u32>,
+    tokens: Vec<u32>,
     boundary: usize,
     bytes: Vec<u8>,
     captured: usize,
@@ -17,12 +17,9 @@ pub(super) struct Checkpoint {
     mtp: (usize, usize, usize),
 }
 
-fn reusable_boundary(previous: &[u32], incoming: &[u32], boundary: usize) -> usize {
-    // A shared system prompt is not a continuation of the previous request.
-    if boundary != 0 && boundary <= previous.len() && incoming.len() > previous.len()
-        && incoming.starts_with(previous)
-    {
-        boundary
+fn reusable_boundary(checkpoint_tokens: &[u32], incoming: &[u32]) -> usize {
+    if incoming.len() > checkpoint_tokens.len() && incoming.starts_with(checkpoint_tokens) {
+        checkpoint_tokens.len()
     } else {
         0
     }
@@ -156,6 +153,10 @@ impl Checkpoint {
 }
 
 impl Engine {
+    pub(crate) fn prefix_checkpoint_len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |slot| slot.tokens.len())
+    }
+
     pub(crate) fn prefill_continuation(&mut self, tokens: &[u32], cancelled: &dyn Fn() -> bool) -> Result<(Vec<f32>, usize)> {
         if tokens.is_empty() {
             return Err(inkwell_core::Error::Invalid("empty prompt".into()));
@@ -177,12 +178,12 @@ impl Engine {
             + self.plan.ple.as_ref().map_or(0, |ple| ple.hist[0].len())
             + if self.reclaim_mtp { 0 } else { self.scratch.row("m_res_in", 0).len() };
         let attention_layers = self.plan.attn.iter().flatten().count();
-        let required = device_bytes + self.plan.ctx_cap * size_of::<u32>()
+        let required = device_bytes + capture_at * size_of::<u32>()
             + attention_layers * size_of::<(QsaMark, bool)>()
             + size_of::<Checkpoint>();
         let reserve = RuntimeConfig::global()?.resources().host_ram_reserve_mib.saturating_mul(1024 * 1024);
         let allocated = self.prefix.as_ref().map_or(0, |slot|
-            slot.bytes.capacity() + slot.prompt.capacity() * size_of::<u32>()
+            slot.bytes.capacity() + slot.tokens.capacity() * size_of::<u32>()
                 + slot.qsa.capacity() * size_of::<(QsaMark, bool)>() + size_of::<Checkpoint>()
         );
         if !fits(required, allocated, moe::mem_available(), reserve, ring_bytes) {
@@ -190,7 +191,7 @@ impl Engine {
             return prefill::run_interruptible(self, tokens, cancelled).map(|logits| (logits, tokens.len()));
         }
         let mut slot = self.prefix.take().unwrap_or_default();
-        let boundary = reusable_boundary(&slot.prompt, tokens, slot.boundary);
+        let boundary = reusable_boundary(&slot.tokens, tokens);
         if boundary == 0 {
             self.reset_sequence();
         } else {
@@ -199,7 +200,7 @@ impl Engine {
         let capture = if capture_at == boundary {
             None
         } else if slot.bytes.try_reserve_exact(device_bytes.saturating_sub(slot.bytes.len())).is_ok()
-            && slot.prompt.try_reserve_exact(self.plan.ctx_cap.saturating_sub(slot.prompt.len())).is_ok()
+            && slot.tokens.try_reserve_exact(capture_at.saturating_sub(slot.tokens.len())).is_ok()
             && slot.qsa.try_reserve_exact(attention_layers.saturating_sub(slot.qsa.len())).is_ok()
         {
             slot.bytes.resize(device_bytes, 0);
@@ -210,8 +211,8 @@ impl Engine {
         };
         let logits = prefill::run_with_checkpoint(self, &tokens[boundary..], capture, cancelled)?;
         if slot.boundary != 0 {
-            slot.prompt.clear();
-            slot.prompt.extend_from_slice(tokens);
+            slot.tokens.clear();
+            slot.tokens.extend_from_slice(&tokens[..slot.boundary]);
             self.prefix = Some(slot);
         }
         Ok((logits, tokens.len() - boundary))
@@ -219,21 +220,19 @@ impl Engine {
 }
 
 #[test]
-fn exact_extension_reuses_only_the_checkpoint_boundary() {
-    let previous: Vec<_> = (0..808).collect();
+fn checkpoint_accepts_divergent_and_shorter_suffixes() {
     let incoming: Vec<_> = (0..1047).collect();
-    let third: Vec<_> = (0..1147).collect();
-    assert_eq!(reusable_boundary(&previous, &incoming, 768), 768);
-    assert_eq!(reusable_boundary(&incoming, &third, 1024), 1024);
-    assert_eq!(reusable_boundary(&previous, &incoming, 0), 0);
-    assert_eq!(reusable_boundary(&previous, &incoming, 809), 0);
-    assert_eq!(reusable_boundary(&previous, &incoming[..808], 768), 0);
-    assert_eq!(reusable_boundary(&previous, &incoming[..807], 768), 0);
-    let mut unrelated = incoming.clone();
-    unrelated[807] = 2048;
-    assert_eq!(reusable_boundary(&previous, &unrelated, 768), 0);
-    unrelated[0] = 2048;
-    assert_eq!(reusable_boundary(&previous, &unrelated, 768), 0);
+    let checkpoint = &incoming[..768];
+    for len in [769, 807, 808, 1047] {
+        let mut divergent = incoming[..len].to_vec();
+        divergent[768..].fill(2048);
+        assert_eq!(reusable_boundary(checkpoint, &divergent), 768);
+        divergent[767] = 2048;
+        assert_eq!(reusable_boundary(checkpoint, &divergent), 0);
+    }
+    assert_eq!(reusable_boundary(&[], &incoming), 0);
+    assert_eq!(reusable_boundary(checkpoint, &incoming[..768]), 0);
+    assert_eq!(reusable_boundary(checkpoint, &incoming[..767]), 0);
 }
 
 #[test]
@@ -258,7 +257,7 @@ fn long_context_checkpoints_match_extensions_and_save_the_wrapping_ring() {
         for (first, second) in [(5_101, 7_003), (24_013, 25_007)] {
             let tokens: Vec<_> = (0..second).collect();
             let boundary = tokens[..first].len() / 256 * 256;
-            assert_eq!(reusable_boundary(&tokens[..first], &tokens, boundary), boundary);
+            assert_eq!(reusable_boundary(&tokens[..boundary], &tokens), boundary);
         }
     }
 }

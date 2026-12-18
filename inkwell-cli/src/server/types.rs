@@ -189,14 +189,23 @@ pub(super) struct TokenizeRequest {
 )]
 pub(super) struct UsageObj {
     pub(super) prompt_tokens: usize,
+    pub(super) prompt_tokens_details: PromptTokensDetails,
     pub(super) completion_tokens: usize,
     pub(super) total_tokens: usize,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub(super) struct PromptTokensDetails {
+    pub(super) cached_tokens: usize,
 }
 
 /// Usage counts reported to the client; `total` includes the prompt.
 pub(super) fn usage_obj(stats: &GenStats) -> UsageObj {
     UsageObj {
         prompt_tokens: stats.prompt_tokens,
+        prompt_tokens_details: PromptTokensDetails {
+            cached_tokens: stats.prompt_tokens - stats.prefilled_tokens,
+        },
         completion_tokens: stats.completion_tokens,
         total_tokens: stats.prompt_tokens + stats.completion_tokens,
     }

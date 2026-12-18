@@ -218,6 +218,15 @@ impl Engine {
         self.prefill_interruptible(ids, true, &|| false)
     }
 
+    /// Number of tokens in the reusable Qwen4 checkpoint, or zero if absent.
+    #[must_use]
+    pub fn prefix_checkpoint_len(&self) -> usize {
+        match self {
+            Self::Qwen4(q) => q.engine.prefix_checkpoint_len(),
+            Self::Inkling(_) => 0,
+        }
+    }
+
     /// Feed one token at the session's next position; returns the logits of
     /// the token that follows it.
     ///

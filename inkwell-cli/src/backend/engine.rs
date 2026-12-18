@@ -125,6 +125,27 @@ impl Backend for EngineBackend {
         self.local_prefix_reuse = true;
     }
 
+    #[cfg(feature = "server")]
+    fn warm_prefix(&mut self, prompt: &[u32], cancel: &AtomicBool) -> Result<super::WarmStats, EngineError> {
+        if !self.local_prefix_reuse || self.kind != ModelKind::Qwen4_35BA3B {
+            return Err(EngineError::Unsupported("prefix warming requires a local Qwen4 server".into()));
+        }
+        if prompt.is_empty() {
+            return Err(EngineError::EmptyPrompt);
+        }
+        if prompt.len() > self.ctx {
+            return Err(EngineError::PromptTooLong { len: prompt.len(), max_ctx: self.ctx });
+        }
+        let (_, prefilled) = self.engine.prefill_interruptible(
+            prompt, true, &|| cancel.load(Ordering::Relaxed),
+        ).map_err(|ref e| engine_error(e))?;
+        Ok(super::WarmStats {
+            prompt_tokens: prompt.len(),
+            cached_prompt_tokens: prompt.len() - prefilled,
+            checkpoint_tokens: self.engine.prefix_checkpoint_len(),
+        })
+    }
+
     fn sampling_config(&self) -> ModelSamplingConfig { self.sampling.clone() }
     fn sampling_defaults(&self) -> GenParams { self.sampling.params.clone() }
     fn runtime_summary(&self) -> Option<inkwell_engine::RuntimeSummary> { Some(self.engine.runtime_summary()) }

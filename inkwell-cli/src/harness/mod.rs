@@ -7,6 +7,7 @@ use std::time::Duration;
 
 mod managed;
 mod pi;
+mod pi_warmup;
 #[cfg(test)]
 mod tests;
 
@@ -111,17 +112,24 @@ impl Installed {
         ready: &managed::Ready,
         agent_dir: &Path,
     ) -> io::Result<()> {
-        // A warmup belongs here only if the harness supplies its exact rendered request prefix.
         let mut client = Command::new(&self.path);
-        match self.kind {
+        let warmup = match self.kind {
             Kind::Pi => {
                 pi::sync(agent_dir, &ready.model, ready.ctx, ready.port)?;
+                let warmup = pi_warmup::Warmup::install(ready.port)
+                    .inspect_err(|error| eprintln!("inkwell: cannot prepare Pi prefix warmup: {error}"))
+                    .ok();
                 client
                     .env("PI_CODING_AGENT_DIR", agent_dir)
                     .args(["--model", &format!("inkwell/{}", ready.model)]);
+                if let Some(warmup) = &warmup {
+                    warmup.apply(&mut client);
+                }
+                warmup
             }
-        }
+        };
         let status = signals.run_client(&mut client)?;
+        drop(warmup);
         if status.success() {
             Ok(())
         } else {
@@ -194,7 +202,7 @@ fn offer_server_with(
         "{} · {} tokens · http://127.0.0.1:{}",
         ready.model, ready.ctx, ready.port
     );
-    if let Some(index) = crate::theme::select_one("Open in:", &summary, &items, 0)? {
+    if let Some(index) = crate::theme::select_one_until("Open in:", &summary, &items, 0, &|| signals.interrupted())? {
         if let Some(harness) = installed.get(index) {
             let agent_dir = match harness.kind {
                 Kind::Pi => pi::agent_dir()?,

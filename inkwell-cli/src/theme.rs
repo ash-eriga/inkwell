@@ -104,17 +104,19 @@ fn render(theme: Theme, title: &str, subtitle: &str, items: &[(String, String)],
 }
 
 #[cfg(unix)]
-fn read_raw_byte(timeout_ms: Option<libc::c_int>) -> io::Result<Option<u8>> {
-    if let Some(ms) = timeout_ms {
-        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
-        // SAFETY: one initialized pollfd.
-        let ready = unsafe { libc::poll(&raw mut fd, 1, ms) };
-        if ready < 0 {
-            let err = io::Error::last_os_error();
-            return if err.kind() == io::ErrorKind::Interrupted { Ok(None) } else { Err(err) };
-        }
-        if ready == 0 { return Ok(None); }
+fn input_ready(timeout_ms: libc::c_int) -> io::Result<bool> {
+    let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one initialized pollfd.
+    let ready = unsafe { libc::poll(&raw mut fd, 1, timeout_ms) };
+    if ready < 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::Interrupted { Ok(false) } else { Err(err) };
     }
+    Ok(ready != 0)
+}
+
+#[cfg(unix)]
+fn read_raw_byte() -> io::Result<Option<u8>> {
     loop {
         let mut byte = 0u8;
         // SAFETY: the destination is writable for one byte.
@@ -126,12 +128,22 @@ fn read_raw_byte(timeout_ms: Option<libc::c_int>) -> io::Result<Option<u8>> {
 }
 
 #[cfg(unix)]
-fn read_select_key() -> io::Result<u8> {
-    decode_select_key(read_raw_byte)
+fn read_select_key(interrupted: &dyn Fn() -> bool) -> io::Result<u8> {
+    decode_select_key(|timeout| loop {
+        if interrupted() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if input_ready(timeout.unwrap_or(50))? {
+            return read_raw_byte();
+        }
+        if timeout.is_some() {
+            return Ok(None);
+        }
+    })
 }
 
 #[cfg(not(unix))]
-fn read_select_key() -> io::Result<u8> {
+fn read_select_key(_interrupted: &dyn Fn() -> bool) -> io::Result<u8> {
     use std::io::Read as _;
     let mut byte = [0];
     Ok(if io::stdin().read(&mut byte)? == 0 { 27 } else { byte[0] })
@@ -176,16 +188,20 @@ fn parses_terminal_keys_without_leaking_sequence_bytes() {
 }
 
 pub(crate) fn select_one(title: &str, subtitle: &str, items: &[(String, String)], default: usize) -> io::Result<Option<usize>> {
-    Ok(select(title, subtitle, items, default, None)?.and_then(|v| v.first().copied()))
+    select_one_until(title, subtitle, items, default, &|| false)
+}
+
+pub(crate) fn select_one_until(title: &str, subtitle: &str, items: &[(String, String)], default: usize, interrupted: &dyn Fn() -> bool) -> io::Result<Option<usize>> {
+    Ok(select(title, subtitle, items, default, None, interrupted)?.and_then(|v| v.first().copied()))
 }
 
 pub(crate) fn select_many(title: &str, subtitle: &str, items: &[(String, String)], initial_selected: &[usize]) -> io::Result<Option<Vec<usize>>> {
     let mut checked = vec![false; items.len()];
     for &i in initial_selected { if let Some(value) = checked.get_mut(i) { *value = true; } }
-    select(title, subtitle, items, initial_selected.first().copied().unwrap_or(0), Some(checked))
+    select(title, subtitle, items, initial_selected.first().copied().unwrap_or(0), Some(checked), &|| false)
 }
 
-fn select(title: &str, subtitle: &str, items: &[(String, String)], default: usize, mut checked: Option<Vec<bool>>) -> io::Result<Option<Vec<usize>>> {
+fn select(title: &str, subtitle: &str, items: &[(String, String)], default: usize, mut checked: Option<Vec<bool>>, interrupted: &dyn Fn() -> bool) -> io::Result<Option<Vec<usize>>> {
     if !interactive() || items.is_empty() { return Ok(None); }
     #[cfg(unix)]
     let _guard = RawTtyGuard::open()?;
@@ -201,7 +217,7 @@ fn select(title: &str, subtitle: &str, items: &[(String, String)], default: usiz
         if empty { screen.push_str("  Select at least one model with Space\n"); }
         output.write_all(screen.as_bytes())?;
         output.flush()?;
-        let key = read_select_key()?;
+        let key = read_select_key(interrupted)?;
         if matches!(key, 3 | 27 | b'q') && !matches!(theme, Theme::Plain) {
             write!(output, "\x1b[{}A\x1b[J", screen.lines().count())?;
             output.flush()?;
@@ -293,7 +309,7 @@ pub(crate) fn chat_line() -> io::Result<Option<String>> {
     let mut escape = Vec::new();
     let mut paste = false;
     loop {
-        let Some(byte) = read_raw_byte(None)? else { return Ok(None); };
+        let Some(byte) = read_raw_byte()? else { return Ok(None); };
         if byte == 3 {
             println!("^C");
             return Ok(Some(String::new()));

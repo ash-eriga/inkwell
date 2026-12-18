@@ -76,6 +76,20 @@ fn parts_end_with(parts: &[PromptPart], suffix: &str) -> bool {
     remaining.is_empty()
 }
 
+#[cfg(feature = "server")]
+pub(crate) fn remove_assistant_seed(parts: &mut Vec<PromptPart>) {
+    let mut remaining = seed_len(parts);
+    while remaining > 0 {
+        let part = parts.last_mut().expect("seed is in prompt parts");
+        if remaining < part.text.len() {
+            part.text.truncate(part.text.len() - remaining);
+            break;
+        }
+        remaining -= part.text.len();
+        parts.pop();
+    }
+}
+
 /// Reject a tool declaration the template cannot name.
 /// Render a conversation into prompt parts for `kind`, validating it on the way.
 ///

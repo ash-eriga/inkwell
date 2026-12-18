@@ -33,6 +33,7 @@ dependencies = [
  "inkwell-cuda",
  "inkwell-engine",
  "inkwell-sampler",
+ "inkwell-tokenizer",
  "libc",
  "serde",
  "serde_json",

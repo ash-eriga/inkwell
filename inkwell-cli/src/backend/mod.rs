@@ -65,6 +65,12 @@ pub trait Backend: Send {
     #[cfg(feature = "server")]
     fn enable_local_prefix_reuse(&mut self) {}
 
+    /// Prefill a local Qwen4 checkpoint without sampling or decoding.
+    #[cfg(feature = "server")]
+    fn warm_prefix(&mut self, _prompt: &[u32], _cancel: &AtomicBool) -> Result<WarmStats, EngineError> {
+        Err(EngineError::Unsupported("this backend does not support prefix warming".into()))
+    }
+
     /// Identifier reported as the `OpenAI` `model` field.
     fn model_id(&self) -> &str;
 
@@ -137,4 +143,12 @@ pub trait Backend: Send {
     fn memory_bytes(&self) -> Option<(usize, usize)> {
         None
     }
+}
+
+#[cfg(feature = "server")]
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct WarmStats {
+    pub(crate) prompt_tokens: usize,
+    pub(crate) cached_prompt_tokens: usize,
+    pub(crate) checkpoint_tokens: usize,
 }

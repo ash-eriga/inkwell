@@ -218,6 +218,7 @@ impl Engine {
             Some(&snaps),
             Some(marks),
             head_mode,
+            &|| false,
         )
     }
 
@@ -248,6 +249,7 @@ impl Engine {
             Some(&snaps),
             None,
             step::HeadMode::Skip,
+            &|| false,
         )
     }
 

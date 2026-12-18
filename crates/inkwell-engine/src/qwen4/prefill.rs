@@ -75,7 +75,7 @@ pub(super) fn run_with_checkpoint(
     if pf_rows <= MAX_ROWS {
         return run_legacy(e, tokens, pf_rows, pos0, cancelled);
     }
-    run_tiled(e, tokens, pf_rows, pos0, capture, cancelled)
+    run_tiled(e, tokens, pf_rows, capture, cancelled)
 }
 
 fn check_cancelled(e: &Engine, cancelled: &dyn Fn() -> bool) -> Result<()> {
@@ -151,7 +151,6 @@ fn run_tiled(
     e: &mut Engine,
     tokens: &[u32],
     rows: usize,
-    pos0: usize,
     mut capture: Option<(&mut Checkpoint, usize)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<f32>> {
@@ -200,7 +199,7 @@ fn run_tiled(
     let mut i = 0;
     while i < tokens.len() {
         let end = (i + residuals.len() * rows).min(tokens.len());
-        let block_capture = capture.as_mut().filter(|(_, at)| (pos0 + i + 1..=pos0 + end).contains(at))
+        let block_capture = capture.as_mut()
             .map(|(slot, at)| (&mut **slot, *at));
         run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
         i = end;
@@ -235,7 +234,9 @@ fn run_tiled_block(
         e.place_embeddings_into(&tokens[i..end], &residuals[tile])?;
         super::profile::prefill_event("embeddings", &e.gpu.streams.compute)?;
     }
-    if let Some((slot, _)) = &mut capture {
+    if let Some((slot, _)) = capture.as_mut()
+        .filter(|(_, at)| (pos0 + block.start + 1..=pos0 + block.end).contains(at))
+    {
         slot.begin_capture();
     }
     let device_pager = e.dp.is_some();
@@ -256,10 +257,15 @@ fn run_tiled_block(
                 h2d_ev: &e.h2d_ev,
             };
             if device_pager {
-                super::step::run_layers(
+                let result = super::step::run_layers(
                     &mut ctx, &mut e.plan, &mut e.pager, &e.sources, e.dp.as_ref(),
                     chunk.len(), pos0 + i, &history[start..], chunk, None, None, super::step::HeadMode::Skip,
-                )?;
+                    cancelled,
+                );
+                if result.is_err() {
+                    check_cancelled(e, cancelled)?;
+                }
+                result?;
             } else {
                 super::step::run_layer(
                     &mut ctx, &mut e.plan, &mut e.pager, &e.sources, None,
@@ -284,13 +290,43 @@ fn run_tiled_block(
         check_cancelled(e, cancelled)?;
         scratch.set_res(residuals[tile]);
         let end = (i + rows).min(block.end);
-        warm_drafter(e, Some(scratch), &tokens[i..end], pos0 + i, pos0 + tokens.len())?;
+        let draft_end = drafter_window_end(pos0 + end, pos0 + tokens.len(),
+            capture.as_ref().map(|(_, at)| *at));
+        warm_drafter(e, Some(scratch), &tokens[i..end], pos0 + i, draft_end)?;
         super::profile::prefill_event("warm_drafter", &e.gpu.streams.compute)?;
         if let Some((slot, at)) = capture.as_mut().filter(|(_, at)| pos0 + end == *at) {
             slot.finish_capture(e, *at)?;
         }
     }
     Ok(())
+}
+
+fn drafter_window_end(chunk_end: usize, prompt_end: usize, checkpoint: Option<usize>) -> usize {
+    // A shorter next prompt can read any cell live at the checkpoint, even
+    // if the current prompt will eventually evict that cell.
+    checkpoint.filter(|&at| chunk_end <= at).unwrap_or(prompt_end)
+}
+
+#[test]
+fn checkpoint_drafter_window_is_independent_of_the_old_suffix() {
+    const ROWS: usize = 256;
+    let cap = super::MTP_KV_POS;
+    let boundary = cap + ROWS * 2;
+    let new_end = boundary + 1;
+    for old_end in [boundary, boundary + ROWS - 1, boundary + cap] {
+        let mut ring = vec![None; cap];
+        for pos in (0..boundary).step_by(ROWS) {
+            let end = drafter_window_end(pos + ROWS, old_end, Some(boundary));
+            for at in pos.max(end.saturating_sub(cap))..pos + ROWS {
+                ring[at % cap] = Some(at);
+            }
+        }
+        ring[boundary % cap] = Some(boundary);
+        for at in new_end - cap..new_end {
+            assert_eq!(ring[at % cap], Some(at));
+        }
+        assert_eq!(drafter_window_end(new_end, new_end, Some(boundary)), new_end);
+    }
 }
 
 /// One `push_cell` per prompt token, each conditioned on the trunk residual

@@ -11,8 +11,11 @@ mod routes;
 mod types;
 mod validation;
 mod streaming;
+mod warm;
 #[cfg(test)]
 mod tests;
+#[cfg(all(unix, test))]
+pub(crate) use tests::assert_pi_warm_token_prefix;
 use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -29,7 +32,7 @@ use http::write_error;
 use routes::{ROUTES, handle_conn};
 use streaming::unix_secs;
 
-/// Set by the SIGINT and SIGTERM handler.
+/// Set by the shutdown signal handler.
 static STOP_SERVER: AtomicBool = AtomicBool::new(false);
 /// Completion id sequence.
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -123,6 +126,8 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
         created: unix_secs(),
         jobs: None,
         active_conns: AtomicU64::new(0),
+        local: bound.ip().is_loopback(),
+        priority: Mutex::default(),
     };
     if opts.announce_port {
         use std::io::Write as _;
@@ -152,8 +157,8 @@ struct SignalHandlers(Vec<(libc::c_int, libc::sigaction)>);
 impl SignalHandlers {
     fn install() -> Result<Self, EngineError> {
         STOP_SERVER.store(false, Ordering::Relaxed);
-        let mut handlers = Self(Vec::with_capacity(2));
-        for sig in [libc::SIGINT, libc::SIGTERM] {
+        let mut handlers = Self(Vec::with_capacity(3));
+        for sig in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
             // SAFETY: zero initializes the action; sigemptyset initializes its mask.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
@@ -262,7 +267,7 @@ fn serve_with(
                     if stop_requested(stop) { break; }
                     *active = Some(Arc::clone(&job.cancel));
                 }
-                dispatch_job(backend.as_mut(), job);
+                dispatch_job(backend.as_mut(), job, &info);
                 *active_job.lock().expect("active job lock") = None;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}

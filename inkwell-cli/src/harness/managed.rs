@@ -12,6 +12,9 @@ use serde::Deserialize;
 const POLL: Duration = Duration::from_millis(50);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
 
+#[cfg(all(test, target_os = "linux", feature = "server"))]
+mod tests;
+
 pub(super) fn probe_output(command: &mut Command, timeout: Duration) -> io::Result<String> {
     let mut child = command.stdout(Stdio::piped()).spawn()?;
     let stdout = child.stdout.take().expect("piped probe stdout");
@@ -62,6 +65,8 @@ struct Health {
 
 impl Server {
     pub(super) fn start(command: &mut Command, ctx: usize) -> io::Result<(Self, Ready)> {
+        #[cfg(target_os = "linux")]
+        terminate_when_parent_dies(command);
         let mut server = Self(
             command
                 .process_group(0)
@@ -141,7 +146,8 @@ impl Server {
     }
 
     pub(super) fn stop(&mut self) -> io::Result<()> {
-        stop(&mut self.0)
+        let signal = INTERRUPT.load(Ordering::Relaxed);
+        stop(&mut self.0, if signal == 0 { libc::SIGTERM } else { signal })
     }
 
     pub(super) fn wait_for_interrupt(&mut self) -> io::Result<()> {
@@ -158,6 +164,36 @@ impl Server {
             thread::sleep(POLL);
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_when_parent_dies(command: &mut Command) {
+    // SAFETY: getpid has no preconditions. The fork hook uses only libc and
+    // allocation-free error construction before exec.
+    unsafe {
+        let parent = libc::getpid();
+        command.pre_exec(move || {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = libc::SIG_DFL;
+            if libc::sigemptyset(&raw mut action.sa_mask) != 0
+                || libc::sigaction(libc::SIGTERM, &raw const action, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            if libc::sigemptyset(&raw mut mask) != 0
+                || libc::sigaddset(&raw mut mask, libc::SIGTERM) != 0
+                || libc::sigprocmask(libc::SIG_UNBLOCK, &raw const mask, std::ptr::null_mut()) != 0
+                || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent {
+                return Err(io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
     }
 }
 
@@ -186,13 +222,13 @@ fn health(addr: SocketAddr) -> io::Result<Health> {
     Ok(serde_json::from_str(body)?)
 }
 
-fn stop(child: &mut Child) -> io::Result<()> {
+fn stop(child: &mut Child, signal: libc::c_int) -> io::Result<()> {
     if child.try_wait()?.is_some() {
         return Ok(());
     }
     let pid = i32::try_from(child.id()).map_err(io::Error::other)?;
     // SAFETY: the PID belongs to our unreaped child and cannot have been reused.
-    if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+    if unsafe { libc::kill(pid, signal) } != 0 {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::ESRCH) {
             return Err(error);
@@ -213,20 +249,20 @@ fn stop(child: &mut Child) -> io::Result<()> {
 static INTERRUPT: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn interrupt(signal: libc::c_int) {
-    if signal == libc::SIGTERM {
-        INTERRUPT.store(signal, Ordering::Relaxed);
-    } else {
-        let _ = INTERRUPT.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
-    }
+    let _ = INTERRUPT.compare_exchange(0, signal, Ordering::Relaxed, Ordering::Relaxed);
 }
 
 pub(super) struct Signals(Vec<(libc::c_int, libc::sigaction)>);
 
 impl Signals {
+    pub(super) fn interrupted(&self) -> bool {
+        INTERRUPT.load(Ordering::Relaxed) != 0
+    }
+
     pub(super) fn install() -> io::Result<Self> {
         INTERRUPT.store(0, Ordering::Relaxed);
-        let mut signals = Self(Vec::with_capacity(2));
-        for signal in [libc::SIGINT, libc::SIGTERM] {
+        let mut signals = Self(Vec::with_capacity(3));
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
             // SAFETY: zero initializes the action; sigemptyset initializes its mask.
             let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
             action.sa_sigaction = interrupt as *const () as libc::sighandler_t;
@@ -245,7 +281,7 @@ impl Signals {
     }
 
     pub(super) fn run_client(&self, command: &mut Command) -> io::Result<ExitStatus> {
-        if INTERRUPT.load(Ordering::Relaxed) != 0 {
+        if self.interrupted() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "harness launch interrupted",
@@ -256,9 +292,9 @@ impl Signals {
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
-            // Pi owns terminal Ctrl-C while its UI is up; SIGTERM still shuts down both children.
-            if INTERRUPT.load(Ordering::Relaxed) == libc::SIGTERM {
-                stop(&mut child)?;
+            let signal = INTERRUPT.load(Ordering::Relaxed);
+            if signal != 0 {
+                stop(&mut child, signal)?;
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "harness launch terminated",

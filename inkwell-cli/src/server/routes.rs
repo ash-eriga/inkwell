@@ -19,6 +19,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("/health", "GET"),
     ("/v1/models", "GET"),
     ("/v1/chat/completions", "POST"),
+    ("/v1/prefix/warm", "POST"),
     ("/v1/completions", "POST"),
     ("/tokenize", "POST"),
 ];
@@ -27,7 +28,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
 pub(super) fn allowed_methods(path: &str) -> Option<&'static str> {
     match path {
         "/" | "/health" | "/v1/models" | "/v1/models/" => Some("GET"),
-        "/v1/chat/completions" | "/v1/completions" | "/tokenize" | "/v1/tokenize" => Some("POST"),
+        "/v1/chat/completions" | "/v1/prefix/warm" | "/v1/completions" | "/tokenize" | "/v1/tokenize" => Some("POST"),
         other if model_id_from_path(other).is_some() => Some("GET"),
         _ => None,
     }
@@ -113,6 +114,7 @@ pub(super) fn handle_request(
             &json!({ "object": "list", "data": [model_object(info)] }),
         ),
         ("POST", "/v1/chat/completions") => handle_chat(stream, &request.body, info),
+        ("POST", "/v1/prefix/warm") => super::warm::handle_warm(stream, &request.body, info),
         ("POST", "/v1/completions") => handle_completions(stream, &request.body, info),
         ("POST", "/tokenize" | "/v1/tokenize") => handle_tokenize(stream, &request.body, info),
         _ => match allowed_methods(&request.path) {

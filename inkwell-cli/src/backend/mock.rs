@@ -16,6 +16,10 @@ pub struct MockBackend {
     kind: ModelKind,
     #[cfg(all(unix, test, feature = "server"))]
     pub(crate) before_reply: Option<fn(&AtomicBool)>,
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) on_warm: Option<std::sync::Arc<std::sync::mpsc::Sender<()>>>,
+    #[cfg(all(test, feature = "server"))]
+    warm_checkpoint: Vec<u32>,
 }
 
 impl Default for MockBackend {
@@ -35,6 +39,10 @@ impl MockBackend {
             kind: ModelKind::Inkling2Mini,
             #[cfg(all(unix, test, feature = "server"))]
             before_reply: None,
+            #[cfg(all(test, feature = "server"))]
+            on_warm: None,
+            #[cfg(all(test, feature = "server"))]
+            warm_checkpoint: Vec::new(),
         }
     }
 
@@ -59,6 +67,28 @@ impl MockBackend {
 }
 
 impl Backend for MockBackend {
+    #[cfg(all(test, feature = "server"))]
+    fn warm_prefix(&mut self, prompt: &[u32], cancel: &AtomicBool) -> Result<super::WarmStats, EngineError> {
+        if let Some(start) = &self.on_warm {
+            start.send(()).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(3);
+            while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Internal("prefix warmup was cancelled"));
+            }
+        }
+        let cached_prompt_tokens = self.cached_prompt_tokens(prompt);
+        let checkpoint_tokens = prompt.len() / 256 * 256;
+        self.warm_checkpoint = prompt[..checkpoint_tokens].to_vec();
+        Ok(super::WarmStats {
+            prompt_tokens: prompt.len(),
+            cached_prompt_tokens,
+            checkpoint_tokens,
+        })
+    }
+
     fn model_id(&self) -> &'static str {
         "inkling-2-mini-mock"
     }
@@ -162,12 +192,23 @@ impl Backend for MockBackend {
         }
         Ok(GenStats {
             prompt_tokens: prompt.len(),
-            prefilled_tokens: prompt.len(),
+            prefilled_tokens: prompt.len() - self.cached_prompt_tokens(prompt),
             completion_tokens,
             prefill_ms,
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
             finish_reason,
         })
+    }
+}
+
+impl MockBackend {
+    #[cfg_attr(not(all(test, feature = "server")), allow(clippy::unused_self, unused_variables))]
+    fn cached_prompt_tokens(&self, prompt: &[u32]) -> usize {
+        #[cfg(all(test, feature = "server"))]
+        if prompt.len() > self.warm_checkpoint.len() && prompt.starts_with(&self.warm_checkpoint) {
+            return self.warm_checkpoint.len();
+        }
+        0
     }
 }
 

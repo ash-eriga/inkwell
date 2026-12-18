@@ -3,18 +3,19 @@ use crate::qwen4::{MTP_KV_POS, glue, state::MTP_CELL, step};
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize, first: usize) -> Result<()> {
-    let rows = chunk.len() - first;
+    // Keep projection dispatch independent of how many leading cells the
+    // final window will discard. In particular, a short suffix uses GEMV.
+    let rows = chunk.len();
     let width = k::N_EMBD * 4;
     let residual = width * k::HC_MULT;
     let previous = scratch.all("y");
     let res = scratch.all("res");
     let saved = e.scratch.row("m_res_in", 0);
     let embeddings = scratch.all("gate");
-    e.place_embeddings_into(&chunk[first..], &embeddings)?;
+    e.place_embeddings_into(chunk, &embeddings)?;
     let stream = &e.gpu.streams.compute;
     for row in 0..rows {
-        let at = first + row;
-        let src = if at == 0 { saved } else { scratch.row("res", at - 1) };
+        let src = if row == 0 { saved } else { scratch.row("res", row - 1) };
         k::conv_copy(&previous.range(row * residual, residual), &src, residual / 4, stream)?;
     }
     mtp::set_res_in(e, &scratch.row("res", chunk.len() - 1))?;
@@ -61,19 +62,20 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
     let kv_elems = k::N_HEAD_KV * k::HEAD_DIM;
     k::attn_qk_prep_rows(&qfull, &l.q_norm.as_ref().ok_or_else(|| need("q norm"))?.w,
         &kk, &l.k_norm.as_ref().ok_or_else(|| need("k norm"))?.w, &scratch.all("q"),
-        &kk, &scratch.all("gsig"), &e.plan.freq, pos + first, rows,
+        &kk, &scratch.all("gsig"), &e.plan.freq, pos, rows,
         k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::N_ROT, e.w.config.rms_eps,
         k::QkPitches { q_full: 2 * q_elems, k_raw: kv_elems, q: q_elems,
             k: kv_elems, gate_sig: q_elems }, stream)?;
     let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
-    let initial = rows.min(MTP_KV_POS - slot);
-    for (at, slot, n) in [(0, slot, initial), (initial, 0, rows - initial)] {
+    let retained = rows - first;
+    let initial = retained.min(MTP_KV_POS - slot);
+    for (at, slot, n) in [(first, slot, initial), (first + initial, 0, retained - initial)] {
         if n == 0 { continue; }
         let kv = |plane: inkwell_cuda::DeviceSlice| plane.range(at * kv_elems * 4, n * kv_elems * 4);
         glue::kv_pack_f16(&e.plan.mtp_kv.range(slot * MTP_CELL, n * MTP_CELL), &kv(kk), &kv(vv),
             k::N_HEAD_KV, k::HEAD_DIM, n, kv_elems, kv_elems, &mut e.ring, stream)?;
     }
     (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = advance_drafter_ring(
-        e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len, pos + first, rows);
+        e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len, pos + first, retained);
     k::conv_copy(&scratch.row("res", chunk.len() - 1), &saved, residual / 4, stream)
 }

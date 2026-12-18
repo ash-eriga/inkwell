@@ -49,6 +49,7 @@ fn signals_stop_idle_and_active_server() {
         return;
     }
     for (mode, signal) in [
+        ("active", libc::SIGHUP), ("idle", libc::SIGHUP),
         ("active", libc::SIGINT), ("active", libc::SIGTERM),
         ("idle", libc::SIGINT), ("idle", libc::SIGTERM),
         ("force", libc::SIGINT),
@@ -156,6 +157,7 @@ fn full_inference_queue_returns_retry_after() {
             default_effort: 0.0,
             prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
             created: 1, jobs: Some(tx), active_conns: AtomicU64::new(0),
+            local: true, priority: std::sync::Mutex::default(),
         };
         for _ in 0..64 {
             let (reply, _) = mpsc::channel();
@@ -196,10 +198,13 @@ fn start_server(reply: Vec<GenChunk>) -> TestServer {
 }
 
 fn start_family_server(kind: ModelKind, reply: Vec<GenChunk>) -> TestServer {
+    start_mock_server(crate::backend::MockBackend::with_reply(reply).with_model_kind(kind))
+}
+
+fn start_mock_server(backend: crate::backend::MockBackend) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     listener.set_nonblocking(true).expect("nonblocking listener");
-    let backend = crate::backend::MockBackend::with_reply(reply).with_model_kind(kind);
     let info = ServerInfo {
         model_id: "inkling-2-mini-mock".to_owned(),
         max_ctx: 4096,
@@ -208,6 +213,8 @@ fn start_family_server(kind: ModelKind, reply: Vec<GenChunk>) -> TestServer {
         created: 1,
         jobs: None,
         active_conns: AtomicU64::new(0),
+        local: true,
+        priority: std::sync::Mutex::default(),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -220,6 +227,99 @@ fn start_family_server(kind: ModelKind, reply: Vec<GenChunk>) -> TestServer {
         stop,
         handle: Some(handle),
     }
+}
+
+fn warm_body() -> Value {
+    json!({
+        "messages": [{"role": "system", "content": "Be terse. ".repeat(32)}],
+        "tools": [{"type": "function", "function": {"name": "fixture_tool", "description": "A fixture tool", "parameters": {"type":"object"}}}],
+        "reasoning_effort": "low",
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn assert_pi_warm_token_prefix(warm: &str, chat: &str, path: &std::path::Path) -> usize {
+    let backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
+    let info = ServerInfo {
+        model_id: "inkwell-warm-test".into(),
+        max_ctx: 8192,
+        default_effort: 0.0,
+        prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
+        created: 1,
+        jobs: None,
+        active_conns: AtomicU64::new(0),
+        local: true,
+        priority: std::sync::Mutex::default(),
+    };
+    let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(path, Some("<|im_end|>")).unwrap();
+    let encode = |body: &str, prefill_only: bool| {
+        let mut parts = super::routes::prepare_chat(body.as_bytes(), &info).unwrap().request.parts;
+        if prefill_only {
+            crate::chat_template::remove_assistant_seed(&mut parts);
+        }
+        crate::chat_template::encode_parts(
+            &|text, special| Ok(if special { tokenizer.encode_with_special(text) } else { tokenizer.encode(text) }),
+            &parts,
+        ).unwrap()
+    };
+    let warm = encode(warm, true);
+    let chat = encode(chat, false);
+    let checkpoint = warm.len() / 256 * 256;
+    assert!(checkpoint > 0);
+    assert!(chat.len() > checkpoint);
+    assert_eq!(warm[..checkpoint], chat[..checkpoint]);
+    println!("Pi 1.10.0: warm={} chat={} checkpoint={checkpoint}, 0 checkpoint mismatches", warm.len(), chat.len());
+    checkpoint
+}
+
+#[test]
+fn prefix_warm_prefills_template_and_reports_cached_chat_tokens_in_both_modes() {
+    let server = start_family_server(ModelKind::Qwen4_35BA3B, vec![]);
+    let mut body = warm_body();
+    let (status, _, warm) = exchange(server.addr, "POST", "/v1/prefix/warm", &body.to_string());
+    assert_eq!(status, 200, "{warm}");
+    let warm = json_body(&warm);
+    let tokens = warm["prompt_tokens"].as_u64().unwrap();
+    let checkpoint = warm["checkpoint_tokens"].as_u64().unwrap();
+    assert!(checkpoint >= 256);
+    assert_eq!(checkpoint, tokens / 256 * 256);
+    assert_eq!(warm["cached_prompt_tokens"], 0);
+    assert_eq!(warm.as_object().unwrap().len(), 3);
+
+    body["messages"].as_array_mut().unwrap().push(json!({"role":"user","content":"hello"}));
+    let (status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &body.to_string());
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(json_body(&reply)["usage"]["prompt_tokens_details"]["cached_tokens"], checkpoint);
+
+    body["stream"] = json!(true);
+    body["stream_options"] = json!({"include_usage": true});
+    let (status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &body.to_string());
+    assert_eq!(status, 200, "{reply}");
+    let usage = reply.lines().filter_map(|line| {
+        serde_json::from_str::<Value>(line.strip_prefix("data: ")?).ok()?.get("usage").cloned()
+    }).next().unwrap();
+    assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], checkpoint);
+    assert!(reply.contains("data: [DONE]"));
+}
+
+#[test]
+fn chat_preempts_an_active_prefix_warmup() {
+    let (started, running) = mpsc::channel();
+    let mut backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
+    backend.on_warm = Some(Arc::new(started));
+    let server = start_mock_server(backend);
+    let warm_addr = server.addr;
+    let warm = std::thread::spawn(move || exchange(warm_addr, "POST", "/v1/prefix/warm", &warm_body().to_string()));
+    running.recv_timeout(Duration::from_secs(2)).unwrap();
+    let (busy_status, _, _) = exchange(server.addr, "POST", "/v1/prefix/warm", &warm_body().to_string());
+    assert_eq!(busy_status, 503);
+    let start = std::time::Instant::now();
+    let (chat_status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &chat_body(""));
+    let (warm_status, _, cancelled) = warm.join().unwrap();
+    assert_eq!(chat_status, 200, "{reply}");
+    assert_eq!(warm_status, 503, "{cancelled}");
+    assert!(cancelled.contains("prefix warmup was cancelled"));
+    assert!(start.elapsed() < Duration::from_secs(2));
 }
 
 /// One HTTP exchange: status, raw head, raw body.

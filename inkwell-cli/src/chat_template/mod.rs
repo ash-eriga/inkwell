@@ -17,6 +17,8 @@ mod qwen_tool_stream;
 mod tests;
 #[allow(unused_imports)]
 pub use render::{render_parts, inkling_role_token};
+#[cfg(feature = "server")]
+pub(crate) use render::remove_assistant_seed;
 #[allow(unused_imports)]
 pub use cache::{TextEncoder, encode_parts, ChatPromptCache};
 #[allow(unused_imports)]

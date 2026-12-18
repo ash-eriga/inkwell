@@ -109,7 +109,7 @@ pub(super) fn stream_chat(
                     return;
                 }
             }
-            JobEvent::Tokens(_) => {}
+            JobEvent::Tokens(_) | JobEvent::Warmed(_) => {}
             JobEvent::Done(stats) => {
                 let finish = if streamed_tool_calls > 0 && stats.finish_reason == "stop" {
                     "tool_calls"
@@ -219,7 +219,7 @@ pub(super) fn collect_reply(
             Ok(JobEvent::Chunk(GenChunk::Content(text))) => content.push_str(&text),
             Ok(JobEvent::Chunk(GenChunk::Reasoning(text))) => reasoning.push_str(&text),
             Ok(JobEvent::Chunk(GenChunk::ToolCall(call))) => tool_calls.push(call),
-            Ok(JobEvent::Chunk(GenChunk::ToolProgress(_)) | JobEvent::Tokens(_))
+            Ok(JobEvent::Chunk(GenChunk::ToolProgress(_)) | JobEvent::Tokens(_) | JobEvent::Warmed(_))
             | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(JobEvent::Done(stats)) => {
                 return Ok(CollectedReply {
@@ -315,7 +315,7 @@ pub(super) fn stream_completion(
                 }
             }
             JobEvent::Chunk(GenChunk::Reasoning(_) | GenChunk::ToolCall(_) | GenChunk::ToolProgress(_))
-            | JobEvent::Tokens(_) => {}
+            | JobEvent::Tokens(_) | JobEvent::Warmed(_) => {}
             JobEvent::Done(stats) => {
                 let _ = sse.event(stream, &context.completion_chunk("", Some(stats.finish_reason)));
                 let _ = sse.done(stream);

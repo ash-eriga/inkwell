@@ -146,6 +146,7 @@ pub(crate) fn run_layers(
     ple_snaps: Option<&[DeviceSlice]>,
     mut marks: Option<&mut super::state::RowMarks>,
     head_mode: HeadMode,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     let with_head = head_mode != HeadMode::Skip;
     super::check_context(plan.ctx_cap, pos0, rows)?;
@@ -160,6 +161,9 @@ pub(crate) fn run_layers(
     // dependency crashes on replay (CUDA 700, deterministic at M=4).
     let segs_on = graph_eligible((ctx.scratch.has_head() && plan.graphs.on()).then_some(rows));
     for il in 0..ctx.w.config.n_layer {
+        if cancelled() {
+            return Err(Error::Invalid("prefill cancelled".into()));
+        }
         run_layer(ctx, plan, pager, sources, dp, LayerBatch {
             layer: il, rows, pos0, committed, tokens: rows_tokens,
         }, ple_snaps, marks.as_deref_mut(), LayerMode::Batch { head_mode, segs_on })?;

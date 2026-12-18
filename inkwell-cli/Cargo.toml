@@ -28,5 +28,8 @@ serde = { workspace = true }
 # SIGINT for `inkwell serve`: a signal handler can only flip a static atomic.
 libc = "0.2"
 
+[dev-dependencies]
+inkwell-tokenizer = { workspace = true }
+
 [lints]
 workspace = true

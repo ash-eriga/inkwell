@@ -1,8 +1,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats};
+use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats, WarmStats};
 use crate::chat_template::{encode_parts, PromptPart};
 use crate::prepared::PrepareContext;
 use super::STOP_SERVER;
@@ -18,6 +18,14 @@ pub(super) struct ServerInfo {
     pub(super) created: u64,
     pub(super) jobs: Option<SyncSender<InferJob>>,
     pub(super) active_conns: AtomicU64,
+    pub(super) local: bool,
+    pub(super) priority: Mutex<Priority>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct Priority {
+    foreground: usize,
+    warm: Option<Arc<AtomicBool>>,
 }
 
 impl ServerInfo {
@@ -48,6 +56,7 @@ pub(super) enum PromptInput {
         params: GenParams,
         strict_eval: bool,
     },
+    Warm(Vec<PromptPart>),
     /// Text to tokenize, without generation.
     Tokenize {
         /// Text to encode.
@@ -64,6 +73,7 @@ pub(super) enum JobEvent {
     Chunk(GenChunk),
     /// Token ids answering a tokenize job.
     Tokens(Vec<u32>),
+    Warmed(WarmStats),
     /// The reply finished.
     Done(GenStats),
     /// Terminal failure, with the status and code it must surface as.
@@ -88,6 +98,41 @@ pub(super) struct InferJob {
     pub(super) reply: Sender<JobEvent>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum JobKind {
+    Generate,
+    Warm,
+    Tokenize,
+}
+
+impl InferJob {
+    pub(super) fn kind(&self) -> JobKind {
+        match self.prompt {
+            PromptInput::Prepared { .. } => JobKind::Generate,
+            PromptInput::Warm(_) => JobKind::Warm,
+            PromptInput::Tokenize { .. } => JobKind::Tokenize,
+        }
+    }
+}
+
+fn finish_job(info: &ServerInfo, kind: JobKind) {
+    let mut priority = info.priority.lock().expect("job priority lock");
+    match kind {
+        JobKind::Generate => priority.foreground -= 1,
+        JobKind::Warm => priority.warm = None,
+        JobKind::Tokenize => {}
+    }
+}
+
+fn busy(message: &str) -> HttpError {
+    (503, "service_unavailable", message.to_owned())
+}
+
+fn warm_cancelled() -> JobEvent {
+    let (status, code, message) = busy("prefix warmup was cancelled");
+    JobEvent::Err { status, code, message }
+}
+
 /// Translate an engine failure into the event the waiting client sees.
 pub(super) fn job_error(error: &EngineError) -> JobEvent {
     JobEvent::Err {
@@ -100,7 +145,7 @@ pub(super) fn job_error(error: &EngineError) -> JobEvent {
 /// Run one queued job: encode, then generate, reporting every step on the reply
 /// channel. This is the only place the backend is touched, which is why the
 /// cancellation check and the error mapping are identical for every route.
-pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob) {
+pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &ServerInfo) {
     let InferJob {
         prompt,
         cancel,
@@ -111,10 +156,32 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob) {
             match encode_parts(&|text, special| backend.encode(text, special), &parts) {
                 Ok(ids) => (ids, params, strict_eval),
                 Err(error) => {
+                    finish_job(info, JobKind::Generate);
                     let _ = reply.send(job_error(&error));
                     return;
                 }
             }
+        }
+        PromptInput::Warm(parts) => {
+            let result = if cancel.load(Ordering::Relaxed) {
+                warm_cancelled()
+            } else {
+                let result = encode_parts(&|text, special| backend.encode(text, special), &parts)
+                    .and_then(|ids| {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(EngineError::Internal("prefix warmup was cancelled"));
+                        }
+                        backend.warm_prefix(&ids, &cancel)
+                    });
+                match result {
+                    Ok(stats) => JobEvent::Warmed(stats),
+                    Err(_) if cancel.load(Ordering::Relaxed) => warm_cancelled(),
+                    Err(error) => job_error(&error),
+                }
+            };
+            finish_job(info, JobKind::Warm);
+            let _ = reply.send(result);
+            return;
         }
         PromptInput::Tokenize { text, special } => {
             let answer = if cancel.load(Ordering::Relaxed) {
@@ -137,6 +204,7 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob) {
             && !cancel.load(Ordering::Relaxed)
             && reply.send(JobEvent::Chunk(chunk)).is_ok()
     });
+    finish_job(info, JobKind::Generate);
     match result {
         Ok(stats) => {
             if strict_eval {
@@ -156,8 +224,26 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob) {
 /// failures: the queue clears on its own, a disconnected worker never does, so
 /// the client is told which one happened.
 pub(super) fn submit_job(info: &ServerInfo, job: InferJob) -> Result<(), HttpError> {
+    let kind = job.kind();
+    let mut priority = info.priority.lock().expect("job priority lock");
+    if matches!(kind, JobKind::Warm) && (priority.foreground != 0 || priority.warm.is_some()) {
+        return Err(busy("inference worker is busy; prefix warmup was not queued"));
+    }
+    let cancel = matches!(kind, JobKind::Warm).then(|| Arc::clone(&job.cancel));
     match info.jobs()?.try_send(job) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            match kind {
+                JobKind::Generate => {
+                    priority.foreground += 1;
+                    if let Some(warm) = &priority.warm {
+                        warm.store(true, Ordering::Relaxed);
+                    }
+                }
+                JobKind::Warm => priority.warm = cancel,
+                JobKind::Tokenize => {}
+            }
+            Ok(())
+        }
         Err(mpsc::TrySendError::Full(_)) => Err((
             503,
             "service_unavailable",
@@ -178,7 +264,7 @@ pub(super) fn await_tokens(rx: &mpsc::Receiver<JobEvent>, timeout: Duration) -> 
         Ok(JobEvent::Err { status, code, message }) => Err((status, code, message)),
         // Generation events are not answers to a tokenize job: treat a mismatch
         // as an engine fault instead of hanging on for the real reply.
-        Ok(JobEvent::Chunk(_) | JobEvent::Done(_)) => Err((
+        Ok(JobEvent::Chunk(_) | JobEvent::Done(_) | JobEvent::Warmed(_)) => Err((
             500,
             "internal_error",
             "engine sent a generation event to a tokenize request".to_owned(),
