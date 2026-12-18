@@ -8,7 +8,7 @@
   - Exact-track dense and 8-wide MoE GEMV kernels with fail-closed Pascal SASS NOP-stripping (`ch2nopless`), `ch2_mul16_lo` PRMT pairing, batched dense attention projections (`gemv_batchf`), fused attention gate/sink/relbias (`decode_fuse.cuh`), and vectorized Hadamard (`HADVEC`).
   - Adaptive chunked prefill engine (`chunk=1024` default, threshold 24 tokens in chat/serve) with dynamic arena allocation, active-expert H2D coalescing, cache-scratch overlap, and automatic per-architecture GEMM dispatch (`gpu_caps.cuh`):
     - **Turing / Ampere / Ada / Hopper (`sm_75+` with Tensor Cores)**: INT8 Tensor Core `IMMA` dense and grouped MoE GEMMs (`prefill_tc_i8.cuh`, `mma.sync.aligned.m16n8k32` on `sm_80+` and `4× m8n8k16` on `sm_75`).
-    - **Pascal GP102/104/106 (`sm_61`) & non-TC Turing**: centered INT8 `dp4a` dense and grouped MoE GEMMs (`358.5 tok/s` @ 512, `354.5 tok/s` @ 4K on GTX 1060 6 GB).
+    - **Pascal GP102/104/106 (`sm_61`) & non-TC Turing**: centered INT8 `dp4a` dense and grouped MoE GEMMs.
     - **Tesla P100 (`sm_60`)**: native `half2`/`__hfma2` FP16 EXL3 prefill kernels (`prefill_fp16.cuh`) with software `dp4a` guards (`ink_bytesum_u32()`).
     - **Fallback**: bit-exact FP32.
   - Quantized KV cache (`K8V4` + `INT8`/`FP8`/`K8V6`/`K4V2`) with single-pass GQA3 decode attention (`attn_kvq_gqa3.cuh`) and 16-row paired head-major `K8V4` layout across decode and flash prefill. Auto-defaults keep `F16` up to `8,192` tokens and switch to `K8V4` + `dp4a` above `8,192` tokens.
@@ -18,29 +18,15 @@
 - **OpenAI-compatible HTTP/SSE server** (`inkwell serve`): `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming, `reasoning_effort`, `reasoning_content`), and `/v1/completions`.
 - **Interactive terminal chat & one-shot CLI** (`inkwell`, `inkwell chat`, `inkwell run`) with live UTF-8 streaming, incremental KV prefix reuse, and thinking-channel formatting.
 
-## Measured Performance (GTX 1060 6 GB · Pascal `sm_61`, Inkling-2-Mini EXL3 2.26 bpw)
+## Verified Benchmarks
 
-All Inkwell v0.1.2 numbers measured with default settings (zero KV/DP4A/INT8 flags):
+Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, SATA SSD, Qwen 4 35B-A3B EXL3 `v2-12GB`, `nvfp4_ram`, MTP-4, and exact FP64 norms. All runs met the desktop reserves (3,072 MiB RAM and 1,120 MiB VRAM) with 0 MiB process swap. Cold Q1 is the first measured request after evaluator warmup.
 
-| Context | Prefill (`chunk=1024`) | Decode | Peak VRAM | Notes |
-|---|---:|---:|---:|---|
-| Short (`base4`) | — | **41.5 tok/s** (24.1 ms/tok) | 5,068 MiB | Auto-F16 KV, bit-exact `md5 5cbe8e06` |
-| 512 tok | **358.5 tok/s** | — | 5,206 MiB | Auto-INT8 `dp4a` (`forced32=32/32`) |
-| 4,096 tok | **354.5 tok/s** | — | 5,206 MiB | Auto-F16 KV + auto-INT8 `dp4a` (`top1=1.0`, `mean_kld=0.0034`) |
-| 65,536 tok (64K) | — | **29.8 tok/s** (33.5 ms/tok) | 5,064 MiB | Auto-`K8V4` paired head-major + `dp4a`, `md5 b6a4701c` |
-
-### vs. Inkwell v0.1.1, v0.1.0, and Upstream `llama.cpp` (`e087c6c`, GTX 1060 6 GB)
-
-Comparing **Inkwell v0.1.2** (`EXL3 2.26 bpw`, default settings) against **Inkwell v0.1.1** (`2ef6923`), **Inkwell v0.1.0** (`2adcf77`), and upstream **`llama.cpp`** (`Inkling-2-Mini-UD-IQ2_XXS.gguf`, `2.06 bpw`, tuned `-ngl 99 -ot ".ffn_.*_exps.=CPU" -fa 1 -b 512 -ub 512`; default `-b 2048` and `-ncmoe` OOM on 6 GB VRAM):
-
-| Metric | Inkwell v0.1.2 | Inkwell v0.1.1 | Inkwell v0.1.0 | `llama.cpp` (`2.06 bpw`) | v0.1.2 vs `llama.cpp` |
-|---|---:|---:|---:|---:|---:|
-| Short decode | **41.5 tok/s** | 40.5 tok/s | 36.9 tok/s | 7.5 tok/s | **5.5×** |
-| Decode @ 64K ctx | **29.8 tok/s** | 25.8 tok/s | OOM *(max 16K: 19.1)* | OOM | fits in 5,064 MiB |
-| Prefill 512 (`pp512`) | **358.5 tok/s** | 250.5 tok/s | 116.5 tok/s | 108.1 tok/s | **3.3×** |
-| Prefill 4,096 (`pp4096`) | **354.5 tok/s** | 232.8 tok/s | 119.5 tok/s | 164.3 tok/s | **2.16×** |
-
-*(Validated up to 64K context on 6 GB VRAM with automatic `K8V4` quantization above 8,192 tokens; `sm_60` `HFMA2` and `sm_75+` `IMMA` paths verified via `cuobjdump` SASS inspection and emulation quality gates.)*
+| Benchmark | Workload and checks | Result |
+| --- | --- | --- |
+| `decode-turn-v1` | 501 Python tokens; 25/25 isolated functional tests | **37.72 tok/s warm** (Q2–Q4 mean, 0 B SSD reads); **35.22 tok/s cold Q1** |
+| `prefill-turn-v1` | 1,484 non-cyclic real tokens; 0 cached prefix tokens; 6/6 ID extractions | **252.29 tok/s warm** (Q2–Q4 median, 0 B SSD reads); **122.69 tok/s cold Q1** |
+| `pi-html-v1` | Pi 1.10.0 three-turn HTML bug fix; 79/79 Chromium desktop/mobile checks | **20.47 s end to end**; **1.02 s final visible TTFT** |
 
 ## Quick Install (Linux x86_64 · CUDA 12)
 
