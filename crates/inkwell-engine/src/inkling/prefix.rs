@@ -42,21 +42,31 @@ impl Checkpoint {
 }
 
 impl InklingEngine {
-    pub(crate) fn prefill_logits(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+    pub(crate) fn prefill_logits(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
         let (&last, prefix) = ids.split_last().ok_or_else(|| Error::Invalid("empty prompt".into()))?;
-        self.prefill(prefix)?;
+        for id in prefix {
+            self.check_prefill_cancelled(cancelled)?;
+            self.feed(*id, super::Head::No)?;
+        }
+        self.check_prefill_cancelled(cancelled)?;
         self.step_logits(last)
     }
 
-    pub(crate) fn prefill_continuation(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
+    fn check_prefill_cancelled(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        if !cancelled() { return Ok(()); }
+        self.stream.synchronize()?;
+        Err(Error::Invalid("prefill cancelled".into()))
+    }
+
+    pub(crate) fn prefill_continuation(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() || ids.len() > self.max_ctx.min(self.cfg.ctx_train as usize) {
             return Err(Error::Invalid("prompt exceeds the Inkling context or is empty".into()));
         }
         let Some(mut prefix) = self.prefix.take() else {
             self.reset();
-            return self.prefill_logits(ids).map(|logits| (logits, ids.len()));
+            return self.prefill_logits(ids, cancelled).map(|logits| (logits, ids.len()));
         };
-        let result = self.prefill_from_checkpoint(ids, &mut prefix);
+        let result = self.prefill_from_checkpoint(ids, &mut prefix, cancelled);
         if result.is_err() {
             prefix.invalidate();
         }
@@ -64,7 +74,9 @@ impl InklingEngine {
         result
     }
 
-    fn prefill_from_checkpoint(&mut self, ids: &[u32], prefix: &mut Checkpoint) -> Result<(Vec<f32>, usize)> {
+    fn prefill_from_checkpoint(
+        &mut self, ids: &[u32], prefix: &mut Checkpoint, cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<f32>, usize)> {
         let boundary = if continuation(&prefix.prompt, ids) {
             // Forward only appends KV at absolute positions. The convolution
             // histories are the only prefix state overwritten by later tokens.
@@ -76,7 +88,7 @@ impl InklingEngine {
             self.reset();
             0
         };
-        let logits = self.prefill_logits(&ids[boundary..])?;
+        let logits = self.prefill_logits(&ids[boundary..], cancelled)?;
         prefix.copy_state(self, false)?;
         prefix.prompt.clear();
         prefix.prompt.extend_from_slice(ids);

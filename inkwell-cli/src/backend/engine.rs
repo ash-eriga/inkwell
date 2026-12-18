@@ -216,11 +216,9 @@ impl Backend for EngineBackend {
             self.engine.reset();
         }
         let prefill_start = Instant::now();
-        let (logits, prefilled_tokens) = if reuse {
-            self.engine.prefill_continuation(prompt)
-        } else {
-            self.engine.prefill(prompt).map(|logits| (logits, prompt.len()))
-        }.map_err(|ref e| engine_error(e))?;
+        let (logits, prefilled_tokens) = self.engine.prefill_interruptible(
+            prompt, reuse, &|| cancel.load(Ordering::Relaxed),
+        ).map_err(|ref e| engine_error(e))?;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         if max_completion == 0 {
             return Ok(GenStats {

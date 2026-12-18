@@ -2,6 +2,9 @@ use std::{fs, io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+const DESKTOP_VRAM_RESERVE_MIB: usize = 1024;
+const LEGACY_DESKTOP_VRAM_RESERVE_MIB: usize = 1120;
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum MachineProfile {
@@ -39,7 +42,7 @@ impl MachineProfile {
             }
         } else {
             ResourcePolicy {
-                vram_reserve_mib: 1120,
+                vram_reserve_mib: DESKTOP_VRAM_RESERVE_MIB,
                 vram_cap_mib: None,
                 host_ram_preload: false,
                 host_ram_mb: HostRamBudget::Auto,
@@ -130,9 +133,18 @@ impl UserConfig {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let cfg: Self = serde_json::from_slice(&bytes)?;
+        Self::from_json(&bytes)
+    }
+
+    fn from_json(bytes: &[u8]) -> io::Result<Self> {
+        let mut cfg: Self = serde_json::from_slice(bytes)?;
         if cfg.version != 1 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported Inkwell config version"));
+        }
+        if cfg.machine_profile == MachineProfile::MainDesktop
+            && cfg.resources.vram_reserve_mib == LEGACY_DESKTOP_VRAM_RESERVE_MIB
+        {
+            cfg.resources.vram_reserve_mib = DESKTOP_VRAM_RESERVE_MIB;
         }
         Ok(cfg)
     }
@@ -201,7 +213,21 @@ fn profiles_round_trip_with_expected_reserves() {
     let copy: UserConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
     assert_eq!(copy.machine_profile, MachineProfile::Dedicated);
     assert_eq!(copy.resources.vram_reserve_mib, 384);
+    assert_eq!(MachineProfile::MainDesktop.resources().vram_reserve_mib, 1024);
     assert_eq!(MachineProfile::MainDesktop.resources().host_ram_reserve_mib, 3072);
+}
+
+#[test]
+fn loading_a_saved_desktop_profile_updates_the_old_preset_only() {
+    let mut cfg = UserConfig::default();
+    cfg.resources.vram_reserve_mib = 1120;
+    let round_trip = |cfg: &UserConfig| UserConfig::from_json(&serde_json::to_vec(cfg).unwrap()).unwrap();
+    assert_eq!(round_trip(&cfg).resources.vram_reserve_mib, 1024);
+    cfg.resources.vram_reserve_mib = 1152;
+    assert_eq!(round_trip(&cfg).resources.vram_reserve_mib, 1152);
+    cfg.resources.vram_reserve_mib = 1120;
+    cfg.machine_profile = MachineProfile::Custom;
+    assert_eq!(round_trip(&cfg).resources.vram_reserve_mib, 1120);
 }
 
 #[test]
@@ -223,7 +249,7 @@ fn explicit_environment_wins() {
     if std::env::var_os(CHILD).is_some() {
         UserConfig::default().apply_env_defaults();
         assert_eq!(std::env::var("INKWELL_Q4_VRAM_RESERVE_MB").unwrap(), "999");
-        assert_eq!(std::env::var("INKWELL_POOL_RESERVE_MB").unwrap(), "1408");
+        assert_eq!(std::env::var("INKWELL_POOL_RESERVE_MB").unwrap(), "1432");
         assert_eq!(std::env::var("INKWELL_Q4_KV_MODE").unwrap(), "fp16_vram");
         assert_eq!(std::env::var("INKWELL_Q4_NO_DP").unwrap(), "1");
         assert_eq!(std::env::var("INKWELL_Q4_GRAPHS").unwrap(), "1");
@@ -233,7 +259,7 @@ fn explicit_environment_wins() {
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "config::explicit_environment_wins"])
         .env(CHILD, "1").env("INKWELL_Q4_VRAM_RESERVE_MB", "999")
-        .env("INKWELL_POOL_RESERVE_MB", "1408")
+        .env("INKWELL_POOL_RESERVE_MB", "1432")
         .env("INKWELL_Q4_KV_MODE", "fp16_vram").env_remove("INKWELL_Q4_NO_DP")
         .env_remove("INKWELL_Q4_GRAPHS").env_remove("INKWELL_EXL3_PF_DP4A").status().unwrap();
     assert!(status.success());

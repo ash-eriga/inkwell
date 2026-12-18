@@ -1,9 +1,10 @@
 use inkwell_core::{Result, runtime_config::RuntimeConfig};
 use inkwell_cuda::{arena::DeviceSlice, sys};
 
-use super::{Engine, MAX_ROWS, MTP_KV_POS, moe, prefill, state::QsaMark};
+use super::{Engine, MAX_ROWS, MTP_CELL, MTP_KV_POS, moe, prefill, state::QsaMark};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MTP_RING_BYTES: usize = MTP_KV_POS * MTP_CELL;
 
 #[derive(Default)]
 pub(super) struct Checkpoint {
@@ -27,8 +28,13 @@ fn reusable_boundary(previous: &[u32], incoming: &[u32], boundary: usize) -> usi
     }
 }
 
-fn fits(bytes: usize, allocated: usize, available: usize, reserve: usize) -> bool {
-    bytes <= MAX_BYTES && available >= reserve.saturating_add(bytes.saturating_sub(allocated))
+fn fits(bytes: usize, allocated: usize, available: usize, reserve: usize, ring_bytes: usize) -> bool {
+    bytes <= MAX_BYTES + ring_bytes
+        && available >= reserve.saturating_add(bytes.saturating_sub(allocated))
+}
+
+fn copy_draft_ring(ctx: usize, reclaim_mtp: bool) -> bool {
+    ctx > MTP_KV_POS && !reclaim_mtp
 }
 
 impl Checkpoint {
@@ -51,6 +57,9 @@ impl Checkpoint {
         }
         if !e.reclaim_mtp {
             planes.push(e.scratch.row("m_res_in", 0));
+        }
+        if copy_draft_ring(e.plan.ctx_cap, e.reclaim_mtp) {
+            planes.push(e.plan.mtp_kv);
         }
         planes
     }
@@ -105,6 +114,9 @@ impl Checkpoint {
             e.ring.reset();
             self.capture_plane(e, e.scratch.row("m_res_in", 0))?;
         }
+        if copy_draft_ring(e.plan.ctx_cap, e.reclaim_mtp) {
+            self.capture_plane(e, e.plan.mtp_kv)?;
+        }
         self.boundary = pos;
         Ok(())
     }
@@ -136,8 +148,6 @@ impl Checkpoint {
         if let (Some(ple), Some(live)) = (&mut e.plan.ple, self.ple_live) {
             ple.live = live;
         }
-        // Context <= ring capacity, so neither decode nor verify can wrap
-        // and overwrite a prefix cell. Only the coordinates need rewinding.
         (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = self.mtp;
         e.sess.tokens.truncate(self.boundary);
         e.sess.prefilled_until = self.boundary;
@@ -146,19 +156,23 @@ impl Checkpoint {
 }
 
 impl Engine {
-    pub(crate) fn prefill_continuation(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, usize)> {
+    pub(crate) fn prefill_continuation(&mut self, tokens: &[u32], cancelled: &dyn Fn() -> bool) -> Result<(Vec<f32>, usize)> {
         if tokens.is_empty() {
             return Err(inkwell_core::Error::Invalid("empty prompt".into()));
         }
         super::check_context(self.plan.ctx_cap, 0, tokens.len())?;
         let rows = self.prefill_rows;
         let capture_at = tokens.len() / rows * rows;
-        if rows <= MAX_ROWS || self.plan.ctx_cap > MTP_KV_POS || capture_at == 0 {
+        if rows <= MAX_ROWS || capture_at == 0 {
             self.reset_sequence();
-            return self.prefill(tokens).map(|logits| (logits, tokens.len()));
+            return self.prefill_interruptible(tokens, cancelled).map(|logits| (logits, tokens.len()));
         }
         self.sources.sample_memory(crate::smart_mem::Sample::Immediate);
-        let device_bytes = self.plan.rec.iter().flatten().map(|s| s.state.len() + s.conv.len()).sum::<usize>()
+        // A context that can wrap the drafter ring needs its cells backed up,
+        // not just its coordinates. Trunk KV stays append-only at every context.
+        let ring_bytes = if copy_draft_ring(self.plan.ctx_cap, self.reclaim_mtp) { MTP_RING_BYTES } else { 0 };
+        let device_bytes = ring_bytes
+            + self.plan.rec.iter().flatten().map(|s| s.state.len() + s.conv.len()).sum::<usize>()
             + self.plan.attn.iter().flatten().map(|at| at.acc_dev.len()).sum::<usize>()
             + self.plan.ple.as_ref().map_or(0, |ple| ple.hist[0].len())
             + if self.reclaim_mtp { 0 } else { self.scratch.row("m_res_in", 0).len() };
@@ -167,9 +181,13 @@ impl Engine {
             + attention_layers * size_of::<(QsaMark, bool)>()
             + size_of::<Checkpoint>();
         let reserve = RuntimeConfig::global()?.resources().host_ram_reserve_mib.saturating_mul(1024 * 1024);
-        if !fits(required, self.prefix.as_ref().map_or(0, |_| required), moe::mem_available(), reserve) {
+        let allocated = self.prefix.as_ref().map_or(0, |slot|
+            slot.bytes.capacity() + slot.prompt.capacity() * size_of::<u32>()
+                + slot.qsa.capacity() * size_of::<(QsaMark, bool)>() + size_of::<Checkpoint>()
+        );
+        if !fits(required, allocated, moe::mem_available(), reserve, ring_bytes) {
             self.reset_sequence();
-            return prefill::run(self, tokens).map(|logits| (logits, tokens.len()));
+            return prefill::run_interruptible(self, tokens, cancelled).map(|logits| (logits, tokens.len()));
         }
         let mut slot = self.prefix.take().unwrap_or_default();
         let boundary = reusable_boundary(&slot.prompt, tokens, slot.boundary);
@@ -190,7 +208,7 @@ impl Engine {
             slot.boundary = 0;
             None
         };
-        let logits = prefill::run_with_checkpoint(self, &tokens[boundary..], capture)?;
+        let logits = prefill::run_with_checkpoint(self, &tokens[boundary..], capture, cancelled)?;
         if slot.boundary != 0 {
             slot.prompt.clear();
             slot.prompt.extend_from_slice(tokens);
@@ -221,9 +239,26 @@ fn exact_extension_reuses_only_the_checkpoint_boundary() {
 #[test]
 fn snapshot_requires_both_a_bounded_slot_and_spare_ram() {
     let reserve = 3072 * 1024 * 1024;
-    assert!(fits(MAX_BYTES, 0, reserve + MAX_BYTES, reserve));
-    assert!(!fits(MAX_BYTES, 0, reserve + MAX_BYTES - 1, reserve));
-    assert!(!fits(MAX_BYTES + 1, 0, usize::MAX, reserve));
-    assert!(fits(MAX_BYTES, MAX_BYTES, reserve, reserve));
-    assert!(!fits(MAX_BYTES, MAX_BYTES, reserve - 1, reserve));
+    for ring in [0, MTP_RING_BYTES] {
+        let limit = MAX_BYTES + ring;
+        assert!(fits(limit, 0, reserve + limit, reserve, ring));
+        assert!(!fits(limit, 0, reserve + limit - 1, reserve, ring));
+        assert!(!fits(limit + 1, 0, usize::MAX, reserve, ring));
+        assert!(fits(limit, limit, reserve, reserve, ring));
+        assert!(!fits(limit, limit, reserve - 1, reserve, ring));
+    }
+}
+
+#[test]
+fn long_context_checkpoints_match_extensions_and_save_the_wrapping_ring() {
+    assert!(!copy_draft_ring(8192, false));
+    for ctx in [32768, 64000] {
+        assert!(copy_draft_ring(ctx, false));
+        assert!(!copy_draft_ring(ctx, true));
+        for (first, second) in [(5_101, 7_003), (24_013, 25_007)] {
+            let tokens: Vec<_> = (0..second).collect();
+            let boundary = tokens[..first].len() / 256 * 256;
+            assert_eq!(reusable_boundary(&tokens[..first], &tokens, boundary), boundary);
+        }
+    }
 }

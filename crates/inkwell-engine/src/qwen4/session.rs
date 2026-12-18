@@ -73,8 +73,12 @@ impl Engine {
     /// # Errors
     /// Any kernel failure.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.prefill_interruptible(tokens, &|| false)
+    }
+
+    pub(crate) fn prefill_interruptible(&mut self, tokens: &[u32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
         self.sources.sample_memory(crate::smart_mem::Sample::Immediate);
-        prefill::run(self, tokens)
+        prefill::run_interruptible(self, tokens, cancelled)
     }
 
     /// Greedy MTP generation of `n_gen` tokens.

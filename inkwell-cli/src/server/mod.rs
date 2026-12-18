@@ -17,7 +17,7 @@ use std::io::ErrorKind;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use crate::backend::{Backend, EngineError};
 use crate::chat_template::parse_effort;
@@ -29,7 +29,7 @@ use http::write_error;
 use routes::{ROUTES, handle_conn};
 use streaming::unix_secs;
 
-/// Set by the SIGINT handler; every loop checks it.
+/// Set by the SIGINT and SIGTERM handler.
 static STOP_SERVER: AtomicBool = AtomicBool::new(false);
 /// Completion id sequence.
 static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -70,7 +70,7 @@ pub struct ServeOpts {
     pub strict_eval: bool,
 }
 
-/// Serve until SIGINT, loading nothing: the caller passes a ready backend.
+/// Serve until SIGINT or SIGTERM, with an already loaded backend.
 ///
 /// # Errors
 ///
@@ -99,6 +99,8 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
     if bound.ip().is_loopback() {
         backend.enable_local_prefix_reuse();
     }
+    #[cfg(unix)]
+    let _signals = SignalHandlers::install()?;
     eprintln!(
         "\ninkwell server listening on http://{bound}\n  model:     {}\n  max_ctx:   {}\n  served as: {}\n  endpoints: {}\n",
         opts.model,
@@ -121,36 +123,59 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
         active_conns: AtomicU64::new(0),
     };
     let stop = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    let previous = install_sigint_handler();
     serve_with(listener, backend, info, &stop);
-    #[cfg(unix)]
-    restore_sigint_handler(previous);
     eprintln!("\ninkwell server stopped.");
     Ok(())
 }
 
 #[cfg(unix)]
-extern "C" fn handle_sigint(_sig: libc::c_int) {
-    STOP_SERVER.store(true, Ordering::SeqCst);
-}
-
-#[cfg(unix)]
-fn install_sigint_handler() -> libc::sighandler_t {
-    STOP_SERVER.store(false, Ordering::SeqCst);
-    // SAFETY: the handler only stores into an atomic, which is async-signal-safe.
-    unsafe { libc::signal(libc::SIGINT, handle_sigint as *const () as libc::sighandler_t) }
-}
-
-#[cfg(unix)]
-fn restore_sigint_handler(previous: libc::sighandler_t) {
-    // SAFETY: restoring the handler this process had before `install_sigint_handler`.
-    unsafe {
-        let _ = libc::signal(libc::SIGINT, previous);
+extern "C" fn handle_shutdown_signal(sig: libc::c_int) {
+    if STOP_SERVER.swap(true, Ordering::Relaxed) {
+        // SAFETY: _exit is async-signal-safe and does not run destructors.
+        unsafe { libc::_exit(128 + sig) };
     }
 }
 
-/// `true` when the server should stop: caller-requested or SIGINT.
+#[cfg(unix)]
+struct SignalHandlers(Vec<(libc::c_int, libc::sigaction)>);
+
+#[cfg(unix)]
+impl SignalHandlers {
+    fn install() -> Result<Self, EngineError> {
+        STOP_SERVER.store(false, Ordering::Relaxed);
+        let mut handlers = Self(Vec::with_capacity(2));
+        for sig in [libc::SIGINT, libc::SIGTERM] {
+            // SAFETY: zero initializes the action; sigemptyset initializes its mask.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = handle_shutdown_signal as *const () as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            let mut previous = std::mem::MaybeUninit::uninit();
+            // SAFETY: both action and previous are valid for sigaction, which
+            // initializes previous on success. The handler uses only signal-safe operations.
+            unsafe {
+                libc::sigemptyset(&mut action.sa_mask);
+                if libc::sigaction(sig, &raw const action, previous.as_mut_ptr()) != 0 {
+                    return Err(EngineError::Internal("server signal handler setup failed"));
+                }
+                handlers.0.push((sig, previous.assume_init()));
+            }
+        }
+        Ok(handlers)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SignalHandlers {
+    fn drop(&mut self) {
+        for (sig, previous) in self.0.drain(..).rev() {
+            // SAFETY: restore the previously installed action for this signal.
+            unsafe { libc::sigaction(sig, &raw const previous, std::ptr::null_mut()) };
+        }
+        STOP_SERVER.store(false, Ordering::Relaxed);
+    }
+}
+
+/// `true` when the server should stop: caller-requested or an OS signal.
 fn stop_requested(stop: &AtomicBool) -> bool {
     stop.load(Ordering::Relaxed) || STOP_SERVER.load(Ordering::Relaxed)
 }
@@ -179,6 +204,8 @@ fn serve_with(
 
     let accept_info = Arc::clone(&info);
     let accept_stop = Arc::clone(stop);
+    let active_job = Arc::new(Mutex::new(None::<Arc<AtomicBool>>));
+    let accept_job = Arc::clone(&active_job);
     let accept = std::thread::spawn(move || {
         while !stop_requested(&accept_stop) {
             match listener.accept() {
@@ -207,14 +234,28 @@ fn serve_with(
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
+        }
+        drop(listener);
+        accept_stop.store(true, Ordering::Relaxed);
+        if let Some(cancel) = accept_job.lock().expect("active job lock").as_ref() {
+            cancel.store(true, Ordering::Relaxed);
         }
     });
 
     while !stop_requested(stop) {
         match job_rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(job) => dispatch_job(backend.as_mut(), job),
+            Ok(job) => {
+                {
+                    let mut active = active_job.lock().expect("active job lock");
+                    if stop_requested(stop) { break; }
+                    *active = Some(Arc::clone(&job.cancel));
+                }
+                dispatch_job(backend.as_mut(), job);
+                *active_job.lock().expect("active job lock") = None;
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }

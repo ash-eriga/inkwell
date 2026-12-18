@@ -1,4 +1,4 @@
-use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
+use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
 
 impl Engine {
     /// Open the Qwen4 checkpoint named by `INKWELL_MODEL` (a directory).
@@ -48,7 +48,17 @@ impl Engine {
         let nvfp4 = resources.kv_mode == inkwell_core::runtime_config::KvMode::Nvfp4Ram;
         // CUDA free memory falls after opening the context as modules and
         // host mappings are used. Do not spend that headroom on the bank.
-        let driver_headroom = if nvfp4 && prefill_rows > MAX_ROWS { mib(384) } else { 0 };
+        let driver_headroom = if nvfp4 && prefill_rows > MAX_ROWS {
+            if resources.vram_cap_mib.is_none()
+                && resources.vram_reserve_mib.unwrap_or(VRAM_RESERVE_MB) == VRAM_RESERVE_MB
+            {
+                mib(64)
+            } else {
+                mib(384)
+            }
+        } else {
+            0
+        };
         let prefill_bytes = prefill::scratch_budget(prefill_rows);
         let fixed_scratch = SCRATCH_CAP + prefill_bytes + driver_headroom;
         let perm_cap = perm_budget(free, total, ceiling, fixed_scratch);

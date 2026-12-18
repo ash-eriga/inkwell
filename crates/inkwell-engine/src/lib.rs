@@ -187,12 +187,24 @@ impl Engine {
     /// # Errors
     /// [`Error::Invalid`] for an empty prompt; any forward failure below.
     pub fn prefill(&mut self, ids: &[u32]) -> Result<Vec<f32>> {
+        self.prefill_interruptible(ids, false, &|| false).map(|(logits, _)| logits)
+    }
+
+    /// Prefill a prompt, polling `cancelled` between units of GPU work.
+    ///
+    /// # Errors
+    /// An empty prompt, cancellation, or a forward failure.
+    pub fn prefill_interruptible(
+        &mut self, ids: &[u32], reuse: bool, cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() {
             return Err(Error::Invalid("empty prompt".to_owned()));
         }
-        match self {
-            Self::Inkling(e) => e.prefill_logits(ids),
-            Self::Qwen4(q) => q.engine.prefill(ids),
+        match (self, reuse) {
+            (Self::Inkling(e), true) => e.prefill_continuation(ids, cancelled),
+            (Self::Qwen4(q), true) => q.engine.prefill_continuation(ids, cancelled),
+            (Self::Inkling(e), false) => e.prefill_logits(ids, cancelled).map(|logits| (logits, ids.len())),
+            (Self::Qwen4(q), false) => q.engine.prefill_interruptible(ids, cancelled).map(|logits| (logits, ids.len())),
         }
     }
 
@@ -203,10 +215,7 @@ impl Engine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn prefill_continuation(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
-        match self {
-            Self::Qwen4(q) => q.engine.prefill_continuation(ids),
-            Self::Inkling(e) => e.prefill_continuation(ids),
-        }
+        self.prefill_interruptible(ids, true, &|| false)
     }
 
     /// Feed one token at the session's next position; returns the logits of

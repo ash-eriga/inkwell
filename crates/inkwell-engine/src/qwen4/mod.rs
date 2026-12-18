@@ -37,7 +37,7 @@ pub use weights::Weights;
 use weights::nlen;
 
 /// Headroom left after the engine's peak planned allocations.
-const VRAM_RESERVE_MB: usize = 1120;
+const VRAM_RESERVE_MB: usize = 1024;
 
 
 fn vram_ceiling(total: usize, cap_mb: Option<usize>, reserve_mb: Option<usize>) -> usize {
@@ -58,8 +58,8 @@ fn perm_budget(free: usize, total: usize, ceiling: usize, fixed_scratch: usize) 
 fn perm_budget_counts_existing_usage_and_fixed_scratch_once() {
     let total = mib(6057);
     let ceiling = vram_ceiling(total, None, None);
-    assert_eq!(ceiling, mib(4937));
-    for (used, expected) in [(0, 4547), (800, 3747), (1200, 3347)] {
+    assert_eq!(ceiling, mib(5033));
+    for (used, expected) in [(0, 4643), (800, 3843), (1200, 3443)] {
         let budget = perm_budget(total - mib(used), total, ceiling, mib(390));
         assert_eq!(budget, mib(expected));
         assert_eq!(mib(used + 390) + budget, ceiling);

@@ -20,6 +20,96 @@ use super::streaming::{finish_chat, stream_chat};
 use std::net::{Shutdown, SocketAddr};
 use std::thread::JoinHandle;
 
+#[cfg(unix)]
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test subprocess selects its scenario by environment")]
+fn signals_stop_idle_and_active_server() {
+    const CHILD: &str = "INKWELL_TEST_SERVER_SIGNAL_CHILD";
+    if let Ok(mode) = std::env::var(CHILD) {
+        let mut backend = crate::backend::MockBackend::new();
+        backend.before_reply = Some(if mode == "force" {
+            |_| {
+                eprintln!("generating");
+                std::thread::sleep(Duration::from_secs(10));
+            }
+        } else {
+            |cancel| {
+                eprintln!("generating");
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+        let opts = super::ServeOpts {
+            model: "mock".to_owned(), host: "127.0.0.1".to_owned(), port: 0,
+            ctx: 4096, default_effort: "none".to_owned(), strict_eval: false,
+        };
+        super::run_server(&opts, Box::new(backend)).unwrap();
+        return;
+    }
+    for (mode, signal) in [
+        ("active", libc::SIGINT), ("active", libc::SIGTERM),
+        ("idle", libc::SIGINT), ("idle", libc::SIGTERM),
+        ("force", libc::SIGINT),
+    ] {
+        use std::process::{Command, Stdio};
+        use std::time::Instant;
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::tests::signals_stop_idle_and_active_server", "--nocapture"])
+            .env(CHILD, mode).stderr(Stdio::piped()).stdout(Stdio::null())
+            .spawn().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stderr = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() { break; }
+            }
+        });
+        let read_until = |prefix: &str| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let line = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).ok()?;
+                if let Some(suffix) = line.strip_prefix(prefix) { return Some(suffix.to_owned()); }
+            }
+        };
+        let result = (|| {
+            let address: SocketAddr = read_until("inkwell server listening on http://")?.parse().ok()?;
+            let _client = if mode == "idle" { None } else {
+                let mut stream = TcpStream::connect(address).unwrap();
+                let body = r#"{"prompt":"hello","max_tokens":8}"#;
+                write!(stream, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+                read_until("generating")?;
+                Some(stream)
+            };
+            let start = Instant::now();
+            let send_signal = || {
+                // SAFETY: child is the live subprocess started above.
+                assert_eq!(unsafe { libc::kill(i32::try_from(child.id()).unwrap(), signal) }, 0);
+            };
+            send_signal();
+            if mode == "force" {
+                while TcpStream::connect(address).is_ok() {
+                    if start.elapsed() >= Duration::from_secs(1) { return None; }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                send_signal();
+            }
+            while start.elapsed() < Duration::from_secs(2) {
+                if let Some(status) = child.try_wait().unwrap() {
+                    return Some((status.code(), TcpStream::connect(address).is_err()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            None
+        })();
+        if result.is_none() { let _ = child.kill(); }
+        child.wait().unwrap();
+        reader.join().unwrap();
+        let code = if mode == "force" { 128 + signal } else { 0 };
+        assert_eq!(result, Some((Some(code), true)), "{mode}, signal {signal}");
+    }
+}
+
 #[test]
 fn admission_caps_connections_at_256_and_reuses_released_slot() {
     let active = AtomicU64::new(0);

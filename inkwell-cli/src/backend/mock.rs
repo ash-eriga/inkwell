@@ -14,6 +14,8 @@ pub struct MockBackend {
     pub(super) reply: Vec<GenChunk>,
     pub(super) ctx: usize,
     kind: ModelKind,
+    #[cfg(all(unix, test, feature = "server"))]
+    pub(crate) before_reply: Option<fn(&AtomicBool)>,
 }
 
 impl Default for MockBackend {
@@ -31,6 +33,8 @@ impl MockBackend {
             reply: Vec::new(),
             ctx: 4096,
             kind: ModelKind::Inkling2Mini,
+            #[cfg(all(unix, test, feature = "server"))]
+            before_reply: None,
         }
     }
 
@@ -111,6 +115,10 @@ impl Backend for MockBackend {
             });
         }
         let prefill_start = Instant::now();
+        #[cfg(all(unix, test, feature = "server"))]
+        if let Some(before_reply) = self.before_reply {
+            before_reply(cancel);
+        }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let pieces = if self.reply.is_empty() {
             vec![

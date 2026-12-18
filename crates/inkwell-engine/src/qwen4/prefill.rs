@@ -44,13 +44,21 @@ pub fn pf_rows() -> usize {
 /// # Errors
 /// Any kernel, loader, or arena failure surfaces as [`Error`].
 pub fn run(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
+    run_interruptible(e, tokens, &|| false)
+}
+
+pub(super) fn run_interruptible(
+    e: &mut Engine, tokens: &[u32], cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<f32>> {
     e.prefix = None;
-    run_with_checkpoint(e, tokens, None)
+    run_with_checkpoint(e, tokens, None, cancelled)
 }
 
 pub(super) fn run_with_checkpoint(
     e: &mut Engine, tokens: &[u32], capture: Option<(&mut Checkpoint, usize)>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<f32>> {
+    check_cancelled(e, cancelled)?;
     let pf_rows = e.prefill_rows;
     let pos0 = e.sess.tokens.len();
     super::check_context(e.plan.ctx_cap, pos0, tokens.len())?;
@@ -65,9 +73,18 @@ pub(super) fn run_with_checkpoint(
         set_emb_res_in(e, tokens[0])?;
     }
     if pf_rows <= MAX_ROWS {
-        return run_legacy(e, tokens, pf_rows, pos0);
+        return run_legacy(e, tokens, pf_rows, pos0, cancelled);
     }
-    run_tiled(e, tokens, pf_rows, pos0, capture)
+    run_tiled(e, tokens, pf_rows, pos0, capture, cancelled)
+}
+
+fn check_cancelled(e: &Engine, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    if !cancelled() { return Ok(()); }
+    if let Some(d) = &e.dp {
+        d.invalidate(&e.gpu.streams.compute)?;
+    }
+    e.fence_shared_bank()?;
+    Err(inkwell_core::Error::Invalid("prefill cancelled".into()))
 }
 
 /// The Engram window needs at most the two IDs before the chunk.
@@ -111,9 +128,11 @@ fn run_legacy(
     tokens: &[u32],
     rows: usize,
     pos0: usize,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<f32>> {
     let mut i = 0usize;
     while i < tokens.len() {
+        check_cancelled(e, cancelled)?;
         let b = (tokens.len() - i).min(rows);
         let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
         e.pass_no_head(&tokens[i..i + b], pos0 + i, &history[start..])?;
@@ -134,6 +153,7 @@ fn run_tiled(
     rows: usize,
     pos0: usize,
     mut capture: Option<(&mut Checkpoint, usize)>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<f32>> {
     // The trunk slots are device-pager-managed between prefills (its tags
     // and the host pager's slot map have drifted apart): reset the host
@@ -182,7 +202,7 @@ fn run_tiled(
         let end = (i + residuals.len() * rows).min(tokens.len());
         let block_capture = capture.as_mut().filter(|(_, at)| (pos0 + i + 1..=pos0 + end).contains(at))
             .map(|(slot, at)| (&mut **slot, *at));
-        run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture)?;
+        run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
         i = end;
     }
     // the head runs on the decode scratch: bring the final row's residual
@@ -204,11 +224,13 @@ fn run_tiled_block(
     tokens: &[u32],
     block: std::ops::Range<usize>,
     mut capture: Option<(&mut Checkpoint, usize)>,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
     let rows = e.prefill_rows;
     let pos0 = e.sess.tokens.len();
     let chunks = (block.start..block.end).step_by(rows).enumerate();
     for (tile, i) in chunks.clone() {
+        check_cancelled(e, cancelled)?;
         let end = (i + rows).min(block.end);
         e.place_embeddings_into(&tokens[i..end], &residuals[tile])?;
         super::profile::prefill_event("embeddings", &e.gpu.streams.compute)?;
@@ -221,6 +243,7 @@ fn run_tiled_block(
     let layers = if device_pager { 1 } else { e.w.config.n_layer };
     for layer in 0..layers {
         for (tile, i) in chunks.clone() {
+            check_cancelled(e, cancelled)?;
             scratch.set_res(residuals[tile]);
             let chunk = &tokens[i..(i + rows).min(block.end)];
             let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
@@ -258,6 +281,7 @@ fn run_tiled_block(
         }
     }
     for (tile, i) in chunks {
+        check_cancelled(e, cancelled)?;
         scratch.set_res(residuals[tile]);
         let end = (i + rows).min(block.end);
         warm_drafter(e, Some(scratch), &tokens[i..end], pos0 + i, pos0 + tokens.len())?;
