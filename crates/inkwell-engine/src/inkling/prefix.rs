@@ -55,7 +55,7 @@ impl InklingEngine {
     fn check_prefill_cancelled(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
         if !cancelled() { return Ok(()); }
         self.stream.synchronize()?;
-        Err(Error::Invalid("prefill cancelled".into()))
+        Err(Error::Cancelled)
     }
 
     pub(crate) fn prefill_continuation(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<(Vec<f32>, usize)> {

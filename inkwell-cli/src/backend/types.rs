@@ -267,6 +267,8 @@ pub enum EngineError {
     },
     /// The decode loop failed after prefill.
     Decode(String),
+    /// Prefill stopped before generation began.
+    Cancelled,
     /// A static internal fault (shutdown, aborted worker).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     Internal(&'static str),
@@ -281,6 +283,7 @@ impl EngineError {
     pub const fn http_status(&self) -> u16 {
         match self {
             Self::EmptyPrompt | Self::PromptTooLong { .. } => 400,
+            Self::Cancelled => 503,
             Self::Decode(_) | Self::Internal(_) | Self::Unsupported(_) => 500,
         }
     }
@@ -292,6 +295,7 @@ impl EngineError {
         match self {
             Self::EmptyPrompt => "invalid_request",
             Self::PromptTooLong { .. } => "context_length_exceeded",
+            Self::Cancelled => "service_unavailable",
             Self::Decode(_) | Self::Internal(_) => "internal_error",
             Self::Unsupported(_) => "unsupported",
         }
@@ -307,6 +311,7 @@ impl fmt::Display for EngineError {
                 "prompt has {len} tokens but the context window holds {max_ctx}"
             ),
             Self::Decode(message) => write!(f, "decode failed: {message}"),
+            Self::Cancelled => f.write_str("prefill cancelled"),
             Self::Internal(message) => f.write_str(message),
             Self::Unsupported(message) => f.write_str(message),
         }

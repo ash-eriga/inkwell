@@ -208,18 +208,17 @@ printf 'Pi started for %s\n' "$2"
             .env("PI_CODING_AGENT_DIR", &agent_dir);
         command
     };
-    if std::env::var_os("INKWELL_TEST_HARNESS_TUI").is_some() {
+    if let Ok(mode) = std::env::var("INKWELL_TEST_HARNESS_TUI") {
         assert!(
             crate::theme::interactive(),
             "the TUI smoke test requires a PTY"
         );
-        let expected = std::env::var_os("INKWELL_TEST_HARNESS_TUI").unwrap() != "terminal";
         let server_starts = std::cell::Cell::new(0);
         assert_eq!(super::offer_run_in_with(&[installed], CTX, || {
             server_starts.set(server_starts.get() + 1);
             Ok(child_command())
-        }).unwrap(), expected);
-        assert_eq!(server_starts.get(), usize::from(expected));
+        }).unwrap(), mode != "terminal");
+        assert_eq!(server_starts.get(), usize::from(!matches!(mode.as_str(), "terminal" | "cancel-run")));
         return;
     }
     installed

@@ -104,12 +104,13 @@ prompt starts with the checkpoint's exact token prefix and adds at least one
 token. The suffix after the checkpoint can differ from the previous prompt.
 This uses one host checkpoint, subject to the host RAM reserve: up to 64 MiB
 for checkpoint state, plus a 16 MiB drafter ring when a long context can wrap
-the ring and MTP is enabled. Non-loopback listeners do not reuse checkpoints.
+the ring and its memory has not been reclaimed. Non-loopback listeners do not reuse checkpoints.
 Do not expose a loopback listener through a multi-tenant proxy.
 
 Local Qwen4 clients can send chat messages and tools to `POST /v1/prefix/warm`
-to prefill a prefix without generating a response. Chat usage reports reused
-tokens in `prompt_tokens_details.cached_tokens`.
+to prefill a prefix without generating a response. Warmup yields to chat,
+completion, and tokenization requests, and does not emit strict-eval generation
+provenance. Chat usage reports reused tokens in `prompt_tokens_details.cached_tokens`.
 
 Test with `curl`:
 

@@ -99,18 +99,16 @@ pub(super) struct InferJob {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum JobKind {
-    Generate,
+enum JobKind {
+    Foreground,
     Warm,
-    Tokenize,
 }
 
 impl InferJob {
-    pub(super) fn kind(&self) -> JobKind {
+    fn kind(&self) -> JobKind {
         match self.prompt {
-            PromptInput::Prepared { .. } => JobKind::Generate,
+            PromptInput::Prepared { .. } | PromptInput::Tokenize { .. } => JobKind::Foreground,
             PromptInput::Warm(_) => JobKind::Warm,
-            PromptInput::Tokenize { .. } => JobKind::Tokenize,
         }
     }
 }
@@ -118,9 +116,8 @@ impl InferJob {
 fn finish_job(info: &ServerInfo, kind: JobKind) {
     let mut priority = info.priority.lock().expect("job priority lock");
     match kind {
-        JobKind::Generate => priority.foreground -= 1,
+        JobKind::Foreground => priority.foreground -= 1,
         JobKind::Warm => priority.warm = None,
-        JobKind::Tokenize => {}
     }
 }
 
@@ -156,7 +153,7 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
             match encode_parts(&|text, special| backend.encode(text, special), &parts) {
                 Ok(ids) => (ids, params, strict_eval),
                 Err(error) => {
-                    finish_job(info, JobKind::Generate);
+                    finish_job(info, JobKind::Foreground);
                     let _ = reply.send(job_error(&error));
                     return;
                 }
@@ -169,13 +166,13 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
                 let result = encode_parts(&|text, special| backend.encode(text, special), &parts)
                     .and_then(|ids| {
                         if cancel.load(Ordering::Relaxed) {
-                            return Err(EngineError::Internal("prefix warmup was cancelled"));
+                            return Err(EngineError::Cancelled);
                         }
                         backend.warm_prefix(&ids, &cancel)
                     });
                 match result {
                     Ok(stats) => JobEvent::Warmed(stats),
-                    Err(_) if cancel.load(Ordering::Relaxed) => warm_cancelled(),
+                    Err(EngineError::Cancelled) => warm_cancelled(),
                     Err(error) => job_error(&error),
                 }
             };
@@ -195,6 +192,7 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
                     .encode(&text, special)
                     .map_or_else(|error| Err(job_error(&error)), |ids| Ok(JobEvent::Tokens(ids)))
             };
+            finish_job(info, JobKind::Foreground);
             let _ = reply.send(answer.unwrap_or_else(std::convert::identity));
             return;
         }
@@ -204,7 +202,7 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
             && !cancel.load(Ordering::Relaxed)
             && reply.send(JobEvent::Chunk(chunk)).is_ok()
     });
-    finish_job(info, JobKind::Generate);
+    finish_job(info, JobKind::Foreground);
     match result {
         Ok(stats) => {
             if strict_eval {
@@ -233,14 +231,13 @@ pub(super) fn submit_job(info: &ServerInfo, job: InferJob) -> Result<(), HttpErr
     match info.jobs()?.try_send(job) {
         Ok(()) => {
             match kind {
-                JobKind::Generate => {
+                JobKind::Foreground => {
                     priority.foreground += 1;
                     if let Some(warm) = &priority.warm {
                         warm.store(true, Ordering::Relaxed);
                     }
                 }
                 JobKind::Warm => priority.warm = cancel,
-                JobKind::Tokenize => {}
             }
             Ok(())
         }

@@ -167,6 +167,17 @@ fn offer_run_in_with(
     ctx: usize,
     make_command: impl FnOnce() -> io::Result<Command>,
 ) -> io::Result<bool> {
+    match run_picker(installed, ctx, make_command) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(true),
+        result => result,
+    }
+}
+
+fn run_picker(
+    installed: &[Installed],
+    ctx: usize,
+    make_command: impl FnOnce() -> io::Result<Command>,
+) -> io::Result<bool> {
     if installed.is_empty() {
         return Ok(false);
     }

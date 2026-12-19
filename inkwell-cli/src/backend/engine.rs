@@ -17,6 +17,7 @@ use super::completion_budget;
 pub(super) fn engine_error(error: &inkwell_core::Error) -> EngineError {
     match error {
         inkwell_core::Error::Unsupported(message) => EngineError::Unsupported(message.clone()),
+        inkwell_core::Error::Cancelled => EngineError::Cancelled,
         other => EngineError::Decode(other.to_string()),
     }
 }

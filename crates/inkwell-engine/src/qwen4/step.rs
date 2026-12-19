@@ -162,7 +162,7 @@ pub(crate) fn run_layers(
     let segs_on = graph_eligible((ctx.scratch.has_head() && plan.graphs.on()).then_some(rows));
     for il in 0..ctx.w.config.n_layer {
         if cancelled() {
-            return Err(Error::Invalid("prefill cancelled".into()));
+            return Err(Error::Cancelled);
         }
         run_layer(ctx, plan, pager, sources, dp, LayerBatch {
             layer: il, rows, pos0, committed, tokens: rows_tokens,

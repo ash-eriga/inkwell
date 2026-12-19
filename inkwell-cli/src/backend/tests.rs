@@ -144,6 +144,8 @@ fn completion_budget_respects_context() {
 
     #[test]
     fn engine_error_codes_match_their_status_class() {
+        assert_eq!(EngineError::Cancelled.http_status(), 503);
+        assert_eq!(EngineError::Cancelled.error_code(), "service_unavailable");
         assert_eq!(EngineError::Decode("x".to_owned()).http_status(), 500);
         assert_eq!(EngineError::Decode("x".to_owned()).error_code(), "internal_error");
         assert_eq!(EngineError::Internal("x").http_status(), 500);

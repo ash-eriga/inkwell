@@ -76,7 +76,7 @@ impl Backend for MockBackend {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             if cancel.load(Ordering::Relaxed) {
-                return Err(EngineError::Internal("prefix warmup was cancelled"));
+                return Err(EngineError::Cancelled);
             }
         }
         let cached_prompt_tokens = self.cached_prompt_tokens(prompt);

@@ -80,11 +80,15 @@ pub(super) fn run_with_checkpoint(
 
 fn check_cancelled(e: &Engine, cancelled: &dyn Fn() -> bool) -> Result<()> {
     if !cancelled() { return Ok(()); }
+    fence_cancelled_prefill(e)?;
+    Err(inkwell_core::Error::Cancelled)
+}
+
+fn fence_cancelled_prefill(e: &Engine) -> Result<()> {
     if let Some(d) = &e.dp {
         d.invalidate(&e.gpu.streams.compute)?;
     }
-    e.fence_shared_bank()?;
-    Err(inkwell_core::Error::Invalid("prefill cancelled".into()))
+    e.fence_shared_bank()
 }
 
 /// The Engram window needs at most the two IDs before the chunk.
@@ -262,8 +266,8 @@ fn run_tiled_block(
                     chunk.len(), pos0 + i, &history[start..], chunk, None, None, super::step::HeadMode::Skip,
                     cancelled,
                 );
-                if result.is_err() {
-                    check_cancelled(e, cancelled)?;
+                if matches!(result, Err(inkwell_core::Error::Cancelled)) {
+                    fence_cancelled_prefill(e)?;
                 }
                 result?;
             } else {

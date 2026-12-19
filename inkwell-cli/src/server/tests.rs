@@ -239,6 +239,7 @@ fn warm_body() -> Value {
 
 #[cfg(unix)]
 pub(crate) fn assert_pi_warm_token_prefix(warm: &str, chat: &str, path: &std::path::Path) -> usize {
+    const FIXTURE_TILE_ROWS: usize = 256;
     let backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
     let info = ServerInfo {
         model_id: "inkwell-warm-test".into(),
@@ -264,11 +265,11 @@ pub(crate) fn assert_pi_warm_token_prefix(warm: &str, chat: &str, path: &std::pa
     };
     let warm = encode(warm, true);
     let chat = encode(chat, false);
-    let checkpoint = warm.len() / 256 * 256;
+    let checkpoint = warm.len() / FIXTURE_TILE_ROWS * FIXTURE_TILE_ROWS;
     assert!(checkpoint > 0);
     assert!(chat.len() > checkpoint);
     assert_eq!(warm[..checkpoint], chat[..checkpoint]);
-    println!("Pi 1.10.0: warm={} chat={} checkpoint={checkpoint}, 0 checkpoint mismatches", warm.len(), chat.len());
+    println!("Pi wire fixture: warm={} chat={} checkpoint={checkpoint}, 0 checkpoint mismatches", warm.len(), chat.len());
     checkpoint
 }
 
@@ -303,7 +304,16 @@ fn prefix_warm_prefills_template_and_reports_cached_chat_tokens_in_both_modes() 
 }
 
 #[test]
-fn chat_preempts_an_active_prefix_warmup() {
+fn foreground_requests_preempt_an_active_prefix_warmup() {
+    for (path, body) in [
+        ("/v1/chat/completions", chat_body("")),
+        ("/tokenize", r#"{"text":"hello"}"#.to_owned()),
+    ] {
+        assert_foreground_preempts_warmup(path, &body);
+    }
+}
+
+fn assert_foreground_preempts_warmup(path: &str, body: &str) {
     let (started, running) = mpsc::channel();
     let mut backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
     backend.on_warm = Some(Arc::new(started));
@@ -314,10 +324,10 @@ fn chat_preempts_an_active_prefix_warmup() {
     let (busy_status, _, _) = exchange(server.addr, "POST", "/v1/prefix/warm", &warm_body().to_string());
     assert_eq!(busy_status, 503);
     let start = std::time::Instant::now();
-    let (chat_status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &chat_body(""));
+    let (status, _, reply) = exchange(server.addr, "POST", path, body);
     let (warm_status, _, cancelled) = warm.join().unwrap();
-    assert_eq!(chat_status, 200, "{reply}");
-    assert_eq!(warm_status, 503, "{cancelled}");
+    assert_eq!(status, 200, "{path}: {reply}");
+    assert_eq!(warm_status, 503, "{path}: {cancelled}");
     assert!(cancelled.contains("prefix warmup was cancelled"));
     assert!(start.elapsed() < Duration::from_secs(2));
 }

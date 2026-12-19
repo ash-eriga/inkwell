@@ -42,6 +42,9 @@ pub enum Error {
     /// an argument the caller controls is out of range
     #[error("{0}")]
     Invalid(String),
+    /// the caller cancelled the operation before completion
+    #[error("operation cancelled")]
+    Cancelled,
     /// the operation needs a GPU and none is usable
     #[error("{0}")]
     Unsupported(String),

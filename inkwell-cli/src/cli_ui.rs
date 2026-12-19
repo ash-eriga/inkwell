@@ -414,7 +414,7 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
             }
             Err(e) => {
                 history.pop();
-                eprintln!("inkwell: {e}");
+                if e == EngineError::Cancelled { eprintln!("^C"); } else { eprintln!("inkwell: {e}"); }
             }
         }
     }
