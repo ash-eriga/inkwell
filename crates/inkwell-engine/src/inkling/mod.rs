@@ -1,0 +1,339 @@
+//! Direct-CUDA engine for Inkling-2-Mini.
+
+mod ffi;
+mod profile;
+mod weights;
+mod tokenizer;
+mod staging;
+mod scratch;
+mod load;
+mod residency;
+mod expert_copy;
+mod graphs;
+mod attention;
+mod visit;
+mod visit_body;
+mod moe;
+mod moe_forward;
+mod decode;
+mod prefix;
+#[cfg(test)]
+mod tests;
+mod helpers;
+
+pub use weights::bf16_to_f32;
+
+use inkwell_core::{Error, InklingConfig, Result};
+use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
+use inkwell_tokenizer::Tokenizer;
+use profile::{PROF, T_MIX, T_CTRL, T_ATTN, T_WO, T_FFN, T_ROUTE, T_MOE, T_HEAD, PROF_GPU, G_CTRL, G_ATTN, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, G_FUSED_VISITS, G_CHAIN_VISITS};
+use weights::{Up, Ws};
+use staging::Stage;
+use scratch::Scratch;
+use residency::ExpertPool;
+use helpers::fused_dev_pager;
+
+/// The Inkling-2-Mini engine: one session, host-resident residual state,
+/// device-resident weights, zero ggml.
+pub struct InklingEngine {
+    cfg: InklingConfig,
+    stream: CudaStream,
+    up: Up,
+    down: PinnedRing,
+    ws: Box<Ws>,
+    /// VRAM LFU expert pool (pager + pinned host blobs + staging stream)
+    pool: ExpertPool,
+    /// fixed pinned staging for the segment graphs
+    stage: Stage,
+    /// captured segment graphs: `visit*4 + kind`, head = `u32::MAX`
+    segs: std::collections::HashMap<u32, sys::cudaGraphExec_t>,
+    /// live `n_kv` scalar the attention/prep kernels read through
+    nkv_dev: DeviceSlice,
+    /// SWA window base row, staged per visit (device scalar for the split
+    /// kernel so the attention stays graph-capturable)
+    kvoff_dev: DeviceSlice,
+    /// mix row tables the visit body reads from device memory (2 x 9
+    /// pointers + counts), refreshed per visit outside any graph capture
+    mix_dev: DeviceSlice,
+    max_ctx: usize,
+    kv_cap: Vec<usize>,
+    kv_k: Vec<DeviceSlice>,
+    kv_v: Vec<DeviceSlice>,
+    /// per-slot device conv state for the fused prep: K triplets at 0,
+    /// V triplets at 3*1024 (channel-major oldest/mid/newest)
+    kv_conv: Vec<DeviceSlice>,
+    sc: Box<Scratch>,
+    loopcd: Option<LoopCd>,
+    /// per-slot device conv triplets for the attn-post / ffn-post regions
+    conv_a: Vec<DeviceSlice>,
+    conv_f: Vec<DeviceSlice>,
+    tokenizer: Tokenizer,
+    eos: u32,
+    pos: u32,
+    prefix: Option<prefix::Checkpoint>,
+    /// device argmax of the last greedy step
+    greedy_id: u32,
+    /// token-mode scalar array: per visit tau | nkv | kvoff, uploaded once
+    /// per token; the graph's kernels dereference their visit's slice
+    tok_dev: DeviceSlice,
+    /// route-id readback ring: 128 pinned 64 B slots + events, indexed by
+    /// a global visit counter so a slot is never reused while its readback
+    /// is still pending (a token holds at most ~49 pending entries); the
+    /// pump consumes them so the pipeline never blocks on the router
+    route_pin: DeviceSlice,
+    route_ev: Vec<CudaEvent>,
+    /// (visit layer, ring slot) pairs awaiting the pump
+    route_q: std::collections::VecDeque<(u32, usize)>,
+    /// a full-visit graph capture is in progress: sub-segments inline
+    capturing_visit: bool,
+    /// Whole-token graph executables, indexed as [no head, greedy head].
+    token_exec: [Option<sys::cudaGraphExec_t>; 2],
+    /// a whole-token capture is in progress: per-visit scalars come from
+    /// the visit's staging slice, the pump and event records stay outside
+    token_mode: bool,
+    /// block-ring slot set at the end of a token: the visit sequence is
+    /// deterministic, so a replay token restores it for the head's mix
+    /// rows instead of re-running the loop's bookkeeping
+    token_slots: Vec<usize>,
+    /// device block-ring slot per pushed block (host-side bookkeeping only)
+    block_slots: Vec<usize>,
+    prelude_slots: Vec<usize>,
+    bank_slots: Vec<usize>,
+    bank_out_ix: usize,
+    bank_out_active: Option<usize>,
+    bank_next: usize,
+    visits: Vec<(u32, u32)>,
+    /// bytes allocated on the device (weights + scratch + KV)
+    pub vram_bytes: usize,
+    /// bytes pinned on the host for zero-copy expert weights
+    pub pinned_bytes: usize,
+    /// reusable GPU-timeline timing events (`INKWELL_GPU_PROF=1`)
+    ev_t0: CudaEvent,
+    ev_t1: CudaEvent,
+    ev_t2: CudaEvent,
+    ev_t3: CudaEvent,
+}
+
+// SAFETY: the engine owns every raw resource it touches (CUDA stream, device
+// slices, captured graph execs, pinned host rings) and is driven from a single
+// thread at a time; nothing is shared across threads, so moving it between
+// threads is sound.
+unsafe impl Send for InklingEngine {}
+
+impl std::fmt::Debug for InklingEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InklingEngine")
+            .field("pos", &self.pos)
+            .field("vram_bytes", &self.vram_bytes)
+            .field("pinned_bytes", &self.pinned_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for InklingEngine {
+    fn drop(&mut self) {
+        // SAFETY: each exec handle is owned by this engine and dropped once.
+        for exec in self.segs.values() {
+            unsafe {
+                sys::graph_exec_destroy(*exec);
+            }
+        }
+        for exec in self.token_exec.into_iter().flatten() {
+            // SAFETY: owned by this engine, dropped once.
+            unsafe {
+                sys::graph_exec_destroy(exec);
+            }
+        }
+    }
+}
+
+/// Whether `feed` also runs the output head (unembedding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Head {
+    /// Skip the head (prefill and non-final visits).
+    No,
+    /// Run the head and return the full logits.
+    Yes,
+    /// Run the head and keep only the device argmax (greedy decode).
+    Greedy,
+}
+
+struct LoopCd {
+    cfg: crate::loopcd::Config,
+    snapshot: DeviceSlice,
+    rows: usize,
+    logits: DeviceSlice,
+    weight: DeviceSlice,
+    mask: Option<DeviceSlice>,
+}
+
+impl InklingEngine {
+
+    /// Prefill prompt tokens (state only, no head) starting at the current pos.
+    ///
+    /// # Errors
+    /// Any forward or CUDA failure.
+    pub fn prefill(&mut self, ids: &[u32]) -> Result<()> {
+        for &id in ids {
+            self.feed(id, Head::No)?;
+        }
+        Ok(())
+    }
+
+    /// One greedy step: feed `id` at the current position, return the argmax
+    /// token (device `argmax_f32`: ties to the lowest index).
+    ///
+    /// # Errors
+    /// Any forward or CUDA failure.
+    pub fn step_greedy(&mut self, id: u32) -> Result<u32> {
+        self.feed(id, Head::Greedy)?;
+        Ok(self.greedy_id)
+    }
+
+    /// Full-precision logits for one step (for the CPU sampler).
+    ///
+    /// # Errors
+    /// Any forward or CUDA failure.
+    pub fn step_logits(&mut self, id: u32) -> Result<Vec<f32>> {
+        Ok(self.feed(id, Head::Yes)?.unwrap_or_default())
+    }
+
+    /// Greedy generation over an encoded prompt (last prompt token seeds
+    /// decode, matching the donor harness).
+    ///
+    /// # Errors
+    /// Any forward or CUDA failure.
+    pub fn generate_greedy(&mut self, prompt: &[u32], n_gen: usize) -> Result<Vec<u32>> {
+        if prompt.is_empty() {
+            return Err(Error::Invalid("empty prompt".into()));
+        }
+        self.reset();
+        self.prefill(&prompt[..prompt.len() - 1])?;
+        let mut id = prompt[prompt.len() - 1];
+        let mut out = Vec::with_capacity(n_gen);
+        for _ in 0..n_gen {
+            let next = self.step_greedy(id)?;
+            out.push(next);
+            id = next;
+        }
+        Ok(out)
+    }
+
+    /// Reset session state (positions, residual stack, conv histories).
+    ///
+    /// # Panics
+    /// On a CUDA failure while zeroing the device conv states.
+    pub fn reset(&mut self) {
+        if let Some(prefix) = &mut self.prefix {
+            prefix.invalidate();
+        }
+        self.pos = 0;
+        self.block_slots.clear();
+        self.prelude_slots.clear();
+        self.bank_slots.clear();
+        self.bank_out_ix = 0;
+        self.bank_out_active = None;
+        self.bank_next = 0;
+        for d in self.conv_a.iter().chain(&self.conv_f).chain(&self.kv_conv) {
+            sys::memset_async(d.as_ptr().cast(), 0, d.len(), self.stream.raw())
+                .expect("conv state memset");
+        }
+        self.stream.synchronize().expect("conv state memset sync");
+    }
+
+    /// The tokenizer (GGUF tables, no BOS for this model).
+    #[must_use]
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    /// EOS token id.
+    #[must_use]
+    pub fn eos_id(&self) -> u32 {
+        self.eos
+    }
+
+    /// Current position (tokens fed so far).
+    #[must_use]
+    pub fn pos(&self) -> u32 {
+        self.pos
+    }
+
+    /// Expert-pool diagnostics: `(slots, slot_stride bytes, hits, misses,
+    /// H2D bytes staged since load)`. The device pager keeps hits/misses and
+    /// fill bytes in device counters, read synchronously here.
+    #[must_use]
+    pub fn pool_stats(&self) -> (usize, usize, u64, u64, u64) {
+        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+            let mut hm = [0u8; 16];
+            let mut fb = [0u8; 8];
+            // the copies block until the device counters land
+            let _ = sys::memcpy(
+                hm.as_mut_ptr().cast(),
+                self.pool.hm.as_ptr().cast(),
+                16,
+                sys::MEMCPY_D2H,
+            );
+            let _ = sys::memcpy(
+                fb.as_mut_ptr().cast(),
+                self.pool.fill_bytes.as_ptr().cast(),
+                8,
+                sys::MEMCPY_D2H,
+            );
+            let rd = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
+            return (
+                self.pool.n_slots,
+                self.pool.slot_stride,
+                rd(&hm[..8]),
+                rd(&hm[8..]),
+                rd(&fb),
+            );
+        }
+        (
+            self.pool.n_slots,
+            self.pool.slot_stride,
+            self.pool.pager.hits,
+            self.pool.pager.misses,
+            self.pool.staged_bytes,
+        )
+    }
+
+    /// Print the host-side profile counters (`INKWELL_HOST_PROF=1`), in
+    /// milliseconds accumulated since process start.
+    #[expect(clippy::cast_precision_loss, reason = "microsecond counters, exact well below 2^53")]
+    pub fn prof_report() {
+        if !PROF.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let g = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+        eprintln!(
+            "prof ms: mix {:.1} ctrl {:.1} attn {:.1} wo {:.1} ffn {:.1} route {:.1} moe {:.1} head {:.1}",
+            g(&T_MIX), g(&T_CTRL), g(&T_ATTN), g(&T_WO), g(&T_FFN), g(&T_ROUTE), g(&T_MOE), g(&T_HEAD)
+        );
+        if PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+            eprintln!(
+                "  moe visits: fused {} chain {}",
+                G_FUSED_VISITS.load(std::sync::atomic::Ordering::Relaxed),
+                G_CHAIN_VISITS.load(std::sync::atomic::Ordering::Relaxed),
+            );
+            eprintln!(
+                "gpu ms: ctrl {:.1} attn {:.1} route {:.1} moe {:.1} (gu {:.1} dn {:.1} ws {:.1})",
+                g(&G_CTRL), g(&G_ATTN), g(&G_ROUTE), g(&G_MOE),
+                g(&G_MOE_GU), g(&G_MOE_DN), g(&G_MOE_WS)
+            );
+        }
+    }
+}
+
+impl InklingEngine {
+    pub(crate) fn runtime_summary(&self) -> crate::RuntimeSummary {
+        crate::RuntimeSummary {
+            mtp_drafts: 0, graphs_enabled: self.token_graph_ok(), kv_mode: "swa_ring",
+            experts_resident: self.pool.host.iter().zip(&self.pool.geom)
+                .filter(|(host, _)| !host.is_empty()).map(|(_, geom)| geom.len()).sum(),
+            ssd_expert_reads: 0,
+            experts_total: self.pool.geom.iter().map(|geom| geom.len()).sum(),
+            host_ram_mode: "pinned".into(),
+        }
+    }
+}

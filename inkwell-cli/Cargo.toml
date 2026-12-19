@@ -1,28 +1,35 @@
 [package]
 name = "inkwell-cli"
-version = "0.1.5"
+version = "0.2.0"
 edition = "2021"
+description = "Inkwell V0.2 CLI: chat REPL, server + SSE (feature `server`), model picker"
 
 [[bin]]
 name = "inkwell"
 path = "src/main.rs"
 
-[dependencies]
-inkwell-gguf = { path = "../crates/inkwell-gguf" }
-inkwell-core = { path = "../crates/inkwell-core" }
-inkwell-tokenizer = { path = "../crates/inkwell-tokenizer" }
-inkwell-model = { path = "../crates/inkwell-model" }
-inkwell-kv = { path = "../crates/inkwell-kv" }
-inkwell-pager = { path = "../crates/inkwell-pager" }
-inkwell-sampler = { path = "../crates/inkwell-sampler" }
-inkwell-graph = { path = "../crates/inkwell-graph" }
-inkwell-spec = { path = "../crates/inkwell-spec" }
-inkwell-st = { path = "../crates/inkwell-st" }
+# `default = ["cuda"]` is the shipping build; `--no-default-features --features
+# server` is the CI gate, which builds and tests the whole crate against
+# `MockBackend` with no engine and no GPU.
+[features]
+default = ["cuda"]
+cuda = ["dep:inkwell-cuda", "dep:inkwell-engine", "dep:inkwell-sampler"]
+server = []
 
-inkwell-cuda = { path = "../crates/inkwell-cuda" }
-inkwell-run = { path = "../crates/inkwell-run" }
+[dependencies]
+inkwell-cuda = { workspace = true, optional = true }
+inkwell-core = { workspace = true }
+inkwell-engine = { workspace = true, optional = true }
+inkwell-sampler = { workspace = true, optional = true }
+# serde_json is unconditional: `chat_template` validates tool-call argument JSON
+# on every render, which the REPL needs too. `serde` also encodes setup settings.
+serde_json = { workspace = true }
+serde = { workspace = true }
+# SIGINT for `inkwell serve`: a signal handler can only flip a static atomic.
 libc = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+
+[dev-dependencies]
+inkwell-tokenizer = { workspace = true }
+
 [lints]
 workspace = true

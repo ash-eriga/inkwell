@@ -1,0 +1,44 @@
+{
+  "expect_valid": false,
+  "expected_error_contains": [
+    "missing certification block",
+    "missing trust block"
+  ],
+  "name": "reject_official_missing_trust_anchor",
+  "receipt": {
+    "cells": {
+      "dedicated": {
+        "comparison": {
+          "contract_match": true,
+          "metrics": {
+            "baseline": {
+              "cost_per_solved_ms": 100.0,
+              "resolved": 2,
+              "total_tasks": 2
+            },
+            "candidate": {
+              "cost_per_solved_ms": 50.0,
+              "resolved": 2,
+              "total_tasks": 2
+            },
+            "cost_per_solved_delta_pct": -50.0
+          },
+          "reasons": [
+            "faster with quality preserved"
+          ],
+          "verdict": "ACCEPT (SPEEDUP)"
+        }
+      }
+    },
+    "evaluator_version": "1.0.0",
+    "kind": "inkwell-eval-official",
+    "manifest": {
+      "manifest_id": "fixture"
+    },
+    "official": true,
+    "schema_version": 1,
+    "status": "pass",
+    "timestamp_utc": "2026-01-01T00:00:00+00:00",
+    "verdict": "ACCEPT (SPEEDUP)"
+  }
+}

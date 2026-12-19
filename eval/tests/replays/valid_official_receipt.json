@@ -1,0 +1,1092 @@
+{
+  "expect_valid": true,
+  "expected_error_contains": [],
+  "name": "valid_official_receipt",
+  "receipt": {
+    "artifacts_dir": null,
+    "cells": {
+      "dedicated": {
+        "alternating_order": true,
+        "cell": {
+          "ctx": 4096,
+          "effort": "none",
+          "kv_mode": null,
+          "name": "dedicated",
+          "profile": "dedicated"
+        },
+        "comparison": {
+          "contract_match": true,
+          "metrics": {
+            "baseline": {
+              "cost_per_solved_ms": 164.575,
+              "cost_undefined_reason": null,
+              "elapsed_ms_distribution": {
+                "max_ms": 169.678,
+                "min_ms": 159.471,
+                "n": 2,
+                "p50_ms": 164.575,
+                "p95_ms": null
+              },
+              "errors_by_category": {},
+              "finish_reasons": {
+                "stop": 2
+              },
+              "resolution_rate": 1.0,
+              "resolved": 2,
+              "sum_latency_ms": 329.149,
+              "total_tasks": 2,
+              "ttft_reasoning_ms_distribution": {
+                "max_ms": null,
+                "min_ms": null,
+                "n": 0,
+                "p50_ms": null,
+                "p95_ms": null
+              },
+              "ttft_visible_ms_distribution": {
+                "max_ms": 150.388,
+                "min_ms": 143.867,
+                "n": 2,
+                "p50_ms": 147.127,
+                "p95_ms": null
+              }
+            },
+            "candidate": {
+              "cost_per_solved_ms": 94.612,
+              "cost_undefined_reason": null,
+              "elapsed_ms_distribution": {
+                "max_ms": 101.41,
+                "min_ms": 87.815,
+                "n": 2,
+                "p50_ms": 94.612,
+                "p95_ms": null
+              },
+              "errors_by_category": {},
+              "finish_reasons": {
+                "stop": 2
+              },
+              "resolution_rate": 1.0,
+              "resolved": 2,
+              "sum_latency_ms": 189.225,
+              "total_tasks": 2,
+              "ttft_reasoning_ms_distribution": {
+                "max_ms": null,
+                "min_ms": null,
+                "n": 0,
+                "p50_ms": null,
+                "p95_ms": null
+              },
+              "ttft_visible_ms_distribution": {
+                "max_ms": 81.302,
+                "min_ms": 72.329,
+                "n": 2,
+                "p50_ms": 76.816,
+                "p95_ms": null
+              }
+            },
+            "cost_per_solved_delta_pct": -42.5113,
+            "decision_cost_delta_pct": -42.5113,
+            "quality_regression_tasks": [],
+            "resolved_delta_tasks": 0,
+            "speedup_ratio": 1.7395
+          },
+          "reasons": [
+            "cost per solved task decreased by -42.511% (threshold 0.000%) with quality preserved"
+          ],
+          "verdict": "ACCEPT (SPEEDUP)"
+        },
+        "episodes": {
+          "baseline": [
+            {
+              "artifact_sha256": "1992efb97f48ebb29396d6d520c2bb97676625e1544e27da51a53a3a164da6e0",
+              "candidate_reported_stats": {
+                "completion_tokens": 999,
+                "decode_ms": 1.0,
+                "finish_reason": "stop",
+                "prefill_ms": 1.0,
+                "prefilled_tokens": 1,
+                "prompt_tokens": 1,
+                "schema": 1,
+                "trusted": false
+              },
+              "elapsed_ms": 169.678,
+              "error": null,
+              "exit_code": 0,
+              "finish_reason": "stop",
+              "oracle": {
+                "evaluated": true,
+                "failed_check_count": 0,
+                "failed_checks": [],
+                "passed": true
+              },
+              "output_bytes": 6841,
+              "output_sha256": "d027c80c64430b3f2441643acb1822a95f8775c69d44434c95dbc65f9e837b72",
+              "request_provenance": {
+                "backend": {
+                  "backend": "engine",
+                  "max_ctx": 4096,
+                  "model_path": "/inkwell-model",
+                  "runtime": {},
+                  "sampling_config": {
+                    "do_sample": true,
+                    "state": "loaded"
+                  }
+                },
+                "effort": 0.0,
+                "sampling": {
+                  "provenance": {
+                    "fields": [
+                      {
+                        "field": "temperature",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "top_k",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "top_p",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "min_p",
+                        "source": "checkpoint_config"
+                      }
+                    ]
+                  },
+                  "resolved": {
+                    "chat_mode": true,
+                    "do_sample": true,
+                    "frequency_penalty": 0.0,
+                    "max_ctx": 4096,
+                    "max_tokens": 1024,
+                    "min_p": 0.05,
+                    "model_path": "/inkwell-model",
+                    "presence_penalty": 0.0,
+                    "repeat_penalty": 1.0,
+                    "seed": 42,
+                    "stop": [],
+                    "temperature": 0.7,
+                    "top_k": 40,
+                    "top_p": 0.95
+                  }
+                },
+                "schema": 1,
+                "strict_eval": true,
+                "surface": "run",
+                "trusted": false
+              },
+              "resolved": true,
+              "seed": 42,
+              "session_id": null,
+              "status": "ok",
+              "stderr_excerpt": "inkwell-eval-provenance: {\"schema\": 1, \"surface\": \"run\", \"strict_eval\": true, \"effort\": 0.0, \"backend\": {\"backend\": \"engine\", \"runtime\": {}, \"model_path\": \"/inkwell-model\", \"max_ctx\": 4096, \"sampling_config\": {\"state\": \"loaded\", \"do_sample\": true}}, \"sampling\": {\"resolved\": {\"do_sample\": true, \"temperature\": 0.7, \"top_k\": 40, \"top_p\": 0.95, \"min_p\": 0.05, \"model_path\": \"/inkwell-model\", \"max_ctx\": 4096, \"seed\": 42, \"max_tokens\": 1024, \"stop\": [], \"chat_mode\": true, \"repeat_penalty\": 1.0, \"presence_penalty\": 0.0, \"frequency_penalty\": 0.0}, \"provenance\": {\"fields\": [{\"field\": \"temperature\", \"source\": \"checkpoint_config\"}, {\"field\": \"top_k\", \"source\": \"checkpoint_config\"}, {\"field\": \"top_p\", \"source\": \"checkpoint_config\"}, {\"field\": \"min_p\", \"source\": \"checkpoint_config\"}]}}}\ninkwell-eval-stats: {\"schema\": 1, \"finish_reason\": \"stop\", \"prompt_tokens\": 1, \"prefilled_tokens\": 1, \"completion_tokens\": 999, \"prefill_ms\": 1.0, \"decode_ms\": 1.0}\n",
+              "stream_stats": {
+                "self_reported_stats_present": false,
+                "stderr_bytes": 949,
+                "stderr_sha256": "7d90546c696e1eef34f1d942acd91576b282f67e40f93b5c4c2caacd47930852",
+                "stdout_bytes": 6841
+              },
+              "task_family": "filter_state",
+              "task_id": "html-edit-000-filter_state-bd8f4af1",
+              "ttft_reasoning_ms": null,
+              "ttft_visible_ms": 150.388,
+              "usage_reported": null,
+              "variant": "baseline"
+            },
+            {
+              "artifact_sha256": "3af41c9966da6e10e77747076e1cb072fb2bde3cb8eb27625fa2bdf94c677912",
+              "candidate_reported_stats": {
+                "completion_tokens": 999,
+                "decode_ms": 1.0,
+                "finish_reason": "stop",
+                "prefill_ms": 1.0,
+                "prefilled_tokens": 1,
+                "prompt_tokens": 1,
+                "schema": 1,
+                "trusted": false
+              },
+              "elapsed_ms": 159.471,
+              "error": null,
+              "exit_code": 0,
+              "finish_reason": "stop",
+              "oracle": {
+                "evaluated": true,
+                "failed_check_count": 0,
+                "failed_checks": [],
+                "passed": true
+              },
+              "output_bytes": 5426,
+              "output_sha256": "5b3e5b127193076d718d555e504e5a7e3331c70e031c022852e7a281856614e3",
+              "request_provenance": {
+                "backend": {
+                  "backend": "engine",
+                  "max_ctx": 4096,
+                  "model_path": "/inkwell-model",
+                  "runtime": {},
+                  "sampling_config": {
+                    "do_sample": true,
+                    "state": "loaded"
+                  }
+                },
+                "effort": 0.0,
+                "sampling": {
+                  "provenance": {
+                    "fields": [
+                      {
+                        "field": "temperature",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "top_k",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "top_p",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "min_p",
+                        "source": "checkpoint_config"
+                      }
+                    ]
+                  },
+                  "resolved": {
+                    "chat_mode": true,
+                    "do_sample": true,
+                    "frequency_penalty": 0.0,
+                    "max_ctx": 4096,
+                    "max_tokens": 1024,
+                    "min_p": 0.05,
+                    "model_path": "/inkwell-model",
+                    "presence_penalty": 0.0,
+                    "repeat_penalty": 1.0,
+                    "seed": 43,
+                    "stop": [],
+                    "temperature": 0.7,
+                    "top_k": 40,
+                    "top_p": 0.95
+                  }
+                },
+                "schema": 1,
+                "strict_eval": true,
+                "surface": "run",
+                "trusted": false
+              },
+              "resolved": true,
+              "seed": 43,
+              "session_id": null,
+              "status": "ok",
+              "stderr_excerpt": "inkwell-eval-provenance: {\"schema\": 1, \"surface\": \"run\", \"strict_eval\": true, \"effort\": 0.0, \"backend\": {\"backend\": \"engine\", \"runtime\": {}, \"model_path\": \"/inkwell-model\", \"max_ctx\": 4096, \"sampling_config\": {\"state\": \"loaded\", \"do_sample\": true}}, \"sampling\": {\"resolved\": {\"do_sample\": true, \"temperature\": 0.7, \"top_k\": 40, \"top_p\": 0.95, \"min_p\": 0.05, \"model_path\": \"/inkwell-model\", \"max_ctx\": 4096, \"seed\": 43, \"max_tokens\": 1024, \"stop\": [], \"chat_mode\": true, \"repeat_penalty\": 1.0, \"presence_penalty\": 0.0, \"frequency_penalty\": 0.0}, \"provenance\": {\"fields\": [{\"field\": \"temperature\", \"source\": \"checkpoint_config\"}, {\"field\": \"top_k\", \"source\": \"checkpoint_config\"}, {\"field\": \"top_p\", \"source\": \"checkpoint_config\"}, {\"field\": \"min_p\", \"source\": \"checkpoint_config\"}]}}}\ninkwell-eval-stats: {\"schema\": 1, \"finish_reason\": \"stop\", \"prompt_tokens\": 1, \"prefilled_tokens\": 1, \"completion_tokens\": 999, \"prefill_ms\": 1.0, \"decode_ms\": 1.0}\n",
+              "stream_stats": {
+                "self_reported_stats_present": false,
+                "stderr_bytes": 949,
+                "stderr_sha256": "5e413b20775e81d7fda3f633652be29363fbe46022bd234b9575c8216fc4fb53",
+                "stdout_bytes": 5426
+              },
+              "task_family": "form_validation",
+              "task_id": "html-edit-001-form_validation-e8ec7f39",
+              "ttft_reasoning_ms": null,
+              "ttft_visible_ms": 143.867,
+              "usage_reported": null,
+              "variant": "baseline"
+            }
+          ],
+          "candidate": [
+            {
+              "artifact_sha256": "1992efb97f48ebb29396d6d520c2bb97676625e1544e27da51a53a3a164da6e0",
+              "candidate_reported_stats": {
+                "completion_tokens": 999,
+                "decode_ms": 1.0,
+                "finish_reason": "stop",
+                "prefill_ms": 1.0,
+                "prefilled_tokens": 1,
+                "prompt_tokens": 1,
+                "schema": 1,
+                "trusted": false
+              },
+              "elapsed_ms": 101.41,
+              "error": null,
+              "exit_code": 0,
+              "finish_reason": "stop",
+              "oracle": {
+                "evaluated": true,
+                "failed_check_count": 0,
+                "failed_checks": [],
+                "passed": true
+              },
+              "output_bytes": 6841,
+              "output_sha256": "d027c80c64430b3f2441643acb1822a95f8775c69d44434c95dbc65f9e837b72",
+              "request_provenance": {
+                "backend": {
+                  "backend": "engine",
+                  "max_ctx": 4096,
+                  "model_path": "/inkwell-model",
+                  "runtime": {},
+                  "sampling_config": {
+                    "do_sample": true,
+                    "state": "loaded"
+                  }
+                },
+                "effort": 0.0,
+                "sampling": {
+                  "provenance": {
+                    "fields": [
+                      {
+                        "field": "temperature",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "top_k",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "top_p",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "min_p",
+                        "source": "checkpoint_config"
+                      }
+                    ]
+                  },
+                  "resolved": {
+                    "chat_mode": true,
+                    "do_sample": true,
+                    "frequency_penalty": 0.0,
+                    "max_ctx": 4096,
+                    "max_tokens": 1024,
+                    "min_p": 0.05,
+                    "model_path": "/inkwell-model",
+                    "presence_penalty": 0.0,
+                    "repeat_penalty": 1.0,
+                    "seed": 42,
+                    "stop": [],
+                    "temperature": 0.7,
+                    "top_k": 40,
+                    "top_p": 0.95
+                  }
+                },
+                "schema": 1,
+                "strict_eval": true,
+                "surface": "run",
+                "trusted": false
+              },
+              "resolved": true,
+              "seed": 42,
+              "session_id": null,
+              "status": "ok",
+              "stderr_excerpt": "inkwell-eval-provenance: {\"schema\": 1, \"surface\": \"run\", \"strict_eval\": true, \"effort\": 0.0, \"backend\": {\"backend\": \"engine\", \"runtime\": {}, \"model_path\": \"/inkwell-model\", \"max_ctx\": 4096, \"sampling_config\": {\"state\": \"loaded\", \"do_sample\": true}}, \"sampling\": {\"resolved\": {\"do_sample\": true, \"temperature\": 0.7, \"top_k\": 40, \"top_p\": 0.95, \"min_p\": 0.05, \"model_path\": \"/inkwell-model\", \"max_ctx\": 4096, \"seed\": 42, \"max_tokens\": 1024, \"stop\": [], \"chat_mode\": true, \"repeat_penalty\": 1.0, \"presence_penalty\": 0.0, \"frequency_penalty\": 0.0}, \"provenance\": {\"fields\": [{\"field\": \"temperature\", \"source\": \"checkpoint_config\"}, {\"field\": \"top_k\", \"source\": \"checkpoint_config\"}, {\"field\": \"top_p\", \"source\": \"checkpoint_config\"}, {\"field\": \"min_p\", \"source\": \"checkpoint_config\"}]}}}\ninkwell-eval-stats: {\"schema\": 1, \"finish_reason\": \"stop\", \"prompt_tokens\": 1, \"prefilled_tokens\": 1, \"completion_tokens\": 999, \"prefill_ms\": 1.0, \"decode_ms\": 1.0}\n",
+              "stream_stats": {
+                "self_reported_stats_present": false,
+                "stderr_bytes": 949,
+                "stderr_sha256": "7d90546c696e1eef34f1d942acd91576b282f67e40f93b5c4c2caacd47930852",
+                "stdout_bytes": 6841
+              },
+              "task_family": "filter_state",
+              "task_id": "html-edit-000-filter_state-bd8f4af1",
+              "ttft_reasoning_ms": null,
+              "ttft_visible_ms": 81.302,
+              "usage_reported": null,
+              "variant": "candidate"
+            },
+            {
+              "artifact_sha256": "3af41c9966da6e10e77747076e1cb072fb2bde3cb8eb27625fa2bdf94c677912",
+              "candidate_reported_stats": {
+                "completion_tokens": 999,
+                "decode_ms": 1.0,
+                "finish_reason": "stop",
+                "prefill_ms": 1.0,
+                "prefilled_tokens": 1,
+                "prompt_tokens": 1,
+                "schema": 1,
+                "trusted": false
+              },
+              "elapsed_ms": 87.815,
+              "error": null,
+              "exit_code": 0,
+              "finish_reason": "stop",
+              "oracle": {
+                "evaluated": true,
+                "failed_check_count": 0,
+                "failed_checks": [],
+                "passed": true
+              },
+              "output_bytes": 5426,
+              "output_sha256": "5b3e5b127193076d718d555e504e5a7e3331c70e031c022852e7a281856614e3",
+              "request_provenance": {
+                "backend": {
+                  "backend": "engine",
+                  "max_ctx": 4096,
+                  "model_path": "/inkwell-model",
+                  "runtime": {},
+                  "sampling_config": {
+                    "do_sample": true,
+                    "state": "loaded"
+                  }
+                },
+                "effort": 0.0,
+                "sampling": {
+                  "provenance": {
+                    "fields": [
+                      {
+                        "field": "temperature",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "top_k",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "top_p",
+                        "source": "checkpoint_config"
+                      },
+                      {
+                        "field": "min_p",
+                        "source": "checkpoint_config"
+                      }
+                    ]
+                  },
+                  "resolved": {
+                    "chat_mode": true,
+                    "do_sample": true,
+                    "frequency_penalty": 0.0,
+                    "max_ctx": 4096,
+                    "max_tokens": 1024,
+                    "min_p": 0.05,
+                    "model_path": "/inkwell-model",
+                    "presence_penalty": 0.0,
+                    "repeat_penalty": 1.0,
+                    "seed": 43,
+                    "stop": [],
+                    "temperature": 0.7,
+                    "top_k": 40,
+                    "top_p": 0.95
+                  }
+                },
+                "schema": 1,
+                "strict_eval": true,
+                "surface": "run",
+                "trusted": false
+              },
+              "resolved": true,
+              "seed": 43,
+              "session_id": null,
+              "status": "ok",
+              "stderr_excerpt": "inkwell-eval-provenance: {\"schema\": 1, \"surface\": \"run\", \"strict_eval\": true, \"effort\": 0.0, \"backend\": {\"backend\": \"engine\", \"runtime\": {}, \"model_path\": \"/inkwell-model\", \"max_ctx\": 4096, \"sampling_config\": {\"state\": \"loaded\", \"do_sample\": true}}, \"sampling\": {\"resolved\": {\"do_sample\": true, \"temperature\": 0.7, \"top_k\": 40, \"top_p\": 0.95, \"min_p\": 0.05, \"model_path\": \"/inkwell-model\", \"max_ctx\": 4096, \"seed\": 43, \"max_tokens\": 1024, \"stop\": [], \"chat_mode\": true, \"repeat_penalty\": 1.0, \"presence_penalty\": 0.0, \"frequency_penalty\": 0.0}, \"provenance\": {\"fields\": [{\"field\": \"temperature\", \"source\": \"checkpoint_config\"}, {\"field\": \"top_k\", \"source\": \"checkpoint_config\"}, {\"field\": \"top_p\", \"source\": \"checkpoint_config\"}, {\"field\": \"min_p\", \"source\": \"checkpoint_config\"}]}}}\ninkwell-eval-stats: {\"schema\": 1, \"finish_reason\": \"stop\", \"prompt_tokens\": 1, \"prefilled_tokens\": 1, \"completion_tokens\": 999, \"prefill_ms\": 1.0, \"decode_ms\": 1.0}\n",
+              "stream_stats": {
+                "self_reported_stats_present": false,
+                "stderr_bytes": 949,
+                "stderr_sha256": "5e413b20775e81d7fda3f633652be29363fbe46022bd234b9575c8216fc4fb53",
+                "stdout_bytes": 5426
+              },
+              "task_family": "form_validation",
+              "task_id": "html-edit-001-form_validation-e8ec7f39",
+              "ttft_reasoning_ms": null,
+              "ttft_visible_ms": 72.329,
+              "usage_reported": null,
+              "variant": "candidate"
+            }
+          ]
+        },
+        "order": [
+          {
+            "order": [
+              "baseline",
+              "candidate"
+            ],
+            "task_id": "html-edit-000-filter_state-bd8f4af1"
+          },
+          {
+            "order": [
+              "candidate",
+              "baseline"
+            ],
+            "task_id": "html-edit-001-form_validation-e8ec7f39"
+          }
+        ],
+        "sessions": {
+          "baseline": [
+            {
+              "episodes": 2,
+              "one_shot": true,
+              "surface": "run"
+            }
+          ],
+          "candidate": [
+            {
+              "episodes": 2,
+              "one_shot": true,
+              "surface": "run"
+            }
+          ]
+        },
+        "surface": "run"
+      }
+    },
+    "certification": {
+      "anchor_path": "/fixtures/inkwell-official/anchor.json",
+      "anchor_sha256": "ce90da9eead707782ea070031c777fc70f4ea611d95fe75e478be9885e7a439c",
+      "manifest_independent_of_candidate": true,
+      "manifest_path": "/fixtures/inkwell-official/manifest.json",
+      "manifest_sha256": "1092be29a7aa489ea1a9aecf86a46418a0dfa6bb6c697350fa91bc950be00768",
+      "not_certified": [
+        "Build provenance: binary file hashes are verified, but this harness cannot certify that a binary was compiled from a claimed source revision, toolchain, feature set, or flags.",
+        "Trust anchor integrity: the harness verifies grader files and the manifest against the supplied anchor; it cannot certify that the anchor, Python interpreter, Node/Playwright runtime, operating system, or host itself is uncompromised.",
+        "Candidate sandbox limits: Linux namespace isolation limits visible files and network. The platform kernel, GPU driver, read-only system runtime, and mounted checkpoint are trusted.",
+        "Task secrecy still requires the maintainer to keep seeds and calibration artifacts private.",
+        "Browser isolation scope: candidate HTML runs in a fresh offline headless browser context with network requests aborted and assertions in a CDP isolated world; this does not certify against headless-browser engine vulnerabilities or host-level compromise.",
+        "Hardware and checkpoint: hardware identity is advisory; checkpoint identity is a hash of the supplied path's files; GPU execution correctness and kernel math are not certified.",
+        "Measurement: timings are external monotonic wall-clock measurements on this host and are not independently attested; scheduler, thermal, and background-load interference remain. Candidate-reported usage/stats are diagnostic only and never trusted."
+      ],
+      "official": true,
+      "protocol_valid": true,
+      "scope": "Official protocol result under the supplied manifest and external trust anchor; the limits below remain uncertified.",
+      "trust_anchor_verified": true
+    },
+    "evaluator_version": "1.0.0",
+    "kind": "inkwell-eval-official",
+    "manifest": {
+      "baseline": {
+        "binary_sha256": "e8b7a1677d79565bf2374e8ba7466e6140e2af2c18e170496549e58f86fd16c2"
+      },
+      "cells": [
+        {
+          "ctx": 4096,
+          "effort": "none",
+          "kv_mode": null,
+          "name": "dedicated",
+          "profile": "dedicated"
+        }
+      ],
+      "kind": "inkwell-eval-manifest",
+      "manifest_id": "fixture-official",
+      "model": {
+        "checkpoint_sha256": "7558e519cdb49b45618fb3f211384a5311181a9da59e7ddb230d0e86d6f0b7de"
+      },
+      "official": true,
+      "policy": {
+        "allow_diagnostic_overrides": false,
+        "max_output_bytes": 262144,
+        "quality_margin_tasks": 0,
+        "require_reference_qualification": true,
+        "require_trust_anchor": true,
+        "server_startup_timeout_s": 60,
+        "speedup_threshold_pct": 0.0,
+        "timeout_s": 30
+      },
+      "sampling": {
+        "max_tokens": 1024,
+        "min_p": 0.05,
+        "seed_base": 42,
+        "temperature": 0.7,
+        "top_k": 40,
+        "top_p": 0.95
+      },
+      "schema_version": 1,
+      "suite": {
+        "families": [
+          "filter_state",
+          "form_validation"
+        ],
+        "name": "html-edit-v1",
+        "suite_seed": 2026,
+        "task_count": 2
+      },
+      "surface": "run"
+    },
+    "official": true,
+    "overall": {
+      "cell_verdicts": {
+        "dedicated": "ACCEPT (SPEEDUP)"
+      },
+      "reasons": [
+        "dedicated: cost per solved task decreased by -42.511% (threshold 0.000%) with quality preserved"
+      ],
+      "verdict": "ACCEPT (SPEEDUP)"
+    },
+    "provenance": {
+      "argv": [
+        "/fixtures/inkwell-eval/evaluator.py",
+        "official",
+        "--manifest",
+        "/fixtures/inkwell-official/manifest.json",
+        "--trust-anchor",
+        "/fixtures/inkwell-official/anchor.json",
+        "--baseline-bin",
+        "/fixtures/inkwell-official/base",
+        "--candidate-bin",
+        "/fixtures/inkwell-official/cand",
+        "--model",
+        "/fixtures/inkwell-official/model",
+        "--out",
+        "/fixtures/inkwell-official/receipt.json"
+      ],
+      "baseline_binary": {
+        "expected_sha256": "e8b7a1677d79565bf2374e8ba7466e6140e2af2c18e170496549e58f86fd16c2",
+        "matches_expected_sha256": true,
+        "path": "/fixtures/inkwell-official/base",
+        "sha256": "e8b7a1677d79565bf2374e8ba7466e6140e2af2c18e170496549e58f86fd16c2",
+        "size_bytes": 26778,
+        "version_probe": {
+          "note": "not executed outside isolation",
+          "reported_version": null,
+          "trusted": false
+        }
+      },
+      "candidate_binary": {
+        "path": "/fixtures/inkwell-official/cand",
+        "sha256": "49ac2afe89e3fe432b62e5e7ce32c6786a45611e761d1360b32a674122abb0b0",
+        "size_bytes": 26777,
+        "version_probe": {
+          "note": "not executed outside isolation",
+          "reported_version": null,
+          "trusted": false
+        }
+      },
+      "cells": [
+        {
+          "ctx": 4096,
+          "effort": "none",
+          "kv_mode": null,
+          "name": "dedicated",
+          "profile": "dedicated"
+        }
+      ],
+      "checkpoint": {
+        "expected_sha256": "7558e519cdb49b45618fb3f211384a5311181a9da59e7ddb230d0e86d6f0b7de",
+        "matches_expected_sha256": true,
+        "path": "/fixtures/inkwell-official/model",
+        "sha256": "7558e519cdb49b45618fb3f211384a5311181a9da59e7ddb230d0e86d6f0b7de"
+      },
+      "evaluator_files": {
+        "evaluator.py": "5ebd5df791c2479b7b8d6007bd237b1c15bc383fa678ec02d220ac1b91848040",
+        "inkwell_eval/__init__.py": "99a3b5f36d5bdad97240dc698033c3b1d8a2f29d08a5b46ac8a37e7e45c87b1e",
+        "inkwell_eval/browser_driver.js": "86a860d9ec36891a727e256b47761e683c125c2edb6c20e6e36f82758dc9a171",
+        "inkwell_eval/oracle.py": "38de00e5145c990edfc3c9f35b3c600fd571752ba344eb95ebcee0d0e29af346",
+        "inkwell_eval/protocol.py": "2d35c93828961b2a703f98479e7c949a51c4bb6273b5cb31da35f72ab40421cf",
+        "inkwell_eval/runner.py": "2d12156bed3baa1dfea0cd9e081f3b29fd11bc02a3bbfb0ea766b6429c169e29",
+        "inkwell_eval/sandbox.py": "41d2114dc419dce9d4a832d52d3dc4c1531d25cfd3e957c3753e5ab527297a01",
+        "inkwell_eval/scoring.py": "d8c67cd78789c9fa3d98d9ca5c518d3d996d1fce92b29343f8d2b19df376ab81",
+        "inkwell_eval/tasks.py": "9d33d5f11144d657fb17f30c274f0e0391f3494beada4b31744e6c4878fa89d7",
+        "inkwell_eval/trust.py": "a99c218fdec3d4dbad76f5d279cd3dfb93b755d628e99f203af5d545f993e2d1"
+      },
+      "evaluator_root": "/fixtures/inkwell-eval",
+      "evaluator_version": "1.0.0",
+      "host": {
+        "cpu_count": 8,
+        "gpu_advisory": [
+          "NVIDIA GeForce GTX 1060 6GB, 6144 MiB"
+        ],
+        "gpu_advisory_note": "advisory only; hardware is not attested",
+        "hostname": "omarchy",
+        "machine": "x86_64",
+        "platform": "Linux-7.3.6-17-omarchy-x86_64-with-glibc2.44",
+        "processor": "",
+        "python": "3.14.10"
+      },
+      "isolation": {
+        "candidate_linux_namespaces": true,
+        "inherited_env_allowlist": [
+          "PATH",
+          "LD_LIBRARY_PATH",
+          "CUDA_HOME",
+          "CUDA_VISIBLE_DEVICES",
+          "NVIDIA_VISIBLE_DEVICES",
+          "LANG",
+          "LC_ALL",
+          "TZ"
+        ],
+        "inkwell_env_inherited": false,
+        "manifest_env_keys": [],
+        "per_episode_or_session_home": true,
+        "prompt_delivery": "single prompt file in temporary cwd",
+        "server_unix_socket_transport": false
+      },
+      "policy": {
+        "max_output_bytes": 262144,
+        "serve_tasks_per_round": null,
+        "server_startup_timeout_s": 60.0,
+        "timeout_s": 30.0
+      },
+      "sampling": {
+        "max_tokens": 1024,
+        "min_p": 0.05,
+        "seed_base": 42,
+        "stop": [],
+        "temperature": 0.7,
+        "top_k": 40,
+        "top_p": 0.95
+      },
+      "surface": "run",
+      "timestamp_utc": "2026-12-16T15:09:01.439020+00:00"
+    },
+    "qualification": {
+      "all_qualified": true,
+      "tasks": [
+        {
+          "checks": [
+            {
+              "failed": [],
+              "label": "reference",
+              "passed": true
+            },
+            {
+              "failed": [
+                {
+                  "name": "search:visible_items",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "search:count_text",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "category:count_text",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "combined:visible_items",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "combined:count_text",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "reset:search_value",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "nomatch:visible_items",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "nomatch:count_text",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "nomatch:empty_visibility",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "search:visible_items",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "search:count_text",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "category:count_text",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "combined:visible_items",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "combined:count_text",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "reset:search_value",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "nomatch:visible_items",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "nomatch:count_text",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "nomatch:empty_visibility",
+                  "viewport": "mobile"
+                }
+              ],
+              "label": "null_page",
+              "passed": false
+            },
+            {
+              "error": "empty_html",
+              "label": "null_empty",
+              "passed": false
+            }
+          ],
+          "evaluator_version": "1.0.0",
+          "family": "filter_state",
+          "kind": "inkwell-eval-qualification",
+          "null_empty": {
+            "error": "empty_html",
+            "passed": false
+          },
+          "null_page": {
+            "failed_check_count": 18,
+            "passed": false,
+            "sample_failed_checks": [
+              {
+                "detail": "missing=[] actual=[\"t2d7cd0-item-0\",\"t2d7cd0-item-1\",\"t2d7cd0-item-2\",\"t2d7cd0-item-3\",\"t2d7cd0-item-4\",\"t2d7cd0-item-5\",\"t2d7cd0-item-6\",\"t2d7cd0-item-7\"] expected=[\"t2d7cd0-item-1\"]",
+                "name": "search:visible_items",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "got=\"Showing 8 of 8 items\" expected=\"Showing 1 of 8 items\"",
+                "name": "search:count_text",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "got=\"Showing 8 of 8 items\" expected=\"Showing 3 of 8 items\"",
+                "name": "category:count_text",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "missing=[] actual=[\"t2d7cd0-item-0\",\"t2d7cd0-item-3\",\"t2d7cd0-item-6\"] expected=[\"t2d7cd0-item-0\"]",
+                "name": "combined:visible_items",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "got=\"Showing 8 of 8 items\" expected=\"Showing 1 of 8 items\"",
+                "name": "combined:count_text",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "value=\"mUG\"",
+                "name": "reset:search_value",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "missing=[] actual=[\"t2d7cd0-item-0\",\"t2d7cd0-item-1\",\"t2d7cd0-item-2\",\"t2d7cd0-item-3\",\"t2d7cd0-item-4\",\"t2d7cd0-item-5\",\"t2d7cd0-item-6\",\"t2d7cd0-item-7\"] expected=[]",
+                "name": "nomatch:visible_items",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "got=\"Showing 8 of 8 items\" expected=\"Showing 0 of 8 items\"",
+                "name": "nomatch:count_text",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "visible=false expected=true",
+                "name": "nomatch:empty_visibility",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "missing=[] actual=[\"t2d7cd0-item-0\",\"t2d7cd0-item-1\",\"t2d7cd0-item-2\",\"t2d7cd0-item-3\",\"t2d7cd0-item-4\",\"t2d7cd0-item-5\",\"t2d7cd0-item-6\",\"t2d7cd0-item-7\"] expected=[\"t2d7cd0-item-1\"]",
+                "name": "search:visible_items",
+                "viewport": "mobile"
+              }
+            ]
+          },
+          "oracle_driver_sha256": "86a860d9ec36891a727e256b47761e683c125c2edb6c20e6e36f82758dc9a171",
+          "qualified": true,
+          "reference": {
+            "check_count": 72,
+            "failed_check_count": 0,
+            "failed_checks": [],
+            "passed": true
+          },
+          "schema_version": 1,
+          "task_id": "html-edit-000-filter_state-bd8f4af1",
+          "viewports": [
+            "desktop",
+            "mobile"
+          ]
+        },
+        {
+          "checks": [
+            {
+              "failed": [],
+              "label": "reference",
+              "passed": true
+            },
+            {
+              "failed": [
+                {
+                  "name": "all_invalid:field_errors_and_aria",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "all_invalid:focus_first_invalid",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "partial_email:field_errors_and_aria",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "partial_email:focus_first_invalid",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "two_invalid:field_errors_and_aria",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "two_invalid:focus_first_invalid",
+                  "viewport": "desktop"
+                },
+                {
+                  "name": "all_invalid:field_errors_and_aria",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "all_invalid:focus_first_invalid",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "partial_email:field_errors_and_aria",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "partial_email:focus_first_invalid",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "two_invalid:field_errors_and_aria",
+                  "viewport": "mobile"
+                },
+                {
+                  "name": "two_invalid:focus_first_invalid",
+                  "viewport": "mobile"
+                }
+              ],
+              "label": "null_page",
+              "passed": false
+            },
+            {
+              "error": "empty_html",
+              "label": "null_empty",
+              "passed": false
+            }
+          ],
+          "evaluator_version": "1.0.0",
+          "family": "form_validation",
+          "kind": "inkwell-eval-qualification",
+          "null_empty": {
+            "error": "empty_html",
+            "passed": false
+          },
+          "null_page": {
+            "failed_check_count": 12,
+            "passed": false,
+            "sample_failed_checks": [
+              {
+                "detail": "age:error_not_visible; age:error_text_empty; age:aria-invalid=null; age:aria-describedby=null; name:aria-invalid=null; name:aria-describedby=null; email:aria-invalid=null; email:aria-describedby=null",
+                "name": "all_invalid:field_errors_and_aria",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "active=submit-t54b078 expected=age-t54b078",
+                "name": "all_invalid:focus_first_invalid",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "email:aria-invalid=null; email:aria-describedby=null",
+                "name": "partial_email:field_errors_and_aria",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "active=submit-t54b078 expected=email-t54b078",
+                "name": "partial_email:focus_first_invalid",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "age:error_not_visible; age:error_text_empty; age:aria-invalid=null; age:aria-describedby=null; name:aria-invalid=null; name:aria-describedby=null",
+                "name": "two_invalid:field_errors_and_aria",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "active=submit-t54b078 expected=age-t54b078",
+                "name": "two_invalid:focus_first_invalid",
+                "viewport": "desktop"
+              },
+              {
+                "detail": "age:error_not_visible; age:error_text_empty; age:aria-invalid=null; age:aria-describedby=null; name:aria-invalid=null; name:aria-describedby=null; email:aria-invalid=null; email:aria-describedby=null",
+                "name": "all_invalid:field_errors_and_aria",
+                "viewport": "mobile"
+              },
+              {
+                "detail": "active=submit-t54b078 expected=age-t54b078",
+                "name": "all_invalid:focus_first_invalid",
+                "viewport": "mobile"
+              },
+              {
+                "detail": "email:aria-invalid=null; email:aria-describedby=null",
+                "name": "partial_email:field_errors_and_aria",
+                "viewport": "mobile"
+              },
+              {
+                "detail": "active=submit-t54b078 expected=email-t54b078",
+                "name": "partial_email:focus_first_invalid",
+                "viewport": "mobile"
+              }
+            ]
+          },
+          "oracle_driver_sha256": "86a860d9ec36891a727e256b47761e683c125c2edb6c20e6e36f82758dc9a171",
+          "qualified": true,
+          "reference": {
+            "check_count": 36,
+            "failed_check_count": 0,
+            "failed_checks": [],
+            "passed": true
+          },
+          "schema_version": 1,
+          "task_id": "html-edit-001-form_validation-e8ec7f39",
+          "viewports": [
+            "desktop",
+            "mobile"
+          ]
+        }
+      ]
+    },
+    "schema_version": 1,
+    "status": "pass",
+    "suite": {
+      "families": [
+        "filter_state",
+        "form_validation"
+      ],
+      "name": "html-edit-v1",
+      "suite_seed": 2026,
+      "task_count": 2,
+      "tasks": [
+        {
+          "broken_sha256": "757674abd2e884a14246c91e294c6a8791227128bb3f81860a9134f953dc6fe4",
+          "family": "filter_state",
+          "generation_seed": 5652291786371975921,
+          "id": "html-edit-000-filter_state-bd8f4af1",
+          "index": 0,
+          "prompt_sha256": "28f880694db837a6efff0d2224e2763ff6b9fe4898632645358bbb1153458748",
+          "request_seed": 42,
+          "request_sha256": "a3b9fa96aa22bd033abf823697635984971d06423fbef1e6156d27f268f5e583",
+          "seed": 42
+        },
+        {
+          "broken_sha256": "9c1f06e572a5520b2ac857e0f4291d989b612ac65a717c1d7856bc09269080f1",
+          "family": "form_validation",
+          "generation_seed": 2874661867554111289,
+          "id": "html-edit-001-form_validation-e8ec7f39",
+          "index": 1,
+          "prompt_sha256": "3274674b9c2be7b11ac2d651985c705375699c92b43e64e9f3a1c8ae394c4c39",
+          "request_seed": 43,
+          "request_sha256": "9abe6103b7862e90f6024060237505336f19271d7a39579bbfbf1d9dc53455e3",
+          "seed": 43
+        }
+      ]
+    },
+    "timestamp_utc": "2026-12-16T15:09:01.439020+00:00",
+    "trust": {
+      "anchor_path": "/fixtures/inkwell-official/anchor.json",
+      "anchor_sha256": "ce90da9eead707782ea070031c777fc70f4ea611d95fe75e478be9885e7a439c",
+      "baseline_binary_sha256_actual": "e8b7a1677d79565bf2374e8ba7466e6140e2af2c18e170496549e58f86fd16c2",
+      "baseline_binary_sha256_expected": "e8b7a1677d79565bf2374e8ba7466e6140e2af2c18e170496549e58f86fd16c2",
+      "candidate_binary_sha256": "49ac2afe89e3fe432b62e5e7ce32c6786a45611e761d1360b32a674122abb0b0",
+      "checkpoint_sha256_actual": "7558e519cdb49b45618fb3f211384a5311181a9da59e7ddb230d0e86d6f0b7de",
+      "checkpoint_sha256_expected": "7558e519cdb49b45618fb3f211384a5311181a9da59e7ddb230d0e86d6f0b7de",
+      "grader_files_verified": true,
+      "manifest_path": "/fixtures/inkwell-official/manifest.json",
+      "manifest_sha256": "1092be29a7aa489ea1a9aecf86a46418a0dfa6bb6c697350fa91bc950be00768"
+    },
+    "verdict": "ACCEPT (SPEEDUP)"
+  }
+}

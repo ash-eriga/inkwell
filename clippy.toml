@@ -10,3 +10,8 @@ max-fn-params-bools = 0
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-print-in-tests = true
+
+disallowed-methods = [
+    { path = "std::env::var", reason = "Read runtime configuration through inkwell_core::runtime_config::RuntimeConfig instead of ad-hoc std::env::var" },
+    { path = "std::env::var_os", reason = "Read runtime configuration through inkwell_core::runtime_config::RuntimeConfig instead of ad-hoc std::env::var" },
+]

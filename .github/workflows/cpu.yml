@@ -1,0 +1,44 @@
+name: CPU checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.93.1 --profile minimal --component clippy
+      - run: rustup run 1.93.1 sh scripts/verify-cpu.sh
+  eval-replays:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install browser test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap socat
+          npm install --prefix "$RUNNER_TEMP/inkwell-browser" --ignore-scripts --no-audit --no-fund playwright@1.58.0
+          "$RUNNER_TEMP/inkwell-browser/node_modules/.bin/playwright" install --with-deps chromium
+      - name: Install Pi for sandboxed integration tests
+        run: |
+          archive="$RUNNER_TEMP/pi-linux-x64.tar.gz"
+          curl --fail --silent --show-error --location --output "$archive" \
+            https://github.com/earendil-works/pi/releases/download/v1.10.0/pi-linux-x64.tar.gz
+          printf '%s  %s\n' 9d3ab63c88f9974b74526b206592f50b2ef6e5858a5016d174a0234b28a6bd82 "$archive" | sha256sum --check --strict
+          sudo mkdir -p /usr/lib/inkwell-pi
+          sudo tar -xzf "$archive" -C /usr/lib/inkwell-pi --strip-components=1 --no-same-owner
+          sudo ln -s /usr/lib/inkwell-pi/pi /usr/bin/pi
+          test "$(PI_SKIP_VERSION_CHECK=1 /usr/bin/pi --version)" = 1.10.0
+      - name: Run evaluator and browser replays
+        run: |
+          export PLAYWRIGHT_MODULE="$RUNNER_TEMP/inkwell-browser/node_modules/playwright"
+          python3 -B -m unittest discover -s eval/tests -v
+          python3 -B eval/evaluator.py replay --fixtures-dir eval/tests/replays

@@ -1,206 +1,254 @@
-//! Compile the CUDA kernels for `sm_61` with the same toolchain recipe
-//! as the llama.cpp baseline (local cuda-12.6 toolkit).
+//! Builds CUDA kernels and caches compiled translation units.
+
+#![allow(
+    clippy::map_unwrap_or,
+    clippy::manual_assert,
+    clippy::too_many_lines,
+    clippy::items_after_statements,
+    clippy::redundant_closure_for_method_calls,
+    clippy::multiple_crate_versions
+)]
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
 
-fn exists_or_env(envs: &[&str], default: &Path) -> PathBuf {
-    for e in envs {
-        if let Ok(v) = std::env::var(e) {
-            if !v.is_empty() {
-                return PathBuf::from(v);
-            }
-        }
-    }
-    default.to_path_buf()
-}
+const DEFAULT_CUDA_HOME: &str = "/home/ash/lfm-gtx1060-bench/cuda-12.6";
+const DEFAULT_CUDA_CC: &str = "/usr/bin/clang++";
+const ARCH: &str = "sm_61";
 
-fn first_existing(envs: &[&str], candidates: &[PathBuf], fallback: &str) -> PathBuf {
-    for e in envs {
-        println!("cargo:rerun-if-env-changed={e}");
-        if let Ok(v) = std::env::var(e) {
-            if !v.is_empty() {
-                return PathBuf::from(v);
-            }
-        }
-    }
-    for c in candidates {
-        if c.exists() {
-            return c.clone();
-        }
-    }
-    PathBuf::from(fallback)
-}
+#[path = "build_support/cache.rs"]
+mod cache;
+use cache::{fingerprint, lock, publish_archive};
+#[path = "build_support/compile.rs"]
+mod compile;
+use compile::{CLANG_FLAGS, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps};
+#[path = "build_support/cubin.rs"]
+mod cubin;
+use cubin::{NVCC_ENV, embed, nvcc_compile, q4_compile};
 
+#[cfg(test)]
+#[path = "build_support/tests.rs"]
+mod tests;
+
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn main() {
-    // Overridable via env vars (see third_party/ggml/README.md).
-    let env = |k: &str, d: &str| {
-        println!("cargo:rerun-if-env-changed={k}");
-        std::env::var(k).unwrap_or_else(|_| d.to_string())
-    };
-    let home = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()));
-    let cuda = first_existing(
-        &["INKWELL_CUDA_HOME", "CUDA_HOME", "CUDA_PATH"],
-        &[
-            home.join("lfm-gtx1060-bench/cuda-12.6"),
-            PathBuf::from("/usr/local/cuda"),
-            PathBuf::from("/opt/cuda"),
-        ],
-        "/usr/local/cuda",
-    );
-    let gxx = first_existing(
-        &["INKWELL_CXX", "CXX"],
-        &[home.join(".local/share/mise/installs/conda-gxx-linux-64/13.4.0/bin/x86_64-conda-linux-gnu-g++")],
-        "g++",
-    );
-    let nvcc = cuda.join("bin/nvcc");
-    assert!(
-        nvcc.is_file(),
-        "nvcc not found at {} — install CUDA Toolkit 12.x or set INKWELL_CUDA_HOME",
-        nvcc.display()
-    );
-    let out = std::env::var("OUT_DIR").expect("OUT_DIR");
-    let outdir = Path::new(&out);
-    let src = Path::new("src/kernels.cu");
-    let prefill_src = Path::new("src/prefill.cu");
-    let ch2dir = Path::new("../../opt/kbench/ch2");
+    let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let profile = out_dir.ancestors().nth(3).expect("Cargo profile directory");
+    let target_dir = profile.parent().expect("Cargo target directory");
+    let cuda_home = env::var_os("INKWELL_CUDA_HOME").or_else(|| env::var_os("CUDA_HOME"))
+        .map_or_else(|| PathBuf::from(DEFAULT_CUDA_HOME), PathBuf::from);
+    let cc = env::var("INKWELL_CUDA_CC")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(DEFAULT_CUDA_CC));
+    let cuda_lib = cuda_home.join("targets/x86_64-linux/lib");
+    let nvcc = env::var_os("NVCC").map_or_else(|| cuda_home.join("bin/nvcc"), PathBuf::from);
+    let gxx = env::var_os("INKWELL_NVCC_CXX").map_or_else(|| PathBuf::from(
+        "/home/ash/.local/share/mise/installs/conda-gxx-linux-64/13.4.0/bin/x86_64-conda-linux-gnu-g++",
+    ), PathBuf::from);
 
-    println!("cargo:rerun-if-changed={}", src.display());
-    println!("cargo:rerun-if-changed={}", prefill_src.display());
-    println!("cargo:rerun-if-changed=src/gpu_caps.cuh");
-    println!("cargo:rerun-if-changed=src/prefill_fp16.cuh");
-    println!("cargo:rerun-if-changed=src/prefill_tc_i8.cuh");
-    println!("cargo:rerun-if-changed=src/attn_kvq_gqa3.cuh");
-    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/build_nopless.py");
-    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/reasm_loop_ranges.py");
-    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/reasm_remove_loop_nops.py");
-    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/reasm_assemble_with_repos.py");
-    println!("cargo:rerun-if-changed=../../opt/kbench/ch2/patch_sass.py");
-    println!("cargo:rerun-if-changed=src/decode_fuse.cuh");
-    println!("cargo:rerun-if-changed=src/exl3_gemv_pascal.cuh");
-    println!("cargo:rerun-if-changed={}", ch2dir.join("build_nopless.py").display());
-    println!("cargo:rerun-if-changed={}", ch2dir.join("patch_sass.py").display());
-    println!("cargo:rerun-if-changed={}", ch2dir.join("reasm_remove_loop_nops.py").display());
-    println!("cargo:rerun-if-changed={}", ch2dir.join("reasm_augment_repos.py").display());
-    println!("cargo:rerun-if-changed={}", ch2dir.join("reasm_assemble_with_repos.py").display());
-    println!("cargo:rerun-if-env-changed=INKWELL_NVCC_DEFS");
-    println!("cargo:rerun-if-env-changed=INKWELL_CUDA_ARCHS");
-    println!("cargo:rerun-if-env-changed=INKWELL_CUASM_ROOT");
-    println!("cargo:rerun-if-env-changed=CUASMROOT");
-    println!("cargo:rerun-if-env-changed=INKWELL_CUASM_PYTHON");
-    println!("cargo:rerun-if-env-changed=VENVPY");
-
-    // Multi-architecture CUDA fatbin: Pascal (sm_61, primary/tuned) plus
-    // experimental Turing/Ampere/Ada/Hopper CUBINs and PTX forward-compat.
-    let archs_s = env("INKWELL_CUDA_ARCHS", "60,61,75,80,86,89,90");
-    println!("cargo:rustc-env=INKWELL_COMPILED_ARCHS={archs_s}");
-    let mut gencodes: Vec<String> = Vec::new();
-    let mut max_arch: u32 = 61;
-    for tok in archs_s.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(a) = tok.parse::<u32>() {
-            if a > max_arch { max_arch = a; }
-        }
-        gencodes.push("-gencode".into());
-        gencodes.push(format!("arch=compute_{tok},code=sm_{tok}"));
+    for name in ["CUDA_HOME", "INKWELL_CUDA_HOME", "INKWELL_CUDA_CC", "INKWELL_CUDA_ARCH", "INKWELL_CUDA_CACHE_DIR", "NVCC", "INKWELL_NVCC_CXX"] {
+        println!("cargo:rerun-if-env-changed={name}");
     }
-    // Emit PTX for the highest target so newer GPUs (e.g. Blackwell) can JIT.
-    gencodes.push("-gencode".into());
-    gencodes.push(format!("arch=compute_{max_arch},code=compute_{max_arch}"));
-    println!("cargo:rustc-env=INKWELL_COMPILED_PTX={max_arch}");
+    println!("cargo:rerun-if-changed={}", manifest.join("build.rs").display());
+    for helper in ["cache", "compile", "cubin"] {
+        println!("cargo:rerun-if-changed={}", manifest.join(format!("build_support/{helper}.rs")).display());
+    }
+    println!("cargo:rerun-if-changed={}", cc.display());
 
-    let nvcc_threads = env("INKWELL_NVCC_THREADS", "4");
+    let arch = env::var("INKWELL_CUDA_ARCH").unwrap_or_else(|_| ARCH.to_string());
 
-    let obj = format!("{out}/kernels.o");
-    let status = Command::new(&nvcc)
-        .args([
-            "-O3", "-std=c++17", "--use_fast_math",
-            "--threads", &nvcc_threads,
-            "-ccbin", gxx.to_str().expect("gxx path"),
-        ])
-        .args(&gencodes)
-        .args(["-c", &src.to_string_lossy(), "-o", &obj])
-        .args(std::env::var("INKWELL_NVCC_DEFS").map(|d| d.split(',').map(|x| format!("-D{}", x)).collect::<Vec<_>>()).unwrap_or_default())
-        .status()
-        .expect("nvcc");
-    assert!(status.success(), "nvcc failed");
+    if !cc.exists() {
+        panic!(
+            "CUDA host compiler not found at {}. Set INKWELL_CUDA_CC to clang++.",
+            cc.display()
+        );
+    }
+    if !cuda_lib.join("libcudart.so").exists() {
+        panic!("libcudart.so not found under {}", cuda_lib.display());
+    }
+    assert!(nvcc.is_file(), "nvcc not found at {}; set NVCC to its path", nvcc.display());
+    assert!(gxx.is_file(), "nvcc host C++ compiler not found at {}; set INKWELL_NVCC_CXX to a compatible compiler", gxx.display());
 
-    let prefill_obj = format!("{out}/prefill.o");
-    let status = Command::new(&nvcc)
-        .args([
-            "-O3", "-std=c++17", "--use_fast_math",
-            "--threads", &nvcc_threads,
-            "-ccbin", gxx.to_str().expect("gxx path"),
-        ])
-        .args(&gencodes)
-        .args(["-c", &prefill_src.to_string_lossy(), "-o", &prefill_obj])
-        .status()
-        .expect("nvcc prefill");
-    assert!(status.success(), "nvcc prefill failed");
+    let kernels = manifest.join("kernels");
+    let include = kernels.join("include");
+    let cache_root = env::var_os("INKWELL_CUDA_CACHE_DIR").map_or_else(|| target_dir.join("inkwell-cuda-cache"), PathBuf::from);
+    let cache = cache_root.join("artifacts-v1");
+    fs::create_dir_all(&cache).expect("create CUDA cache dir");
+    let _cache_guard = lock(&cache.join(".lock"));
 
-    // Optional fail-closed CH2 artifact: transform a copy of the cubin embedded
-    // in this exact object, never the runtime-linked object itself.  Any missing
-    // tool or failed structural check leaves no real cubin and the empty embedded
-    // payload below disables the runtime path.
-    let real_cubin = outdir.join("ch2nopless.real.cubin");
-    let _ = std::fs::remove_file(&real_cubin);
-    let cuasm_root = exists_or_env(&["INKWELL_CUASM_ROOT", "CUASMROOT"], &home.join(".cache/inkwell-sass-reasm/CuAssembler"));
-    let cuasm_py = exists_or_env(&["INKWELL_CUASM_PYTHON", "VENVPY"], &home.join(".cache/inkwell-sass-reasm/cuasm-venv/bin/python"));
-    if !cuasm_root.join("bin/cuasm.py").is_file() || !cuasm_py.is_file() {
-        println!("cargo:warning=ch2nopless: CuAssembler unavailable; using the normal ptxas kernel (set INKWELL_CUASM_ROOT/INKWELL_CUASM_PYTHON or populate ~/.cache/inkwell-sass-reasm)");
-    } else {
-        let gen = ch2dir.join("build_nopless.py");
-        let work = outdir.join("ch2nopless-work");
-        let r = Command::new(&cuasm_py)
-            .args([gen.to_str().expect("generator path"), &obj])
-            .arg(&real_cubin)
-            .arg(&work)
-            .arg(cuda.to_str().expect("cuda path"))
-            .output()
-            .expect("ch2nopless generator");
-        if !r.status.success() || !real_cubin.is_file() {
-            let _ = std::fs::remove_file(&real_cubin);
-            let mut note = String::from_utf8_lossy(&r.stdout).lines().next().unwrap_or("ch2nopless: disabled: generator failed").to_owned();
-            if let Ok(f) = std::fs::read_to_string(work.join("failure.txt")) {
-                if let Some(line) = f.lines().next() {
-                    if !line.is_empty() && !note.contains(line) { note = format!("ch2nopless: disabled: {line}"); }
-                }
+    let cubin = manifest.join("cubin");
+    // Cargo must also notice translation units added after the last scan.
+    for dir in collect_dirs(&kernels).into_iter().chain(collect_dirs(&cubin)) {
+        println!("cargo:rerun-if-changed={}", dir.display());
+    }
+    let sources = collect_files(&kernels, &["cu"]);
+    assert!(!sources.is_empty(), "no .cu kernels found in {}", kernels.display());
+    let headers = [kernels.as_path(), cubin.as_path()].into_iter()
+        .flat_map(|dir| collect_files(dir, &["h", "cuh"]))
+        .collect::<Vec<_>>();
+    for path in sources.iter().chain(&headers).chain(&collect_files(&cubin, &["cu"])) {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    let cc_version = compiler_version(&cc);
+    let cc_version = String::from_utf8_lossy(&cc_version);
+    let mut flags = vec!["-x", "cuda", "-I", "-c", "-o", &arch, &cc_version];
+    flags.extend(CLANG_FLAGS);
+    let tool_key = fingerprint(&[&cc], &flags, cache::sdk_fingerprint(&cuda_home)).expect("hash CUDA compiler and SDK");
+    let cuda_path = cuda_home.to_string_lossy();
+    let include_path = include.to_string_lossy();
+    let mut objects = Vec::new();
+    let mut jobs = Vec::new();
+    for src in &sources {
+        let deps = local_deps(src, std::slice::from_ref(&include), &headers);
+        let paths = std::iter::once(src.as_path()).chain(deps.iter().map(PathBuf::as_path)).collect::<Vec<_>>();
+        let key = fingerprint(&paths, &[&cuda_path, &include_path], tool_key).expect("hash CUDA inputs");
+        let stem = src.file_stem().expect("source stem").to_string_lossy();
+        let artifact_dir = cache.join(format!("{key:016x}"));
+        fs::create_dir_all(&artifact_dir).expect("create artifact directory");
+        let obj = artifact_dir.join(format!("{stem}.o"));
+        if !obj.is_file() {
+            jobs.push(Job { src: src.clone(), tmp: obj.with_extension("tmp"), obj: obj.clone() });
+        }
+        objects.push(obj);
+    }
+
+    if !jobs.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(jobs.len())
+            .max(1);
+        let next = AtomicUsize::new(0);
+        let failed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let jobs = &jobs;
+                let next = &next;
+                let failed = &failed;
+                let cc = &cc;
+                let cuda_home = &cuda_home;
+                let include = &include;
+                let arch = &arch;
+                scope.spawn(move || loop {
+                    let i = next.fetch_add(1, Ordering::SeqCst);
+                    if i >= jobs.len() {
+                        break;
+                    }
+                    if !compile_one(&jobs[i], cc, arch, cuda_home, include) {
+                        failed.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
             }
-            println!("cargo:warning={note}");
+        });
+        assert!(
+            failed.load(Ordering::SeqCst) == 0,
+            "clang CUDA failed for {} translation unit(s)",
+            failed.load(Ordering::SeqCst)
+        );
+    }
+
+    let archive = out_dir.join("libinkwell_cuda.a");
+    let ch2 = manifest.join("ch2");
+    for tool in [&nvcc, &gxx, &ch2.join("build_nopless.py")] {
+        if tool.is_file() {
+            println!("cargo:rerun-if-changed={}", tool.display());
+        }
+    }
+    for name in NVCC_ENV {
+        println!("cargo:rerun-if-env-changed={name}");
+    }
+    let mut extra_objects = Vec::new();
+    {
+        let env = NVCC_ENV.iter().map(|name| format!("{:?}", env::var_os(name))).collect::<Vec<_>>();
+        let env = env.iter().map(String::as_str).collect::<Vec<_>>();
+        let version = compiler_version(&nvcc);
+        let version = String::from_utf8_lossy(&version);
+        let mut env = env;
+        env.push(&version);
+        let tools = fingerprint(&[&nvcc, &gxx], &env, 0);
+        // The previous cache compiled CH2 and aux with fast math. Keep those
+        // binaries out of the new archive even when source mtimes are unchanged.
+        let modules = out_dir.join("nvcc-strict");
+        fs::create_dir_all(&modules).expect("create cubin cache");
+        let moe_src = cubin.join("exl3_moe_cubin.cu");
+        if moe_src.is_file() {
+            let obj = modules.join("exl3_moe_cubin.o");
+            nvcc_compile(&cache, &nvcc, &gxx, &moe_src, "-c", &obj, &[], tools);
+            let cuasm = Path::new("/home/ash/.cache/inkwell-sass-reasm/CuAssembler/bin/cuasm.py");
+            let python = Path::new("/home/ash/.cache/inkwell-sass-reasm/cuasm-venv/bin/python");
+            let payload = modules.join("ch2nopless.payload");
+            let real = modules.join("ch2nopless.real.cubin");
+            let mut usable = false;
+            if cuasm.is_file() && python.is_file() {
+                let _ = fs::remove_file(&real);
+                let result = Command::new(python)
+                    .arg(ch2.join("build_nopless.py"))
+                    .arg(&obj)
+                    .arg(&real)
+                    .arg(modules.join("ch2nopless-work"))
+                    .arg(&cuda_home)
+                    .output()
+                    .expect("ch2nopless generator");
+                usable = result.status.success() && real.is_file();
+                if !usable {
+                    let note = String::from_utf8_lossy(&result.stdout);
+                    println!("cargo:warning=ch2nopless: {}", note.lines().next().unwrap_or("failed"));
+                }
+            } else {
+                println!("cargo:warning=ch2nopless: CuAssembler unavailable; MoE gemv uses the clang-built kernel");
+            }
+            if usable {
+                let bytes = fs::read(&real).expect("read generated ch2nopless payload");
+                if fs::read(&payload).as_deref().ok() != Some(bytes.as_slice()) {
+                    fs::rename(&real, &payload).expect("publish ch2nopless payload");
+                }
+            } else if !fs::metadata(&payload).is_ok_and(|m| m.len() == 0) {
+                fs::write(&payload, []).expect("write empty ch2nopless payload");
+            }
+            extra_objects.push(obj);
+            extra_objects.push(embed(&gxx, &modules, "ch2nopless", &payload, tools));
+        }
+
+        let aux_src = cubin.join("exl3_aux_cubin.cu");
+        if aux_src.is_file() {
+            let payload = modules.join("exl3_aux.cubin");
+            let host = modules.join("exl3_aux_host.o");
+            for (mode, out) in [("-cubin", &payload), ("-c", &host)] {
+                nvcc_compile(&cache, &nvcc, &gxx, &aux_src, mode, out, &[], tools);
+            }
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "ch2aux", &payload, tools));
+        }
+
+        let q4_src = cubin.join("exl3_q4_cubin.cu");
+        if q4_src.is_file() {
+            let payload = modules.join("exl3_q4.cubin");
+            let host = modules.join("exl3_q4_cubin.o");
+            let outputs = [("-cubin", payload.as_path()), ("-c", host.as_path())];
+            q4_compile(&cache, &nvcc, &gxx, &manifest, &q4_src, &outputs, tools);
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "q4c", &payload, tools));
         }
     }
 
-    // Embed the optional cubin as a byte range in the static kernel library.  An
-    // empty range is emitted when generation failed, so no driver module load is
-    // attempted and normal runtime compilation remains the only kernel.
-    let payload = outdir.join("ch2nopless.payload");
-    if real_cubin.is_file() {
-        std::fs::copy(&real_cubin, &payload).expect("copy ch2nopless payload");
-    } else {
-        std::fs::write(&payload, []).expect("write empty ch2nopless payload");
-    }
-    let asm = outdir.join("ch2nopless_embed.s");
-    let payload_escaped = payload.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-    std::fs::write(&asm, format!(
-        ".section .rodata\n.global ink_ch2nopless_cubin_start\nink_ch2nopless_cubin_start:\n.incbin \"{payload_escaped}\"\n.global ink_ch2nopless_cubin_end\nink_ch2nopless_cubin_end:\n"
-    )).expect("write ch2nopless assembly");
-    let embed_obj = format!("{out}/ch2nopless_embed.o");
-    let status = Command::new(gxx)
-        .args(["-x", "assembler", "-c"])
-        .arg(&asm)
-        .args(["-o", &embed_obj])
-        .status()
-        .expect("assemble ch2nopless embed");
-    assert!(status.success(), "ch2nopless embed assembly failed");
+    objects.extend(extra_objects);
+    publish_archive(&out_dir, &archive, &objects);
 
-    let lib = format!("{out}/libinkwell_kernels.a");
-    let status = Command::new("ar")
-        .args(["rcs", &lib, &obj, &prefill_obj, &embed_obj])
-        .status()
-        .expect("ar");
-    assert!(status.success(), "ar failed");
-
-    println!("cargo:rustc-link-search={out}");
-    println!("cargo:rustc-link-lib=static=inkwell_kernels");
-    println!("cargo:rustc-link-search={}/lib64", cuda.display());
+println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=inkwell_cuda");
+    println!("cargo:lib_dir={}", cuda_lib.display());
+    println!("cargo:rustc-link-search=native={}", cuda_lib.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
+    // the CH2 nopless module (nvcc TU) loads its cubin through the driver API
     println!("cargo:rustc-link-lib=dylib=cuda");
+    // cargo run / cargo test must work without LD_LIBRARY_PATH, including
+    // from `target/`.
+    println!("cargo:rustc-link-arg=-Wl,-rpath,{}", cuda_lib.display());
+    println!("cargo:rustc-link-arg=-Wl,--no-as-needed");
 }

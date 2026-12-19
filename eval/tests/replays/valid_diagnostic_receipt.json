@@ -1,0 +1,49 @@
+{
+  "expect_valid": true,
+  "expected_error_contains": [],
+  "name": "valid_diagnostic_receipt",
+  "receipt": {
+    "cells": {
+      "diagnostic": {
+        "comparison": {
+          "contract_match": true,
+          "metrics": {
+            "baseline": {
+              "cost_per_solved_ms": 100.0,
+              "resolved": 1,
+              "total_tasks": 1
+            },
+            "candidate": {
+              "cost_per_solved_ms": 50.0,
+              "resolved": 1,
+              "total_tasks": 1
+            },
+            "cost_per_solved_delta_pct": -50.0
+          },
+          "reasons": [
+            "faster"
+          ],
+          "verdict": "ACCEPT (SPEEDUP)"
+        }
+      }
+    },
+    "certification": {
+      "not_certified": [
+        "not official"
+      ],
+      "note": "Diagnostic run only. Never cite as an official Inkwell result.",
+      "official": false,
+      "reasons": [
+        "no manifest or trust anchor"
+      ]
+    },
+    "diagnostic_label": "fixture",
+    "evaluator_version": "1.0.0",
+    "kind": "inkwell-eval-diagnostic",
+    "official": false,
+    "schema_version": 1,
+    "status": "diagnostic",
+    "timestamp_utc": "2026-01-01T00:00:00+00:00",
+    "verdict": "DIAGNOSTIC ACCEPT (SPEEDUP)"
+  }
+}

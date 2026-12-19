@@ -1,0 +1,38 @@
+//! Routed-expert dispatch: the host LFU pager over per-layer VRAM banks,
+//! demand fills through pinned staging, and the per-expert EXL3 decode chain
+//! (`had_in -> gemv -> had_out -> swiglu -> had_in -> gemv -> had_out`).
+//!
+//! The pager (inkwell-pager) is the single source of truth for slot
+//! ownership; the fused `inkwell_exl3_moe_experts` kernel later replaces the
+//! per-expert chain at this one call site (`experts_forward`), with the
+//! descriptor table built host-side from the same slot math.
+
+use inkwell_core::{Error, Result};
+use inkwell_cuda::arena::{DeviceSlice, PinnedBlock, PinnedRing};
+use inkwell_cuda::exl3;
+use inkwell_cuda::qwen4 as k;
+use inkwell_cuda::stream::{CudaEvent, CudaStream};
+use inkwell_cuda::sys;
+use inkwell_pager::Pager;
+use inkwell_st::{ModelDir, TensorEntry};
+
+use super::dp::Dp;
+use super::profile;
+use super::state::{nky_of, Scratch};
+use super::weights::{ExpertGeom, Weights};
+
+mod host;
+pub use host::{ExpertSources};
+pub(super) use host::{mem_available};
+mod dispatch;
+pub use dispatch::{Route, route_ids, experts_forward};
+pub(super) const NP_MAX: usize = 4;
+mod fused;
+use fused::run_fused;
+mod panel;
+pub(crate) use panel::{fill_block};
+use panel::{d2h_i32, expert_chain, grouped_cap_for, grouped_batches, run_panel};
+mod fills;
+pub(crate) use fills::{stage_fills, stage_expert_pub};
+mod direct;
+pub use direct::{experts_forward_dp};
