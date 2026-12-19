@@ -97,7 +97,7 @@ pub fn f16_to_f32(bits: u16) -> f32 {
             let bl = 32 - man.leading_zeros(); // 1..=10
             let bl = bl.cast_signed();
             let frac = man - (1 << (bl - 1));
-            let m = frac << (11 - bl);
+            let m = frac << (24 - bl);
             let biased = 102 + bl; // 127 - 24 + bl - 1
             #[expect(clippy::cast_sign_loss, reason = "biased is 103..=112")]
             let biased = biased as u32;
@@ -111,6 +111,22 @@ pub fn f16_to_f32(bits: u16) -> f32 {
             let biased = (e + 112) as u32;
             f32::from_bits(sign | (biased << 23) | (man << 13))
         }
+    }
+}
+
+#[test]
+fn binary16_conversion_matches_all_finite_values() {
+    for bits in 0..=u16::MAX {
+        let exponent = i32::from((bits >> 10) & 31);
+        let fraction = bits & 1023;
+        if exponent == 31 { continue; }
+        let magnitude = if exponent == 0 {
+            f32::from(fraction) * 2f32.powi(-24)
+        } else {
+            f32::from(1024 + fraction) * 2f32.powi(exponent - 25)
+        };
+        let expected = if bits & 0x8000 == 0 { magnitude } else { -magnitude };
+        assert_eq!(f16_to_f32(bits).to_bits(), expected.to_bits(), "{bits:#06x}");
     }
 }
 

@@ -93,3 +93,32 @@ fn oracle_covers_ties_dominance_mask_softcap_and_zero() {
     assert_eq!(oracle(&[2.0, 2.0], &[0.0, 0.0], 1, 0.5, Mode::Logits, 2.0),
         [2.0 * 1.0f32.tanh(), 2.0 * 1.5f32.tanh()]);
 }
+
+#[test]
+#[ignore = "native CUDA parity; run on the GPU validation queue"]
+fn loopcd_device_matches_oracle() {
+    use inkwell_cuda::inkling;
+    let mut c = crate::test_device::TestDevice::open();
+    for (logits, reference, mask, omega, mode, cap) in [
+        ([2.0, 2.0], [0.0, 0.0], 1u32, 0.5, Mode::Adaptive, 0.0),
+        ([100.0, 1.0], [f32::NAN, 0.0], 0, 0.5, Mode::Adaptive, 0.0),
+        ([2.0, 2.0], [f32::NAN, 0.0], 0, 0.0, Mode::Logits, 0.0),
+        ([2.0, 2.0], [0.0, 0.0], 1, 0.5, Mode::Logits, 2.0),
+        ([1.0, 3.0], [2.0, 4.0], 0, 0.4, Mode::Hidden, 0.0),
+    ] {
+        let z = c.upload_f32(&logits);
+        let r = c.upload_f32(&reference);
+        let bits = c.upload(&mask.to_le_bytes());
+        let weight = c.arena.alloc(4).unwrap();
+        let stream = &c.gpu.streams.compute;
+        inkling::loopcd(&z, &r, (mask != 0).then_some(&bits),
+            (mode == Mode::Adaptive).then_some(&weight), logits.len(), omega, mode == Mode::Hidden, stream).unwrap();
+        if cap != 0.0 {
+            inkling::softcap(&z, logits.len(), cap, stream).unwrap();
+        }
+        let expected = oracle(&logits, &reference, mask, omega, mode, cap);
+        for (actual, expected) in c.read_f32(z).into_iter().zip(expected) {
+            assert!((actual - expected).abs() < 1e-6, "{mode:?}: {actual} != {expected}");
+        }
+    }
+}

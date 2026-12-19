@@ -382,7 +382,7 @@ impl GenParams {
         p
     }
 
-    #[cfg(any(feature = "cuda", test))]
+    #[cfg(test)]
     pub(super) fn from_generation_json(bytes: &[u8]) -> Self {
         parse_generation_config(bytes)
             .map_or_else(|_| Self::default(), |declared| declared.to_params())

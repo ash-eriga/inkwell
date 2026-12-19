@@ -47,3 +47,48 @@ fn f16_dp4a_panel_and_dot_oracle() {
         }
     }
 }
+
+#[cfg(not(feature = "host-glue"))]
+#[test]
+#[ignore = "native CUDA parity; run on the GPU validation queue"]
+fn f16_dp4a_device_matches_dot_reference() {
+    const N: usize = 64;
+    const K: usize = 256;
+    let mut c = crate::test_device::TestDevice::open();
+    let value = |row: usize, col: usize| -> (u16, f32) {
+        if col < 32 {
+            return (0, 0.0);
+        }
+        match (row * 3 + col) % 5 {
+            0 => (0xd7f0, -127.0),
+            1 => (0x57f0, 127.0),
+            2 => (0x4e40, 25.0),
+            3 => (0xca00, -12.0),
+            _ => (0, 0.0),
+        }
+    };
+    let weights = (0..N).flat_map(|r| (0..K).flat_map(move |k| value(r, k).0.to_le_bytes())).collect::<Vec<_>>();
+    let w = c.upload(&weights);
+    for rows in [17, 65, 129] {
+        let input = (0..rows).flat_map(|r| (0..K).map(move |k| value(r + 1, k).1)).collect::<Vec<_>>();
+        let x = c.upload_f32(&input);
+        let y = c.upload_f32(&vec![f32::NAN; rows * N]);
+        let packed = (N + rows) * K;
+        let scratch = c.arena.alloc(packed + packed / 8).unwrap();
+        let stream = &c.gpu.streams.compute;
+        // SAFETY: all operands have exact extents, separate arena regions,
+        // and remain live through the synchronized readback.
+        let launched = unsafe {
+            super::dev::inkwell_try_gemm_f16_dp4a(w.as_const_ptr().cast(), x.as_f32(), y.as_f32(),
+                scratch.as_ptr().cast(), scratch.len(), super::n32(rows), super::n32(N), super::n32(K), stream.raw())
+        };
+        assert_eq!(launched, 1, "native DP4A path must launch");
+        super::check("DP4A parity", super::last_error()).unwrap();
+        for (r, row) in c.read_f32(y).chunks_exact(N).enumerate() {
+            for (col, actual) in row.iter().enumerate() {
+                let expected: f32 = (0..K).map(|k| value(col, k).1 * input[r * K + k]).sum();
+                assert_eq!(actual.to_bits(), expected.to_bits(), "rows={rows}, output [{r},{col}]");
+            }
+        }
+    }
+}

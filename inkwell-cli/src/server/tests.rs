@@ -694,11 +694,13 @@ fn qwen_write_sse_arrives_before_tool_close_and_keeps_typed_arguments_and_indexe
 
 #[test]
 fn qwen_malformed_tool_sse_falls_back_or_aborts_without_committing_partial_arguments() {
-    for (raw, started) in [
-        ("<tool_call>\n{\"name\":\"write\"}</tool_call>", false),
-        ("<tool_call>\n<function=write>", false),
-        ("<tool_call>\n<function=write>\n<parameter=content>\nabc", true),
-        ("<tool_call>\n<function=write>\n<parameter=content>\nabc</tool_call>", true),
+    for (raw, partial_arguments) in [
+        ("<tool_call>\n{\"name\":\"write\"}</tool_call>", None),
+        ("<tool_call>\n<function=write>", None),
+        ("<tool_call>\n<function=write>\n<parameter=content>\nabc", Some(serde_json::json!({"content": "abc"}))),
+        ("<tool_call>\n<function=write>\n<parameter=content>\nabc</tool_call>", Some(serde_json::json!({"content": "abc"}))),
+        ("<tool_call>\n<function=write>\n<parameter=content>\nabc\n</function>\n</tool_call>", Some(serde_json::json!({"content": "abc\n</function>"}))),
+        ("<tool_call>\n<function=write>\n<parameter=limit\n</function>\n</tool_call>", Some(serde_json::json!({}))),
     ] {
         let chunks = parsed_chunks(ModelKind::Qwen4_35BA3B, &[raw]);
         let server = start_family_server(ModelKind::Qwen4_35BA3B, chunks);
@@ -706,10 +708,10 @@ fn qwen_malformed_tool_sse_falls_back_or_aborts_without_committing_partial_argum
         assert_eq!(status, 200);
         let events = sse_chunks(&response);
         assert_eq!(streamed_content(&events), raw);
-        if started {
+        if let Some(partial_arguments) = partial_arguments {
             assert_eq!(events.last().unwrap()["error"]["code"], "incomplete_tool_call");
             assert_eq!(finish_reason(&events), None);
-            assert_eq!(json_body(&joined_arguments(&tool_deltas(&events))), json!({"content": "abc"}));
+            assert_eq!(json_body(&joined_arguments(&tool_deltas(&events))), partial_arguments);
         } else {
             assert_eq!(tool_deltas(&events), [] as [&Value; 0]);
             assert_eq!(finish_reason(&events), Some("stop"));
@@ -903,6 +905,21 @@ fn health_models_and_tokenize_answer_their_contracts() {
 }
 
 #[test]
+fn unknown_model_returns_not_found_in_both_generation_routes() {
+    let server = start_server(Vec::new());
+    for (path, body) in [
+        ("/v1/chat/completions", r#"{"model":"not-loaded","messages":[{"role":"user","content":"hello"}]}"#),
+        ("/v1/completions", r#"{"model":"not-loaded","prompt":"hello"}"#),
+    ] {
+        let (status, _, body) = exchange(server.addr, "POST", path, body);
+        assert_eq!(status, 404, "{path}: {body}");
+        let error = &json_body(&body)["error"];
+        assert_eq!(error["code"], "model_not_found");
+        assert_eq!(error["type"], "not_found_error");
+    }
+}
+
+#[test]
 fn unknown_routes_methods_and_bodies_are_rejected() {
     let server = start_server(Vec::new());
     let (status, _, body) = exchange(server.addr, "GET", "/nope", "");
@@ -930,7 +947,7 @@ fn unknown_routes_methods_and_bodies_are_rejected() {
         "/v1/chat/completions",
         r#"{"model":"other","messages":[{"role":"user","content":"hi"}]}"#,
     );
-    assert_eq!(status, 400);
+    assert_eq!(status, 404);
     assert!(
         json_body(&body)["error"]["message"]
             .as_str()

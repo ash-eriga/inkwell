@@ -248,9 +248,6 @@ impl QwenStreamParser {
                 self.set_phase(Phase::Content);
                 if !invalid {
                     if let Some(call) = parse_qwen_tool_call(&raw) {
-                        if tool_stream.incomplete_field() {
-                            tool_stream.abort(events);
-                        }
                         events.push(StreamEvent::ToolCall(call));
                         return;
                     }
@@ -346,25 +343,20 @@ fn find_parameter_start(body: &str, from: usize) -> Option<usize> {
 }
 
 /// Parse `<parameter=key>\nvalue\n</parameter>` pairs out of a function body.
-fn parse_qwen_parameters(body: &str) -> Map<String, Value> {
+fn parse_qwen_parameters(body: &str) -> Option<Map<String, Value>> {
     let mut args = Map::new();
     let mut search = 0usize;
     while let Some(start) = find_parameter_start(body, search) {
         let key_start = start + PARAMETER_OPEN.len();
-        let key_and_after = body.get(key_start..).and_then(split_line_after_gt);
-        if let Some((key, after_key)) = key_and_after {
-            let value_start = body.len() - after_key.len();
-            if let Some((value, after_close)) = find_parameter_value(body, value_start) {
-                let parsed = serde_json::from_str::<Value>(value)
-                    .unwrap_or_else(|_| Value::String(value.to_owned()));
-                args.insert(key.to_owned(), parsed);
-                search = after_close;
-                continue;
-            }
-        }
-        search = start + 1;
+        let (key, after_key) = body.get(key_start..).and_then(split_line_after_gt)?;
+        let value_start = body.len() - after_key.len();
+        let (value, after_close) = find_parameter_value(body, value_start)?;
+        let parsed = serde_json::from_str::<Value>(value)
+            .unwrap_or_else(|_| Value::String(value.to_owned()));
+        args.insert(key.to_owned(), parsed);
+        search = after_close;
     }
-    args
+    Some(args)
 }
 
 /// Find the next `\n</parameter>` close for a parameter value.
@@ -394,7 +386,7 @@ fn parse_qwen_tool_call(raw: &str) -> Option<ToolCall> {
     let (name, after_header) = function_header(raw)?;
     let body = after_header.strip_suffix("</function>\r\n")
         .or_else(|| after_header.strip_suffix("</function>\n"))?;
-    let args = parse_qwen_parameters(body);
+    let args = parse_qwen_parameters(body)?;
     Some(ToolCall {
         id: String::new(),
         name: name.to_owned(),

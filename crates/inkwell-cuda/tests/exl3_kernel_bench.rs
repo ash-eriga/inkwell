@@ -62,6 +62,7 @@ fn by(v: &[u16]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "throughput only; run this target with --ignored --nocapture"]
 fn gemv_kernel_throughput_table() {
     common::with_ctx(|c: &mut Ctx| {
         let flush = c.arena.alloc(32 * 1024 * 1024).expect("flush buf");

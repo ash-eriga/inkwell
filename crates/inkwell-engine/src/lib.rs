@@ -11,6 +11,8 @@ pub mod inkling;
 pub mod qwen4;
 mod loopcd;
 mod smart_mem;
+#[cfg(test)]
+mod test_device;
 
 use std::path::Path;
 

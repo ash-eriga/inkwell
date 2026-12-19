@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,6 +36,16 @@ use cubin::{NVCC_ENV, embed, nvcc_compile, q4_compile};
 #[path = "build_support/tests.rs"]
 mod tests;
 
+fn resolve_host_cxx(compiler: &OsStr, search: Option<&OsStr>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let executable = |p: &Path| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+    let compiler = Path::new(compiler);
+    if compiler.is_absolute() || compiler.components().count() != 1 || compiler.starts_with(".") {
+        return executable(compiler).then(|| compiler.to_path_buf());
+    }
+    env::split_paths(search?).map(|dir| dir.join(compiler)).find(|p| executable(p))
+}
+
 #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
@@ -48,11 +59,12 @@ fn main() {
         .unwrap_or_else(|_| PathBuf::from(DEFAULT_CUDA_CC));
     let cuda_lib = cuda_home.join("targets/x86_64-linux/lib");
     let nvcc = env::var_os("NVCC").map_or_else(|| cuda_home.join("bin/nvcc"), PathBuf::from);
-    let gxx = env::var_os("INKWELL_NVCC_CXX").map_or_else(|| PathBuf::from(
-        "/home/ash/.local/share/mise/installs/conda-gxx-linux-64/13.4.0/bin/x86_64-conda-linux-gnu-g++",
-    ), PathBuf::from);
+    let host_cxx = env::var_os("INKWELL_NVCC_CXX").or_else(|| env::var_os("CXX")).unwrap_or_else(|| "g++".into());
+    let gxx = resolve_host_cxx(&host_cxx, env::var_os("PATH").as_deref()).unwrap_or_else(|| {
+        panic!("nvcc host C++ compiler {host_cxx:?} not found; set INKWELL_NVCC_CXX to a compiler supported by your CUDA toolkit")
+    });
 
-    for name in ["CUDA_HOME", "INKWELL_CUDA_HOME", "INKWELL_CUDA_CC", "INKWELL_CUDA_ARCH", "INKWELL_CUDA_CACHE_DIR", "NVCC", "INKWELL_NVCC_CXX"] {
+    for name in ["CUDA_HOME", "INKWELL_CUDA_HOME", "INKWELL_CUDA_CC", "INKWELL_CUDA_ARCH", "INKWELL_CUDA_CACHE_DIR", "NVCC", "INKWELL_NVCC_CXX", "CXX", "PATH"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed={}", manifest.join("build.rs").display());
@@ -73,7 +85,6 @@ fn main() {
         panic!("libcudart.so not found under {}", cuda_lib.display());
     }
     assert!(nvcc.is_file(), "nvcc not found at {}; set NVCC to its path", nvcc.display());
-    assert!(gxx.is_file(), "nvcc host C++ compiler not found at {}; set INKWELL_NVCC_CXX to a compatible compiler", gxx.display());
 
     let kernels = manifest.join("kernels");
     let include = kernels.join("include");

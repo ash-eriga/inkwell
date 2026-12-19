@@ -42,6 +42,19 @@ use super::cubin::replace_mirror;
 use std::os::unix::fs::PermissionsExt;
 
 #[test]
+fn host_cxx_resolves_executables_on_path_and_explicit_paths() {
+    let root = env::temp_dir().join(format!("inkwell-cxx-test-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let compiler = root.join("g++");
+    fs::write(&compiler, "").unwrap();
+    assert!(super::resolve_host_cxx("g++".as_ref(), Some(root.as_os_str())).is_none());
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(super::resolve_host_cxx("g++".as_ref(), Some(root.as_os_str())), Some(compiler.clone()));
+    assert_eq!(super::resolve_host_cxx(compiler.as_os_str(), None), Some(compiler));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn optional_artifact_invalidates_on_content_and_tool_path() {
     let root = env::temp_dir().join(format!("inkwell-nvcc-test-{}", std::process::id()));
     fs::create_dir(&root).expect("create fixture");

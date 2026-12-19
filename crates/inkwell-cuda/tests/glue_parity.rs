@@ -38,7 +38,12 @@ fn column_ptrs(base: *const u8, rows: usize, embd: usize) -> Vec<*const f32> {
 
 #[test]
 fn mix_ptrs_matches_f64_refops() {
+    unsafe extern "C" {
+        fn inkwell_aux_init() -> i32;
+    }
     common::with_ctx(|c: &mut Ctx| {
+        // SAFETY: the fixture initialized CUDA, and its lock serializes aux access.
+        let _ = unsafe { inkwell_aux_init() };
         // the Inkling 2304 geometry (shared-memory variant) across the row
         // range the decode loop uses, a multi-query shape, and a generic
         // (non-2304) embedding for the generic kernel.
@@ -77,6 +82,21 @@ fn mix_ptrs_matches_f64_refops() {
             c.gpu.streams.compute.synchronize().expect("sync");
             let got = c.download_f32(od, qcols * embd, &c.gpu.streams.compute);
             assert_parity(&want, &got, &format!("mix embd={embd} rows={rows} qcols={qcols}"));
+            let pointers: Vec<u8> = column_ptrs(base.as_const_ptr(), rows, embd)
+                .iter().map(|p| *p as u64).chain(std::iter::repeat(0))
+                .take(9).flat_map(u64::to_le_bytes).collect();
+            let pointers = c.upload_bytes(&pointers);
+            let count = c.upload_bytes(&i32::try_from(rows).unwrap().to_le_bytes());
+            let fresh = c.upload_f32(&vec![f32::NAN; qcols * embd]);
+            let launch = inkling::mix_ptrs_dev(&pointers, &count, &qd, &fresh, embd, qcols, 0.088, &c.gpu.streams.compute);
+            if embd != 2304 {
+                assert!(matches!(launch, Err(inkwell_core::Error::Invalid(_))));
+                c.gpu.streams.compute.synchronize().expect("sync");
+                continue;
+            }
+            launch.expect("device-table mix launch");
+            let got = c.download_f32(fresh, qcols * embd, &c.gpu.streams.compute);
+            assert_parity(&want, &got, &format!("device-table mix embd={embd} rows={rows} qcols={qcols}"));
         }
     });
 }

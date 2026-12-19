@@ -197,7 +197,8 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
     if request.messages.is_empty() {
         return Err(invalid_request("messages must not be empty"));
     }
-    validate_model(request.model.as_deref(), &info.model_id).map_err(invalid_request)?;
+    validate_model(request.model.as_deref(), &info.model_id)
+        .map_err(|message| (404, "model_not_found", message))?;
     let effort = parse_effort_value(request.reasoning_effort.as_ref(), info.default_effort)
         .map_err(invalid_request)?;
     request.sampling.validate().map_err(invalid_request)?;
@@ -322,7 +323,8 @@ pub(super) fn prepare_completion(body: &[u8], info: &ServerInfo) -> Result<Prepa
     let request: CompletionRequest = serde_json::from_slice(body)
         .map_err(|e| invalid_request(format!("invalid JSON: {e}")))?;
     let prompt = extract_prompt(&request.prompt)?;
-    validate_model(request.model.as_deref(), &info.model_id).map_err(invalid_request)?;
+    validate_model(request.model.as_deref(), &info.model_id)
+        .map_err(|message| (404, "model_not_found", message))?;
     request.sampling.validate().map_err(invalid_request)?;
     let params = request
         .sampling

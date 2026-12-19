@@ -92,11 +92,12 @@ pub fn mix_ptrs(
 
 /// Graph-capture variant of [`mix_ptrs`]: the row pointer table and the
 /// live row count are read from device memory at kernel run time, so a
-/// captured launch replays with fresh rows. `rows_dev` holds up to
+/// captured launch replays with fresh rows. The embedding width is 2304.
+/// `rows_dev` holds up to
 /// [`MIX_MAX_ROWS`] consecutive device pointers and `nrows_dev` one i32.
 ///
 /// # Errors
-/// [`Error::Invalid`] on an empty shape, [`Error::Cuda`] on launch failure.
+/// [`Error::Invalid`] on an unsupported shape, [`Error::Cuda`] on launch failure.
 #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
 pub fn mix_ptrs_dev(
     rows_dev: &DeviceSlice,
@@ -109,8 +110,8 @@ pub fn mix_ptrs_dev(
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "mix_ptrs_dev";
-    if qcols == 0 || embd == 0 {
-        return Err(invalid(ctx, "embd and qcols must be positive"));
+    if embd != 2304 || qcols == 0 {
+        return Err(invalid(ctx, "device-table mix requires embd=2304 and positive qcols"));
     }
     if rows_dev.len() < MIX_MAX_ROWS * 8 {
         return Err(invalid(ctx, "row table holds fewer than 9 pointers"));
@@ -127,8 +128,7 @@ pub fn mix_ptrs_dev(
     // and `nrows_dev` the live row count; `q`/`out` hold qcols * embd f32.
     // The nvcc module kernel (h2304 shape) is tried first.
     unsafe {
-        if embd == 2304
-            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().aux_policy.aux_mix)
+        let launched = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().aux_policy.aux_mix)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().aux_policy.aux_mixdev)
             && inkwell_mix_dev_launch(
                 rows_dev.as_const_ptr().cast(),
@@ -140,8 +140,8 @@ pub fn mix_ptrs_dev(
                 if qc == 1 { 9 } else { 3 },
                 u32::try_from(qc).unwrap_or(1),
                 stream.raw(),
-            ) == 0
-        {
+            ) != 0;
+        if !launched {
             inkwell_mix_ptrs_dev(
                 rows_dev.as_const_ptr().cast(),
                 nrows_dev.as_const_ptr().cast(),

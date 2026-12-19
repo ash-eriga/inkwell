@@ -117,7 +117,7 @@ Run the CPU tests, strict Clippy, and baseline ISA checks without CUDA:
 sh scripts/verify-cpu.sh
 ```
 
-On a CUDA host, verify native tests and greedy CLI parity. Build with an nvcc-compatible host C++ compiler; set `INKWELL_NVCC_CXX` to its path when the default is unavailable.
+On a CUDA host, verify native tests and greedy CLI parity. The build uses `INKWELL_NVCC_CXX`, then `CXX`, then `g++` on PATH. Set `INKWELL_NVCC_CXX` if the default compiler is incompatible with your CUDA toolkit.
 
 ```sh
 scripts/verify-gpu.sh --model /path/to/checkpoint --inkwell-bin ./target/release/inkwell

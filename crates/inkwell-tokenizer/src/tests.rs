@@ -409,6 +409,20 @@ fn synthetic_encode_matches_reference_bpe() {
 }
 
 #[test]
+fn heap_bpe_does_not_merge_from_a_removed_node() {
+    let (bm, _) = byte_maps();
+    let mut tokens: Vec<String> = bm.iter().map(ToString::to_string).collect();
+    tokens.extend(["ab", "bc", "de", "cde", "abcde"].map(str::to_owned));
+    let tk = Tokenizer::from_tables(
+        &tokens.iter().map(String::as_str).collect::<Vec<_>>(),
+        &["a b", "b c", "d e", "c de", "ab cde"], PreTok::Gpt4o, None,
+    ).unwrap();
+    let text = "abcdexxxxxxxxxxxx";
+    let expected = [vec![260], vec![u32::from(b'x'); 12]].concat();
+    assert_eq!(tk.encode(text), expected);
+}
+
+#[test]
 fn byte_map_round_trips_all_bytes() {
     let (b2c, c2b) = byte_maps();
     for (b, &c) in b2c.iter().enumerate() {

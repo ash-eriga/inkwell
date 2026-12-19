@@ -166,6 +166,7 @@ impl Tokenizer {
             }
             let merged = val as u32;
             let rn = nodes[r].2;
+            nodes[r].2 = END;
             nodes[l].0 = merged;
             nodes[l].2 = rn;
             if rn != END {

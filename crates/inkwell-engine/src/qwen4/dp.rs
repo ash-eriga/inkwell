@@ -92,6 +92,25 @@ fn pinned_pool_requires_explicit_headroom() {
     assert!(host_ram_fits(pool, 32 << 30, 3072, Some("1"), Some("all")));
 }
 
+#[test]
+#[ignore = "native CUDA parity; run on the GPU validation queue"]
+fn upload_tables_starts_tags_free_and_counters_zero() {
+    let mut c = crate::test_device::TestDevice::open();
+    let host = sys::malloc_host(512).unwrap().cast::<u8>();
+    let dev = c.upload(&[0x5a; 40]);
+    // SAFETY: the pinned allocation is live for 512 bytes and freed by Dp.
+    let pool = unsafe { DeviceSlice::from_raw(host, 512) };
+    let dp = Dp {
+        host, pool, dev, blob_off: 0, tags_off: 16, cnt_off: 24, pctl_off: 32,
+        slot_bytes: 256, n_slots: 2, per_layer: 2, n_layers: 1, n_expert: 2,
+    };
+    dp.upload_tables().unwrap();
+    let mut bits = |slice| c.read_f32(slice).into_iter().map(f32::to_bits).collect::<Vec<_>>();
+    assert_eq!(bits(dp.tag_region(0)), [u32::MAX; 2]);
+    assert_eq!(bits(dp.cnt()), [0; 2]);
+    assert_eq!(bits(dp.dev.range(dp.pctl_off, 8)), [0; 2]);
+}
+
 impl Dp {
     /// Build the pager host side for a trunk bank budget of `bank_bytes`:
     /// allocate the device tables out of `perm` first and return the bank
@@ -206,9 +225,12 @@ impl Dp {
         let n_keys = self.n_layers * self.n_expert;
         let bytes = self.dev.len();
         let pin = sys::malloc_host(bytes)?;
-        // SAFETY: `pin` is a live pinned allocation of `bytes`; written
-        // exclusively here and freed after the copy drains.
-        let host = unsafe { std::slice::from_raw_parts_mut(pin.cast::<u8>(), bytes) };
+        // SAFETY: this function owns all bytes and initializes them before
+        // creating a byte slice, including both counter regions.
+        let host = unsafe {
+            pin.cast::<u8>().write_bytes(0, bytes);
+            std::slice::from_raw_parts_mut(pin.cast::<u8>(), bytes)
+        };
         for (i, at) in (0..n_keys)
             .map(|k| self.blob_off + k * 8)
             .enumerate()
@@ -219,19 +241,18 @@ impl Dp {
         for at in (0..self.n_slots).map(|s| self.tags_off + s * 4) {
             host[at..at + 4].copy_from_slice(&(-1i32).to_le_bytes());
         }
-        let _ = (self.cnt_off, self.pctl_off); // zeroed by the alloc below
         // SAFETY: device tables are live; the pinned source outlives the
         // synchronous copy.
         unsafe {
-            sys::memcpy(
+            let result = sys::memcpy(
                 self.dev.as_ptr().add(self.blob_off).cast(),
                 pin.cast(),
                 bytes - self.blob_off,
                 sys::MEMCPY_H2D,
-            )?;
+            );
             sys::free_host(pin);
+            result
         }
-        Ok(())
     }
 
     /// Invalidate every tag and pending counter (the host pager path may
