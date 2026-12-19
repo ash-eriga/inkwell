@@ -256,8 +256,8 @@ impl InklingConfig {
             && layer % self.attn_res_block_size == self.attn_res_block_size - 1
     }
 }
-/// Static config of a Qwen4-35B-A3B EXL3 checkpoint (v2-12GB/16GB/24GB differ
-/// only in per-tensor bpw, which the loader reads from the shard map).
+/// Static architecture config of a Qwen4-35B-A3B EXL3 checkpoint.
+/// The loader reads per-tensor bitrates from the checkpoint shard map.
 ///
 /// Constants follow the Qwen4-EXL3 family: a mix of gated-delta-net recurrent
 /// blocks and full-attention blocks with a sparse (QSA) KV tier, a
@@ -315,8 +315,7 @@ pub struct Qwen4Config {
     pub vocab: u32,
 }
 impl Qwen4Config {
-    /// Config of the Qwen4-35B-A3B EXL3 checkpoints; the v2-12GB/16GB/24GB
-    /// variants share every shape.
+    /// Architecture config shared by the Qwen4-35B-A3B EXL3 checkpoints.
     #[must_use]
     pub fn qwen4_35b_a3b() -> Self {
         Qwen4Config {

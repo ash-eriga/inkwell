@@ -8,7 +8,7 @@ use inkwell_core::ModelKind;
 use crate::backend::EngineError;
 
 mod download;
-pub(crate) use download::{download, index_hash, PRESETS};
+pub(crate) use download::{download, index_hash, Preset, PRESETS};
 
 /// Directory searched for local checkpoints: `INKWELL_MODELS_DIR`, else
 /// `~/models`.
@@ -109,6 +109,13 @@ fn qwen4_variant(name: &str) -> Option<String> {
     Some(format!("{version}-{bpw}"))
 }
 
+fn qwen4_label(name: &str) -> String {
+    match qwen4_variant(name) {
+        Some(variant) => format!("Qwen4-35B-A3B ({variant})"),
+        None => "Qwen4-35B-A3B".to_owned(),
+    }
+}
+
 /// Read `path` as a checkpoint directory and report its family and label.
 ///
 /// # Errors
@@ -138,11 +145,7 @@ pub fn detect_model(path: &Path) -> Result<(ModelKind, String), EngineError> {
         return Ok((ModelKind::Inkling2Mini, "Inkling-2-Mini".to_owned()));
     }
     if family.contains("qwen") || has_name(&name, "qwen") {
-        let label = match qwen4_variant(&name) {
-            Some(variant) => format!("Qwen4-35B-A3B ({variant})"),
-            None => "Qwen4-35B-A3B".to_owned(),
-        };
-        return Ok((ModelKind::Qwen4_35BA3B, label));
+        return Ok((ModelKind::Qwen4_35BA3B, qwen4_label(&name)));
     }
     Err(EngineError::Unsupported(format!(
         "cannot tell which family {} belongs to: name the directory with 'inkling' or 'qwen4' (the label also reads a 'v2-12gb'/'v3-12gb' GB budget or 'v3-3.0bpw' bitrate variant)",

@@ -67,11 +67,11 @@ pub(crate) fn manage_my_models(cfg: &mut UserConfig, hw: &Hardware) -> io::Resul
     }).collect();
     let hashes: Vec<_> = choices.iter().filter_map(|m| models::index_hash(&m.path)).collect();
     let presets = missing_presets(&models::PRESETS, &hashes);
-    items.extend(presets.iter().map(|(repo, size, _)| {
-        let fit = crate::hardware::assess_fit(hw, inkwell_core::ModelKind::Inkling2Mini,
-            f64::from(u32::try_from(*size).unwrap_or(u32::MAX)) / 1024.0, &cfg.resources);
-        (format!("{} | {fit}", repo.split('/').next_back().unwrap_or(repo)),
-        format!("{:.1} GiB · Hugging Face", f64::from(u32::try_from(*size).unwrap_or(u32::MAX)) / 1024.0))
+    items.extend(presets.iter().map(|preset| {
+        let disk_gib = f64::from(u32::try_from(preset.disk_mib).unwrap_or(u32::MAX)) / 1024.0;
+        let fit = crate::hardware::assess_fit(hw, preset.kind, disk_gib, &cfg.resources);
+        (format!("{} | {fit}", preset.label()),
+        format!("{disk_gib:.1} GiB · Hugging Face"))
     }));
     if !choices.is_empty() { items[0].0.insert_str(0, "Installed checkpoints\n"); }
     if !presets.is_empty() { items[choices.len()].0.insert_str(0, "──── Download EXL3 preset (Hugging Face)\n"); }
@@ -86,9 +86,9 @@ pub(crate) fn manage_my_models(cfg: &mut UserConfig, hw: &Hardware) -> io::Resul
     let mut paths = Vec::new();
     for i in selected {
         let path = if let Some(choice) = choices.get(i) { choice.path.clone() } else {
-            let &(repo, size, hash) = presets[i - choices.len()];
-            if !theme::confirm(&format!("Download {repo}?"))? { continue; }
-            models::download(&dir, repo, size, hash)?
+            let preset = presets[i - choices.len()];
+            if !theme::confirm(&format!("Download {}?", preset.repo))? { continue; }
+            models::download(&dir, preset)?
         };
         let path = path.canonicalize().unwrap_or(path);
         if !paths.contains(&path) { paths.push(path); }
@@ -103,14 +103,18 @@ pub(crate) fn manage_my_models(cfg: &mut UserConfig, hw: &Hardware) -> io::Resul
     Ok(true)
 }
 
-fn missing_presets<'a>(presets: &'a [(&str, u64, &str)], hashes: &[String]) -> Vec<&'a (&'a str, u64, &'a str)> {
-    presets.iter().filter(|(_, _, hash)| !hashes.iter().any(|h| h == hash)).collect()
+fn missing_presets<'a>(presets: &'a [models::Preset], hashes: &[String]) -> Vec<&'a models::Preset> {
+    presets.iter().filter(|preset| !hashes.iter().any(|h| h == preset.index_sha256)).collect()
 }
 
 #[test]
 fn installed_index_hides_matching_preset() {
-    let presets = [("owner/installed", 1, "matching"), ("owner/new", 2, "other")];
-    assert_eq!(missing_presets(&presets, &["matching".into()]), [&presets[1]]);
+    let v3 = &models::PRESETS[0];
+    assert_eq!(v3.repo, "Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB");
+    assert_eq!(v3.kind, inkwell_core::ModelKind::Qwen4_35BA3B);
+    assert_eq!(v3.label(), "Qwen4-35B-A3B (v3-12GB)");
+    assert_eq!(missing_presets(&models::PRESETS, &[v3.index_sha256.into()]).len(), 3);
+    assert!(!missing_presets(&models::PRESETS, &[v3.index_sha256.into()]).contains(&v3));
 }
 
 pub(crate) fn run(cfg: UserConfig) -> io::Result<Option<UserConfig>> {

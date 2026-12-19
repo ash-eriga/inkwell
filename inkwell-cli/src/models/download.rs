@@ -1,10 +1,34 @@
 use std::path::{Path, PathBuf};
-use super::detect_model;
+use inkwell_core::ModelKind;
+use super::{detect_model, qwen4_label};
 
-pub(crate) const PRESETS: [(&str, u64, &str); 3] = [
-    ("vcruz305/Inkling-2-Mini-SAGE-REXL3-2.26bpw", 8500, "2d6289f043f8ba8e99cfcffad03ce3c866f812a2a683ba6cf13e7f31cf5984cc"),
-    ("vcruz305/Inkling-2-Mini-SAGE-REXL3-2.92bpw", 10752, "e08f8a1bd22ec73339f434fcf863f730f1345c50da14542ba1de5b9f5f4334a6"),
-    ("vcruz305/Inkling-2-Mini-SAGE-REXL3-4.23bpw", 14848, "ff7459c15c3bcfc80fc72a0f167693532cf7ba3e1084f5e9320d61e763806567"),
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Preset {
+    pub(crate) repo: &'static str,
+    pub(crate) disk_mib: u64,
+    pub(crate) index_sha256: &'static str,
+    pub(crate) kind: ModelKind,
+}
+
+impl Preset {
+    pub(crate) const fn new(repo: &'static str, disk_mib: u64, index_sha256: &'static str, kind: ModelKind) -> Self {
+        Self { repo, disk_mib, index_sha256, kind }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        let name = self.repo.split('/').next_back().unwrap_or(self.repo);
+        match self.kind {
+            ModelKind::Qwen4_35BA3B => qwen4_label(&name.to_ascii_lowercase()),
+            ModelKind::Inkling2Mini => name.to_owned(),
+        }
+    }
+}
+
+pub(crate) const PRESETS: [Preset; 4] = [
+    Preset::new("Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB", 22206, "6fec6becc439611f7d595296243c1391e456eb3ec2698e84b09e1a53bf219643", ModelKind::Qwen4_35BA3B),
+    Preset::new("vcruz305/Inkling-2-Mini-SAGE-REXL3-2.26bpw", 8500, "2d6289f043f8ba8e99cfcffad03ce3c866f812a2a683ba6cf13e7f31cf5984cc", ModelKind::Inkling2Mini),
+    Preset::new("vcruz305/Inkling-2-Mini-SAGE-REXL3-2.92bpw", 10752, "e08f8a1bd22ec73339f434fcf863f730f1345c50da14542ba1de5b9f5f4334a6", ModelKind::Inkling2Mini),
+    Preset::new("vcruz305/Inkling-2-Mini-SAGE-REXL3-4.23bpw", 14848, "ff7459c15c3bcfc80fc72a0f167693532cf7ba3e1084f5e9320d61e763806567", ModelKind::Inkling2Mini),
 ];
 
 pub(crate) fn index_hash(dir: &Path) -> Option<String> {
@@ -28,19 +52,23 @@ pub(crate) fn disk_mib(path: &Path) -> Option<u64> {
     { let _ = path; None }
 }
 
-pub(crate) fn download(dir: &Path, repo: &str, size: u64, hash: &str) -> std::io::Result<PathBuf> {
+pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> {
     use std::io::Error;
+    let repo = preset.repo;
     let valid = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.starts_with('-')
         && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b));
     let (owner, name) = repo.split_once('/').filter(|(o, n)| valid(o) && valid(n))
         .ok_or_else(|| Error::other("expected a Hugging Face owner/repo"))?;
     std::fs::create_dir_all(dir)?;
     sweep_stale_staging_dirs(dir);
-    if disk_mib(dir).is_some_and(|free| free < size) {
+    if disk_mib(dir).is_some_and(|free| free < preset.disk_mib) {
         return Err(Error::other("not enough free model disk space"));
     }
     let slug = format!("{owner}--{name}");
-    let target = dir.join(&slug);
+    let target = dir.join(match preset.kind {
+        ModelKind::Qwen4_35BA3B => name.to_ascii_lowercase(),
+        ModelKind::Inkling2Mini => slug.clone(),
+    });
     if target.exists() { return Err(Error::other("checkpoint destination already exists")); }
     let stage = dir.join(format!("{slug}.partial.{}", std::process::id()));
     std::fs::create_dir(&stage)?;
@@ -52,7 +80,7 @@ pub(crate) fn download(dir: &Path, repo: &str, size: u64, hash: &str) -> std::io
             value => value?,
         };
         if !status.success() { return Err(Error::other("Hugging Face download failed")); }
-        if index_hash(&stage).as_deref() != Some(hash) {
+        if index_hash(&stage).as_deref() != Some(preset.index_sha256) {
             return Err(Error::other("downloaded index does not match curated checksum"));
         }
         detect_model(&stage).map_err(Error::other)?;

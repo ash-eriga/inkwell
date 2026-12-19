@@ -57,11 +57,18 @@ The examples below use `inkwell` on your `PATH`. You can also run `./target/rele
 
 ## Quick Start
 
+For Qwen4, select **Qwen4-35B-A3B (v3-12GB)** in the **My Models** download
+list, or download it with the Hugging Face CLI:
+
+```bash
+hf download Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB --local-dir ~/models/qwen4-35b-a3b-exl3-v3-12gb
+```
+
 ### Interactive Chat
 
 ```bash
 inkwell chat                    # uses the checkpoint if exactly one is found locally
-inkwell chat --model ~/models/inkling --ctx 4096 --effort none
+inkwell chat --model ~/models/qwen4-35b-a3b-exl3-v3-12gb --ctx 4096 --effort none
 ```
 
 ### Open a model in Pi Agent
@@ -69,7 +76,7 @@ inkwell chat --model ~/models/inkling --ctx 4096 --effort none
 With `pi` on your `PATH` and Inkwell built with `--features server`, run:
 
 ```bash
-inkwell open ~/models/inkling --harness pi --ctx 32768
+inkwell open ~/models/qwen4-35b-a3b-exl3-v3-12gb --harness pi --ctx 32768
 ```
 
 From **My Models**, select a checkpoint and choose **Pi** under **Run in:**.
@@ -82,14 +89,14 @@ exits. It respects `PI_CODING_AGENT_DIR` and backs up any Pi config file it repl
 ### One-Shot Generation
 
 ```bash
-inkwell run --model ~/models/inkling -p "Explain trellis quantization in 3 bullet points." --max-tokens 256
+inkwell run --model ~/models/qwen4-35b-a3b-exl3-v3-12gb -p "Explain trellis quantization in 3 bullet points." --max-tokens 256
 ```
 
 ### OpenAI-Compatible Server
 
 ```bash
 inkwell serve                   # uses the checkpoint if exactly one is found locally
-inkwell serve --model ~/models/inkling --host 127.0.0.1 --port 8080 --ctx 4096
+inkwell serve --model ~/models/qwen4-35b-a3b-exl3-v3-12gb --host 127.0.0.1 --port 8080 --ctx 4096
 ```
 
 On loopback, Qwen4 chat can reuse the last complete tiled prefill chunk when
