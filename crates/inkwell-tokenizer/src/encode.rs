@@ -34,9 +34,21 @@ impl Tokenizer {
         out.reserve(text.len() / 4 + 8);
         let bytes = text.as_bytes();
         let mut pos = 0usize;
+        let mut mapped = String::new();
         while let Some(end) = pretok::split_end(self.pretok, text, pos) {
-            self.bpe_word_into(&bytes[pos..end], out);
+            let piece = &bytes[pos..end];
             pos = end;
+            if !self.direct_ids.is_empty() && piece.len() > 1 {
+                mapped.clear();
+                for &byte in piece {
+                    mapped.push_str(&self.vocab.tokens[self.byte_token[usize::from(byte)] as usize]);
+                }
+                if let Some(id) = self.vocab.find(&mapped).filter(|&id| self.direct_ids[id as usize]) {
+                    out.push(id);
+                    continue;
+                }
+            }
+            self.bpe_word_into(piece, out);
         }
     }
 

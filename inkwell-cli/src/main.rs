@@ -32,6 +32,10 @@ const SUBCOMMANDS: &[&str] = &["serve", "open", "run", "chat", "bench", "info", 
 const FLAGS: &[&str] = &[
     "--profile",
     "--kv-mode",
+    "--loopcd",
+    "--no-loopcd",
+    "--loopcd-omega",
+    "--loopcd-ref",
     "--model",
     "--ctx",
     "--effort",
@@ -238,6 +242,10 @@ OPTIONS:
     --repeat-penalty <f>  repetition penalty over prompt plus reply
     --seed <n>         fixed RNG seed
     --stop <text>      stop sequence (repeatable)
+    --loopcd <mode>    Inkling correction: off, hidden, logits or adaptive
+    --no-loopcd        disable LoopCD (same as --loopcd off)
+    --loopcd-omega <f> correction weight
+    --loopcd-ref <n>   reference pass index
 
 SERVE OPTIONS:
     --host <addr>      bind address (default 127.0.0.1)

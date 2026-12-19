@@ -1,22 +1,6 @@
 # Inkwell
 
-**Inkwell** is a standalone Rust + CUDA inference engine for **Inkling-2** MoE models in **EXL3 (Trellis + Hadamard)** and GGUF formats, engineered from scratch to run fast on consumer GPUs without Tensor Cores (including NVIDIA Pascal / GTX 1060 6 GB).
-
-## Highlights (v0.1.2)
-
-- **Custom EXL3 CUDA kernels** (`crates/inkwell-cuda`):
-  - Exact-track dense and 8-wide MoE GEMV kernels with fail-closed Pascal SASS NOP-stripping (`ch2nopless`), `ch2_mul16_lo` PRMT pairing, batched dense attention projections (`gemv_batchf`), fused attention gate/sink/relbias (`decode_fuse.cuh`), and vectorized Hadamard (`HADVEC`).
-  - Adaptive chunked prefill engine (`chunk=1024` default, threshold 24 tokens in chat/serve) with dynamic arena allocation, active-expert H2D coalescing, cache-scratch overlap, and automatic per-architecture GEMM dispatch (`gpu_caps.cuh`):
-    - **Turing / Ampere / Ada / Hopper (`sm_75+` with Tensor Cores)**: INT8 Tensor Core `IMMA` dense and grouped MoE GEMMs (`prefill_tc_i8.cuh`, `mma.sync.aligned.m16n8k32` on `sm_80+` and `4× m8n8k16` on `sm_75`).
-    - **Pascal GP102/104/106 (`sm_61`) & non-TC Turing**: centered INT8 `dp4a` dense and grouped MoE GEMMs.
-    - **Tesla P100 (`sm_60`)**: native `half2`/`__hfma2` FP16 EXL3 prefill kernels (`prefill_fp16.cuh`) with software `dp4a` guards (`ink_bytesum_u32()`).
-    - **Fallback**: bit-exact FP32.
-  - Quantized KV cache (`K8V4` + `INT8`/`FP8`/`K8V6`/`K4V2`) with single-pass GQA3 decode attention (`attn_kvq_gqa3.cuh`) and 16-row paired head-major `K8V4` layout across decode and flash prefill. Auto-defaults keep `F16` up to `8,192` tokens and switch to `K8V4` + `dp4a` above `8,192` tokens.
-  - **Dynamic GPU-agnostic VRAM placement**: GPUs `> 6.5 GiB` automatically size resident expert layers and per-layer cache from free VRAM (placing all `24/24` MoE layers on GPU on 12/16/24 GB cards such as Tesla P100 16 GB), while GPUs `<= 6.5 GiB` preserve the exact tuned 6 GB GTX 1060 profile (`10/24` resident layers + DP-tuned `kslot` cache ladder up to `1,264 MiB`).
-  - **7-arch CUDA fatbin**: native CUBINs for `sm_60, sm_61, sm_75, sm_80, sm_86, sm_89, sm_90` plus `compute_90` PTX forward compatibility (both `inkwell` and bundled `libggml-cuda.so`).
-- **Fast Rust host pipeline**: AVX2-accelerated sampler (up to 8.3× faster at 131K vocab), parallelized BPE tokenizer, and overlapped direct `mmap → pinned` model startup (~21.1 s warm).
-- **OpenAI-compatible HTTP/SSE server** (`inkwell serve`): `/health`, `/v1/models`, `/v1/chat/completions` (streaming & non-streaming, `reasoning_effort`, `reasoning_content`), and `/v1/completions`.
-- **Interactive terminal chat & one-shot CLI** (`inkwell`, `inkwell chat`, `inkwell run`) with live UTF-8 streaming, incremental KV prefix reuse, and thinking-channel formatting.
+**Inkwell** is a Rust and CUDA inference engine for Inkling-2-Mini and Qwen4-35B-A3B EXL3 checkpoints. It supports terminal chat, Pi, and an OpenAI-compatible HTTP server.
 
 ## Verified Benchmarks
 
@@ -34,7 +18,7 @@ Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB 
 curl -fsSL https://raw.githubusercontent.com/ash-eriga/inkwell/master/install.sh | sh
 ```
 
-Requires an NVIDIA driver + CUDA 12 runtime (`libcudart.so.12`, `libcublas.so.12`). Updates and rollbacks are built in:
+Release packages bundle the CUDA 12 runtime and require a compatible NVIDIA driver. Updates and rollbacks are built in:
 
 ```bash
 inkwell update              # download latest release, verify SHA-256, swap atomically
@@ -151,13 +135,18 @@ For the paired HTML-edit evaluation, see [the official developer loop](docs/BENC
 ## Workspace Layout
 
 - `inkwell-cli/` — CLI (`serve`, `chat`, `run`, benchmark harness)
-- `crates/inkwell-cuda/` — Custom CUDA kernels (`kernels.cu`, `prefill.cu`) and FFI bindings
-- `crates/inkwell-run/` — Model loader, graph execution, MoE cache/pager, chunked prefill driver
+- `crates/inkwell-cuda/` — CUDA kernels and Rust launch bindings
+- `crates/inkwell-engine/` — Inkling and Qwen4 execution, KV state, and expert paging
 - `crates/inkwell-tokenizer/` — Byte-level GPT-4o BPE tokenizer with special-token support
 - `crates/inkwell-sampler/` — Penalty & top-k/top-p/min-p/temperature sampler
-- `crates/inkwell-{core,gguf,st,model,kv,pager,graph,spec,ggml}/` — Core runtime crates
+- `crates/inkwell-{core,st,pager}/` — Core runtime crates
 - `docs/` — Architecture and porting notes
 - `opt/` — Kernel microbenchmarks, optimization ledger, and measurement scripts
+
+## Credits & Acknowledgments
+
+- **LoopCD:** Inkling's default adaptive decoding follows [Decoding Looped Transformers Better for (Almost) Free](https://arxiv.org/abs/2610.02185). The margin-based weight and control-token protection are based on [oMLX](https://github.com/jundot/omlx/pull/5640) (Apache-2.0).
+- **EXL3 / QTIP:** trellis quantization and Hadamard incoherence processing follow [QTIP](https://arxiv.org/abs/2406.11235) and the ExLlamaV3 format.
 
 ## License
 

@@ -136,6 +136,33 @@ pub(crate) fn apply_sampling(flag: &str, value: &str, params: &mut GenParams) ->
     Ok(())
 }
 
+pub(crate) fn apply_loopcd(args: &[String], index: &mut usize) -> Result<bool, CliError> {
+    let flag = args[*index].as_str();
+    let (key, value) = match flag {
+        "--no-loopcd" => ("INKWELL_LOOPCD_MODE", "off".to_owned()),
+        "--loopcd" => {
+            let mode = next_val(args, index, flag)?.trim().to_ascii_lowercase();
+            if !matches!(mode.as_str(), "off" | "hidden" | "logits" | "adaptive") {
+                return Err(CliError::Usage("--loopcd expects off, hidden, logits or adaptive".into()));
+            }
+            ("INKWELL_LOOPCD_MODE", mode)
+        }
+        "--loopcd-omega" => {
+            let value = next_val(args, index, flag)?;
+            parse_float(flag, &value)?;
+            ("INKWELL_LOOPCD_OMEGA", value)
+        }
+        "--loopcd-ref" => {
+            let value = next_val(args, index, flag)?;
+            value.parse::<u32>().map_err(|_| CliError::Usage("--loopcd-ref expects a nonnegative u32".into()))?;
+            ("INKWELL_LOOPCD_REF", value)
+        }
+        _ => return Ok(false),
+    };
+    std::env::set_var(key, value);
+    Ok(true)
+}
+
 /// Flags shared by `run` and `chat`.
 pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Result<CliRunOpts, CliError> {
     let mut opts = CliRunOpts::default();
@@ -156,6 +183,7 @@ pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Re
             "--stdin" => opts.read_stdin = true,
             "--strict-eval" => opts.strict_eval = true,
             "--no-stats" => opts.show_stats = false,
+            _ if apply_loopcd(args, &mut index)? => {}
             other => {
                 if is_sampling_flag(other) {
                     let value = next_val(args, &mut index, other)?;

@@ -59,6 +59,8 @@ struct AddedToken {
 struct BpeModel {
     vocab: HashMap<String, u32>,
     #[serde(default)]
+    ignore_merges: bool,
+    #[serde(default)]
     merges: Vec<MergeRow>,
 }
 
@@ -74,7 +76,7 @@ impl MergeRow {
     fn parts(&self) -> Option<(&str, &str)> {
         match self {
             MergeRow::Joined(s) => {
-                let at = s.as_bytes()[1..].iter().position(|&b| b == b' ')? + 1;
+                let at = s.as_bytes().get(1..)?.iter().position(|&b| b == b' ')? + 1;
                 Some((&s[..at], &s[at + 1..]))
             }
             MergeRow::Pair(p) => Some((&p[0], &p[1])),
@@ -90,7 +92,11 @@ impl Tokenizer {
     /// for a pre-tokenizer pattern V0.2 does not ship.
     pub fn from_hf_json(path: &std::path::Path, eos: Option<&str>) -> Result<Self, Error> {
         let bytes = std::fs::read(path)?;
-        let json: TokJson = serde_json::from_slice(&bytes)
+        Self::from_hf_bytes(&bytes, eos)
+    }
+
+    fn from_hf_bytes(bytes: &[u8], eos: Option<&str>) -> Result<Self, Error> {
+        let json: TokJson = serde_json::from_slice(bytes)
             .map_err(|e| Error::Format(format!("tokenizer.json: {e}")))?;
         let pattern = json
             .pre_tokenizer
@@ -106,21 +112,43 @@ impl Tokenizer {
             .copied()
             .chain(json.added_tokens.iter().map(|t| t.id))
             .max()
-            .map_or(0, |m| m + 1);
-        let mut slots: Vec<Option<Box<str>>> = vec![None; n as usize];
+            .map_or(0, |m| m as usize + 1);
+        if n > json.model.vocab.len() + json.added_tokens.len() {
+            return Err(Error::Format("tokenizer.json vocabulary has a gap".into()));
+        }
+        let mut slots: Vec<Option<Box<str>>> = vec![None; n];
         for (tok, &id) in &json.model.vocab {
-            slots[id as usize] = Some(tok.clone().into_boxed_str());
+            if tok.is_empty() || slots[id as usize].replace(tok.clone().into_boxed_str()).is_some() {
+                return Err(Error::Format(format!("invalid vocabulary entry at id {id}")));
+            }
         }
         for tok in &json.added_tokens {
-            slots[tok.id as usize]
-                .get_or_insert_with(|| tok.content.clone().into_boxed_str());
+            let slot = &mut slots[tok.id as usize];
+            if tok.content.is_empty() || slot.as_deref().is_some_and(|s| s != tok.content) {
+                return Err(Error::Format(format!("invalid added token at id {}", tok.id)));
+            }
+            slot.get_or_insert_with(|| tok.content.clone().into_boxed_str());
         }
         let tokens: Vec<Box<str>> = slots
             .into_iter()
             .map(|s| s.ok_or_else(|| Error::Format("tokenizer.json vocabulary has a gap".to_owned())))
             .collect::<Result<_, _>>()?;
         let specials: Vec<&str> = json.added_tokens.iter().map(|t| t.content.as_str()).collect();
-        Self::build(tokens, json.model.merges.iter(), pretok_of(&pattern)?, eos, None, &specials)
+        let mut tokenizer = Self::build(tokens, json.model.merges.iter(), pretok_of(&pattern)?, eos, None, &specials)?;
+        for id in tokenizer.byte_token {
+            let token = &tokenizer.vocab.tokens[id as usize];
+            if json.model.vocab.get(token.as_ref()) != Some(&id) {
+                return Err(Error::Format(format!("byte token {token} missing from model.vocab")));
+            }
+        }
+        if json.model.ignore_merges {
+            // Added-only control tokens must never match plain text.
+            tokenizer.direct_ids = vec![false; n];
+            for &id in json.model.vocab.values() {
+                tokenizer.direct_ids[id as usize] = true;
+            }
+        }
+        Ok(tokenizer)
     }
 
     /// Build from GGUF-derived tables (`tokenizer.ggml.tokens` / `.merges`).
@@ -214,6 +242,7 @@ impl Tokenizer {
             vocab,
             merges: merges_map,
             byte_token,
+            direct_ids: Vec::new(),
             decoded_bytes: decoded,
             decoded_idx,
             pretok,
@@ -221,6 +250,26 @@ impl Tokenizer {
             special_first,
         })
     }
+}
+
+#[test]
+fn ignore_merges_matches_only_byte_mapped_model_tokens() {
+    let vocab: HashMap<_, _> = byte_maps().0.iter().map(char::to_string)
+        .chain(["Ġhello".into()]).enumerate().map(|(i, s)| (s, i)).collect();
+    let mut json = serde_json::json!({
+        "pre_tokenizer": {"type": "Split", "pattern": {"Regex": "(?i:'s|'t)"}},
+        "model": {"vocab": vocab, "ignore_merges": true},
+        "added_tokens": [{"id": 257, "content": "secret"}]
+    });
+    let load = |value: &serde_json::Value| Tokenizer::from_hf_bytes(value.to_string().as_bytes(), None);
+    let tk = load(&json).expect("valid byte vocabulary");
+    assert_eq!(tk.encode(" hello"), [256]);
+    assert_eq!(tk.encode("secret"), b"secret".map(u32::from));
+    assert_eq!(tk.encode_with_special("secret"), [257]);
+    json["model"]["ignore_merges"] = false.into();
+    assert_eq!(load(&json).expect("ordinary BPE").encode(" hello"), b" hello".map(u32::from));
+    json["added_tokens"][0]["id"] = u32::MAX.into();
+    assert!(load(&json).is_err());
 }
 
 /// The regex pattern of the `Split` pre-tokenizer, when one is configured  (top level, or inside a `Sequence`).

@@ -121,8 +121,38 @@ chmod 755 "$BIN_DIR/inkwell.tmp"
 mv -f "$BIN_DIR/inkwell.tmp" "$BIN_DIR/inkwell"
 rm -rf "$STAGING"
 
+# Check runtime shared library dependencies and print exact remediation if any are missing.
+has_lib() {
+  lib="$1"
+  [ -e "$DEST/lib/$lib" ] && return 0
+  if command -v ldconfig >/dev/null 2>&1 && ldconfig -p 2>/dev/null | grep -Fq " $lib "; then
+    return 0
+  fi
+  for d in \
+    "${INKWELL_CUDA_HOME:-}/lib64" \
+    "${INKWELL_CUDA_HOME:-}/targets/x86_64-linux/lib" \
+    "${CUDA_HOME:-}/lib64" \
+    "${CUDA_HOME:-}/targets/x86_64-linux/lib" \
+    /usr/local/cuda/lib64 \
+    /usr/local/cuda-12*/lib64 \
+    /opt/cuda/lib64 \
+    /usr/lib/x86_64-linux-gnu \
+    /usr/lib64 \
+    /usr/lib
+  do
+    [ -n "$d" ] && [ -e "$d/$lib" ] && return 0
+  done
+  return 1
+}
+
 echo ""
 echo "Installed inkwell $TAG to $DEST"
+if ! has_lib libcuda.so.1; then
+  echo "Missing libcuda.so.1: install an NVIDIA Linux driver supporting CUDA 12 (R525+)."
+fi
+if ! has_lib libcudart.so.12; then
+  echo "Missing libcudart.so.12: install the CUDA 12 runtime or set INKWELL_CUDA_HOME."
+fi
 echo "Run 'inkwell' to get started, or 'inkwell update' to upgrade later."
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;

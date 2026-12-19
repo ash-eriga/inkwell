@@ -46,6 +46,7 @@ pub struct Tokenizer {
     /// `(left << 32 | right) -> (rank << 32 | merged)` per adjacent pair.
     merges: FxHashMap<u64, u64>,
     byte_token: [u32; 256],
+    direct_ids: Vec<bool>,
     /// Flat decoded bytes per token (`decoded_idx[id] .. [id+1]`), so a
     /// decode is one bounds check and one memcpy per token.
     decoded_bytes: Vec<u8>,

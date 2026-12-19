@@ -29,6 +29,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
             "--effort" => effort = next_val(args, &mut index, arg)?,
             "--strict-eval" => strict_eval = true,
             "--announce-port" => announce_port = true,
+            _ if super::args::apply_loopcd(args, &mut index)? => {}
             other => {
                 return Err(CliError::Usage(format!(
                     "unknown flag {other}{}",

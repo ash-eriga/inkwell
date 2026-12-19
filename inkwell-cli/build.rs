@@ -35,6 +35,6 @@ fn main() {
     println!("cargo:rustc-env=INKWELL_BUILD_DIRTY={dirty}");
     if std::env::var_os("CARGO_FEATURE_CUDA").is_some() {
         let lib = std::env::var("DEP_INKWELL_CUDA_LIB_DIR").expect("CUDA crate supplies toolkit lib directory");
-        println!("cargo:rustc-link-arg=-Wl,-rpath,{lib}");
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/lib:{lib}");
     }
 }
