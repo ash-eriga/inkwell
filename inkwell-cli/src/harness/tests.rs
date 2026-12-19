@@ -53,20 +53,17 @@ fn run_in_offers_pi_first_and_keeps_terminal_and_server_choices() {
 }
 
 #[test]
-fn detection_rejects_missing_unexecutable_and_unrelated_pi() {
+fn detection_finds_executable_pi_without_starting_it() {
     let scratch = Scratch::new();
     let path = scratch.0.join("pi");
     let find = || Installed::find_in(Kind::Pi, scratch.0.as_os_str());
     assert!(find().is_none());
     fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
     assert!(find().is_none());
-    executable(&path, "#!/bin/sh\nprintf '%s\\n' 'Pi calculator'\n");
-    assert!(find().is_none());
-    executable(
-        &path,
-        "#!/bin/sh\nprintf '%s\\n' 'pi - AI coding assistant' '--model --list-models --thinking'\n",
-    );
+    let probe = scratch.0.join("probe");
+    executable(&path, &format!("#!/bin/sh\n: > '{}'\nexit 1\n", probe.display()));
     assert_eq!(find().unwrap().path, path);
+    assert!(!probe.exists());
 }
 
 #[test]
@@ -319,6 +316,7 @@ fn pi_warmup_extension_is_private_and_removed_after_launch() {
 #[derive(Default)]
 struct RecorderState {
     bodies: Vec<(String, String)>,
+    release_warm: bool,
 }
 
 struct Recorder {
@@ -390,6 +388,9 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap().release_warm = true;
+        cv.notify_all();
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -403,8 +404,14 @@ fn serve_capture(mut stream: TcpStream, state: &Arc<(Mutex<RecorderState>, Condv
     };
     let (lock, cv) = &**state;
     if path == "/v1/prefix/warm" {
-        lock.lock().unwrap().bodies.push((path, body));
+        let mut guard = lock.lock().unwrap();
+        guard.bodies.push((path, body));
         cv.notify_all();
+        // Pi must finish its turn before this recorder releases the warm response.
+        while !guard.release_warm {
+            guard = cv.wait(guard).unwrap();
+        }
+        drop(guard);
         respond(
             &mut stream,
             "application/json",

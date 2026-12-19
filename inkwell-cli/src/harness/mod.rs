@@ -2,8 +2,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
 
 mod managed;
 mod pi;
@@ -47,23 +46,6 @@ impl Kind {
         }
     }
 
-    fn probe(self, path: &Path) -> bool {
-        let mut command = Command::new(path);
-        match self {
-            Self::Pi => command.args(["--offline", "--no-extensions", "--no-approve", "--help"]),
-        };
-        command.stdin(Stdio::null()).stderr(Stdio::null());
-        managed::probe_output(&mut command, Duration::from_secs(2)).is_ok_and(|help| match self {
-            Self::Pi => [
-                "AI coding assistant",
-                "--list-models",
-                "--model",
-                "--thinking",
-            ]
-            .iter()
-            .all(|marker| help.contains(marker)),
-        })
-    }
 }
 
 #[derive(Debug)]
@@ -85,7 +67,7 @@ impl Installed {
         std::env::split_paths(path).find_map(|dir| {
             let path = std::path::absolute(dir.join(kind.executable())).ok()?;
             let meta = path.metadata().ok()?;
-            (meta.is_file() && meta.permissions().mode() & 0o111 != 0 && kind.probe(&path))
+            (meta.is_file() && meta.permissions().mode() & 0o111 != 0)
                 .then_some(Self { kind, path })
         })
     }
@@ -125,6 +107,7 @@ impl Installed {
         let mut client = Command::new(&self.path);
         let warmup = match self.kind {
             Kind::Pi => {
+                eprintln!("Opening Pi…");
                 pi::sync(agent_dir, &ready.model, ready.ctx, ready.port)?;
                 let warmup = pi_warmup::Warmup::install(ready.port)
                     .inspect_err(|error| eprintln!("inkwell: cannot prepare Pi prefix warmup: {error}"))

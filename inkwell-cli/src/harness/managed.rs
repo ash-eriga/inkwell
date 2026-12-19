@@ -10,43 +10,12 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 const POLL: Duration = Duration::from_millis(50);
+const HEALTH_RETRY: Duration = Duration::from_millis(5);
+const HEALTH_TIMEOUT: Duration = Duration::from_millis(100);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[cfg(all(test, target_os = "linux", feature = "server"))]
 mod tests;
-
-pub(super) fn probe_output(command: &mut Command, timeout: Duration) -> io::Result<String> {
-    let mut child = command.stdout(Stdio::piped()).spawn()?;
-    let stdout = child.stdout.take().expect("piped probe stdout");
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let mut text = String::new();
-        let _ = tx.send(
-            stdout
-                .take(128 * 1024)
-                .read_to_string(&mut text)
-                .map(|_| text),
-        );
-    });
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Some(status) = child.try_wait()? {
-            if !status.success() {
-                return Err(io::Error::other(format!("probe exited with {status}")));
-            }
-            return rx
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .map_err(|_| io::Error::other("probe did not close its output"))?;
-        }
-        thread::sleep(POLL);
-    }
-    child.kill()?;
-    child.wait()?;
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "harness probe timed out",
-    ))
-}
 
 pub(super) struct Server(Child);
 
@@ -65,6 +34,7 @@ struct Health {
 
 impl Server {
     pub(super) fn start(command: &mut Command, ctx: usize) -> io::Result<(Self, Ready)> {
+        eprintln!("Loading model on local server…");
         #[cfg(target_os = "linux")]
         terminate_when_parent_dies(command);
         let mut server = Self(
@@ -120,7 +90,7 @@ impl Server {
                     },
                 ));
             }
-            thread::sleep(POLL);
+            thread::sleep(HEALTH_RETRY);
         }
     }
 
@@ -206,7 +176,7 @@ impl Drop for Server {
 }
 
 fn health(addr: SocketAddr) -> io::Result<Health> {
-    let timeout = Duration::from_secs(1);
+    let timeout = HEALTH_TIMEOUT;
     let mut conn = TcpStream::connect_timeout(&addr, timeout)?;
     conn.set_read_timeout(Some(timeout))?;
     conn.set_write_timeout(Some(timeout))?;

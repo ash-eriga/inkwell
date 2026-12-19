@@ -308,10 +308,6 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
     let mut line = String::new();
 
     loop {
-        if interactive {
-            print!("❯ ");
-            let _ = io::stdout().flush();
-        }
         line.clear();
         #[cfg(unix)]
         let raw = crate::theme::interactive();
@@ -323,12 +319,13 @@ pub fn run_chat(opts: &CliRunOpts, backend: &mut dyn Backend) -> Result<(), Engi
             line = text;
         }
         if !raw {
+        if interactive { print!("❯ "); let _ = io::stdout().flush(); }
         match stdin.lock().read_line(&mut line) {
             Ok(0) => break,
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
                 eprintln!("^C");
-                continue;
+                break;
             }
             Err(e) => return Err(EngineError::Decode(format!("stdin: {e}"))),
         }
@@ -446,6 +443,8 @@ fn setup_command(command: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(unix, feature = "server"))]
+    mod interrupt;
     use super::*;
     use crate::backend::MockBackend;
 

@@ -303,7 +303,7 @@ pub(crate) fn chat_line() -> io::Result<Option<String>> {
     }
     let _tty = RawTtyGuard::open()?;
     let _paste = PasteGuard;
-    print!("{PASTE_ON}");
+    print!("❯ {PASTE_ON}");
     io::stdout().flush()?;
     let mut line = Vec::new();
     let mut escape = Vec::new();
@@ -312,7 +312,7 @@ pub(crate) fn chat_line() -> io::Result<Option<String>> {
         let Some(byte) = read_raw_byte()? else { return Ok(None); };
         if byte == 3 {
             println!("^C");
-            return Ok(Some(String::new()));
+            return Ok(None);
         }
         if !escape.is_empty() || byte == 27 {
             escape.push(byte);
