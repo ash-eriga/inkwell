@@ -183,10 +183,6 @@ pub(super) struct TokenizeRequest {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "the OpenAI usage schema fixes these field names"
-)]
 pub(super) struct UsageObj {
     pub(super) prompt_tokens: usize,
     pub(super) prompt_tokens_details: PromptTokensDetails,

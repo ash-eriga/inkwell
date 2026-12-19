@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ pub(super) fn sync(dir: &Path, id: &str, ctx: usize, port: u16) -> io::Result<()
     let (old_settings, mut settings) = load(&settings_path)?;
     let url = format!("http://127.0.0.1:{port}/v1");
     let before = models.clone();
-    upsert_model(&mut models, id, ctx, &url).map_err(|e| at(&models_path, e))?;
+    upsert_model(&mut models, id, ctx, &url).map_err(|e| at(&models_path, &e))?;
     let before_settings = settings.clone();
     let model_key = format!("inkwell/{id}");
     if let Some(Value::Array(enabled)) = settings.get_mut("enabledModels") {
@@ -43,11 +43,11 @@ pub(super) fn sync(dir: &Path, id: &str, ctx: usize, port: u16) -> io::Result<()
         }
     }
     if models != before {
-        replace(&models_path, old_models.as_deref(), &models).map_err(|e| at(&models_path, e))?;
+        replace(&models_path, old_models.as_deref(), &models).map_err(|e| at(&models_path, &e))?;
     }
     if settings != before_settings {
         replace(&settings_path, old_settings.as_deref(), &settings)
-            .map_err(|e| at(&settings_path, e))?;
+            .map_err(|e| at(&settings_path, &e))?;
     }
     Ok(())
 }
@@ -121,7 +121,6 @@ fn load(path: &Path) -> io::Result<(Option<Vec<u8>>, Value)> {
         if !file.metadata()?.is_file() {
             return Err(invalid("config must be a regular file"));
         }
-        use std::io::Read as _;
         let mut bytes = Vec::new();
         (&file).read_to_end(&mut bytes)?;
         let value: Value = serde_json::from_slice(&bytes)?;
@@ -130,7 +129,7 @@ fn load(path: &Path) -> io::Result<(Option<Vec<u8>>, Value)> {
         }
         Ok((Some(bytes), value))
     })()
-    .map_err(|e| at(path, e))
+    .map_err(|e| at(path, &e))
 }
 
 fn replace(path: &Path, old: Option<&[u8]>, new: &Value) -> io::Result<()> {
@@ -175,6 +174,6 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn at(path: &Path, e: io::Error) -> io::Error {
+fn at(path: &Path, e: &io::Error) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }

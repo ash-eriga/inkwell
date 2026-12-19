@@ -590,23 +590,25 @@ fn first_array_element(array: &str) -> &str {
 #[test]
 #[ignore = "requires the installed /usr/bin/pi binary"]
 fn installed_pi_warmup_matches_its_first_turn_system_and_tools_bytes() {
-    capture_pi_warmup(false);
-    capture_pi_warmup(true);
+    capture_pi_warmup(PiContext::Default);
+    capture_pi_warmup(PiContext::Extended);
 }
 
-fn capture_pi_warmup(extended_context: bool) {
-    let recorder = Recorder::start();
-    let scratch = Scratch::new();
-    let agent_dir = scratch.0.join("agent");
-    let project = scratch.0.join("project");
-    fs::create_dir_all(&agent_dir).unwrap();
-    fs::create_dir_all(&project).unwrap();
+#[derive(Clone, Copy)]
+enum PiContext {
+    Default,
+    Extended,
+}
+
+fn prepare_pi_project(agent_dir: &Path, project: &Path, context: PiContext) -> Option<PathBuf> {
+    fs::create_dir_all(agent_dir).unwrap();
+    fs::create_dir_all(project).unwrap();
     fs::write(
         project.join("AGENTS.md"),
         "# Demo project\n\nFollow demo instructions.\n",
     )
     .unwrap();
-    let skill = if extended_context {
+    if matches!(context, PiContext::Extended) {
         use std::fmt::Write as _;
         let mut instructions = String::from("# Workspace component guidance\n");
         for component in 0..84 {
@@ -618,7 +620,16 @@ fn capture_pi_warmup(extended_context: bool) {
         Some(skill)
     } else {
         None
-    };
+    }
+}
+
+#[expect(clippy::disallowed_methods, reason = "the opt-in test accepts a local tokenizer fixture")]
+fn capture_pi_warmup(context: PiContext) {
+    let recorder = Recorder::start();
+    let scratch = Scratch::new();
+    let agent_dir = scratch.0.join("agent");
+    let project = scratch.0.join("project");
+    let skill = prepare_pi_project(&agent_dir, &project, context);
     pi::sync(&agent_dir, "inkwell-warm-test", 8192, recorder.port()).unwrap();
     let warmup = super::pi_warmup::Warmup::install(recorder.port()).unwrap();
     let stdout_path = scratch.0.join("pi.stdout");
@@ -691,7 +702,7 @@ fn capture_pi_warmup(extended_context: bool) {
     let system = warm["messages"][0]["content"].as_str().unwrap();
     assert!(system.contains("# Demo project"), "{system}");
     assert!(system.contains(&project.display().to_string()), "{system}");
-    if extended_context {
+    if matches!(context, PiContext::Extended) {
         assert!(system.contains("# Workspace component guidance"));
         assert!(system.contains("isolated wire test fixture skill"));
     }
@@ -705,7 +716,7 @@ fn capture_pi_warmup(extended_context: bool) {
     );
     if let Some(path) = std::env::var_os("INKWELL_TEST_QWEN4_TOKENIZER") {
         let checkpoint = crate::server::assert_pi_warm_token_prefix(warm_raw, chat_raw, Path::new(&path));
-        if extended_context {
+        if matches!(context, PiContext::Extended) {
             assert!(checkpoint >= 4096, "extended fixture covers only {checkpoint} reusable tokens");
         }
     }

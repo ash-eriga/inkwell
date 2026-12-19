@@ -70,7 +70,7 @@ impl Backend for MockBackend {
     #[cfg(all(test, feature = "server"))]
     fn warm_prefix(&mut self, prompt: &[u32], cancel: &AtomicBool) -> Result<super::WarmStats, EngineError> {
         if let Some(start) = &self.on_warm {
-            start.send(()).unwrap();
+            start.send(()).map_err(|_| EngineError::Internal("test warmup observer dropped"))?;
             let deadline = Instant::now() + std::time::Duration::from_secs(3);
             while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(2));

@@ -147,6 +147,7 @@ pub trait Backend: Send {
 
 #[cfg(feature = "server")]
 #[derive(Debug, serde::Serialize)]
+#[expect(clippy::struct_field_names, reason = "these names define the prefix-warm response")]
 pub(crate) struct WarmStats {
     pub(crate) prompt_tokens: usize,
     pub(crate) cached_prompt_tokens: usize,

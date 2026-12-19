@@ -60,8 +60,8 @@ fn ctrl_c_cancels_generation_but_exits_at_the_prompt() {
     })();
     if result.is_none() {
         let _ = child.kill();
-        let _ = child.wait();
     }
+    let _ = child.wait();
     assert_eq!(result, Some(true), "expected cancellation to return to chat and idle Ctrl+C to exit");
 }
 

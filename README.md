@@ -20,7 +20,7 @@
 
 ## Verified Benchmarks
 
-Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, SATA SSD, Qwen 4 35B-A3B EXL3 `v2-12GB`, `nvfp4_ram`, MTP-4, and exact FP64 norms. All runs met the desktop reserves (3,072 MiB RAM and 1,120 MiB VRAM) with 0 MiB process swap. Cold Q1 is the first measured request after evaluator warmup.
+Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, SATA SSD, Qwen 4 35B-A3B EXL3 `v2-12GB`, `nvfp4_ram`, MTP-4, and exact FP64 norms. All runs met the reserves used for these measurements (3,072 MiB RAM and 1,120 MiB VRAM) with 0 MiB process swap. Cold Q1 is the first measured request after evaluator warmup.
 
 | Benchmark | Workload and checks | Result |
 | --- | --- | --- |
@@ -99,12 +99,17 @@ inkwell serve                   # uses the checkpoint if exactly one is found lo
 inkwell serve --model ~/models/qwen4-35b-a3b-exl3-v3-12gb --host 127.0.0.1 --port 8080 --ctx 4096
 ```
 
-On loopback, Qwen4 chat can reuse the last complete tiled prefill chunk when
-the new prompt exactly extends the previous one. This uses one host
-checkpoint of at most 64 MiB, subject to the host RAM reserve, and requires a
-configured context of at most 8,192 tokens. Non-loopback listeners do not
-reuse checkpoints. Do not expose a loopback listener through a multi-tenant
-proxy.
+On loopback, Qwen4 chat can reuse a tiled prefill checkpoint when the new
+prompt starts with the checkpoint's exact token prefix and adds at least one
+token. The suffix after the checkpoint can differ from the previous prompt.
+This uses one host checkpoint, subject to the host RAM reserve: up to 64 MiB
+for checkpoint state, plus a 16 MiB drafter ring when a long context can wrap
+the ring and MTP is enabled. Non-loopback listeners do not reuse checkpoints.
+Do not expose a loopback listener through a multi-tenant proxy.
+
+Local Qwen4 clients can send chat messages and tools to `POST /v1/prefix/warm`
+to prefill a prefix without generating a response. Chat usage reports reused
+tokens in `prompt_tokens_details.cached_tokens`.
 
 Test with `curl`:
 

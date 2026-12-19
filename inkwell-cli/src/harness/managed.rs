@@ -225,7 +225,7 @@ extern "C" fn interrupt(signal: libc::c_int) {
 pub(super) struct Signals(Vec<(libc::c_int, libc::sigaction)>);
 
 impl Signals {
-    pub(super) fn interrupted(&self) -> bool {
+    pub(super) fn interrupted() -> bool {
         INTERRUPT.load(Ordering::Relaxed) != 0
     }
 
@@ -240,7 +240,7 @@ impl Signals {
             let mut previous = std::mem::MaybeUninit::uninit();
             // SAFETY: both actions are valid and sigaction initializes previous on success.
             unsafe {
-                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigemptyset(&raw mut action.sa_mask);
                 if libc::sigaction(signal, &raw const action, previous.as_mut_ptr()) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -250,8 +250,8 @@ impl Signals {
         Ok(signals)
     }
 
-    pub(super) fn run_client(&self, command: &mut Command) -> io::Result<ExitStatus> {
-        if self.interrupted() {
+    pub(super) fn run_client(command: &mut Command) -> io::Result<ExitStatus> {
+        if Self::interrupted() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "harness launch interrupted",

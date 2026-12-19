@@ -29,8 +29,8 @@ pub(crate) fn choose_profile(step: &str, cfg: &mut UserConfig, hw: &Hardware) ->
     let profile = PROFILES[i];
     let mut resources = profile.resources();
     if profile == MachineProfile::Custom {
-        let Some(vram) = ask_mib("VRAM reserve in MiB", "1120")? else { return Ok(false); };
-        let Some(ram) = ask_mib("Host RAM reserve in MiB", "3072")? else { return Ok(false); };
+        let Some(vram) = ask_mib("VRAM reserve in MiB", &resources.vram_reserve_mib.to_string())? else { return Ok(false); };
+        let Some(ram) = ask_mib("Host RAM reserve in MiB", &resources.host_ram_reserve_mib.to_string())? else { return Ok(false); };
         let Some(cap) = ask_mib("Hard VRAM cap in MiB (blank for none)", "")? else { return Ok(false); };
         resources.vram_reserve_mib = vram.parse().expect("validated reserve");
         resources.host_ram_reserve_mib = ram.parse().expect("validated reserve");
@@ -65,8 +65,10 @@ pub(crate) fn manage_my_models(cfg: &mut UserConfig, hw: &Hardware) -> io::Resul
         let fit = crate::hardware::assess_fit(hw, m.kind, f64::from(m.size_gib), &cfg.resources);
         (format!("{}{default} | {fit}", m.label), format!("{:.2} GiB · {}", m.size_gib, m.path.display()))
     }).collect();
-    let hashes: Vec<_> = choices.iter().filter_map(|m| models::index_hash(&m.path)).collect();
-    let presets = missing_presets(&models::PRESETS, &hashes);
+    let installed: Vec<_> = choices.iter().filter_map(|m| {
+        models::index_hash(&m.path).map(|hash| (m.label.as_str(), hash))
+    }).collect();
+    let presets = missing_presets(&models::PRESETS, &installed);
     items.extend(presets.iter().map(|preset| {
         let disk_gib = f64::from(u32::try_from(preset.disk_mib).unwrap_or(u32::MAX)) / 1024.0;
         let fit = crate::hardware::assess_fit(hw, preset.kind, disk_gib, &cfg.resources);
@@ -103,18 +105,29 @@ pub(crate) fn manage_my_models(cfg: &mut UserConfig, hw: &Hardware) -> io::Resul
     Ok(true)
 }
 
-fn missing_presets<'a>(presets: &'a [models::Preset], hashes: &[String]) -> Vec<&'a models::Preset> {
-    presets.iter().filter(|preset| !hashes.iter().any(|h| h == preset.index_sha256)).collect()
+fn missing_presets<'a>(presets: &'a [models::Preset], installed: &[(&str, String)]) -> Vec<&'a models::Preset> {
+    presets.iter().filter(|preset| {
+        // Qwen4 v2 and v3 can share an index even when their weights differ.
+        let variant = (preset.kind == inkwell_core::ModelKind::Qwen4_35BA3B).then(|| preset.label());
+        !installed.iter().any(|(label, hash)| {
+            hash == preset.index_sha256 && variant.as_deref().is_none_or(|v| *label == v)
+        })
+    }).collect()
 }
 
 #[test]
-fn installed_index_hides_matching_preset() {
+fn a_shared_qwen_index_does_not_hide_a_different_variant() {
     let v3 = &models::PRESETS[0];
     assert_eq!(v3.repo, "Mia-AiLab/Qwen4-35B-A3B-EXL3-v3-12GB");
     assert_eq!(v3.kind, inkwell_core::ModelKind::Qwen4_35BA3B);
     assert_eq!(v3.label(), "Qwen4-35B-A3B (v3-12GB)");
-    assert_eq!(missing_presets(&models::PRESETS, &[v3.index_sha256.into()]).len(), 3);
-    assert!(!missing_presets(&models::PRESETS, &[v3.index_sha256.into()]).contains(&v3));
+    let v2_installed = [("Qwen4-35B-A3B (v2-12GB)", v3.index_sha256.into())];
+    assert!(missing_presets(&models::PRESETS, &v2_installed).contains(&v3));
+    let v3_installed = [("Qwen4-35B-A3B (v3-12GB)", v3.index_sha256.into())];
+    assert!(!missing_presets(&models::PRESETS, &v3_installed).contains(&v3));
+    let inkling = &models::PRESETS[1];
+    let inkling_installed = [("Inkling-2-Mini", inkling.index_sha256.into())];
+    assert!(!missing_presets(&models::PRESETS, &inkling_installed).contains(&inkling));
 }
 
 pub(crate) fn run(cfg: UserConfig) -> io::Result<Option<UserConfig>> {

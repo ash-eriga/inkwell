@@ -295,9 +295,9 @@ fn prefix_warm_prefills_template_and_reports_cached_chat_tokens_in_both_modes() 
     body["stream_options"] = json!({"include_usage": true});
     let (status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &body.to_string());
     assert_eq!(status, 200, "{reply}");
-    let usage = reply.lines().filter_map(|line| {
+    let usage = reply.lines().find_map(|line| {
         serde_json::from_str::<Value>(line.strip_prefix("data: ")?).ok()?.get("usage").cloned()
-    }).next().unwrap();
+    }).unwrap();
     assert_eq!(usage["prompt_tokens_details"]["cached_tokens"], checkpoint);
     assert!(reply.contains("data: [DONE]"));
 }

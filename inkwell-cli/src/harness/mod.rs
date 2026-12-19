@@ -92,15 +92,14 @@ impl Installed {
     }
 
     fn launch_with(&self, command: &mut Command, agent_dir: &Path, ctx: usize) -> io::Result<()> {
-        let signals = managed::Signals::install()?;
+        let _signals = managed::Signals::install()?;
         let (mut server, ready) = managed::Server::start(command, ctx)?;
-        self.run_client(&signals, &ready, agent_dir)?;
+        self.run_client(&ready, agent_dir)?;
         server.stop()
     }
 
     fn run_client(
         &self,
-        signals: &managed::Signals,
         ready: &managed::Ready,
         agent_dir: &Path,
     ) -> io::Result<()> {
@@ -121,7 +120,7 @@ impl Installed {
                 warmup
             }
         };
-        let status = signals.run_client(&mut client)?;
+        let status = managed::Signals::run_client(&mut client)?;
         drop(warmup);
         if status.success() {
             Ok(())
@@ -182,7 +181,7 @@ fn offer_run_in_with(
         }
         Some(_) => {}
     }
-    let signals = managed::Signals::install()?;
+    let _signals = managed::Signals::install()?;
     let (mut server, ready) = managed::Server::start(&mut make_command()?, ctx)?;
     let mut items: Vec<_> = installed
         .iter()
@@ -201,10 +200,10 @@ fn offer_run_in_with(
         "{} · {} tokens · http://127.0.0.1:{}",
         ready.model, ready.ctx, ready.port
     );
-    if let Some(index) = crate::theme::select_one_until("Open in:", &summary, &items, 0, &|| signals.interrupted())? {
+    if let Some(index) = crate::theme::select_one_until("Open in:", &summary, &items, 0, &managed::Signals::interrupted)? {
         if let Some(harness) = installed.get(index) {
             let agent_dir = harness.kind.agent_dir()?;
-            harness.run_client(&signals, &ready, &agent_dir)?;
+            harness.run_client(&ready, &agent_dir)?;
         } else {
             server.wait_for_interrupt()?;
         }

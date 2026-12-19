@@ -75,7 +75,7 @@ pub struct ServeOpts {
     pub announce_port: bool,
 }
 
-/// Serve until SIGINT or SIGTERM, with an already loaded backend.
+/// Serve until SIGHUP, SIGINT, or SIGTERM, with an already loaded backend.
 ///
 /// # Errors
 ///
@@ -167,7 +167,7 @@ impl SignalHandlers {
             // SAFETY: both action and previous are valid for sigaction, which
             // initializes previous on success. The handler uses only signal-safe operations.
             unsafe {
-                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigemptyset(&raw mut action.sa_mask);
                 if libc::sigaction(sig, &raw const action, previous.as_mut_ptr()) != 0 {
                     return Err(EngineError::Internal("server signal handler setup failed"));
                 }
