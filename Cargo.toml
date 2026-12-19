@@ -1,30 +1,73 @@
 [workspace]
-members = ["crates/inkwell-gguf", "crates/inkwell-st", "crates/inkwell-core", "crates/inkwell-tokenizer", "crates/inkwell-model",
-    "crates/inkwell-kv",
-    "crates/inkwell-pager",
-    "crates/inkwell-sampler",
-    "crates/inkwell-graph",
-    "crates/inkwell-spec",
-    "crates/inkwell-cuda",
-    "crates/inkwell-ggml",
-    "crates/inkwell-run", "inkwell-cli"]
 resolver = "2"
+members = [
+    "crates/inkwell-core",
+    "crates/inkwell-tokenizer",
+    "crates/inkwell-st",
+    "crates/inkwell-pager",
+    "crates/inkwell-cuda",
+    "crates/inkwell-sampler",
+    "crates/inkwell-engine",
+    "inkwell-cli",
+]
 
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+inkwell-core = { path = "crates/inkwell-core" }
+inkwell-tokenizer = { path = "crates/inkwell-tokenizer" }
+inkwell-st = { path = "crates/inkwell-st" }
+inkwell-pager = { path = "crates/inkwell-pager" }
+inkwell-cuda = { path = "crates/inkwell-cuda" }
+inkwell-sampler = { path = "crates/inkwell-sampler" }
+inkwell-engine = { path = "crates/inkwell-engine" }
+thiserror = "2"
+memmap2 = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rustc-hash = "2.1"
+half = "2"
 
 [workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "warn"          # each unsafe op needs its own unsafe block
-missing_debug_implementations = "warn"   # every public type implements Debug
-missing_docs = "warn"                    #
+unsafe_op_in_unsafe_fn = "warn" # each unsafe op needs its own unsafe block
+missing_debug_implementations = "warn" # every public type implements Debug
+missing_docs = "warn"
+
 [workspace.lints.clippy]
 # Groups first, at lower priority so the individual settings below win.
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 
 # Panics: return errors, and give every intentional panic a reason.
-unwrap_used = "warn"                     # use ?, or expect("why this cannot fail")
-expect_used = "allow"                    # expect with a reason is the sanctioned form
-panic_in_result_fn = "warn"              # a fn returning Result shouldn't also panic
-missing_panics_doc = "warn"              #
+unwrap_used = "warn" # use ?, or expect("why this cannot fail")
+expect_used = "allow" # expect with a reason is the sanctioned form
+panic_in_result_fn = "warn" # a fn returning Result shouldn't also panic
+missing_panics_doc = "warn"
+
+# Fast-iteration profiles, ported from Prometheus and measured there (DESIGN §3):
+# our own code stays cheap to rebuild while every dependency is fully optimized,
+# and the release profile pays thin LTO instead of a serialized fat-LTO link.
+[profile.dev]
+opt-level = 1
+debug = 1
+incremental = true
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.release]
-incremental = true
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+split-debuginfo = "unpacked"
+panic = "abort"
+strip = "symbols"
+
+[profile.hillclimb]
+inherits = "release"
+lto = false
+codegen-units = 16

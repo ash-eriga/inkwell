@@ -1,0 +1,418 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Inkwell frozen all-in-RAM baseline v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "commit",
+    "dirty",
+    "timestamp_utc",
+    "status",
+    "verdict",
+    "ram_mode",
+    "vram_cap_mib",
+    "noise_band_pct",
+    "ctx",
+    "checkpoint",
+    "build_s",
+    "verification",
+    "peak_vram_mib",
+    "bench_peak_vram_mib",
+    "gpu_name",
+    "gpu_total_mib",
+    "model",
+    "prompt_kind",
+    "prompt_len",
+    "warmup",
+    "pass_count",
+    "max_tokens",
+    "temp",
+    "top_k",
+    "top_p",
+    "min_p",
+    "seed",
+    "mtp",
+    "graphs",
+    "kv",
+    "ram_resident",
+    "ram_total",
+    "ssd_reads",
+    "host_ram_mode",
+    "passes",
+    "decode_min",
+    "decode_median",
+    "decode_max",
+    "prefill",
+    "decode_delta_pct",
+    "prefill_delta_pct"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "kind": {
+      "const": "frozen-baseline"
+    },
+    "commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40,64}$"
+    },
+    "dirty": {
+      "const": false
+    },
+    "timestamp_utc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "status": {
+      "const": "pass"
+    },
+    "verdict": {
+      "const": "ACCEPT (BASELINE)"
+    },
+    "ram_mode": {
+      "const": "all-in-ram"
+    },
+    "vram_cap_mib": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "noise_band_pct": {
+      "type": "number",
+      "minimum": 0
+    },
+    "ctx": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "checkpoint": {
+      "type": "string",
+      "minLength": 1
+    },
+    "build_s": {
+      "type": "number",
+      "minimum": 0
+    },
+    "verification": {
+      "type": "object",
+      "required": [
+        "schema_version",
+        "commit",
+        "dirty",
+        "git_status",
+        "timestamp_utc",
+        "gpu",
+        "nvcc",
+        "mem_available_kib",
+        "cuda_tests",
+        "cli_parity",
+        "parity_stdout_sha256",
+        "peak_vram_mib",
+        "binary_path",
+        "binary_sha256",
+        "binary_version",
+        "binary_provenance",
+        "status",
+        "reason"
+      ],
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40,64}$"
+        },
+        "dirty": {
+          "const": false
+        },
+        "git_status": {
+          "const": ""
+        },
+        "timestamp_utc": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "gpu": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "name",
+              "total_mib",
+              "free_mib"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "total_mib": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "free_mib": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          },
+          "minItems": 1,
+          "maxItems": 1
+        },
+        "nvcc": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mem_available_kib": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cuda_tests": {
+          "type": "object",
+          "required": [
+            "passed",
+            "failed",
+            "ignored",
+            "wall_s",
+            "filter"
+          ],
+          "properties": {
+            "passed": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "failed": {
+              "const": 0
+            },
+            "ignored": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "wall_s": {
+              "type": "number",
+              "minimum": 0
+            },
+            "filter": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "cli_parity": {
+          "const": "passed"
+        },
+        "parity_stdout_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "peak_vram_mib": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "binary_path": {"type": "string", "minLength": 1},
+        "binary_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "binary_version": {"type": "string", "pattern": "^inkwell \\S+ \\([a-f0-9]{12}\\)$"},
+        "binary_provenance": {"const": "head_matched"},
+        "status": {
+          "const": "pass"
+        },
+        "reason": {
+          "const": "ok"
+        }
+      },
+      "additionalProperties": false
+    },
+    "peak_vram_mib": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "bench_peak_vram_mib": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "gpu_name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "gpu_total_mib": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prompt_kind": {
+      "enum": ["built-in", "prose-file"]
+    },
+    "prompt_len": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "warmup": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "pass_count": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "max_tokens": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "temp": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "top_k": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "top_p": {
+      "type": "number",
+      "minimum": 0
+    },
+    "min_p": {
+      "type": "number",
+      "minimum": 0
+    },
+    "seed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "mtp": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "graphs": {
+      "enum": [
+        "on",
+        "off"
+      ]
+    },
+    "kv": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ram_resident": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "ssd_reads": {"const": 0},
+    "ram_total": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "host_ram_mode": {
+      "type": "string",
+      "minLength": 1
+    },
+    "passes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "index",
+          "tokens",
+          "decode_tps",
+          "prefill_tps",
+          "finish"
+        ],
+        "properties": {
+          "index": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "tokens": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "decode_tps": {
+            "type": "number",
+            "minimum": 0
+          },
+          "prefill_tps": {
+            "type": "number",
+            "minimum": 0
+          },
+          "finish": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "decode_min": {
+      "type": "number",
+      "minimum": 0
+    },
+    "decode_median": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "decode_max": {
+      "type": "number",
+      "minimum": 0
+    },
+    "prefill": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "decode_delta_pct": {
+      "const": null
+    },
+    "prefill_delta_pct": {
+      "const": null
+    },
+    "kernel_resources": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": [
+          "registers"
+        ],
+        "properties": {
+          "registers": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "smem_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "stack_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "local_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "spill_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "spill_load_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "spill_store_bytes": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

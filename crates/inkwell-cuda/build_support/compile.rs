@@ -1,0 +1,128 @@
+use super::{Path, PathBuf, HashSet, fs, Command};
+
+pub(super) const CLANG_FLAGS: &[&str] = &[
+    "-O3",
+    "-std=c++14",
+    "-fPIC",
+    "-fno-math-errno",
+    "-ffp-contract=fast",
+    // Keep NaN/Inf semantics exact: no finite-math-only, no --use_fast_math.
+    "-Wno-unused-value",
+];
+
+pub(super) fn compiler_version(tool: &Path) -> Vec<u8> {
+    let result = Command::new(tool).arg("--version").output().expect("query CUDA compiler version");
+    assert!(result.status.success(), "cannot query {}", tool.display());
+    [result.stdout, result.stderr].concat()
+}
+
+/// All local headers a TU transitively includes, resolved against the shared
+/// `kernels/include/` dir and the including file's own directory.
+/// Angle-bracket system includes are ignored: they live in the toolkit.
+pub(super) fn local_deps(src: &Path, includes: &[PathBuf], headers: &[PathBuf]) -> Vec<PathBuf> {
+    fn scan(path: &Path, includes: &[PathBuf], seen: &mut HashSet<PathBuf>) -> Option<()> {
+        let text = fs::read_to_string(path).ok()?.replace("\\\n", "");
+        for line in text.lines() {
+            let Some(rest) = line.trim_start().strip_prefix('#') else { continue };
+            let rest = rest.trim_start();
+            if rest.starts_with("include_next") || rest.starts_with("import") {
+                return None;
+            }
+            let Some(rest) = rest.strip_prefix("include") else { continue };
+            let rest = rest.trim_start();
+            let (name, quoted) = if let Some(name) = rest.strip_prefix('"') {
+                (name.split_once('"')?.0, true)
+            } else {
+                (rest.strip_prefix('<')?.split_once('>')?.0, false)
+            };
+            let candidates = path.parent().filter(|_| quoted).into_iter().chain(includes.iter().map(PathBuf::as_path));
+            if let Some(dep) = candidates.map(|dir| dir.join(name)).find(|p| p.is_file()) {
+                let dep = dep.canonicalize().ok()?;
+                if seen.insert(dep.clone()) {
+                    scan(&dep, includes, seen)?;
+                }
+            } else if quoted {
+                return None;
+            }
+        }
+        Some(())
+    }
+    let mut seen = HashSet::new();
+    if scan(src, includes, &mut seen).is_none() {
+        seen.extend(headers.iter().cloned());
+    }
+    let mut deps = seen.into_iter().collect::<Vec<_>>();
+    deps.sort();
+    deps
+}
+
+pub(super) fn collect_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.to_path_buf()];
+    let mut current = 0;
+    while current < dirs.len() {
+        if let Ok(entries) = fs::read_dir(&dirs[current]) {
+            dirs.extend(entries.map(|entry| entry.expect("list CUDA directories"))
+                .filter(|entry| entry.file_type().expect("CUDA directory type").is_dir())
+                .map(|entry| entry.path()));
+        }
+        current += 1;
+    }
+    dirs.sort();
+    dirs
+}
+
+pub(super) fn collect_files(root: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for entry in rd {
+            let entry = entry.expect("list CUDA sources");
+            let path = entry.path();
+            if entry.file_type().expect("CUDA source type").is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| extensions.contains(&e)) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+pub(super) struct Job {
+    pub(super) src: PathBuf,
+    pub(super) obj: PathBuf,
+    pub(super) tmp: PathBuf,
+
+}
+
+pub(super) fn compile_one(job: &Job, cc: &Path, arch: &str, cuda_home: &Path, include: &Path) -> bool {
+    eprintln!("[inkwell build] clang CUDA {arch} {}", job.src.display());
+    let status = Command::new(cc)
+        .args(["-x", "cuda"])
+        .arg(format!("--cuda-path={}", cuda_home.display()))
+        .arg(format!("--cuda-gpu-arch={arch}"))
+        .args(CLANG_FLAGS.iter().copied())
+        .arg("-I")
+        .arg(include)
+        .arg("-c")
+        .arg(&job.src)
+        .arg("-o")
+        .arg(&job.tmp)
+        .status();
+    match status {
+        Ok(s) if s.success() => {
+            fs::rename(&job.tmp, &job.obj).expect("publish clang CUDA object");
+            true
+        }
+        _ => {
+            eprintln!(
+                "[inkwell build] clang CUDA FAILED for {}",
+                job.src.display()
+            );
+            let _ = fs::remove_file(&job.tmp);
+            false
+        }
+    }
+}

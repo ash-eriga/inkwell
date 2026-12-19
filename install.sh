@@ -145,51 +145,14 @@ has_lib() {
   return 1
 }
 
-MISSING_CUDA=""
-for clib in libcudart.so.12 libcublas.so.12 libcublasLt.so.12; do
-  if ! has_lib "$clib"; then
-    MISSING_CUDA="${MISSING_CUDA:+$MISSING_CUDA }$clib"
-  fi
-done
-
-MISSING_DRIVER=0
-if ! has_lib libcuda.so.1; then
-  MISSING_DRIVER=1
-fi
-
-MISSING_GOMP=0
-if ! has_lib libgomp.so.1; then
-  MISSING_GOMP=1
-fi
-
 echo ""
 echo "Installed inkwell $TAG to $DEST"
-if [ "$MISSING_GOMP" -eq 1 ] || [ "$MISSING_DRIVER" -eq 1 ] || [ -n "$MISSING_CUDA" ]; then
-  echo ""
-  echo "Runtime dependency check:"
-  if [ "$MISSING_GOMP" -eq 1 ]; then
-    echo "  - missing libgomp.so.1 (OpenMP runtime):"
-    if command -v apt-get >/dev/null 2>&1; then
-      echo "      sudo apt-get install -y libgomp1"
-    elif command -v dnf >/dev/null 2>&1; then
-      echo "      sudo dnf install -y libgomp"
-    elif command -v pacman >/dev/null 2>&1; then
-      echo "      sudo pacman -S --needed gcc-libs"
-    else
-      echo "      install your distro's libgomp1 / gcc-libs package"
-    fi
-  fi
-  if [ "$MISSING_DRIVER" -eq 1 ]; then
-    echo "  - missing libcuda.so.1 (NVIDIA GPU driver):"
-    echo "      install an NVIDIA Linux driver supporting CUDA 12 (R525+)"
-  fi
-  if [ -n "$MISSING_CUDA" ]; then
-    echo "  - missing CUDA 12 runtime libraries ($MISSING_CUDA):"
-    echo "      install CUDA 12 runtime (e.g. cuda-cudart-12-6 / libcublas-12-6) or set INKWELL_CUDA_HOME"
-  fi
+if ! has_lib libcuda.so.1; then
+  echo "Missing libcuda.so.1: install an NVIDIA Linux driver supporting CUDA 12 (R525+)."
 fi
-
-echo ""
+if ! has_lib libcudart.so.12; then
+  echo "Missing libcudart.so.12: install the CUDA 12 runtime or set INKWELL_CUDA_HOME."
+fi
 echo "Run 'inkwell' to get started, or 'inkwell update' to upgrade later."
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;

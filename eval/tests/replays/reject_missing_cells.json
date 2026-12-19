@@ -1,0 +1,44 @@
+{
+  "expect_valid": false,
+  "expected_error_contains": [
+    "non-empty cells"
+  ],
+  "name": "reject_missing_cells",
+  "receipt": {
+    "cells": {},
+    "certification": {
+      "manifest_independent_of_candidate": true,
+      "not_certified": [
+        "Build provenance cannot be certified from hashes alone.",
+        "Candidate-reported stats are diagnostic only.",
+        "OS-level sandbox isolation of the candidate is not enforced."
+      ],
+      "official": true,
+      "protocol_valid": true,
+      "scope": "fixture scope",
+      "trust_anchor_verified": true
+    },
+    "evaluator_version": "1.0.0",
+    "kind": "inkwell-eval-official",
+    "manifest": {
+      "manifest_id": "fixture"
+    },
+    "official": true,
+    "schema_version": 1,
+    "status": "pass",
+    "timestamp_utc": "2026-01-01T00:00:00+00:00",
+    "trust": {
+      "anchor_path": "/trusted/anchor.json",
+      "anchor_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "baseline_binary_sha256_actual": "1111111111111111111111111111111111111111111111111111111111111111",
+      "baseline_binary_sha256_expected": "1111111111111111111111111111111111111111111111111111111111111111",
+      "candidate_binary_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "checkpoint_sha256_actual": "2222222222222222222222222222222222222222222222222222222222222222",
+      "checkpoint_sha256_expected": "2222222222222222222222222222222222222222222222222222222222222222",
+      "grader_files_verified": true,
+      "manifest_path": "/trusted/manifest.json",
+      "manifest_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "verdict": "ACCEPT (SPEEDUP)"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "expect_valid": false,
+  "expected_error_contains": [
+    "unknown receipt kind"
+  ],
+  "name": "reject_legacy_hillclimb_receipt",
+  "receipt": {
+    "decode_median": 41.5,
+    "kind": "hillclimb",
+    "prefill": 358.5,
+    "schema_version": 1,
+    "verdict": "ACCEPT (SPEEDUP)"
+  }
+}

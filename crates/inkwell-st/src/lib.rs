@@ -1,357 +1,210 @@
-//! Minimal safetensors reader: mmap + header JSON + tensor index.
-//! Shards stay on disk; tensor bytes are `mmap[data_start + begin .. end]`.
+//! Safetensors loader for Inkwell V0.2: zero-copy `mmap` shards, a parallel
+//! header index, the fused one-walk EXL3 tensor classification, and the
+//! host-side `mul1` row decoder for the Qwen4 Engram/PLE ngram table.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::path::{Component, Path};
+use std::path::PathBuf;
 
 use memmap2::Mmap;
-use serde::de::{self, MapAccess, Visitor};
-use serde::Deserialize;
-use serde_json::Value;
-use thiserror::Error;
+use inkwell_core::Exl3K;
 
-/// Errors opening or indexing a safetensors file.
-#[derive(Debug, Error)]
-pub enum StError {
-    /// filesystem failure
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    /// file too short or corrupt
-    #[error("truncated at offset {0}")]
-    Truncated(usize),
-    /// header is not valid JSON
-    #[error("bad header json: {0}")]
-    Json(#[from] serde_json::Error),
-    /// tensor entry missing a required field
-    #[error("malformed tensor entry: {0}")]
-    Malformed(String),
+mod classify;
+mod model;
+mod shard;
+mod trellis;
+
+pub use trellis::{decode_ngram_row, exl3_k, mul1_codebook, mul1_value};
+
+/// Element type of a stored tensor, in safetensors spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StDType {
+    /// IEEE binary32
+    F32,
+    /// IEEE binary16
+    F16,
+    /// brain float 16
+    Bf16,
+    /// float8 E4M3
+    E4M3,
+    /// signed 64-bit
+    I64,
+    /// signed 32-bit
+    I32,
+    /// signed 16-bit (trellis)
+    I16,
+    /// signed 8-bit
+    I8,
+    /// unsigned 8-bit
+    U8,
+    /// IEEE binary64
+    F64,
 }
 
-/// One tensor's location and shape in the file.
-#[derive(Debug, Clone)]
-pub struct StTensor {
-    /// tensor name, e.g. `model.llm.layers.0.mlp.experts.3.gate_proj.trellis`
-    pub name: String,
-    /// safetensors dtype string (`BF16`, `I16`, ...)
-    pub dtype: String,
-    /// row-major shape as written in the header
-    pub shape: Vec<u64>,
-    /// byte range relative to `data_start` `[begin, end)`
-    pub begin: u64,
-    /// byte range relative to `data_start` `[begin, end)`
-    pub end: u64,
-}
-
-impl StTensor {
-    /// `end - begin`
+impl StDType {
+    /// Parse a safetensors dtype keyword from raw header bytes.
     #[must_use]
-    pub fn nbytes(&self) -> u64 {
-        self.end - self.begin
-    }
-    /// element count
-    #[must_use]
-    pub fn elems(&self) -> u64 {
-        self.shape.iter().product()
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct HeaderTensor {
-    dtype: String,
-    shape: Vec<u64>,
-    data_offsets: [u64; 2],
-}
-
-#[derive(Debug)]
-struct TensorHeader(Vec<(String, HeaderTensor)>);
-
-impl<'de> Deserialize<'de> for TensorHeader {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct HeaderVisitor;
-        impl<'de> Visitor<'de> for HeaderVisitor {
-            type Value = TensorHeader;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a safetensors header object")
-            }
-
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                let mut entries = Vec::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "__metadata__" {
-                        map.next_value::<de::IgnoredAny>()?;
-                    } else {
-                        entries.push((key, map.next_value::<HeaderTensor>()?));
-                    }
-                }
-                Ok(TensorHeader(entries))
-            }
-        }
-        deserializer.deserialize_map(HeaderVisitor)
-    }
-}
-
-/// An opened safetensors file: mmap'd, header parsed, tensor index built.
-#[derive(Debug)]
-pub struct StFile {
-    /// shared memory map
-    pub mmap: Mmap,
-    /// tensor index by name
-    pub tensors: HashMap<String, StTensor>,
-    /// absolute offset of the data region (`8 + header_len`)
-    pub data_start: u64,
-}
-
-fn dtype_size(dtype: &str) -> Option<u64> {
-    Some(match dtype {
-        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1,
-        "U16" | "I16" | "F16" | "BF16" => 2,
-        "U32" | "I32" | "F32" => 4,
-        "U64" | "I64" | "F64" => 8,
-        _ => return None,
-    })
-}
-
-impl StFile {
-    /// Open and index a safetensors file.
-    ///
-    /// # Errors
-    /// `Io` on filesystem failures, `Truncated`/`Json`/`Malformed` on bad files.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StError> {
-        let mmap = unsafe { Mmap::map(&File::open(path)?)? };
-        if mmap.len() < 8 {
-            return Err(StError::Truncated(mmap.len()));
-        }
-        let hlen = u64::from_le_bytes(mmap[0..8].try_into().expect("8-byte slice")) as usize;
-        let hstart = 8usize;
-        let hend = hstart.checked_add(hlen).ok_or(StError::Truncated(hstart))?;
-        if hend > mmap.len() {
-            return Err(StError::Truncated(hend));
-        }
-        // Parse directly into tensor entries rather than a serde_json::Value
-        // DOM. The first shard's 4.5 MB header has ~37k entries; avoiding the
-        // DOM removes millions of temporary allocations at startup.
-        let hdr: TensorHeader = serde_json::from_slice(&mmap[hstart..hend])?;
-        let data_len = (mmap.len() - hend) as u64;
-        let mut tensors = HashMap::with_capacity(hdr.0.len());
-        for (name, ent) in hdr.0 {
-            let begin = ent.data_offsets[0];
-            let end = ent.data_offsets[1];
-            if end < begin {
-                return Err(StError::Malformed(format!(
-                    "{name}: end offset before begin"
-                )));
-            }
-            let nbytes = end - begin;
-            if end > data_len {
-                return Err(StError::Malformed(format!(
-                    "{name}: data range outside file"
-                )));
-            }
-            // Unknown dtypes (e.g. new packed formats) skip the size check
-            // instead of failing the whole load; the range is already bounded.
-            if let Some(elem_size) = dtype_size(&ent.dtype) {
-                let elems = ent
-                    .shape
-                    .iter()
-                    .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-                    .ok_or_else(|| {
-                        StError::Malformed(format!("{name}: shape element count overflow"))
-                    })?;
-                let expected = elems
-                    .checked_mul(elem_size)
-                    .ok_or_else(|| StError::Malformed(format!("{name}: byte size overflow")))?;
-                if expected != nbytes {
-                    return Err(StError::Malformed(format!(
-                        "{name}: shape/dtype implies {expected} bytes, range has {nbytes}"
-                    )));
-                }
-            }
-            tensors.insert(
-                name.clone(),
-                StTensor {
-                    name,
-                    dtype: ent.dtype,
-                    shape: ent.shape,
-                    begin,
-                    end,
-                },
-            );
-        }
-        Ok(StFile {
-            mmap,
-            tensors,
-            data_start: hend as u64,
+    pub fn from_keyword(kw: &[u8]) -> Option<Self> {
+        Some(match kw {
+            b"F32" => Self::F32,
+            b"F16" => Self::F16,
+            b"BF16" => Self::Bf16,
+            b"F8_E4M3" => Self::E4M3,
+            b"I64" => Self::I64,
+            b"I32" => Self::I32,
+            b"I16" => Self::I16,
+            b"I8" => Self::I8,
+            b"U8" => Self::U8,
+            b"F64" => Self::F64,
+            _ => return None,
         })
     }
 
-    /// Tensor bytes (absolute mmap slice).
+    /// Bytes per element.
     #[must_use]
-    pub fn data(&self, t: &StTensor) -> &[u8] {
-        let lo = (self.data_start + t.begin) as usize;
-        let hi = (self.data_start + t.end) as usize;
-        &self.mmap[lo..hi]
+    pub fn size(self) -> u64 {
+        match self {
+            StDType::F64 | StDType::I64 => 8,
+            StDType::F32 | StDType::I32 => 4,
+            StDType::F16 | StDType::Bf16 | StDType::I16 => 2,
+            StDType::E4M3 | StDType::I8 | StDType::U8 => 1,
+        }
     }
 }
 
-/// A sharded safetensors repo: `model.safetensors.index.json` name → shard file.
-/// Single-file checkpoints pass the file itself.
+/// One tensor of one shard, resolved against the mapped file.
+#[derive(Debug, Clone)]
+pub struct TensorEntry {
+    /// checkpoint tensor name
+    pub name: Box<str>,
+    /// stored element format
+    pub dtype: StDType,
+    /// row-major extents
+    pub shape: Vec<u32>,
+    /// byte offset from the start of the shard's data block
+    pub offset: u64,
+    /// stored byte length
+    pub len: u64,
+    /// index into [`ModelDir::shard_paths`]
+    pub shard: u32,
+}
+
+impl TensorEntry {
+    /// Logical element count; saturates instead of overflowing.
+    #[must_use]
+    pub fn numel(&self) -> u64 {
+        self.shape
+            .iter()
+            .fold(1u64, |acc, &d| acc.saturating_mul(u64::from(d)))
+    }
+}
+
+
+/// One shard file mapped read-only.
 #[derive(Debug)]
-pub struct StRepo {
-    /// one opened file per shard
-    pub files: Vec<StFile>,
-    /// tensor name → (shard idx, tensor)
-    pub tensors: HashMap<String, (usize, StTensor)>,
+pub struct Shard {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    file: std::fs::File,
+    /// shard file path
+    pub path: PathBuf,
+    mmap: Mmap,
+    /// byte offset where tensor data starts (after the JSON header)
+    data_start: u64,
 }
 
-impl StRepo {
-    /// Open a repo from a single `.safetensors` file or a directory holding
-    /// `*.safetensors` shards + `model.safetensors.index.json`.
-    ///
-    /// # Errors
-    /// `Io`/`Json`/`Malformed`/`Truncated` per `StFile::open`.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StError> {
-        let path = path.as_ref();
-        if path.is_file() {
-            let f = StFile::open(path)?;
-            let tensors = f
-                .tensors
-                .iter()
-                .map(|(n, t)| (n.clone(), (0usize, t.clone())))
-                .collect();
-            return Ok(Self {
-                files: vec![f],
-                tensors,
-            });
-        }
-        let idx_p = path.join("model.safetensors.index.json");
-        let idx: Value = serde_json::from_slice(&std::fs::read(&idx_p)?)?;
-        let wm = idx
-            .get("weight_map")
-            .and_then(Value::as_object)
-            .ok_or_else(|| StError::Malformed("weight_map".into()))?;
-        let mut shards: Vec<String> = wm
-            .values()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        shards.sort();
-        shards.dedup();
-        let mut files = Vec::with_capacity(shards.len());
-        let mut tensors = HashMap::with_capacity(wm.len());
-        for (i, s) in shards.iter().enumerate() {
-            let rel = Path::new(s);
-            if rel.is_absolute()
-                || rel.components().any(|c| {
-                    matches!(
-                        c,
-                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                    )
-                })
-            {
-                return Err(StError::Malformed(format!(
-                    "unsafe shard path in index: {s}"
-                )));
-            }
-            let f = StFile::open(path.join(rel))?;
-            for (n, t) in &f.tensors {
-                tensors.insert(n.clone(), (i, t.clone()));
-            }
-            files.push(f);
-        }
-        Ok(Self { files, tensors })
-    }
+/// A loaded model directory: every `*.safetensors` file mapped and indexed.
+#[derive(Debug)]
+pub struct ModelDir {
+    shards: Vec<Shard>,
+    /// name hashes parallel to `tensors` (sort key + binary search)
+    hashes: Vec<u64>,
+/// all tensors of all shards, sorted by name (duplicates keep the last  shard, so `rexl3-*` quantized copies shadow `model-*` plain copies)
+    tensors: Vec<TensorEntry>,
+    /// merged `__metadata__` of all shards (last writer wins)
+    pub metadata: HashMap<String, String>,
+    /// EXL3 tensor groups from the one classification walk
+    pub exl3: Vec<Exl3Tensor>,
+    /// routed-expert descriptors, `experts.layer.expert` order
+    pub experts: Vec<ExpertDesc>,
+    /// the Engram/PLE ngram table, when the model ships one
+    pub ngram: Option<NgramTable>,
+}
 
-    /// Tensor bytes.
-    #[must_use]
-    pub fn data(&self, name: &str) -> Option<&[u8]> {
-        self.tensors.get(name).map(|(i, t)| self.files[*i].data(t))
-    }
-    /// Tensor metadata.
-    #[must_use]
-    pub fn tensor(&self, name: &str) -> Option<&StTensor> {
-        self.tensors.get(name).map(|(_, t)| t)
-    }
+/// One EXL3 tensor group: a trellis plus its scale vectors.
+#[derive(Debug, Clone)]
+pub struct Exl3Tensor {
+    /// tensor name without the piece suffix (`.trellis` etc.)
+    pub base: Box<str>,
+    /// trellis bit rate
+    pub k: Exl3K,
+    /// logical row count (`trellis.shape[0] * 16`)
+    pub rows: u32,
+    /// logical column count (`trellis.shape[1] * 16`)
+    pub cols: u32,
+    /// global id of the `.trellis` tensor
+    pub trellis: u32,
+    /// global id of the `.suh` row scales, when stored
+    pub suh: Option<u32>,
+    /// global id of the `.svh` column scales, when stored
+    pub svh: Option<u32>,
+}
+
+/// One routed expert of one layer: the three `EXL3` pieces the `MoE` draws.
+#[derive(Debug, Clone)]
+pub struct ExpertDesc {
+    /// layer index
+    pub layer: u32,
+    /// expert index within the layer
+    pub expert: u32,
+    /// `gate_proj` group
+    pub gate: Exl3Tensor,
+    /// `up_proj` group
+    pub up: Exl3Tensor,
+    /// `down_proj` group
+    pub down: Exl3Tensor,
+}
+
+/// The Engram/PLE ngram table: per-row EXL3 rings across many shards.
+#[derive(Debug, Clone)]
+pub struct NgramTable {
+    /// bits per weight (`K` from the shard metadata)
+    pub k: u32,
+    /// weights per ring row (`row_dim`)
+    pub row_dim: u32,
+    /// total ring rows across all shards (`rows`)
+    pub rows: u64,
+    /// ring rows per shard (`shard_rows`)
+    pub shard_rows: u32,
+    /// global ids of the `shard_N.trellis` tensors, in shard order
+    pub shards: Vec<u32>,
+    /// global id of the per-head bias vector (`[heads, row_dim]` F16)
+    pub head_bias: Option<u32>,
+    /// global id of the per-head row offsets (`[heads]` I64)
+    pub head_offsets: Option<u32>,
+    /// global id of the per-head vocab sizes (`[heads]` I64)
+    pub head_vocab_sizes: Option<u32>,
+}
+
+/// `FxHasher` digest of a tensor name — the sort/search key.
+#[must_use]
+fn name_hash(name: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    name.hash(&mut h);
+    h.finish()
+}
+
+/// A parsed shard header: tensors plus optional metadata.
+struct ParsedShard {
+    metadata: HashMap<String, String>,
+    tensors: Vec<(String, ParsedTensor)>,
+}
+
+struct ParsedTensor {
+    dtype: StDType,
+    shape: Vec<u32>,
+    offset: u64,
+    len: u64,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn st_bytes(shape: &[u64], offsets: [u64; 2], data: &[u8]) -> Vec<u8> {
-        let shape_s = shape
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let hdr = format!(
-            "{{\"x\":{{\"dtype\":\"U8\",\"shape\":[{shape_s}],\"data_offsets\":[{},{}]}}}}",
-            offsets[0], offsets[1]
-        );
-        let mut out = (hdr.len() as u64).to_le_bytes().to_vec();
-        out.extend_from_slice(hdr.as_bytes());
-        out.extend_from_slice(data);
-        out
-    }
-
-    fn write_tmp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("inkwell-st-test-{name}-{}", std::process::id()));
-        std::fs::write(&path, bytes).expect("write test safetensors");
-        path
-    }
-
-    #[test]
-    fn accepts_valid_tensor() {
-        let path = write_tmp("valid", &st_bytes(&[2], [0, 2], b"ab"));
-        let f = StFile::open(&path).expect("valid safetensors");
-        assert_eq!(f.data(&f.tensors["x"]), b"ab");
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn rejects_range_straddling_end_of_file() {
-        // begin is inside the 2-byte data section, end is past it
-        let path = write_tmp("straddle", &st_bytes(&[2], [1, 3], b"ab"));
-        let err = StFile::open(&path).expect_err("range past end of file must be rejected");
-        assert!(matches!(err, StError::Malformed(_)));
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn rejects_shape_size_mismatch() {
-        let path = write_tmp("mismatch", &st_bytes(&[3], [0, 2], b"ab"));
-        let err = StFile::open(&path).expect_err("mismatched byte length must be rejected");
-        assert!(matches!(err, StError::Malformed(_)));
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn rejects_data_range_outside_file() {
-        let path = write_tmp("bounds", &st_bytes(&[2], [0, 3], b"ab"));
-        let err = StFile::open(&path).expect_err("out-of-bounds range must be rejected");
-        assert!(matches!(err, StError::Malformed(_)));
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn rejects_parent_directory_shard_paths() {
-        let dir = std::env::temp_dir().join(format!("inkwell-st-repo-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create repo test dir");
-        std::fs::write(
-            dir.join("model.safetensors.index.json"),
-            r#"{"weight_map":{"x":"../outside.safetensors"}}"#,
-        )
-        .expect("write index");
-        let err = StRepo::open(&dir).expect_err("parent shard path must be rejected");
-        assert!(matches!(err, StError::Malformed(_)));
-        let _ = std::fs::remove_dir_all(dir);
-    }
-}
+mod tests;

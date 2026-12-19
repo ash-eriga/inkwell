@@ -1,0 +1,266 @@
+use std::{fs, io, path::PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+const DESKTOP_VRAM_RESERVE_MIB: usize = 1024;
+const LEGACY_DESKTOP_VRAM_RESERVE_MIB: usize = 1120;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MachineProfile {
+    #[default]
+    MainDesktop,
+    Dedicated,
+    Custom,
+}
+
+impl MachineProfile {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::MainDesktop => "Main desktop",
+            Self::Dedicated => "Dedicated / Headless",
+            Self::Custom => "Custom",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "desktop" => Some(Self::MainDesktop),
+            "dedicated" => Some(Self::Dedicated),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn resources(self) -> ResourcePolicy {
+        if matches!(self, Self::Dedicated) {
+            ResourcePolicy {
+                vram_reserve_mib: 384,
+                vram_cap_mib: None,
+                host_ram_preload: true,
+                host_ram_mb: HostRamBudget::All,
+                host_ram_reserve_mib: 1024,
+            }
+        } else {
+            ResourcePolicy {
+                vram_reserve_mib: DESKTOP_VRAM_RESERVE_MIB,
+                vram_cap_mib: None,
+                host_ram_preload: false,
+                host_ram_mb: HostRamBudget::Auto,
+                host_ram_reserve_mib: 3072,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum HostRamBudget {
+    Auto,
+    All,
+    Off,
+    Megabytes(usize),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ResourcePolicy {
+    pub(crate) vram_reserve_mib: usize,
+    pub(crate) vram_cap_mib: Option<usize>,
+    pub(crate) host_ram_preload: bool,
+    pub(crate) host_ram_mb: HostRamBudget,
+    pub(crate) host_ram_reserve_mib: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct DefaultsConfig {
+    pub(crate) model_path: Option<PathBuf>,
+    pub(crate) ctx: usize,
+    pub(crate) kv_mode: String,
+    pub(crate) mtp_drafts: Option<usize>,
+    pub(crate) effort: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct UserConfig {
+    #[serde(default)]
+    pub(crate) my_models: Vec<PathBuf>,
+    version: u32,
+    pub(crate) onboarding_complete: bool,
+    pub(crate) machine_profile: MachineProfile,
+    pub(crate) resources: ResourcePolicy,
+    pub(crate) defaults: DefaultsConfig,
+    pub(crate) models_dir: Option<PathBuf>,
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            my_models: Vec::new(),
+            onboarding_complete: false,
+            machine_profile: MachineProfile::MainDesktop,
+            resources: MachineProfile::MainDesktop.resources(),
+            defaults: DefaultsConfig {
+                model_path: None, ctx: 16_384, kv_mode: "nvfp4_ram".into(),
+                mtp_drafts: None, effort: "none".into(),
+            },
+            models_dir: None,
+        }
+    }
+}
+
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+pub(crate) fn path() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map_or_else(
+        || std::env::var_os("HOME").map_or_else(|| PathBuf::from("."), PathBuf::from).join(".config"),
+        PathBuf::from,
+    ).join("inkwell/config.json")
+}
+
+impl UserConfig {
+    pub(crate) fn effective_my_models(&self) -> Vec<PathBuf> {
+        let mut seen = std::collections::HashSet::new();
+        let paths = if self.my_models.is_empty() {
+            self.defaults.model_path.as_slice()
+        } else { &self.my_models };
+        paths.iter().filter(|path| {
+            crate::models::detect_model(path).is_ok()
+                && seen.insert(path.canonicalize().unwrap_or_else(|_| (*path).clone()))
+        }).cloned().collect()
+    }
+    pub(crate) fn load() -> io::Result<Self> {
+        let bytes = match fs::read(path()) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e),
+        };
+        Self::from_json(&bytes)
+    }
+
+    fn from_json(bytes: &[u8]) -> io::Result<Self> {
+        let mut cfg: Self = serde_json::from_slice(bytes)?;
+        if cfg.version != 1 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported Inkwell config version"));
+        }
+        if cfg.machine_profile == MachineProfile::MainDesktop
+            && cfg.resources.vram_reserve_mib == LEGACY_DESKTOP_VRAM_RESERVE_MIB
+        {
+            cfg.resources.vram_reserve_mib = DESKTOP_VRAM_RESERVE_MIB;
+        }
+        Ok(cfg)
+    }
+
+    pub(crate) fn save(&self) -> io::Result<()> {
+        use io::Write;
+        let path = path();
+        fs::create_dir_all(path.parent().expect("config directory"))?;
+        let temp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let result = (|| {
+            serde_json::to_writer_pretty(&mut file, self)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+            fs::rename(&temp, &path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+    pub(crate) fn apply_env_defaults(&self) {
+        let r = &self.resources;
+        let set = |key, value: String| {
+            if std::env::var_os(key).is_none() {
+                std::env::set_var(key, value);
+            }
+        };
+        set("INKWELL_Q4_VRAM_RESERVE_MB", r.vram_reserve_mib.to_string());
+        if !r.host_ram_preload {
+            set("INKWELL_Q4_NO_DP", "1".into());
+        }
+        set("INKWELL_Q4_GRAPHS", "1".into());
+        set("INKWELL_EXL3_PF_DP4A", "2".into());
+        if let Some(cap) = r.vram_cap_mib {
+            set("INKWELL_Q4_VRAM_CAP_MB", cap.to_string());
+        }
+        set("INKWELL_Q4_KV_MODE", self.defaults.kv_mode.clone());
+        set("INKWELL_Q4_HOST_RAM_PRELOAD", usize::from(r.host_ram_preload).to_string());
+        set("INKWELL_Q4_HOST_RAM_MB", match r.host_ram_mb {
+            HostRamBudget::Auto => "auto".into(),
+            HostRamBudget::All => "all".into(),
+            HostRamBudget::Off => "0".into(),
+            HostRamBudget::Megabytes(n) => n.to_string(),
+        });
+        set("INKWELL_Q4_HOST_RAM_RESERVE_MB", r.host_ram_reserve_mib.to_string());
+        // Inkling graph capture and desktop allocations can peak after pool sizing.
+        set("INKWELL_POOL_RESERVE_MB", r.vram_reserve_mib.saturating_add(384).to_string());
+        if let Some(drafts) = self.defaults.mtp_drafts {
+            set("INKWELL_MTP_DRAFTS", drafts.to_string());
+        }
+        if let Some(dir) = &self.models_dir {
+            if std::env::var_os("INKWELL_MODELS_DIR").is_none() {
+                std::env::set_var("INKWELL_MODELS_DIR", dir);
+            }
+        }
+    }
+}
+
+#[test]
+fn profiles_round_trip_with_expected_reserves() {
+    let cfg = UserConfig { machine_profile: MachineProfile::Dedicated,
+        resources: MachineProfile::Dedicated.resources(), ..UserConfig::default() };
+    let copy: UserConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    assert_eq!(copy.machine_profile, MachineProfile::Dedicated);
+    assert_eq!(copy.resources.vram_reserve_mib, 384);
+    assert_eq!(MachineProfile::MainDesktop.resources().vram_reserve_mib, 1024);
+    assert_eq!(MachineProfile::MainDesktop.resources().host_ram_reserve_mib, 3072);
+}
+
+#[test]
+fn loading_a_saved_desktop_profile_updates_the_old_preset_only() {
+    let mut cfg = UserConfig::default();
+    cfg.resources.vram_reserve_mib = 1120;
+    let round_trip = |cfg: &UserConfig| UserConfig::from_json(&serde_json::to_vec(cfg).unwrap()).unwrap();
+    assert_eq!(round_trip(&cfg).resources.vram_reserve_mib, 1024);
+    cfg.resources.vram_reserve_mib = 1152;
+    assert_eq!(round_trip(&cfg).resources.vram_reserve_mib, 1152);
+    cfg.resources.vram_reserve_mib = 1120;
+    cfg.machine_profile = MachineProfile::Custom;
+    assert_eq!(round_trip(&cfg).resources.vram_reserve_mib, 1120);
+}
+
+#[test]
+fn my_models_legacy_and_stale_paths() {
+    let mut json = serde_json::to_value(UserConfig::default()).unwrap();
+    json.as_object_mut().unwrap().remove("my_models");
+    let mut cfg: UserConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(cfg.my_models, Vec::<std::path::PathBuf>::new());
+    cfg.my_models.push(PathBuf::from("/nonexistent-inkwell-test-checkpoint"));
+    let cfg: UserConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    assert_eq!(cfg.my_models.len(), 1);
+    assert_eq!(cfg.effective_my_models(), Vec::<std::path::PathBuf>::new());
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+fn explicit_environment_wins() {
+    const CHILD: &str = "INKWELL_TEST_ENV_PRECEDENCE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        UserConfig::default().apply_env_defaults();
+        assert_eq!(std::env::var("INKWELL_Q4_VRAM_RESERVE_MB").unwrap(), "999");
+        assert_eq!(std::env::var("INKWELL_POOL_RESERVE_MB").unwrap(), "1432");
+        assert_eq!(std::env::var("INKWELL_Q4_KV_MODE").unwrap(), "fp16_vram");
+        assert_eq!(std::env::var("INKWELL_Q4_NO_DP").unwrap(), "1");
+        assert_eq!(std::env::var("INKWELL_Q4_GRAPHS").unwrap(), "1");
+        assert_eq!(std::env::var("INKWELL_EXL3_PF_DP4A").unwrap(), "2");
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "config::explicit_environment_wins"])
+        .env(CHILD, "1").env("INKWELL_Q4_VRAM_RESERVE_MB", "999")
+        .env("INKWELL_POOL_RESERVE_MB", "1432")
+        .env("INKWELL_Q4_KV_MODE", "fp16_vram").env_remove("INKWELL_Q4_NO_DP")
+        .env_remove("INKWELL_Q4_GRAPHS").env_remove("INKWELL_EXL3_PF_DP4A").status().unwrap();
+    assert!(status.success());
+}
