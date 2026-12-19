@@ -90,14 +90,23 @@ fn auxiliary_only_is_rejected_and_size_counts_only_regular_safetensors() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-/// Qwen4 budget variant named by the directory, when it names one.
-fn qwen4_variant(name: &str) -> Option<&'static str> {
-    for (marker, variant) in [("12gb", "v2-12GB"), ("16gb", "v2-16GB"), ("24gb", "v2-24GB")] {
+/// Qwen4 variant named by the directory: versioned GB budgets (`v2-12GB`,
+/// `v3-16GB`), versioned bitrates (`v3-3.0bpw`), or the legacy unversioned GB
+/// names, which belonged to the v2 release.
+fn qwen4_variant(name: &str) -> Option<String> {
+    let version = name.split(['-', '_']).find(|part| matches!(*part, "v2" | "v3"));
+    for (marker, budget) in [("12gb", "12GB"), ("16gb", "16GB"), ("24gb", "24GB")] {
         if name.contains(marker) {
-            return Some(variant);
+            return Some(format!("{}-{budget}", version.unwrap_or("v2")));
         }
     }
-    None
+    let version = version?;
+    let bpw = name.split(['-', '_']).find(|token| {
+        token
+            .strip_suffix("bpw")
+            .is_some_and(|bits| bits.parse::<f32>().is_ok_and(f32::is_finite))
+    })?;
+    Some(format!("{version}-{bpw}"))
 }
 
 /// Read `path` as a checkpoint directory and report its family and label.
@@ -136,7 +145,7 @@ pub fn detect_model(path: &Path) -> Result<(ModelKind, String), EngineError> {
         return Ok((ModelKind::Qwen4_35BA3B, label));
     }
     Err(EngineError::Unsupported(format!(
-        "cannot tell which family {} belongs to: name the directory with 'inkling' or 'qwen4' (the label also reads a '12gb'/'16gb'/'24gb' Qwen4 budget variant)",
+        "cannot tell which family {} belongs to: name the directory with 'inkling' or 'qwen4' (the label also reads a 'v2-12gb'/'v3-12gb' GB budget or 'v3-3.0bpw' bitrate variant)",
         path.display()
     )))
 }
@@ -258,6 +267,26 @@ mod tests {
             detect_model(&plain).expect("qwen4").1,
             "Qwen4-35B-A3B"
         );
+    }
+
+    #[test]
+    fn labels_versioned_and_legacy_qwen_variants() {
+        for (dir, expected) in [
+            ("qwen4-35b-a3b-exl3-v2-12gb", "Qwen4-35B-A3B (v2-12GB)"),
+            ("qwen4-35b-a3b-exl3-v3-12gb", "Qwen4-35B-A3B (v3-12GB)"),
+            ("qwen4-35b-a3b-exl3-v3-16gb", "Qwen4-35B-A3B (v3-16GB)"),
+            ("qwen4-35b-a3b-exl3-v3-3.0bpw", "Qwen4-35B-A3B (v3-3.0bpw)"),
+            ("qwen4-35b-a3b-exl3-12gb", "Qwen4-35B-A3B (v2-12GB)"),
+            ("qwen4-35b-a3b-exl3-16gb", "Qwen4-35B-A3B (v2-16GB)"),
+            ("qwen4-35b-a3b-exl3-24gb", "Qwen4-35B-A3B (v2-24GB)"),
+            ("qwen4-35b-a3b-exl3-v30", "Qwen4-35B-A3B"),
+        ] {
+            let dir = checkpoint(dir);
+            let (kind, label) = detect_model(&dir).expect("qwen4 variant");
+            assert_eq!(kind, ModelKind::Qwen4_35BA3B);
+            assert_eq!(label, expected, "{dir:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]

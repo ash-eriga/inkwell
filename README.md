@@ -72,8 +72,10 @@ With `pi` on your `PATH` and Inkwell built with `--features server`, run:
 inkwell open ~/models/inkling --harness pi --ctx 32768
 ```
 
-From the **My Models** picker, select a checkpoint and choose **Start local server**.
-Once it is ready, select **Pi Agent** under **Open in:**. Inkwell updates Pi's
+From **My Models**, select a checkpoint and choose **Pi** under **Run in:**.
+Choose **Terminal chat** to chat in Inkwell, or **Start local server** to decide
+what to open later. Once the server is ready, select **Pi Agent** under
+**Open in:** or keep serving without Pi. Inkwell updates Pi's
 model context and loopback URL in `models.json`, then stops the server when Pi
 exits. It respects `PI_CODING_AGENT_DIR` and backs up any Pi config file it replaces.
 

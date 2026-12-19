@@ -44,6 +44,15 @@ fn load(path: &Path) -> Value {
 }
 
 #[test]
+fn run_in_offers_pi_first_and_keeps_terminal_and_server_choices() {
+    let pi = Installed { kind: Kind::Pi, path: PathBuf::from("pi") };
+    let items = super::run_in_items(&[pi]);
+    assert_eq!(items.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(),
+        ["Pi", "Terminal chat", "Start local server"]);
+    assert!(!super::offer_run_in_with(&[], 4096, || panic!("must not start a server")).unwrap());
+}
+
+#[test]
 fn detection_rejects_missing_unexecutable_and_unrelated_pi() {
     let scratch = Scratch::new();
     let path = scratch.0.join("pi");
@@ -207,7 +216,13 @@ printf 'Pi started for %s\n' "$2"
             crate::theme::interactive(),
             "the TUI smoke test requires a PTY"
         );
-        assert!(super::offer_server_with(&[installed], CTX, || Ok(child_command())).unwrap());
+        let expected = std::env::var_os("INKWELL_TEST_HARNESS_TUI").unwrap() != "terminal";
+        let server_starts = std::cell::Cell::new(0);
+        assert_eq!(super::offer_run_in_with(&[installed], CTX, || {
+            server_starts.set(server_starts.get() + 1);
+            Ok(child_command())
+        }).unwrap(), expected);
+        assert_eq!(server_starts.get(), usize::from(expected));
         return;
     }
     installed

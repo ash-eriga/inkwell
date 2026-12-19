@@ -154,7 +154,7 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
     #[cfg(all(feature = "server", unix))]
     if picking_model {
         if let Some(path) = opts.model.as_deref() {
-            if crate::harness::offer_server(
+            if crate::harness::offer_run_in(
                 std::path::Path::new(path), opts.ctx, &opts.effort.to_string(),
             ).map_err(setup_error)? {
                 return Ok(());

@@ -35,6 +35,18 @@ impl Kind {
         }
     }
 
+    fn run_in_item(self) -> (String, String) {
+        match self {
+            Self::Pi => ("Pi".into(), "Start the local server and open this model in Pi".into()),
+        }
+    }
+
+    fn agent_dir(self) -> io::Result<PathBuf> {
+        match self {
+            Self::Pi => pi::agent_dir(),
+        }
+    }
+
     fn probe(self, path: &Path) -> bool {
         let mut command = Command::new(path);
         match self {
@@ -89,9 +101,7 @@ impl Installed {
         port: u16,
         effort: &str,
     ) -> io::Result<()> {
-        let agent_dir = match self.kind {
-            Kind::Pi => pi::agent_dir()?,
-        };
+        let agent_dir = self.kind.agent_dir()?;
         self.launch_with(
             &mut serve_command(model, ctx, port, effort)?,
             &agent_dir,
@@ -157,13 +167,20 @@ fn serve_command(model: &Path, ctx: usize, port: u16, effort: &str) -> io::Resul
     Ok(command)
 }
 
-pub(crate) fn offer_server(model: &Path, ctx: usize, effort: &str) -> io::Result<bool> {
-    offer_server_with(&Installed::all(), ctx, || {
+pub(crate) fn offer_run_in(model: &Path, ctx: usize, effort: &str) -> io::Result<bool> {
+    offer_run_in_with(&Installed::all(), ctx, || {
         serve_command(model, ctx, 0, effort)
     })
 }
 
-fn offer_server_with(
+fn run_in_items(installed: &[Installed]) -> Vec<(String, String)> {
+    installed.iter().map(|harness| harness.kind.run_in_item()).chain([
+        ("Terminal chat".into(), "Open the interactive REPL".into()),
+        ("Start local server".into(), "Choose what to open after the server is ready".into()),
+    ]).collect()
+}
+
+fn offer_run_in_with(
     installed: &[Installed],
     ctx: usize,
     make_command: impl FnOnce() -> io::Result<Command>,
@@ -171,16 +188,15 @@ fn offer_server_with(
     if installed.is_empty() {
         return Ok(false);
     }
-    let actions = [
-        ("Chat in Inkwell".into(), "Open the interactive REPL".into()),
-        (
-            "Start local server".into(),
-            "Serve the model and open it in a harness".into(),
-        ),
-    ];
-    match crate::theme::select_one("Launch model", "Choose how to run this model", &actions, 0)? {
-        Some(0) => return Ok(false),
+    let items = run_in_items(installed);
+    match crate::theme::select_one("Run in:", "Choose how to run this model", &items, 0)? {
+        Some(index) if index == installed.len() => return Ok(false),
         None => return Ok(true),
+        Some(index) if index < installed.len() => {
+            let harness = &installed[index];
+            harness.launch_with(&mut make_command()?, &harness.kind.agent_dir()?, ctx)?;
+            return Ok(true);
+        }
         Some(_) => {}
     }
     let signals = managed::Signals::install()?;
@@ -204,9 +220,7 @@ fn offer_server_with(
     );
     if let Some(index) = crate::theme::select_one_until("Open in:", &summary, &items, 0, &|| signals.interrupted())? {
         if let Some(harness) = installed.get(index) {
-            let agent_dir = match harness.kind {
-                Kind::Pi => pi::agent_dir()?,
-            };
+            let agent_dir = harness.kind.agent_dir()?;
             harness.run_client(&signals, &ready, &agent_dir)?;
         } else {
             server.wait_for_interrupt()?;
