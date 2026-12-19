@@ -1,4 +1,4 @@
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -7,6 +7,74 @@ use super::{Server, Signals};
 
 const TEST: &str = "harness::managed::tests::managed_server_stops_on_signals_and_parent_death";
 const ROLE: &str = "INKWELL_TEST_MANAGED_CHILD_ROLE";
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test subprocess selects its role by environment")]
+fn managed_server_logs_stay_off_client_stdio() {
+    const TEST: &str = "harness::managed::tests::managed_server_logs_stay_off_client_stdio";
+    const ROLE: &str = "INKWELL_TEST_MANAGED_LOG_ROLE";
+    const PORT: &str = "INKWELL_TEST_MANAGED_LOG_PORT";
+    const CTX: usize = 4096;
+    let run_self = |role| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args(["--exact", TEST, "--nocapture"]).env(ROLE, role);
+        command
+    };
+    match std::env::var(ROLE).as_deref() {
+        Ok("server") => {
+            println!("server stdout marker");
+            let opts = crate::server::ServeOpts {
+                model: "mock".into(), host: "127.0.0.1".into(), port: 0, ctx: CTX,
+                default_effort: "none".into(), strict_eval: false, announce_port: true,
+            };
+            crate::server::run_server(&opts, Box::new(crate::backend::MockBackend::new())).unwrap();
+        }
+        Ok("broken") => {
+            eprintln!("{}", "early noise ".repeat(16_384));
+            eprintln!("checkpoint failed to load");
+            std::process::exit(42);
+        }
+        Ok("client") => {
+            let port: u16 = std::env::var(PORT).unwrap().parse().unwrap();
+            let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let body = r#"{"messages":[{"role":"user","content":"hello"}],"max_tokens":1}"#;
+            write!(stream, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+            println!("client completed request");
+        }
+        Ok("launcher") => {
+            let (mut server, ready) = Server::start(&mut run_self("server"), CTX).unwrap();
+            let status = Signals::run_client(run_self("client").env(PORT, ready.port.to_string())).unwrap();
+            assert!(status.success());
+            server.stop().unwrap();
+        }
+        Ok("failure") => {
+            let Err(error) = Server::start(&mut run_self("broken"), CTX) else {
+                panic!("broken server became ready");
+            };
+            assert!(error.to_string().contains("checkpoint failed to load"), "{error}");
+            eprintln!("{error}");
+        }
+        _ => {
+            let output = run_self("launcher").output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{stdout}\n{stderr}");
+            assert!(stdout.contains("client completed request"), "{stdout}");
+            assert!(!stdout.contains("server stdout marker"), "{stdout}");
+            assert_eq!(stderr.trim(), "Loading model on local server…");
+
+            let failure = run_self("failure").output().unwrap();
+            let stderr = String::from_utf8(failure.stderr).unwrap();
+            assert!(failure.status.success(), "{stderr}");
+            assert!(stderr.contains("checkpoint failed to load"), "{stderr}");
+            assert!(stderr.len() < 32 * 1024, "unbounded startup diagnostics");
+        }
+    }
+}
 
 #[test]
 #[expect(clippy::disallowed_methods, reason = "test subprocess selects its role by environment")]

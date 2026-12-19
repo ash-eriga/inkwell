@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
@@ -13,6 +14,7 @@ const POLL: Duration = Duration::from_millis(50);
 const HEALTH_RETRY: Duration = Duration::from_millis(5);
 const HEALTH_TIMEOUT: Duration = Duration::from_millis(100);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(600);
+const STARTUP_LOG_LIMIT: usize = 8 * 1024;
 
 #[cfg(all(test, target_os = "linux", feature = "server"))]
 mod tests;
@@ -42,9 +44,15 @@ impl Server {
                 .process_group(0)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
                 .spawn()?,
         );
         let stdout = server.0.stdout.take().expect("piped server stdout");
+        let stderr = server.0.stderr.take().expect("piped server stderr");
+        let (diagnostics, logs) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = diagnostics.send(stderr_tail(stderr));
+        });
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut tx = Some(tx);
@@ -56,9 +64,26 @@ impl Server {
                 }
             }
         });
+        match server.await_ready(ctx, &rx) {
+            Ok(ready) => Ok((server, ready)),
+            Err(error) => {
+                let _ = server.stop();
+                // A descendant could keep the pipe open after the server exits.
+                let tail = logs.recv_timeout(HEALTH_TIMEOUT).unwrap_or_default();
+                let text = String::from_utf8_lossy(&tail);
+                if text.trim().is_empty() {
+                    Err(error)
+                } else {
+                    Err(io::Error::new(error.kind(), format!("{error}\n{}", text.trim())))
+                }
+            }
+        }
+    }
+
+    fn await_ready(&mut self, ctx: usize, rx: &mpsc::Receiver<Option<u16>>) -> io::Result<Ready> {
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         let port = loop {
-            server.check_startup(deadline)?;
+            self.check_startup(deadline)?;
             match rx.recv_timeout(POLL) {
                 Ok(Some(port)) => break port,
                 Ok(None) => return Err(io::Error::other("inkwell serve reported an invalid port")),
@@ -72,7 +97,7 @@ impl Server {
         };
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         loop {
-            server.check_startup(deadline)?;
+            self.check_startup(deadline)?;
             if let Ok(health) = health(addr) {
                 if health.status != "ok" || health.model.is_empty() || health.max_ctx != ctx {
                     return Err(io::Error::other(format!(
@@ -80,15 +105,8 @@ impl Server {
                         health.model, health.max_ctx
                     )));
                 }
-                server.check_startup(deadline)?;
-                return Ok((
-                    server,
-                    Ready {
-                        port,
-                        model: health.model,
-                        ctx,
-                    },
-                ));
+                self.check_startup(deadline)?;
+                return Ok(Ready { port, model: health.model, ctx });
             }
             thread::sleep(HEALTH_RETRY);
         }
@@ -135,6 +153,17 @@ impl Server {
         }
         Ok(())
     }
+}
+
+fn stderr_tail(mut stderr: impl Read) -> Vec<u8> {
+    let mut tail = VecDeque::with_capacity(STARTUP_LOG_LIMIT);
+    let mut buf = [0; 4096];
+    while let Ok(n @ 1..) = stderr.read(&mut buf) {
+        let discard = (tail.len() + n).saturating_sub(STARTUP_LOG_LIMIT);
+        tail.drain(..discard);
+        tail.extend(&buf[..n]);
+    }
+    tail.into()
 }
 
 #[cfg(target_os = "linux")]
