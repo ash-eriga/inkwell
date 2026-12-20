@@ -174,17 +174,23 @@ impl ChunkScratch {
 
 /// Host-side mirror of the device expert pool's residency during a chunked
 /// prefill call. The prefill path promotes the hottest active experts of each
-/// layer into the layer's pool slots and writes the tag array back before
-/// returning, so serial decode sees a coherent, warmed cache.
+/// layer into the layer's pool slots and writes the tag array, LFU counters
+/// and pager stats back before returning, so serial decode sees a coherent,
+/// warmed cache.
 pub(super) struct PoolCache {
     pub(super) nsl: Vec<usize>,
     pub(super) base: Vec<u32>,
     pub(super) strides: Vec<usize>,
     pub(super) reg_off: Vec<u64>,
     pub(super) tags: Vec<i32>,
+    /// Device LFU counters (`dp` after the tag table), one per (layer, expert).
+    pub(super) cnt: Vec<i32>,
     pub(super) map: Vec<Vec<Option<usize>>>,
     pub(super) slot_expert: Vec<Vec<Option<usize>>>,
-    pub(super) hist: Vec<Vec<u32>>,
+    /// Pager hit/miss/H2D-byte deltas accumulated for this prefill call.
+    pub(super) hits: u64,
+    pub(super) misses: u64,
+    pub(super) fill_bytes: u64,
 }
 
 impl PoolCache {
@@ -193,19 +199,24 @@ impl PoolCache {
         if nslots == 0 || nslots > 2048 {
             return Err(Error::Invalid("expert pool outside chunk pager range".into()));
         }
-        let mut tags = vec![-1i32; nslots];
-        // SAFETY: tags is a host buffer of nslots i32 and the device tag table
-        // holds exactly n_slots entries.
+        let n_layers = pool.geom.len();
+        let n_keys = n_layers * 128;
+        // The tag table and LFU counters are contiguous at the start of `dp`.
+        let mut raw = vec![0i32; nslots + n_keys];
+        // SAFETY: raw is a host buffer of nslots + n_keys i32 and `dp` starts
+        // with exactly that many entries.
         sys::memcpy(
-            tags.as_mut_ptr().cast(),
+            raw.as_mut_ptr().cast(),
             pool.dp.as_ptr().cast(),
-            nslots * 4,
+            (nslots + n_keys) * 4,
             sys::MEMCPY_D2H,
         )?;
-        let mut map = vec![vec![None; 128]; 24];
+        let cnt = raw.split_off(nslots);
+        let mut tags = raw;
+        let mut map = vec![vec![None; 128]; n_layers];
         let mut slot_expert: Vec<Vec<Option<usize>>> =
             pool.nsl.iter().map(|&n| vec![None; n]).collect();
-        for l in 0..24 {
+        for l in 0..n_layers {
             let base = pool.base[l] as usize;
             for j in 0..pool.nsl[l] {
                 let tag = tags[base + j];
@@ -229,20 +240,29 @@ impl PoolCache {
             strides: pool.strides.clone(),
             reg_off: pool.reg_off.clone(),
             tags,
+            cnt,
             map,
             slot_expert,
-            hist: vec![vec![0u32; 128]; 24],
+            hits: 0,
+            misses: 0,
+            fill_bytes: 0,
         })
     }
 
-    fn tags_bytes(&self) -> Vec<u8> {
-        self.tags.iter().flat_map(|t| t.to_le_bytes()).collect()
+    fn dp_bytes(&self) -> Vec<u8> {
+        self.tags
+            .iter()
+            .chain(self.cnt.iter())
+            .flat_map(|t| t.to_le_bytes())
+            .collect()
     }
 
     /// Promote the layer's hottest active experts into its pool slots. Any
     /// expert needing a new slot is copied from its pinned host blob on the
     /// compute stream; the caller launches the visit's kernels afterwards, so
     /// stream order makes the copy visible before the grouped GEMV reads it.
+    /// The LFU counters and pager hit/miss/H2D-byte stats are mirrored with
+    /// the serial pager's semantics over the chunk's routed pairs.
     pub(super) fn plan_layer(
         &mut self,
         pool: &ExpertPool,
@@ -251,18 +271,21 @@ impl PoolCache {
         pair_counts: &[usize; 128],
     ) -> Result<()> {
         let n = self.nsl[layer];
-        if n == 0 {
+        let mut active: Vec<usize> = (0..128).filter(|&e| pair_counts[e] > 0).collect();
+        if n == 0 || active.is_empty() {
             return Ok(());
         }
-        for e in 0..128usize {
-            if pair_counts[e] > 0 {
-                let add = u32::try_from(pair_counts[e]).unwrap_or(u32::MAX);
-                self.hist[layer][e] = self.hist[layer][e].saturating_add(add);
-            }
+        let cnt_base = layer * 128;
+        for &e in &active {
+            let add = i32::try_from(pair_counts[e]).unwrap_or(i32::MAX);
+            self.cnt[cnt_base + e] = self.cnt[cnt_base + e].saturating_add(add);
         }
-        let mut active: Vec<usize> = (0..128).filter(|&e| pair_counts[e] > 0).collect();
+        let mut was_resident = [false; 128];
+        for &e in &active {
+            was_resident[e] = self.map[layer][e].is_some();
+        }
         active.sort_unstable_by(|&a, &b| {
-            self.hist[layer][b].cmp(&self.hist[layer][a]).then(a.cmp(&b))
+            self.cnt[cnt_base + b].cmp(&self.cnt[cnt_base + a]).then(a.cmp(&b))
         });
         let take = active.len().min(n);
         let mut desired = [false; 128];
@@ -275,42 +298,63 @@ impl PoolCache {
             .copied()
             .filter(|&e| self.map[layer][e].is_none())
             .collect();
-        if missing.is_empty() {
-            return Ok(());
-        }
-        // Candidate victims: slots whose expert is not desired, coldest first
-        // (free slots sort first).
-        let mut victims: Vec<(u32, usize)> = Vec::new();
-        for j in 0..n {
-            let keep = self.slot_expert[layer][j].is_some_and(|e| desired[e]);
-            if !keep {
-                let score = self.slot_expert[layer][j].map_or(0, |e| self.hist[layer][e]);
-                victims.push((score, j));
+        if !missing.is_empty() {
+            // Candidate victims: slots whose expert is not desired. Free slots
+            // sort before occupied ones (the boolean orders false < true), then
+            // coldest counter first.
+            let mut victims: Vec<(bool, i32, usize)> = Vec::new();
+            for j in 0..n {
+                let keep = self.slot_expert[layer][j].is_some_and(|e| desired[e]);
+                if !keep {
+                    let (occupied, score) = match self.slot_expert[layer][j] {
+                        Some(e) => (true, self.cnt[cnt_base + e]),
+                        None => (false, 0),
+                    };
+                    victims.push((occupied, score, j));
+                }
+            }
+            victims.sort_unstable();
+            if missing.len() > victims.len() {
+                return Err(Error::Invalid("expert pool promotion has too few slots".into()));
+            }
+            for (e, (_, _, slot)) in missing.drain(..).zip(victims.into_iter()) {
+                if let Some(old) = self.slot_expert[layer][slot] {
+                    self.map[layer][old] = None;
+                }
+                let g = &pool.geom[layer][e];
+                let off = self.reg_off[layer] as usize + slot * self.strides[layer];
+                // SAFETY: slot is inside the pool cache allocation and the pinned
+                // host blob covers g.bytes.
+                unsafe {
+                    let dst = pool.cache.as_ptr().add(off);
+                    let src = pool.host[layer].as_const_ptr().add(g.host_off);
+                    sys::memcpy_async(dst.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, stream)?;
+                }
+                CS[1].fetch_add(g.bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                CS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.fill_bytes = self.fill_bytes.saturating_add(g.bytes as u64);
+                self.slot_expert[layer][slot] = Some(e);
+                self.map[layer][e] = Some(slot);
+                self.tags[self.base[layer] as usize + slot] = i32::try_from(layer * 128 + e)
+                    .map_err(|_| Error::Invalid("expert key exceeds i32".into()))?;
             }
         }
-        victims.sort_unstable();
-        if missing.len() > victims.len() {
-            return Err(Error::Invalid("expert pool promotion has too few slots".into()));
-        }
-        for (e, (_, slot)) in missing.drain(..).zip(victims.into_iter()) {
-            if let Some(old) = self.slot_expert[layer][slot] {
-                self.map[layer][old] = None;
+        // Account against final residence: a promoted expert's first routed
+        // pair misses (the fill) and later ones hit, as serial decode would
+        // over the chunk's tokens; an expert left cold (no pool slot) misses
+        // on every routed pair.
+        for &e in &active {
+            let pairs = u64::try_from(pair_counts[e]).unwrap_or(u64::MAX);
+            if self.map[layer][e].is_some() {
+                if was_resident[e] {
+                    self.hits = self.hits.saturating_add(pairs);
+                } else {
+                    self.misses = self.misses.saturating_add(1);
+                    self.hits = self.hits.saturating_add(pairs.saturating_sub(1));
+                }
+            } else {
+                self.misses = self.misses.saturating_add(pairs);
             }
-            let g = &pool.geom[layer][e];
-            let off = self.reg_off[layer] as usize + slot * self.strides[layer];
-            // SAFETY: slot is inside the pool cache allocation and the pinned
-            // host blob covers g.bytes.
-            unsafe {
-                let dst = pool.cache.as_ptr().add(off);
-                let src = pool.host[layer].as_const_ptr().add(g.host_off);
-                sys::memcpy_async(dst.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, stream)?;
-            }
-            CS[1].fetch_add(g.bytes as u64, std::sync::atomic::Ordering::Relaxed);
-            CS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            self.slot_expert[layer][slot] = Some(e);
-            self.map[layer][e] = Some(slot);
-            self.tags[self.base[layer] as usize + slot] = i32::try_from(layer * 128 + e)
-                .map_err(|_| Error::Invalid("expert key exceeds i32".into()))?;
         }
         Ok(())
     }
@@ -348,6 +392,9 @@ impl InklingEngine {
         let Some(mut ch) = self.chunk.take() else {
             return Err(Error::Invalid("chunk prefill scratch missing".into()));
         };
+        for c in CP.iter().chain(CS.iter()) {
+            c.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         self.stream.synchronize()?;
         let mut cache = match PoolCache::new(&self.pool) {
             Ok(c) => c,
@@ -360,9 +407,36 @@ impl InklingEngine {
         let writeback = (|| -> Result<()> {
             self.stream.synchronize()?;
             self.pool.h2d.synchronize()?;
-            let bytes = cache.tags_bytes();
-            let tag_dev = self.pool.dp.range(0, bytes.len());
-            Self::h2d(&mut self.up, &self.stream, &[(tag_dev, bytes)])?;
+            let dp_bytes = cache.dp_bytes();
+            let dp_dev = self.pool.dp.range(0, dp_bytes.len());
+            let mut hm = [0u64; 2];
+            // SAFETY: hm is 16 bytes matching the device hit/miss counter pair.
+            sys::memcpy(
+                hm.as_mut_ptr().cast(),
+                self.pool.hm.as_ptr().cast(),
+                16,
+                sys::MEMCPY_D2H,
+            )?;
+            let mut fb = [0u64; 1];
+            // SAFETY: fb is 8 bytes matching the device fill-byte counter.
+            sys::memcpy(
+                fb.as_mut_ptr().cast(),
+                self.pool.fill_bytes.as_ptr().cast(),
+                8,
+                sys::MEMCPY_D2H,
+            )?;
+            hm[0] = hm[0].saturating_add(cache.hits);
+            hm[1] = hm[1].saturating_add(cache.misses);
+            fb[0] = fb[0].saturating_add(cache.fill_bytes);
+            let hm_bytes: Vec<u8> = hm.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let fb_bytes = fb[0].to_le_bytes().to_vec();
+            let hm_dev = self.pool.hm;
+            let fb_dev = self.pool.fill_bytes;
+            Self::h2d(
+                &mut self.up,
+                &self.stream,
+                &[(dp_dev, dp_bytes), (hm_dev, hm_bytes), (fb_dev, fb_bytes)],
+            )?;
             self.stream.synchronize()?;
             self.up.ring.reset();
             self.down.reset();

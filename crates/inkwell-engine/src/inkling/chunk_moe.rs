@@ -54,19 +54,21 @@ impl InklingEngine {
         let stride_l = self.pool.strides[layer_ix];
         let buf_bytes = ch.stage_buf_bytes;
         let cache_base = self.pool.cache.as_ptr();
-        let resident_ptr = |e: usize| -> Option<usize> {
-            let local = cache.map[layer_ix][e]?;
-            let off = cache.reg_off[layer_ix] as usize + local * cache.strides[layer_ix];
-            // SAFETY: local slot lies inside the pool cache allocation.
-            Some(unsafe { cache_base.add(off) as usize })
-        };
+        let mut resident = [None; 128];
+        for e in 0..128usize {
+            if let Some(local) = cache.map[layer_ix][e] {
+                let off = cache.reg_off[layer_ix] as usize + local * cache.strides[layer_ix];
+                // SAFETY: local slot lies inside the pool cache allocation.
+                resident[e] = Some(unsafe { cache_base.add(off) as usize });
+            }
+        }
         let mut hot: Vec<usize> = Vec::new();
         let mut cold: Vec<usize> = Vec::new();
         for e in 0..128usize {
             if groups[e].is_empty() {
                 continue;
             }
-            if resident_ptr(e).is_some() {
+            if resident[e].is_some() {
                 hot.push(e);
             } else {
                 cold.push(e);
@@ -78,13 +80,13 @@ impl InklingEngine {
         // Prefetch the first cold wave while the hot wave runs (or while the
         // first cold wave's metadata is prepared).
         if let Some(w0) = cold_waves.first() {
-            self.prefetch_wave(ch, layer_ix, w0, 0, stride_l)?;
+            self.prefetch_wave(ch, layer_ix, w0, 0, stride_l, cache)?;
             self.chunk_ev_copy[0].record(&self.pool.h2d)?;
         }
         let mut bases = [0usize; 128];
         if !hot.is_empty() {
             for &e in &hot {
-                if let Some(p) = resident_ptr(e) {
+                if let Some(p) = resident[e] {
                     bases[e] = p;
                 }
             }
@@ -97,7 +99,7 @@ impl InklingEngine {
                 if ci + 1 >= 2 {
                     self.pool.h2d.wait_event(&self.chunk_ev_done[nb])?;
                 }
-                self.prefetch_wave(ch, layer_ix, next, nb, stride_l)?;
+                self.prefetch_wave(ch, layer_ix, next, nb, stride_l, cache)?;
                 self.chunk_ev_copy[nb].record(&self.pool.h2d)?;
             }
             self.stream.wait_event(&self.chunk_ev_copy[b])?;
@@ -132,6 +134,7 @@ impl InklingEngine {
         wave: &[usize],
         buf_idx: usize,
         stride_l: usize,
+        cache: &mut PoolCache,
     ) -> Result<()> {
         let stage = ch.stage.ok_or_else(|| Error::Invalid("stage missing".into()))?;
         for (j, &e) in wave.iter().enumerate() {
@@ -141,6 +144,7 @@ impl InklingEngine {
             let src = unsafe { self.pool.host[layer_ix].as_const_ptr().add(g.host_off) };
             CS[0].fetch_add(g.bytes as u64, std::sync::atomic::Ordering::Relaxed);
             CS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cache.fill_bytes = cache.fill_bytes.saturating_add(g.bytes as u64);
             // SAFETY: pinned host blob covers g.bytes.
             sys::memcpy_async(
                 dst.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, self.pool.h2d.raw(),
