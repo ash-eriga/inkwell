@@ -351,10 +351,10 @@ impl InklingEngine {
         let pool = ExpertPool::load(&md)?;
         if let Some(ch) = chunk.as_mut() {
             let max_stride = pool.strides.iter().copied().max().unwrap_or(256).max(256);
-            const STAGE_SLOTS: usize = 16;
-            let per_buf = STAGE_SLOTS / 2;
-            if let Ok(stage) = alloc_bytes(STAGE_SLOTS * max_stride) {
-                ch.set_stage(stage, STAGE_SLOTS, per_buf * max_stride);
+            let stage_slots = super::chunk::MOE_STAGE_SLOTS;
+            let per_buf = stage_slots / 2;
+            if let Ok(stage) = alloc_bytes(stage_slots * max_stride) {
+                ch.set_stage(stage, stage_slots, per_buf * max_stride);
             }
         }
         let chunk = chunk.filter(ChunkScratch::has_stage);

@@ -28,7 +28,7 @@ pub(super) fn cp_add(i: usize, t: Instant) {
 
 pub(super) const EMB: usize = 2304;
 pub(super) const BANK_SLOTS: usize = 8;
-pub(super) const MOE_STAGE_SLOTS: usize = 16;
+pub(super) const MOE_STAGE_SLOTS: usize = 32;
 pub(super) fn moe_nc(c: usize) -> usize {
     if c <= 40 {
         4
