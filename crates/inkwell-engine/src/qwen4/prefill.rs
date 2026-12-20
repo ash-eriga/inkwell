@@ -260,6 +260,7 @@ fn run_tiled_block(
                 h2d: &e.gpu.streams.h2d,
                 h2d_ev: &e.h2d_ev,
                 h2d_evs: &e.h2d_evs,
+                fills: None,
             };
             if device_pager {
                 let result = super::step::run_layers(
@@ -405,6 +406,7 @@ fn finish_head(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
             h2d: &e.gpu.streams.h2d,
             h2d_ev: &e.h2d_ev,
             h2d_evs: &e.h2d_evs,
+            fills: None,
         };
         super::step::head(&mut ctx, 1, super::step::HeadMode::Argmax)?;
     }
