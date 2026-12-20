@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(BLOCK, 1024 / BLOCK) gate_split(
 #pragma unroll 1
     for (int t = warp % TILES; t < 8; t += TILES) {
         float a0[NP] = {}, a1[NP] = {};
-        exl3::sgemv::run<KA, 0, NP>(trel, N / 16, blockIdx.z * 8 + t,
+        exl3::sgemv::run_ptr<KA, 0, NP>(trel, N / 16, blockIdx.z * 8 + t,
             z * (HALF / 16), (z + 1) * (HALF / 16), xs, K, z * HALF, a0, a1);
 #pragma unroll
         for (int j = 0; j < NP; ++j) {
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(256, 4) down_specialized(
         sx[j][0] = sx0[j];
         sx[j][1] = 0.f;
     }
-    sgemv_rounds<NP, KA>(trel, xs, &tstage[0][0], 128, n / 16, tk, KA, 0,
+    sgemv_rounds<NP, KA, true>(trel, xs, &tstage[0][0], 128, n / 16, tk, KA, 0,
                         1, blockIdx.y * 8, 1, tk, sx, kinv, koff);
     __syncthreads();
     const int warp = threadIdx.x >> 5, chunk = blockIdx.y * 128;
