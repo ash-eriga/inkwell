@@ -1,3 +1,6 @@
+use std::time::Instant;
+
+use super::adaptive::Observation;
 use super::{Engine, Result, GroupOut, Error, victim_count, k, MTP_KV_POS, draft_node, head_logits, finish_node, draft_chain, RowMarks, sys, profile, ALPHA, undo, fold, set_res_in, push_cell_impl, CellInput};
 
 /// One verify group at the session's next position: draft, verify in one
@@ -58,10 +61,15 @@ fn after_anchor(
 
 #[allow(clippy::too_many_lines)]
 pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut sampling: Option<Sampling<'_>>) -> Result<GroupOut> {
+    let started = Instant::now();
     let pos = e.sess.tokens.len();
     crate::qwen4::check_context(e.plan.ctx_cap, pos, 1)?;
-    let kd = if sampling.is_some() && e.force_reject { 0 } else {
-        e.drafts.min(max_drafts).min(e.plan.ctx_cap - pos - 1)
+    let sampled = sampling.is_some();
+    let cap = e.drafts.min(max_drafts).min(e.plan.ctx_cap - pos - 1);
+    let kd = if sampled && e.force_reject {
+        0
+    } else {
+        e.mtp_adaptive.as_ref().map_or(cap, |policy| policy.choose(cap))
     };
     if e.reclaim_mtp && kd > 0 {
         return Err(Error::Invalid("MTP bank was reclaimed at engine startup".to_owned()));
@@ -179,6 +187,16 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     set_res_in(e, &res)?;
     let mut emitted = vec![t0];
     emitted.extend_from_slice(&drafts[..a]);
+    if kd > 0 {
+        if let Some(policy) = e.mtp_adaptive.as_mut() {
+            policy.observe(Observation {
+                drafts: actual_kd,
+                accepted: a,
+                fills: e.group_fills.load(std::sync::atomic::Ordering::Relaxed),
+                core_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        }
+    }
     Ok(GroupOut {
         emitted,
         next,

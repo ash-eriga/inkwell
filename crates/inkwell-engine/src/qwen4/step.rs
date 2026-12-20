@@ -109,6 +109,8 @@ pub struct Ctx<'a> {
     pub h2d_ev: &'a CudaEvent,
     /// per-chunk fill completion events (overlapped `MoE` decode)
     pub h2d_evs: &'a [CudaEvent],
+    /// optional per-pass host-pager fill counter
+    pub fills: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for Ctx<'_> {
@@ -299,6 +301,9 @@ pub(super) fn run_layer(
             ctx.ring,
             ctx.compute,
         )?;
+        if let Some(fills) = ctx.fills {
+            fills.fetch_add(route.fills.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         route.scan = matches!(mode, LayerMode::Prefill { scan: true });
         Some(route)
     };

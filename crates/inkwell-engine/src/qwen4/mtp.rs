@@ -104,6 +104,8 @@ pub(crate) use input::{set_res_in, upload_emb};
 use input::{upload_emb_async, entry, hc_mix_one, attn_prefix, attend};
 mod finish;
 use finish::{moe_half, DraftToken, head_one, head_logits};
+mod adaptive;
+pub(crate) use adaptive::Adaptive;
 mod draft;
 pub use draft::{draft_chain, push_cell, rollback, reset, fold};
 use draft::{CellInput, draft_node, finish_node, undo, push_cell_impl};

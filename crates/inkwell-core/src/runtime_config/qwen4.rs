@@ -12,6 +12,26 @@ pub struct Qwen4MtpPolicy {
 }
 
 #[test]
+fn adaptive_mtp_is_default_and_explicit_counts_disable_it() {
+    use super::RuntimeConfig;
+    let defaults = RuntimeConfig::from_pairs([] as [(&str, &str); 0]).unwrap();
+    let default = defaults.qwen4();
+    assert_eq!((default.mtp_drafts, default.adaptive_mtp), (4, true));
+    for (key, raw, expected) in [
+        ("INKWELL_MTP_DRAFTS", "0", 0),
+        ("INKWELL_MTP_DRAFTS", "1", 1),
+        ("INKWELL_Q4_MTP_DRAFTS", "2", 2),
+    ] {
+        let runtime = RuntimeConfig::from_pairs([(key, raw)]).unwrap();
+        let cfg = runtime.qwen4();
+        assert_eq!((cfg.mtp_drafts, cfg.adaptive_mtp), (expected, false));
+    }
+    let err = RuntimeConfig::from_pairs([("INKWELL_Q4_MTP_DRAFTS", "5")])
+        .expect_err("out-of-range draft count").to_string();
+    assert!(err.contains("INKWELL_Q4_MTP_DRAFTS"));
+}
+
+#[test]
 fn draft_probability_bounds() {
     use super::RuntimeConfig;
     let key = "INKWELL_Q4_MTP_MIN_PROB";
@@ -73,6 +93,7 @@ pub struct Qwen4MoePolicy {
 }
 
 /// Startup switches for Qwen4.
+#[expect(clippy::struct_excessive_bools, reason = "Independent startup policy flags")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Qwen4ConfigPolicy {
     /// Moe switches.
@@ -85,6 +106,8 @@ pub struct Qwen4ConfigPolicy {
     pub mtp_policy: Qwen4MtpPolicy,
     /// Validated `INKWELL_MTP_DRAFTS` value.
     pub mtp_drafts: usize,
+    /// Whether no draft count was fixed by the user (adaptive depth is on).
+    pub adaptive_mtp: bool,
     /// Validated `INKWELL_Q4_PF_ROWS` value.
     pub prefill_rows: usize,
     /// Maximum GPU seats per RAM-backed KV layer.
@@ -136,7 +159,10 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                     force_reject: present("INKWELL_FORCE_REJECT"),
                     min_draft_prob: if present("INKWELL_Q4_MTP_MIN_PROB") { input.probability("INKWELL_Q4_MTP_MIN_PROB")? } else { 0.25 },
                 },
-                mtp_drafts: bounded("INKWELL_MTP_DRAFTS", 0..=4, 4)?,
+                mtp_drafts: input.bounded("INKWELL_MTP_DRAFTS", 0..=4)?
+                    .or(input.bounded("INKWELL_Q4_MTP_DRAFTS", 0..=4)?)
+                    .unwrap_or(4),
+                adaptive_mtp: !present("INKWELL_MTP_DRAFTS") && !present("INKWELL_Q4_MTP_DRAFTS"),
                 kv_seats: bounded("INKWELL_Q4_KV_SEATS", 256..=10_560, 10_560)?,
                 prefill_rows: bounded("INKWELL_Q4_PF_ROWS", 1..=256, 256)?,
                 draft_vocab: bounded("INKWELL_DRAFT_VOCAB", 0..=usize::MAX, 32_768)?,
