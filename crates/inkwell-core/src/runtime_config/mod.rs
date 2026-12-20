@@ -86,7 +86,7 @@ impl RuntimeConfig {
         Ok(Self {
             resources: resources::parse(&input)?,
             qwen4: qwen4::parse(&input)?,
-            inkling: inkling::parse(&input),
+            inkling: inkling::parse(&input)?,
             loopcd: loopcd::parse(&input)?,
             settings: settings::parse(&input)?,
             values: input.0,
