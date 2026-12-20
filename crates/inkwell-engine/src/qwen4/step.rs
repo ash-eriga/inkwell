@@ -107,6 +107,8 @@ pub struct Ctx<'a> {
     /// the h2d-completion event the compute stream waits on (the `MoE` miss
     /// copies' ordering point)
     pub h2d_ev: &'a CudaEvent,
+    /// per-chunk fill completion events (overlapped `MoE` decode)
+    pub h2d_evs: &'a [CudaEvent],
 }
 
 impl std::fmt::Debug for Ctx<'_> {
@@ -336,6 +338,7 @@ pub(super) fn run_layer(
             ctx.h2d,
             ctx.compute,
             ctx.h2d_ev,
+            ctx.h2d_evs,
             ctx.scratch,
             dp,
         ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;

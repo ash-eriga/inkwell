@@ -275,6 +275,9 @@ impl Engine {
             prefill_rows,
             force_reject: inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.force_reject),
             h2d_ev: CudaEvent::dependency()?,
+            h2d_evs: (0..moe::MAX_FILL_CHUNKS)
+                .map(|_| CudaEvent::dependency())
+                .collect::<Result<Vec<_>>>()?,
         };
         // The staging stream must be quiet before the event sees first use.
         engine.gpu.streams.h2d.synchronize()?;

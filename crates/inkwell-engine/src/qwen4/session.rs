@@ -204,6 +204,7 @@ impl Engine {
             compute: &self.gpu.streams.compute,
             h2d: &self.gpu.streams.h2d,
             h2d_ev: &self.h2d_ev,
+            h2d_evs: &self.h2d_evs,
         };
         step::run_layers(
             &mut ctx,
@@ -235,6 +236,7 @@ impl Engine {
             compute: &self.gpu.streams.compute,
             h2d: &self.gpu.streams.h2d,
             h2d_ev: &self.h2d_ev,
+            h2d_evs: &self.h2d_evs,
         };
         step::run_layers(
             &mut ctx,
