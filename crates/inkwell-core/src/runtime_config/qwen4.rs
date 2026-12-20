@@ -32,6 +32,17 @@ fn adaptive_mtp_is_default_and_explicit_counts_disable_it() {
 }
 
 #[test]
+fn rolling_residency_is_kept_by_default_and_can_be_disabled() {
+    use super::RuntimeConfig;
+    let defaults = RuntimeConfig::from_pairs([] as [(&str, &str); 0]).unwrap();
+    assert!(defaults.qwen4().residency_policy.keep_residency);
+    let disabled = RuntimeConfig::from_pairs([("INKWELL_Q4_KEEP_RESIDENCY", "0")]).unwrap();
+    assert!(!disabled.qwen4().residency_policy.keep_residency);
+    let enabled = RuntimeConfig::from_pairs([("INKWELL_Q4_KEEP_RESIDENCY", "1")]).unwrap();
+    assert!(enabled.qwen4().residency_policy.keep_residency);
+}
+
+#[test]
 fn draft_probability_bounds() {
     use super::RuntimeConfig;
     let key = "INKWELL_Q4_MTP_MIN_PROB";
@@ -50,7 +61,8 @@ fn draft_probability_bounds() {
 pub struct Qwen4ResidencyPolicy {
     /// Enabled when `INKWELL_Q4_NO_DP` is set.
     pub no_dp: bool,
-    /// Enabled when `INKWELL_Q4_KEEP_RESIDENCY` is set.
+    /// Keep rolling bank residency across sequences (default on; set
+    /// `INKWELL_Q4_KEEP_RESIDENCY=0` to clear rolling slots on reset).
     pub keep_residency: bool,
 }
 
@@ -152,7 +164,8 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                 },
                 residency_policy: Qwen4ResidencyPolicy {
                     no_dp: present("INKWELL_Q4_NO_DP"),
-                    keep_residency: present("INKWELL_Q4_KEEP_RESIDENCY"),
+                    keep_residency: !present("INKWELL_Q4_KEEP_RESIDENCY")
+                        || input.switch("INKWELL_Q4_KEEP_RESIDENCY")?,
                 },
                 mtp_policy: Qwen4MtpPolicy {
                     reclaim_mtp: present("INKWELL_Q4_RECLAIM_MTP"),
