@@ -58,6 +58,7 @@ pub fn route_ids(
     pager.resolve_into(layer, &ids_u32, &mut slots);
     let mut fills: Vec<(u32, u32, u32)> = Vec::new();
     pager.drain_fills(&mut fills);
+    pager.clear_evictions();
     profile::count("moe_fills", fills.len() as u64);
     profile::mark("moe_pager", compute)?;
     Ok(Route {
