@@ -15,6 +15,9 @@ mod visit;
 mod visit_body;
 mod moe;
 mod moe_forward;
+mod chunk;
+mod chunk_moe;
+mod chunk_visit;
 mod decode;
 mod prefix;
 #[cfg(test)]
@@ -63,6 +66,8 @@ pub struct InklingEngine {
     /// V triplets at 3*1024 (channel-major oldest/mid/newest)
     kv_conv: Vec<DeviceSlice>,
     sc: Box<Scratch>,
+    /// chunked prefill scratch (None when disabled or serial fallback)
+    chunk: Option<chunk::ChunkScratch>,
     loopcd: Option<LoopCd>,
     /// per-slot device conv triplets for the attn-post / ffn-post regions
     conv_a: Vec<DeviceSlice>,
@@ -120,6 +125,8 @@ pub struct InklingEngine {
     ev_c1: CudaEvent,
     ev_c2: CudaEvent,
     ev_c3: CudaEvent,
+    chunk_ev_copy: [CudaEvent; 2],
+    chunk_ev_done: [CudaEvent; 2],
 }
 
 // SAFETY: the engine owns every raw resource it touches (CUDA stream, device
@@ -182,6 +189,12 @@ impl InklingEngine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn prefill(&mut self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if self.chunk_active() {
+            return self.prefill_chunked(ids);
+        }
         for &id in ids {
             self.feed(id, Head::No)?;
         }

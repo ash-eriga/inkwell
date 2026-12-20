@@ -10,6 +10,7 @@ use super::tokenizer::load_tokenizer;
 use super::staging::{ST_TOTSIZE, Stage};
 use super::scratch::{build_kv, alloc_f32, alloc_bytes, alloc_i32};
 use super::residency::{pin_host_uninit, ExpertPool};
+use super::chunk::ChunkScratch;
 use super::helpers::{FUSED_MOE, CH2_MOE};
 
 impl InklingEngine {
@@ -337,7 +338,27 @@ impl InklingEngine {
         let prefix_bytes = kv_conv.iter().chain(&conv_a).chain(&conv_f).map(DeviceSlice::len).sum();
         let prefix = super::prefix::Checkpoint::new(prefix_bytes)?;
         let prefix_bytes = prefix.bytes();
+        let hidden_loopcd = loopcd.as_ref().is_some_and(|s| s.cfg.mode == crate::loopcd::Mode::Hidden);
+        let prefill_chunk = match inkwell_core::runtime_config::RuntimeConfig::global() {
+            Ok(cfg) => cfg.inkling().prefill_chunk,
+            Err(_) => 0,
+        };
+        let mut chunk = if prefill_chunk > 0 {
+            Some(ChunkScratch::alloc(prefill_chunk, hidden_loopcd)?)
+        } else {
+            None
+        };
         let pool = ExpertPool::load(&md)?;
+        if let Some(ch) = chunk.as_mut() {
+            let max_stride = pool.strides.iter().copied().max().unwrap_or(256).max(256);
+            const STAGE_SLOTS: usize = 16;
+            let per_buf = STAGE_SLOTS / 2;
+            if let Ok(stage) = alloc_bytes(STAGE_SLOTS * max_stride) {
+                ch.set_stage(stage, STAGE_SLOTS, per_buf * max_stride);
+            }
+        }
+        let chunk = chunk.filter(ChunkScratch::has_stage);
+        let chunk_bytes = chunk.as_ref().map_or(0, ChunkScratch::bytes);
         // Drop the shard page cache after the last expert is pinned.
         drop_shard_cache(dir);
         let pool_cache_bytes = pool.cache.len();
@@ -364,6 +385,7 @@ impl InklingEngine {
             kv_v,
             kv_conv,
             sc,
+            chunk,
             conv_a,
             conv_f,
             tokenizer,
@@ -385,7 +407,7 @@ impl InklingEngine {
             bank_out_active: None,
             bank_next: 0,
             visits: visits_vec,
-            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes,
+            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes + chunk_bytes,
             pinned_bytes: pool_host_bytes,
             ev_t0: CudaEvent::timing()?,
             ev_t1: CudaEvent::timing()?,
@@ -399,6 +421,8 @@ impl InklingEngine {
             ev_c1: CudaEvent::timing()?,
             ev_c2: CudaEvent::timing()?,
             ev_c3: CudaEvent::timing()?,
+            chunk_ev_copy: [CudaEvent::dependency()?, CudaEvent::dependency()?],
+            chunk_ev_done: [CudaEvent::dependency()?, CudaEvent::dependency()?],
         };
         Ok(eng)
     }
