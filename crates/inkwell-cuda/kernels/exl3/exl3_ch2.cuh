@@ -117,7 +117,7 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #pragma unroll 4
             for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
                 const int kb = a * 16 + (t & 3) * 4;
-                const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + static_cast<size_t>(a) * stride + w0);
+                const uint32_t W0 = __ldg(rp0);
                 const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, shfl_w1);
                 const uint32_t hi = __funnelshift_l(W1, W0, o);
                 uint32_t pp[8];
@@ -135,7 +135,7 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #pragma unroll 4
             for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
                 const int kb = a * 16 + (t & 3) * 4;
-                const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + static_cast<size_t>(a) * stride + w0);
+                const uint32_t W0 = __ldg(rp0);
                 const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, shfl_w1);
                 const uint32_t hi = __funnelshift_l(W1, W0, o);
                 uint32_t pp[8];
@@ -152,7 +152,7 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #pragma unroll 4
         for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
             const int kb = a * 16 + (t & 3) * 4;
-            const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + static_cast<size_t>(a) * stride + w0);
+            const uint32_t W0 = __ldg(rp0);
             const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, (t + 1) & 31);
             const uint32_t u04 = __funnelshift_l(W1, W0, 20);
             const uint32_t u26 = __funnelshift_l(W1, W0, 28);
@@ -176,7 +176,7 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #pragma unroll 4
         for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride, rp2 += stride) {
             const int kb = a * 16 + (t & 3) * 4;
-            const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + static_cast<size_t>(a) * stride + w0);
+            const uint32_t W0 = __ldg(rp0);
             const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, ch2_generic_donor<KA, H>(t, 1));
             const uint32_t W2 = NEEDS_W2 ? (DIRECT ? __ldg(rp2) : __shfl_sync(0xffffffffu, W0, ch2_generic_donor<KA, H>(t, 2))) : W1;
             const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
@@ -220,9 +220,9 @@ __device__ __forceinline__ void sgemv_run(const uint32_t* __restrict__ tb, int t
     const int r0 = 2 * (t & 3);
     const size_t stride = static_cast<size_t>(tn) * NW;
     const uint32_t* p = tb + static_cast<size_t>(tn_i) * NW;
+    const uint32_t* q = p + static_cast<size_t>(tk_lo) * stride;
 #pragma unroll 4
-    for (int a = tk_lo; a < tk_hi; ++a) {
-        const uint32_t* q = p + static_cast<size_t>(a) * stride;
+    for (int a = tk_lo; a < tk_hi; ++a, q += stride) {
         const int kb = a * 16 + r0;
         const uint32_t W0 = __ldg(q + w0), W1 = __ldg(q + w1), W2 = __ldg(q + w2);
         const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
