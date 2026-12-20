@@ -332,17 +332,40 @@ impl InklingEngine {
     /// Output head up to the softcapped logits on device.
     fn head_logits(&mut self) -> Result<()> {
         let tp = Instant::now();
+        let mut dual_done = false;
         if let Some(s) = self.loopcd.as_ref().filter(|s| s.cfg.mode != crate::loopcd::Mode::Hidden) {
             let reference_logits = s.logits;
             let rows = (0..s.rows)
                 .map(|i| erng(&s.snapshot, i * 2304, 2304).as_const_ptr().cast())
                 .collect::<Vec<_>>();
-            self.head_mix_norm_rows(&rows)?;
-            self.head_unembed()?;
-            self.d2d(&reference_logits, &self.sc.logits, 201_088)?;
+            let ue = &self.ws.unembed;
+            let (ue_trel, ue_suh, ue_svh) = (ue.trel, ue.suh, ue.svh);
+            let (ue_k, ue_n, ue_rate) = (ue.k, ue.n, ue.rate);
+            let kk = i32::from(ue_rate.ka) * 2 + i32::from(ue_rate.halfk);
+            if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().projection_policy.head_sf2)
+                && kk == 8
+            {
+                let xh_ref = erng(&self.sc.xh, 0, ue_k);
+                let xh_fin = erng(&self.sc.xh, ue_k, ue_k);
+                self.head_mix_norm_rows(&rows)?;
+                exl3::had_in(&self.sc.cur_h, &ue_suh, &xh_ref, ue_k, &self.stream)?;
+                self.head_mix_norm()?;
+                exl3::had_in(&self.sc.cur_h, &ue_suh, &xh_fin, ue_k, &self.stream)?;
+                exl3::dense_gemv_sf_ch2_dual_ka4(
+                    &ue_trel, &xh_fin, &xh_ref, &ue_svh,
+                    &self.sc.logits, &reference_logits, ue_k, ue_n, ue_rate, &self.stream,
+                )?;
+                dual_done = true;
+            } else {
+                self.head_mix_norm_rows(&rows)?;
+                self.head_unembed()?;
+                self.d2d(&reference_logits, &self.sc.logits, 201_088)?;
+            }
         }
-        self.head_mix_norm()?;
-        self.head_unembed()?;
+        if !dual_done {
+            self.head_mix_norm()?;
+            self.head_unembed()?;
+        }
         if let Some(s) = self.loopcd.as_ref().filter(|s| s.cfg.mode != crate::loopcd::Mode::Hidden) {
             let weight = (s.cfg.mode == crate::loopcd::Mode::Adaptive).then_some(&s.weight);
             ink::loopcd(&self.sc.logits, &s.logits, s.mask.as_ref(), weight, 200_058,

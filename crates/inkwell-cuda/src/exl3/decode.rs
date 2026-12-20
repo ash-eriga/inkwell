@@ -1,4 +1,4 @@
-use super::{CudaStream, DeviceSlice, Error, Rate, Result, dim, inkwell_dense_batchf_launch, inkwell_dense_gemv_batchf, inkwell_dense_gemv_sf_ch2, inkwell_dense_had_in_n, inkwell_dense_sgemv_tgt, inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, shape};
+use super::{CudaStream, DeviceSlice, Error, Rate, Result, dim, inkwell_dense_batchf_launch, inkwell_dense_gemv_batchf, inkwell_dense_gemv_sf_ch2, inkwell_dense_gemv_sf_ch2_dual_ka4, inkwell_dense_had_in_n, inkwell_dense_sgemv_tgt, inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, shape};
 
 /// M=1 decode GEMV: `t[z][n] = affine(xh @ dec(W))` over `nky` k-slices.
 ///
@@ -316,6 +316,47 @@ pub fn dense_gemv_sf_ch2(
             i32::from(rate.ka),
             i32::from(rate.halfk),
             nky,
+            stream.raw(),
+        );
+    }
+    crate::sys::check_launch(ctx)
+}
+
+/// Dual-row KA=4 dense fused GEMV + `had_out` (LoopCD unembed pair). Each
+/// output row is bit-identical to a separate [`dense_gemv_sf_ch2`] launch.
+///
+/// # Errors
+/// [`Error::Invalid`] on a malformed rate/shape, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn dense_gemv_sf_ch2_dual_ka4(
+    trel: &DeviceSlice,
+    xh0: &DeviceSlice,
+    xh1: &DeviceSlice,
+    svh: &DeviceSlice,
+    y0_out: &DeviceSlice,
+    y1_out: &DeviceSlice,
+    k_in: usize,
+    n_out: usize,
+    rate: Rate,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_dense_gemv_sf_ch2_dual_ka4";
+    if rate.ka != 4 || rate.halfk {
+        return Err(Error::Invalid(format!("{ctx}: requires KA=4 halfk=0")));
+    }
+    let shp = shape(ctx, k_in, n_out, rate)?;
+    // SAFETY: slices are live device buffers sized by the caller for the
+    // validated shape; the dual kernel is nky=1 and writes n outputs per row.
+    unsafe {
+        inkwell_dense_gemv_sf_ch2_dual_ka4(
+            trel.as_const_ptr().cast(),
+            xh0.as_f32(),
+            xh1.as_f32(),
+            svh.as_const_ptr().cast(),
+            y0_out.as_f32(),
+            y1_out.as_f32(),
+            shp.tk,
+            shp.tn,
             stream.raw(),
         );
     }
