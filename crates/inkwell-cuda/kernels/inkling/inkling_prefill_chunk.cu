@@ -1257,7 +1257,10 @@ __device__ __forceinline__ void pf_ch2_chunk(
 template <int NC, int KA, int H, int TN>
 __device__ __forceinline__ void pf_group_ch2_body(
         const PFGemvGroup* __restrict__ groups, int tk, int tn) {
-    constexpr int CH = 64;
+    // NC=8 stages half the k-chunk so three blocks fit each SM's shared
+    // memory alongside the register-capped launch_bounds target, leaving the
+    // rest of the unified 96 KiB L1/shared pool as cache.
+    constexpr int CH = (NC == 8 ? 32 : 64);
     const PFGemvGroup grp = groups[blockIdx.z];
     const uint32_t* __restrict__ trel = (const uint32_t*)grp.trel;
     const float* __restrict__ xh = (const float*)grp.xh;
@@ -1333,7 +1336,7 @@ __device__ __forceinline__ void pf_group_ch2_body(
 }
 
 template <int NC, int KA, int H, int TN>
-__global__ void __launch_bounds__(256, NC == 4 ? 4 : 2) pf_group_ch2_kernel(
+__global__ void __launch_bounds__(256, NC == 4 ? 4 : (NC == 8 ? 3 : 2)) pf_group_ch2_kernel(
         const PFGemvGroup* __restrict__ groups, int tk, int tn) {
     pf_group_ch2_body<NC, KA, H, TN>(groups, tk, tn);
 }
@@ -1357,7 +1360,7 @@ template <int NC>
 static void launch_group_ch2_tn(const PFGemvGroup* g, int n_groups, int tk, int tn,
                                 int kk, cudaStream_t st) {
     const dim3 grid((unsigned)((tn + 7) / 8), 1u, (unsigned)n_groups);
-    constexpr int smem = NC * 64 * 16 * 4;
+    constexpr int smem = NC * (NC == 8 ? 32 : 64) * 16 * 4;
     const bool tn72 = tn == 72;
     if (tn72) {
         switch (kk) {
