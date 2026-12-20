@@ -1,6 +1,6 @@
 namespace {
 __device__ __forceinline__ unsigned grouped_k2_q8(unsigned state) {
-    const int v = static_cast<int>(exl3::bytesum_u32((state & 65535u)*0x83DCD12Du, 0u)) - 510;
+    const int v = static_cast<int>(exl3::bytesum_u32(exl3::mul16_low(state), 0u)) - 510;
     // The parity bit implements ties-to-even at a half-integer.
     const int q = (v + 1 + ((v >> 2) & 1)) >> 2;
     return static_cast<unsigned>(max(-127,min(127,q))) & 255u;
