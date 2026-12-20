@@ -52,10 +52,26 @@ __device__ __forceinline__ uint32_t bytesum_u32(uint32_t p, uint32_t add) {
 #endif
 }
 
-// bytesum(w16 * MUL) as float; the affine decode (KINV * bs + KOFF) is applied
-// around the dot product so sum(x) hoists out of the inner loop.
+// Low 16 bits * 0x83DCD12D mod 2^32 via two mul.wide.u16 products plus a
+// wrapped left shift and add. ptxas folds shift+add to LEA.HI: 2 XMAD + 1 LEA
+// instead of the 3-XMAD 32x32 constant multiply. Bit-exact for every 16-bit
+// input; the upper 16 bits of `u` are ignored.
+__device__ __forceinline__ uint32_t mul16_low(uint32_t u) {
+    uint32_t p;
+    asm("{\n\t.reg .u16 w, hi;\n\t.reg .u32 t, h;\n\t"
+        "mov.b32 {w, hi}, %1;\n\t"
+        "mul.wide.u16 t, w, 0xd12d;\n\t"
+        "mul.wide.u16 h, w, 0x83dc;\n\t"
+        "shf.l.wrap.b32 h, 0, h, 16;\n\t"
+        "add.u32 %0, h, t;\n\t}"
+        : "=r"(p) : "r"(u));
+    return p;
+}
+
+// bytesum((w16 & 0xffff) * MUL) as float; the affine decode (KINV * bs + KOFF)
+// is applied around the dot product so sum(x) hoists out of the inner loop.
 __device__ __forceinline__ float bs_f32(uint32_t w16) {
-    return static_cast<float>(bytesum_u32(w16 * 0x83DCD12Du, 0u));
+    return static_cast<float>(bytesum_u32(mul16_low(w16), 0u));
 }
 
 __device__ __forceinline__ void affine_consts(float& kinv, float& koff) {

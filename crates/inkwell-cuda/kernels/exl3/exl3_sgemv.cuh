@@ -28,15 +28,10 @@ namespace exl3 {
 
 namespace sgemv {
 
-// (w & 0xffff) * 0x83DCD12D mod 2^32, via two 16-bit lane multiplies: ptxas
-// keeps this the fast mul.wide.u16 + shift-add form (the full 32x32 IMAD is
-// measurably slower on sm_61).
+// (w & 0xffff) * 0x83DCD12D mod 2^32; exl3::mul16_low emits two 16-bit
+// multiplies plus a funnel shift that ptxas folds to 2 XMAD + LEA.HI.
 __device__ __forceinline__ uint32_t mul16(uint32_t U) {
-    uint32_t r;
-    asm("{\n\t.reg .u16 lo, hi;\n\t.reg .u32 t, p;\n\tmov.b32 {lo, hi}, %1;\n\tmul.wide.u16 t, lo, 0xd12d;\n\tmul.wide.u16 p, lo, 0x83dc;\n\tmov.b32 p, {0, p};\n\tadd.u32 %0, p, t;\n\t}"
-        : "=r"(r)
-        : "r"(U));
-    return r;
+    return mul16_low(U);
 }
 
 // Window j (16 bits, MSB-first) of the 64-bit stream hi:lo; D is compile-time.
