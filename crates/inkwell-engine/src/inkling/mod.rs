@@ -16,6 +16,7 @@ mod visit_body;
 mod moe;
 mod moe_forward;
 mod chunk;
+mod chunk_pool;
 mod chunk_moe;
 mod chunk_visit;
 mod decode;
