@@ -86,8 +86,8 @@ pub struct InklingEngine {
     route_q: std::collections::VecDeque<(u32, usize)>,
     /// a full-visit graph capture is in progress: sub-segments inline
     capturing_visit: bool,
-    /// Whole-token graph executables, indexed as [no head, greedy head].
-    token_exec: [Option<sys::cudaGraphExec_t>; 2],
+    /// Whole-token graph executables, indexed as [no head, greedy head, logits head].
+    token_exec: [Option<sys::cudaGraphExec_t>; 3],
     /// a whole-token capture is in progress: per-visit scalars come from
     /// the visit's staging slice, the pump and event records stay outside
     token_mode: bool,
