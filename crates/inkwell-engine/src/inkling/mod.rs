@@ -112,6 +112,14 @@ pub struct InklingEngine {
     ev_t1: CudaEvent,
     ev_t2: CudaEvent,
     ev_t3: CudaEvent,
+    ev_a0: CudaEvent,
+    ev_a1: CudaEvent,
+    ev_r0: CudaEvent,
+    ev_r1: CudaEvent,
+    ev_c0: CudaEvent,
+    ev_c1: CudaEvent,
+    ev_c2: CudaEvent,
+    ev_c3: CudaEvent,
 }
 
 // SAFETY: the engine owns every raw resource it touches (CUDA stream, device

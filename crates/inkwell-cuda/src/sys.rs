@@ -394,6 +394,9 @@ pub fn event_sync(e: cudaEvent_t) -> Result<()> {
 }
 /// Milliseconds between two timing events.
 ///
+/// Both events must have completed (synchronize the stream's last marker
+/// first): `cudaEventElapsedTime` fails on an event still in flight.
+///
 /// # Errors
 /// [`Error::Cuda`] on failure.
 pub fn event_elapsed_ms(start: cudaEvent_t, end: cudaEvent_t) -> Result<f32> {

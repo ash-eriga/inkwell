@@ -391,6 +391,14 @@ impl InklingEngine {
             ev_t1: CudaEvent::timing()?,
             ev_t2: CudaEvent::timing()?,
             ev_t3: CudaEvent::timing()?,
+            ev_a0: CudaEvent::timing()?,
+            ev_a1: CudaEvent::timing()?,
+            ev_r0: CudaEvent::timing()?,
+            ev_r1: CudaEvent::timing()?,
+            ev_c0: CudaEvent::timing()?,
+            ev_c1: CudaEvent::timing()?,
+            ev_c2: CudaEvent::timing()?,
+            ev_c3: CudaEvent::timing()?,
         };
         Ok(eng)
     }

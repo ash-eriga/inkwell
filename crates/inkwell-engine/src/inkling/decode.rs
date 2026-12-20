@@ -2,7 +2,7 @@ use std::time::Instant;
 use inkwell_core::{Error, Result};
 use inkwell_cuda::{exl3, inkling as ink, kernels, sys};
 use super::{InklingEngine, Head};
-use super::profile::{T_HEAD, acc};
+use super::profile::{T_HEAD, PROF_GPU, acc};
 use super::weights::{bf16_to_f32, erng, f32_bytes};
 use super::staging::{ST_ARG, ST_MIX, ST_MIX_SLICE, ST_VSCALAR, ST_VSLICE};
 use super::scratch::{position_fits_context, swa_window_start};
@@ -290,7 +290,10 @@ impl InklingEngine {
     /// bookkeeping or lives behind a device scalar, and the per-visit graph
     /// branch (whose event records would poison a capture) owns the visits.
     pub(super) fn token_graph_ok(&self) -> bool {
-        fused_dev_pager()
+        // the GPU-timeline profiler records events around each segment, which
+        // a captured graph cannot carry
+        !PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
+            && fused_dev_pager()
             && self.pool.n_slots <= 2048
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
