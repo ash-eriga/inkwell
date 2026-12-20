@@ -51,7 +51,7 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
     k::hc_post(&res, &compact, &li_inj, rows, k::N_EMBD, k::HC_MULT, 0.25, stream)?;
     let l = &m.layer;
     let mut ctx = step::Ctx { w: &e.w, scratch, ring: &mut e.ring, compute: stream,
-        h2d: &e.gpu.streams.h2d, h2d_ev: &e.h2d_ev };
+        h2d: &e.gpu.streams.h2d, h2d_ev: &e.h2d_ev, h2d_evs: &e.h2d_evs };
     step::hc_mix(&mut ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
     let need = |name| inkwell_core::Error::Invalid(format!("MTP missing {name}"));
     let qfull = scratch.all("qfull");

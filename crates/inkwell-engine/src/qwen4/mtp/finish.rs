@@ -82,6 +82,7 @@ pub(super) fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
         &e.gpu.streams.h2d,
         s,
         &e.h2d_ev,
+        &e.h2d_evs,
         &e.scratch,
         None,
     )?;

@@ -134,6 +134,8 @@ pub struct Engine {
     pub force_reject: bool,
     /// the h2d-completion event the `MoE` miss copies are ordered by
     pub h2d_ev: CudaEvent,
+    /// per-chunk fill completion events for overlapped `MoE` decode
+    pub h2d_evs: Vec<CudaEvent>,
 }
 
 impl Drop for Engine {

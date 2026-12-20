@@ -107,6 +107,8 @@ pub struct Ctx<'a> {
     /// the h2d-completion event the compute stream waits on (the `MoE` miss
     /// copies' ordering point)
     pub h2d_ev: &'a CudaEvent,
+    /// per-chunk fill completion events (overlapped `MoE` decode)
+    pub h2d_evs: &'a [CudaEvent],
 }
 
 impl std::fmt::Debug for Ctx<'_> {
@@ -242,7 +244,7 @@ pub(super) fn run_layer(
             pager.drain_fills(&mut pf_fills);
             pf_slots.extend(pf_fills.iter().map(|&(_, _, slot)| slot));
             let geom = &ctx.w.expert_geom[il as usize];
-            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }))?;
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }), None)?;
             ctx.h2d_ev.record(ctx.h2d)?;
         }
     }
@@ -303,11 +305,11 @@ pub(super) fn run_layer(
         )?;
         route.scan = matches!(mode, LayerMode::Prefill { scan: true });
         route.inflight_slots = pf_slots;
-        // Eagerly stage remaining misses on h2d BEFORE ffn_shared so they
-        // overlap both ffn_shared and the wave-0 VRAM-hit experts.
-        if !route.fills.is_empty() {
+        // Eagerly stage remaining misses before ffn_shared on prefill; decode
+        // leaves staging to run_fused so wave-0 overlaps chunked H2D fills.
+        if rows > 5 && !route.fills.is_empty() {
             let geom = &ctx.w.expert_geom[il as usize];
-            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &route.fills, ctx.ring, ctx.h2d, dp, route.scan)?;
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &route.fills, ctx.ring, ctx.h2d, dp, route.scan, None)?;
             ctx.h2d_ev.record(ctx.h2d)?;
             route.staged = true;
         }
@@ -347,6 +349,7 @@ pub(super) fn run_layer(
             ctx.h2d,
             ctx.compute,
             ctx.h2d_ev,
+            ctx.h2d_evs,
             ctx.scratch,
             dp,
         ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;
