@@ -155,10 +155,10 @@ pub(crate) fn run_layers(
         return Err(Error::Invalid("tiled prefill scratch does not support the head".into()));
     }
     // graphs pay off at decode row counts only: a prefill chunk's launch
-    // overhead is already amortized over its rows. Single-row passes only:
-    // the M=4 verify enqueues a cross-stream `h2d_ev` wait right before the
-    // first segment-4 capture, and a capture that inherits the unrecorded
-    // dependency crashes on replay (CUDA 700, deterministic at M=4).
+    // overhead is already amortized over its rows, and tiled prefill scratch
+    // is transient (it has no head planes). Decode/verify batches of
+    // 1..=MAX_ROWS share the persistent scratch, weights and state, so every
+    // static segment is pointer-stable and replayable for rows 2..=MAX_ROWS.
     let segs_on = graph_eligible((ctx.scratch.has_head() && plan.graphs.on()).then_some(rows));
     for il in 0..ctx.w.config.n_layer {
         if cancelled() {
@@ -435,11 +435,14 @@ use transfer::{need, d2h_i32, d2h_f32, h2d_f32};
 static ATTN_ONLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn graph_eligible(rows: Option<usize>) -> bool {
-    rows == Some(1)
+    rows.is_some_and(|rows| (1..=super::MAX_ROWS).contains(&rows))
 }
 
 #[test]
-fn transient_scratch_cannot_capture_single_row_tail() {
+fn graph_eligibility_covers_decode_rows_and_rejects_transient_scratch() {
     assert!(!graph_eligible(None));
-    assert!(graph_eligible(Some(1)));
+    for rows in 1..=super::MAX_ROWS {
+        assert!(graph_eligible(Some(rows)));
+    }
+    assert!(!graph_eligible(Some(super::MAX_ROWS + 1)));
 }
