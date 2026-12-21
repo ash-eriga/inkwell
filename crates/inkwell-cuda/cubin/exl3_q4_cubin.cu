@@ -331,7 +331,7 @@ extern "C" int inkwell_q4c_gemv_m1(const void* trel, const void* xh, void* t,
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int tkc = (tk + nky - 1) / nky;
     if (64LL * tkc + 32 <= 48 * 1024
-        && tn >= 64) {
+        && tn >= 32) {
         void* kp[7] = {&trel, &xh, &t, &tk, &tn, &ka, &halfk};
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
         const int rate = exl3::sgemv::dense_rate_index(ka, halfk);
@@ -357,7 +357,7 @@ extern "C" int inkwell_q4c_gemv_mb(const void* trel, const void* xh, void* t, in
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int i = nm - 2;
     const int tkc = (tk + nky - 1) / nky;
-    if (nm * (64LL * tkc + 32) <= 48 * 1024 && tn >= 64) {
+    if (nm * (64LL * tkc + 32) <= 48 * 1024 && tn >= 32) {
         void* kp[7] = {&trel, &xh, &t, &tk, &tn, &ka, &halfk};
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
         const int rate = exl3::sgemv::dense_rate_index(ka, halfk);

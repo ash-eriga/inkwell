@@ -9,21 +9,25 @@ pub struct Route {
     pub slots: Vec<u32>,
     /// `(layer, expert, slot)` misses to stage
     pub fills: Vec<(u32, u32, u32)>,
+    /// bank slots with an in-flight `h2d` transfer (e.g. from speculative prefetch)
+    pub(crate) inflight_slots: Vec<u32>,
     pub(crate) staged: bool,
     pub(crate) scan: bool,
 }
 
 impl Route {
     pub(super) fn fill_mask(&self) -> Vec<bool> {
-        let fills: std::collections::HashSet<_> = self.fills.iter().map(|&(_, _, slot)| slot).collect();
-        self.slots.iter().map(|slot| fills.contains(slot)).collect()
+        let mut pending: std::collections::HashSet<u32> =
+            self.fills.iter().map(|&(_, _, slot)| slot).collect();
+        pending.extend(self.inflight_slots.iter().copied());
+        self.slots.iter().map(|slot| pending.contains(slot)).collect()
     }
 }
 
 #[test]
 fn fill_waves_cover_original_pairs_and_hits_do_not_alias_writes() {
     let route = Route { ids: vec![7, 8, 7, 9, 8], slots: vec![3, 5, 3, 4, 5],
-        fills: vec![(0, 8, 5)], staged: true, scan: false };
+        fills: vec![(0, 8, 5)], inflight_slots: Vec::new(), staged: true, scan: false };
     let mask = route.fill_mask();
     let (hits, misses): (Vec<_>, Vec<_>) = (0..route.slots.len()).partition(|&i| !mask[i]);
     assert_eq!(hits, [0, 2, 3]);
@@ -64,6 +68,7 @@ pub fn route_ids(
         ids: ids_u32,
         slots,
         fills,
+        inflight_slots: Vec::new(),
         staged: false,
         scan: false,
     })

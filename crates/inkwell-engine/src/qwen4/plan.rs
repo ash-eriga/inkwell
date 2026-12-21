@@ -111,6 +111,10 @@ pub(super) fn build_plan(
         draft_head,
         shared_bank: None,
         graphs: step::GraphCache::from_env(),
+        pred_buf: inkwell_cuda::PinnedBlock::fixed_pool(1, 256)?
+            .pop()
+            .ok_or_else(|| Error::Invalid("failed to allocate prefetch pinned buffer".into()))?,
+        pred_ev: inkwell_cuda::stream::CudaEvent::dependency()?,
     })
 }
 

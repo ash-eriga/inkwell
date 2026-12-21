@@ -99,7 +99,7 @@ pub(super) fn entry(e: &mut Engine) -> Result<()> {
         k::HC_MULT,
         k::N_EMBD,
         e.w.config.rms_eps,
-        k::NormReduce::Parallel,
+        k::NormReduce::ParallelF32,
         &e.gpu.streams.compute,
     )?;
     // enorm(e) into cat[0..2048] (one 2048-wide stream)
@@ -111,7 +111,7 @@ pub(super) fn entry(e: &mut Engine) -> Result<()> {
         1,
         k::N_EMBD,
         e.w.config.rms_eps,
-        k::NormReduce::Parallel,
+        k::NormReduce::ParallelF32,
         &e.gpu.streams.compute,
     )?;
     let t2 = e.scratch.row("t2", 0);
@@ -172,7 +172,7 @@ pub(super) fn hc_mix_one(e: &mut Engine, which: usize, src: &DeviceSlice) -> Res
         k::HC_MULT,
         k::N_EMBD,
         e.w.config.rms_eps,
-        k::NormReduce::Parallel,
+        k::NormReduce::ParallelF32,
         &e.gpu.streams.compute,
     )?;
     let dir = &e.w.dir;

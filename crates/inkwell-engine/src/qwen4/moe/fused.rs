@@ -22,16 +22,22 @@ pub(super) fn run_fused(
     scratch: &Scratch,
     dp: Option<&Dp>,
 ) -> Result<()> {
-    if rows <= 5 && !route.fills.is_empty() {
+    let has_pending = !route.fills.is_empty() || !route.inflight_slots.is_empty();
+    if rows <= 5 && has_pending {
         let mask = route.fill_mask();
         if mask.contains(&false) {
             run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,
                 ring, h2d, compute, ev, scratch, dp, Some((&mask, false)))?;
-            stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d, dp, route.scan)?;
-            ev.record(h2d)?;
+            if !route.staged && !route.fills.is_empty() {
+                stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d, dp, route.scan)?;
+                ev.record(h2d)?;
+            }
             compute.wait_event(ev)?;
-            return run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,
-                ring, h2d, compute, ev, scratch, dp, Some((&mask, true)));
+            if mask.contains(&true) {
+                return run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,
+                    ring, h2d, compute, ev, scratch, dp, Some((&mask, true)));
+            }
+            return Ok(());
         }
     }
     run_fused_wave(w, sources, bank, layer, geom, route, x, dn, rows, n_use,

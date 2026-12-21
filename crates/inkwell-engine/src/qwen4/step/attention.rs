@@ -179,6 +179,21 @@ pub(super) fn full_attn_rows(
         return Ok(());
     }
 
+    if rows > 1 {
+        k::attn_qk_prep_rows(
+            &qfull, &q_norm.w, &kk, &k_norm.w, &q, &kk, &gsig, &freq, pos0, rows,
+            k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::N_ROT, ctx.w.config.rms_eps,
+            k::QkPitches { q_full: 2 * q_elems, k_raw: kv_elems, q: q_elems,
+                k: kv_elems, gate_sig: q_elems }, ctx.compute,
+        )?;
+        let layer = plan.attn[il as usize].as_ref()
+            .ok_or_else(|| Error::Invalid("plan missing the layer's attention".into()))?;
+        let cell_b = 4 * kv_elems;
+        if layer.kv_ram.is_none() {
+            glue::kv_pack_f16(&layer.kv.range(pos0 * cell_b, rows * cell_b), &kk, &vv,
+                k::N_HEAD_KV, k::HEAD_DIM, rows, kv_elems, kv_elems, ctx.ring, ctx.compute)?;
+        }
+    }
     let idx_h = d2h_f32(&idx, rows * 640, ctx.ring, ctx.compute)?;
     let layer = plan.attn[il as usize].as_mut()
         .ok_or_else(|| Error::Invalid("plan missing the layer's attention".into()))?;
@@ -207,7 +222,7 @@ pub(super) fn full_attn_rows(
         let attn_r = attn_out.range(r * attn_w, attn_w);
         // sparse if this token's append takes the layer past the dense boundary
         let sparse = layer.cells + 1 > crate::qwen4::state::QSA_DENSE_CELLS;
-        {
+        if rows == 1 {
             k::attn_qk_prep(
                 &qfull_r,
                 &q_norm.w,

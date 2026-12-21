@@ -136,7 +136,7 @@ pub(super) fn head_logits(e: &mut Engine) -> Result<(inkwell_cuda::DeviceSlice, 
         k::HC_MULT,
         k::N_EMBD,
         e.w.config.rms_eps,
-        k::NormReduce::Parallel,
+        k::NormReduce::ParallelF32,
         s,
     )?;
     crate::qwen4::glue::gemv_f16(
