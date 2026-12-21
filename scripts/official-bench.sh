@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
-args=(--passes 5 --warmup 1 --max-tokens 512 --seed 42)
+args=(--passes 5 --warmup 1 --seed 42)
 ab=0
 offload=0
 synthetic=0
