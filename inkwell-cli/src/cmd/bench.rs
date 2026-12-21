@@ -4,6 +4,22 @@ use crate::chat_template::{encode_parts, render_parts, ChatMessage};
 use super::args::{suggest, next_val, parse_ctx, parse_count, is_sampling_flag, apply_sampling};
 use super::run::{load_config, configured_args, load_backend};
 
+/// Built-in realistic coding benchmark prompt (~350 tokens) that exercises
+/// multi-hundred-token prefill and sustained 512-token code generation.
+const BUILTIN_PROMPT: &str = "\
+Build a complete, self-contained single-file HTML/CSS/JavaScript landing page for a local-first developer observability tool called \"PulseGrid\".
+
+Requirements:
+1. Semantic HTML5 structure with a sticky responsive top navigation bar (brand mark, section links, mobile hamburger menu, and a dark/light theme toggle persisted in localStorage).
+2. Hero section featuring a headline, concise value proposition, primary/secondary CTA buttons, and an interactive tabbed code preview (CLI, HTTP API, and Rust SDK) with a working copy-to-clipboard button and confirmation state.
+3. Feature grid (6 cards) covering zero-copy trace ingestion, local SQLite ring buffers, live flamegraphs, anomaly alerts, OpenTelemetry compatibility, and offline replay, using clean inline SVG icons.
+4. Interactive pricing calculator with a monthly/annual billing toggle (20% annual discount), an events-per-day range slider, seat count selector, and live per-month / per-year totals across Free, Team, and Self-Hosted Enterprise tiers.
+5. Searchable FAQ accordion with at least 6 technical questions where typing filters items in real time and clicking toggles accessible aria-expanded panels.
+6. Contact/demo request form with client-side validation (name, work email, team size, deployment target) that displays inline field errors and a non-reloading submission confirmation banner.
+7. Modern responsive CSS using custom properties for light/dark themes, CSS Grid/Flexbox, focus-visible rings, and smooth reduced-motion-safe transitions.
+
+Output the full single-file index.html with all CSS and vanilla JavaScript inline. Do not use external CDN libraries, placeholders, or ellipsis; write complete, runnable code from <!DOCTYPE html> through </html>.";
+
 pub(super) struct BenchOpts {
     model: Option<String>,
     ctx: usize,
@@ -25,7 +41,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     let mut prompt_len = None;
     let mut prompt_file = None;
     let mut prompt_tokens = None;
-    let mut params = GenParams { max_tokens: 256, ..GenParams::default() };
+    let mut params = GenParams { max_tokens: 512, ..GenParams::default() };
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -111,7 +127,7 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
         else if prompt_len.is_some() { "resized" }
         else if prompt_file.is_some() { "prose-file" } else { "built-in" };
     let content = prompt_file.as_ref().map_or_else(
-        || Ok("Explain in three sentences why a KV cache makes long-context decoding cheaper than recomputing the prefix.".to_owned()),
+        || Ok(BUILTIN_PROMPT.to_owned()),
         |path| std::fs::read_to_string(path).map_err(|err| CliError::Usage(format!("cannot read prompt file: {err}"))),
     )?;
     let messages = [ChatMessage {

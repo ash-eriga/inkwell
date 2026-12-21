@@ -217,7 +217,7 @@ USAGE:
 COMMANDS:
     (none), chat   interactive REPL over stdin
     run <prompt>   answer one prompt, then exit
-    bench          throughput passes (8 x 256 tokens) on a fixed prompt
+    bench          throughput passes (8 x 512 tokens) on a fixed prompt
     models         list local EXL3 checkpoints
     update         check, install, or roll back an Inkwell release
     info           classify one checkpoint (--model <dir>)
