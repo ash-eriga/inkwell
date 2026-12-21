@@ -13,7 +13,7 @@ while (($#)); do
         --prompt-tokens)
             (($# >= 2)) || { echo "Missing value for $1" >&2; exit 2; }
             cyclic=1; args+=("$1" "$2"); shift 2 ;;
-        --model|--ctx|--prompt-len|--prompt-file|--passes|--warmup|--max-tokens|--seed)
+        --model|--ctx|--effort|--prompt-len|--prompt-file|--passes|--warmup|--max-tokens|--seed)
             (($# >= 2)) || { echo "Missing value for $1" >&2; exit 2; }
             args+=("$1" "$2"); shift 2 ;;
         *) echo "Unsupported official benchmark option: $1 (sampling overrides are prohibited)" >&2; exit 2 ;;

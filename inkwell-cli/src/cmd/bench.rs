@@ -29,6 +29,7 @@ pub(super) struct BenchOpts {
     pub(super) prompt_len: Option<usize>,
     prompt_file: Option<String>,
     prompt_tokens: Option<Vec<u32>>,
+    effort: Option<f32>,
     max_tokens_explicit: bool,
     pub(super) params: GenParams,
 }
@@ -42,6 +43,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     let mut prompt_len = None;
     let mut prompt_file = None;
     let mut prompt_tokens = None;
+    let mut effort = None;
     let mut max_tokens_explicit = false;
     let mut params = GenParams::default();
     let mut index = 0usize;
@@ -50,6 +52,12 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
         match arg {
             "--model" => model = Some(next_val(args, &mut index, arg)?),
             "--ctx" => ctx = parse_ctx(&next_val(args, &mut index, arg)?)?,
+            "--effort" => {
+                effort = Some(
+                    chat_template::parse_effort(Some(&next_val(args, &mut index, arg)?))
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
             "--warmup" => warmup = next_val(args, &mut index, arg)?.parse().map_err(|_| CliError::Usage("--warmup expects a nonnegative integer".into()))?,
             "--require-ram" => require_ram = true,
             "--passes" => passes = parse_count(arg, &next_val(args, &mut index, arg)?)?,
@@ -79,7 +87,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     if prompt_file.is_some() && prompt_tokens.is_some() {
         return Err(CliError::Usage("--prompt-file and --prompt-tokens are mutually exclusive".into()));
     }
-    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, max_tokens_explicit, params })
+    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params })
 }
 
 pub(crate) fn resize_prompt(prefix: Vec<u32>, body: &[u32], suffix: Vec<u32>, n: usize) -> Result<Vec<u32>, CliError> {
@@ -115,7 +123,11 @@ fn check_bench_ram(backend: &dyn Backend, require: bool) -> Result<(), CliError>
 /// \`inkwell bench\`: repeated generation passes with min/median/max throughput.
 pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     let (args, cfg) = configured_args(args, load_config()?)?;
-    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, max_tokens_explicit, params } = parse_bench(&args)?;
+    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params } = parse_bench(&args)?;
+    let effort = match effort {
+        Some(v) => v,
+        None => chat_template::parse_effort(Some("medium")).map_err(|e| CliError::Usage(e.to_string()))?,
+    };
     let model = model.or_else(|| cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned()));
     let ctx = if args.iter().any(|v| v == "--ctx") { ctx } else { cfg.defaults.ctx };
     let mut backend = load_backend(model.as_deref(), ctx)?;
@@ -142,7 +154,7 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
         content,
         ..ChatMessage::default()
     }];
-    let parts = render_parts(&messages, &[], 0.0, backend.model_kind())?;
+    let parts = render_parts(&messages, &[], effort, backend.model_kind())?;
     let encode = |parts: &[chat_template::PromptPart]| {
         encode_parts(&|text, special| backend.encode(text, special), parts)
     };
@@ -174,6 +186,7 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     let graph = if graphs { "on" } else { "off" };
     println!("{}", benchmark_header(backend.model_id(),
         (ids.len(), warmup, passes), &params, (prompt_kind, graph, kv, &mode), (mtp, resident, total)));
+    println!("  effort={effort}");
     if parity.is_some() {
         eprintln!("inkwell: warning: NON-STANDARD GREEDY temp=0.0 — parity/debug only, NOT an official speed benchmark");
     }
@@ -250,6 +263,15 @@ fn benchmark_header_matches_hillclimb_consumer() {
         "{header}\n  pass 0: 128 tok out | 40.0 tok/s decode | 220.0 tok/s prefill | length\nprefill 220.0 tok/s | decode min 40.0 / median 40.0 / max 40.0 tok/s over 1 passes | ssd_reads=0"
     ).expect("send benchmark receipt");
     assert!(parser.wait().expect("receipt parser status").success());
+}
+
+#[test]
+fn parse_bench_handles_effort_flag() {
+    let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(parse_bench(&args(&[])).expect("default").effort, None);
+    assert_eq!(parse_bench(&args(&["--effort", "none"])).expect("none").effort, Some(0.0));
+    assert_eq!(parse_bench(&args(&["--effort", "medium"])).expect("medium").effort, Some(0.7));
+    assert!(parse_bench(&args(&["--effort", "bogus"])).is_err());
 }
 
 #[test]
