@@ -271,7 +271,7 @@ pub unsafe fn gemv_f16_b(
         && ((k == 32 && n >= 16)
             || (n >= 128 && k >= 64)
             || matches!((n, k), (64 | 1, 2048) | (4, 8192)))
-        && *TILED.get_or_init(|| inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HC_F16_GEMM").is_some_and(|v| v == "1"))
+        && *TILED.get_or_init(|| inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HC_F16_GEMM").is_none_or(|v| v != "0"))
     {
         return false;
     }

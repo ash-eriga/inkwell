@@ -202,8 +202,7 @@ pub struct Plan {
     pub draft_head: Option<weights::Exl3W>,
     /// the per-layer static segments' CUDA graph cache
     pub graphs: step::GraphCache,
-    /// pinned staging buffer + completion event for async pre-attention prefetch
-    pub(crate) pred_buf: inkwell_cuda::PinnedBlock,
+    /// completion event for prefill H2D/compute ordering
     pub(crate) pred_ev: CudaEvent,
 }
 
