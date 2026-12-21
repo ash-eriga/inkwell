@@ -18,7 +18,7 @@ const FILL_ENTER: f64 = 0.35;
 const FILL_EXIT: f64 = 0.25;
 /// First-draft acceptance above which the maximum depth is retained even
 /// under fill pressure (the extra rows are productive).
-const ACCEPT_GUARD: f64 = 0.85;
+const ACCEPT_GUARD: f64 = 0.65;
 /// Minimum first-draft observations before the acceptance guard applies.
 const ACCEPT_SAMPLES: f64 = 8.0;
 /// Per-group decay for the first-draft acceptance statistics.
@@ -26,13 +26,13 @@ const ACCEPT_DECAY: f64 = 0.99;
 /// Per-group weight for the fill-rate EWMA.
 const FILL_EMA: f64 = 0.25;
 /// Groups observed at each width before committing to a fill-bound change.
-const TRIAL_GROUPS: u32 = 4;
+const TRIAL_GROUPS: u32 = 8;
 /// Groups staying in decided minimum width before allowing a re-probe.
 const REPROBE_GROUPS: u32 = 32;
 /// Fill fraction drop from the decision point that triggers a re-probe.
 const REPROBE_FILL_DROP: f64 = 0.05;
 /// Required throughput gain over the maximum width to keep the change.
-const RATE_MARGIN: f64 = 0.015;
+const RATE_MARGIN: f64 = 0.05;
 /// Weight for the per-mode throughput EWMA.
 const RATE_EMA: f64 = 0.25;
 

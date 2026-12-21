@@ -47,7 +47,9 @@ pub(super) fn run_fused(
             compute.wait_event(ev)?;
             launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, &slice, &prep)?;
         }
-        let mut sink = ChunkSink::new(&route.fills, evs, h2d, MAX_FILL_CHUNKS);
+        let mut fills = route.fills.clone();
+        sources.sort_fills_by_tier(layer, &mut fills);
+        let mut sink = ChunkSink::new(&fills, evs, h2d, MAX_FILL_CHUNKS);
         let mut waves = Vec::with_capacity(sink.slots().len());
         for chunk_slots in sink.slots() {
             let chunk_mask: Vec<bool> = route.slots.iter()
@@ -61,7 +63,7 @@ pub(super) fn run_fused(
             waves.push((prep, slice));
             slot += 1;
         }
-        stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d, dp,
+        stage_fills(w, sources, bank, geom.total, geom, layer, &fills, ring, h2d, dp,
             route.scan, Some(&mut sink))?;
         let chunks = sink.finish()?;
         debug_assert_eq!(chunks.len(), waves.len());

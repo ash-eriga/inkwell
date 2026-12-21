@@ -6,10 +6,14 @@ impl SmartMemory {
         self.keys.contains_key(&key)
     }
 
-    pub(crate) fn touch_hit(&mut self, key: Key) {
+    pub(crate) fn touch_hit_deferred(&mut self, key: Key) -> Option<usize> {
         let slot = self.keys[&key];
         let was_touched = std::mem::replace(&mut self.slots[slot].as_mut().expect("resident slot").1, true);
-        if was_touched && !self.direct.is_pinned(slot) {
+        (was_touched && !self.direct.is_pinned(slot)).then_some(slot)
+    }
+
+    pub(crate) fn touch_hit(&mut self, key: Key) {
+        if let Some(slot) = self.touch_hit_deferred(key) {
             self.promote_if_hot(slot);
         }
     }

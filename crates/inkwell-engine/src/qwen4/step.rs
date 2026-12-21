@@ -446,13 +446,13 @@ use recurrent::{deltanet_proj, deltanet_conv, deltanet_delta};
 mod attention;
 use attention::{attn_proj, full_attn_rows};
 mod selection;
-use selection::{select_batch, flush_pool, select_cells};
+use selection::{select_batch, select_top_batch, expand_cells};
 mod output;
 pub(crate) use output::head;
 use output::{ffn_route, ffn_shared};
 mod transfer;
 pub use transfer::{q8_quantize, f16_bits, idx_rmsnorm, idx_rmsnorm_into};
-use transfer::{need, d2h_i32, d2h_f32, h2d_f32};
+use transfer::{need, d2h_i32, h2d_f32};
 
 static ATTN_ONLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 

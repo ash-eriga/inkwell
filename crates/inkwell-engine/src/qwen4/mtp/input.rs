@@ -286,6 +286,10 @@ pub(super) fn attn_prep_append(e: &mut Engine, pos: usize, slot: usize) -> Resul
 pub(super) fn attend(e: &mut Engine, inj: &DeviceSlice, input: CellInput) -> Result<()> {
     let chain = input == CellInput::Chain;
     let len = e.sess.mtp_len + 1;
+    if (e.sess.mtp_head == 0 || len == MTP_KV_POS) && len * 4 <= e.plan.ids_identity.len() {
+        let ids = e.plan.ids_identity;
+        return attend_read(e, &ids, len);
+    }
     // the ring in chronological order; page_tokens = 1 maps a page id to a slot
     let mut cells = Vec::with_capacity(len);
     for j in 0..len {

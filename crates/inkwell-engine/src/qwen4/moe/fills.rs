@@ -154,6 +154,7 @@ pub(crate) fn stage_fills(
             };
             let mut direct_hits = 0usize;
             let mut resident_hits = 0usize;
+            let mut promote_slot: Option<usize> = None;
             for chunk in &chunk_slots {
                 let mut direct = Vec::new();
                 let mut remaining = Vec::new();
@@ -180,7 +181,10 @@ pub(crate) fn stage_fills(
                     for wave in resident.chunks(sources.fill_threads) {
                         let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
                             .collect::<Result<Vec<_>>>()?;
-                        for &(expert, _) in wave { guard.touch_hit((layer, expert)); }
+                        for &(expert, _) in wave {
+                            let p = guard.touch_hit_deferred((layer, expert));
+                            if promote_slot.is_none() { promote_slot = p; }
+                        }
                         pool.copy_wave(wave.iter().zip(blocks.iter_mut().map(PinnedBlock::as_mut_slice))
                             .map(|(&(expert, _), dst)| (guard.resident_bytes((layer, expert), dst.len()), dst)));
                         for (&(_, slot), block) in wave.iter().zip(&blocks) {
@@ -191,8 +195,9 @@ pub(crate) fn stage_fills(
                 } else {
                     for (expert, slot) in resident {
                         let mut block = ring.alloc(slot_bytes)?;
-                        let hit = guard.copy_hit((layer, expert), block.as_mut_slice());
+                        let (hit, p) = guard.copy_hit_deferred((layer, expert), block.as_mut_slice());
                         debug_assert!(hit);
+                        if promote_slot.is_none() { promote_slot = p; }
                         enqueue(slot, &block)?;
                         if let Some(sink) = chunks.as_deref_mut() { sink.push(slot)?; }
                     }
@@ -216,6 +221,9 @@ pub(crate) fn stage_fills(
                         if let Some(sink) = chunks.as_deref_mut() { sink.push(slot)?; }
                     }
                 }
+            }
+            if let Some(slot) = promote_slot {
+                guard.promote_if_hot(slot);
             }
             profile::count("ram_lookups", fills.len() as u64);
             profile::count("ram_direct_hits", direct_hits as u64);
