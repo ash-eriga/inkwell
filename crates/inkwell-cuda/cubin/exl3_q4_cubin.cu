@@ -125,22 +125,27 @@ Q4C_DN_INST(4)
 template __global__ void exl3::sgemv::gemv_s_rate<1, 2, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<1, 3, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<1, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<1, 5, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<1, 6, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<2, 2, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<2, 3, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<2, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<2, 5, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<2, 6, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<3, 2, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<3, 3, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<3, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<3, 5, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<3, 6, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<4, 2, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<4, 3, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<4, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<4, 5, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<4, 6, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<5, 2, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<5, 3, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<5, 4, 0>(const uint32_t*, const float*, float*, int, int);
+template __global__ void exl3::sgemv::gemv_s_rate<5, 5, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<5, 6, 0>(const uint32_t*, const float*, float*, int, int);
 
 template __global__ void exl3::q4_moe_gate_up_rate<1, 2>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
@@ -175,7 +180,7 @@ struct Q4cState {
     CUfunction gemv_mb_bu[4] = {};
     CUfunction moe_gu[4] = {};       // NP 1..4
     CUfunction moe_dn[4] = {};
-    CUfunction gemv_rate[5][4] = {};
+    CUfunction gemv_rate[5][5] = {};
     CUfunction moe_gu_rate[4][3] = {};
     CUfunction moe_gu_split[4][2] = {};
     CUfunction moe_dn_fast[4][2] = {};
@@ -254,12 +259,12 @@ extern "C" int inkwell_q4c_init() {
         ok &= (g_q4c.gemv_mb_bp[i] = find(g_q4c.mod, mb_bp_names[i])) != nullptr;
         ok &= (g_q4c.gemv_mb_bu[i] = find(g_q4c.mod, mb_bu_names[i])) != nullptr;
     }
-    static const char* dense_rate_names[5][4] = {
-        {"_ZN4exl35sgemv11gemv_s_rateILi1ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi6ELi0EEEvPKjPKfPfii"},
-        {"_ZN4exl35sgemv11gemv_s_rateILi2ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi6ELi0EEEvPKjPKfPfii"},
-        {"_ZN4exl35sgemv11gemv_s_rateILi3ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi6ELi0EEEvPKjPKfPfii"},
-        {"_ZN4exl35sgemv11gemv_s_rateILi4ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi6ELi0EEEvPKjPKfPfii"},
-        {"_ZN4exl35sgemv11gemv_s_rateILi5ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi6ELi0EEEvPKjPKfPfii"},
+    static const char* dense_rate_names[5][5] = {
+        {"_ZN4exl35sgemv11gemv_s_rateILi1ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi5ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi1ELi6ELi0EEEvPKjPKfPfii"},
+        {"_ZN4exl35sgemv11gemv_s_rateILi2ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi5ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi2ELi6ELi0EEEvPKjPKfPfii"},
+        {"_ZN4exl35sgemv11gemv_s_rateILi3ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi5ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi3ELi6ELi0EEEvPKjPKfPfii"},
+        {"_ZN4exl35sgemv11gemv_s_rateILi4ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi5ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi6ELi0EEEvPKjPKfPfii"},
+        {"_ZN4exl35sgemv11gemv_s_rateILi5ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi5ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi6ELi0EEEvPKjPKfPfii"},
     };
     static const char* gate_rate_names[4][3] = {
         {"_ZN4exl319q4_moe_gate_up_rateILi1ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi1ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi1ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
@@ -268,7 +273,7 @@ extern "C" int inkwell_q4c_init() {
         {"_ZN4exl319q4_moe_gate_up_rateILi4ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi4ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi4ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
     };
     for (int row = 0; row < 5; ++row)
-        for (int rate = 0; rate < 4; ++rate)
+        for (int rate = 0; rate < 5; ++rate)
             ok &= (g_q4c.gemv_rate[row][rate] = find(g_q4c.mod, dense_rate_names[row][rate])) != nullptr;
     for (int row = 0; row < 4; ++row)
         for (int rate = 0; rate < 3; ++rate)
@@ -286,12 +291,12 @@ extern "C" int inkwell_q4c_init() {
     static const char* fast_dn_names[4][2] = {
         {"_Z16down_specializedILi1ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
          "_Z16down_specializedILi1ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
-        {nullptr,
+        {"_Z16down_specializedILi2ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
          "_Z16down_specializedILi2ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
-        {nullptr,
+        {"_Z16down_specializedILi3ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
          "_Z16down_specializedILi3ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
-        {nullptr,
-         nullptr},
+        {"_Z16down_specializedILi4ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
+         "_Z16down_specializedILi4ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
     };
     if (prop.minor == 1) {
         for (int row = 0; row < 4; ++row) {

@@ -89,6 +89,15 @@ mod dev {
             rows: i32,
             stream: cudaStream_t,
         );
+        pub fn inkwell_topk_f32(
+            logits: *const f32,
+            out_id: *mut u32,
+            out_val: *mut f32,
+            vocab: i32,
+            rows: i32,
+            k: i32,
+            stream: cudaStream_t,
+        );
     }
 }
 
@@ -434,6 +443,52 @@ pub fn argmax_rows(
     #[cfg(feature = "host-glue")]
     {
         host_argmax(logits, out_id, vocab, rows, ring, stream)
+    }
+}
+
+/// Number of per-row candidate blocks emitted by [`topk_rows`].
+#[must_use]
+pub fn topk_blocks(vocab: usize) -> usize {
+    vocab.div_ceil(2048).clamp(1, 32)
+}
+
+/// Per-block radix top-k over `rows` rows of `vocab` logits (`1 <= k <= 64`).
+/// Writes `rows * topk_blocks(vocab) * k` `(u32, f32)` entries into `out_id` and `out_val`.
+///
+/// # Errors
+/// [`Error::Cuda`] on launch failure or [`Error::Invalid`] on out-of-range dimensions.
+pub fn topk_rows(
+    logits: &DeviceSlice,
+    out_id: &DeviceSlice,
+    out_val: &DeviceSlice,
+    vocab: usize,
+    rows: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    if rows == 0 || rows > 5 || k == 0 || k > 64 {
+        return Err(Error::Invalid(format!("topk_rows: unsupported shape rows={rows} k={k}")));
+    }
+    #[cfg(not(feature = "host-glue"))]
+    {
+        // SAFETY: live device buffers sized for rows * topk_blocks(vocab) * k.
+        unsafe {
+            dev::inkwell_topk_f32(
+                logits.as_f32(),
+                out_id.as_ptr().cast(),
+                out_val.as_f32(),
+                n32(vocab),
+                n32(rows),
+                n32(k),
+                stream.raw(),
+            );
+        }
+        check("glue_topk_rows", last_error())
+    }
+    #[cfg(feature = "host-glue")]
+    {
+        let _ = (logits, out_id, out_val, vocab, stream);
+        Err(Error::Unsupported("topk_rows requires device glue".into()))
     }
 }
 

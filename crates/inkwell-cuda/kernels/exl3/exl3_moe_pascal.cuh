@@ -160,6 +160,7 @@ template __global__ void down_specialized<NP, KA>(const uint8_t*, long long, \
     int, int, int, int, int, int, long long, long long, long long)
 G(1, 512, 2); G(2, 512, 2); G(3, 512, 2); G(4, 512, 2);
 G(1, 512, 4); G(2, 512, 4); G(3, 512, 4); G(4, 512, 4);
-D(1, 2); D(1, 4); D(2, 4); D(3, 4);
+D(1, 2); D(2, 2); D(3, 2); D(4, 2);
+D(1, 4); D(2, 4); D(3, 4); D(4, 4);
 #undef G
 #undef D

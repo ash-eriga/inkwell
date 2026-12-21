@@ -407,7 +407,8 @@ inline int dense_rate_index(int ka, int halfk) {
         case 2: return 0;
         case 3: return 1;
         case 4: return 2;
-        case 6: return 3;
+        case 5: return 3;
+        case 6: return 4;
         default: return -1;
     }
 }
@@ -431,7 +432,8 @@ inline void launch_strict(const uint32_t* trel, const float* xh, float* t,
         case 0: gemv_s_rate<NC, 2, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 1: gemv_s_rate<NC, 3, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 2: gemv_s_rate<NC, 4, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
-        case 3: gemv_s_rate<NC, 6, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
+        case 3: gemv_s_rate<NC, 5, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
+        case 4: gemv_s_rate<NC, 6, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         default: gemv_s<NC><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn, ka, halfk); break;
     }
 }

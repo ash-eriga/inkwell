@@ -56,6 +56,55 @@ fn after_anchor(
     }
 }
 
+fn can_gpu_topk(sampler: &inkwell_sampler::Sampler, vocab: usize) -> bool {
+    cfg!(not(feature = "host-glue"))
+        && sampler.top_k >= 1
+        && sampler.top_k <= 64
+        && sampler.top_k < vocab
+        && sampler.temperature.is_finite()
+        && sampler.temperature > 0.0
+}
+
+fn read_topk_candidates(
+    e: &mut Engine,
+    plane: &inkwell_cuda::DeviceSlice,
+    vocab: usize,
+    rows: usize,
+    k: usize,
+) -> Result<(Vec<u32>, Vec<f32>, usize)> {
+    let per_row = crate::qwen4::glue::topk_blocks(vocab) * k;
+    let total = rows * per_row;
+    let half = total * 4;
+    let t_head = e.scratch.all("t_head");
+    let out_id = t_head.range(0, half);
+    let out_val = t_head.range(half, half);
+    crate::qwen4::glue::topk_rows(plane, &out_id, &out_val, vocab, rows, k, &e.gpu.streams.compute)?;
+    let block = e.chain_ring.alloc(half * 2)?;
+    sys::memcpy_async(
+        block.ptr().cast(),
+        t_head.as_const_ptr().cast(),
+        half * 2,
+        sys::MEMCPY_D2H,
+        e.gpu.streams.compute.raw(),
+    )?;
+    e.gpu.streams.compute.synchronize()?;
+    let raw = &block.as_slice()[..half * 2];
+    let ids: Vec<u32> = raw[..half]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let vals: Vec<f32> = raw[half..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    e.chain_ring.reset();
+    Ok((ids, vals, per_row))
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut sampling: Option<Sampling<'_>>) -> Result<GroupOut> {
     let pos = e.sess.tokens.len();
@@ -85,11 +134,48 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             for j in 0..kd {
                 draft_node(e, tok, pos + j)?;
                 let (plane, n) = head_logits(e)?;
-                finish_node(e)?;
-                let q = e.with_host_logits(&plane, n * 4, |bytes, scratch| {
-                    sample_row(s, bytes, scratch, recent.as_deref())
-                })?;
-                e.chain_ring.reset();
+                let q = if recent.is_none() && can_gpu_topk(s.sampler, n) {
+                    let per_row = crate::qwen4::glue::topk_blocks(n) * s.sampler.top_k;
+                    let half = per_row * 4;
+                    let t_head = e.scratch.all("t_head");
+                    let out_id = t_head.range(0, half);
+                    let out_val = t_head.range(half, half);
+                    crate::qwen4::glue::topk_rows(
+                        &plane, &out_id, &out_val, n, 1, s.sampler.top_k, &e.gpu.streams.compute,
+                    )?;
+                    finish_node(e)?;
+                    let block = e.chain_ring.alloc(half * 2)?;
+                    sys::memcpy_async(
+                        block.ptr().cast(),
+                        t_head.as_const_ptr().cast(),
+                        half * 2,
+                        sys::MEMCPY_D2H,
+                        e.gpu.streams.compute.raw(),
+                    )?;
+                    e.gpu.streams.compute.synchronize()?;
+                    let raw = &block.as_slice()[..half * 2];
+                    let ids: Vec<u32> = raw[..half]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| u32::from_le_bytes(*c))
+                        .collect();
+                    let vals: Vec<f32> = raw[half..]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|c| f32::from_le_bytes(*c))
+                        .collect();
+                    e.chain_ring.reset();
+                    s.sampler.distribution_from_candidates(&ids, &vals, s.scratch)
+                } else {
+                    finish_node(e)?;
+                    let q = e.with_host_logits(&plane, n * 4, |bytes, scratch| {
+                        sample_row(s, bytes, scratch, recent.as_deref())
+                    })?;
+                    e.chain_ring.reset();
+                    q
+                };
                 tok = q.sample(s.rng);
                 let stop = e.min_draft_prob > 0.0 && q.prob(tok) < e.min_draft_prob;
                 proposals.push(q);
@@ -114,10 +200,33 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         let n = e.scratch.width("logits");
         let plane = e.scratch.all("logits");
         let mut recent = penalty_history(&s);
-        let (accepted, next) = e.with_host_logits(&plane, rows * n * 4, |bytes, scratch| {
-            verify_rows(&mut s, bytes, n * 4, scratch, &mut recent, &proposals, &drafts)
-        })?;
-        e.chain_ring.reset();
+        let (accepted, next) = if recent.is_none() && can_gpu_topk(s.sampler, n) {
+            let (ids, vals, per_row) = read_topk_candidates(e, &plane, n, rows, s.sampler.top_k)?;
+            let mut out = None;
+            for j in 0..rows {
+                let at = j * per_row;
+                let p = s.sampler.distribution_from_candidates(
+                    &ids[at..at + per_row],
+                    &vals[at..at + per_row],
+                    s.scratch,
+                );
+                if j == drafts.len() {
+                    out = Some((j, p.sample(s.rng)));
+                    break;
+                }
+                if let Err(token) = p.verify(&proposals[j], drafts[j], s.rng) {
+                    out = Some((j, token));
+                    break;
+                }
+            }
+            out.expect("verify readback includes a bonus row")
+        } else {
+            let res = e.with_host_logits(&plane, rows * n * 4, |bytes, scratch| {
+                verify_rows(&mut s, bytes, n * 4, scratch, &mut recent, &proposals, &drafts)
+            })?;
+            e.chain_ring.reset();
+            res
+        };
         (accepted, accepted, next)
     } else {
         // verdicts: the trunk's own argmax per row, in one batched readback —

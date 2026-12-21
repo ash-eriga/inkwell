@@ -150,6 +150,33 @@ impl Sampler {
         SampleDist(probs)
     }
 
+    /// Materialize the post-filter distribution from a pre-filtered superset of
+    /// `(id, logit)` candidates (e.g. per-block GPU top-k output). Exact match
+    /// with [`Self::distribution`] whenever `self.top_k > 0`, `temperature > 0`,
+    /// and the candidates contain the global top-`top_k` finite logits.
+    #[must_use]
+    pub fn distribution_from_candidates(
+        &self,
+        ids: &[u32],
+        vals: &[f32],
+        scratch: &mut SamplerScratch,
+    ) -> SampleDist {
+        let t = self.temperature;
+        let inv_t = (1.0 / t).min(f32::MAX);
+        let k = self.top_k.max(1);
+        let max = scratch.top_k_candidates(ids, vals, k);
+        let sum = softmax_weights(&mut scratch.cand, max, inv_t);
+        apply_thresholds(&mut scratch.cand, sum, self.top_p_eff(), self.min_p_eff());
+        if scratch.cand.is_empty() {
+            scratch.cand.push((0, 1.0));
+        }
+        let sum: f64 = scratch.cand.iter().map(|c| f64::from(c.1)).sum();
+        let mut probs: Vec<_> = scratch.cand.iter().filter(|c| c.1 > 0.0)
+            .map(|&(id, w)| (id, f64::from(w) / sum)).collect();
+        probs.sort_unstable_by_key(|c| c.0);
+        SampleDist(probs)
+    }
+
     #[expect(clippy::cast_possible_truncation, reason = "vocab fits u32")]
     fn weights(&self, logits: &[f32], scratch: &mut SamplerScratch) {
         assert!(!logits.is_empty(), "cannot sample an empty logits slice");

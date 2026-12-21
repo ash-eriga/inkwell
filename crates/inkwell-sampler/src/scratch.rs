@@ -95,6 +95,49 @@ impl SamplerScratch {
         self.cand.first().map_or(0.0, |c| c.1)
     }
 
+    /// Keep the best `k` finite `(id, logit)` pairs from a pre-filtered
+    /// candidate list (sentinel `u32::MAX` or non-finite values are skipped).
+    #[expect(clippy::cast_possible_truncation, reason = "vocab < u32::MAX")]
+    pub(super) fn top_k_candidates(&mut self, ids: &[u32], vals: &[f32], k: usize) -> f32 {
+        self.heap.clear();
+        self.cand.clear();
+        let mut idx = 0usize;
+        let n = ids.len().min(vals.len());
+        while idx < n && self.heap.len() < k {
+            let id = ids[idx];
+            let l = vals[idx];
+            idx += 1;
+            if id == u32::MAX || !l.is_finite() {
+                continue;
+            }
+            self.heap.push(pack(l, id));
+        }
+        if self.heap.len() == k {
+            self.build_heap();
+            let mut packed_worst = self.heap[0];
+            while idx < n {
+                let id = ids[idx];
+                let l = vals[idx];
+                idx += 1;
+                if id == u32::MAX || !l.is_finite() {
+                    continue;
+                }
+                let p = pack(l, id);
+                if p < packed_worst {
+                    self.heap[0] = p;
+                    self.sift_down(0);
+                    packed_worst = self.heap[0];
+                }
+            }
+        }
+        self.heap.sort_unstable();
+        self.cand.reserve(self.heap.len());
+        for &p in &self.heap {
+            self.cand.push((p as u32, key_logit((p >> 32) as u32)));
+        }
+        self.cand.first().map_or(0.0, |c| c.1)
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[allow(clippy::many_single_char_names, clippy::wildcard_imports, clippy::cast_sign_loss, clippy::cast_possible_truncation)]
