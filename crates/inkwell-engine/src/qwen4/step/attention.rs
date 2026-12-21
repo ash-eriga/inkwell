@@ -130,7 +130,8 @@ pub(super) fn full_attn_rows(
         if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
             if rows > crate::qwen4::MAX_ROWS
                 && work.attend_identity(ram, &layer.kv, pos0, rows, dense, &kk, &vv,
-                    &q, &gsig, &attn_out, &ids, &counts_dev, ctx.ring, ctx.compute)?
+                    &q, &gsig, &attn_out, &ids, &counts_dev, &ctx.scratch.all("attn_batch"),
+                    crate::qwen4::kv_ram::Attention::Online, ctx.ring, ctx.compute)?
             {
                 return Ok(());
             }
@@ -193,6 +194,85 @@ pub(super) fn full_attn_rows(
             glue::kv_pack_f16(&layer.kv.range(pos0 * cell_b, rows * cell_b), &kk, &vv,
                 k::N_HEAD_KV, k::HEAD_DIM, rows, kv_elems, kv_elems, ctx.ring, ctx.compute)?;
         }
+    }
+    let layer = plan.attn[il as usize].as_mut()
+        .ok_or_else(|| Error::Invalid("plan missing the layer's attention".into()))?;
+    // Dense decode stays entirely on GPU: run qsa_indexer_prep per row with
+    // acc_snaps[r] rollback points, avoiding the d2h_f32 sync on all 10 layers.
+    if layer.cells + rows <= crate::qwen4::state::QSA_DENSE_CELLS {
+        let qn = need(&l.idx_q_norm, "idx_q_norm")?;
+        let kn = need(&l.idx_k_norm, "idx_k_norm")?;
+        if rows == 1 {
+            k::attn_qk_prep(
+                &qfull, &q_norm.w, &kk, &k_norm.w, &q, &kk, &gsig, &freq, pos0,
+                k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::N_ROT, ctx.w.config.rms_eps, ctx.compute,
+            )?;
+            let cell_b = 4 * kv_elems;
+            if layer.kv_ram.is_none() {
+                glue::kv_pack_f16(&layer.kv.range(pos0 * cell_b, cell_b), &kk, &vv,
+                    k::N_HEAD_KV, k::HEAD_DIM, 1, kv_elems, kv_elems, ctx.ring, ctx.compute)?;
+            }
+        }
+        if !layer.acc_on_device {
+            if layer.acc_n != 0 {
+                h2d_f32(&layer.acc_dev, &layer.acc, ctx.ring, ctx.compute)?;
+            } else {
+                sys::memset_async(layer.acc_dev.as_ptr().cast(), 0, k::IDX_DIM * 4, ctx.compute.raw())?;
+            }
+            layer.acc_on_device = true;
+        }
+        let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
+        for r in 0..rows {
+            let carry = layer.acc_n;
+            let pool_bytes = (carry + 1) / 4 * crate::qwen4::state::QSA_ROW;
+            k::qsa_indexer_prep(
+                &idx.range(r * 640 * 4, 640 * 4),
+                &qn.w,
+                &kn.w,
+                &ctx.scratch.all("idx_q").range(r * iq_w, iq_w),
+                &layer.acc_dev,
+                &layer.qsa.range(layer.pools * crate::qwen4::state::QSA_ROW, pool_bytes),
+                1,
+                carry,
+                ctx.compute,
+            )?;
+            if let Some(snap) = layer.acc_snaps.get(r) {
+                k::conv_copy(snap, &layer.acc_dev, k::IDX_DIM, ctx.compute)?;
+            }
+            layer.cells += 1;
+            layer.pools = layer.cells / 4;
+            layer.acc_n = layer.cells % 4;
+            if let Some(marks) = marks.as_deref_mut() {
+                marks.rows[r].push(layer.mark());
+            }
+        }
+        if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
+            let scratch = if rows == 1 { attn_scr } else { ctx.scratch.all("attn_batch") };
+            let counts_dev = ctx.scratch.all("attn_counts");
+            let ids = ctx.scratch.all("sel_ids");
+            if work.attend_identity(ram, &layer.kv, pos0, rows, rows, &kk, &vv,
+                &q, &gsig, &attn_out, &ids, &counts_dev, &scratch,
+                crate::qwen4::kv_ram::Attention::Split, ctx.ring, ctx.compute)?
+            {
+                return Ok(());
+            }
+            let cells: Vec<Vec<i32>> = (0..rows).map(|r| {
+                let end = i32::try_from(pos0 + r + 1).expect("attention cell fits i32");
+                (0..end).collect()
+            }).collect();
+            return work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
+                &scratch, &cells, crate::qwen4::kv_ram::Attention::Split, ctx.ring, ctx.compute);
+        }
+        let attn_w = k::N_HEAD * k::HEAD_DIM * 4;
+        for r in 0..rows {
+            k::attn_fp16(
+                &layer.kv, &bt, 1, &ids_identity, pos0 + r + 1, pos0 + r + 1,
+                &q.range(r * attn_w, attn_w), &gsig.range(r * attn_w, attn_w),
+                &attn_out.range(r * attn_w, attn_w),
+                k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::ATTN_SCALE, &attn_scr, ctx.compute,
+            )?;
+        }
+        return Ok(());
     }
     let idx_h = d2h_f32(&idx, rows * 640, ctx.ring, ctx.compute)?;
     let layer = plan.attn[il as usize].as_mut()
