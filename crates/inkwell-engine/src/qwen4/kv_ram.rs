@@ -215,7 +215,6 @@ impl Work {
             return Ok(false);
         }
         let seats = &mut layer.seats;
-        self.copied.wait(stream)?;
         let dst = slab.range(pos * B, rows * B);
         k::kv_pack_nvfp4(k_raw, v, &dst, rows, stream)?;
         let appended = seats.plan_sorted(rows, (pos..end).map(|c| i32::try_from(c).expect("seat fits i32")));
@@ -251,9 +250,10 @@ impl Work {
         let rows = selected.len();
         let end = pos + rows;
         if end > layer.bytes.len() / B || selected.iter().enumerate().any(|(r, ids)| {
+            debug_assert!(ids.windows(2).all(|p| p[0] < p[1]));
             ids.is_empty() || ids.len() > STRIDE
-                || ids.windows(2).any(|p| p[0] >= p[1])
-                || ids.iter().any(|&id| usize::try_from(id).map_or(true, |cell| cell > pos + r))
+                || ids[0] < 0
+                || usize::try_from(ids[ids.len() - 1]).map_or(true, |cell| cell > pos + r)
         }) {
             return Err(Error::Invalid("invalid NVFP4 KV selection".into()));
         }

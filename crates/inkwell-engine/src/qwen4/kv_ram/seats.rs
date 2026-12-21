@@ -10,7 +10,10 @@ pub(super) struct Seats {
     pub(super) free_list: Vec<u32>,
     #[cfg(not(test))]
     free_list: Vec<u32>,
-    victims: Vec<usize>,
+    lru_prev: Vec<i32>,
+    lru_next: Vec<i32>,
+    lru_head: i32,
+    lru_tail: i32,
     identity_len: usize,
     stamp: u64,
 }
@@ -22,10 +25,42 @@ impl Seats {
             slot_owner: vec![-1; seats],
             slot_stamp: vec![0; seats],
             free_list: (0..u32::try_from(seats).expect("seat count fits u32")).rev().collect(),
-            victims: Vec::new(),
+            lru_prev: vec![-1; seats],
+            lru_next: vec![-1; seats],
+            lru_head: -1,
+            lru_tail: -1,
             identity_len: 0,
             stamp: 0,
         }
+    }
+
+    fn lru_unlink(&mut self, s: usize) {
+        let p = self.lru_prev[s];
+        let n = self.lru_next[s];
+        if p < 0 {
+            self.lru_head = n;
+        } else {
+            self.lru_next[usize::try_from(p).expect("live lru prev")] = n;
+        }
+        if n < 0 {
+            self.lru_tail = p;
+        } else {
+            self.lru_prev[usize::try_from(n).expect("live lru next")] = p;
+        }
+        self.lru_prev[s] = -1;
+        self.lru_next[s] = -1;
+    }
+
+    fn lru_link_tail(&mut self, s: usize) {
+        let si = i32::try_from(s).expect("slot index fits i32");
+        self.lru_prev[s] = self.lru_tail;
+        self.lru_next[s] = -1;
+        if self.lru_tail < 0 {
+            self.lru_head = si;
+        } else {
+            self.lru_next[usize::try_from(self.lru_tail).expect("live lru tail")] = si;
+        }
+        self.lru_tail = si;
     }
 
     pub(super) fn is_identity(&self, pos: usize, rows: usize) -> bool {
@@ -44,10 +79,12 @@ impl Seats {
 
     pub(super) fn invalidate(&mut self, end: usize) {
         let was_identity = self.free_list.len() == self.slot_owner.len() - self.identity_len;
-        for (s, owner) in self.slot_owner.iter_mut().enumerate().rev() {
-            if *owner >= 0 && usize::try_from(*owner).expect("live owner is nonnegative") >= end {
-                self.cell_to_slot[usize::try_from(*owner).expect("live owner is nonnegative")] = -1;
-                *owner = -1;
+        for s in (0..self.slot_owner.len()).rev() {
+            let owner = self.slot_owner[s];
+            if owner >= 0 && usize::try_from(owner).expect("live owner is nonnegative") >= end {
+                self.cell_to_slot[usize::try_from(owner).expect("live owner is nonnegative")] = -1;
+                self.slot_owner[s] = -1;
+                self.lru_unlink(s);
                 self.free_list.push(u32::try_from(s).expect("slot index fits u32"));
             }
         }
@@ -66,66 +103,41 @@ impl Seats {
     pub(super) fn plan_sorted(&mut self, count: usize, needed: impl Iterator<Item = i32>) -> Vec<(usize, i32)> {
         assert!(count <= self.slot_owner.len());
         self.stamp += 1;
+        let stamp = self.stamp;
         let mut misses = Vec::new();
         for c in needed {
             let s = self.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")];
             if s < 0 {
                 misses.push(c);
             } else {
-                self.slot_stamp[usize::try_from(s).expect("live slot is nonnegative")] = self.stamp;
-            }
-        }
-        let mut victims_len = 0usize;
-        if misses.len() > self.free_list.len() {
-            let need = misses.len() - self.free_list.len();
-            self.victims.clear();
-            if need <= 8 {
-                for s in 0..self.slot_owner.len() {
-                    if self.slot_owner[s] < 0 || self.slot_stamp[s] == self.stamp {
-                        continue;
-                    }
-                    let key = (self.slot_stamp[s], s);
-                    if self.victims.len() < need {
-                        let pos = self.victims.partition_point(|&v| (self.slot_stamp[v], v) < key);
-                        self.victims.insert(pos, s);
-                    } else if let Some(&last) = self.victims.last() {
-                        if key < (self.slot_stamp[last], last) {
-                            let pos = self.victims.partition_point(|&v| (self.slot_stamp[v], v) < key);
-                            self.victims.pop();
-                            self.victims.insert(pos, s);
-                        }
-                    }
+                let su = usize::try_from(s).expect("live slot is nonnegative");
+                self.slot_stamp[su] = stamp;
+                if self.lru_tail != s {
+                    self.lru_unlink(su);
+                    self.lru_link_tail(su);
                 }
-            } else {
-                self.victims.extend((0..self.slot_owner.len()).filter(|&s| {
-                    self.slot_owner[s] >= 0 && self.slot_stamp[s] != self.stamp
-                }));
-                if need < self.victims.len() {
-                    self.victims.select_nth_unstable_by_key(need - 1, |&s| (self.slot_stamp[s], s));
-                    self.victims.truncate(need);
-                }
-                self.victims.sort_unstable_by_key(|&s| (self.slot_stamp[s], s));
             }
-            victims_len = self.victims.len();
         }
         let mut identity = self.free_list.len() == self.slot_owner.len() - self.identity_len;
-        let mut v_idx = 0usize;
+        let mut cur = self.lru_head;
         misses.into_iter().map(|c| {
-            let s = self.free_list.pop().map_or_else(
-                || {
-                    debug_assert!(v_idx < victims_len);
-                    let v = self.victims[v_idx];
-                    v_idx += 1;
-                    identity = false;
-                    v
-                },
-                |s| usize::try_from(s).expect("slot index fits usize"),
-            );
-            let old = self.slot_owner[s];
-            if old >= 0 {
-                self.cell_to_slot[usize::try_from(old).expect("live owner is nonnegative")] = -1;
+            let s = if let Some(fs) = self.free_list.pop() {
+                usize::try_from(fs).expect("slot index fits usize")
+            } else {
+                let v = loop {
+                    let vu = usize::try_from(cur).expect("wave fits");
+                    cur = self.lru_next[vu];
+                    if self.slot_stamp[vu] != stamp {
+                        break vu;
+                    }
+                };
                 identity = false;
-            }
+                let old = self.slot_owner[v];
+                debug_assert!(old >= 0);
+                self.cell_to_slot[usize::try_from(old).expect("live owner is nonnegative")] = -1;
+                self.lru_unlink(v);
+                v
+            };
             let c_u = usize::try_from(c).expect("cell index is nonnegative");
             if identity && c_u == self.identity_len && s == self.identity_len {
                 self.identity_len += 1;
@@ -134,8 +146,9 @@ impl Seats {
                 self.identity_len = 0;
             }
             self.slot_owner[s] = c;
-            self.slot_stamp[s] = self.stamp;
+            self.slot_stamp[s] = stamp;
             self.cell_to_slot[c_u] = i32::try_from(s).expect("slot index fits i32");
+            self.lru_link_tail(s);
             (c_u, i32::try_from(s).expect("slot index fits i32"))
         }).collect()
     }

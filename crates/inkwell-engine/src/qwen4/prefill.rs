@@ -208,6 +208,9 @@ fn run_tiled(
         run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
         i = end;
     }
+    if e.dp.is_none() {
+        e.pager.decay_uses();
+    }
     // the head runs on the decode scratch: bring the final row's residual
     // into its row 0
     let last_at = (tokens.len() - 1) % rows;

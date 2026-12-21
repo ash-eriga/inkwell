@@ -369,7 +369,7 @@ impl SmartMemory {
     }
 
     pub(crate) fn admit_scan(&mut self, key: Key, src: &[u8]) -> bool {
-        self.can_preload() && self.admit(key, src)
+        (self.can_preload() || self.direct.has_free()) && self.admit(key, src)
     }
 }
 

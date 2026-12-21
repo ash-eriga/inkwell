@@ -205,19 +205,48 @@ pub(crate) fn stage_fills(
                 for wave in cold.chunks(8) {
                     #[cfg(target_os = "linux")]
                     md.prefetch_tensors(wave.iter().flat_map(|&(expert, _)| sources.get(layer, expert)));
-                    for &(expert, slot) in wave {
-                        let mut block = ring.alloc(slot_bytes)?;
-                        let host = block.as_mut_slice();
-                        if fill_block(md, sources, geom, layer, expert, host)? {
+                    let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
+                        .collect::<Result<Vec<_>>>()?;
+                    let mut ssd_flags = vec![false; wave.len()];
+                    if sources.fill_threads > 1 && wave.len() >= 2 {
+                        for (sub_wave, (sub_blocks, sub_flags)) in wave.chunks(sources.fill_threads)
+                            .zip(blocks.chunks_mut(sources.fill_threads).zip(ssd_flags.chunks_mut(sources.fill_threads)))
+                        {
+                            let mut err = None;
+                            std::thread::scope(|scope| {
+                                let handles: Vec<_> = sub_wave.iter().zip(sub_blocks.iter_mut())
+                                    .map(|(&(expert, _), block)| {
+                                        let host = block.as_mut_slice();
+                                        scope.spawn(move || fill_block(md, sources, geom, layer, expert, host))
+                                    })
+                                    .collect();
+                                for (flag, h) in sub_flags.iter_mut().zip(handles) {
+                                    match h.join().expect("cold fill worker panicked") {
+                                        Ok(did_ssd) => *flag = did_ssd,
+                                        Err(e) if err.is_none() => err = Some(e),
+                                        Err(_) => {}
+                                    }
+                                }
+                            });
+                            if let Some(e) = err { return Err(e); }
+                        }
+                    } else {
+                        for ((&(expert, _), block), flag) in wave.iter().zip(&mut blocks).zip(&mut ssd_flags) {
+                            *flag = fill_block(md, sources, geom, layer, expert, block.as_mut_slice())?;
+                        }
+                    }
+                    for ((&(expert, slot), block), &did_ssd) in wave.iter().zip(&blocks).zip(&ssd_flags) {
+                        if did_ssd {
                             sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
+                        let host = &block.as_slice()[..slot_bytes];
                         let admitted = if (slot as usize) < sources.exclusive_slots { false }
                             else if scan { guard.admit_scan((layer, expert), host) }
                             else { guard.admit((layer, expert), host) };
                         if admitted || (slot as usize) < sources.exclusive_slots {
                             md.advise_dontneed_tensors(sources.get(layer, expert).iter());
                         }
-                        enqueue(slot, &block)?;
+                        enqueue(slot, block)?;
                         if let Some(sink) = chunks.as_deref_mut() { sink.push(slot)?; }
                     }
                 }
