@@ -27,6 +27,10 @@ const ACCEPT_DECAY: f64 = 0.99;
 const FILL_EMA: f64 = 0.25;
 /// Groups observed at each width before committing to a fill-bound change.
 const TRIAL_GROUPS: u32 = 4;
+/// Groups staying in decided minimum width before allowing a re-probe.
+const REPROBE_GROUPS: u32 = 32;
+/// Fill fraction drop from the decision point that triggers a re-probe.
+const REPROBE_FILL_DROP: f64 = 0.05;
 /// Required throughput gain over the maximum width to keep the change.
 const RATE_MARGIN: f64 = 0.015;
 /// Weight for the per-mode throughput EWMA.
@@ -94,6 +98,12 @@ pub(crate) struct Adaptive {
     min_rate: f64,
     /// Minimum-width groups observed in the current trial.
     trial_groups: u32,
+    /// Minimum-width groups observed since committing to `DepthMode::Min`.
+    decided_groups: u32,
+    /// `fill_ema` snapshot when `DepthMode::Min` was decided.
+    decided_fill: f64,
+    /// Remaining `Max` groups before a re-probe can switch back to `Min`.
+    reprobe_wait: u32,
     /// Whether the current fill episode has chosen between the two widths.
     decided: bool,
 }
@@ -111,19 +121,24 @@ impl Adaptive {
             max_rate: -1.0,
             min_rate: -1.0,
             trial_groups: 0,
+            decided_groups: 0,
+            decided_fill: 1.0,
+            reprobe_wait: 0,
             decided: false,
         }
     }
 
     /// Start a new sequence with the statistics carried from prior work.
     pub(crate) fn reset(&mut self) {
-        if self.fill_ema < FILL_EXIT {
+        if self.fill_ema < FILL_EXIT || self.high_acceptance() {
             self.mode = DepthMode::Max;
             self.decided = false;
+            self.decided_groups = 0;
         } else if self.mode == DepthMode::Max && !self.decided && self.fill_bound() {
             self.mode = DepthMode::Min;
             self.min_rate = -1.0;
             self.trial_groups = 0;
+            self.decided_groups = 0;
         }
     }
 
@@ -173,22 +188,45 @@ impl Adaptive {
             };
         }
         if self.mode == DepthMode::Min {
-            if self.fill_ema < FILL_EXIT {
+            if self.fill_ema < FILL_EXIT || self.high_acceptance() {
                 self.mode = DepthMode::Max;
                 self.decided = false;
+                self.decided_groups = 0;
             } else if !self.decided && self.trial_groups >= TRIAL_GROUPS {
                 self.decided = true;
+                self.decided_groups = 0;
+                self.decided_fill = self.fill_ema;
                 if self.min_rate < self.max_rate * (1.0 + RATE_MARGIN) {
                     self.mode = DepthMode::Max;
+                }
+            } else if self.decided {
+                self.decided_groups += 1;
+                if self.decided_groups >= REPROBE_GROUPS
+                    || self.fill_ema + REPROBE_FILL_DROP < self.decided_fill
+                {
+                    self.mode = DepthMode::Max;
+                    self.decided = false;
+                    self.decided_groups = 0;
+                    self.reprobe_wait = TRIAL_GROUPS;
+                    self.max_rate = -1.0;
                 }
             }
         } else if self.fill_ema < FILL_EXIT {
             self.decided = false;
+            self.decided_groups = 0;
+            self.reprobe_wait = 0;
+        } else if self.reprobe_wait > 0 {
+            self.reprobe_wait -= 1;
         } else if !self.decided && self.fill_bound() {
             self.mode = DepthMode::Min;
             self.min_rate = -1.0;
             self.trial_groups = 0;
+            self.decided_groups = 0;
         }
+    }
+
+    fn high_acceptance(&self) -> bool {
+        self.first.attempts >= ACCEPT_SAMPLES && self.first.rate() > ACCEPT_GUARD
     }
 
     fn fill_bound(&self) -> bool {
@@ -281,6 +319,83 @@ mod tests {
         assert!(adaptive.fill_ema < FILL_EXIT);
         assert_eq!(adaptive.mode, DepthMode::Max);
         assert_eq!(adaptive.choose(4), 4);
+    }
+
+    #[test]
+    fn rising_acceptance_exits_minimum_depth() {
+        let mut adaptive = Adaptive::new(4, 320);
+        for _ in 0..10 {
+            adaptive.observe(Observation {
+                drafts: 4, accepted: 0, fills: 800, core_ms: 80.0,
+            });
+        }
+        assert_eq!(adaptive.mode, DepthMode::Min);
+        for _ in 0..TRIAL_GROUPS {
+            adaptive.observe(Observation {
+                drafts: 1, accepted: 1, fills: 300, core_ms: 40.0,
+            });
+        }
+        assert_eq!(adaptive.mode, DepthMode::Min);
+        assert!(adaptive.decided);
+        // Sustained first-draft hits push acceptance above ACCEPT_GUARD.
+        for _ in 0..80 {
+            if adaptive.mode == DepthMode::Max { break; }
+            adaptive.observe(Observation {
+                drafts: 1, accepted: 1, fills: 300, core_ms: 40.0,
+            });
+        }
+        assert_eq!(adaptive.mode, DepthMode::Max);
+        assert!(!adaptive.decided);
+    }
+
+    #[test]
+    fn cold_start_min_reprobes_after_fill_drop_or_window() {
+        let mut adaptive = Adaptive::new(4, 320);
+        for _ in 0..10 {
+            adaptive.observe(Observation {
+                drafts: 4, accepted: 0, fills: 960, core_ms: 120.0,
+            });
+        }
+        assert_eq!(adaptive.mode, DepthMode::Min);
+        for _ in 0..TRIAL_GROUPS {
+            adaptive.observe(Observation {
+                drafts: 1, accepted: 0, fills: 384, core_ms: 60.0,
+            });
+        }
+        assert_eq!(adaptive.mode, DepthMode::Min);
+        assert!(adaptive.decided);
+        // Moderate fill drop (> REPROBE_FILL_DROP while still >= FILL_EXIT) triggers a re-probe.
+        for _ in 0..8 {
+            if adaptive.mode == DepthMode::Max { break; }
+            adaptive.observe(Observation {
+                drafts: 1, accepted: 0, fills: 224, core_ms: 60.0,
+            });
+        }
+        assert_eq!(adaptive.mode, DepthMode::Max);
+        assert!(!adaptive.decided);
+        assert!(adaptive.max_rate < 0.0);
+
+        // Also verify REPROBE_GROUPS unlocks Min even at steady fill_ema.
+        let mut steady = Adaptive::new(4, 320);
+        for _ in 0..10 {
+            steady.observe(Observation {
+                drafts: 4, accepted: 0, fills: 800, core_ms: 120.0,
+            });
+        }
+        for _ in 0..TRIAL_GROUPS {
+            steady.observe(Observation {
+                drafts: 1, accepted: 0, fills: 320, core_ms: 60.0,
+            });
+        }
+        assert_eq!(steady.mode, DepthMode::Min);
+        assert!(steady.decided);
+        for _ in 0..REPROBE_GROUPS {
+            steady.observe(Observation {
+                drafts: 1, accepted: 0, fills: 320, core_ms: 60.0,
+            });
+        }
+        assert_eq!(steady.mode, DepthMode::Max);
+        assert!(!steady.decided);
     }
 
     #[test]
