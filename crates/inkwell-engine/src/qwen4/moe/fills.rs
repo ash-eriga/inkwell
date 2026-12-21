@@ -203,7 +203,6 @@ pub(crate) fn stage_fills(
                     for &(expert, slot) in wave {
                         let mut block = ring.alloc(slot_bytes)?;
                         let host = block.as_mut_slice();
-                        host.fill(0);
                         if fill_block(md, sources, geom, layer, expert, host)? {
                             sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }

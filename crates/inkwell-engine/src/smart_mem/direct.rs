@@ -96,8 +96,9 @@ impl SmartMemory {
 }
 
 fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: usize, reserve: usize) -> usize {
-    let cap = cap_mib.unwrap_or(6400).saturating_mul(MIB);
-    let spare = available.saturating_sub(reserve).saturating_sub(512 * MIB);
+    let cap = cap_mib.unwrap_or(5120).saturating_mul(MIB);
+    let headroom = if cap_mib.is_some() { 512 * MIB } else { 1024 * MIB };
+    let spare = available.saturating_sub(reserve).saturating_sub(headroom);
     total.min(cap.min(spare) / stride)
 }
 
