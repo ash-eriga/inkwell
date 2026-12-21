@@ -14,9 +14,15 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
     let embeddings = scratch.all("gate");
     e.place_embeddings_into(chunk, &embeddings)?;
     let stream = &e.gpu.streams.compute;
-    for row in 0..rows {
-        let src = if row == 0 { saved } else { scratch.row("res", row - 1) };
-        k::conv_copy(&previous.range(row * residual, residual), &src, residual / 4, stream)?;
+    k::conv_copy(&previous.range(0, residual), &saved, residual / 4, stream)?;
+    if rows > 1 {
+        inkwell_cuda::sys::memcpy_async(
+            previous.range(residual, (rows - 1) * residual).as_ptr().cast(),
+            res.as_const_ptr().cast(),
+            (rows - 1) * residual,
+            inkwell_cuda::sys::MEMCPY_D2D,
+            stream.raw(),
+        )?;
     }
     mtp::set_res_in(e, &scratch.row("res", chunk.len() - 1))?;
     let stream = &e.gpu.streams.compute;
@@ -28,9 +34,9 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
         k::conv_copy(&compact.range(row * width, width), &embeddings.range(row * residual, width), width / 4, stream)?;
     }
     k::grouped_norm(&previous, &m.norm_hidden.w, &xn, rows * k::HC_MULT,
-        k::HC_MULT, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::Parallel, stream)?;
+        k::HC_MULT, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::ParallelF32, stream)?;
     k::grouped_norm(&compact, &m.norm_embed.w, &norm_embed, rows,
-        1, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::Parallel, stream)?;
+        1, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::ParallelF32, stream)?;
     let xh = scratch.all("xh");
     let temp = scratch.all("t_wide");
     step::exl3_proj(&m.fc_embedding, &norm_embed, &xh, &temp, &compact, rows, scratch.w_q8(), stream)?;

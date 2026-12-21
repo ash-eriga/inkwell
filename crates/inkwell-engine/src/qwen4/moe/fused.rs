@@ -172,7 +172,7 @@ fn run_fused_wave(
     // the ring rewinds. The host does not wait for the copies: it proceeds
     // to enqueue the launches, and the copy tail overlaps the shared-expert
     // compute ahead of them on the compute stream.
-    if wave.is_none() && (!fills.is_empty() || n_items != 0) {
+    if wave.is_none() && (!fills.is_empty() || !route.inflight_slots.is_empty() || n_items != 0) {
         ev.record(h2d)?;
         compute.wait_event(ev)?;
     }
