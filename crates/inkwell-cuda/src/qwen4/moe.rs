@@ -162,7 +162,7 @@ pub fn moe_gate_up(
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "q4_moe_gate_up";
-    if !(1..=4).contains(&np) || n_items == 0 {
+    if !(1..=5).contains(&np) || n_items == 0 {
         return Err(Error::Invalid(format!("{ctx}: np {np} / items {n_items}")));
     }
     // the fused kernels stage np activation planes in 48 KB of smem
@@ -266,7 +266,7 @@ pub fn moe_down(
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "q4_moe_down";
-    if !(1..=4).contains(&np) || n_items == 0 {
+    if !(1..=5).contains(&np) || n_items == 0 {
         return Err(Error::Invalid(format!("{ctx}: np {np} / items {n_items}")));
     }
     // the fused kernels stage np activation planes in 48 KB of smem

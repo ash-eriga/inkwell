@@ -42,7 +42,7 @@ __global__ void __launch_bounds__(BLOCK, 1024 / BLOCK) gate_split(
     const int item = seg[2 * (NP - 1)] + index;
     const int np = item_np[item];
     if (np == 0) return;
-    const int* pairs = item_pairs + item * 4;
+    const int* pairs = item_pairs + item * 5;
     const bool up = blockIdx.y != 0;
     const uint8_t* slot = bank + static_cast<long long>(item_slot[item]) * slot_bytes;
     const auto* trel = reinterpret_cast<const uint32_t*>(slot + (up ? off_ut : off_gt));
@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(256, 4) down_specialized(
     const int item = seg[2 * (NP - 1)] + index;
     const int np = item_np[item];
     if (np == 0) return;
-    const int* pairs = item_pairs + item * 4;
+    const int* pairs = item_pairs + item * 5;
     const uint8_t* slot = bank + static_cast<long long>(item_slot[item]) * slot_bytes;
     const auto* trel = reinterpret_cast<const uint32_t*>(slot + off_t);
     const auto* suh = reinterpret_cast<const uint16_t*>(slot + off_suh);
@@ -158,9 +158,9 @@ template __global__ void gate_split<NP, BLOCK, KA>(const uint8_t*, long long, \
 template __global__ void down_specialized<NP, KA>(const uint8_t*, long long, \
     const int*, const int*, const int*, const int*, const float*, float*, \
     int, int, int, int, int, int, long long, long long, long long)
-G(1, 512, 2); G(2, 512, 2); G(3, 512, 2); G(4, 512, 2);
-G(1, 512, 4); G(2, 512, 4); G(3, 512, 4); G(4, 512, 4);
-D(1, 2); D(2, 2); D(3, 2); D(4, 2);
-D(1, 4); D(2, 4); D(3, 4); D(4, 4);
+G(1, 512, 2); G(2, 512, 2); G(3, 512, 2); G(4, 512, 2); G(5, 512, 2);
+G(1, 512, 4); G(2, 512, 4); G(3, 512, 4); G(4, 512, 4); G(5, 512, 4);
+D(1, 2); D(2, 2); D(3, 2); D(4, 2); D(5, 2);
+D(1, 4); D(2, 4); D(3, 4); D(4, 4); D(5, 4);
 #undef G
 #undef D

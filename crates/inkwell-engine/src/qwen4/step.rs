@@ -70,7 +70,7 @@ impl GraphCache {
     clippy::fn_params_excessive_bools,
     reason = "`active` is the prefill-vs-decode arm, one call site per segment"
 )]
-fn run_seg(
+pub(in crate::qwen4) fn run_seg(
     cache: &mut GraphCache,
     key: (u32, u8, usize),
     stream: &CudaStream,

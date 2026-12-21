@@ -135,6 +135,7 @@ pub(super) fn prepare_wave(
         for (np, ((experts, pairs), count)) in [
             ("moe_np1_items", "moe_np1_pairs"), ("moe_np2_items", "moe_np2_pairs"),
             ("moe_np3_items", "moe_np3_pairs"), ("moe_np4_items", "moe_np4_pairs"),
+            ("moe_np5_items", "moe_np5_pairs"),
         ].into_iter().zip(counts).enumerate() {
             profile::count(experts, count as u64);
             profile::count(pairs, (count * (np + 1)) as u64);
@@ -289,19 +290,19 @@ fn indexed_items_match_linear_descriptor_order() {
 #[test]
 fn packed_descriptors_keep_group_order_and_pair_padding() {
     let items = [
-        Item { expert: 2, slot: 9, pairs: [2, 5, 13, 19], len: 4 },
-        Item { expert: 7, slot: 12, pairs: [0, -1, -1, -1], len: 1 },
-        Item { expert: 2, slot: 9, pairs: [32, -1, -1, -1], len: 1 },
-        Item { expert: 6, slot: 5, pairs: [1, 8, -1, -1], len: 2 },
+        Item { expert: 2, slot: 9, pairs: [2, 5, 13, 19, 25], len: 5 },
+        Item { expert: 7, slot: 12, pairs: [0, -1, -1, -1, -1], len: 1 },
+        Item { expert: 2, slot: 9, pairs: [32, -1, -1, -1, -1], len: 1 },
+        Item { expert: 6, slot: 5, pairs: [1, 8, -1, -1, -1], len: 2 },
     ];
     let layout = Layout::new(items.len());
     let mut dst = vec![0xff; layout.bytes()];
-    assert_eq!(layout.encode(&items, &mut dst), [2, 1, 0, 1]);
+    assert_eq!(layout.encode(&items, &mut dst), [2, 1, 0, 0, 1]);
     let words: Vec<_> = dst.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
     assert_eq!(words, [
         12, 9, 5, 9,
-        0, -1, -1, -1, 32, -1, -1, -1, 1, 8, -1, -1, 2, 5, 13, 19,
-        1, 1, 2, 4,
-        0, 2, 2, 1, 3, 0, 3, 1,
+        0, -1, -1, -1, -1, 32, -1, -1, -1, -1, 1, 8, -1, -1, -1, 2, 5, 13, 19, 25,
+        1, 1, 2, 5,
+        0, 2, 2, 1, 3, 0, 3, 0, 3, 1,
     ]);
 }

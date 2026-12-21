@@ -201,6 +201,10 @@ impl Engine {
             let ids: Vec<u32> = (0..w.config.n_expert).collect();
             let mut slots = Vec::with_capacity(n_exp);
             mtp_pager.resolve_into(0, &ids, &mut slots);
+            assert!(
+                slots.iter().enumerate().all(|(i, &slot)| i == slot as usize),
+                "MTP bank must map slot == expert for device-side mtp_route"
+            );
             let mut pending = 0usize;
             for (&e, &slot) in ids.iter().zip(&slots) {
                 moe::stage_expert_pub(

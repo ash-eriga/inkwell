@@ -32,8 +32,8 @@ mod dev {
     use inkwell_cuda::sys::cudaStream_t;
 
     unsafe extern "C" {
-        pub fn inkwell_qwen4_hc_down_m5(
-            w: *const c_void, x: *const f32, y: *mut f32, stream: cudaStream_t,
+        pub fn inkwell_qwen4_hc_down_m(
+            w: *const c_void, x: *const f32, y: *mut f32, m: i32, stream: cudaStream_t,
         );
         pub fn inkwell_try_gemm_f16_dp4a(
             w: *const c_void, x: *const f32, y: *mut f32, scratch: *mut c_void,
@@ -172,40 +172,10 @@ pub fn gemv_f16(
     #[cfg(not(feature = "host-glue"))]
     {
         let ctx = "glue_gemv_f16";
-        // SAFETY: live device buffers sized m*k, n*k*2, m*n. The nvcc module
-        // copy is tried first (fail-closed).
         unsafe {
-            if inkwell_cuda::q4cubin::gemv_f16_b(
-                wf.w.as_const_ptr().cast(),
-                x.as_f32(),
-                y.as_f32(),
-                n32(m),
-                n32(n),
-                n32(k),
-                stream,
-            ) {
-                return Ok(());
-            }
-            if m == 1 {
-                dev::inkwell_gemv_f16(
-                    wf.w.as_const_ptr().cast(),
-                    x.as_f32(),
-                    y.as_f32(),
-                    n32(n),
-                    n32(k),
-                    stream.raw(),
-                );
-            } else {
-                dev::inkwell_gemv_f16_b(
-                    wf.w.as_const_ptr().cast(),
-                    x.as_f32(),
-                    y.as_f32(),
-                    n32(m),
-                    n32(n),
-                    n32(k),
-                    stream.raw(),
-                );
-            }
+            if inkwell_cuda::q4cubin::gemv_f16_b(wf.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(), n32(m), n32(n), n32(k), stream) { return Ok(()); }
+            if m == 1 { dev::inkwell_gemv_f16(wf.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(), n32(n), n32(k), stream.raw()); }
+            else { dev::inkwell_gemv_f16_b(wf.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(), n32(m), n32(n), n32(k), stream.raw()); }
         }
         check(ctx, last_error())
     }
@@ -219,25 +189,30 @@ pub fn gemv_f16(
     }
 }
 
-pub(super) fn try_hc_down_m5(
+pub(super) fn try_hc_down_m(
     down: &super::weights::F16W, x: &DeviceSlice, y: &DeviceSlice, rows: usize,
     stream: &CudaStream,
 ) -> Result<bool> {
     #[cfg(feature = "host-glue")]
     let _ = (down, x, y, rows, stream);
     #[cfg(not(feature = "host-glue"))]
-    if rows == 5 && (down.n, down.k) == (256, 8192)
-        && down.w.len() >= 256 * 8192 * 2 && x.len() >= 5 * 8192 * 4
-        && y.len() >= 5 * 256 * 4
+    if (1..=5).contains(&rows) && (down.n, down.k) == (256, 8192)
+        && down.w.len() >= 256 * 8192 * 2 && x.len() >= rows * 8192 * 4
+        && y.len() >= rows * 256 * 4
         && (down.w.as_const_ptr() as usize | x.as_const_ptr() as usize).trailing_zeros() >= 4
     {
         // SAFETY: extents and vector load alignment match the original GEMV path.
         unsafe {
-            dev::inkwell_qwen4_hc_down_m5(
-                down.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(), stream.raw(),
+            if inkwell_cuda::q4cubin::hc_down_m(
+                down.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(), n32(rows), stream,
+            ) {
+                return Ok(true);
+            }
+            dev::inkwell_qwen4_hc_down_m(
+                down.w.as_const_ptr().cast(), x.as_f32(), y.as_f32(), n32(rows), stream.raw(),
             );
         }
-        check("qwen4_hc_down_m5", last_error())?;
+        check("qwen4_hc_down_m", last_error())?;
         return Ok(true);
     }
     Ok(false)

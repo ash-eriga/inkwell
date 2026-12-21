@@ -172,7 +172,7 @@ __device__ __forceinline__ void q4_moe_gate_up_body(
     const int tid = static_cast<int>(threadIdx.x);
     const int np = item_np[item];
     if (np == 0) return;
-    const int* pairs = item_pairs + item * 4;
+    const int* pairs = item_pairs + item * 5;
     const long long off_t = proj ? off_ut : off_gt;
     const long long off_s = proj ? off_us : off_gs;
     const long long off_v = proj ? off_uv : off_gv;
@@ -289,7 +289,7 @@ __global__ void __launch_bounds__(256) q4_moe_down_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int np = item_np[item];
     if (np == 0) return;
-    const int* pairs = item_pairs + item * 4;
+    const int* pairs = item_pairs + item * 5;
     const uint8_t* slot_base =
         bank + static_cast<long long>(item_slot[item]) * slot_bytes;
     const uint32_t* trel = reinterpret_cast<const uint32_t*>(slot_base + off_t);

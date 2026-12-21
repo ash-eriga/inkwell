@@ -2,8 +2,16 @@ use super::{Engine, DeviceSlice, Result, k, sys, PinnedBlock, Error, step, CellI
 
 /// Point the drafter's residual input at a device plane (D2D).
 pub(crate) fn set_res_in(e: &mut Engine, res: &DeviceSlice) -> Result<()> {
-    let dst = e.scratch.row("m_res_in", 0);
-    k::conv_copy(&dst, res, 8192, &e.gpu.streams.compute)
+    set_res_in_body(&e.scratch, res, &e.gpu.streams.compute)
+}
+
+pub(super) fn set_res_in_body(
+    scratch: &crate::qwen4::Scratch,
+    res: &DeviceSlice,
+    s: &inkwell_cuda::stream::CudaStream,
+) -> Result<()> {
+    let dst = scratch.row("m_res_in", 0);
+    k::conv_copy(&dst, res, 8192, s)
 }
 
 /// Upload one token's embedding row (broadcast over the four streams).
@@ -84,13 +92,18 @@ pub(super) fn emb_host_block(e: &mut Engine, token: u32, chain: bool) -> Result<
 
 /// The drafter's entry: `[enorm(e) ; hnorm(res)_s]` through the two entry
 /// matrices, per stream, combined in one pass.
-pub(super) fn entry(e: &mut Engine) -> Result<()> {
-    let m = &e.w.mtp;
-    let res_in = e.scratch.row("m_res_in", 0);
-    let xn = e.scratch.row("m_xn", 0);
-    let cat = e.scratch.row("m_cat", 0);
-    let mvec = e.scratch.row("m_mvec", 0);
-    let res_a0 = e.scratch.row("m_res_a", 0);
+pub(super) fn entry_body(
+    w: &crate::qwen4::Weights,
+    scratch: &crate::qwen4::Scratch,
+    one: &DeviceSlice,
+    s: &inkwell_cuda::stream::CudaStream,
+) -> Result<()> {
+    let m = &w.mtp;
+    let res_in = scratch.row("m_res_in", 0);
+    let xn = scratch.row("m_xn", 0);
+    let cat = scratch.row("m_cat", 0);
+    let mvec = scratch.row("m_mvec", 0);
+    let res_a0 = scratch.row("m_res_a", 0);
     k::grouped_norm(
         &res_in,
         &m.norm_hidden.w,
@@ -98,72 +111,58 @@ pub(super) fn entry(e: &mut Engine) -> Result<()> {
         k::HC_MULT,
         k::HC_MULT,
         k::N_EMBD,
-        e.w.config.rms_eps,
+        w.config.rms_eps,
         k::NormReduce::ParallelF32,
-        &e.gpu.streams.compute,
+        s,
     )?;
     // enorm(e) into cat[0..2048] (one 2048-wide stream)
     k::grouped_norm(
-        &e.scratch.row("m_emb", 0),
+        &scratch.row("m_emb", 0),
         &m.norm_embed.w,
         &cat,
         1,
         1,
         k::N_EMBD,
-        e.w.config.rms_eps,
+        w.config.rms_eps,
         k::NormReduce::ParallelF32,
-        &e.gpu.streams.compute,
+        s,
     )?;
-    let t2 = e.scratch.row("t2", 0);
-    let xh = e.scratch.row("xh", 0);
-    let one = e.plan.one;
-    step::exl3_proj(
-        &m.fc_embedding,
-        &cat,
-        &xh,
-        &t2,
-        &mvec,
-        1,
-        None,
-        &e.gpu.streams.compute,
-    )?;
+    let t2 = scratch.row("t2", 0);
+    let xh = scratch.row("xh", 0);
+    step::exl3_proj(&m.fc_embedding, &cat, &xh, &t2, &mvec, 1, None, s)?;
     step::exl3_proj(
         &m.fc_hidden,
         &xn,
-        &e.scratch.all("xh"),
-        &e.scratch.all("t2"),
+        &scratch.all("xh"),
+        &scratch.all("t2"),
         &res_a0,
         k::HC_MULT,
         None,
-        &e.gpu.streams.compute,
+        s,
     )?;
-    for s in 0..k::HC_MULT {
-        k::moe_combine(
-            &res_a0.range(s * 2048 * 4, 2048 * 4),
-            &one,
-            Some(&mvec),
-            &res_a0.range(s * 2048 * 4, 2048 * 4),
-            k::N_EMBD,
-            1,
-            1,
-            &e.gpu.streams.compute,
-        )?;
-    }
-    Ok(())
+    // Single-launch broadcast add: res_a0[s] += mvec * 1.0 across all 4 streams.
+    k::hc_post_w(&res_a0, &mvec, one, 1, k::N_EMBD, k::HC_MULT, s)
 }
 
 /// One of the node's hyper-connection mixers; returns the raw inject row.
-pub(super) fn hc_mix_one(e: &mut Engine, which: usize, src: &DeviceSlice) -> Result<DeviceSlice> {
-    let l = &e.w.mtp.layer;
+pub(super) fn hc_mix_one_body(
+    w: &crate::qwen4::Weights,
+    scratch: &crate::qwen4::Scratch,
+    ring: &mut inkwell_cuda::arena::PinnedRing,
+    which: usize,
+    src: &DeviceSlice,
+    s: &inkwell_cuda::stream::CudaStream,
+) -> Result<DeviceSlice> {
+    let l = &w.mtp.layer;
     let norm = &l.hc_norm[which];
     let down = &l.hc_down[which];
     let up = &l.hc_up[which];
     let inject = &l.inject[which];
-    let xn = e.scratch.row("m_xn", 0);
-    let li = e.scratch.row("li_rank", 0);
-    let inj = e.scratch.row("li_inj", 0);
-    let gate = e.scratch.row("m_gate", 0);
-    let mixed = e.scratch.row("m_mixed", 0);
+    let xn = scratch.row("m_xn", 0);
+    let li = scratch.row("li_rank", 0);
+    let inj = scratch.row("li_inj", 0);
+    let gate = scratch.row("m_gate", 0);
+    let mixed = scratch.row("m_mixed", 0);
     k::grouped_norm(
         src,
         &norm.w,
@@ -171,36 +170,72 @@ pub(super) fn hc_mix_one(e: &mut Engine, which: usize, src: &DeviceSlice) -> Res
         k::HC_MULT,
         k::HC_MULT,
         k::N_EMBD,
-        e.w.config.rms_eps,
+        w.config.rms_eps,
         k::NormReduce::ParallelF32,
-        &e.gpu.streams.compute,
+        s,
     )?;
-    let dir = &e.w.dir;
-    let ring = &mut e.ring;
-    let s = &e.gpu.streams.compute;
-    crate::qwen4::glue::gemv_f16(dir, down, &xn, &li, 1, k::HC_RANK, 8192, ring, s)?;
+    let dir = &w.dir;
+    let down_fused = crate::qwen4::glue::try_hc_down_m(down, &xn, &li, 1, s)?;
+    if !down_fused {
+        crate::qwen4::glue::gemv_f16(dir, down, &xn, &li, 1, k::HC_RANK, 8192, ring, s)?;
+        k::hc_pre_act(&li, 1, k::HC_RANK, k::HC_RANK, 0.25, s)?;
+    }
     crate::qwen4::glue::gemv_f16(dir, inject, &xn, &inj, 1, k::HC_MULT, 8192, ring, s)?;
-    k::hc_pre_act(&li, 1, k::HC_RANK, k::HC_RANK, 0.25, s)?;
-    crate::qwen4::glue::gemv_f16(dir, up, &li, &gate, 1, k::HC_MULT * k::N_EMBD, k::HC_RANK, ring, s)?;
-    k::hc_pre(&xn, &gate, &mixed, 1, k::N_EMBD, k::HC_MULT, 0.25, s)?;
+    #[cfg(not(feature = "host-glue"))]
+    let up_fused = (up.n, up.k) == (8192, 256)
+        && k::hc_up_pre_fused(&up.w, &li, &xn, &mixed, 1, s)?;
+    #[cfg(feature = "host-glue")]
+    let up_fused = false;
+    if !up_fused {
+        crate::qwen4::glue::gemv_f16(dir, up, &li, &gate, 1, k::HC_MULT * k::N_EMBD, k::HC_RANK, ring, s)?;
+        k::hc_pre(&xn, &gate, &mixed, 1, k::N_EMBD, k::HC_MULT, 0.25, s)?;
+    }
     Ok(inj)
 }
 
-/// The node's attention prefix: q/k/v, prep at `pos`, and the ring append.
-pub(super) fn attn_prefix(e: &mut Engine, pos: usize, slot: usize) -> Result<()> {
+pub(super) fn qkv_proj_body(
+    w: &crate::qwen4::Weights,
+    scratch: &crate::qwen4::Scratch,
+    s: &inkwell_cuda::stream::CudaStream,
+) -> Result<()> {
+    let l = &w.mtp.layer;
+    let q_proj = l.q_proj.as_ref().ok_or_else(|| Error::Invalid("mtp node without q_proj".to_owned()))?;
+    let k_proj = l.k_proj.as_ref().ok_or_else(|| Error::Invalid("mtp node without k_proj".to_owned()))?;
+    let v_proj = l.v_proj.as_ref().ok_or_else(|| Error::Invalid("mtp node without v_proj".to_owned()))?;
+    let mixed = scratch.row("m_mixed", 0);
+    let qfull = scratch.row("qfull", 0);
+    let kk = scratch.row("kk", 0);
+    let vv = scratch.row("vv", 0);
+    let xh = scratch.row("xh", 0);
+    let t_wide = scratch.row("t_wide", 0);
+    let t1 = scratch.row("t1", 0);
+    step::exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, 1, None, s)?;
+    step::exl3_proj(k_proj, &mixed, &xh, &t1, &kk, 1, None, s)?;
+    step::exl3_proj(v_proj, &mixed, &xh, &t1, &vv, 1, None, s)
+}
+
+/// Static drafter prefix graph D0: entry + hc_mix(0) + q/k/v projections.
+pub(super) fn run_d0(e: &mut Engine) -> Result<DeviceSlice> {
+    let graphs_on = cfg!(not(feature = "host-glue")) && e.plan.graphs.on();
+    let res_a = e.scratch.all("m_res_a");
+    let inj = e.scratch.row("li_inj", 0);
+    step::run_seg(
+        &mut e.plan.graphs,
+        (u32::MAX, 0, 0),
+        &e.gpu.streams.compute,
+        graphs_on,
+        || {
+            entry_body(&e.w, &e.scratch, &e.plan.one, &e.gpu.streams.compute)?;
+            let _ = hc_mix_one_body(&e.w, &e.scratch, &mut e.ring, 0, &res_a, &e.gpu.streams.compute)?;
+            qkv_proj_body(&e.w, &e.scratch, &e.gpu.streams.compute)
+        },
+    )?;
+    Ok(inj)
+}
+
+/// The node's attention position-dependent prep + KV ring append.
+pub(super) fn attn_prep_append(e: &mut Engine, pos: usize, slot: usize) -> Result<()> {
     let l = &e.w.mtp.layer;
-    let q_proj = l
-        .q_proj
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("mtp node without q_proj".to_owned()))?;
-    let k_proj = l
-        .k_proj
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("mtp node without k_proj".to_owned()))?;
-    let v_proj = l
-        .v_proj
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("mtp node without v_proj".to_owned()))?;
     let q_norm = l
         .q_norm
         .as_ref()
@@ -209,19 +244,12 @@ pub(super) fn attn_prefix(e: &mut Engine, pos: usize, slot: usize) -> Result<()>
         .k_norm
         .as_ref()
         .ok_or_else(|| Error::Invalid("mtp node without k_norm".to_owned()))?;
-    let mixed = e.scratch.row("m_mixed", 0);
     let qfull = e.scratch.row("qfull", 0);
     let kk = e.scratch.row("kk", 0);
     let vv = e.scratch.row("vv", 0);
-    let xh = e.scratch.row("xh", 0);
-    let t_wide = e.scratch.row("t_wide", 0);
-    let t1 = e.scratch.row("t1", 0);
     let q = e.scratch.row("q", 0);
     let gsig = e.scratch.row("gsig", 0);
     let s = &e.gpu.streams.compute;
-    step::exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, 1, None, s)?;
-    step::exl3_proj(k_proj, &mixed, &xh, &t1, &kk, 1, None, s)?;
-    step::exl3_proj(v_proj, &mixed, &xh, &t1, &vv, 1, None, s)?;
     k::attn_qk_prep(
         &qfull,
         &q_norm.w,
@@ -278,7 +306,7 @@ pub(super) fn attend(e: &mut Engine, inj: &DeviceSlice, input: CellInput) -> Res
             sys::MEMCPY_H2D,
             e.gpu.streams.compute.raw(),
         )?;
-        return attend_body(e, inj, &e.scratch.row("sel_ids", 0), len);
+        return attend_read(e, &e.scratch.row("sel_ids", 0), len);
     } else {
         e.ring.alloc(cells.len() * 4)?
     };
@@ -298,26 +326,15 @@ pub(super) fn attend(e: &mut Engine, inj: &DeviceSlice, input: CellInput) -> Res
     )?;
     e.gpu.streams.compute.synchronize()?;
     e.ring.reset();
-    attend_body(e, inj, &ids, len)
+    let _ = inj;
+    attend_read(e, &ids, len)
 }
 
-/// The attention read and output projection, after `attend` placed the
-/// selected cell ids.
-pub(super) fn attend_body(e: &mut Engine, inj: &DeviceSlice, ids: &DeviceSlice, len: usize) -> Result<()> {
-    let o_proj = e
-        .w
-        .mtp
-        .layer
-        .o_proj
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("mtp node without o_proj".to_owned()))?;
+/// The attention read only; `o_proj + hc_post` live inside the D1 graph.
+pub(super) fn attend_read(e: &mut Engine, ids: &DeviceSlice, len: usize) -> Result<()> {
     let q = e.scratch.row("q", 0);
     let gsig = e.scratch.row("gsig", 0);
     let attn_out = e.scratch.row("attn_out", 0);
-    let y = e.scratch.row("y", 0);
-    let xh = e.scratch.row("xh", 0);
-    let t2 = e.scratch.row("t2", 0);
-    let res_a = e.scratch.all("m_res_a");
     let s = &e.gpu.streams.compute;
     k::attn_fp16(
         &e.plan.mtp_kv,
@@ -335,16 +352,27 @@ pub(super) fn attend_body(e: &mut Engine, inj: &DeviceSlice, ids: &DeviceSlice, 
         k::ATTN_SCALE,
         &e.plan.attn_scr,
         s,
-    )?;
-    step::exl3_proj(o_proj, &attn_out, &xh, &t2, &y, 1, None, s)?;
-    k::hc_post(
-        &res_a,
-        &y,
-        inj,
-        1,
-        k::N_EMBD,
-        k::HC_MULT,
-        0.25,
-        s,
     )
+}
+
+/// Attention output projection + residual post (first op of drafter graph D1).
+pub(super) fn attend_post_body(
+    w: &crate::qwen4::Weights,
+    scratch: &crate::qwen4::Scratch,
+    inj: &DeviceSlice,
+    s: &inkwell_cuda::stream::CudaStream,
+) -> Result<()> {
+    let o_proj = w
+        .mtp
+        .layer
+        .o_proj
+        .as_ref()
+        .ok_or_else(|| Error::Invalid("mtp node without o_proj".to_owned()))?;
+    let attn_out = scratch.row("attn_out", 0);
+    let y = scratch.row("y", 0);
+    let xh = scratch.row("xh", 0);
+    let t2 = scratch.row("t2", 0);
+    let res_a = scratch.all("m_res_a");
+    step::exl3_proj(o_proj, &attn_out, &xh, &t2, &y, 1, None, s)?;
+    k::hc_post(&res_a, &y, inj, 1, k::N_EMBD, k::HC_MULT, 0.25, s)
 }

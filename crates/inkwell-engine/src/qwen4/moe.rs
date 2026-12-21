@@ -26,7 +26,7 @@ pub use host::{ExpertSources};
 pub(super) use host::{mem_available};
 mod dispatch;
 pub use dispatch::{Route, route_ids, experts_forward};
-pub(super) const NP_MAX: usize = 4;
+pub(super) const NP_MAX: usize = 5;
 /// Completion events a layer's fill stream can split into for overlap.
 pub const MAX_FILL_CHUNKS: usize = 4;
 mod fused;

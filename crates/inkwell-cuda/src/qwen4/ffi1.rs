@@ -100,4 +100,14 @@ unsafe extern "C" {
         d: i32,
         stream: cudaStream_t,
     );
+    pub(super) fn inkwell_q4_mtp_route(
+        ids: *const i32,
+        islot: *mut i32,
+        ipairs: *mut i32,
+        inp: *mut i32,
+        seg: *mut i32,
+        n_use: i32,
+        pair_stride: i32,
+        stream: cudaStream_t,
+    );
 }
