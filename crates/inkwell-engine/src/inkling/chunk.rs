@@ -81,62 +81,142 @@ pub(super) struct ChunkScratch {
     pub(super) bytes: usize,
 }
 
-fn f32_vec(n: usize) -> Result<DeviceSlice> {
-    alloc_f32(n)
+fn free_slice(slice: DeviceSlice) {
+    // SAFETY: callers pass a whole allocation returned by alloc_f32/alloc_bytes.
+    unsafe { sys::free(slice.as_ptr().cast()) };
+}
+
+pub(super) trait ChunkDevice {
+    fn alloc_f32(&mut self, n: usize) -> Result<DeviceSlice>;
+    fn alloc_bytes(&mut self, n: usize) -> Result<DeviceSlice>;
+    fn free(&mut self, slice: DeviceSlice);
+}
+
+struct CudaDevice;
+
+impl ChunkDevice for CudaDevice {
+    fn alloc_f32(&mut self, n: usize) -> Result<DeviceSlice> {
+        alloc_f32(n)
+    }
+
+    fn alloc_bytes(&mut self, n: usize) -> Result<DeviceSlice> {
+        alloc_bytes(n)
+    }
+
+    fn free(&mut self, slice: DeviceSlice) {
+        free_slice(slice);
+    }
+}
+
+struct AllocTx<'a, D: ChunkDevice> {
+    dev: &'a mut D,
+    held: Vec<DeviceSlice>,
+    armed: bool,
+}
+
+impl<'a, D: ChunkDevice> AllocTx<'a, D> {
+    fn new(dev: &'a mut D) -> Self {
+        Self { dev, held: Vec::new(), armed: true }
+    }
+
+    fn f32(&mut self, n: usize) -> Result<DeviceSlice> {
+        let slice = self.dev.alloc_f32(n)?;
+        self.held.push(slice);
+        Ok(slice)
+    }
+
+    fn bytes(&mut self, n: usize) -> Result<DeviceSlice> {
+        let slice = self.dev.alloc_bytes(n)?;
+        self.held.push(slice);
+        Ok(slice)
+    }
+
+    fn commit(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl<D: ChunkDevice> Drop for AllocTx<'_, D> {
+    fn drop(&mut self) {
+        if self.armed {
+            for slice in self.held.drain(..) {
+                self.dev.free(slice);
+            }
+        }
+    }
 }
 
 impl ChunkScratch {
-    pub(super) fn alloc(c: usize, hidden_loopcd: bool) -> Result<Self> {
+    /// Chunk scratch for the configured size, or `None` when the device
+    /// cannot fit it so the engine can fall back to serial prefill.
+    pub(super) fn try_alloc(c: usize, hidden_loopcd: bool) -> Option<Self> {
+        Self::try_alloc_with(c, hidden_loopcd, &mut CudaDevice)
+    }
+
+    pub(super) fn try_alloc_with<D: ChunkDevice>(
+        c: usize,
+        hidden_loopcd: bool,
+        dev: &mut D,
+    ) -> Option<Self> {
+        Self::alloc_with(c, hidden_loopcd, dev).ok()
+    }
+
+    pub(super) fn alloc_with<D: ChunkDevice>(
+        c: usize,
+        hidden_loopcd: bool,
+        dev: &mut D,
+    ) -> Result<Self> {
         let emb = c * EMB;
         let max_rows = c * 8;
         let nc = moe_nc(c);
         let max_pad_rows = max_rows + (nc - 1) * max_rows.min(128);
         let max_groups = max_pad_rows;
         let meta_bytes = max_pad_rows * 4 + 6 * max_pad_rows * 8 + 3 * max_groups * 32 + 64;
-        let sl = Self {
+        let mut tx = AllocTx::new(dev);
+        let mut sl = Self {
             c,
             max_rows,
             max_pad_rows,
-            cur: f32_vec(emb)?,
-            prelude: f32_vec(emb)?,
-            in0: f32_vec(emb)?,
-            in1: f32_vec(emb)?,
-            in2: f32_vec(emb)?,
-            fcur: f32_vec(emb)?,
-            fcur_n: f32_vec(emb)?,
-            msgs: f32_vec(c * 4 * EMB)?,
-            bank: f32_vec(BANK_SLOTS * emb)?,
-            bank_outs: f32_vec(2 * emb)?,
-            q_proj: f32_vec(c * 3072)?,
-            k_proj: f32_vec(c * 1024)?,
-            v_proj: f32_vec(c * 1024)?,
-            r_proj: f32_vec(c * 384)?,
-            gate_lin: f32_vec(c * 3072)?,
-            attn_out: f32_vec(c * 3072)?,
-            wo_out: f32_vec(c * 2304)?,
-            xh_dense: f32_vec(c * 3072)?,
-            t_dense: f32_vec(c * 3072)?,
-            dynkv: f32_vec(c * 64)?,
-            bias: f32_vec(c * 24 * 1025)?,
-            tau: f32_vec(c)?,
-            logits: f32_vec(c * 128)?,
-            route_out: f32_vec(c * 16)?,
-            x_batch: f32_vec(max_pad_rows * EMB)?,
-            meta: alloc_bytes(meta_bytes)?,
-            dn_all: f32_vec(max_rows * EMB)?,
-            xh_rows: f32_vec(max_pad_rows * EMB)?,
-            t_rows: f32_vec(max_pad_rows * EMB)?,
-            hid_rows: f32_vec(max_pad_rows * 1152)?,
+            cur: tx.f32(emb)?,
+            prelude: tx.f32(emb)?,
+            in0: tx.f32(emb)?,
+            in1: tx.f32(emb)?,
+            in2: tx.f32(emb)?,
+            fcur: tx.f32(emb)?,
+            fcur_n: tx.f32(emb)?,
+            msgs: tx.f32(c * 4 * EMB)?,
+            bank: tx.f32(BANK_SLOTS * emb)?,
+            bank_outs: tx.f32(2 * emb)?,
+            q_proj: tx.f32(c * 3072)?,
+            k_proj: tx.f32(c * 1024)?,
+            v_proj: tx.f32(c * 1024)?,
+            r_proj: tx.f32(c * 384)?,
+            gate_lin: tx.f32(c * 3072)?,
+            attn_out: tx.f32(c * 3072)?,
+            wo_out: tx.f32(c * 2304)?,
+            xh_dense: tx.f32(c * 3072)?,
+            t_dense: tx.f32(c * 3072)?,
+            dynkv: tx.f32(c * 64)?,
+            bias: tx.f32(c * 24 * 1025)?,
+            tau: tx.f32(c)?,
+            logits: tx.f32(c * 128)?,
+            route_out: tx.f32(c * 16)?,
+            x_batch: tx.f32(max_pad_rows * EMB)?,
+            meta: tx.bytes(meta_bytes)?,
+            dn_all: tx.f32(max_rows * EMB)?,
+            xh_rows: tx.f32(max_pad_rows * EMB)?,
+            t_rows: tx.f32(max_pad_rows * EMB)?,
+            hid_rows: tx.f32(max_pad_rows * 1152)?,
             stage: None,
             stage_slots: 0,
             stage_buf_bytes: 0,
-            gate_all: f32_vec(4 * c * 64)?,
-            moe_out: f32_vec(c * EMB)?,
-            loopcd_snap: hidden_loopcd.then(|| f32_vec(emb)).transpose()?,
+            gate_all: tx.f32(4 * c * 64)?,
+            moe_out: tx.f32(c * EMB)?,
+            loopcd_snap: if hidden_loopcd { Some(tx.f32(emb)?) } else { None },
             bytes: 0,
         };
-        let mut sl = sl;
         sl.bytes = sl.total_bytes();
+        tx.commit();
         Ok(sl)
     }
 
@@ -169,6 +249,27 @@ impl ChunkScratch {
 
     pub(super) fn has_stage(&self) -> bool {
         self.stage.is_some()
+    }
+}
+
+impl Drop for ChunkScratch {
+    fn drop(&mut self) {
+        for slice in [
+            self.cur, self.prelude, self.in0, self.in1, self.in2, self.fcur, self.fcur_n,
+            self.msgs, self.bank, self.bank_outs, self.q_proj, self.k_proj, self.v_proj,
+            self.r_proj, self.gate_lin, self.attn_out, self.wo_out, self.xh_dense,
+            self.t_dense, self.dynkv, self.bias, self.tau, self.logits, self.route_out,
+            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows, self.hid_rows,
+            self.gate_all, self.moe_out,
+        ] {
+            free_slice(slice);
+        }
+        if let Some(slice) = self.loopcd_snap {
+            free_slice(slice);
+        }
+        if let Some(slice) = self.stage {
+            free_slice(slice);
+        }
     }
 }
 

@@ -344,7 +344,7 @@ impl InklingEngine {
             Err(_) => 0,
         };
         let mut chunk = if prefill_chunk > 0 {
-            Some(ChunkScratch::alloc(prefill_chunk, hidden_loopcd)?)
+            ChunkScratch::try_alloc(prefill_chunk, hidden_loopcd)
         } else {
             None
         };
