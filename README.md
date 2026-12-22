@@ -4,7 +4,9 @@
 
 ## Verified Benchmarks
 
-Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, SATA SSD, Qwen 4 35B-A3B EXL3 `v2-12GB`, `nvfp4_ram`, MTP-4, and exact FP64 norms. All runs met the reserves used for these measurements (3,072 MiB RAM and 1,120 MiB VRAM) with 0 MiB process swap. Cold Q1 is the first measured request after evaluator warmup.
+### v0.2.0 Baseline Reference (`4438580`)
+
+These numbers are the v0.2.0 baseline reference. Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, SATA SSD, Qwen 4 35B-A3B EXL3 `v2-12GB`, `nvfp4_ram`, MTP-4, and exact FP64 norms. All runs met the reserves used for these measurements (3,072 MiB RAM and 1,120 MiB VRAM) with 0 MiB process swap. Cold Q1 is the first measured request after evaluator warmup.
 
 | Benchmark | Workload and checks | Result |
 | --- | --- | --- |
@@ -12,13 +14,26 @@ Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB 
 | `prefill-turn-v1` | 1,484 non-cyclic real tokens; 0 cached prefix tokens; 6/6 ID extractions | **252.29 tok/s warm** (Q2–Q4 median, 0 B SSD reads); **122.69 tok/s cold Q1** |
 | `pi-html-v1` | Pi 1.10.0 three-turn HTML bug fix; 79/79 Chromium desktop/mobile checks | **20.47 s end to end**; **1.02 s final visible TTFT** |
 
+### What's New in v0.2.5 (Diagnostic A/B vs v0.2.0)
+
+Local paired `eval/evaluator.py diagnostic` and `inkwell bench` runs on GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, active desktop session. These are diagnostic comparisons, not official reward runs (see [the benchmark policy](docs/BENCHMARK_POLICY.md)). Baseline is v0.2.0 `4abacdee2f6e`, candidate is master `8f375b5a435e`, measured on the same machine and session.
+
+- **Qwen4-35B-A3B EXL3 at 4K (`ctx=4096`):** warm `inkwell bench` improved **+28.1% decode** (`40.6` vs `31.7 tok/s`) and **+19.2% prefill** (`232.9` vs `195.4 tok/s`) on `v2-12GB`. A dedicated RAM-resident 4K bench (`--profile dedicated --require-ram`, 512-token prompt, 2 passes) measured **44.6 tok/s median decode** / **293.2 tok/s prefill** with **0 SSD reads**. On `v3-12GB`, warm decode improved **+30.0%** (`43.8` vs `33.7 tok/s`) and prefill **+18.9%** (`261.2` vs `219.6 tok/s`).
+- **Inkling-2-Mini at 4K:** chunked prefill measured **4.89×** faster (`84.1` vs `17.2 tok/s`) and decode **+6.3%** (`15.2` vs `14.3 tok/s`), cutting total benchmark time from `190.5 s` to `97.1 s`.
+- **`pi-html-v1` (diagnostic):** end-to-end time fell **-16.9%** (`33.0 s` vs `39.8 s`) with an identical passing HTML artifact.
+- **Multi-GPU forward compatibility:** release binaries now bundle native `sm_61` SASS plus embedded PTX (verified with `CUDA_FORCE_PTX_JIT=1`), and both the Clang and nvcc paths honor single or comma-separated `INKWELL_CUDA_ARCH` values. This fixes the `sm_61`-only release binary failure reported in [#29](https://github.com/ash-eriga/inkwell/issues/29).
+
+### Community Field Reports
+
+- [RTX 2060 6 GB (`sm_75`) Qwen4-35B-A3B EXL3 `v3-12GB` field report](docs/field-report-2026-12-21-rtx2060-qwen4.md) by `@CtrlStackOnX`: a diagnostic v0.2.0 source-build run on an RTX 2060 6 GB (`sm_75`) and Pentium G3258 (no AVX2), covering 512→64K context (`428.0 tok/s` prefill / `20.1 tok/s` decode at 64K, `ssd_reads=0`), 128K needle-at-depth retrieval (15/60/75%), and tool calling (10/12). The `sm_61`-only release binary failure surfaced in that report ([#29](https://github.com/ash-eriga/inkwell/issues/29)) is resolved in v0.2.5 via embedded PTX.
+
 ## Quick Install (Linux x86_64 · CUDA 12)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ash-eriga/inkwell/master/install.sh | sh
 ```
 
-Release packages bundle the CUDA 12 runtime and require a compatible NVIDIA driver. Updates and rollbacks are built in:
+Release packages bundle the CUDA 12 runtime plus native `sm_61` SASS and embedded PTX for newer NVIDIA GPUs (`sm_75+`), and require a compatible NVIDIA driver. Updates and rollbacks are built in:
 
 ```bash
 inkwell update              # download latest release, verify SHA-256, swap atomically
