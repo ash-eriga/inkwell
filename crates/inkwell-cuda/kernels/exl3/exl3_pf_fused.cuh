@@ -19,7 +19,7 @@ __device__ __forceinline__ unsigned q8_fast(unsigned st) {
     // Same map as exl3::q8_weight(exl3::bytesum_u32((st & 0xffff) * MUL, 0)),
     // with the -510 bias folded into the dp4a addend and the round-to-even
     // division folded to shifts. Verified against all 65536 16-bit states.
-    const unsigned u = exl3::bytesum_u32((st & 65535u) * 0x83DCD12Du, 0xFFFFFE02u);
+    const unsigned u = exl3::bytesum_u32(exl3::mul16_low(st), 0xFFFFFE02u);
     const int v = static_cast<int>(u);
     const int q = (v + 1 + ((v >> 2) & 1)) >> 2;
     return static_cast<unsigned>(max(-127, min(127, q))) & 255u;

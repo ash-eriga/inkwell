@@ -72,6 +72,7 @@ unsafe extern "C" {
     fn cudaEventElapsedTime(ms: *mut f32, start: cudaEvent_t, end: cudaEvent_t) -> c_int;
     fn cudaEventDestroy(event: cudaEvent_t) -> c_int;
     fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, stream: cudaStream_t) -> c_int;
+    fn cudaMemcpy2DAsync(dst: *mut c_void, dpitch: usize, src: *const c_void, spitch: usize, width: usize, height: usize, kind: c_int, stream: cudaStream_t) -> c_int;
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
     fn cudaMemsetAsync(ptr: *mut c_void, value: c_int, n: usize, stream: cudaStream_t) -> c_int;
     fn cudaGetErrorString(err: c_int) -> *const c_char;
@@ -310,6 +311,29 @@ pub fn memcpy_async(
         "cudaMemcpyAsync",
     )
 }
+/// Stream-ordered 2D async copy (strided rows).
+///
+/// # Errors
+/// Returns [`Error::Cuda`] on driver failure.
+///
+/// # Safety
+/// `dst`/`src` must point to live memory matching `kind`, with `height`
+/// rows of `width` bytes at the supplied pitches that fit their allocations.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn memcpy_2d_async(
+    dst: *mut c_void,
+    dpitch: usize,
+    src: *const c_void,
+    spitch: usize,
+    width: usize,
+    height: usize,
+    kind: c_int,
+    stream: cudaStream_t,
+) -> Result<()> {
+    // SAFETY: the caller upholds the pointer, pitch, and extent contract.
+    let code = unsafe { cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream) };
+    check(code, "cudaMemcpy2DAsync")
+}
 /// Stream-ordered memset.
 ///
 /// # Errors
@@ -393,6 +417,9 @@ pub fn event_sync(e: cudaEvent_t) -> Result<()> {
     check(unsafe { cudaEventSynchronize(e) }, "cudaEventSynchronize")
 }
 /// Milliseconds between two timing events.
+///
+/// Both events must have completed (synchronize the stream's last marker
+/// first): `cudaEventElapsedTime` fails on an event still in flight.
 ///
 /// # Errors
 /// [`Error::Cuda`] on failure.

@@ -208,6 +208,9 @@ fn run_tiled(
         run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
         i = end;
     }
+    if e.dp.is_none() {
+        e.pager.decay_uses();
+    }
     // the head runs on the decode scratch: bring the final row's residual
     // into its row 0
     let last_at = (tokens.len() - 1) % rows;
@@ -259,6 +262,8 @@ fn run_tiled_block(
                 compute: &e.gpu.streams.compute,
                 h2d: &e.gpu.streams.h2d,
                 h2d_ev: &e.h2d_ev,
+                h2d_evs: &e.h2d_evs,
+                fills: None,
             };
             if device_pager {
                 let result = super::step::run_layers(
@@ -403,6 +408,8 @@ fn finish_head(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
             compute: &e.gpu.streams.compute,
             h2d: &e.gpu.streams.h2d,
             h2d_ev: &e.h2d_ev,
+            h2d_evs: &e.h2d_evs,
+            fills: None,
         };
         super::step::head(&mut ctx, 1, super::step::HeadMode::Argmax)?;
     }

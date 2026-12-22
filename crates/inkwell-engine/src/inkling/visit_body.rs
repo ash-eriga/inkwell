@@ -3,7 +3,7 @@ use inkwell_core::Result;
 use inkwell_cuda::{inkling as ink, kernels, sys, CudaEvent};
 use super::InklingEngine;
 use super::ffi::inkwell_conv_post;
-use super::profile::{T_MIX, T_CTRL, T_ATTN, T_FFN, T_ROUTE, T_MOE, PROF_GPU, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, ms_us, acc};
+use super::profile::{T_MIX, T_CTRL, T_ATTN, T_FFN, T_ROUTE, T_MOE, PROF_GPU, G_CTRL, G_ATTN, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, ms_us, acc};
 use super::weights::erng;
 use super::scratch::swa_window_start;
 use super::helpers::{FUSED_MOE, shared_swa_input};
@@ -52,6 +52,11 @@ impl InklingEngine {
         };
         let shared_swa = shared_swa_input((is_swa && !msgs).then_some(weights));
         let mbase = if self.token_mode { kv_slot * 42 } else { 0 };
+        // event timing inside a full-visit capture would record into the
+        // graph (unmeasurable, and reusing the events afterwards fails)
+        let gpu =
+            PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
+                && !self.capturing_visit;
         let tp = Instant::now();
         if let Some(slot) = push_slot {
             self.d2d(
@@ -109,9 +114,15 @@ impl InklingEngine {
         // 2. loop controllers q/k/v (segment graph + device apply)
         let tp = Instant::now();
         if msgs {
+            if gpu {
+                self.ev_c0.record(&self.stream)?;
+            }
             self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4, |s| {
                 s.seg_ctrl_build(layer_ix, true)
             })?;
+            if gpu {
+                self.ev_c1.record(&self.stream)?;
+            }
         }
 
         acc(&T_CTRL, tp);
@@ -142,13 +153,8 @@ impl InklingEngine {
         // 4. attention segment graph: five projections, dynamic taps, fused
         // prep (live n_kv through the device scalar), split attention, wo
         // projection, post-conv into the device residual
-        // event timing inside a full-visit capture would record into the
-        // graph (unmeasurable, and reusing the events afterwards fails)
-        let gpu =
-            PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
-                && !self.capturing_visit;
         if gpu {
-            self.ev_t0.record(&self.stream)?;
+            self.ev_a0.record(&self.stream)?;
         }
         if is_swa {
             // the graph-stable SWA form: capacity grid, live n_kv and the
@@ -170,6 +176,9 @@ impl InklingEngine {
                 s.seg_attn_build(kv_slot, layer_ix, false, false, cap, bstride, n_kv, true, 0)
             })?;
         }
+        if gpu {
+            self.ev_a1.record(&self.stream)?;
+        }
         acc(&T_ATTN, tp);
 
         // 5. FFN: mix, ctrl, norm, router, experts, post-conv
@@ -188,22 +197,23 @@ impl InklingEngine {
         )?;
 
         if msgs {
+            if gpu {
+                self.ev_c2.record(&self.stream)?;
+            }
             self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 2, |s| {
                 s.seg_ctrl_build(layer_ix, false)
             })?;
+            if gpu {
+                self.ev_c3.record(&self.stream)?;
+            }
         }
         acc(&T_FFN, tp);
         let tp = Instant::now();
         // fused router segment: FFN norm, gate GEMV + sigmoid/bias top-k +
         // weight normalization in one launch; the pager needs the 8 ids on
         // the host, so one 64 B readback (weights stay on device)
-        // event timing inside a full-visit capture would record into the
-        // graph (unmeasurable, and reusing the events afterwards fails)
-        let gpu =
-            PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
-                && !self.capturing_visit;
         if gpu {
-            self.ev_t0.record(&self.stream)?;
+            self.ev_r0.record(&self.stream)?;
         }
         let ring_ix = kv_slot % 128;
         self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 3, |s| {
@@ -214,15 +224,13 @@ impl InklingEngine {
                 ring_ix,
             )
         })?;
+        if gpu {
+            self.ev_r1.record(&self.stream)?;
+        }
         // legacy path: synchronize so the ids can be read on the host; the
         // descriptor path drains the pump from the caller instead
         if !FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
             self.stream.synchronize()?;
-            if gpu {
-                self.ev_t1.record(&self.stream)?;
-                let ms = sys::event_elapsed_ms(self.ev_t0.raw(), self.ev_t1.raw()).unwrap_or(0.0);
-                G_ROUTE.fetch_add(ms_us(ms), std::sync::atomic::Ordering::Relaxed);
-            }
         }
 
         let ids: Option<Vec<i32>> = if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
@@ -255,7 +263,16 @@ impl InklingEngine {
         }
         if gpu {
             self.ev_t1.record(&self.stream)?;
+            // cudaEventElapsedTime needs completed events; the stream work
+            // above is queued asynchronously, so wait on the last mark first
+            self.ev_t1.synchronize()?;
             let ms = |a: &CudaEvent, b: &CudaEvent| sys::event_elapsed_ms(a.raw(), b.raw()).unwrap_or(0.0);
+            if msgs {
+                let ctrl = ms(&self.ev_c0, &self.ev_c1) + ms(&self.ev_c2, &self.ev_c3);
+                G_CTRL.fetch_add(ms_us(ctrl), std::sync::atomic::Ordering::Relaxed);
+            }
+            G_ATTN.fetch_add(ms_us(ms(&self.ev_a0, &self.ev_a1)), std::sync::atomic::Ordering::Relaxed);
+            G_ROUTE.fetch_add(ms_us(ms(&self.ev_r0, &self.ev_r1)), std::sync::atomic::Ordering::Relaxed);
             G_MOE.fetch_add(ms_us(ms(&self.ev_t0, &self.ev_t1)), std::sync::atomic::Ordering::Relaxed);
             G_MOE_GU.fetch_add(ms_us(ms(&self.ev_t0, &self.ev_t2)), std::sync::atomic::Ordering::Relaxed);
             G_MOE_DN.fetch_add(ms_us(ms(&self.ev_t2, &self.ev_t3)), std::sync::atomic::Ordering::Relaxed);

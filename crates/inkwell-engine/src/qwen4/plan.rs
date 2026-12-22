@@ -45,6 +45,9 @@ pub(super) fn build_plan(
                 cells: 0,
                 acc: vec![0.0; k::IDX_DIM],
                 acc_dev: perm.alloc(k::IDX_DIM * 4)?,
+                acc_snaps: (0..MAX_ROWS)
+                    .map(|_| perm.alloc(k::IDX_DIM * 4))
+                    .collect::<Result<Vec<_>>>()?,
                 acc_on_device: false,
                 acc_n: 0,
                 pools: 0,
@@ -61,7 +64,7 @@ pub(super) fn build_plan(
     upload_identity(&ids_identity, cap, ring, gpu)?;
     let qsa_scores = perm.alloc(qsa_max * 4)?;
     let qsa_top = perm.alloc(state::QSA_TOP_POOLS * 4)?;
-    let one = perm.alloc(4)?;
+    let one = perm.alloc(k::HC_MULT * 4)?;
     upload_one(&one, ring, gpu)?;
     let mtp_bt = perm.alloc(MTP_KV_POS * 4)?;
     upload_identity(&mtp_bt, MTP_KV_POS, ring, gpu)?;
@@ -111,6 +114,7 @@ pub(super) fn build_plan(
         draft_head,
         shared_bank: None,
         graphs: step::GraphCache::from_env(),
+        pred_ev: inkwell_cuda::stream::CudaEvent::dependency()?,
     })
 }
 
@@ -164,15 +168,18 @@ pub(super) fn context_checks_tentative_rows() {
     assert!(!context_fits(8, usize::MAX, 1));
 }
 
-/// Upload the 1.0 f32 the drafter's entry combine reads.
+/// Upload `[1.0f32; HC_MULT]` for the drafter's entry residual add.
 pub(super) fn upload_one(one: &DeviceSlice, ring: &mut PinnedRing, gpu: &GpuContext) -> Result<()> {
-    let mut block = ring.alloc(4)?;
-    block.as_mut_slice()[..4].copy_from_slice(&1.0f32.to_le_bytes());
-    // `one` is a live 4-byte device allocation.
+    let bytes = k::HC_MULT * 4;
+    let mut block = ring.alloc(bytes)?;
+    for slot in block.as_mut_slice()[..bytes].as_chunks_mut::<4>().0.iter_mut() {
+        *slot = 1.0f32.to_le_bytes();
+    }
+    // `one` is a live HC_MULT * 4-byte device allocation.
     inkwell_cuda::sys::memcpy_async(
         one.as_ptr().cast(),
         block.ptr().cast(),
-        4,
+        bytes,
         inkwell_cuda::sys::MEMCPY_H2D,
         gpu.streams.h2d.raw(),
     )?;

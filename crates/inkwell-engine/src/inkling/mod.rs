@@ -15,6 +15,10 @@ mod visit;
 mod visit_body;
 mod moe;
 mod moe_forward;
+mod chunk;
+mod chunk_pool;
+mod chunk_moe;
+mod chunk_visit;
 mod decode;
 mod prefix;
 #[cfg(test)]
@@ -63,6 +67,8 @@ pub struct InklingEngine {
     /// V triplets at 3*1024 (channel-major oldest/mid/newest)
     kv_conv: Vec<DeviceSlice>,
     sc: Box<Scratch>,
+    /// chunked prefill scratch (None when disabled or serial fallback)
+    chunk: Option<chunk::ChunkScratch>,
     loopcd: Option<LoopCd>,
     /// per-slot device conv triplets for the attn-post / ffn-post regions
     conv_a: Vec<DeviceSlice>,
@@ -86,8 +92,8 @@ pub struct InklingEngine {
     route_q: std::collections::VecDeque<(u32, usize)>,
     /// a full-visit graph capture is in progress: sub-segments inline
     capturing_visit: bool,
-    /// Whole-token graph executables, indexed as [no head, greedy head].
-    token_exec: [Option<sys::cudaGraphExec_t>; 2],
+    /// Whole-token graph executables, indexed as [no head, greedy head, logits head].
+    token_exec: [Option<sys::cudaGraphExec_t>; 3],
     /// a whole-token capture is in progress: per-visit scalars come from
     /// the visit's staging slice, the pump and event records stay outside
     token_mode: bool,
@@ -112,6 +118,16 @@ pub struct InklingEngine {
     ev_t1: CudaEvent,
     ev_t2: CudaEvent,
     ev_t3: CudaEvent,
+    ev_a0: CudaEvent,
+    ev_a1: CudaEvent,
+    ev_r0: CudaEvent,
+    ev_r1: CudaEvent,
+    ev_c0: CudaEvent,
+    ev_c1: CudaEvent,
+    ev_c2: CudaEvent,
+    ev_c3: CudaEvent,
+    chunk_ev_copy: [CudaEvent; 2],
+    chunk_ev_done: [CudaEvent; 2],
 }
 
 // SAFETY: the engine owns every raw resource it touches (CUDA stream, device
@@ -174,6 +190,12 @@ impl InklingEngine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn prefill(&mut self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if self.chunk_active() {
+            return self.prefill_chunked(ids);
+        }
         for &id in ids {
             self.feed(id, Head::No)?;
         }

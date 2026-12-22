@@ -42,7 +42,7 @@ __global__ void __launch_bounds__(BLOCK, 1024 / BLOCK) gate_split(
     const int item = seg[2 * (NP - 1)] + index;
     const int np = item_np[item];
     if (np == 0) return;
-    const int* pairs = item_pairs + item * 4;
+    const int* pairs = item_pairs + item * 5;
     const bool up = blockIdx.y != 0;
     const uint8_t* slot = bank + static_cast<long long>(item_slot[item]) * slot_bytes;
     const auto* trel = reinterpret_cast<const uint32_t*>(slot + (up ? off_ut : off_gt));
@@ -83,7 +83,7 @@ __global__ void __launch_bounds__(BLOCK, 1024 / BLOCK) gate_split(
 #pragma unroll 1
     for (int t = warp % TILES; t < 8; t += TILES) {
         float a0[NP] = {}, a1[NP] = {};
-        exl3::sgemv::run<KA, 0, NP>(trel, N / 16, blockIdx.z * 8 + t,
+        exl3::sgemv::run_ptr<KA, 0, NP>(trel, N / 16, blockIdx.z * 8 + t,
             z * (HALF / 16), (z + 1) * (HALF / 16), xs, K, z * HALF, a0, a1);
 #pragma unroll
         for (int j = 0; j < NP; ++j) {
@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(256, 4) down_specialized(
     const int item = seg[2 * (NP - 1)] + index;
     const int np = item_np[item];
     if (np == 0) return;
-    const int* pairs = item_pairs + item * 4;
+    const int* pairs = item_pairs + item * 5;
     const uint8_t* slot = bank + static_cast<long long>(item_slot[item]) * slot_bytes;
     const auto* trel = reinterpret_cast<const uint32_t*>(slot + off_t);
     const auto* suh = reinterpret_cast<const uint16_t*>(slot + off_suh);
@@ -143,7 +143,7 @@ __global__ void __launch_bounds__(256, 4) down_specialized(
         sx[j][0] = sx0[j];
         sx[j][1] = 0.f;
     }
-    sgemv_rounds<NP, KA>(trel, xs, &tstage[0][0], 128, n / 16, tk, KA, 0,
+    sgemv_rounds<NP, KA, true>(trel, xs, &tstage[0][0], 128, n / 16, tk, KA, 0,
                         1, blockIdx.y * 8, 1, tk, sx, kinv, koff);
     __syncthreads();
     const int warp = threadIdx.x >> 5, chunk = blockIdx.y * 128;
@@ -158,8 +158,9 @@ template __global__ void gate_split<NP, BLOCK, KA>(const uint8_t*, long long, \
 template __global__ void down_specialized<NP, KA>(const uint8_t*, long long, \
     const int*, const int*, const int*, const int*, const float*, float*, \
     int, int, int, int, int, int, long long, long long, long long)
-G(1, 512, 2); G(2, 512, 2); G(3, 512, 2); G(4, 512, 2);
-G(1, 512, 4); G(2, 512, 4); G(3, 512, 4); G(4, 512, 4);
-D(1, 2); D(1, 4); D(2, 4); D(3, 4);
+G(1, 512, 2); G(2, 512, 2); G(3, 512, 2); G(4, 512, 2); G(5, 512, 2);
+G(1, 512, 4); G(2, 512, 4); G(3, 512, 4); G(4, 512, 4); G(5, 512, 4);
+D(1, 2); D(2, 2); D(3, 2); D(4, 2); D(5, 2);
+D(1, 4); D(2, 4); D(3, 4); D(4, 4); D(5, 4);
 #undef G
 #undef D

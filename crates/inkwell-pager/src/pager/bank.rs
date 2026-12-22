@@ -60,6 +60,36 @@ impl Pager {
         }
     }
 
+    /// Demote all live rolling slots to class 0 (`uses = 0`) without evicting,
+    /// preserving relative priority from classes `1..N_CLASS` ascending.
+    pub fn decay_uses(&mut self) {
+        use super::N_CLASS;
+        let mut s = self.head[0];
+        while s != NONE {
+            if s >= self.fixed_slots {
+                self.slots[s as usize].uses = 0;
+            }
+            s = self.slots[s as usize].lru_next;
+        }
+        let n_layers = self.n_layers();
+        for c in 1..N_CLASS {
+            let mut s = self.head[c];
+            while s != NONE {
+                let next = self.slots[s as usize].lru_next;
+                debug_assert!(s >= self.fixed_slots);
+                let layer = self.slots[s as usize].layer as usize;
+                self.unlink(s, c);
+                self.class_len[c] -= 1;
+                self.class_layer[c * n_layers + layer] -= 1;
+                self.slots[s as usize].uses = 0;
+                self.link_mru(s, 0);
+                self.class_len[0] += 1;
+                self.class_layer[layer] += 1;
+                s = next;
+            }
+        }
+    }
+
     /// Change the usable bank size, invalidating only the removed tail.
     ///
     /// # Panics

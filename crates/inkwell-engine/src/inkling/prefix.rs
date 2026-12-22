@@ -44,9 +44,10 @@ impl Checkpoint {
 impl InklingEngine {
     pub(crate) fn prefill_logits(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
         let (&last, prefix) = ids.split_last().ok_or_else(|| Error::Invalid("empty prompt".into()))?;
-        for id in prefix {
+        let step = self.prefill_step_len().max(1);
+        for part in prefix.chunks(step) {
             self.check_prefill_cancelled(cancelled)?;
-            self.feed(*id, super::Head::No)?;
+            self.prefill(part)?;
         }
         self.check_prefill_cancelled(cancelled)?;
         self.step_logits(last)

@@ -101,6 +101,8 @@ pub enum NormReduce {
     /// Strided f64 partials combined in ascending order: faster, one bit off the
     /// serial chain, and only for planes outside the residual stream.
     Parallel,
+    /// Warp-shuffle f32 reduction (`float4` vectorized, avoids 1/32-rate f64 on sm_61).
+    ParallelF32,
 }
 
 impl NormReduce {
@@ -108,6 +110,7 @@ impl NormReduce {
         match self {
             Self::Serial => 0,
             Self::Parallel => 1,
+            Self::ParallelF32 => 3,
         }
     }
 }
@@ -149,7 +152,7 @@ mod ffi;
 use ffi::{inkwell_qwen4_conv1d_ring, inkwell_qwen4_conv1d_rows, inkwell_qwen4_conv_copy, inkwell_qwen4_deltanet_gate, inkwell_qwen4_gated_rmsnorm, inkwell_qwen4_deltanet_step, inkwell_qwen4_deltanet_step_pending, inkwell_qwen4_deltanet_step_multi, inkwell_qwen4_deltanet_chunk, inkwell_qwen4_deltanet_fold, inkwell_qwen4_deltanet_fold_layers, inkwell_qwen4_attn_qk_prep, inkwell_qwen4_attn_qk_prep_rows, inkwell_qwen4_kv_pack_nvfp4, inkwell_qwen4_kv_scatter_nvfp4, inkwell_qwen4_attn_nvfp4_rows, inkwell_qwen4_attn_online_nvfp4_rows, inkwell_qwen4_attn_online_fp16_rows, inkwell_qwen4_attn_fp16_rows, inkwell_qwen4_attn_fp16, inkwell_qwen4_attn_paged_q8, inkwell_qwen4_attn_online_rows, inkwell_qwen4_qsa_rows, inkwell_qwen4_qsa_indexer_prep, inkwell_qwen4_qsa_rows_metadata, inkwell_qwen4_qsa_expand_rows, inkwell_qwen4_qsa_score_q8, inkwell_qwen4_qsa_topk, inkwell_qwen4_qsa_scatter, inkwell_qwen4_hc_pre, inkwell_qwen4_hc_pre_act, inkwell_qwen4_hc_post, inkwell_qwen4_hc_post_w, inkwell_qwen4_grouped_norm, inkwell_qwen4_ple_norm_gate, inkwell_qwen4_ple_normed, inkwell_qwen4_ple_conv, inkwell_qwen4_ple_res_add, inkwell_qwen4_moe_route, inkwell_qwen4_moe_scatter};
 
 mod ffi1;
-use ffi1::{inkwell_qwen4_moe_gather, inkwell_qwen4_moe_combine, inkwell_q4_moe_gate_up, inkwell_q4_moe_down, inkwell_q4_dp_route, inkwell_q4_dp_fill};
+use ffi1::{inkwell_qwen4_moe_gather, inkwell_qwen4_moe_combine, inkwell_q4_moe_gate_up, inkwell_q4_moe_down, inkwell_q4_dp_route, inkwell_q4_dp_fill, inkwell_q4_mtp_route};
 
 mod delta;
 pub use delta::{deltanet_gate, gated_rmsnorm, deltanet_step, deltanet_step_pending, DeltaRows, deltanet_step_multi, deltanet_chunk, deltanet_fold, deltanet_fold_layers};
@@ -174,7 +177,7 @@ mod moe;
 pub use moe::{moe_route, moe_gather, moe_scatter, moe_combine, moe_gate_up, moe_down};
 
 mod device_pager;
-pub use device_pager::{dp_route, dp_fill};
+pub use device_pager::{dp_route, dp_fill, mtp_route};
 
 mod qsa_rows;
 pub use qsa_rows::{qsa_rows, qsa_indexer_prep, qsa_rows_metadata, qsa_expand_rows};

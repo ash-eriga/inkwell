@@ -1,4 +1,41 @@
-use super::{CudaStream, DeviceSlice, Error, Rate, Result, dim, inkwell_dense_batchf_launch, inkwell_dense_gemv_batchf, inkwell_dense_gemv_sf_ch2, inkwell_dense_had_in_n, inkwell_dense_sgemv_tgt, inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, shape};
+use super::{CudaStream, DeviceSlice, Error, Rate, Result, Shape, dim, inkwell_dense_batchf_launch, inkwell_dense_gemv_batchf, inkwell_dense_gemv_sf_ch2, inkwell_dense_gemv_sf_ch2_dual_ka4, inkwell_dense_had_in_n, inkwell_dense_sgemv_tgt, inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, shape};
+
+/// Dense GEMV kernels stage one input row in a fixed 3,072-float shared
+/// array; must match `SGEMV_DENSE_MAXK` in `exl3_dense_fuse.cu`.
+const DENSE_MAXK: usize = 3072;
+
+fn dense_shape(context: &'static str, k_in: usize, n_out: usize, rate: Rate) -> Result<Shape> {
+    let shp = shape(context, k_in, n_out, rate)?;
+    if k_in > DENSE_MAXK {
+        return Err(Error::Invalid(format!(
+            "{context}: k={k_in} exceeds dense GEMV shared-memory width limit {DENSE_MAXK}"
+        )));
+    }
+    Ok(shp)
+}
+
+fn validate_dense_batch(args: &DenseGemvBatchArgs) -> Result<usize> {
+    const CTX: &str = "exl3_dense_gemv_batchf";
+    let total = usize::try_from(args.total).unwrap_or(0);
+    if total == 0 || total > args.map.len() {
+        return Err(Error::Invalid(format!("{CTX}: total {}", args.total)));
+    }
+    let np = usize::try_from(args.np).unwrap_or(0);
+    if np == 0 || np > args.p.len() {
+        return Err(Error::Invalid(format!("{CTX}: np {}", args.np)));
+    }
+    for pr in &args.p[..np] {
+        let tk_ok = pr.tk > 0 && usize::try_from(pr.tk).is_ok_and(|tk| tk * 16 <= DENSE_MAXK);
+        if !tk_ok {
+            return Err(Error::Invalid(format!(
+                "{CTX}: member tk {} exceeds dense GEMV shared-memory width limit {DENSE_MAXK} ({} tiles)",
+                pr.tk,
+                DENSE_MAXK / 16
+            )));
+        }
+    }
+    Ok(total)
+}
 
 /// M=1 decode GEMV: `t[z][n] = affine(xh @ dec(W))` over `nky` k-slices.
 ///
@@ -299,7 +336,7 @@ pub fn dense_gemv_sf_ch2(
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "exl3_dense_gemv_sf_ch2";
-    let shp = shape(ctx, k_in, n_out, rate)?;
+    let shp = dense_shape(ctx, k_in, n_out, rate)?;
     let nky = dim(ctx, "nky", nky)?;
     // SAFETY: slices are live device buffers sized by the caller for the
     // validated shape; t holds nky*n floats and ctr at least tn/8 ints.
@@ -322,6 +359,47 @@ pub fn dense_gemv_sf_ch2(
     crate::sys::check_launch(ctx)
 }
 
+/// Dual-row KA=4 dense fused GEMV + `had_out` (LoopCD unembed pair). Each
+/// output row is bit-identical to a separate [`dense_gemv_sf_ch2`] launch.
+///
+/// # Errors
+/// [`Error::Invalid`] on a malformed rate/shape, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn dense_gemv_sf_ch2_dual_ka4(
+    trel: &DeviceSlice,
+    xh0: &DeviceSlice,
+    xh1: &DeviceSlice,
+    svh: &DeviceSlice,
+    y0_out: &DeviceSlice,
+    y1_out: &DeviceSlice,
+    k_in: usize,
+    n_out: usize,
+    rate: Rate,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_dense_gemv_sf_ch2_dual_ka4";
+    if rate.ka != 4 || rate.halfk {
+        return Err(Error::Invalid(format!("{ctx}: requires KA=4 halfk=0")));
+    }
+    let shp = dense_shape(ctx, k_in, n_out, rate)?;
+    // SAFETY: slices are live device buffers sized by the caller for the
+    // validated shape; the dual kernel is nky=1 and writes n outputs per row.
+    unsafe {
+        inkwell_dense_gemv_sf_ch2_dual_ka4(
+            trel.as_const_ptr().cast(),
+            xh0.as_f32(),
+            xh1.as_f32(),
+            svh.as_const_ptr().cast(),
+            y0_out.as_f32(),
+            y1_out.as_f32(),
+            shp.tk,
+            shp.tn,
+            stream.raw(),
+        );
+    }
+    crate::sys::check_launch(ctx)
+}
+
 /// Fused multi-projection dense GEMV batch (master's `gemv_batchf`): one
 /// launch over every (projection, k-slice, tile) block; each output is
 /// bit-identical to a separate [`dense_gemv_sf_ch2`] launch.
@@ -330,10 +408,7 @@ pub fn dense_gemv_sf_ch2(
 /// [`Error::Invalid`] on a malformed batch, [`Error::Cuda`] on launch failure.
 pub fn dense_gemv_batchf(args: &DenseGemvBatchArgs, stream: &CudaStream) -> Result<()> {
     let ctx = "exl3_dense_gemv_batchf";
-    let total = usize::try_from(args.total).unwrap_or(0);
-    if total == 0 || total > args.map.len() {
-        return Err(Error::Invalid(format!("{ctx}: total {}", args.total)));
-    }
+    validate_dense_batch(args)?;
     // SAFETY: args' pointers are live device buffers sized by the caller;
     // the struct is copied into the launch's parameter buffer. The module
     // (nvcc-compiled) kernel is tried first; 0 falls back to the
@@ -349,4 +424,31 @@ pub fn dense_gemv_batchf(args: &DenseGemvBatchArgs, stream: &CudaStream) -> Resu
         }
     }
     crate::sys::check_launch(ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RATE: Rate = Rate { ka: 4, halfk: false };
+
+    #[test]
+    fn dense_gemv_rejects_widths_above_shared_arrays() {
+        assert!(dense_shape("test", DENSE_MAXK, 16, RATE).is_ok());
+        let err = dense_shape("test", DENSE_MAXK + 16, 16, RATE).unwrap_err();
+        assert!(err.to_string().contains("3072"), "{err}");
+        assert!(dense_shape("test", 4096, 16, RATE).is_err());
+    }
+
+    #[test]
+    fn dense_batch_rejects_member_above_shared_array() {
+        let mut args = DenseGemvBatchArgs::default();
+        args.np = 1;
+        args.total = 1;
+        args.p[0].tk = 2;
+        assert!(validate_dense_batch(&args).is_ok());
+        args.p[0].tk = i32::try_from(DENSE_MAXK / 16 + 1).unwrap();
+        let err = validate_dense_batch(&args).unwrap_err();
+        assert!(err.to_string().contains("3072"), "{err}");
+    }
 }

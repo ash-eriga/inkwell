@@ -4,5 +4,4 @@
 /scripts/verify-cpu.sh @ash-eriga
 /scripts/verify-gpu.sh @ash-eriga
 /scripts/parse_receipt.py @ash-eriga
-/scripts/test-hillclimb-guards.sh @ash-eriga
 /docs/BENCHMARK_POLICY.md @ash-eriga

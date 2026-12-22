@@ -379,6 +379,35 @@ impl Pager {
         n
     }
 
+    /// Pre-attention speculative prefetch for the current layer: uses normal
+    /// victim selection (protecting `layer`) so warm layers can overlap direct
+    /// pinned H2D transfers with attention compute. Bounded by `limit` misses.
+    pub fn prefetch_layer(&mut self, layer: u32, ids: &[u32], limit: usize) -> u32 {
+        let l = layer as usize;
+        if l >= self.n_layers() || limit == 0 {
+            return 0;
+        }
+        let n_e = self.n_expert;
+        let base = l * n_e as usize;
+        let Some(&need) = self.layout.bytes_per_expert.get(l) else {
+            return 0;
+        };
+        let mut n = 0usize;
+        for &e in ids {
+            if n >= limit {
+                break;
+            }
+            if e >= n_e || self.slot_map[base + e as usize] != NONE {
+                continue;
+            }
+            let Some(v) = self.victim(layer) else { break };
+            self.evict_into(v, layer, e);
+            self.prefetch_bytes += need as u64;
+            n += 1;
+        }
+        n as u32
+    }
+
     /// Number of layers this pager tracks.
     fn n_layers(&self) -> usize {
         self.layout.bytes_per_expert.len()
@@ -395,6 +424,12 @@ impl Pager {
     /// reset to a stable address (the pinned host blob).
     pub fn take_evictions(&mut self) -> Vec<(u32, u32)> {
         std::mem::take(&mut self.evictions)
+    }
+
+    /// Drop the eviction log without replaying it (the host pager path
+    /// never mirrors evictions into a device dispatch table).
+    pub fn clear_evictions(&mut self) {
+        self.evictions.clear();
     }
 
     /// Consume the fill plan: one `(layer, expert, slot)` entry per pending

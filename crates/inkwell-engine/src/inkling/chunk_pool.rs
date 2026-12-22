@@ -1,0 +1,195 @@
+//! Host-side mirror of the device expert pool for chunked prefill.
+
+use inkwell_core::{Error, Result};
+use inkwell_cuda::sys;
+
+use super::chunk::CS;
+use super::residency::ExpertPool;
+
+/// Host-side mirror of the device expert pool's residency during a chunked
+/// prefill call. The prefill path promotes the hottest active experts of each
+/// layer into the layer's pool slots and writes the tag array, LFU counters
+/// and pager stats back before returning, so serial decode sees a coherent,
+/// warmed cache.
+pub(super) struct PoolCache {
+    pub(super) nsl: Vec<usize>,
+    pub(super) base: Vec<u32>,
+    pub(super) strides: Vec<usize>,
+    pub(super) reg_off: Vec<u64>,
+    pub(super) tags: Vec<i32>,
+    /// Device LFU counters (`dp` after the tag table), one per (layer, expert).
+    pub(super) cnt: Vec<i32>,
+    pub(super) map: Vec<Vec<Option<usize>>>,
+    pub(super) slot_expert: Vec<Vec<Option<usize>>>,
+    /// Pager hit/miss/H2D-byte deltas accumulated for this prefill call.
+    pub(super) hits: u64,
+    pub(super) misses: u64,
+    pub(super) fill_bytes: u64,
+}
+
+impl PoolCache {
+    pub(super) fn new(pool: &ExpertPool) -> Result<Self> {
+        let nslots = pool.n_slots;
+        if nslots == 0 || nslots > 2048 {
+            return Err(Error::Invalid("expert pool outside chunk pager range".into()));
+        }
+        let n_layers = pool.geom.len();
+        let n_keys = n_layers * 128;
+        // The tag table and LFU counters are contiguous at the start of `dp`.
+        let mut raw = vec![0i32; nslots + n_keys];
+        // SAFETY: raw is a host buffer of nslots + n_keys i32 and `dp` starts
+        // with exactly that many entries.
+        sys::memcpy(
+            raw.as_mut_ptr().cast(),
+            pool.dp.as_ptr().cast(),
+            (nslots + n_keys) * 4,
+            sys::MEMCPY_D2H,
+        )?;
+        let cnt = raw.split_off(nslots);
+        let mut tags = raw;
+        let mut map = vec![vec![None; 128]; n_layers];
+        let mut slot_expert: Vec<Vec<Option<usize>>> =
+            pool.nsl.iter().map(|&n| vec![None; n]).collect();
+        for l in 0..n_layers {
+            let base = pool.base[l] as usize;
+            for j in 0..pool.nsl[l] {
+                let tag = tags[base + j];
+                if tag >= 0 {
+                    let key = tag as usize;
+                    if key / 128 == l {
+                        let e = key % 128;
+                        if map[l][e].is_none() {
+                            map[l][e] = Some(j);
+                            slot_expert[l][j] = Some(e);
+                        }
+                    }
+                } else {
+                    tags[base + j] = -1;
+                }
+            }
+        }
+        Ok(Self {
+            nsl: pool.nsl.clone(),
+            base: pool.base.clone(),
+            strides: pool.strides.clone(),
+            reg_off: pool.reg_off.clone(),
+            tags,
+            cnt,
+            map,
+            slot_expert,
+            hits: 0,
+            misses: 0,
+            fill_bytes: 0,
+        })
+    }
+
+    pub(super) fn dp_bytes(&self) -> Vec<u8> {
+        self.tags
+            .iter()
+            .chain(self.cnt.iter())
+            .flat_map(|t| t.to_le_bytes())
+            .collect()
+    }
+
+    /// Promote the layer's hottest active experts into its pool slots. Any
+    /// expert needing a new slot is copied from its pinned host blob on the
+    /// compute stream; the caller launches the visit's kernels afterwards, so
+    /// stream order makes the copy visible before the grouped GEMV reads it.
+    /// The LFU counters and pager hit/miss/H2D-byte stats are mirrored with
+    /// the serial pager's semantics over the chunk's routed pairs.
+    pub(super) fn plan_layer(
+        &mut self,
+        pool: &ExpertPool,
+        stream: sys::cudaStream_t,
+        layer: usize,
+        pair_counts: &[usize; 128],
+    ) -> Result<()> {
+        let n = self.nsl[layer];
+        let mut active: Vec<usize> = (0..128).filter(|&e| pair_counts[e] > 0).collect();
+        if n == 0 || active.is_empty() {
+            return Ok(());
+        }
+        let cnt_base = layer * 128;
+        for &e in &active {
+            let add = i32::try_from(pair_counts[e]).unwrap_or(i32::MAX);
+            self.cnt[cnt_base + e] = self.cnt[cnt_base + e].saturating_add(add);
+        }
+        let mut was_resident = [false; 128];
+        for &e in &active {
+            was_resident[e] = self.map[layer][e].is_some();
+        }
+        active.sort_unstable_by(|&a, &b| {
+            self.cnt[cnt_base + b].cmp(&self.cnt[cnt_base + a]).then(a.cmp(&b))
+        });
+        let take = active.len().min(n);
+        let mut desired = [false; 128];
+        for &e in &active[..take] {
+            desired[e] = true;
+        }
+        // A slot already holding a desired expert stays untouched.
+        let mut missing: Vec<usize> = active[..take]
+            .iter()
+            .copied()
+            .filter(|&e| self.map[layer][e].is_none())
+            .collect();
+        if !missing.is_empty() {
+            // Candidate victims: slots whose expert is not desired. Free slots
+            // sort before occupied ones (the boolean orders false < true), then
+            // coldest counter first.
+            let mut victims: Vec<(bool, i32, usize)> = Vec::new();
+            for j in 0..n {
+                let keep = self.slot_expert[layer][j].is_some_and(|e| desired[e]);
+                if !keep {
+                    let (occupied, score) = match self.slot_expert[layer][j] {
+                        Some(e) => (true, self.cnt[cnt_base + e]),
+                        None => (false, 0),
+                    };
+                    victims.push((occupied, score, j));
+                }
+            }
+            victims.sort_unstable();
+            if missing.len() > victims.len() {
+                return Err(Error::Invalid("expert pool promotion has too few slots".into()));
+            }
+            for (e, (_, _, slot)) in missing.drain(..).zip(victims.into_iter()) {
+                if let Some(old) = self.slot_expert[layer][slot] {
+                    self.map[layer][old] = None;
+                }
+                let g = &pool.geom[layer][e];
+                let off = self.reg_off[layer] as usize + slot * self.strides[layer];
+                // SAFETY: slot is inside the pool cache allocation and the pinned
+                // host blob covers g.bytes.
+                unsafe {
+                    let dst = pool.cache.as_ptr().add(off);
+                    let src = pool.host[layer].as_const_ptr().add(g.host_off);
+                    sys::memcpy_async(dst.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, stream)?;
+                }
+                CS[1].fetch_add(g.bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                CS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.fill_bytes = self.fill_bytes.saturating_add(g.bytes as u64);
+                self.slot_expert[layer][slot] = Some(e);
+                self.map[layer][e] = Some(slot);
+                self.tags[self.base[layer] as usize + slot] = i32::try_from(layer * 128 + e)
+                    .map_err(|_| Error::Invalid("expert key exceeds i32".into()))?;
+            }
+        }
+        // Account against final residence: a promoted expert's first routed
+        // pair misses (the fill) and later ones hit, as serial decode would
+        // over the chunk's tokens; an expert left cold (no pool slot) misses
+        // on every routed pair.
+        for &e in &active {
+            let pairs = u64::try_from(pair_counts[e]).unwrap_or(u64::MAX);
+            if self.map[layer][e].is_some() {
+                if was_resident[e] {
+                    self.hits = self.hits.saturating_add(pairs);
+                } else {
+                    self.misses = self.misses.saturating_add(1);
+                    self.hits = self.hits.saturating_add(pairs.saturating_sub(1));
+                }
+            } else {
+                self.misses = self.misses.saturating_add(pairs);
+            }
+        }
+        Ok(())
+    }
+}

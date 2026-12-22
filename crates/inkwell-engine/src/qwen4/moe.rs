@@ -26,13 +26,16 @@ pub use host::{ExpertSources};
 pub(super) use host::{mem_available};
 mod dispatch;
 pub use dispatch::{Route, route_ids, experts_forward};
-pub(super) const NP_MAX: usize = 4;
+pub(super) const NP_MAX: usize = 5;
+/// Completion events a layer's fill stream can split into for overlap.
+pub const MAX_FILL_CHUNKS: usize = 4;
 mod fused;
+mod wave;
 use fused::run_fused;
 mod panel;
 pub(crate) use panel::{fill_block};
 use panel::{d2h_i32, expert_chain, grouped_cap_for, grouped_batches, run_panel};
 mod fills;
-pub(crate) use fills::{stage_fills, stage_expert_pub};
+pub(crate) use fills::{ChunkSink, stage_fills, stage_expert_pub};
 mod direct;
 pub use direct::{experts_forward_dp};

@@ -84,6 +84,21 @@ unsafe extern "C" {
         ov: i64,
         stream: crate::sys::cudaStream_t,
     ) -> i32;
+    fn inkwell_q4c_hc_down_m(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        m: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
+    fn inkwell_q4c_hc_up_pre_m(
+        w: *const u16,
+        lo: *const f32,
+        xn: *const f32,
+        mixed: *mut f32,
+        m: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     fn inkwell_q4c_gemv_f16_b(
         w: *const u16,
         x: *const f32,
@@ -251,6 +266,39 @@ pub unsafe fn moe_dn(
     }
 }
 
+/// Fused HC down projection + SiLU(`x * 0.25`) for `m` in `1..=5`.
+///
+/// # Safety
+/// `w`/`x`/`y` must be live, 16-byte-aligned device buffers of `256*8192*2`,
+/// `m*8192*4`, and `m*256*4` bytes.
+pub unsafe fn hc_down_m(
+    w: *const u16,
+    x: *const f32,
+    y: *mut f32,
+    m: i32,
+    stream: &CudaStream,
+) -> bool {
+    // SAFETY: caller validates extents and alignment.
+    unsafe { inkwell_q4c_hc_down_m(w, x, y, m, stream.raw()) == 1 }
+}
+
+/// Fused HC up projection + gate + mix for `m` in `1..=5`.
+///
+/// # Safety
+/// `w`/`lo`/`xn`/`mixed` must be live, aligned device buffers sized for
+/// `[8192, 256]`, `[m, 256]`, `[m, 8192]`, and `[m, 2048]`.
+pub unsafe fn hc_up_pre_m(
+    w: *const u16,
+    lo: *const f32,
+    xn: *const f32,
+    mixed: *mut f32,
+    m: i32,
+    stream: &CudaStream,
+) -> bool {
+    // SAFETY: caller validates extents and alignment.
+    unsafe { inkwell_q4c_hc_up_pre_m(w, lo, xn, mixed, m, stream.raw()) == 1 }
+}
+
 /// Batched hc f16 GEMV through the module.
 ///
 /// # Safety
@@ -271,7 +319,7 @@ pub unsafe fn gemv_f16_b(
         && ((k == 32 && n >= 16)
             || (n >= 128 && k >= 64)
             || matches!((n, k), (64 | 1, 2048) | (4, 8192)))
-        && *TILED.get_or_init(|| inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HC_F16_GEMM").is_some_and(|v| v == "1"))
+        && *TILED.get_or_init(|| inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HC_F16_GEMM").is_none_or(|v| v != "0"))
     {
         return false;
     }

@@ -130,6 +130,28 @@ impl ExpertSources {
         self.smart.is_some()
     }
 
+    pub(super) fn sort_fills_by_tier(&self, layer: u32, fills: &mut [(u32, u32, u32)]) {
+        let Some(cache) = &self.smart else { return; };
+        let guard = cache.lock().expect("smart cache poisoned");
+        fills.sort_by_key(|&(_, expert, _)| guard.tier_rank((layer, expert)));
+    }
+
+    pub(in crate::qwen4) fn filter_direct_hits(&self, layer: u32, ids: &[u32]) -> Vec<u32> {
+        let Some(cache) = &self.smart else { return Vec::new(); };
+        let guard = cache.lock().expect("smart cache poisoned");
+        let mut out = Vec::with_capacity(ids.len());
+        let mut seen = [false; 256];
+        for &e in ids {
+            if let Some(flag) = seen.get_mut(e as usize) {
+                if !*flag && guard.has_direct_hit((layer, e)) {
+                    *flag = true;
+                    out.push(e);
+                }
+            }
+        }
+        out
+    }
+
     #[cfg(target_os = "linux")]
     pub(in crate::qwen4) fn configure_demand_reads(&self, w: &Weights) {
         if self.smart.is_some() {

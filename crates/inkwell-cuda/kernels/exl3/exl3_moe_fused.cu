@@ -99,7 +99,11 @@ extern "C" void inkwell_q4_moe_gate_up(const void* bank, long long slot_bytes,
                              n_items, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous,
                              ouv, st);
             break;
-        default: launch_gu<4>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh,
+        case 4: launch_gu<4>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh,
+                             n_items, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous,
+                             ouv, st);
+            break;
+        default: launch_gu<5>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, x, gu, xh,
                               n_items, rows, n_use, k, n, ka, halfk, ogt, ogs, ogv, out, ous,
                               ouv, st);
             break;
@@ -125,7 +129,10 @@ extern "C" void inkwell_q4_moe_down(const void* bank, long long slot_bytes,
         case 3: launch_dn<3>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act, dn,
                              n_items, rows, n_use, k, n, ka, halfk, ot, os, ov, st);
             break;
-        default: launch_dn<4>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act, dn,
+        case 4: launch_dn<4>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act, dn,
+                             n_items, rows, n_use, k, n, ka, halfk, ot, os, ov, st);
+            break;
+        default: launch_dn<5>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act, dn,
                               n_items, rows, n_use, k, n, ka, halfk, ot, os, ov, st);
             break;
     }

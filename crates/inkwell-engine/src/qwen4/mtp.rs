@@ -101,12 +101,14 @@ const ALPHA: [&str; super::MAX_DRAFTS] = ["alpha_1", "alpha_2", "alpha_3", "alph
 
 mod input;
 pub(crate) use input::{set_res_in, upload_emb};
-use input::{upload_emb_async, entry, hc_mix_one, attn_prefix, attend};
+use input::{upload_emb_async, run_d0, attn_prep_append, attend};
 mod finish;
-use finish::{moe_half, DraftToken, head_one, head_logits};
+use finish::{HeadOut, run_d1, DraftToken, issue_token_readback};
+mod adaptive;
+pub(crate) use adaptive::Adaptive;
 mod draft;
 pub use draft::{draft_chain, push_cell, rollback, reset, fold};
-use draft::{CellInput, draft_node, finish_node, undo, push_cell_impl};
+use draft::{CellInput, draft_node, undo, push_cell_impl};
 mod verify;
 pub use verify::{group, group_sampled};
 pub(crate) use verify::{group_bounded, Sampling, group_impl};

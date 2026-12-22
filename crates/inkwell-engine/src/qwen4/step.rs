@@ -70,7 +70,7 @@ impl GraphCache {
     clippy::fn_params_excessive_bools,
     reason = "`active` is the prefill-vs-decode arm, one call site per segment"
 )]
-fn run_seg(
+pub(in crate::qwen4) fn run_seg(
     cache: &mut GraphCache,
     key: (u32, u8, usize),
     stream: &CudaStream,
@@ -107,6 +107,10 @@ pub struct Ctx<'a> {
     /// the h2d-completion event the compute stream waits on (the `MoE` miss
     /// copies' ordering point)
     pub h2d_ev: &'a CudaEvent,
+    /// per-chunk fill completion events (overlapped `MoE` decode)
+    pub h2d_evs: &'a [CudaEvent],
+    /// optional per-pass host-pager fill counter
+    pub fills: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for Ctx<'_> {
@@ -155,10 +159,10 @@ pub(crate) fn run_layers(
         return Err(Error::Invalid("tiled prefill scratch does not support the head".into()));
     }
     // graphs pay off at decode row counts only: a prefill chunk's launch
-    // overhead is already amortized over its rows. Single-row passes only:
-    // the M=4 verify enqueues a cross-stream `h2d_ev` wait right before the
-    // first segment-4 capture, and a capture that inherits the unrecorded
-    // dependency crashes on replay (CUDA 700, deterministic at M=4).
+    // overhead is already amortized over its rows, and tiled prefill scratch
+    // is transient (it has no head planes). Decode/verify batches of
+    // 1..=MAX_ROWS share the persistent scratch, weights and state, so every
+    // static segment is pointer-stable and replayable for rows 2..=MAX_ROWS.
     let segs_on = graph_eligible((ctx.scratch.has_head() && plan.graphs.on()).then_some(rows));
     for il in 0..ctx.w.config.n_layer {
         if cancelled() {
@@ -228,14 +232,28 @@ pub(super) fn run_layer(
         profile::prefill_event("ple", ctx.compute)?;
     }
     let rec = ctx.w.config.is_recurrent(il);
+    let dp_on = dp.is_some() && rows <= 4;
+    let bank = plan.shared_bank.filter(|_| pager.n_slots() > plan.bank.len() / plan.slot_bytes)
+        .unwrap_or(plan.bank);
+    let mut pf_slots: Vec<u32> = Vec::new();
+    if !dp_on && rows >= 64 && sources.smart_enabled() && matches!(mode, LayerMode::Prefill { .. }) {
+        plan.pred_ev.record(ctx.compute)?;
+        ctx.h2d.wait_event(&plan.pred_ev)?;
+        let all_ids: Vec<u32> = (0..ctx.w.config.n_expert).collect();
+        let direct_ids = sources.filter_direct_hits(il, &all_ids);
+        if pager.prefetch_layer(il, &direct_ids, ctx.w.config.n_expert as usize) > 0 {
+            let mut pf_fills = Vec::new();
+            pager.drain_fills(&mut pf_fills);
+            pf_slots.extend(pf_fills.iter().map(|&(_, _, slot)| slot));
+            let geom = &ctx.w.expert_geom[il as usize];
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }), None)?;
+            ctx.h2d_ev.record(ctx.h2d)?;
+        }
+    }
     // ---- segment 0: attention mixer + the half's input projections ----
     run_seg(&mut plan.graphs, (il, 0, rows), ctx.compute, segs_on, || {
         hc_mix(ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
-        if rec {
-            deltanet_proj(ctx, l, rows)
-        } else {
-            attn_proj(ctx, l, rows)
-        }
+        if rec { deltanet_proj(ctx, l, rows) } else { attn_proj(ctx, l, rows) }
     })?;
     profile::mark("hc_mix", ctx.compute)?;
     // ---- the position- and host-dependent middle: never captured ----
@@ -267,16 +285,7 @@ pub(super) fn run_layer(
     let y = ctx.scratch.all("y");
     let li_inj = ctx.scratch.all("li_inj");
     run_seg(&mut plan.graphs, (il, 2, rows), ctx.compute, segs_on, || {
-        k::hc_post(
-            &res,
-            &y,
-            &li_inj,
-            rows,
-            k::N_EMBD,
-            k::HC_MULT,
-            0.25,
-            ctx.compute,
-        )?;
+        k::hc_post(&res, &y, &li_inj, rows, k::N_EMBD, k::HC_MULT, 0.25, ctx.compute)?;
         hc_mix(ctx, &l.hc_norm[1], &l.hc_down[1], &l.hc_up[1], &l.inject[1], rows)?;
         ffn_route(ctx, l, rows)
     })?;
@@ -284,7 +293,6 @@ pub(super) fn run_layer(
     // ---- the router's draws: device pager on the decode path (no host
     // sync), else the host pager resolve ----
     let ids = ctx.scratch.all("moe_ids");
-    let dp_on = dp.is_some() && rows <= 4;
     let route = if dp_on {
         None
     } else {
@@ -297,15 +305,25 @@ pub(super) fn run_layer(
             ctx.ring,
             ctx.compute,
         )?;
+        if let Some(fills) = ctx.fills {
+            fills.fetch_add(route.fills.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         route.scan = matches!(mode, LayerMode::Prefill { scan: true });
+        route.inflight_slots = pf_slots;
+        // Eagerly stage remaining misses before ffn_shared on prefill; decode
+        // leaves staging to run_fused so wave-0 overlaps chunked H2D fills.
+        if rows > 5 && !route.fills.is_empty() {
+            let geom = &ctx.w.expert_geom[il as usize];
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &route.fills, ctx.ring, ctx.h2d, dp, route.scan, None)?;
+            ctx.h2d_ev.record(ctx.h2d)?;
+            route.staged = true;
+        }
         Some(route)
     };
     run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
     profile::mark("moe_shared", ctx.compute)?;
     // ---- the miss fills + the fused routed-expert launches ----
     let dn = ctx.scratch.all("moe_dn");
-    let bank = plan.shared_bank.filter(|_| pager.n_slots() > plan.bank.len() / plan.slot_bytes)
-        .unwrap_or(plan.bank);
     if let (Some(d), true) = (dp, dp_on) {
         moe::experts_forward_dp(
             d,
@@ -336,13 +354,17 @@ pub(super) fn run_layer(
             ctx.h2d,
             ctx.compute,
             ctx.h2d_ev,
+            ctx.h2d_evs,
             ctx.scratch,
             dp,
         ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;
     }
     // ---- segment 4: combine + block epilogue ----
+    // Segment 4 follows the cross-stream h2d_ev wait on multi-row passes;
+    // keep it uncaptured for rows > 1 so replay never inherits an unrecorded
+    // cross-stream dependency (CUDA 700), while segments 0..3 stay graphed.
     let wts = ctx.scratch.all("moe_w");
-    run_seg(&mut plan.graphs, (il, 4, rows), ctx.compute, segs_on, || {
+    run_seg(&mut plan.graphs, (il, 4, rows), ctx.compute, segs_on && rows == 1, || {
         k::moe_combine(
             &dn,
             &wts,
@@ -424,22 +446,25 @@ use recurrent::{deltanet_proj, deltanet_conv, deltanet_delta};
 mod attention;
 use attention::{attn_proj, full_attn_rows};
 mod selection;
-use selection::{select_batch, flush_pool, select_cells};
+use selection::{select_batch, select_top_batch, expand_cells};
 mod output;
 pub(crate) use output::head;
 use output::{ffn_route, ffn_shared};
 mod transfer;
 pub use transfer::{q8_quantize, f16_bits, idx_rmsnorm, idx_rmsnorm_into};
-use transfer::{need, d2h_i32, d2h_f32, h2d_f32};
+use transfer::{need, d2h_i32, h2d_f32};
 
 static ATTN_ONLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn graph_eligible(rows: Option<usize>) -> bool {
-    rows == Some(1)
+    rows.is_some_and(|rows| (1..=super::MAX_ROWS).contains(&rows))
 }
 
 #[test]
-fn transient_scratch_cannot_capture_single_row_tail() {
+fn graph_eligibility_covers_decode_rows_and_rejects_transient_scratch() {
     assert!(!graph_eligible(None));
-    assert!(graph_eligible(Some(1)));
+    for rows in 1..=super::MAX_ROWS {
+        assert!(graph_eligible(Some(rows)));
+    }
+    assert!(!graph_eligible(Some(super::MAX_ROWS + 1)));
 }

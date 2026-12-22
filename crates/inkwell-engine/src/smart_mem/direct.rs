@@ -23,11 +23,13 @@ pub(super) struct Direct {
 impl Direct {
     pub(super) fn free_slots(&self) -> usize { self.free.len() }
     pub(super) fn resident_slots(&self) -> usize { self.slots.len() }
+    pub(super) fn cap(&self) -> usize { self.slots.len() + self.free.len() }
+    pub(super) fn has_free(&self) -> bool { !self.free.is_empty() }
     pub(super) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
 
     fn configure(&mut self, slots: usize, stride: usize) {
         if slots == 0 { return; }
-        let Ok(events) = (0..256).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>() else { return; };
+        let Ok(events) = (0..1024).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>() else { return; };
         let Ok(free) = PinnedBlock::fixed_pool(slots, stride) else { return; };
         self.free = free;
         self.events = events;
@@ -54,6 +56,28 @@ impl Direct {
         self.slots.insert(slot, Arc::new(Resident { bytes, epoch: self.epoch }));
         true
     }
+
+    pub(super) fn swap_pin(
+        &mut self,
+        hot_slot: usize,
+        hot_src: &[u8],
+        victim_slot: usize,
+        mut write_victim: impl FnMut(&[u8]),
+    ) -> bool {
+        if self.leased(victim_slot) {
+            return false;
+        }
+        let Some(victim) = self.slots.remove(&victim_slot) else {
+            return false;
+        };
+        let mut bytes = Arc::try_unwrap(victim).expect("leased slots cannot be evicted").bytes;
+        let len = hot_src.len();
+        write_victim(&bytes.as_slice()[..len]);
+        bytes.as_mut_slice()[..len].copy_from_slice(hot_src);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.slots.insert(hot_slot, Arc::new(Resident { bytes, epoch: self.epoch }));
+        true
+    }
 }
 
 impl SmartMemory {
@@ -78,6 +102,10 @@ impl SmartMemory {
         Ok(())
     }
 
+    pub(crate) fn has_direct_hit(&self, key: Key) -> bool {
+        self.keys.get(&key).is_some_and(|&slot| self.direct.is_pinned(slot))
+    }
+
     pub(crate) fn lease_direct(&mut self, key: Key) -> Option<Lease> {
         let slot = *self.keys.get(&key)?;
         let resident = Arc::clone(self.direct.slots.get(&slot)?);
@@ -92,8 +120,9 @@ impl SmartMemory {
 }
 
 fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: usize, reserve: usize) -> usize {
-    let cap = cap_mib.unwrap_or(2800).saturating_mul(MIB);
-    let spare = available.saturating_sub(reserve).saturating_sub(512 * MIB);
+    let cap = cap_mib.unwrap_or(5120).saturating_mul(MIB);
+    let headroom = if cap_mib.is_some() { 512 * MIB } else { 1024 * MIB };
+    let spare = available.saturating_sub(reserve).saturating_sub(headroom);
     total.min(cap.min(spare) / stride)
 }
 
@@ -125,6 +154,39 @@ fn pressure_discards_anonymous_slots_before_pinned_slots() {
     assert_eq!(out, [1; 4096]);
     assert!(!cache.has_hit((0, 2)));
     assert!(!cache.has_hit((0, 3)));
+}
+
+#[test]
+fn paid_pinned_slots_stay_usable_under_pressure_and_hot_slab_promotes() {
+    let _gpu = inkwell_cuda::GpuContext::open(0).expect("native CUDA test");
+    let mut cache = SmartMemory::new("auto", 4, 4096).expect("cache");
+    cache.direct.configure(2, cache.slab.stride);
+    cache.reserve = 3072 * MIB;
+    // Severe pressure before any admission must still allow filling the 2 paid-for pinned slots.
+    cache.update(&super::PressureSample { available: 2048 * MIB, ..Default::default() });
+    assert_eq!(cache.target, 2);
+    assert!(cache.admit((0, 0), &[10; 4096]));
+    assert!(cache.admit((0, 1), &[11; 4096]));
+    assert_eq!(cache.direct.resident_slots(), 2);
+    // Admit two more into the slab while Active, then hit (0, 2) twice to promote it.
+    cache.tier = Some(super::MemoryTier::RamActive);
+    cache.target = 4;
+    assert!(cache.admit((0, 2), &[12; 4096]));
+    assert!(cache.admit((0, 3), &[13; 4096]));
+    assert!(!cache.has_direct_hit((0, 2)));
+    let mut out = [0; 4096];
+    assert!(cache.copy_hit((0, 2), &mut out)); // 1st hit sets touched
+    assert_eq!(out, [12; 4096]);
+    assert!(!cache.has_direct_hit((0, 2)));
+    assert!(cache.copy_hit((0, 2), &mut out)); // 2nd hit promotes to pinned
+    assert_eq!(out, [12; 4096]);
+    assert!(cache.has_direct_hit((0, 2)));
+    assert!(!cache.has_direct_hit((0, 0)));
+    // Both promoted and demoted experts preserve exact bytes.
+    assert!(cache.copy_hit((0, 0), &mut out));
+    assert_eq!(out, [10; 4096]);
+    assert!(cache.copy_hit((0, 2), &mut out));
+    assert_eq!(out, [12; 4096]);
 }
 
 pub(crate) struct Lease {

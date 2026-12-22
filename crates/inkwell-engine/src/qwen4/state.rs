@@ -52,8 +52,10 @@ pub struct AttnState {
     pub cells: usize,
     /// pool accumulator over the pool being filled (128 `idx_key` values)
     pub acc: Vec<f32>,
-    /// GPU storage for the partial pool during batched prefill.
+    /// GPU storage for the partial pool during batched prefill / dense decode.
     pub acc_dev: DeviceSlice,
+    /// Per-row snapshots of `acc_dev` for exact dense-decode rollback.
+    pub acc_snaps: Vec<DeviceSlice>,
     /// Whether the GPU copy is authoritative for a nonempty partial pool.
     pub acc_on_device: bool,
     /// cells in the accumulator
@@ -138,14 +140,14 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("moe_act", rows * k::N_EXPERT_USE * 512, f),
         ("moe_xh", rows * k::N_EXPERT_USE * 2 * 4 * 2048, f),
         ("moe_islot", rows * k::N_EXPERT_USE, 4),
-        ("moe_ipairs", rows * k::N_EXPERT_USE * 4, 4),
+        ("moe_ipairs", rows * k::N_EXPERT_USE * super::moe::NP_MAX, 4),
         ("moe_inp", rows * k::N_EXPERT_USE, 4),
-        ("moe_host_desc", rows * k::N_EXPERT_USE * (2 + super::moe::NP_MAX) + 2 * super::moe::NP_MAX, 4),
+        ("moe_host_desc", (rows * k::N_EXPERT_USE * (2 + super::moe::NP_MAX) + 2 * super::moe::NP_MAX) * (1 + super::moe::MAX_FILL_CHUNKS), 4),
         // device-pager route outputs: per-item expert id, fill flag
         ("moe_iexp", rows * k::N_EXPERT_USE, 4),
         ("moe_imiss", rows * k::N_EXPERT_USE, 4),
-        // per-np-class [base, count] pairs the fused launches read (4 pairs)
-        ("moe_seg", 8, 4),
+        // per-np-class [base, count] pairs the fused launches read (NP_MAX pairs)
+        ("moe_seg", super::moe::NP_MAX * 2, 4),
         // routed-expert chain scratch (distinct from the shared expert's)
         ("r_gu", rows * 2 * 512, f),
         ("r_act", rows * 512, f),

@@ -111,11 +111,15 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Verification and Benchmarks
 
-Run the CPU tests, strict Clippy, and baseline ISA checks without CUDA:
+Run the CPU tests, evaluator unit tests, strict Clippy, and baseline ISA checks without CUDA:
 
 ```sh
 sh scripts/verify-cpu.sh
 ```
+
+The evaluator tests require the dependencies listed in
+[`eval/README.md`](eval/README.md). Set `SKIP_EVAL_TESTS=1` to skip them, for
+example in a CI job that runs them separately.
 
 On a CUDA host, verify native tests and greedy CLI parity. The build uses `INKWELL_NVCC_CXX`, then `CXX`, then `g++` on PATH. Set `INKWELL_NVCC_CXX` if the default compiler is incompatible with your CUDA toolkit.
 
@@ -123,14 +127,17 @@ On a CUDA host, verify native tests and greedy CLI parity. The build uses `INKWE
 scripts/verify-gpu.sh --model /path/to/checkpoint --inkwell-bin ./target/release/inkwell
 ```
 
-For low-level diagnostics only, use the legacy benchmark or compare with a frozen diagnostic baseline:
+The unified benchmark suite for both Qwen4 and Inkling is
+[`eval/evaluator.py`](eval/evaluator.py). It runs the canonical `pi-html-v1`,
+`decode-turn-v1`, and `prefill-turn-v1` workloads in `official` mode (trusted
+manifest and anchor) or `diagnostic` mode (local comparisons without an anchor):
 
 ```sh
-INKWELL_BIN=./target/release/inkwell bash scripts/official-bench.sh --model /path/to/checkpoint --ctx 65536
-scripts/hillclimb.sh --model /path/to/checkpoint --ctx 65536 --baseline benchmarks/baselines/gtx1060-qwen4-64k.json
+python3 -B eval/evaluator.py official --help
+python3 -B eval/evaluator.py diagnostic --help
 ```
 
-For the paired HTML-edit evaluation, see [the official developer loop](docs/BENCHMARK_POLICY.md#developer-loop). The [diagnostic baseline instructions](benchmarks/baselines/README.md) cover the legacy kernel loop.
+See [the benchmark policy](docs/BENCHMARK_POLICY.md#developer-loop) and [`eval/README.md`](eval/README.md) for the official developer loop, workload details, and isolation requirements.
 
 ## Workspace Layout
 

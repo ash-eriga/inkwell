@@ -6,9 +6,9 @@
 // pairs. `ch2_run` covers the 3-bit-class rates (kk 3..8); `sgemv_run` is the
 // shipped stream core for the rest.
 //
-// The cubin's SASS patcher retires the low-half XMAD of U*0x83dc; this C++
-// `ch2_mul16_hi` masks the garbage low half instead, staying bit-exact with
-// `sgemv_run`'s mul16.
+// `ch2_mul16_hi/lo` compute the selected 16-bit half times 0x83DCD12D with
+// two 16x16 products and a shifted add (ptxas: 2 XMAD + LEA.HI), bit-exact
+// with `sgemv_run`'s mul16.
 
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -17,24 +17,31 @@
 
 namespace exl3ch2 {
 
-// (w & 0xffff) * 0x83DCD12D mod 2^32, both half products kept.
+// Selected 16-bit half * 0x83DCD12D mod 2^32. Two 16x16 multiplies plus
+// one funnel shift/add (ptxas folds shift+add to LEA.HI) instead of the
+// three-XMAD mask form.
 __device__ __forceinline__ uint32_t ch2_mul16_lo(uint32_t U) {
-    uint32_t r;
-    asm("{\n\t.reg .u16 lo, hi;\n\t.reg .u32 t, p;\n\tmov.b32 {lo, hi}, %1;\n\tmul.wide.u16 t, lo, 0xd12d;\n\tmul.wide.u16 p, lo, 0x83dc;\n\tmov.b32 p, {0, p};\n\tadd.u32 %0, p, t;\n\t}"
-        : "=r"(r)
-        : "r"(U));
-    return r;
+    uint32_t p;
+    asm("{\n\t.reg .u16 w, hi;\n\t.reg .u32 t, h;\n\t"
+        "mov.b32 {w, hi}, %1;\n\t"
+        "mul.wide.u16 t, w, 0xd12d;\n\t"
+        "mul.wide.u16 h, w, 0x83dc;\n\t"
+        "shf.l.wrap.b32 h, 0, h, 16;\n\t"
+        "add.u32 %0, h, t;\n\t}"
+        : "=r"(p) : "r"(U));
+    return p;
 }
 
 __device__ __forceinline__ uint32_t ch2_mul16_hi(uint32_t U) {
-    uint32_t t;
-    asm("{\n\t.reg .u16 lo, hi;\n\tmov.b32 {lo, hi}, %1;\n\tmul.wide.u16 %0, hi, 0xd12d;\n\t}"
-        : "=r"(t)
-        : "r"(U));
-    // The cubin's SASS patcher retires the low-half XMAD of U*0x83dc; without
-    // it the garbage low half pollutes the product through carries, so mask
-    // it here to stay bit-exact with sgemv_run's mul16.
-    return (U & 0xffff0000u) * 0x83dcu + t;
+    uint32_t p;
+    asm("{\n\t.reg .u16 lo, w;\n\t.reg .u32 t, h;\n\t"
+        "mov.b32 {lo, w}, %1;\n\t"
+        "mul.wide.u16 t, w, 0xd12d;\n\t"
+        "mul.wide.u16 h, w, 0x83dc;\n\t"
+        "shf.l.wrap.b32 h, 0, h, 16;\n\t"
+        "add.u32 %0, h, t;\n\t}"
+        : "=r"(p) : "r"(U));
+    return p;
 }
 
 __device__ __forceinline__ float ch2_bs_f32(uint32_t p) {
@@ -117,7 +124,7 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #pragma unroll 4
             for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
                 const int kb = a * 16 + (t & 3) * 4;
-                const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + static_cast<size_t>(a) * stride + w0);
+                const uint32_t W0 = __ldg(rp0);
                 const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, shfl_w1);
                 const uint32_t hi = __funnelshift_l(W1, W0, o);
                 uint32_t pp[8];
@@ -135,7 +142,7 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #pragma unroll 4
             for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
                 const int kb = a * 16 + (t & 3) * 4;
-                const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + static_cast<size_t>(a) * stride + w0);
+                const uint32_t W0 = __ldg(rp0);
                 const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, shfl_w1);
                 const uint32_t hi = __funnelshift_l(W1, W0, o);
                 uint32_t pp[8];
@@ -152,7 +159,7 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #pragma unroll 4
         for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride) {
             const int kb = a * 16 + (t & 3) * 4;
-            const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + static_cast<size_t>(a) * stride + w0);
+            const uint32_t W0 = __ldg(rp0);
             const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, (t + 1) & 31);
             const uint32_t u04 = __funnelshift_l(W1, W0, 20);
             const uint32_t u26 = __funnelshift_l(W1, W0, 28);
@@ -176,7 +183,7 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #pragma unroll 4
         for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride, rp1 += stride, rp2 += stride) {
             const int kb = a * 16 + (t & 3) * 4;
-            const uint32_t W0 = TN ? __ldg(rp0) : __ldg(p + static_cast<size_t>(a) * stride + w0);
+            const uint32_t W0 = __ldg(rp0);
             const uint32_t W1 = DIRECT ? __ldg(rp1) : __shfl_sync(0xffffffffu, W0, ch2_generic_donor<KA, H>(t, 1));
             const uint32_t W2 = NEEDS_W2 ? (DIRECT ? __ldg(rp2) : __shfl_sync(0xffffffffu, W0, ch2_generic_donor<KA, H>(t, 2))) : W1;
             const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
@@ -190,6 +197,52 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
     }
 #undef CH2_ACCUM8
 #undef SG_D
+}
+
+// Dual-row KA=4 (4-bit) stream-decode core for the LoopCD unembed pair: the
+// trellis words and byte-sum windows are decoded once per K tile and feed two
+// input rows, so each output row keeps the exact arithmetic order of
+// ch2_run_impl<4,0,0,false>.
+template <int TN = 0>
+__device__ __forceinline__ void ch2_run_dual_ka4(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                                 int tk_lo, int tk_hi,
+                                                 const float* __restrict__ xs0,
+                                                 const float* __restrict__ xs1,
+                                                 float& a0, float& a1,
+                                                 float& b0, float& b1) {
+    constexpr int KA = 4;
+    constexpr int NW = 8 * KA;
+    const int t = static_cast<int>(threadIdx.x) & 31;
+    constexpr int R = 32 * NW;
+    int B = (8 * t + 1) * KA - 16;
+    if (B < 0) B += R;
+    const int w0 = B >> 5;
+    const size_t stride = static_cast<size_t>(TN ? TN : tn) * NW;
+    const uint32_t* p = tb + static_cast<size_t>(tn_i) * NW;
+    const uint32_t* rp0 = p + static_cast<size_t>(tk_lo) * stride + w0;
+#pragma unroll 4
+    for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride) {
+        const int kb = a * 16 + (t & 3) * 4;
+        const uint32_t W0 = __ldg(rp0);
+        const uint32_t W1 = __shfl_sync(0xffffffffu, W0, (t + 1) & 31);
+        const uint32_t u04 = __funnelshift_l(W1, W0, 20);
+        const uint32_t u26 = __funnelshift_l(W1, W0, 28);
+        const uint32_t p15 = __byte_perm(W0, W1, 0x0765u);
+        const float f0 = ch2_bs_f32(ch2_mul16_hi(u04));
+        const float f1 = ch2_bs_f32(ch2_mul16_hi(p15));
+        const float f2 = ch2_bs_f32(ch2_mul16_hi(u26));
+        const float f3 = ch2_bs_f32(ch2_mul16_hi(W1));
+        const float f4 = ch2_bs_f32(ch2_mul16_lo(u04));
+        const float f5 = ch2_bs_f32(ch2_mul16_lo(p15));
+        const float f6 = ch2_bs_f32(ch2_mul16_lo(u26));
+        const float f7 = ch2_bs_f32(ch2_mul16_lo(W1));
+        const float4 xv0 = *reinterpret_cast<const float4*>(&xs0[kb]);
+        const float4 xv1 = *reinterpret_cast<const float4*>(&xs1[kb]);
+        a0 = fmaf(xv0.x, f0, a0); a0 = fmaf(xv0.y, f1, a0); a0 = fmaf(xv0.z, f2, a0); a0 = fmaf(xv0.w, f3, a0);
+        a1 = fmaf(xv0.x, f4, a1); a1 = fmaf(xv0.y, f5, a1); a1 = fmaf(xv0.z, f6, a1); a1 = fmaf(xv0.w, f7, a1);
+        b0 = fmaf(xv1.x, f0, b0); b0 = fmaf(xv1.y, f1, b0); b0 = fmaf(xv1.z, f2, b0); b0 = fmaf(xv1.w, f3, b0);
+        b1 = fmaf(xv1.x, f4, b1); b1 = fmaf(xv1.y, f5, b1); b1 = fmaf(xv1.z, f6, b1); b1 = fmaf(xv1.w, f7, b1);
+    }
 }
 
 // TN dispatch: the fused-kernel callers see tn 72 (n=1152) or 144 (n=2304);
@@ -220,9 +273,9 @@ __device__ __forceinline__ void sgemv_run(const uint32_t* __restrict__ tb, int t
     const int r0 = 2 * (t & 3);
     const size_t stride = static_cast<size_t>(tn) * NW;
     const uint32_t* p = tb + static_cast<size_t>(tn_i) * NW;
+    const uint32_t* q = p + static_cast<size_t>(tk_lo) * stride;
 #pragma unroll 4
-    for (int a = tk_lo; a < tk_hi; ++a) {
-        const uint32_t* q = p + static_cast<size_t>(a) * stride;
+    for (int a = tk_lo; a < tk_hi; ++a, q += stride) {
         const int kb = a * 16 + r0;
         const uint32_t W0 = __ldg(q + w0), W1 = __ldg(q + w1), W2 = __ldg(q + w2);
         const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);

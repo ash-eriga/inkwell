@@ -87,11 +87,14 @@ impl SmartRamSlab {
         #[cfg(not(unix))]
         { Some(Self { map: vec![None; slots], stride: bytes }) }
     }
-    fn copy(&self, slot: usize, dst: &mut [u8]) {
+    fn slice(&self, slot: usize, len: usize) -> &[u8] {
         #[cfg(unix)]
-        dst.copy_from_slice(&self.map[slot * self.stride..slot * self.stride + dst.len()]);
+        { &self.map[slot * self.stride..slot * self.stride + len] }
         #[cfg(not(unix))]
-        dst.copy_from_slice(self.map[slot].as_deref().expect("resident slot"));
+        { &self.map[slot].as_deref().expect("resident slot")[..len] }
+    }
+    fn copy(&self, slot: usize, dst: &mut [u8]) {
+        dst.copy_from_slice(self.slice(slot, dst.len()));
     }
     fn write(&mut self, slot: usize, src: &[u8]) {
         #[cfg(unix)]
@@ -121,6 +124,8 @@ pub(crate) struct SmartMemory {
     slots: Vec<Option<(Key, bool)>>,
     free: Vec<usize>,
     hand: usize,
+    pin_hand: usize,
+    slot_bytes: usize,
     reserve: usize,
     target: usize,
     tier: Option<MemoryTier>,
@@ -139,7 +144,7 @@ impl SmartMemory {
         };
         if max == 0 { return None; }
         let mut cache = Self { direct: direct::Direct::default(), slab: SmartRamSlab::new(max, bytes)?, keys: HashMap::new(),
-            slots: vec![None; max], free: (0..max).rev().collect(), hand: 0, reserve,
+            slots: vec![None; max], free: (0..max).rev().collect(), hand: 0, pin_hand: 0, slot_bytes: bytes, reserve,
             target: 0, tier: None, last: Instant::now(), last_warning: None };
         cache.sample(Sample::Immediate);
         Some(cache)
@@ -162,8 +167,9 @@ impl SmartMemory {
         let psi = psi_full.max(psi_some);
         let old_tier = self.tier;
         let resident = self.keys.len();
+        let direct_cap = self.direct.cap();
         let severe = avail < self.reserve || psi >= 20.0;
-        let mut target = resident;
+        let target;
         let tier = if self.slots.is_empty() {
             target = 0;
             MemoryTier::SsdOffload
@@ -172,21 +178,27 @@ impl SmartMemory {
             if psi >= 20.0 {
                 deficit = deficit.max(resident.saturating_mul(self.slab.stride) / 4).max(256 * MIB);
             }
-            // Removing a pinned expert only returns its buffer to the pool.
+            // Pre-allocated pinned slots are already deducted from MemAvailable.
             target = resident.saturating_sub(deficit.div_ceil(self.slab.stride))
-                .max(self.direct.resident_slots());
+                .max(direct_cap);
             if target == 0 { MemoryTier::SsdOffload } else { MemoryTier::RamConstrained }
         } else {
             match old_tier {
                 Some(MemoryTier::SsdOffload) if spare < 768 * MIB || psi >= 8.0 => {
-                    target = 0;
-                    MemoryTier::SsdOffload
+                    target = direct_cap;
+                    if target == 0 { MemoryTier::SsdOffload } else { MemoryTier::RamConstrained }
                 }
-                Some(MemoryTier::RamConstrained) if spare < 640 * MIB || psi >= 8.0 => MemoryTier::RamConstrained,
-                _ if spare < 384 * MIB || psi >= 12.0 => MemoryTier::RamConstrained,
+                Some(MemoryTier::RamConstrained) if spare < 640 * MIB || psi >= 8.0 => {
+                    target = resident.max(direct_cap);
+                    MemoryTier::RamConstrained
+                }
+                _ if spare < 384 * MIB || psi >= 12.0 => {
+                    target = resident.max(direct_cap);
+                    MemoryTier::RamConstrained
+                }
                 _ => {
                     let grow = spare.saturating_sub(512 * MIB).saturating_mul(3) / 4 / self.slab.stride;
-                    target = resident.saturating_add(grow).saturating_add(self.direct.free_slots()).min(self.slots.len());
+                    target = resident.saturating_add(grow).saturating_add(self.direct.free_slots()).max(direct_cap).min(self.slots.len());
                     MemoryTier::RamActive
                 }
             }
@@ -246,20 +258,95 @@ impl SmartMemory {
         None
     }
 
-    pub(crate) fn copy_hit(&mut self, key: Key, dst: &mut [u8]) -> bool {
-        let Some(&i) = self.keys.get(&key) else { return false; };
+    pub(crate) fn promote_if_hot(&mut self, hot_slot: usize) {
+        if self.direct.is_pinned(hot_slot) || self.direct.cap() == 0 {
+            return;
+        }
+        let len = self.slot_bytes;
+        if self.direct.has_free() {
+            if self.direct.admit(hot_slot, self.slab.slice(hot_slot, len), self.reserve) {
+                self.slab.release(hot_slot);
+            }
+            return;
+        }
+        let n = self.slots.len();
+        for _ in 0..n.saturating_mul(2) {
+            let v = self.pin_hand;
+            self.pin_hand = (v + 1) % n;
+            if v == hot_slot || !self.direct.is_pinned(v) || self.direct.leased(v) {
+                continue;
+            }
+            let Some((_, touched)) = self.slots[v].as_mut() else {
+                continue;
+            };
+            if std::mem::replace(touched, false) {
+                continue;
+            }
+            let slab = &mut self.slab;
+            let src_len = len;
+            #[cfg(unix)]
+            let swapped = {
+                // SAFETY: `hot_slot` and `v` are distinct slot indices; `slab.stride >= src_len`.
+                let base = slab.map.as_mut_ptr();
+                let hot_ptr = unsafe { base.add(hot_slot * slab.stride) };
+                let vic_ptr = unsafe { base.add(v * slab.stride) };
+                let hot_slice = unsafe { std::slice::from_raw_parts(hot_ptr, src_len) };
+                let vic_slice = unsafe { std::slice::from_raw_parts_mut(vic_ptr, src_len) };
+                self.direct.swap_pin(hot_slot, hot_slice, v, |pin_bytes| {
+                    vic_slice.copy_from_slice(pin_bytes);
+                })
+            };
+            #[cfg(not(unix))]
+            let swapped = {
+                let hot_buf = slab.map[hot_slot].as_deref().expect("resident hot slot").to_vec();
+                self.direct.swap_pin(hot_slot, &hot_buf, v, |pin_bytes| {
+                    slab.map[v] = Some(pin_bytes.into());
+                })
+            };
+            if swapped {
+                if self.tier != Some(MemoryTier::RamActive) {
+                    slab.release(hot_slot);
+                }
+                crate::qwen4::profile::count("smart_pin_swaps", 1);
+            }
+            return;
+        }
+    }
+
+    pub(crate) fn tier_rank(&self, key: Key) -> u8 {
+        match self.keys.get(&key) {
+            Some(&slot) if self.direct.is_pinned(slot) => 0,
+            Some(_) => 1,
+            None => 2,
+        }
+    }
+
+    pub(crate) fn copy_hit_deferred(&mut self, key: Key, dst: &mut [u8]) -> (bool, Option<usize>) {
+        let Some(&i) = self.keys.get(&key) else { return (false, None); };
         if let Some(bytes) = self.direct.bytes(i, dst.len()) { dst.copy_from_slice(bytes); }
         else { self.slab.copy(i, dst); }
-        self.slots[i].as_mut().expect("resident slot").1 = true;
-        true
+        let was_touched = std::mem::replace(&mut self.slots[i].as_mut().expect("resident slot").1, true);
+        let promote = (was_touched && !self.direct.is_pinned(i)).then_some(i);
+        (true, promote)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_hit(&mut self, key: Key, dst: &mut [u8]) -> bool {
+        let (hit, promote) = self.copy_hit_deferred(key, dst);
+        if let Some(i) = promote {
+            self.promote_if_hot(i);
+        }
+        hit
     }
 
     pub(crate) fn admit(&mut self, key: Key, src: &[u8]) -> bool {
-        if self.target == 0 || self.keys.contains_key(&key) { return false; }
+        let free_pin = self.direct.has_free();
+        if (!free_pin && self.target == 0) || self.keys.contains_key(&key) { return false; }
         let full = self.keys.len() >= self.target;
         match self.tier {
             Some(MemoryTier::RamActive) => {}
-            Some(MemoryTier::RamConstrained) if full => {}
+            Some(MemoryTier::RamConstrained) if full || free_pin => {}
+            _ if free_pin => {}
             _ => return false,
         }
         // Replacement reuses the resident pages; only pressure trimming discards them.
@@ -282,7 +369,7 @@ impl SmartMemory {
     }
 
     pub(crate) fn admit_scan(&mut self, key: Key, src: &[u8]) -> bool {
-        self.can_preload() && self.admit(key, src)
+        (self.can_preload() || self.direct.has_free()) && self.admit(key, src)
     }
 }
 

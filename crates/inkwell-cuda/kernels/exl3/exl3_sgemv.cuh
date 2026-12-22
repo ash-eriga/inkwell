@@ -28,15 +28,10 @@ namespace exl3 {
 
 namespace sgemv {
 
-// (w & 0xffff) * 0x83DCD12D mod 2^32, via two 16-bit lane multiplies: ptxas
-// keeps this the fast mul.wide.u16 + shift-add form (the full 32x32 IMAD is
-// measurably slower on sm_61).
+// (w & 0xffff) * 0x83DCD12D mod 2^32; exl3::mul16_low emits two 16-bit
+// multiplies plus a funnel shift that ptxas folds to 2 XMAD + LEA.HI.
 __device__ __forceinline__ uint32_t mul16(uint32_t U) {
-    uint32_t r;
-    asm("{\n\t.reg .u16 lo, hi;\n\t.reg .u32 t, p;\n\tmov.b32 {lo, hi}, %1;\n\tmul.wide.u16 t, lo, 0xd12d;\n\tmul.wide.u16 p, lo, 0x83dc;\n\tmov.b32 p, {0, p};\n\tadd.u32 %0, p, t;\n\t}"
-        : "=r"(r)
-        : "r"(U));
-    return r;
+    return mul16_low(U);
 }
 
 // Window j (16 bits, MSB-first) of the 64-bit stream hi:lo; D is compile-time.
@@ -120,6 +115,88 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
         }
         if (a < tk_hi) row(a);
     }
+}
+
+// Same row decode/accumulation as run(), with the row pointer and k-block
+// offset carried across iterations instead of remultiplying row*stride.
+// Callers whose kernel budget allows the extra registers (gate_split,
+// down_specialized) opt in; the generic-rate MoE gemv kernels keep run()'s
+// smaller live set.
+template <int KA, int H, int NC>
+__device__ __forceinline__ void run_ptr(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                        int tk_lo, int tk_hi, const float* __restrict__ xs,
+                                        int xstride, int x_off, float (&a0)[NC], float (&a1)[NC]) {
+    constexpr int NW = 8 * KA + 4 * H;
+    const int t = static_cast<int>(threadIdx.x) & 31;
+    constexpr int R = 32 * NW;
+    int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
+    if (B < 0) B += R;
+    const int w0 = B >> 5, o = B & 31;
+    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
+    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const int r0 = 2 * (t & 3);
+    const size_t stride = static_cast<size_t>(tn) * NW;
+    const uint32_t* q = tb + static_cast<size_t>(tn_i) * NW
+                           + static_cast<size_t>(tk_lo) * stride;
+    int kb = r0;
+    const auto row = [&](const uint32_t* qrow, int kbo) {
+        const uint32_t W0 = __ldg(qrow + w0), W1 = __ldg(qrow + w1), W2 = __ldg(qrow + w2);
+        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
+        uint32_t pp[8];
+#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
+        pp[0] = mul16(win<SG_D(0)>(hi, lo));
+        pp[1] = mul16(win<SG_D(1)>(hi, lo));
+        pp[2] = mul16(win<SG_D(2)>(hi, lo));
+        pp[3] = mul16(win<SG_D(3)>(hi, lo));
+        pp[4] = mul16(win<SG_D(4)>(hi, lo));
+        pp[5] = mul16(win<SG_D(5)>(hi, lo));
+        pp[6] = mul16(win<SG_D(6)>(hi, lo));
+        pp[7] = mul16(win<SG_D(7)>(hi, lo));
+#undef SG_D
+        float f[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) f[j] = static_cast<float>(static_cast<int>(bytesum_u32(pp[j], 0u)));
+#pragma unroll
+        for (int tt = 0; tt < NC; ++tt) {
+            const float2 xa = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kbo]);
+            const float2 xc = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kbo + 8]);
+            a0[tt] = fmaf(xa.x, f[0], a0[tt]);
+            a0[tt] = fmaf(xa.y, f[1], a0[tt]);
+            a0[tt] = fmaf(xc.x, f[2], a0[tt]);
+            a0[tt] = fmaf(xc.y, f[3], a0[tt]);
+            a1[tt] = fmaf(xa.x, f[4], a1[tt]);
+            a1[tt] = fmaf(xa.y, f[5], a1[tt]);
+            a1[tt] = fmaf(xc.x, f[6], a1[tt]);
+            a1[tt] = fmaf(xc.y, f[7], a1[tt]);
+        }
+    };
+    const int nrows = tk_hi - tk_lo;
+    if constexpr (NC == 5) {
+#pragma unroll 2
+        for (int r = 0; r < nrows; ++r, q += stride, kb += 16) row(q, kb);
+    } else if constexpr (NC == 1) {
+#pragma unroll 4
+        for (int r = 0; r < nrows; ++r, q += stride, kb += 16) row(q, kb);
+    } else {
+        int r = 0;
+        for (; r + 1 < nrows; r += 2) {
+            row(q, kb);
+            row(q + stride, kb + 16);
+            q += 2 * stride;
+            kb += 32;
+        }
+        if (r < nrows) row(q, kb);
+    }
+}
+
+template <int KA, int H, int NC, bool PTR>
+__device__ __forceinline__ void run_selected(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                             int tk_lo, int tk_hi, const float* __restrict__ xs,
+                                             int xstride, int x_off, float (&a0)[NC], float (&a1)[NC]) {
+    if constexpr (PTR)
+        run_ptr<KA, H, NC>(tb, tn, tn_i, tk_lo, tk_hi, xs, xstride, x_off, a0, a1);
+    else
+        run<KA, H, NC>(tb, tn, tn_i, tk_lo, tk_hi, xs, xstride, x_off, a0, a1);
 }
 
 // Per-m x stride in floats: NC*4 keeps each lane group's token floats
@@ -407,7 +484,8 @@ inline int dense_rate_index(int ka, int halfk) {
         case 2: return 0;
         case 3: return 1;
         case 4: return 2;
-        case 6: return 3;
+        case 5: return 3;
+        case 6: return 4;
         default: return -1;
     }
 }
@@ -431,7 +509,8 @@ inline void launch_strict(const uint32_t* trel, const float* xh, float* t,
         case 0: gemv_s_rate<NC, 2, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 1: gemv_s_rate<NC, 3, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 2: gemv_s_rate<NC, 4, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
-        case 3: gemv_s_rate<NC, 6, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
+        case 3: gemv_s_rate<NC, 5, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
+        case 4: gemv_s_rate<NC, 6, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         default: gemv_s<NC><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn, ka, halfk); break;
     }
 }

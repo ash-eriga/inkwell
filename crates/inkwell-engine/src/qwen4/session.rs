@@ -53,6 +53,9 @@ impl Engine {
             self.pager.clear_rolling();
         }
         self.sess = Sess::default();
+        if let Some(policy) = self.mtp_adaptive.as_mut() {
+            policy.reset();
+        }
     }
 
     /// One greedy decode token at the session's next position; returns its
@@ -77,6 +80,11 @@ impl Engine {
     }
 
     pub(crate) fn prefill_interruptible(&mut self, tokens: &[u32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
+        if self.sess.tokens.is_empty() {
+            if let Some(policy) = self.mtp_adaptive.as_mut() {
+                policy.reset();
+            }
+        }
         self.sources.sample_memory(crate::smart_mem::Sample::Immediate);
         prefill::run_interruptible(self, tokens, cancelled)
     }
@@ -196,7 +204,9 @@ impl Engine {
             }
         }
         self.place_embeddings(tokens)?;
+        self.group_fills.store(0, std::sync::atomic::Ordering::Relaxed);
         let snaps = self.plan.ple_snaps.clone();
+        let fills = &self.group_fills;
         let mut ctx = step::Ctx {
             w: &self.w,
             scratch: &self.scratch,
@@ -204,6 +214,8 @@ impl Engine {
             compute: &self.gpu.streams.compute,
             h2d: &self.gpu.streams.h2d,
             h2d_ev: &self.h2d_ev,
+            h2d_evs: &self.h2d_evs,
+            fills: Some(fills),
         };
         step::run_layers(
             &mut ctx,
@@ -235,6 +247,8 @@ impl Engine {
             compute: &self.gpu.streams.compute,
             h2d: &self.gpu.streams.h2d,
             h2d_ev: &self.h2d_ev,
+            h2d_evs: &self.h2d_evs,
+            fills: None,
         };
         step::run_layers(
             &mut ctx,

@@ -4,7 +4,7 @@ An official reward compares the actual release binaries on the same held-out tas
 
 The maintainer owns the workloads, seeds, quality policy, and baseline. Run official evaluations from a trusted checkout and runner, separate from the candidate. Keep holdout data, the oracle, timers and receipts inaccessible to the candidate. Enable required checks and code-owner approval in repository rules before treating CI or an official label as release authority. A developer-owned checkout can exercise the loop and produce diagnostics; it cannot attest to its own integrity.
 
-`scripts/official-bench.sh` (legacy name), `scripts/hillclimb.sh`, and engine examples are diagnostic. Greedy comparisons are correctness checks, not speed evidence. Keep RAM and desktop/offload measurements separate.
+`eval/evaluator.py` is the single benchmark suite for both Qwen4 and Inkling, in official and diagnostic modes. The canonical workloads are `pi-html-v1`, `decode-turn-v1`, and `prefill-turn-v1`. Lower-level tools such as `inkwell bench`, `qwen4_ref`, and crate microbenchmarks are kernel/engine diagnostics only, not benchmark suites. Greedy comparisons are correctness checks, not speed evidence. Keep RAM and desktop/offload measurements separate.
 
 ## Developer loop
 

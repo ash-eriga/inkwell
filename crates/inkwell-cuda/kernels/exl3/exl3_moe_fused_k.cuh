@@ -76,7 +76,7 @@ __device__ __forceinline__ void had_in_pairs(const float* x, const int* pairs,
 // with the per-expert chain keeps fused rows within the 1e-5 chain gate.
 // Lane results land in `tstage[j * tstage_stride + (tn_i - tile_base)*16
 // + (lane>>2)]` (+8); sx[tt][z] holds each row's per-z sum(x).
-template <int NP, int KA = 0>
+template <int NP, int KA = 0, bool PTR = false>
 __device__ __forceinline__ void sgemv_rounds(const uint32_t* trel, const float* xs,
                                              float* tstage, int tstage_stride,
                                              int tn, int tk, int ka,
@@ -105,18 +105,18 @@ __device__ __forceinline__ void sgemv_rounds(const uint32_t* trel, const float* 
                     a1[j] = 0.f;
                 }
                 if constexpr (KA != 0) {
-                    exl3::sgemv::run<KA, 0, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs,
+                    exl3::sgemv::run_selected<KA, 0, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs,
                                                tk * 16, tk_lo * 16, a0, a1);
                 } else switch (ka * 2 + halfk) {
-                    case 3: exl3::sgemv::run<1, 1, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
-                    case 4: exl3::sgemv::run<2, 0, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
-                    case 5: exl3::sgemv::run<2, 1, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
-                    case 6: exl3::sgemv::run<3, 0, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
-                    case 7: exl3::sgemv::run<3, 1, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
-                    case 8: exl3::sgemv::run<4, 0, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
-                    case 10: exl3::sgemv::run<5, 0, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
-                    case 11: exl3::sgemv::run<5, 1, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
-                    default: exl3::sgemv::run<6, 0, NP>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    case 3: exl3::sgemv::run_selected<1, 1, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    case 4: exl3::sgemv::run_selected<2, 0, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    case 5: exl3::sgemv::run_selected<2, 1, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    case 6: exl3::sgemv::run_selected<3, 0, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    case 7: exl3::sgemv::run_selected<3, 1, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    case 8: exl3::sgemv::run_selected<4, 0, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    case 10: exl3::sgemv::run_selected<5, 0, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    case 11: exl3::sgemv::run_selected<5, 1, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
+                    default: exl3::sgemv::run_selected<6, 0, NP, PTR>(trel, tn, tn_i, tk_lo, tk_hi, xs, tk * 16, tk_lo * 16, a0, a1); break;
                 }
 #pragma unroll
                 for (int j = 0; j < NP; ++j) {
@@ -172,7 +172,7 @@ __device__ __forceinline__ void q4_moe_gate_up_body(
     const int tid = static_cast<int>(threadIdx.x);
     const int np = item_np[item];
     if (np == 0) return;
-    const int* pairs = item_pairs + item * 4;
+    const int* pairs = item_pairs + item * 5;
     const long long off_t = proj ? off_ut : off_gt;
     const long long off_s = proj ? off_us : off_gs;
     const long long off_v = proj ? off_uv : off_gv;
@@ -289,7 +289,7 @@ __global__ void __launch_bounds__(256) q4_moe_down_kernel(
     const int tid = static_cast<int>(threadIdx.x);
     const int np = item_np[item];
     if (np == 0) return;
-    const int* pairs = item_pairs + item * 4;
+    const int* pairs = item_pairs + item * 5;
     const uint8_t* slot_base =
         bank + static_cast<long long>(item_slot[item]) * slot_bytes;
     const uint32_t* trel = reinterpret_cast<const uint32_t*>(slot_base + off_t);

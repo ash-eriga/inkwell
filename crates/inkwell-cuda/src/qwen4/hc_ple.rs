@@ -19,9 +19,15 @@ pub fn hc_up_pre_fused(w: &DeviceSlice, lo: &DeviceSlice, xn: &DeviceSlice,
         return Ok(false);
     }
     // SAFETY: extents and vector alignment are checked; these are disjoint HC planes.
+    let m = dim("hc_up_pre_fused", "rows", rows)?;
     unsafe {
+        if crate::q4cubin::hc_up_pre_m(
+            w.as_const_ptr().cast(), lo.as_f32(), xn.as_f32(), mixed.as_f32(), m, stream,
+        ) {
+            return Ok(true);
+        }
         inkwell_qwen4_hc_up_pre_fused(w.as_const_ptr().cast(), lo.as_f32(), xn.as_f32(),
-            mixed.as_f32(), dim("hc_up_pre_fused", "rows", rows)?, stream.raw());
+            mixed.as_f32(), m, stream.raw());
     }
     check("hc_up_pre_fused")?;
     Ok(true)

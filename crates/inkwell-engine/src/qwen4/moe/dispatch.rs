@@ -9,26 +9,55 @@ pub struct Route {
     pub slots: Vec<u32>,
     /// `(layer, expert, slot)` misses to stage
     pub fills: Vec<(u32, u32, u32)>,
+    /// bank slots with an in-flight `h2d` transfer (e.g. from speculative prefetch)
+    pub(crate) inflight_slots: Vec<u32>,
     pub(crate) staged: bool,
     pub(crate) scan: bool,
 }
 
 impl Route {
     pub(super) fn fill_mask(&self) -> Vec<bool> {
-        let fills: std::collections::HashSet<_> = self.fills.iter().map(|&(_, _, slot)| slot).collect();
-        self.slots.iter().map(|slot| fills.contains(slot)).collect()
+        let mut pending: std::collections::HashSet<u32> =
+            self.fills.iter().map(|&(_, _, slot)| slot).collect();
+        pending.extend(self.inflight_slots.iter().copied());
+        self.slots.iter().map(|slot| pending.contains(slot)).collect()
+    }
+
+    /// Whether any drawn slot has a weight transfer in flight (demand fill
+    /// or speculative prefetch).
+    pub(super) fn has_pending_transfers(&self) -> bool {
+        !self.fills.is_empty() || !self.inflight_slots.is_empty()
     }
 }
 
 #[test]
 fn fill_waves_cover_original_pairs_and_hits_do_not_alias_writes() {
     let route = Route { ids: vec![7, 8, 7, 9, 8], slots: vec![3, 5, 3, 4, 5],
-        fills: vec![(0, 8, 5)], staged: true, scan: false };
+        fills: vec![(0, 8, 5)], inflight_slots: Vec::new(), staged: true, scan: false };
     let mask = route.fill_mask();
     let (hits, misses): (Vec<_>, Vec<_>) = (0..route.slots.len()).partition(|&i| !mask[i]);
     assert_eq!(hits, [0, 2, 3]);
     assert_eq!(misses, [1, 4]);
     assert!(hits.iter().all(|&i| route.fills.iter().all(|&(_, _, dst)| dst != route.slots[i])));
+}
+
+#[test]
+fn pending_transfers_cover_fills_and_inflight_prefetch_slots() {
+    let mut route = Route {
+        ids: vec![7, 8, 9],
+        slots: vec![3, 5, 4],
+        fills: Vec::new(),
+        inflight_slots: Vec::new(),
+        staged: false,
+        scan: false,
+    };
+    assert!(!route.has_pending_transfers());
+    route.fills.push((0, 8, 5));
+    assert!(route.has_pending_transfers());
+    route.fills.clear();
+    route.inflight_slots.push(5);
+    assert!(route.has_pending_transfers());
+    assert_eq!(route.fill_mask(), [false, true, false]);
 }
 
 /// The router's draws to the host: one D2H sync plus the pager's slot
@@ -58,12 +87,14 @@ pub fn route_ids(
     pager.resolve_into(layer, &ids_u32, &mut slots);
     let mut fills: Vec<(u32, u32, u32)> = Vec::new();
     pager.drain_fills(&mut fills);
+    pager.clear_evictions();
     profile::count("moe_fills", fills.len() as u64);
     profile::mark("moe_pager", compute)?;
     Ok(Route {
         ids: ids_u32,
         slots,
         fills,
+        inflight_slots: Vec::new(),
         staged: false,
         scan: false,
     })
@@ -102,6 +133,7 @@ pub fn experts_forward(
     h2d: &CudaStream,
     compute: &CudaStream,
     ev: &CudaEvent,
+    evs: &[CudaEvent],
     scratch: &Scratch,
     dp: Option<&Dp>,
 ) -> Result<()> {
@@ -112,7 +144,7 @@ pub fn experts_forward(
         && !*NO_FUSED.get_or_init(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_NOFUSED").is_ok());
     if fused {
         run_fused(
-            w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev,
+            w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev, evs,
             scratch, dp,
         )?;
         profile::mark("moe_chain", compute)?;
@@ -165,14 +197,14 @@ pub fn experts_forward(
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream,
     // host copies in parallel).
     if !route.staged {
-        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, route.scan)?;
+        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, route.scan, None)?;
     }
     // The bank writes land on the h2d stream; the event the compute stream
-    // waits on orders them before the miss decodes below read the bank, and
-    // bounds the staged pinned blocks before the ring rewinds. The host
-    // moves on immediately: the copy tail overlaps the hit chains still
-    // running on the compute stream.
-    if !fills.is_empty() {
+    // waits on orders them (and any still-in-flight prefetched slots) before
+    // the miss decodes below read the bank, and bounds the staged pinned
+    // blocks before the ring rewinds. The host moves on immediately: the
+    // copy tail overlaps the hit chains still running on the compute stream.
+    if route.has_pending_transfers() {
         ev.record(h2d)?;
         compute.wait_event(ev)?;
     }

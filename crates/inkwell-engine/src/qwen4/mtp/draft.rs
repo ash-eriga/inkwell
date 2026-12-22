@@ -1,4 +1,4 @@
-use super::{Engine, Result, MTP_KV_POS, upload_emb_async, entry, profile, hc_mix_one, attn_prefix, attend, moe_half, set_res_in, DraftToken, head_one, upload_emb, k, RowMarks};
+use super::{Engine, Result, MTP_KV_POS, upload_emb_async, run_d0, run_d1, HeadOut, profile, attn_prep_append, attend, DraftToken, issue_token_readback, upload_emb, k, RowMarks};
 
 /// One draft node: the entry, the attention half (its own ring append), the
 /// `MoE` half and the head; the proposal lands in the returned
@@ -7,7 +7,7 @@ use super::{Engine, Result, MTP_KV_POS, upload_emb_async, entry, profile, hc_mix
 ///
 /// # Errors
 /// Any kernel failure.
-pub(super) fn draft_node(e: &mut Engine, token: u32, pos: usize) -> Result<()> {
+pub(super) fn draft_node(e: &mut Engine, token: u32, pos: usize, out: HeadOut) -> Result<(inkwell_cuda::DeviceSlice, usize)> {
     // ring bookkeeping: the node appends at `base + len`
     if e.sess.mtp_len == 0 {
         e.sess.mtp_base = pos;
@@ -19,36 +19,22 @@ pub(super) fn draft_node(e: &mut Engine, token: u32, pos: usize) -> Result<()> {
     }
     let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
     upload_emb_async(e, token)?;
-    entry(e)?;
+    let inj = run_d0(e)?;
     profile::mark("d_entry", &e.gpu.streams.compute)?;
-    let inj = hc_mix_one(e, 0, &e.scratch.all("m_res_a"))?;
-    attn_prefix(e, pos, slot)?;
+    attn_prep_append(e, pos, slot)?;
     profile::mark("d_qkv", &e.gpu.streams.compute)?;
     attend(e, &inj, CellInput::Chain)?;
     profile::mark("d_attend", &e.gpu.streams.compute)?;
-    // hc_post wrote the attention half in place, so the FFN half mixes the
-    // same plane.
-    let inj2 = hc_mix_one(e, 1, &e.scratch.all("m_res_a"))?;
-    moe_half(e, &inj2)?;
-    profile::mark("d_moe", &e.gpu.streams.compute)?;
-    Ok(())
-}
-
-pub(super) fn finish_node(e: &mut Engine) -> Result<()> {
-    // The link's residual hand-off needs no token: enqueue the D2D while the
-    // argmax copy is in flight, then spin for the proposal.
-    let res_a = e.scratch.all("m_res_a");
-    set_res_in(e, &res_a)?;
+    let res = run_d1(e, &inj, out)?;
     profile::mark("d_head", &e.gpu.streams.compute)?;
     e.sess.mtp_len += 1;
-    Ok(())
+    Ok(res)
 }
 
 pub(super) fn draft_next(e: &mut Engine, token: u32, pos: usize) -> Result<DraftToken> {
-    draft_node(e, token, pos)?;
-    let pending = head_one(e)?;
-    finish_node(e)?;
-    Ok(pending)
+    let _ = draft_node(e, token, pos, HeadOut::Argmax)?;
+    let argmax_p = e.scratch.row("argmax", 0);
+    issue_token_readback(e, &argmax_p)
 }
 
 /// `k` proposals ahead of `pos`, one node pass each. Link 0 conditions on
@@ -92,9 +78,8 @@ pub(super) fn push_cell_impl(e: &mut Engine, token: u32, pos: usize, input: Cell
     }
     let slot = (e.sess.mtp_head + e.sess.mtp_len) % MTP_KV_POS;
     if chain { upload_emb_async(e, token)?; } else { upload_emb(e, token)?; }
-    entry(e)?;
-    let inj = hc_mix_one(e, 0, &e.scratch.all("m_res_a"))?;
-    attn_prefix(e, pos, slot)?;
+    let inj = run_d0(e)?;
+    attn_prep_append(e, pos, slot)?;
     let _ = inj;
     e.sess.mtp_len += 1;
     Ok(())
@@ -150,6 +135,11 @@ pub(super) fn undo(e: &mut Engine, a: usize, marks: &RowMarks) -> Result<()> {
         let _ = il;
         if let Some(m) = marks.rows.get(a).and_then(|r| r.get(ai)) {
             st.restore(*m);
+            if st.acc_on_device {
+                if let Some(snap) = st.acc_snaps.get(a) {
+                    k::conv_copy(&st.acc_dev, snap, k::IDX_DIM, s)?;
+                }
+            }
         }
         ai += 1;
     }

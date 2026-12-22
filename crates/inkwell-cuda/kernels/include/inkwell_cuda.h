@@ -37,6 +37,11 @@ void inkwell_rope_partial_f32(float* x, int rows, int n_rot, float base,
 void inkwell_argmax_f32(const float* x, unsigned int* out_id, float* out_val,
                         int n, int rows, void* stream);
 
+// Per-block radix top-k over vocab logits (k <= 64, rows <= 5).
+// Emits g * k (id, val) pairs per row, where g = min(32, max(1, (n + 2047) / 2048)).
+void inkwell_topk_f32(const float* x, unsigned int* out_id, float* out_val,
+                      int n, int rows, int k, void* stream);
+
 // Token embedding gather: rows `tokens[r]` of a [vocab][n_embd] bf16 (or fp16)
 // table written as f32 (out_f16 == 0) or fp16 rows. Up to 4 rows per launch.
 void inkwell_embed_gather_bf16(const void* table, const int* tokens, void* out,

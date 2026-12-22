@@ -225,15 +225,15 @@ fn run_fused(
         for &i in gidx {
             #[expect(clippy::cast_possible_wrap, reason = "slot ids fit")]
             islot.push(items[i].0 as i32);
-            // pairs: 4 slots per item (kernel indexes item*4), -1 pad
+            // pairs: 5 slots per item (kernel indexes item*5), -1 pad
             for &p in &items[i].1 {
                 #[expect(clippy::cast_possible_wrap, reason = "pair ids fit")]
                 ipairs.push(p as i32);
             }
-            for _ in items[i].1.len()..4 {
+            for _ in items[i].1.len()..5 {
                 ipairs.push(-1);
             }
-            #[expect(clippy::cast_possible_wrap, reason = "np <= 4")]
+            #[expect(clippy::cast_possible_wrap, reason = "np <= 5")]
             inp.push(*np as i32);
         }
         spans.push((base_i, base_p, inp.len() - base_i, *np, gidx.len()));
@@ -248,7 +248,7 @@ fn run_fused(
     let d_dn = c.arena.alloc(n_pairs * K * 4).expect("dn");
     let d_xh = c.arena.alloc(items.len() * 2 * 4 * K * 4).expect("xh");
     // the kernels index the planes absolutely through the seg pairs
-    let mut seg_h = vec![0u8; 32];
+    let mut seg_h = vec![0u8; 40];
     for (base_i, _base_p, _np_n, np, n_g) in &spans {
         let at = (np - 1) * 8;
         seg_h[at..at + 4].copy_from_slice(&(*base_i as i32).to_le_bytes());
@@ -398,9 +398,9 @@ fn moe_fused_gold_oracle_gate() {
         let d_bank = c.upload_bytes(&bank);
         let d_x = c.upload_f32(&x);
         let islot = c.upload_bytes(&le(&[0]));
-        let pairs = c.upload_bytes(&le(&[0, 1]));
+        let pairs = c.upload_bytes(&le(&[0, 1, -1, -1, -1]));
         let inp = c.upload_bytes(&le(&[2]));
-        let seg = c.upload_bytes(&le(&[0i32, 0i32, 0i32, 1i32, 0i32, 0i32, 0i32, 0i32]));
+        let seg = c.upload_bytes(&le(&[0i32, 0i32, 0i32, 1i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32]));
         let d_gu = c.arena.alloc(2 * 2 * FF * 4).expect("gu");
         let d_xh = c.arena.alloc(2 * 4 * K * 4).expect("xh");
         let s = &c.gpu.streams.compute;
@@ -444,6 +444,46 @@ fn moe_fused_gold_oracle_gate() {
             let got = &gu[r * 2 * FF..r * 2 * FF + FF];
             assert_parity(&want, got, "moe_fused gate row");
         }
+    });
+}
+
+#[test]
+fn moe_fused_np5_matches_chain_ref() {
+    with_ctx(|c| {
+        let (bank, g, u, _d) = build_bank(1, 0xA5A5);
+        let rows = 5usize;
+        let n_use = 1usize;
+        let x = refops::lcg_f32(0x55AA, rows * K);
+        let items = vec![(0u32, vec![0, 1, 2, 3, 4])];
+        let (got_dn, got_gu, got_act) = run_fused(c, &bank, &g, &u, &_d, &x, rows, n_use, &items);
+        let mut worst_rel = 0f64;
+        for p in 0..5 {
+            let (suh_g, svh_g) = scales(&bank, &g);
+            let trel_g = trellis(&bank, &g);
+            let (suh_u, svh_u) = scales(&bank, &u);
+            let trel_u = trellis(&bank, &u);
+            let y_g = refops::exl3_mul1_reference(
+                &trel_g, K / 16, FF / 16, RATE.ka as usize, RATE.halfk,
+                &x[p * K..(p + 1) * K], &suh_g, &svh_g, true);
+            let y_u = refops::exl3_mul1_reference(
+                &trel_u, K / 16, FF / 16, RATE.ka as usize, RATE.halfk,
+                &x[p * K..(p + 1) * K], &suh_u, &svh_u, true);
+            let mut gu = vec![0f32; FF * 2];
+            gu[..FF].copy_from_slice(&y_g);
+            gu[FF..].copy_from_slice(&y_u);
+            let act = refops::swiglu_ref(&gu, 1, FF);
+            let want_dn = chain_ref(&bank, 0, &x[p * K..(p + 1) * K]);
+            let rel = |md: f64, r: &[f32]| md / r.iter().fold(1e-30f64, |a, &v| a.max(f64::from(v).abs()));
+            for (want, got) in [
+                (&y_g[..], &got_gu[p * 2 * FF..p * 2 * FF + FF]),
+                (&y_u[..], &got_gu[p * 2 * FF + FF..(p + 1) * 2 * FF]),
+                (&act[..], &got_act[p * FF..(p + 1) * FF]),
+                (&want_dn[..], &got_dn[p][..]),
+            ] {
+                worst_rel = worst_rel.max(rel(maxdiff(want, got), want));
+            }
+        }
+        assert!(worst_rel <= 1e-5, "NP=5 fused rel err {worst_rel:.3e} > 1e-5");
     });
 }
 

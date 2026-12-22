@@ -1,23 +1,48 @@
 use super::{Engine, DeviceSlice, Result, k, step, draft_vocab_rows, PinnedBlock, CudaStream, Instant, Duration, Error, sys};
 
-/// The node's `MoE` half (router, routed experts off the MTP bank, shared
-/// expert, combine, post).
-pub(super) fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
-    let l = &e.w.mtp.layer;
-    let mixed = e.scratch.row("m_mixed", 0);
-    let router = e.scratch.row("router", 0);
-    let ids = e.scratch.row("moe_ids", 0);
-    let wts = e.scratch.row("moe_w", 0);
-    let s = &e.gpu.streams.compute;
+/// What head reduction (if any) runs inside the drafter's D1 CUDA graph.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeadOut {
+    Logits,
+    Argmax,
+    TopK(usize),
+}
+
+impl HeadOut {
+    fn mode_id(self) -> usize {
+        match self {
+            Self::Logits => 0,
+            Self::Argmax => 1,
+            Self::TopK(k) => 100 + k,
+        }
+    }
+}
+
+/// The node's `MoE` half (100% device-side: router, `mtp_route`, routed
+/// experts off the resident MTP bank, shared expert, combine, post).
+#[allow(clippy::too_many_arguments, reason = "disjoint engine borrows allow CUDA graph capture")]
+pub(super) fn moe_half_body(
+    w: &crate::qwen4::Weights,
+    scratch: &crate::qwen4::Scratch,
+    mtp_bank: &DeviceSlice,
+    ring: &mut crate::qwen4::PinnedRing,
+    inj: &DeviceSlice,
+    s: &CudaStream,
+) -> Result<()> {
+    let l = &w.mtp.layer;
+    let mixed = scratch.row("m_mixed", 0);
+    let router = scratch.row("router", 0);
+    let ids = scratch.row("moe_ids", 0);
+    let wts = scratch.row("moe_w", 0);
     crate::qwen4::glue::gemv_f16(
-        &e.w.dir,
+        &w.dir,
         &l.router,
         &mixed,
         &router,
         1,
         k::N_EXPERT,
         k::N_EMBD,
-        &mut e.ring,
+        ring,
         s,
     )?;
     k::moe_route(
@@ -31,101 +56,84 @@ pub(super) fn moe_half(e: &mut Engine, inj: &DeviceSlice) -> Result<()> {
         None,
         s,
     )?;
-    // resolve early: the staging below overlaps the shared expert's compute
-    let route = crate::qwen4::moe::route_ids(
-        &mut e.mtp_pager,
-        0,
-        &ids,
-        1,
-        k::N_EXPERT_USE,
-        &mut e.ring,
-        s,
-    )?;
+    let islot = scratch.all("moe_islot");
+    let ipairs = scratch.all("moe_ipairs");
+    let inp = scratch.all("moe_inp");
+    let seg = scratch.all("moe_seg");
+    k::mtp_route(&ids, &islot, &ipairs, &inp, &seg, k::N_EXPERT_USE, crate::qwen4::moe::NP_MAX, s)?;
     // shared expert
-    let sh_gu = e.scratch.row("sh_gu", 0);
-    let sh_act = e.scratch.row("sh_act", 0);
-    let sh_y = e.scratch.row("sh_y", 0);
-    let xh = e.scratch.row("xh", 0);
-    let t1 = e.scratch.row("t1", 0);
-    let t2 = e.scratch.row("t2", 0);
+    let sh_gu = scratch.row("sh_gu", 0);
+    let sh_act = scratch.row("sh_act", 0);
+    let sh_y = scratch.row("sh_y", 0);
+    let xh = scratch.row("xh", 0);
+    let t1 = scratch.row("t1", 0);
+    let t2 = scratch.row("t2", 0);
     step::exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, 512 * 4), 1, None, s)?;
     step::exl3_proj(&l.sh_u, &mixed, &xh, &t1, &sh_gu.range(512 * 4, 512 * 4), 1, None, s)?;
-    exl3_swiglu(e, &sh_act, &sh_gu)?;
+    inkwell_cuda::exl3::swiglu_pair(&sh_act, &sh_gu, 1, 512, s)?;
     step::exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, 1, None, s)?;
-    let sg = e.scratch.row("gate", 0);
+    let sg = scratch.row("gate", 0);
     crate::qwen4::glue::gemv_f16(
-        &e.w.dir,
+        &w.dir,
         &l.shexp_gate,
         &mixed,
         &sg,
         1,
         1,
         k::N_EMBD,
-        &mut e.ring,
+        ring,
         s,
     )?;
-    crate::qwen4::glue::gate_mul_f32(&sg, &sh_y, &sh_y, 1, k::N_EMBD, &mut e.ring, s)?;
-    // routed experts through the drafter's own bank
-    let dn = e.scratch.all("moe_dn");
-    crate::qwen4::moe::experts_forward(
-        &route,
-        &e.mtp_sources,
-        &e.w,
-        &e.plan.mtp_bank,
-        0,
-        &e.w.mtp_expert_geom,
-        &mixed,
-        &dn,
-        1,
-        k::N_EXPERT_USE,
-        &mut e.ring,
-        &e.gpu.streams.h2d,
-        s,
-        &e.h2d_ev,
-        &e.scratch,
-        None,
+    crate::qwen4::glue::gate_mul_f32(&sg, &sh_y, &sh_y, 1, k::N_EMBD, ring, s)?;
+    // routed experts directly off the fully-resident MTP bank (NP=1)
+    let gu = scratch.all("moe_gu");
+    let mxh = scratch.all("moe_xh");
+    let act = scratch.all("moe_act");
+    let dn = scratch.all("moe_dn");
+    let geom = &w.mtp_expert_geom;
+    let (g, u, d) = (&geom.gate, &geom.up, &geom.down);
+    k::moe_gate_up(
+        mtp_bank, geom.total, &islot, &ipairs, &inp, &seg, 1, &mixed, &gu, &mxh,
+        k::N_EXPERT_USE, 1, k::N_EXPERT_USE, g.k, g.n, g.rate,
+        [g.trel_off, g.suh_off, g.svh_off, u.trel_off, u.suh_off, u.svh_off], s,
     )?;
-    let y = e.scratch.row("y", 0);
-    k::moe_combine(
-        &dn,
-        &wts,
-        Some(&sh_y),
-        &y,
-        k::N_EMBD,
-        k::N_EXPERT_USE,
-        1,
-        s,
+    inkwell_cuda::exl3::swiglu_pair(&act, &gu, k::N_EXPERT_USE, g.n, s)?;
+    k::moe_down(
+        mtp_bank, geom.total, &islot, &ipairs, &inp, &seg, 1, &act, &dn,
+        k::N_EXPERT_USE, 1, k::N_EXPERT_USE, d.k, d.n, d.rate,
+        [d.trel_off, d.suh_off, d.svh_off], s,
     )?;
-    let res_a = e.scratch.all("m_res_a");
+    let y = scratch.row("y", 0);
+    k::moe_combine(&dn, &wts, Some(&sh_y), &y, k::N_EMBD, k::N_EXPERT_USE, 1, s)?;
+    let res_a = scratch.all("m_res_a");
     k::hc_post(&res_a, &y, inj, 1, k::N_EMBD, k::HC_MULT, 0.25, s)
 }
 
-/// `exl3::swiglu_pair` over the node's single row.
-pub(super) fn exl3_swiglu(e: &Engine, act: &DeviceSlice, gu: &DeviceSlice) -> Result<()> {
-    inkwell_cuda::exl3::swiglu_pair(act, gu, 1, 512, &e.gpu.streams.compute)
-}
-
-/// The node's head: mixer, `lm_head` prefix, argmax.
+/// The node's head: mixer, `lm_head` prefix, optional argmax/topk.
 #[expect(
     clippy::many_single_char_names,
-    reason = "e/m/s/g/v are the engine, node, stream, head mixer and logits"
+    reason = "w/m/s/g/v are the weights, node, stream, head mixer and logits"
 )]
-pub(super) fn head_logits(e: &mut Engine) -> Result<(inkwell_cuda::DeviceSlice, usize)> {
-    let m = &e.w.mtp;
-    let res_a = e.scratch.all("m_res_a");
-    let xn = e.scratch.row("m_xn", 0);
-    let li = e.scratch.row("head_li", 0);
-    let gate = e.scratch.row("m_gate", 0);
-    let hidden = e.scratch.row("hidden", 0);
-    let xh = e.scratch.row("xh", 0);
-    let t_head = e.scratch.row("t_head", 0);
-    let logits = e.scratch.row("logits", 0);
-    let s = &e.gpu.streams.compute;
-    // The compacted prefix head when one was built; its `n` is the draft
-    // vocab, so the argmax width follows it.
-    let dh = e.plan.draft_head;
-    let dv = dh.as_ref().map_or_else(
-        || draft_vocab_rows(e.w.config.vocab as usize),
+#[allow(clippy::too_many_arguments, reason = "disjoint engine borrows allow CUDA graph capture")]
+pub(super) fn head_logits_body(
+    w: &crate::qwen4::Weights,
+    scratch: &crate::qwen4::Scratch,
+    draft_head: Option<&crate::qwen4::weights::Exl3W>,
+    ring: &mut crate::qwen4::PinnedRing,
+    out: HeadOut,
+    s: &CudaStream,
+) -> Result<(inkwell_cuda::DeviceSlice, usize)> {
+    let m = &w.mtp;
+    let res_a = scratch.all("m_res_a");
+    let xn = scratch.row("m_xn", 0);
+    let li = scratch.row("head_li", 0);
+    let gate = scratch.row("m_gate", 0);
+    let hidden = scratch.row("hidden", 0);
+    let xh = scratch.row("xh", 0);
+    let t_head = scratch.row("t_head", 0);
+    let logits = scratch.row("logits", 0);
+    let dv = draft_head.map_or_else(
+        || draft_vocab_rows(w.config.vocab as usize),
         |h| h.n,
     );
     k::grouped_norm(
@@ -135,53 +143,75 @@ pub(super) fn head_logits(e: &mut Engine) -> Result<(inkwell_cuda::DeviceSlice, 
         k::HC_MULT,
         k::HC_MULT,
         k::N_EMBD,
-        e.w.config.rms_eps,
-        k::NormReduce::Parallel,
+        w.config.rms_eps,
+        k::NormReduce::ParallelF32,
         s,
     )?;
-    crate::qwen4::glue::gemv_f16(
-        &e.w.dir,
-        &m.head_down,
-        &xn,
-        &li,
-        1,
-        k::HC_RANK,
-        8192,
-        &mut e.ring,
-        s,
-    )?;
-    k::hc_pre_act(&li, 1, k::HC_RANK, k::HC_RANK, 0.25, s)?;
-    crate::qwen4::glue::gemv_f16(
-        &e.w.dir,
-        &m.head_up,
-        &li,
-        &gate,
-        1,
-        k::HC_MULT * k::N_EMBD,
-        k::HC_RANK,
-        &mut e.ring,
-        s,
-    )?;
-    k::hc_pre(&xn, &gate, &hidden, 1, k::N_EMBD, k::HC_MULT, 0.25, s)?;
-    let g = &e.w.global;
+    let down_fused = crate::qwen4::glue::try_hc_down_m(&m.head_down, &xn, &li, 1, s)?;
+    if !down_fused {
+        crate::qwen4::glue::gemv_f16(&w.dir, &m.head_down, &xn, &li, 1, k::HC_RANK, 8192, ring, s)?;
+        k::hc_pre_act(&li, 1, k::HC_RANK, k::HC_RANK, 0.25, s)?;
+    }
+    #[cfg(not(feature = "host-glue"))]
+    let up_fused = (m.head_up.n, m.head_up.k) == (8192, 256)
+        && k::hc_up_pre_fused(&m.head_up.w, &li, &xn, &hidden, 1, s)?;
+    #[cfg(feature = "host-glue")]
+    let up_fused = false;
+    if !up_fused {
+        crate::qwen4::glue::gemv_f16(&w.dir, &m.head_up, &li, &gate, 1, k::HC_MULT * k::N_EMBD, k::HC_RANK, ring, s)?;
+        k::hc_pre(&xn, &gate, &hidden, 1, k::N_EMBD, k::HC_MULT, 0.25, s)?;
+    }
     let logits_dv = logits.range(0, dv * 4);
-    match &dh {
-        // The compacted prefix: only `dv` output rows exist to compute.
+    match draft_head {
         Some(h) => step::exl3_proj(h, &hidden, &xh, &t_head, &logits_dv, 1, None, s)?,
-        None => step::exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits_dv, 1, None, s)?,
+        None => step::exl3_proj(&w.global.lm_head, &hidden, &xh, &t_head, &logits_dv, 1, None, s)?,
+    }
+    match out {
+        HeadOut::Logits => {}
+        HeadOut::Argmax => {
+            let argmax_p = scratch.row("argmax", 0);
+            let argmax_val = scratch.row("argmax_val", 0);
+            crate::qwen4::glue::argmax_rows(&logits_dv, &argmax_p, &argmax_val, dv, 1, ring, s)?;
+        }
+        HeadOut::TopK(k) => {
+            let per_row = crate::qwen4::glue::topk_blocks(dv) * k;
+            let half = per_row * 4;
+            let t_h = scratch.all("t_head");
+            let out_id = t_h.range(0, half);
+            let out_val = t_h.range(half, half);
+            crate::qwen4::glue::topk_rows(&logits_dv, &out_id, &out_val, dv, 1, k, s)?;
+        }
     }
     Ok((logits_dv, dv))
 }
 
-pub(super) fn head_one(e: &mut Engine) -> Result<DraftToken> {
-    let (logits_dv, dv) = head_logits(e)?;
-    let argmax_p = e.scratch.row("argmax", 0);
-    let s = &e.gpu.streams.compute;
-    let argmax_val = e.scratch.row("argmax_val", 0);
-    crate::qwen4::glue::argmax_rows(&logits_dv, &argmax_p, &argmax_val, dv, 1, &mut e.ring, s)?;
-    // (no ring rewind here: a pending MoE fill copy may still be in flight;
-    // the group's verdict sync below is the safe drain point)
-    issue_token_readback(e, &argmax_p)
+/// Static drafter tail graph D1: o_proj + hc_post + hc_mix(1) + moe_half +
+/// head_logits + [argmax|topk] + set_res_in.
+pub(super) fn run_d1(e: &mut Engine, inj: &DeviceSlice, out: HeadOut) -> Result<(DeviceSlice, usize)> {
+    let graphs_on = cfg!(not(feature = "host-glue")) && e.plan.graphs.on();
+    let dv = e.plan.draft_head.as_ref().map_or_else(
+        || draft_vocab_rows(e.w.config.vocab as usize),
+        |h| h.n,
+    );
+    let logits_dv = e.scratch.row("logits", 0).range(0, dv * 4);
+    let res_a = e.scratch.all("m_res_a");
+    let mode_id = out.mode_id();
+    let draft_head = e.plan.draft_head;
+    step::run_seg(
+        &mut e.plan.graphs,
+        (u32::MAX, 1, mode_id),
+        &e.gpu.streams.compute,
+        graphs_on,
+        || {
+            let s = &e.gpu.streams.compute;
+            super::input::attend_post_body(&e.w, &e.scratch, inj, s)?;
+            let inj2 = super::input::hc_mix_one_body(&e.w, &e.scratch, &mut e.ring, 1, &res_a, s)?;
+            moe_half_body(&e.w, &e.scratch, &e.plan.mtp_bank, &mut e.ring, &inj2, s)?;
+            let _ = head_logits_body(&e.w, &e.scratch, draft_head.as_ref(), &mut e.ring, out, s)?;
+            super::input::set_res_in_body(&e.scratch, &res_a, s)
+        },
+    )?;
+    Ok((logits_dv, dv))
 }
 
 /// A draft token still in flight: the 4-byte readback is armed and issued;
