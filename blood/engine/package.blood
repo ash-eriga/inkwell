@@ -1,0 +1,6 @@
+Package {
+    name: "engine"
+    version: "0.1.0"
+    ffi: Ffi {}
+    deps: [Dep { name: "core" }, Dep { name: "cuda", allow_ffi: true }, Dep { name: "st", allow_ffi: true }, Dep { name: "tokenizer" }, Dep { name: "sampler" }, Dep { name: "pager" }]
+}

@@ -405,3 +405,72 @@ pub fn exl3_gemv_m1(trel: std.ffi.Ptr<u32>, xh: std.ffi.Ptr<f32>, t: std.ffi.Mut
 pub fn exl3_gemv_mb(trel: std.ffi.Ptr<u32>, xh: std.ffi.Ptr<f32>, t: std.ffi.MutPtr<f32>, nm: i32, tk: i32, tn: i32, ka: i32, halfk: i32, nky: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
     Kernels.inkwell_exl3_gemv_mb(trel, xh, t, nm, tk, tn, ka, halfk, nky, stream)
 }
+// ---- Inkling engine kernel wrappers --------------------------------------
+
+pub fn mix_ptrs(rowptr: std.ffi.Ptr<u8>, q: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, embd: i32, rows: i32, qcols: i32, scale: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_mix_ptrs(rowptr, q, out, embd, rows, qcols, scale, stream)
+}
+
+pub fn ctrl_one(x0: std.ffi.Ptr<f32>, x1: std.ffi.Ptr<f32>, down: std.ffi.Ptr<u8>, gate: std.ffi.MutPtr<f32>, wg: std.ffi.Ptr<u8>, wf: std.ffi.Ptr<u8>, cur: std.ffi.Ptr<f32>, msg: std.ffi.Ptr<f32>, dst: std.ffi.MutPtr<f32>, n: i32, eps: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_ctrl_one(x0, x1, down, gate, wg, wf, cur, msg, dst, n, eps, stream)
+}
+
+pub fn gate_router_fused(w: std.ffi.Ptr<u8>, x: std.ffi.Ptr<f32>, bias: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, nrows: i32, ncols2: i32, k: i32, wscale: f32, wfloor: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_gate_router_fused(w, x, bias, out, nrows, ncols2, k, wscale, wfloor, stream)
+}
+
+pub fn kv_sconv(wk: std.ffi.Ptr<u8>, wv: std.ffi.Ptr<u8>, xk: std.ffi.Ptr<f32>, xv: std.ffi.Ptr<f32>, dk: std.ffi.MutPtr<f32>, dv: std.ffi.MutPtr<f32>, nrows: i32, ncols2: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_kv_sconv(wk, wv, xk, xv, dk, dv, nrows, ncols2, stream)
+}
+
+pub fn conv_post(x_in: std.ffi.Ptr<f32>, state: std.ffi.MutPtr<f32>, w: std.ffi.Ptr<f32>, res: std.ffi.Ptr<f32>, scale: f32, out: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_conv_post(x_in, state, w, res, scale, out, n, stream)
+}
+
+pub fn loopcd(z: std.ffi.MutPtr<f32>, reference: std.ffi.Ptr<f32>, mask: std.ffi.Ptr<u32>, weight: std.ffi.MutPtr<f32>, n: i32, omega: f32, hidden: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_loopcd(z, reference, mask, weight, n, omega, hidden, stream)
+}
+
+pub fn softcap(x: std.ffi.MutPtr<f32>, n: i32, cap: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_softcap(x, n, cap, stream)
+}
+
+pub fn attn_qkvr_prep(proj: std.ffi.Ptr<f32>, nmax: i32, dynkv: std.ffi.Ptr<f32>, kw: std.ffi.Ptr<f32>, vw: std.ffi.Ptr<f32>, qw: std.ffi.Ptr<f32>, rw: std.ffi.Ptr<f32>, tau: std.ffi.Ptr<f32>, state: std.ffi.MutPtr<f32>, k_region_off: i32, v_region_off: i32, out: std.ffi.MutPtr<f32>, kvpos: std.ffi.Ptr<i32>, kdst: std.ffi.MutPtr<u8>, vdst: std.ffi.MutPtr<u8>, kvcap: i32, hd: i32, nh: i32, hkv: i32, nrel: i32, conv_scale: f32, qk_thr: f32, rel_thr: f32, sink_w: std.ffi.Ptr<u8>, sink_inp: std.ffi.Ptr<f32>, sink_rel_bias: std.ffi.Ptr<u8>, sink_pos: std.ffi.Ptr<i32>, sink_dnkv: std.ffi.Ptr<i32>, sink_bias_off: i32, sink_ystride: i32, sink_nkv_static: i32, sink_ncols2: i32, sink_mode: i32, sink_swa: i32, sink_rel_extent: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_attn_qkvr_prep(proj, nmax, dynkv, kw, vw, qw, rw, tau, state, k_region_off, v_region_off, out, kvpos, kdst, vdst, kvcap, hd, nh, hkv, nrel, conv_scale, qk_thr, rel_thr, sink_w, sink_inp, sink_rel_bias, sink_pos, sink_dnkv, sink_bias_off, sink_ystride, sink_nkv_static, sink_ncols2, sink_mode, sink_swa, sink_rel_extent, stream)
+}
+
+pub fn attn_decode_exact(k: std.ffi.Ptr<u8>, v: std.ffi.Ptr<u8>, q: std.ffi.Ptr<f32>, bias: std.ffi.Ptr<f32>, mask: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, n_kv_head: i32, n_kv: i32, d_nkv: std.ffi.Ptr<i32>, k_s1: i32, k_s2: i32, v_s1: i32, v_s2: i32, q_s2: i32, b_s2: i32, scale: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_attn_decode_gqa3_exact(k, v, q, bias, mask, out, n_kv_head, n_kv, d_nkv, k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, stream)
+}
+
+pub fn attn_decode_split(k: std.ffi.Ptr<u8>, v: std.ffi.Ptr<u8>, q: std.ffi.Ptr<f32>, bias: std.ffi.Ptr<f32>, mask: std.ffi.Ptr<f32>, part: std.ffi.MutPtr<f32>, out: std.ffi.MutPtr<f32>, nh: i32, n_kv_head: i32, n_kv: i32, d_nkv: std.ffi.Ptr<i32>, d_row0: std.ffi.Ptr<i32>, k_s1: i32, k_s2: i32, v_s1: i32, v_s2: i32, q_s2: i32, b_s2: i32, scale: f32, chunk_len: i32, fmt: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_attn_decode_splitw(k, v, q, bias, mask, part, nh, n_kv_head, n_kv, d_nkv, d_row0, k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, fmt, stream)
+}
+
+pub fn attn_decode_reduce(part: std.ffi.Ptr<f32>, mask: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, nh: i32, n_kv: i32, d_nkv: std.ffi.Ptr<i32>, nchunks: i32, chunk_len: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_attn_decode_reduce(part, mask, out, nh, n_kv, d_nkv, nchunks, chunk_len, stream)
+}
+
+pub fn inkling_moe_had_in(x: std.ffi.Ptr<f32>, xrstride: i64, suh_rows: std.ffi.Ptr<u64>, xh: std.ffi.MutPtr<f32>, k: i32, n_rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_inkling_moe_had_in(x, xrstride, suh_rows, xh, k, n_rows, stream)
+}
+
+pub fn inkling_moe_had_out(t: std.ffi.Ptr<f32>, svh_rows: std.ffi.Ptr<u64>, y: std.ffi.MutPtr<f32>, yrstride: i64, n: i32, nky: i32, n_rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_inkling_moe_had_out(t, svh_rows, y, yrstride, n, nky, n_rows, stream)
+}
+
+pub fn inkling_moe_had_out_zs(t: std.ffi.Ptr<f32>, svh_rows: std.ffi.Ptr<u64>, y: std.ffi.MutPtr<f32>, yrstride: i64, n: i32, nky: i32, zrows: i32, n_rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_inkling_moe_had_out_zs(t, svh_rows, y, yrstride, n, nky, zrows, n_rows, stream)
+}
+
+pub fn inkling_moe_gemv_s(trel_rows: std.ffi.Ptr<u64>, xh: std.ffi.Ptr<f32>, t: std.ffi.MutPtr<f32>, tk: i32, tn: i32, rates: std.ffi.Ptr<u8>, nky: i32, n_rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_inkling_moe_gemv_s(trel_rows, xh, t, tk, tn, rates, nky, n_rows, stream)
+}
+
+pub fn exl3_situ_pair(gu: std.ffi.Ptr<f32>, sgu: std.ffi.Ptr<f32>, hid: std.ffi.MutPtr<f32>, situ_beta: f32, situ_lin_beta: f32, ncols: i64, nslots: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_situ_pair(gu, sgu, hid, situ_beta, situ_lin_beta, ncols, nslots, stream)
+}
+
+pub fn exl3_expert_wsum(dn: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, sd: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, ncols: i64, nslots: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_expert_wsum(dn, w, sd, out, ncols, nslots, stream)
+}

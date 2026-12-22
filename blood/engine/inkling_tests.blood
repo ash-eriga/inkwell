@@ -1,0 +1,33 @@
+namespace engine
+
+fn eq_ids(got: [u32], want: [u32]) -> bool {
+    if got.len() != want.len() { return false }
+    let i = 0u64
+    while i < got.len() {
+        if got[i] != want[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "inkling greedy parity with rust oracle" {
+    provide { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } {
+        let eng = load_inkling("/home/ash/models/inkling", 64u64)?
+        defer eng.close()
+        let ids = eng.tokenizer.encode("The capital of France is")
+        assert ids.len() == 5u64
+        assert ids[0] == 371u32 && ids[4] == 149884u32
+        eng.prefill(ids[0u64..4u64])?
+        let got = Vec.with_capacity<u32>(8u64)
+        let next = ids[4]
+        let i = 0u32
+        while i < 8u32 {
+            let n = eng.step_greedy(next)?
+            got.push(n)
+            next = n
+            i += 1u32
+        }
+        let want: [u32; 8] = [152717u32, 13u32, 149917u32, 151451u32, 149879u32, 149876u32, 151465u32, 151480u32]
+        assert eq_ids(got.view_of(), want)
+    }
+}

@@ -1,0 +1,760 @@
+namespace engine
+
+// ==========================================================================
+// Inkling-2-Mini host engine (Blood port of crates/inkwell-engine/inkling).
+// Sequential exact path: dense EXL3 chain, SWA/full attention, controllers,
+// LoopCD adaptive head, MoE with per-visit VRAM expert staging.
+// ==========================================================================
+
+@derive(Copy)
+pub struct Exl3W {
+    pub trel: u64,
+    pub suh: u64,
+    pub svh: u64,
+    pub k: u64,
+    pub n: u64,
+    pub ka: i32,
+    pub halfk: i32,
+    pub nky: i32,
+}
+
+@derive(Copy)
+pub struct Proj {
+    pub trel_id: u32,
+    pub suh_id: u32,
+    pub svh_id: u32,
+    pub k: u64,
+    pub n: u64,
+    pub ka: i32,
+    pub halfk: i32,
+    pub nky: i32,
+    pub trel_b: u64,
+    pub suh_b: u64,
+    pub svh_b: u64,
+    pub total_b: u64,
+}
+
+@derive(Copy)
+pub struct Expert {
+    pub gate: Proj,
+    pub up: Proj,
+    pub down: Proj,
+    pub bytes: u64,
+}
+
+@derive(Copy)
+pub struct LayerGlue {
+    pub attn_norm: u64,
+    pub q_inp: u64,
+    pub k_inp: u64,
+    pub v_inp: u64,
+    pub ffn_norm: u64,
+    pub attn_query: u64,
+    pub ffn_query: u64,
+    pub gate_inp: u64,
+    pub gate_bias: u64,
+    pub attn_post: u64,
+    pub ffn_post: u64,
+    pub k_conv: u64,
+    pub v_conv: u64,
+    pub q_clip: u64,
+    pub rel_clip: u64,
+    pub sink_bf16: u64,
+    pub rel_bf16: u64,
+}
+
+@derive(Copy)
+pub struct Scratch {
+    pub inbuf: u64,
+    pub xh: u64,
+    pub t: u64,
+    pub qkvr_proj: u64,
+    pub qkvr_out: u64,
+    pub dynkv: u64,
+    pub tau_dev: u64,
+    pub pos_dev: u64,
+    pub zeros: u64,
+    pub zeros2304: u64,
+    pub nkv_dev: u64,
+    pub attn_out: u64,
+    pub gate_lin: u64,
+    pub wo_out: u64,
+    pub fcur_n: u64,
+    pub pack: u64,
+    pub g3: u64,
+    pub gate_all: u64,
+    pub gu: u64,
+    pub hid: u64,
+    pub dn: u64,
+    pub moe_out: u64,
+    pub route_out: u64,
+    pub part: u64,
+    pub slots_dev: u64,
+    pub rates_dev: u64,
+    pub xh_me: u64,
+    pub cur: u64,
+    pub fcur: u64,
+    pub prelude: u64,
+    pub bank: u64,
+    pub bank_outs: u64,
+    pub msgs: u64,
+    pub cur_h: u64,
+    pub logits: u64,
+    pub arg_id: u64,
+    pub arg_val: u64,
+    pub ones: u64,
+    pub mix_rows: u64,
+}
+
+pub struct InklingEngine {
+    pub md: st.ModelDir,
+    pub embed_id: u32,
+    pub stream: cuda.Stream,
+    pub max_ctx: u64,
+    pub dense: Vec<Exl3W>,
+    pub unembed: Exl3W,
+    pub layers: Vec<LayerGlue>,
+    pub ctrl_down: Vec<u64>,
+    pub ctrl_gf: Vec<u64>,
+    pub kconv_proj: Vec<u64>,
+    pub vconv_proj: Vec<u64>,
+    pub tok_norm: Vec<f32>,
+    pub msg_query: u64,
+    pub out_norm: u64,
+    pub output_query: u64,
+    pub experts: Vec<Expert>,
+    pub exp_scratch: u64,
+    pub exp_stride: u64,
+    pub sc: Scratch,
+    pub kv_k: Vec<u64>,
+    pub kv_v: Vec<u64>,
+    pub kv_cap: Vec<u64>,
+    pub kv_conv: Vec<u64>,
+    pub conv_a: Vec<u64>,
+    pub conv_f: Vec<u64>,
+    pub visits: Vec<(u32, u32)>,
+    pub pos: u32,
+    pub tokenizer: tokenizer.Tokenizer,
+    pub eos: u32,
+    pub lcd_snapshot: u64,
+    pub lcd_logits: u64,
+    pub lcd_weight: u64,
+    pub lcd_mask: u64,
+    pub lcd_rows: u64,
+    pub bank_slots: Vec<u32>,
+    pub block_slots: Vec<u32>,
+    pub prelude_slots: Vec<u32>,
+    pub bank_next: u32,
+    pub bank_out_ix: u32,
+    pub bank_out_active: u32,
+}
+
+// ---- small helpers --------------------------------------------------------
+
+fn mptr(a: u64) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(a)
+}
+fn cptr(a: u64) -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(a)
+}
+fn pf32(a: u64) -> std.ffi.Ptr<f32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<f32>(a)
+}
+fn pmf32(a: u64) -> std.ffi.MutPtr<f32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f32>(a)
+}
+fn pu64(a: u64) -> std.ffi.Ptr<u64> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u64>(a)
+}
+fn pi32(a: u64) -> std.ffi.Ptr<i32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(a)
+}
+fn pi32_null() -> std.ffi.Ptr<i32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(0u64)
+}
+fn pmu32(a: u64) -> std.ffi.MutPtr<u32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(a)
+}
+fn alloc_host_raw(n: u64) -> u64 needs { cuda.C, std.Unsafe, std.sys.Host } {
+    cuda.alloc_host_bytes(n).raw()
+}
+fn pmi32(a: u64) -> std.ffi.MutPtr<i32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(a)
+}
+fn pu32(a: u64) -> std.ffi.Ptr<u32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(a)
+}
+fn pmf32_null() -> std.ffi.MutPtr<f32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f32>(0u64)
+}
+fn pf32_null() -> std.ffi.Ptr<f32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<f32>(0u64)
+}
+fn cptr_null() -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(0u64)
+}
+
+fn alloc_raw(n: u64) -> u64 needs { cuda.C, std.Unsafe } {
+    cuda.alloc_bytes(std.num.max<u64>(n, 256u64)).raw()
+}
+
+fn alloc_f32(n: u64) -> u64 needs { cuda.C, std.Unsafe } {
+    alloc_raw(std.num.max<u64>(n, 1u64) * 4u64)
+}
+
+fn alloc_zero_f32(n: u64) -> u64 needs { cuda.C, std.Unsafe } {
+    let a = alloc_f32(n)
+    assert cuda.memset(mptr(a), 0i32, std.num.max<u64>(n, 1u64) * 4u64) == cuda.CUDA_SUCCESS
+    a
+}
+
+fn upload_bytes(dst: u64, bytes: [u8]) -> () needs { cuda.C, std.Unsafe } {
+    assert cuda.copy_h2d_bytes(mptr(dst), bytes) == cuda.CUDA_SUCCESS
+}
+
+fn upload_f32(dst: u64, vals: [f32]) -> () needs { cuda.C, std.Unsafe } {
+    assert cuda.copy_h2d_f32(mptr(dst), vals) == cuda.CUDA_SUCCESS
+}
+
+fn upload_vec_f32(vals: Vec<f32>) -> u64 needs { cuda.C, std.Unsafe } {
+    let a = alloc_f32(vals.len())
+    upload_f32(a, vals.view_of())
+    a
+}
+
+fn upload_vec_bytes(bytes: Vec<u8>) -> u64 needs { cuda.C, std.Unsafe } {
+    let a = alloc_raw(bytes.len())
+    upload_bytes(a, bytes.view_of())
+    a
+}
+
+fn rate_of(k: core.Exl3K) -> (i32, i32) {
+    match k {
+        core.Exl3K.K1_5 => (1i32, 1i32),
+        core.Exl3K.K2 => (2i32, 0i32),
+        core.Exl3K.K2_5 => (2i32, 1i32),
+        core.Exl3K.K3 => (3i32, 0i32),
+        core.Exl3K.K3_5 => (3i32, 1i32),
+        core.Exl3K.K4 => (4i32, 0i32),
+        core.Exl3K.K5 => (5i32, 0i32),
+    }
+}
+
+fn nky_of(k: u64) -> i32 {
+    let n = 1i32
+    if k / 16u64 >= 128u64 { n += 1i32 }
+    n
+}
+
+fn bf16_to_f32(src: [u8]) -> Vec<f32> {
+    let n = src.len() / 2u64
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let lo = src[i * 2u64].to_u32()
+        let hi = src[i * 2u64 + 1u64].to_u32()
+        let bits = (lo | (hi << 8u32)) << 16u32
+        out.push(f32.from_bits(bits))
+        i += 1u64
+    }
+    out
+}
+
+fn bytes_to_f32(src: [u8]) -> Vec<f32> {
+    let n = src.len() / 4u64
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let b0 = src[i * 4u64].to_u32()
+        let b1 = src[i * 4u64 + 1u64].to_u32()
+        let b2 = src[i * 4u64 + 2u64].to_u32()
+        let b3 = src[i * 4u64 + 3u64].to_u32()
+        out.push(f32.from_bits(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)))
+        i += 1u64
+    }
+    out
+}
+
+fn transpose_taps(v: Vec<f32>, ch: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(ch * 4u64, 0.0f32)
+    let t = 0u64
+    while t < 4u64 {
+        let c = 0u64
+        while c < ch {
+            out[c * 4u64 + t] = v[t * ch + c]
+            c += 1u64
+        }
+        t += 1u64
+    }
+    out
+}
+
+fn f32_vec_to_bytes(v: Vec<f32>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(v.len() * 4u64)
+    let i = 0u64
+    while i < v.len() {
+        let b = v[i].to_bits()
+        out.push((b & 0xffu32).to_u8())
+        out.push(((b >> 8u32) & 0xffu32).to_u8())
+        out.push(((b >> 16u32) & 0xffu32).to_u8())
+        out.push(((b >> 24u32) & 0xffu32).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+fn u64_vec_to_bytes(v: Vec<u64>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(v.len() * 8u64)
+    let i = 0u64
+    while i < v.len() {
+        let x = v[i]
+        let j = 0u32
+        while j < 8u32 {
+            out.push(((x >> (j * 8u32).to_u64()) & 0xffu64).to_u8())
+            j += 1u32
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn u32_vec_to_bytes(v: Vec<u32>) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(v.len() * 4u64)
+    let i = 0u64
+    while i < v.len() {
+        let x = v[i]
+        out.push((x & 0xffu32).to_u8())
+        out.push(((x >> 8u32) & 0xffu32).to_u8())
+        out.push(((x >> 16u32) & 0xffu32).to_u8())
+        out.push(((x >> 24u32) & 0xffu32).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+fn lp_layer(il: u32) -> str {
+    std.text.concat("model.llm.layers.", st.fmt_u32(il))
+}
+
+fn lp_attn(il: u32) -> str {
+    std.text.concat(lp_layer(il), ".attn.")
+}
+
+fn is_full_layer(il: u32) -> bool {
+    il % 6u32 == 5u32
+}
+
+fn build_visits() -> Vec<(u32, u32)> {
+    let v = Vec.with_capacity<(u32, u32)>(48u64)
+    let l = 0u32
+    while l < 6u32 { v.push((l, 0u32)); l += 1u32 }
+    let p = 1u32
+    while p <= 3u32 {
+        let l2 = 6u32
+        while l2 < 18u32 { v.push((l2, p)); l2 += 1u32 }
+        p += 1u32
+    }
+    let l3 = 18u32
+    while l3 < 24u32 { v.push((l3, 0u32)); l3 += 1u32 }
+    v
+}
+
+fn find_gguf(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind, path } => return Option.None }
+    for e in entries {
+        if std.text.ends_with(e.name, ".gguf") {
+            return Option.Some(std.path.join(dir, e.name))
+        }
+    }
+    Option.None
+}
+
+// ---- weight loading -------------------------------------------------------
+
+fn load_exl3w(md: st.ModelDir, base: str) -> Exl3W needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let trel_name = std.text.concat(base, ".trellis")
+    let t = match md.tensor(trel_name) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", trel_name)),
+    }
+    if t.shape.len() != 3u64 { fail st.format_error(std.text.concat("bad trellis rank ", base)) }
+    let k = t.shape[0].to_u64() * 16u64
+    let n = t.shape[1].to_u64() * 16u64
+    let k16 = t.shape[2]
+    let ek = match st.exl3_k(k16) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("unsupported rate ", base)),
+    }
+    let (ka, halfk) = rate_of(ek)
+    let trel = upload_tensor(md, trel_name)?
+    let suh = upload_tensor(md, std.text.concat(base, ".suh"))?
+    let svh = upload_tensor(md, std.text.concat(base, ".svh"))?
+    Exl3W { trel: trel, suh: suh, svh: svh, k: k, n: n, ka: ka, halfk: halfk, nky: nky_of(k) }
+}
+
+fn upload_tensor(md: st.ModelDir, name: str) -> u64 needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let t = match md.tensor(name) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", name)),
+    }
+    let d = md.data(t)?
+    let a = alloc_raw(d.len())
+    upload_bytes(a, d)
+    a
+}
+
+fn upload_bf16_f32(md: st.ModelDir, name: str) -> u64 needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let t = match md.tensor(name) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", name)),
+    }
+    let d = md.data(t)?
+    upload_vec_f32(bf16_to_f32(d))
+}
+
+fn upload_f32_tensor(md: st.ModelDir, name: str) -> u64 needs { cuda.C, std.Unsafe } fails { st.StError } {
+    upload_tensor(md, name)?
+}
+
+fn upload_f32_first(md: st.ModelDir, name: str, n: u64) -> u64 needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let t = match md.tensor(name) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", name)),
+    }
+    let d = md.data(t)?
+    let bytes = d[0..n * 4u64]
+    let a = alloc_raw(bytes.len())
+    upload_bytes(a, bytes)
+    a
+}
+
+fn proj_from_exl3(e: st.Exl3Tensor) -> Proj {
+    let k = e.rows.to_u64()
+    let n = e.cols.to_u64()
+    let (ka, halfk) = rate_of(e.k)
+    let words = (8i32 * ka + 4i32 * halfk).to_u64()
+    let trel_b = (k / 16u64) * (n / 16u64) * words * 4u64
+    let suh_b = k * 2u64
+    let svh_b = n * 2u64
+    let suh_id = match e.suh { Option.Some(v) => v, Option.None => 0u32 }
+    let svh_id = match e.svh { Option.Some(v) => v, Option.None => 0u32 }
+    Proj {
+        trel_id: e.trellis, suh_id: suh_id, svh_id: svh_id,
+        k: k, n: n, ka: ka, halfk: halfk, nky: nky_of(k),
+        trel_b: trel_b, suh_b: suh_b, svh_b: svh_b,
+        total_b: trel_b + suh_b + svh_b,
+    }
+}
+
+fn make_expert(e: st.ExpertDesc) -> Expert {
+    let g = proj_from_exl3(e.gate)
+    let u = proj_from_exl3(e.up)
+    let d = proj_from_exl3(e.down)
+    Expert { gate: g, up: u, down: d, bytes: g.total_b + u.total_b + d.total_b }
+}
+
+// ---- model load -----------------------------------------------------------
+
+pub fn load_inkling(dir: str, max_ctx: u64) -> InklingEngine needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError, tokenizer.TokError } {
+    cuda.set_device(0)
+    let stream = cuda.Stream.create()
+    let md = st.ModelDir.open(dir)?
+    errdefer st.ModelDir.close(move md)
+    let dense = Vec.with_capacity<Exl3W>(24u64 * 6u64 + 1u64)
+    let il = 0u32
+    while il < 24u32 {
+        let ap = lp_attn(il)
+        dense.push(load_exl3w(md, std.text.concat(ap, "wq_du"))?)
+        dense.push(load_exl3w(md, std.text.concat(ap, "wk_dv"))?)
+        dense.push(load_exl3w(md, std.text.concat(ap, "wv_dv"))?)
+        dense.push(load_exl3w(md, std.text.concat(ap, "wr_du"))?)
+        dense.push(load_exl3w(md, std.text.concat(ap, "wo_ud"))?)
+        dense.push(load_exl3w(md, std.text.concat(ap, "gate_attn"))?)
+        il += 1u32
+    }
+    let unembed = load_exl3w(md, "model.llm.unembed")?
+
+    // controllers 6..17 x 4: order attn, k, v, mlp
+    let ctrl_down = Vec.with_capacity<u64>(48u64)
+    let ctrl_gf = Vec.with_capacity<u64>(96u64)
+    let cl = 6u32
+    while cl < 18u32 {
+        let cp = std.text.concat(lp_layer(cl), ".controllers.")
+        for cn in ["attn", "k", "v", "mlp"] {
+            let p = std.text.concat(cp, std.text.concat(cn, "."))
+            ctrl_down.push(upload_tensor(md, std.text.concat(p, "down_weight"))?)
+            ctrl_gf.push(upload_tensor(md, std.text.concat(p, "gain_weight"))?)
+            ctrl_gf.push(upload_tensor(md, std.text.concat(p, "forget_weight"))?)
+        }
+        cl += 1u32
+    }
+
+    let kconv_proj = Vec.filled<u64>(24u64, 0u64)
+    let vconv_proj = Vec.filled<u64>(24u64, 0u64)
+    let kl = 0u32
+    while kl < 24u32 {
+        if is_full_layer(kl) {
+            let ap = lp_attn(kl)
+            kconv_proj[kl.to_u64()] = upload_tensor(md, std.text.concat(ap, "k_sconv.weight_proj"))?
+            vconv_proj[kl.to_u64()] = upload_tensor(md, std.text.concat(ap, "v_sconv.weight_proj"))?
+        }
+        kl += 1u32
+    }
+
+    let zero2304 = upload_vec_f32(Vec.filled<f32>(2304u64, 0.0f32))
+    let layers = Vec.with_capacity<LayerGlue>(24u64)
+    let gl = 0u32
+    while gl < 24u32 {
+        let lp = lp_layer(gl)
+        let ap = lp_attn(gl)
+        let full = is_full_layer(gl)
+        let attn_norm = if full { zero2304 } else { upload_bf16_f32(md, std.text.concat(lp, ".attn_norm.weight"))? }
+        let q_inp = if full { upload_bf16_f32(md, std.text.concat(lp, ".q_input_norm.weight"))? } else { zero2304 }
+        let k_inp = if full { upload_bf16_f32(md, std.text.concat(lp, ".k_input_norm.weight"))? } else { zero2304 }
+        let v_inp = if full { upload_bf16_f32(md, std.text.concat(lp, ".v_input_norm.weight"))? } else { zero2304 }
+        let attn_query = if gl >= 1u32 {
+            let qn = std.text.concat("model.llm.attn_res.attn_queries.", st.fmt_u32(gl - 1u32))
+            if full { upload_f32_tensor(md, qn)? } else { upload_f32_first(md, qn, 2304u64)? }
+        } else { zero2304 }
+        let ffn_query = upload_f32_tensor(md, std.text.concat("model.llm.attn_res.mlp_queries.", st.fmt_u32(gl)))?
+        let q_clip = upload_bf16_f32(md, std.text.concat(ap, "q_l2_clip.scale"))?
+        let rel_clip = upload_bf16_f32(md, std.text.concat(ap, "rel_l2_clip.scale"))?
+        let k_conv = if full {
+            let stt = md.data_by_name(std.text.concat(ap, "k_sconv.static_w"))?
+            upload_vec_f32(transpose_taps(bf16_to_f32(stt), 1024u64))
+        } else {
+            upload_bf16_f32(md, std.text.concat(ap, "k_sconv.weight"))?
+        }
+        let v_conv = if full {
+            let stt = md.data_by_name(std.text.concat(ap, "v_sconv.static_w"))?
+            upload_vec_f32(transpose_taps(bf16_to_f32(stt), 1024u64))
+        } else {
+            upload_bf16_f32(md, std.text.concat(ap, "v_sconv.weight"))?
+        }
+        let attn_post = upload_bf16_f32(md, std.text.concat(lp, ".attn_sconv.weight"))?
+        let ffn_post = upload_bf16_f32(md, std.text.concat(lp, ".mlp_sconv.weight"))?
+        let gate_inp = upload_tensor(md, std.text.concat(lp, ".mlp.gate.weight"))?
+        let gate_bias = upload_f32_tensor(md, std.text.concat(lp, ".mlp.gate.bias"))?
+        let sink_bf16 = upload_tensor(md, std.text.concat(ap, "attn_sink_proj.weight"))?
+        let raw_rel = md.data_by_name(std.text.concat(ap, "rel_logits_proj.proj"))?
+        let tr = Vec.filled<u8>((1024u64 + 1u64) * 16u64 * 2u64, 0u8)
+        let ri = 0u64
+        while ri < 16u64 {
+            let di = 0u64
+            while di < 1024u64 {
+                let src = (ri * 1024u64 + di) * 2u64
+                let dst = (di * 16u64 + ri) * 2u64
+                tr[dst] = raw_rel[src]
+                tr[dst + 1u64] = raw_rel[src + 1u64]
+                di += 1u64
+            }
+            ri += 1u64
+        }
+        let sent = 1024u64 * 16u64 * 2u64
+        let last = 1023u64 * 16u64 * 2u64
+        let ci = 0u64
+        while ci < 32u64 {
+            tr[sent + ci] = tr[last + ci]
+            ci += 1u64
+        }
+        let rel_bf16 = upload_vec_bytes(tr)
+        layers.push(LayerGlue {
+            attn_norm: attn_norm, q_inp: q_inp, k_inp: k_inp, v_inp: v_inp,
+            ffn_norm: upload_bf16_f32(md, std.text.concat(lp, ".mlp_norm.weight"))?,
+            attn_query: attn_query, ffn_query: ffn_query, gate_inp: gate_inp, gate_bias: gate_bias,
+            attn_post: attn_post, ffn_post: ffn_post, k_conv: k_conv, v_conv: v_conv,
+            q_clip: q_clip, rel_clip: rel_clip, sink_bf16: sink_bf16, rel_bf16: rel_bf16,
+        })
+        gl += 1u32
+    }
+
+    let tok_norm_bytes = md.data_by_name("model.llm.embed_norm.weight")?
+    let tok_norm = bf16_to_f32(tok_norm_bytes)
+    let out_norm = upload_bf16_f32(md, "model.llm.norm.weight")?
+    let output_query = upload_f32_tensor(md, "model.llm.attn_res.output_query")?
+    let cq_b = md.data_by_name("model.llm.middle_cycle_cross_pass_queries")?
+    let kvq_b = md.data_by_name("model.llm.middle_cycle_cross_pass_kv_queries")?
+    let cq = bytes_to_f32(cq_b)
+    let kvq = bytes_to_f32(kvq_b)
+    let msg_v = Vec.filled<f32>(48u64 * 2304u64, 0.0f32)
+    let mi = 0u64
+    while mi < 12u64 {
+        let d = 0u64
+        while d < 2304u64 {
+            msg_v[(4u64 * mi) * 2304u64 + d] = cq[(2u64 * mi) * 2304u64 + d]
+            msg_v[(4u64 * mi + 1u64) * 2304u64 + d] = kvq[(2u64 * mi) * 2304u64 + d]
+            msg_v[(4u64 * mi + 2u64) * 2304u64 + d] = kvq[(2u64 * mi + 1u64) * 2304u64 + d]
+            msg_v[(4u64 * mi + 3u64) * 2304u64 + d] = cq[(2u64 * mi + 1u64) * 2304u64 + d]
+            d += 1u64
+        }
+        mi += 1u64
+    }
+    let msg_query = upload_vec_f32(msg_v)
+
+    // experts: geometry table and max blob size
+    let zero_proj = Proj { trel_id: 0u32, suh_id: 0u32, svh_id: 0u32, k: 0u64, n: 0u64, ka: 1i32, halfk: 0i32, nky: 1i32, trel_b: 0u64, suh_b: 0u64, svh_b: 0u64, total_b: 0u64 }
+    let zero_exp = Expert { gate: zero_proj, up: zero_proj, down: zero_proj, bytes: 0u64 }
+    let experts = Vec.filled<Expert>(24u64 * 128u64, zero_exp)
+    let max_exp = 0u64
+    for e in md.experts {
+        let ex = make_expert(e)
+        let idx = e.layer.to_u64() * 128u64 + e.expert.to_u64()
+        experts[idx] = ex
+        if ex.bytes > max_exp { max_exp = ex.bytes }
+    }
+    let exp_stride = ((max_exp + 255u64) / 256u64) * 256u64
+    let exp_scratch = alloc_raw(8u64 * exp_stride)
+
+    // scratch
+    let inbuf = alloc_zero_f32(3u64 * 2304u64)
+    let sc = Scratch {
+        inbuf: inbuf,
+        xh: alloc_zero_f32(8192u64),
+        t: alloc_zero_f32(2u64 * 201088u64),
+        qkvr_proj: alloc_zero_f32(5u64 * 3072u64),
+        qkvr_out: alloc_zero_f32(5504u64 + 24u64 * (max_ctx + 1u64)),
+        dynkv: alloc_zero_f32(64u64),
+        tau_dev: alloc_zero_f32(1u64),
+        pos_dev: alloc_zero_f32(1u64),
+        zeros: alloc_zero_f32(max_ctx + 2u64),
+        zeros2304: alloc_zero_f32(2304u64),
+        nkv_dev: alloc_zero_f32(1u64),
+        attn_out: alloc_zero_f32(3072u64),
+        gate_lin: alloc_zero_f32(3072u64),
+        wo_out: alloc_zero_f32(2304u64),
+        fcur_n: alloc_zero_f32(2304u64),
+        pack: alloc_zero_f32(4u64 * 4608u64),
+        g3: alloc_zero_f32(4u64 * 4608u64),
+        gate_all: alloc_zero_f32(256u64),
+        gu: alloc_zero_f32(8u64 * 2304u64),
+        hid: alloc_zero_f32(8u64 * 1152u64),
+        dn: alloc_zero_f32(8u64 * 2304u64),
+        moe_out: alloc_zero_f32(2304u64),
+        route_out: alloc_zero_f32(16u64),
+        part: alloc_zero_f32(24u64 * ((max_ctx + 511u64) / 512u64) * 130u64),
+        slots_dev: alloc_raw(576u64),
+        rates_dev: alloc_raw(48u64),
+        xh_me: alloc_zero_f32(16u64 * 2304u64),
+        cur: alloc_zero_f32(2304u64),
+        fcur: alloc_zero_f32(2304u64),
+        prelude: alloc_zero_f32(2304u64),
+        bank: alloc_zero_f32(32u64 * 2304u64),
+        bank_outs: alloc_zero_f32(6u64 * 2304u64),
+        msgs: alloc_zero_f32(4u64 * 2304u64),
+        cur_h: alloc_zero_f32(2304u64),
+        logits: alloc_zero_f32(201088u64),
+        arg_id: alloc_zero_f32(1u64),
+        arg_val: alloc_zero_f32(1u64),
+        ones: upload_vec_f32(Vec.filled<f32>(2304u64, 1.0f32)),
+        mix_rows: alloc_host_raw(256u64),
+    }
+
+    // KV arenas and conv states per visit
+    let visits = build_visits()
+    let kv_k = Vec.with_capacity<u64>(48u64)
+    let kv_v = Vec.with_capacity<u64>(48u64)
+    let kv_cap = Vec.with_capacity<u64>(48u64)
+    let kv_conv = Vec.with_capacity<u64>(48u64)
+    let conv_a = Vec.with_capacity<u64>(48u64)
+    let conv_f = Vec.with_capacity<u64>(48u64)
+    let vi = 0u64
+    while vi < 48u64 {
+        let pair = visits[vi]
+        let layer = pair.0
+        let swa = !is_full_layer(layer)
+        let cap = max_ctx
+        let floats = cap * (if swa { 4u64 } else { 8u64 }) * 128u64 + (if swa { 64u64 } else { 0u64 })
+        kv_k.push(alloc_zero_f32(floats))
+        kv_v.push(alloc_zero_f32(floats))
+        kv_cap.push(cap)
+        kv_conv.push(alloc_zero_f32(6u64 * 1024u64))
+        conv_a.push(alloc_zero_f32(3u64 * 2304u64))
+        conv_f.push(alloc_zero_f32(3u64 * 2304u64))
+        vi += 1u64
+    }
+
+    // tokenizer (GGUF metadata)
+    let gpath = match find_gguf(dir) {
+        Option.Some(p) => p,
+        Option.None => fail st.format_error("no gguf tokenizer in model dir"),
+    }
+    let tk = tokenizer.Tokenizer.from_gguf(gpath, tokenizer.PreTok.Gpt4o)?
+    let eos = match tk.eos_id() { Option.Some(v) => v, Option.None => 200006u32 }
+    let mask_vec0 = tk.control_token_mask(200058u64)
+    let mask_vec = Vec.with_capacity<u32>(mask_vec0.len())
+    for x in mask_vec0 { mask_vec.push(x) }
+    if eos < 200058u32 {
+        let bi = eos.to_u64() / 32u64
+        mask_vec[bi] = mask_vec[bi] | (1u32 << (eos % 32u32))
+    }
+    let lcd_mask = upload_vec_bytes(u32_vec_to_bytes(mask_vec))
+
+    let embed_id = match md.tensor_id("model.llm.embed.weight") {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error("missing embed weight"),
+    }
+    let md_out = move md
+    InklingEngine {
+        md: move md_out,
+        embed_id: embed_id,
+        stream: stream,
+        max_ctx: max_ctx,
+        dense: move dense,
+        unembed: unembed,
+        layers: move layers,
+        ctrl_down: move ctrl_down,
+        ctrl_gf: move ctrl_gf,
+        kconv_proj: move kconv_proj,
+        vconv_proj: move vconv_proj,
+        tok_norm: move tok_norm,
+        msg_query: msg_query,
+        out_norm: out_norm,
+        output_query: output_query,
+        experts: move experts,
+        exp_scratch: exp_scratch,
+        exp_stride: exp_stride,
+        sc: sc,
+        kv_k: move kv_k,
+        kv_v: move kv_v,
+        kv_cap: move kv_cap,
+        kv_conv: move kv_conv,
+        conv_a: move conv_a,
+        conv_f: move conv_f,
+        visits: move visits,
+        pos: 0u32,
+        tokenizer: tk,
+        eos: eos,
+        lcd_snapshot: alloc_zero_f32(33u64 * 2304u64),
+        lcd_logits: alloc_zero_f32(201088u64),
+        lcd_weight: alloc_zero_f32(1u64),
+        lcd_mask: lcd_mask,
+        lcd_rows: 0u64,
+        bank_slots: Vec.new<u32>(),
+        block_slots: Vec.new<u32>(),
+        prelude_slots: Vec.new<u32>(),
+        bank_next: 0u32,
+        bank_out_ix: 0u32,
+        bank_out_active: 0u32,
+    }
+}
+
+pub fn InklingEngine.reset(mut e: InklingEngine) -> () needs { cuda.C, std.Unsafe } {
+    e.pos = 0u32
+    e.lcd_rows = 0u64
+    e.bank_slots.clear()
+    e.prelude_slots.clear()
+    e.bank_next = 0u32
+    e.bank_out_ix = 0u32
+    e.bank_out_active = 0u32
+    let i = 0u64
+    while i < 48u64 {
+        assert cuda.memset(mptr(e.kv_conv[i]), 0i32, 6u64 * 1024u64 * 4u64) == cuda.CUDA_SUCCESS
+        assert cuda.memset(mptr(e.conv_a[i]), 0i32, 3u64 * 2304u64 * 4u64) == cuda.CUDA_SUCCESS
+        assert cuda.memset(mptr(e.conv_f[i]), 0i32, 3u64 * 2304u64 * 4u64) == cuda.CUDA_SUCCESS
+        i += 1u64
+    }
+}
+
+pub fn InklingEngine.close(move e: InklingEngine) -> () {
+    st.ModelDir.close(move e.md)
+}

@@ -1,0 +1,460 @@
+namespace engine
+
+const ATTENTION_SCALE: f32 = 0.08838835f32
+const MIX_SCALE: f32 = 0.020833334f32
+const EXACT_MAX_NKV: u64 = 1205u64
+const POST_SCALE: f32 = 0.4472136f32
+
+fn in0(e: InklingEngine) -> u64 { e.sc.inbuf }
+fn in1(e: InklingEngine) -> u64 { e.sc.inbuf + 2304u64 * 4u64 }
+fn in2(e: InklingEngine) -> u64 { e.sc.inbuf + 2u64 * 2304u64 * 4u64 }
+
+fn pu16(a: u64) -> std.ffi.Ptr<u16> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(a)
+}
+
+fn pmu64(a: u64) -> std.ffi.MutPtr<u64> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u64>(a)
+}
+
+fn d2d(e: InklingEngine, dst: u64, src: u64, nbytes: u64) needs { cuda.C, std.Unsafe } {
+    assert cuda.memcpy_async(mptr(dst), cptr(src), nbytes, cuda.MEMCPY_DEVICE_TO_DEVICE, e.stream.ptr) == cuda.CUDA_SUCCESS
+}
+
+fn upload_i32(dst: u64, v: i32) needs { cuda.C, std.Unsafe } {
+    let a: [f32; 1] = [f32.from_bits(v.to_u32())]
+    assert cuda.copy_h2d_f32(mptr(dst), a) == cuda.CUDA_SUCCESS
+}
+
+fn upload_one_f32(dst: u64, v: f32) needs { cuda.C, std.Unsafe } {
+    let a: [f32; 1] = [v]
+    assert cuda.copy_h2d_f32(mptr(dst), a) == cuda.CUDA_SUCCESS
+}
+
+fn mix_set(e: InklingEngine, base: u64, ix: u64, addr: u64) needs { std.Unsafe } {
+    pmu64(e.sc.mix_rows + base).write_at(ix, addr)
+}
+
+fn mix_launch(e: InklingEngine, base: u64, q: u64, out: u64, rows_n: u64, qcols: i32, scale: f32) needs { cuda.Kernels, std.Unsafe } {
+    cuda.mix_ptrs(cptr(e.sc.mix_rows + base), pf32(q), pmf32(out), 2304i32, rows_n.to_i32(), qcols, scale, e.stream.ptr)
+}
+
+fn dense_forward(w: Exl3W, x: u64, xh: u64, t: u64, y: u64, stream: cuda.Stream) needs { cuda.Kernels, std.Unsafe } {
+    cuda.exl3_had_in_b(pf32(x), pu16(w.suh), pmf32(xh), w.k.to_i32(), 1i32, stream.ptr)
+    cuda.exl3_gemv_m1(pu32(w.trel), pf32(xh), pmf32(t), (w.k / 16u64).to_i32(), (w.n / 16u64).to_i32(), w.ka, w.halfk, w.nky, stream.ptr)
+    cuda.exl3_had_out_b(pf32(t), pu16(w.svh), pmf32(y), w.n.to_i32(), w.nky, w.n.to_i32(), 1i32, stream.ptr)
+}
+
+fn copy_tensor(mut e: InklingEngine, dst: u64, id: u32) -> () needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let d = st.ModelDir.data_id(e.md, id)?
+    assert cuda.copy_h2d_bytes(mptr(dst), d) == cuda.CUDA_SUCCESS
+}
+
+fn stage_experts(mut e: InklingEngine, layer: u32, ids: Vec<i32>) -> () needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let rows = Vec.filled<u64>(72u64, 0u64)
+    let rates = Vec.filled<u8>(48u64, 0u8)
+    let i = 0u64
+    while i < 8u64 {
+        let ex_id = ids[i].to_u64()
+        let ex = e.experts[layer.to_u64() * 128u64 + ex_id]
+        let g = ex.gate
+        let u = ex.up
+        let d = ex.down
+        let base = e.exp_scratch + i * e.exp_stride
+        let go = 0u64
+        let gsuh = g.trel_b
+        let gsvh = g.trel_b + g.suh_b
+        let uo = g.total_b
+        let usuh = uo + u.trel_b
+        let usvh = uo + u.trel_b + u.suh_b
+        let doff = g.total_b + u.total_b
+        let dsuh = doff + d.trel_b
+        let dsvh = doff + d.trel_b + d.suh_b
+        copy_tensor(mut e, base + go, g.trel_id)?
+        copy_tensor(mut e, base + gsuh, g.suh_id)?
+        copy_tensor(mut e, base + gsvh, g.svh_id)?
+        copy_tensor(mut e, base + uo, u.trel_id)?
+        copy_tensor(mut e, base + usuh, u.suh_id)?
+        copy_tensor(mut e, base + usvh, u.svh_id)?
+        copy_tensor(mut e, base + doff, d.trel_id)?
+        copy_tensor(mut e, base + dsuh, d.suh_id)?
+        copy_tensor(mut e, base + dsvh, d.svh_id)?
+        rows[i] = base + go
+        rows[8u64 + i] = base + uo
+        rows[16u64 + i] = base + gsuh
+        rows[24u64 + i] = base + usuh
+        rows[32u64 + i] = base + gsvh
+        rows[40u64 + i] = base + usvh
+        rows[48u64 + i] = base + doff
+        rows[56u64 + i] = base + dsuh
+        rows[64u64 + i] = base + dsvh
+        rates[2u64 * i] = g.ka.to_u8()
+        rates[2u64 * i + 1u64] = g.halfk.to_u8()
+        rates[2u64 * (8u64 + i)] = u.ka.to_u8()
+        rates[2u64 * (8u64 + i) + 1u64] = u.halfk.to_u8()
+        rates[32u64 + 2u64 * i] = d.ka.to_u8()
+        rates[32u64 + 2u64 * i + 1u64] = d.halfk.to_u8()
+        i += 1u64
+    }
+    let rb = u64_vec_to_bytes(rows)
+    expect_h2d(e.sc.slots_dev, rb)
+    expect_h2d(e.sc.rates_dev, rates)
+}
+
+fn expect_h2d(dst: u64, bytes: Vec<u8>) needs { cuda.C, std.Unsafe } {
+    assert cuda.copy_h2d_bytes(mptr(dst), bytes.view_of()) == cuda.CUDA_SUCCESS
+}
+
+fn visit_body(mut e: InklingEngine, layer: u32, v: u64, msgs: bool, has_push: bool, push_slot: u32, attn_n: u64, ffn_n: u64) -> () needs { cuda.C, cuda.Kernels, std.Unsafe, std.sys.Stdio } fails { st.StError } {
+    let pos = e.pos
+    let is_swa = !is_full_layer(layer)
+    let n_kv: u64 = if is_swa {
+        std.num.min<u64>(pos.to_u64() + 1u64, 1024u64)
+    } else {
+        pos.to_u64() + 1u64
+    }
+    let cap = e.kv_cap[v]
+    let bstride = e.max_ctx + 1u64
+    let boundary = layer % 6u32 == 0u32
+    let cur = e.sc.cur
+    let bank = e.sc.bank
+    let stream = e.stream
+
+    if has_push {
+        d2d(e, bank + push_slot.to_u64() * 2304u64 * 4u64, cur, 2304u64 * 4u64)
+    }
+
+    // 1. attention input mix
+    let gl = e.layers[layer.to_u64()]
+    if layer >= 1u32 {
+        if is_swa {
+            mix_launch(e, 0u64, gl.attn_query, in0(e), attn_n, 1i32, MIX_SCALE)
+            d2d(e, in1(e), in0(e), 2304u64 * 4u64)
+            d2d(e, in2(e), in0(e), 2304u64 * 4u64)
+        } else {
+            mix_launch(e, 0u64, gl.attn_query, in0(e), attn_n, 1i32, MIX_SCALE)
+            mix_launch(e, 0u64, gl.attn_query + 2304u64 * 4u64, in1(e), attn_n, 1i32, MIX_SCALE)
+            mix_launch(e, 0u64, gl.attn_query + 2u64 * 2304u64 * 4u64, in2(e), attn_n, 1i32, MIX_SCALE)
+        }
+    } else {
+        d2d(e, in0(e), cur, 2304u64 * 4u64)
+        d2d(e, in1(e), cur, 2304u64 * 4u64)
+        d2d(e, in2(e), cur, 2304u64 * 4u64)
+    }
+
+    // 2. attention loop controllers (wide triad, 3 sequential ctrl_one calls)
+    if msgs {
+        let li = (layer - 6u32).to_u64()
+        let base_ix = li * 4u64
+        let ci = 0u32
+        while ci < 3u32 {
+            let dst = if ci == 0u32 { in0(e) } else if ci == 1u32 { in1(e) } else { in2(e) }
+            let msg = e.sc.msgs + ci.to_u64() * 2304u64 * 4u64
+            let down = e.ctrl_down[base_ix + ci.to_u64()]
+            let gf_ix = (base_ix + ci.to_u64()) * 2u64
+            let gain = e.ctrl_gf[gf_ix]
+            let forget = e.ctrl_gf[gf_ix + 1u64]
+            let gate = e.sc.gate_all + ci.to_u64() * 64u64 * 4u64
+            cuda.ctrl_one(pf32(dst), pf32(msg), cptr(down), pmf32(gate), cptr(gain), cptr(forget), pf32(dst), pf32(msg), pmf32(dst), 2304i32, 1.0e-6f32, stream.ptr)
+            ci += 1u32
+        }
+    }
+
+    // 3. input norms
+    if is_swa {
+        cuda.rmsnorm_f32(pf32(in0(e)), pf32(gl.attn_norm), pmf32(in0(e)), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+        cuda.rmsnorm_f32(pf32(in1(e)), pf32(gl.attn_norm), pmf32(in1(e)), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+        cuda.rmsnorm_f32(pf32(in2(e)), pf32(gl.attn_norm), pmf32(in2(e)), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+    } else {
+        cuda.rmsnorm_f32(pf32(in0(e)), pf32(gl.q_inp), pmf32(in0(e)), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+        cuda.rmsnorm_f32(pf32(in1(e)), pf32(gl.k_inp), pmf32(in1(e)), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+        cuda.rmsnorm_f32(pf32(in2(e)), pf32(gl.v_inp), pmf32(in2(e)), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+    }
+
+    // 4. attention segment
+    let base_d = e.dense[layer.to_u64() * 6u64]
+    let wq = base_d
+    let wk = e.dense[layer.to_u64() * 6u64 + 1u64]
+    let wv = e.dense[layer.to_u64() * 6u64 + 2u64]
+    let wr = e.dense[layer.to_u64() * 6u64 + 3u64]
+    let wo = e.dense[layer.to_u64() * 6u64 + 4u64]
+    let wg = e.dense[layer.to_u64() * 6u64 + 5u64]
+    let xh = e.sc.xh
+    let t = e.sc.t
+    let qkvr_proj = e.sc.qkvr_proj
+    let gate_lin = e.sc.gate_lin
+    dense_forward(wq, in0(e), xh, t, qkvr_proj, stream)
+    dense_forward(wk, in1(e), xh, t, qkvr_proj + 3u64 * 3072u64 * 4u64, stream)
+    dense_forward(wv, in2(e), xh, t, qkvr_proj + 4u64 * 3072u64 * 4u64, stream)
+    dense_forward(wr, in0(e), xh, t, qkvr_proj + 2u64 * 3072u64 * 4u64, stream)
+    dense_forward(wg, in0(e), xh, t, gate_lin, stream)
+
+    assert cuda.Stream.sync(stream) == cuda.CUDA_SUCCESS
+    if !is_swa {
+        let kp = e.kconv_proj[layer.to_u64()]
+        let vp = e.vconv_proj[layer.to_u64()]
+        cuda.kv_sconv(cptr(kp), cptr(vp), pf32(in1(e)), pf32(in2(e)), pmf32(e.sc.dynkv), pmf32(e.sc.dynkv + 32u64 * 4u64), 32i32, 1152i32, stream.ptr)
+        let p = std.num.max<u64>(pos.to_u64(), 8192u64).to_f32()
+        let tau = 1.0f32 + 0.1f32 * std.f32.ln(p / 8192.0f32)
+        upload_one_f32(e.sc.tau_dev, tau)
+    }
+    upload_i32(e.sc.pos_dev, pos.to_i32())
+    let kv_scale = if is_swa { 0.4472136f32 } else { 0.33333334f32 }
+    upload_i32(e.sc.nkv_dev, n_kv.to_i32())
+    let dynkv_ptr = if is_swa { pf32(e.sc.zeros2304) } else { pf32(e.sc.dynkv) }
+    let tau_ptr = if is_swa { pf32(e.sc.ones) } else { pf32(e.sc.tau_dev) }
+    cuda.attn_qkvr_prep(
+        pf32(e.sc.qkvr_proj), 3072i32, dynkv_ptr,
+        pf32(gl.k_conv), pf32(gl.v_conv), pf32(gl.q_clip), pf32(gl.rel_clip),
+        tau_ptr, pmf32(e.kv_conv[v]), 0i32, 1024i32,
+        pmf32(e.sc.qkvr_out), pi32(e.sc.pos_dev), mptr(e.kv_k[v]), mptr(e.kv_v[v]),
+        cap.to_i32(), 128i32, 24i32, 8i32, 16i32, kv_scale, 22.627417f32, 8.0f32,
+        cptr(gl.sink_bf16), pf32(in0(e)), cptr(gl.rel_bf16), pi32(e.sc.pos_dev),
+        pi32(e.sc.nkv_dev), 5504i32, bstride.to_i32(), n_kv.to_i32(), 1152i32,
+        if is_swa { 2i32 } else { 0i32 }, 1024i32, 1024i32, stream.ptr)
+
+    let q_ptr = e.sc.qkvr_out
+    let bias_ptr = e.sc.qkvr_out + 5504u64 * 4u64
+    let kv_off: u64 = if is_swa {
+        (pos.to_u64() + 1u64 - n_kv) * 256u64
+    } else { 0u64 }
+    let kptr = e.kv_k[v] + kv_off
+    let vptr = e.kv_v[v] + kv_off
+    let k_s2 = (cap * 256u64).to_i32()
+    if n_kv > EXACT_MAX_NKV {
+        cuda.attn_decode_split(cptr(kptr), cptr(vptr), pf32(q_ptr), pf32(bias_ptr), pf32(e.sc.zeros), pmf32(e.sc.part), pmf32(e.sc.attn_out), 24i32, 8i32, n_kv.to_i32(), pi32(e.sc.nkv_dev), pi32(e.sc.zeros), 256i32, k_s2, 256i32, k_s2, 128i32, bstride.to_i32(), ATTENTION_SCALE, 512i32, 0i32, stream.ptr)
+        let nchunks = ((n_kv + 511u64) / 512u64).to_i32()
+        cuda.attn_decode_reduce(pf32(e.sc.part), pf32(e.sc.zeros), pmf32(e.sc.attn_out), 24i32, n_kv.to_i32(), pi32(e.sc.nkv_dev), nchunks, 512i32, stream.ptr)
+    } else {
+        cuda.attn_decode_exact(cptr(kptr), cptr(vptr), pf32(q_ptr), pf32(bias_ptr), pf32(e.sc.zeros), pmf32(e.sc.attn_out), 8i32, n_kv.to_i32(), pi32(e.sc.nkv_dev), 256i32, k_s2, 256i32, k_s2, 128i32, bstride.to_i32(), ATTENTION_SCALE, stream.ptr)
+    }
+
+    cuda.exl3_had_in_gated(pf32(e.sc.attn_out), pf32(gate_lin), pu16(wo.suh), pmf32(xh), 3072i32, stream.ptr)
+    cuda.exl3_gemv_m1(pu32(wo.trel), pf32(xh), pmf32(t), (wo.k / 16u64).to_i32(), (wo.n / 16u64).to_i32(), wo.ka, wo.halfk, wo.nky, stream.ptr)
+    cuda.exl3_had_out_b(pf32(t), pu16(wo.svh), pmf32(e.sc.wo_out), wo.n.to_i32(), wo.nky, wo.n.to_i32(), 1i32, stream.ptr)
+    if boundary {
+        cuda.conv_post(pf32(e.sc.wo_out), pmf32(e.conv_a[v]), pf32(gl.attn_post), pf32(e.sc.zeros2304), POST_SCALE, pmf32(cur), 2304i32, stream.ptr)
+    } else {
+        cuda.conv_post(pf32(e.sc.wo_out), pmf32(e.conv_a[v]), pf32(gl.attn_post), pf32(cur), POST_SCALE, pmf32(cur), 2304i32, stream.ptr)
+    }
+
+    // 5. FFN mix
+    mix_launch(e, 80u64, gl.ffn_query, e.sc.fcur, ffn_n, 1i32, MIX_SCALE)
+    if msgs {
+        let li = (layer - 6u32).to_u64()
+        let msg = e.sc.msgs + 3u64 * 2304u64 * 4u64
+        let down = e.ctrl_down[li * 4u64 + 3u64]
+        let gf_ix = (li * 4u64 + 3u64) * 2u64
+        let gain = e.ctrl_gf[gf_ix]
+        let forget = e.ctrl_gf[gf_ix + 1u64]
+        let gate = e.sc.gate_all + 192u64 * 4u64
+        cuda.ctrl_one(pf32(e.sc.fcur), pf32(msg), cptr(down), pmf32(gate), cptr(gain), cptr(forget), pf32(e.sc.fcur), pf32(msg), pmf32(e.sc.fcur), 2304i32, 1.0e-6f32, stream.ptr)
+    }
+
+    // 6. router
+    cuda.rmsnorm_f32(pf32(e.sc.fcur), pf32(gl.ffn_norm), pmf32(e.sc.fcur_n), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+    cuda.gate_router_fused(cptr(gl.gate_inp), pf32(e.sc.fcur_n), pf32(gl.gate_bias), pmf32(e.sc.route_out), 128i32, 1152i32, 8i32, 8.0f32, 6.1035156e-5f32, stream.ptr)
+    assert cuda.Stream.sync(stream) == cuda.CUDA_SUCCESS
+    let rb: [u32; 16] = [0u32; 16]
+    assert cuda.copy_d2h_u32(mut rb, cptr(e.sc.route_out)) == cuda.CUDA_SUCCESS
+    let ids = Vec.with_capacity<i32>(8u64)
+    let ri = 0u64
+    while ri < 8u64 {
+        ids.push(rb[8u64 + ri].to_i32())
+        ri += 1u64
+    }
+    // stage selected experts into VRAM scratch and upload the packed row/rate tables
+    stage_experts(mut e, layer, ids)?
+    let ex0 = e.experts[layer.to_u64() * 128u64]
+    let kg = ex0.gate.k
+    let ng = ex0.gate.n
+    let kd = ex0.down.k
+    let nd = ex0.down.n
+    let slots = e.sc.slots_dev
+    let rates = e.sc.rates_dev
+    let xh_me = e.sc.xh_me
+    cuda.inkling_moe_had_in(pf32(e.sc.fcur_n), 0i64, pu64(slots + 16u64 * 8u64), pmf32(xh_me), kg.to_i32(), 16i32, stream.ptr)
+    cuda.inkling_moe_gemv_s(pu64(slots), pf32(xh_me), pmf32(t), (kg / 16u64).to_i32(), (ng / 16u64).to_i32(), cptr(rates), ex0.gate.nky, 16i32, stream.ptr)
+    cuda.inkling_moe_had_out_zs(pf32(t), pu64(slots + 32u64 * 8u64), pmf32(e.sc.gu), 2304i64, ng.to_i32(), ex0.gate.nky, 16i32, 8i32, stream.ptr)
+    cuda.inkling_moe_had_out_zs(pf32(t + 8u64 * ng * 4u64), pu64(slots + 40u64 * 8u64), pmf32(e.sc.gu + 1152u64 * 4u64), 2304i64, ng.to_i32(), ex0.gate.nky, 16i32, 8i32, stream.ptr)
+    cuda.exl3_situ_pair(pf32(e.sc.gu), pf32(e.sc.ones), pmf32(e.sc.hid), 4.0f32, 25.0f32, 1152i64, 8i64, stream.ptr)
+    cuda.inkling_moe_had_in(pf32(e.sc.hid), kd.to_i64(), pu64(slots + 56u64 * 8u64), pmf32(xh_me), kd.to_i32(), 8i32, stream.ptr)
+    cuda.inkling_moe_gemv_s(pu64(slots + 48u64 * 8u64), pf32(xh_me), pmf32(t), (kd / 16u64).to_i32(), (nd / 16u64).to_i32(), cptr(rates + 32u64), ex0.down.nky, 8i32, stream.ptr)
+    cuda.inkling_moe_had_out(pf32(t), pu64(slots + 64u64 * 8u64), pmf32(e.sc.dn), 2304i64, nd.to_i32(), ex0.down.nky, 8i32, stream.ptr)
+    cuda.exl3_expert_wsum(pf32(e.sc.dn), pf32(e.sc.route_out), pf32(e.sc.ones), pmf32(e.sc.moe_out), 2304i64, 8i64, stream.ptr)
+
+    // 7. FFN post-conv
+    cuda.conv_post(pf32(e.sc.moe_out), pmf32(e.conv_f[v]), pf32(gl.ffn_post), pf32(cur), POST_SCALE, pmf32(cur), 2304i32, stream.ptr)
+    assert cuda.Stream.sync(stream) == cuda.CUDA_SUCCESS
+}
+
+fn fill_visit_rows(e: InklingEngine, base: u64) -> u64 needs { std.Unsafe } {
+    let n = e.block_slots.len()
+    let i = 0u64
+    while i < n {
+        let s = e.block_slots[i].to_u64()
+        mix_set(e, base, i, e.sc.bank + s * 2304u64 * 4u64)
+        i += 1u64
+    }
+    mix_set(e, base, n, e.sc.cur)
+    n + 1u64
+}
+
+fn fill_msg_rows(e: InklingEngine, base: u64) -> u64 needs { std.Unsafe } {
+    let n = e.bank_slots.len()
+    let i = 0u64
+    while i < n {
+        let s = e.bank_slots[i].to_u64()
+        mix_set(e, base, i, e.sc.bank + s * 2304u64 * 4u64)
+        i += 1u64
+    }
+    let k = e.bank_out_active.to_u64()
+    mix_set(e, base, n, e.sc.bank_outs + k * 2304u64 * 4u64)
+    n + 1u64
+}
+
+fn loopcd_boundary(mut e: InklingEngine, pass: u32, head_mode: u32) -> () needs { cuda.C, std.Unsafe } {
+    if pass == 1u32 && head_mode != 0u32 {
+        let n = e.block_slots.len()
+        let i = 0u64
+        while i < n {
+            let s = e.block_slots[i].to_u64()
+            d2d(e, e.lcd_snapshot + i * 2304u64 * 4u64, e.sc.bank + s * 2304u64 * 4u64, 2304u64 * 4u64)
+            i += 1u64
+        }
+        d2d(e, e.lcd_snapshot + n * 2304u64 * 4u64, e.sc.cur, 2304u64 * 4u64)
+        e.lcd_rows = n + 1u64
+    }
+}
+
+fn head_compute(mut e: InklingEngine, head_mode: u32) -> () needs { cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError } {
+    let stream = e.stream
+    let gl_n = 1u64
+    // reference logits from LoopCD snapshot (adaptive mode, reference=0)
+    if head_mode != 0u32 {
+        let rows = e.lcd_rows
+        let i = 0u64
+        while i < rows {
+            mix_set(e, 0u64, i, e.lcd_snapshot + i * 2304u64 * 4u64)
+            i += 1u64
+        }
+        mix_launch(e, 0u64, e.output_query, e.sc.cur_h, rows, 1i32, MIX_SCALE)
+        cuda.rmsnorm_f32(pf32(e.sc.cur_h), pf32(e.out_norm), pmf32(e.sc.cur_h), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+        dense_forward(e.unembed, e.sc.cur_h, e.sc.xh, e.sc.t, e.lcd_logits, stream)
+    }
+    // final logits
+    let n = fill_visit_rows(e, 0u64)
+    mix_launch(e, 0u64, e.output_query, e.sc.cur_h, n, 1i32, MIX_SCALE)
+    cuda.rmsnorm_f32(pf32(e.sc.cur_h), pf32(e.out_norm), pmf32(e.sc.cur_h), 1i32, 2304i32, 1.0e-6f32, stream.ptr)
+    dense_forward(e.unembed, e.sc.cur_h, e.sc.xh, e.sc.t, e.sc.logits, stream)
+    if head_mode != 0u32 {
+        cuda.loopcd(pmf32(e.sc.logits), pf32(e.lcd_logits), pu32(e.lcd_mask), pmf32(e.lcd_weight), 200058i32, 0.5f32, 0i32, stream.ptr)
+    }
+    cuda.softcap(pmf32(e.sc.logits), 201088i32, 30.0f32, stream.ptr)
+    if head_mode == 1u32 {
+        cuda.argmax_f32(pf32(e.sc.logits), pmu32(e.sc.arg_id), pmf32(e.sc.arg_val), 200058i32, 1i32, stream.ptr)
+    }
+}
+
+fn feed(mut e: InklingEngine, id: u32, head_mode: u32) -> () needs { cuda.C, cuda.Kernels, std.Unsafe, std.sys.Host } fails { st.StError } {
+    assert cuda.Stream.sync(e.stream) == cuda.CUDA_SUCCESS
+    // embedding row -> bf16 to f32, host rms without gamma * tok_norm
+    let raw = st.ModelDir.data_id(e.md, e.embed_id)?
+    let off = id.to_u64() * 4608u64
+    let row = raw[off..off + 4608u64]
+    let vals = bf16_to_f32(row)
+    let sum = 0.0f32
+    let i = 0u64
+    while i < 2304u64 {
+        let x = vals[i]
+        sum += x * x
+        i += 1u64
+    }
+    let inv = 1.0f32 / std.f32.sqrt(sum / 2304.0f32 + 1.0e-6f32)
+    let cur_v = Vec.filled<f32>(2304u64, 0.0f32)
+    let j = 0u64
+    while j < 2304u64 {
+        cur_v[j] = vals[j] * inv * e.tok_norm[j]
+        j += 1u64
+    }
+    upload_f32(e.sc.cur, cur_v.view_of())
+    upload_i32(e.sc.pos_dev, e.pos.to_i32())
+    e.block_slots.clear()
+    e.prelude_slots.clear()
+    e.bank_next = 0u32
+    e.bank_out_ix = 0u32
+    e.bank_out_active = 0u32
+
+    let loop_entered = false
+    let vi = 0u64
+    while vi < 48u64 {
+        let pair = e.visits[vi]
+        let layer = pair.0
+        let pass = pair.1
+        if pass >= 1u32 && layer == 6u32 {
+            if !loop_entered {
+                d2d(e, e.sc.prelude, e.sc.cur, 2304u64 * 4u64)
+                e.prelude_slots = e.block_slots.clone()
+                loop_entered = true
+            }
+            if pass >= 2u32 {
+                let k = (e.bank_out_ix % 6u32).to_u64()
+                e.bank_out_ix += 1u32
+                let start = e.prelude_slots.len() + 1u64
+                let bs = Vec.with_capacity<u32>(4u64)
+                let bi = start
+                while bi < e.block_slots.len() {
+                    bs.push(e.block_slots[bi])
+                    bi += 1u64
+                }
+                e.bank_slots = move bs
+                d2d(e, e.sc.bank_outs + k * 2304u64 * 4u64, e.sc.cur, 2304u64 * 4u64)
+                d2d(e, e.sc.cur, e.sc.prelude, 2304u64 * 4u64)
+                let pre = e.prelude_slots.clone()
+                e.block_slots = move pre
+                e.bank_out_active = k.to_u32()
+            }
+        }
+        let msgs = false
+        if pass >= 2u32 {
+            let li = layer - 6u32
+            let mn = fill_msg_rows(e, 0u64)
+            mix_launch(e, 0u64, e.msg_query + (4u64 * li.to_u64()) * 2304u64 * 4u64, e.sc.msgs, mn, 4i32, MIX_SCALE)
+            msgs = true
+        }
+        let boundary = layer % 6u32 == 0u32
+        let attn_n = fill_visit_rows(e, 0u64)
+        let push_slot = 0u32
+        if boundary {
+            push_slot = e.bank_next % 32u32
+            e.bank_next += 1u32
+            e.block_slots.push(push_slot)
+        }
+        let ffn_n = fill_visit_rows(e, 80u64)
+        visit_body(mut e, layer, vi, msgs, boundary, push_slot, attn_n, ffn_n)?
+        if pass > 0u32 && layer + 1u32 == 18u32 {
+            loopcd_boundary(mut e, pass, head_mode)
+        }
+        vi += 1u64
+    }
+    if head_mode != 0u32 {
+        head_compute(mut e, head_mode)?
+    }
+    e.pos += 1u32
+}
+
+pub fn InklingEngine.prefill(mut e: InklingEngine, ids: [u32]) -> () needs { cuda.C, cuda.Kernels, std.Unsafe, std.sys.Host } fails { st.StError } {
+    let i = 0u64
+    while i < ids.len() {
+        feed(mut e, ids[i], 0u32)?
+        i += 1u64
+    }
+}
+
+pub fn InklingEngine.step_greedy(mut e: InklingEngine, id: u32) -> u32 needs { cuda.C, cuda.Kernels, std.Unsafe, std.sys.Host } fails { st.StError } {
+    feed(mut e, id, 1u32)?
+    assert cuda.Stream.sync(e.stream) == cuda.CUDA_SUCCESS
+    let got: [u32; 1] = [0u32; 1]
+    assert cuda.copy_d2h_u32(mut got, cptr(e.sc.arg_id)) == cuda.CUDA_SUCCESS
+    got[0]
+}
