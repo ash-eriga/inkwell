@@ -1,0 +1,391 @@
+namespace cli
+
+pub enum Parser {
+    Raw,
+    Ink { p: tokenizer.InklingTextParser },
+    Qwen { p: tokenizer.QwenStreamParser },
+}
+
+struct ControlMap {
+    kind: u8,
+    ids: Vec<u32>,
+    codes: Vec<u32>,
+}
+
+fn ctrl_add(mut cm: ControlMap, m: Model, marker: str, code: u32) -> () {
+    match m.token_id(marker) {
+        Option.Some(id) => {
+            cm.ids.push(id)
+            cm.codes.push(code)
+        },
+        Option.None => (),
+    }
+}
+
+fn make_control_map(m: Model, p: GenParams) -> ControlMap {
+    let cm = ControlMap { kind: 0u8, ids: Vec.new<u32>(), codes: Vec.new<u32>() }
+    if !p.chat_mode {
+        return cm
+    }
+    match m.family() {
+        core.ModelFamily.Inkling2Mini => {
+            cm.kind = 1u8
+            ctrl_add(mut cm, m, "<|message_model|>", 0u32)
+            ctrl_add(mut cm, m, "<|message_system|>", 1u32)
+            ctrl_add(mut cm, m, "<|message_user|>", 2u32)
+            ctrl_add(mut cm, m, "<|message_tool|>", 3u32)
+            ctrl_add(mut cm, m, "<|content_thinking|>", 4u32)
+            ctrl_add(mut cm, m, "<|content_text|>", 5u32)
+            ctrl_add(mut cm, m, "<|content_xml|>", 6u32)
+            ctrl_add(mut cm, m, "<|content_invoke_tool_json|>", 7u32)
+            ctrl_add(mut cm, m, "<|end_message|>", 8u32)
+            ctrl_add(mut cm, m, "<|content_model_end_sampling|>", 9u32)
+            ctrl_add(mut cm, m, "<|endoftext|>", 10u32)
+        },
+        core.ModelFamily.Qwen4_35BA3B => {
+            cm.kind = 2u8
+            ctrl_add(mut cm, m, "<think>", 0u32)
+            ctrl_add(mut cm, m, "</think>", 1u32)
+            ctrl_add(mut cm, m, "<tool_call>", 2u32)
+            ctrl_add(mut cm, m, "</tool_call>", 3u32)
+        },
+    }
+    cm
+}
+
+fn make_parser(m: Model, p: GenParams, prompt: [u32]) -> Parser {
+    if !p.chat_mode {
+        return Parser.Raw
+    }
+    match m.family() {
+        core.ModelFamily.Inkling2Mini => {
+            Parser.Ink { p: tokenizer.InklingTextParser.new() }
+        },
+        core.ModelFamily.Qwen4_35BA3B => {
+            let reasoning = false
+            if prompt.len() > 0u64 {
+                let last = prompt[prompt.len() - 1u64]
+                match m.token_id("<think>") {
+                    Option.Some(id) => if id == last { reasoning = true },
+                    Option.None => (),
+                }
+            }
+            Parser.Qwen { p: tokenizer.QwenStreamParser.with_reasoning(reasoning) }
+        },
+    }
+}
+
+fn emit_stream_events(mut w: Writer, move events: Vec<tokenizer.StreamEvent>) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    for ev in events {
+        let owned = ev.clone()
+        match move owned {
+            tokenizer.StreamEvent.Text { channel, text } => {
+                match channel {
+                    tokenizer.StreamChannel.Content => {
+                        let c = GenChunk.Content { text: text }
+                        if !emit_chunk(mut w, move c) { return false }
+                    },
+                    tokenizer.StreamChannel.ToolJson => {
+                        let c = GenChunk.Content { text: text }
+                        if !emit_chunk(mut w, move c) { return false }
+                    },
+                    tokenizer.StreamChannel.Reasoning => {
+                        let c = GenChunk.Reasoning { text: text }
+                        if !emit_chunk(mut w, move c) { return false }
+                    },
+                    tokenizer.StreamChannel.Header => (),
+                }
+            },
+            tokenizer.StreamEvent.ToolCall { call } => {
+                let c = GenChunk.ToolCall { call: call }
+                if !emit_chunk(mut w, move c) { return false }
+            },
+            tokenizer.StreamEvent.ToolProgress { progress } => {
+                let c = GenChunk.ToolProgress { progress: progress }
+                if !emit_chunk(mut w, move c) { return false }
+            },
+            tokenizer.StreamEvent.Done => (),
+        }
+    }
+    true
+}
+
+fn parser_data(move parser: Parser, text: str, mut w: Writer) -> (Parser, bool) needs { std.sys.Net, std.sys.Stdio } {
+    match move parser {
+        Parser.Raw => {
+            let c = GenChunk.Content { text: text.clone() }
+            let ok = emit_chunk(mut w, move c)
+            (Parser.Raw, ok)
+        },
+        Parser.Ink { p } => {
+            let evs = p.feed(text)
+            let ok = emit_stream_events(mut w, move evs)
+            (Parser.Ink { p: p }, ok)
+        },
+        Parser.Qwen { p } => {
+            let evs = p.feed(text)
+            let ok = emit_stream_events(mut w, move evs)
+            (Parser.Qwen { p: p }, ok)
+        },
+    }
+}
+
+fn ink_control(code: u32) -> tokenizer.InklingControl {
+    match code {
+        0u32 => tokenizer.InklingControl.MessageModel,
+        1u32 => tokenizer.InklingControl.MessageSystem,
+        2u32 => tokenizer.InklingControl.MessageUser,
+        3u32 => tokenizer.InklingControl.MessageTool,
+        4u32 => tokenizer.InklingControl.ContentThinking,
+        5u32 => tokenizer.InklingControl.ContentText,
+        6u32 => tokenizer.InklingControl.ContentXml,
+        7u32 => tokenizer.InklingControl.ContentInvokeToolJson,
+        8u32 => tokenizer.InklingControl.EndMessage,
+        9u32 => tokenizer.InklingControl.ContentModelEndSampling,
+        _ => tokenizer.InklingControl.EndOfText,
+    }
+}
+
+fn qwen_control(code: u32) -> tokenizer.QwenControl {
+    match code {
+        0u32 => tokenizer.QwenControl.ThinkOpen,
+        1u32 => tokenizer.QwenControl.ThinkClose,
+        2u32 => tokenizer.QwenControl.ToolOpen,
+        _ => tokenizer.QwenControl.ToolClose,
+    }
+}
+
+fn parser_control(move parser: Parser, kind: u8, code: u32, mut w: Writer) -> (Parser, bool) needs { std.sys.Net, std.sys.Stdio } {
+    match move parser {
+        Parser.Raw => (Parser.Raw, true),
+        Parser.Ink { p } => {
+            let evs = p.push_control(ink_control(code))
+            let ok = emit_stream_events(mut w, move evs)
+            (Parser.Ink { p: p }, ok)
+        },
+        Parser.Qwen { p } => {
+            let evs = p.push_control(qwen_control(code))
+            let ok = emit_stream_events(mut w, move evs)
+            (Parser.Qwen { p: p }, ok)
+        },
+    }
+}
+
+fn parser_finish(move parser: Parser, mut w: Writer) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    match move parser {
+        Parser.Raw => true,
+        Parser.Ink { p } => {
+            let evs = p.finish()
+            emit_stream_events(mut w, move evs)
+        },
+        Parser.Qwen { p } => {
+            let evs = p.finish()
+            emit_stream_events(mut w, move evs)
+        },
+    }
+}
+
+fn max_stop_len(stop: Vec<str>) -> u64 {
+    let max = 0u64
+    for s in stop {
+        if s.len() > max { max = s.len() }
+    }
+    max
+}
+
+fn earliest_stop(text: str, stop: Vec<str>) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    let n = stop.len()
+    let i = 0u64
+    while i < n {
+        let s = stop[i]
+        if s.len() > 0u64 {
+            match std.text.find_sub_in(text, 0u64, text.len(), s) {
+                Option.Some(pos) => {
+                    match best {
+                        Option.Some(cur) => if pos < cur { best = Option.Some(pos) },
+                        Option.None => best = Option.Some(pos),
+                    }
+                },
+                Option.None => (),
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+fn find_control(cm: ControlMap, id: u32) -> Option<u32> {
+    let i = 0u64
+    while i < cm.ids.len() {
+        if cm.ids[i] == id {
+            return Option.Some(cm.codes[i])
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn sample_next(mut logits: Vec<f32>, recent: [u32], sampler_cfg: sampler.Sampler, penalties: sampler.Penalties, mut rng: sampler.Rng, mut scratch: sampler.SamplerScratch) -> u32 {
+    if sampler.Penalties.is_active(penalties) {
+        sampler.apply_penalties(mut logits.view_of_mut(), recent, penalties)
+    }
+    sampler_cfg.sample_into(logits.view_of(), mut rng, mut scratch)
+}
+
+pub fn generate(mut m: Model, prompt: [u32], p: GenParams, mut w: Writer) -> GenStats needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net, std.sys.Stdio } fails { AppError } {
+    if prompt.len() == 0u64 {
+        fail app_err("prompt must not be empty")
+    }
+    let plen = prompt.len()
+    let ctx = m.safe_ctx()
+    if plen > ctx {
+        fail app_err("prompt does not fit the context window")
+    }
+    let max_completion = std.num.min(p.max_tokens, ctx - plen)
+    let seed = match p.seed {
+        Option.Some(s) => s,
+        Option.None => std.perf.now_ns(),
+    }
+    let sampler_cfg = sampler.Sampler { top_k: p.top_k, top_p: p.top_p, min_p: p.min_p, temperature: p.temperature }
+    let penalties = sampler.Penalties { repeat: p.repeat_penalty, frequency: p.frequency_penalty, presence: p.presence_penalty, last_n: 64u32 }
+    let rng = sampler.Rng.new(seed)
+    let tk_cap = if p.top_k > 64u32 { p.top_k } else { 64u32 }
+    let scratch = sampler.SamplerScratch.new(tk_cap)
+    let recent = Vec.with_capacity<u32>(plen + max_completion)
+    for id in prompt {
+        recent.push(id)
+    }
+    let eos = m.eos()
+    let eot: Option<u32> = if p.chat_mode { m.token_id("<|endoftext|>") } else { Option.None }
+    let parser = make_parser(m, p, prompt)
+    let controls = make_control_map(m, p)
+    let holdback = if p.stop.len() > 0u64 {
+        let ms = max_stop_len(p.stop)
+        if ms > 0u64 { ms - 1u64 } else { 0u64 }
+    } else { 0u64 }
+
+    m.reset()
+    let prefill_start = std.perf.now_ns()
+    if plen > 1u64 {
+        let prefix: [u32] = prompt[0u64..plen - 1u64]
+        m.prefill(prefix)?
+    }
+    let logits = m.step_logits(prompt[plen - 1u64])?
+    let prefill_end = std.perf.now_ns()
+    let prefill_ms = (prefill_end - prefill_start).to_f64() / 1000000.0f64
+
+    if max_completion == 0u64 {
+        let st0 = GenStats { prompt_tokens: plen, prefilled_tokens: plen, completion_tokens: 0u64, prefill_ms: prefill_ms, decode_ms: 0.0f64, finish_reason: "length".clone() }
+        return st0
+    }
+
+    let decode_start = std.perf.now_ns()
+    let completion = 0u64
+    let pending = Vec.with_capacity<u8>(16u64)
+    let text_all = "".clone()
+    let cursor = 0u64
+    let next = sample_next(mut logits, recent.view_of(), sampler_cfg, penalties, mut rng, mut scratch)
+    let stopped = false
+    let dead = false
+    let finish_reason = "stop".clone()
+
+    while true {
+        if next == eos {
+            break
+        }
+        let is_eot = false
+        match eot {
+            Option.Some(v) => if next == v { is_eot = true },
+            Option.None => (),
+        }
+        if is_eot { break }
+        if completion >= max_completion {
+            finish_reason = "length".clone()
+            break
+        }
+        recent.push(next)
+        completion += 1u64
+
+        match find_control(controls, next) {
+            Option.Some(code) => {
+                let len = text_all.len()
+                if cursor < len {
+                    let tail = text_all[cursor..len].clone()
+                    let res = parser_data(move parser, tail, mut w)
+                    parser = res.0
+                    cursor = len
+                    if !res.1 { dead = true; break }
+                }
+                let res = parser_control(move parser, controls.kind, code, mut w)
+                parser = res.0
+                if !res.1 { dead = true; break }
+            },
+            Option.None => {
+                m.decode_bytes_into(next, mut pending)?
+                let valid = std.bytes.utf8_rewind_incomplete(pending.view_of(), pending.len())
+                if valid > 0u64 {
+                    let piece = std.text.from_utf8_lossy(pending.view_of()[0u64..valid])
+                    let rest = Vec.with_capacity<u8>(pending.len() - valid)
+                    let ri = valid
+                    while ri < pending.len() {
+                        rest.push(pending[ri])
+                        ri += 1u64
+                    }
+                    pending = rest
+                    std.text.push(mut text_all, piece)
+                    match earliest_stop(text_all, p.stop) {
+                        Option.Some(pos) => {
+                            text_all = text_all[0u64..pos].clone()
+                            if cursor < pos {
+                                let tail = text_all[cursor..pos].clone()
+                                let res = parser_data(move parser, tail, mut w)
+                                parser = res.0
+                                cursor = pos
+                                if !res.1 { dead = true }
+                            }
+                            stopped = true
+                            break
+                        },
+                        Option.None => {
+                            let len = text_all.len()
+                            let raw_safe = if len > holdback { len - holdback } else { 0u64 }
+                            let safe = std.text.floor_char_boundary(text_all, raw_safe)
+                            if safe > cursor {
+                                let tail = text_all[cursor..safe].clone()
+                                let res = parser_data(move parser, tail, mut w)
+                                parser = res.0
+                                cursor = safe
+                                if !res.1 { dead = true; break }
+                            }
+                        },
+                    }
+                }
+            },
+        }
+        if dead { break }
+        if completion >= max_completion {
+            finish_reason = "length".clone()
+            break
+        }
+        logits = m.step_logits(next)?
+        next = sample_next(mut logits, recent.view_of(), sampler_cfg, penalties, mut rng, mut scratch)
+    }
+
+    if !dead {
+        let len = text_all.len()
+        if cursor < len {
+            let tail = text_all[cursor..len].clone()
+            let res = parser_data(move parser, tail, mut w)
+            parser = res.0
+            cursor = len
+        }
+        let _ = parser_finish(parser, mut w)
+    }
+    if stopped {
+        finish_reason = "stop".clone()
+    }
+    let decode_end = std.perf.now_ns()
+    let decode_ms = (decode_end - decode_start).to_f64() / 1000000.0f64
+    GenStats { prompt_tokens: plen, prefilled_tokens: plen, completion_tokens: completion, prefill_ms: prefill_ms, decode_ms: decode_ms, finish_reason: finish_reason }
+}

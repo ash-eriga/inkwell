@@ -1,0 +1,93 @@
+namespace cli
+
+pub struct AppError {
+    pub detail: str,
+}
+
+pub fn app_err(detail: str) -> AppError {
+    AppError { detail: detail.clone() }
+}
+
+pub struct ModelDefaults {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+}
+
+pub fn defaults_builtin() -> ModelDefaults {
+    ModelDefaults { temperature: 0.7f32, top_p: 0.95f32, top_k: 40u32, min_p: 0.05f32 }
+}
+
+pub struct GenParams {
+    pub max_tokens: u64,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub seed: Option<u64>,
+    pub stop: Vec<str>,
+    pub chat_mode: bool,
+    pub overrides: u8,
+}
+
+pub fn gen_params_default() -> GenParams {
+    GenParams {
+        max_tokens: 2048u64,
+        temperature: 0.7f32,
+        top_p: 0.95f32,
+        top_k: 40u32,
+        min_p: 0.05f32,
+        repeat_penalty: 1.0f32,
+        presence_penalty: 0.0f32,
+        frequency_penalty: 0.0f32,
+        seed: Option.None,
+        stop: Vec.new<str>(),
+        chat_mode: true,
+        overrides: 0u8,
+    }
+}
+
+pub fn clone_params(p: GenParams) -> GenParams {
+    GenParams {
+        max_tokens: p.max_tokens, temperature: p.temperature, top_p: p.top_p,
+        top_k: p.top_k, min_p: p.min_p, repeat_penalty: p.repeat_penalty,
+        presence_penalty: p.presence_penalty, frequency_penalty: p.frequency_penalty,
+        seed: p.seed, stop: p.stop.clone(), chat_mode: p.chat_mode, overrides: p.overrides,
+    }
+}
+
+pub fn apply_defaults(mut p: GenParams, d: ModelDefaults) -> () {
+    if p.overrides & 1u8 == 0u8 { p.temperature = d.temperature }
+    if p.overrides & 2u8 == 0u8 { p.top_p = d.top_p }
+    if p.overrides & 4u8 == 0u8 { p.top_k = d.top_k }
+    if p.overrides & 8u8 == 0u8 { p.min_p = d.min_p }
+    p.overrides = 15u8
+}
+
+pub struct GenStats {
+    pub prompt_tokens: u64,
+    pub prefilled_tokens: u64,
+    pub completion_tokens: u64,
+    pub prefill_ms: f64,
+    pub decode_ms: f64,
+    pub finish_reason: str,
+}
+
+pub fn GenStats.prefill_tps(s: GenStats) -> f64 {
+    if s.prefill_ms <= 0.0f64 { 0.0f64 } else { s.prefilled_tokens.to_f64() * 1000.0f64 / s.prefill_ms }
+}
+
+pub fn GenStats.decode_tps(s: GenStats) -> f64 {
+    if s.decode_ms <= 0.0f64 { 0.0f64 } else { s.completion_tokens.to_f64() * 1000.0f64 / s.decode_ms }
+}
+
+pub enum GenChunk {
+    Content { text: str },
+    Reasoning { text: str },
+    ToolCall { call: tokenizer.ToolCall },
+    ToolProgress { progress: tokenizer.ToolProgress },
+}

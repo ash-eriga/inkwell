@@ -1,0 +1,374 @@
+namespace cli
+
+pub enum Model {
+    Ink { e: engine.InklingEngine },
+    Qwen { e: engine.Qwen4Engine },
+}
+
+fn opt_value(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try {
+        Option.Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    r
+}
+
+pub fn value_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    opt_value(v, key)
+}
+
+pub fn value_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let r = try {
+        Option.Some(v.at(i)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    r
+}
+
+fn path_trim(dir: str) -> str {
+    let n = dir.len()
+    while n > 1u64 && std.text.byte(dir, n - 1u64) == '/' {
+        n -= 1u64
+    }
+    dir[0u64..n].clone()
+}
+
+pub fn path_basename(dir: str) -> str {
+    let p = path_trim(dir)
+    let n = p.len()
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        if std.text.byte(p, i) == '/' {
+            return p[i + 1u64..n].clone()
+        }
+    }
+    p.clone()
+}
+
+fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => Option.None,
+        std.Malformed { .. } => Option.None,
+    }
+    r
+}
+
+fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    let r = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    r
+}
+
+fn load_ink(dir: str, max_ctx: u64) -> Model needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } fails { AppError } {
+    let e = try {
+        engine.load_inkling(dir, max_ctx)?
+    } catch {
+        st.StError { detail, .. } => { fail app_err(detail) },
+        tokenizer.TokError { detail, .. } => { fail app_err(detail) },
+    }
+    Model.Ink { e: e }
+}
+
+fn load_qwen(dir: str, max_ctx: u64) -> Model needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } fails { AppError } {
+    let e = try {
+        engine.load_qwen4(dir, max_ctx)?
+    } catch {
+        st.StError { detail, .. } => { fail app_err(detail) },
+        tokenizer.TokError { detail, .. } => { fail app_err(detail) },
+    }
+    Model.Qwen { e: e }
+}
+
+pub fn detect_family(dir: str) -> core.ModelFamily needs { std.sys.Fs } fails { AppError } {
+    let d = path_trim(dir)
+    let exists = fs_exists(d)
+    if !exists {
+        fail app_err(std.text.concat(d, " is not a checkpoint directory"))
+    }
+    let idx1 = std.path.join(d, "model.safetensors.index.json")
+    let idx2 = std.path.join(d, "index.json")
+    if !fs_exists(idx1) && !fs_exists(idx2) {
+        fail app_err(std.text.concat(d, " holds no EXL3 checkpoint: expected model.safetensors.index.json or index.json"))
+    }
+    let cfg_path = std.path.join(d, "config.json")
+    let name = std.text.lower(path_basename(d))
+    let fam: Option<core.ModelFamily> = match read_text_opt(cfg_path) {
+        Option.Some(text) => {
+            let low = std.text.lower(text)
+            if std.text.contains(low, "inkling") {
+                Option.Some(core.ModelFamily.Inkling2Mini)
+            } else if std.text.contains(low, "qwen") {
+                Option.Some(core.ModelFamily.Qwen4_35BA3B)
+            } else {
+                Option.None
+            }
+        },
+        Option.None => Option.None,
+    }
+    match fam {
+        Option.Some(k) => k,
+        Option.None => {
+            if std.text.contains(name, "inkling") {
+                core.ModelFamily.Inkling2Mini
+            } else if std.text.contains(name, "qwen") {
+                core.ModelFamily.Qwen4_35BA3B
+            } else {
+                fail app_err(std.text.concat(std.text.concat("cannot tell which family ", d), " belongs to: name the directory with 'inkling' or 'qwen4'"))
+                core.ModelFamily.Inkling2Mini
+            }
+        },
+    }
+}
+
+fn variant_label(name: str) -> Option<str> {
+    let low = std.text.lower(name)
+    let parts = std.text.split(low, "-")
+    let version = ""
+    let has_v2 = false
+    let has_v3 = false
+    let i = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p == "v2" { has_v2 = true }
+        if p == "v3" { has_v3 = true }
+        i += 1u64
+    }
+    if has_v2 { version = "v2" } else if has_v3 { version = "v3" }
+    if std.text.contains(low, "12gb") {
+        let b = std.text.Builder.new()
+        b.push_str(if version.len() > 0u64 { version } else { "v2" })
+        b.push_str("-12GB")
+        return Option.Some(b.finish())
+    }
+    if std.text.contains(low, "16gb") {
+        let b = std.text.Builder.new()
+        b.push_str(if version.len() > 0u64 { version } else { "v2" })
+        b.push_str("-16GB")
+        return Option.Some(b.finish())
+    }
+    if std.text.contains(low, "24gb") {
+        let b = std.text.Builder.new()
+        b.push_str(if version.len() > 0u64 { version } else { "v2" })
+        b.push_str("-24GB")
+        return Option.Some(b.finish())
+    }
+    if version.len() == 0u64 {
+        return Option.None
+    }
+    Option.None
+}
+
+pub fn model_label(dir: str, fam: core.ModelFamily) -> str {
+    match fam {
+        core.ModelFamily.Inkling2Mini => "Inkling-2-Mini".clone(),
+        core.ModelFamily.Qwen4_35BA3B => {
+            let name = path_basename(dir)
+            match variant_label(name) {
+                Option.Some(v) => std.text.concat("Qwen4-35B-A3B (", std.text.concat(v, ")")),
+                Option.None => "Qwen4-35B-A3B".clone(),
+            }
+        },
+    }
+}
+
+pub fn load_model(dir: str, max_ctx: u64) -> Model needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } fails { AppError } {
+    let fam = detect_family(dir)?
+    match fam {
+        core.ModelFamily.Inkling2Mini => load_ink(path_trim(dir), max_ctx)?,
+        core.ModelFamily.Qwen4_35BA3B => load_qwen(path_trim(dir), max_ctx)?,
+    }
+}
+
+pub fn Model.family(m: Model) -> core.ModelFamily {
+    match m {
+        Model.Ink { .. } => core.ModelFamily.Inkling2Mini,
+        Model.Qwen { .. } => core.ModelFamily.Qwen4_35BA3B,
+    }
+}
+
+pub fn Model.safe_ctx(m: Model) -> u64 {
+    match m {
+        Model.Ink { e } => e.max_ctx,
+        Model.Qwen { e } => {
+            let mc = e.max_ctx.to_u64()
+            if mc > 2051u64 { 2051u64 } else { mc }
+        },
+    }
+}
+
+pub fn Model.eos(m: Model) -> u32 {
+    match m {
+        Model.Ink { e } => e.eos,
+        Model.Qwen { e } => e.eos,
+    }
+}
+
+pub fn Model.token_id(m: Model, tok: str) -> Option<u32> {
+    match m {
+        Model.Ink { e } => e.tokenizer.token_id(tok),
+        Model.Qwen { e } => e.tokenizer.token_id(tok),
+    }
+}
+
+pub fn Model.encode(m: Model, text: str, special: bool) -> Vec<u32> {
+    match m {
+        Model.Ink { e } => if special { e.tokenizer.encode_with_special(text) } else { e.tokenizer.encode(text) },
+        Model.Qwen { e } => if special { e.tokenizer.encode_with_special(text) } else { e.tokenizer.encode(text) },
+    }
+}
+
+pub fn Model.encode_parts(m: Model, parts: [tokenizer.PromptPart]) -> Vec<u32> fails { AppError } {
+    let r = try {
+        match m {
+            Model.Ink { e } => tokenizer.encode_parts(e.tokenizer, parts)?,
+            Model.Qwen { e } => tokenizer.encode_parts(e.tokenizer, parts)?,
+        }
+    } catch {
+        tokenizer.TokError { detail, .. } => { fail app_err(detail) },
+    }
+    r
+}
+
+pub fn Model.decode_bytes_into(m: Model, id: u32, mut out: Vec<u8>) -> () fails { AppError } {
+    let r = try {
+        match m {
+            Model.Ink { e } => e.tokenizer.decode_bytes_into(id, mut out)?,
+            Model.Qwen { e } => e.tokenizer.decode_bytes_into(id, mut out)?,
+        }
+    } catch {
+        tokenizer.TokError { detail, .. } => { fail app_err(detail) },
+    }
+    r
+}
+
+pub fn Model.reset(mut m: Model) -> () needs { cuda.C, cuda.Kernels, std.Unsafe } {
+    match move m {
+        Model.Ink { e } => { e.reset(); m = Model.Ink { e: e } },
+        Model.Qwen { e } => { e.reset(); m = Model.Qwen { e: e } },
+    }
+}
+
+pub fn Model.prefill(mut m: Model, ids: [u32]) -> () needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } fails { AppError } {
+    match move m {
+        Model.Ink { e } => {
+            let err: Option<str> = try {
+                e.prefill(ids)?
+                Option.None
+            } catch {
+                st.StError { detail, .. } => Option.Some(detail),
+            }
+            m = Model.Ink { e: e }
+            match err {
+                Option.Some(detail) => fail app_err(detail),
+                Option.None => (),
+            }
+        },
+        Model.Qwen { e } => {
+            let err: Option<str> = try {
+                e.prefill(ids)?
+                Option.None
+            } catch {
+                st.StError { detail, .. } => Option.Some(detail),
+            }
+            m = Model.Qwen { e: e }
+            match err {
+                Option.Some(detail) => fail app_err(detail),
+                Option.None => (),
+            }
+        },
+    }
+}
+
+pub fn Model.step_logits(mut m: Model, id: u32) -> Vec<f32> needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } fails { AppError } {
+    match move m {
+        Model.Ink { e } => {
+            let out = try {
+                e.step_logits(id)?
+            } catch {
+                st.StError { detail, .. } => {
+                    m = Model.Ink { e: e }
+                    fail app_err(detail)
+                },
+            }
+            m = Model.Ink { e: e }
+            out
+        },
+        Model.Qwen { e } => {
+            let out = try {
+                e.step_logits(id)?
+            } catch {
+                st.StError { detail, .. } => {
+                    m = Model.Qwen { e: e }
+                    fail app_err(detail)
+                },
+            }
+            m = Model.Qwen { e: e }
+            out
+        },
+    }
+}
+
+pub fn Model.close(move m: Model) -> () {
+    match m {
+        Model.Ink { e } => e.close(),
+        Model.Qwen { e } => e.close(),
+    }
+}
+
+pub fn Model.defaults(m: Model, dir: str) -> ModelDefaults needs { std.sys.Fs } {
+    let d = defaults_builtin()
+    let path = std.path.join(path_trim(dir), "generation_config.json")
+    match read_text_opt(path) {
+        Option.Some(text) => {
+            let parsed: Option<std.json.Value> = try {
+                Option.Some(std.json.Value.parse(text)?)
+            } catch {
+                std.json.Bad { .. } => Option.None,
+            }
+            match parsed {
+                Option.Some(v) => {
+                    match value_get(v, "temperature") {
+                        Option.Some(t) => match t.as_f64() {
+                            Option.Some(x) => d.temperature = x.to_f32(),
+                            Option.None => (),
+                        },
+                        Option.None => (),
+                    }
+                    match value_get(v, "top_p") {
+                        Option.Some(t) => match t.as_f64() {
+                            Option.Some(x) => d.top_p = x.to_f32(),
+                            Option.None => (),
+                        },
+                        Option.None => (),
+                    }
+                    match value_get(v, "top_k") {
+                        Option.Some(t) => match t.as_u64() {
+                            Option.Some(x) => d.top_k = x.to_u32(),
+                            Option.None => (),
+                        },
+                        Option.None => (),
+                    }
+                    match value_get(v, "min_p") {
+                        Option.Some(t) => match t.as_f64() {
+                            Option.Some(x) => d.min_p = x.to_f32(),
+                            Option.None => (),
+                        },
+                        Option.None => (),
+                    }
+                },
+                Option.None => (),
+            }
+        },
+        Option.None => (),
+    }
+    let _ = m
+    d
+}

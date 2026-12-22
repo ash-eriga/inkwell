@@ -21,6 +21,12 @@ branch `exp/blood`. It links the real CUDA kernels from `libinkwell_cuda.a`.
   intrusive-LRU `Seats` allocator (descending free list, identity reset).
 - `cuda/` — `extern service` CUDA runtime + Inkwell kernel bindings and
   typed pointer wrappers.
+- `engine/` — Inkling (48-visit sequential EXL3 forward) and Qwen4-35B-A3B
+  (40-layer sequential DeltaNet/attention/MoE forward) loaders and greedy/step
+  engines over the linked CUDA kernels; `step_logits` exposes full logits.
+- `cli/` — `inkwell`-compatible CLI: `run`, `bench`, and OpenAI-compatible
+  `serve` (`/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`,
+  `/tokenize`) with JSON and SSE streaming, tools, stop sequences, and usage.
 
 Tests live in `*_tests.blood` and `pager/pager_tests.blood` includes
 `pkg/verify` model-checking proofs (35 states for 4 cells × 2 seats, 476
@@ -31,9 +37,16 @@ invariants.
 
 ```sh
 cd blood
-blood test            # all 105 tests (runs the GPU tests on this machine)
-blood check           # workspace typecheck
+BLOOD_NO_VERDICT_CACHE=1 blood test --timeout=180   # all 117 tests (GPU tests included)
+blood check                                        # workspace typecheck
+blood build cli --release -o /tmp/inkwell-blood/inkwell-blood
+
+# run once and OpenAI-compatible server (examples)
+/tmp/inkwell-blood/inkwell-blood run --model /home/ash/models/qwen4-35b-a3b-exl3-v2-12gb 'The capital of France is'
+/tmp/inkwell-blood/inkwell-blood serve --model /home/ash/models/inkling --ctx 4096 --port 8080
 ```
+
+Runtime binaries linked to CUDA need `LD_LIBRARY_PATH=/home/ash/lfm-gtx1060-bench/cuda-12.6/lib64`.
 
 The CUDA archive and runtime are not committed. Stage them first:
 
@@ -64,4 +77,4 @@ needing an rpath: Blood's manifest validator rejects absolute paths in
   absolute paths.
 - No `let mut` or `if let`; locals are mutable by default and pattern
   matches use `if x is .Some(v)`.
-- `blood test tokenizer` runs just the tokenizer package tests (32 tests).
+- `blood test tokenizer` / `blood test cli` run a single package's tests.

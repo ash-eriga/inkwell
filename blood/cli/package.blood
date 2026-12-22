@@ -1,0 +1,7 @@
+Package {
+    name: "cli"
+    version: "0.1.0"
+    entry: "cli.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "core" }, Dep { name: "engine", allow_ffi: true }, Dep { name: "cuda", allow_ffi: true }, Dep { name: "st", allow_ffi: true }, Dep { name: "tokenizer" }, Dep { name: "sampler" }]
+}

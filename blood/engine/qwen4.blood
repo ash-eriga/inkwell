@@ -1086,3 +1086,12 @@ pub fn Qwen4Engine.step_greedy(mut e: Qwen4Engine, id: u32) -> u32 needs { cuda.
     assert cuda.copy_d2h_u32(mut got, q_cptr(e.sc.arg_id)) == cuda.CUDA_SUCCESS
     got[0]
 }
+
+/// One step with the full logits copied to host memory.
+pub fn Qwen4Engine.step_logits(mut e: Qwen4Engine, id: u32) -> Vec<f32> needs { cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError } {
+    q_feed(mut e, id, 1u32)?
+    assert cuda.Stream.sync(e.stream) == cuda.CUDA_SUCCESS
+    let out = Vec.filled<f32>(248320u64, 0.0f32)
+    assert cuda.copy_d2h_f32(mut out, q_pf32(e.sc.logits)) == cuda.CUDA_SUCCESS
+    out
+}

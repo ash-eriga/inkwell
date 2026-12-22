@@ -1,0 +1,1199 @@
+namespace cli
+
+const MAX_BODY_BYTES: u64 = 16777216u64
+const MAX_TOKENIZE_BYTES: u64 = 1048576u64
+const DEFAULT_MAX_TOKENS: u64 = 2048u64
+const ROUTES_JSON: str = "[\"/\",\"/health\",\"/v1/models\",\"/v1/chat/completions\",\"/v1/completions\",\"/tokenize\"]"
+
+struct HttpErr {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+}
+
+fn http_error(status: u16, code: str, message: str) -> HttpErr {
+    HttpErr { status: status, code: code.clone(), message: message.clone() }
+}
+
+fn bad(message: str) -> HttpErr {
+    http_error(400u16, "invalid_request", message)
+}
+
+struct ServerCfg {
+    pub model_id: str,
+    pub max_ctx: u64,
+    pub effort: f32,
+    pub defaults: ModelDefaults,
+}
+
+struct ServerState {
+    pub seq: u64,
+    pub created: u64,
+}
+
+struct HttpReq {
+    pub method: str,
+    pub path: str,
+    pub body: Vec<u8>,
+}
+
+fn find_crlf4(b: [u8]) -> Option<u64> {
+    let n = b.len()
+    let i = 0u64
+    while i + 3u64 < n {
+        if b[i] == 13u8 && b[i + 1u64] == 10u8 && b[i + 2u64] == 13u8 && b[i + 3u64] == 10u8 {
+            return Option.Some(i)
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn parse_u64_field(v: str, message: str) -> u64 fails { HttpErr } {
+    let r = try {
+        std.num.parse_u64(v)?
+    } catch {
+        std.Malformed { .. } => { fail bad(message) },
+        std.Overflow {} => { fail bad(message) },
+    }
+    r
+}
+
+fn read_request(fd: i32) -> HttpReq needs { std.sys.Net } fails { HttpErr } {
+    let buf = std.bytes.Bytes.with_capacity(16384u64)
+    let head_end = 0u64
+    let found = false
+    while !found {
+        let got = recv_some(fd, mut buf, 4096u64)
+        if got <= 0i64 {
+            fail bad("request headers ended without a blank line")
+        }
+        if buf.len() > 65536u64 {
+            fail bad("headers exceed 64 KiB")
+        }
+        match find_crlf4(buf.view_of()) {
+            Option.Some(pos) => {
+                head_end = pos
+                found = true
+            },
+            Option.None => (),
+        }
+    }
+    let hdr = std.text.from_utf8_lossy(buf.view_of()[0u64..head_end])
+    let lines = std.text.split(hdr, "\r\n")
+    if lines.len() == 0u64 {
+        fail bad("empty request")
+    }
+    let req_parts = std.text.split_whitespace(lines[0])
+    if req_parts.len() < 2u64 {
+        fail bad("malformed request line")
+    }
+    let method = req_parts[0].clone()
+    let target = req_parts[1].clone()
+    let path = match std.text.find_sub_in(target, 0u64, target.len(), "?") {
+        Option.Some(pos) => target[0u64..pos].clone(),
+        Option.None => target.clone(),
+    }
+    let content_len = 0u64
+    let chunked = false
+    let expects_continue = false
+    let li = 1u64
+    while li < lines.len() {
+        let line = lines[li]
+        match std.text.find_sub_in(line, 0u64, line.len(), ":") {
+            Option.Some(pos) => {
+                let name = std.text.lower(std.text.trim(line[0u64..pos]))
+                let value = std.text.trim(line[pos + 1u64..line.len()])
+                if name == "content-length" {
+                    content_len = parse_u64_field(value, "invalid content-length header")?
+                    if content_len > MAX_BODY_BYTES {
+                        fail bad("request body exceeds 16 MiB")
+                    }
+                } else if name == "transfer-encoding" {
+                    if std.text.lower(value) == "chunked" {
+                        chunked = true
+                    } else {
+                        fail bad("unsupported transfer-encoding")
+                    }
+                } else if name == "expect" {
+                    if std.text.lower(value) == "100-continue" {
+                        expects_continue = true
+                    }
+                }
+            },
+            Option.None => {
+                if line.len() > 0u64 {
+                    fail bad("malformed header line")
+                }
+            },
+        }
+        li += 1u64
+    }
+    if chunked {
+        fail bad("unsupported transfer-encoding")
+    }
+    if expects_continue && content_len > 0u64 {
+        let _ = send_str(fd, "HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    let body = Vec.with_capacity<u8>(content_len)
+    let body_start = head_end + 4u64
+    let have = buf.len() - body_start
+    let take = std.num.min(have, content_len)
+    let bi = 0u64
+    let bytes = buf.view_of()
+    while bi < take {
+        body.push(bytes[body_start + bi])
+        bi += 1u64
+    }
+    while body.len() < content_len {
+        let extra = std.bytes.Bytes.with_capacity(65536u64)
+        let got = recv_some(fd, mut extra, 65536u64)
+        if got <= 0i64 {
+            fail bad("request body truncated")
+        }
+        let need = content_len - body.len()
+        let n = std.num.min(extra.len(), need)
+        let ev = extra.view_of()
+        let j = 0u64
+        while j < n {
+            body.push(ev[j])
+            j += 1u64
+        }
+    }
+    HttpReq { method: method, path: path, body: body }
+}
+
+// ---------- JSON helpers ----------
+
+fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try {
+        Option.Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    r
+}
+
+fn jat(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let r = try {
+        Option.Some(v.at(i)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    r
+}
+
+fn jstr(v: std.json.Value, key: str) -> Option<str> {
+    match jget(v, key) {
+        Option.Some(x) => match x.as_str() {
+            Option.Some(s) => Option.Some(s.clone()),
+            Option.None => Option.None,
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn parse_body_json(body: [u8]) -> std.json.Value fails { HttpErr } {
+    let text = std.text.from_utf8_lossy(body)
+    let v = try {
+        std.json.Value.parse(text)?
+    } catch {
+        std.json.Bad { .. } => { fail bad("invalid JSON") },
+    }
+    if !v.is_object() {
+        fail bad("request body must be a JSON object")
+    }
+    v
+}
+
+fn validate_model(req: std.json.Value, model_id: str) fails { HttpErr } {
+    match jstr(req, "model") {
+        Option.Some(m) => {
+            if m != model_id {
+                let b = std.text.Builder.new()
+                b.push_str("model '")
+                b.push_str(m)
+                b.push_str("' not found; this server serves '")
+                b.push_str(model_id)
+                b.push_str("'")
+                fail http_error(404u16, "model_not_found", b.finish())
+            }
+        },
+        Option.None => (),
+    }
+}
+
+fn content_text(v: Option<std.json.Value>) -> str fails { HttpErr } {
+    match v {
+        Option.None => "".clone(),
+        Option.Some(c) => {
+            if c.is_null() { return "".clone() }
+            match c.as_str() {
+                Option.Some(s) => return s.clone(),
+                Option.None => (),
+            }
+            if c.is_array() {
+                let b = std.text.Builder.new()
+                let n = c.len()
+                let i = 0u64
+                while i < n {
+                    let part = match jat(c, i) {
+                        Option.Some(p) => p,
+                        Option.None => fail bad("message content parts must be valid"),
+                    }
+                    match part.as_str() {
+                        Option.Some(s) => b.push_str(s),
+                        Option.None => {
+                            if !part.is_object() {
+                                fail bad("message content part must be a string or object")
+                            }
+                            let kind = match jstr(part, "type") {
+                                Option.Some(k) => k,
+                                Option.None => "text".clone(),
+                            }
+                            if kind != "text" {
+                                fail bad("non-text content parts are not supported")
+                            }
+                            match jstr(part, "text") {
+                                Option.Some(t) => b.push_str(t),
+                                Option.None => fail bad("text content parts must carry a string 'text' field"),
+                            }
+                        },
+                    }
+                    i += 1u64
+                }
+                return b.finish()
+            }
+            fail bad("message content must be a string, null, or an array of text parts")
+        },
+    }
+}
+
+fn parse_tool_calls(msg: std.json.Value, mi: u64) -> Vec<tokenizer.ToolCall> fails { HttpErr } {
+    let out = Vec.new<tokenizer.ToolCall>()
+    match jget(msg, "tool_calls") {
+        Option.None => return out,
+        Option.Some(tc) => {
+            if tc.is_null() { return out }
+            if !tc.is_array() { fail bad("tool_calls must be an array") }
+            let n = tc.len()
+            let i = 0u64
+            while i < n {
+                let call = match jat(tc, i) {
+                    Option.Some(c) => c,
+                    Option.None => fail bad("tool_calls entries must be objects"),
+                }
+                if !call.is_object() { fail bad("tool_calls entries must be objects") }
+                let id = match jstr(call, "id") {
+                    Option.Some(s) => s,
+                    Option.None => "".clone(),
+                }
+                let fnv = match jget(call, "function") {
+                    Option.Some(f) => f,
+                    Option.None => fail bad("tool_calls entries require a function object"),
+                }
+                if !fnv.is_object() { fail bad("tool_calls entries require a function object") }
+                let name = match jstr(fnv, "name") {
+                    Option.Some(s) => s,
+                    Option.None => fail bad("tool call function.name must be a non-empty string"),
+                }
+                let ntrim = std.text.trim(name)
+                if ntrim.len() == 0u64 {
+                    fail bad("tool call function.name must be a non-empty string")
+                }
+                let args = match jget(fnv, "arguments") {
+                    Option.None => "{}".clone(),
+                    Option.Some(a) => {
+                        if a.is_null() {
+                            "{}".clone()
+                        } else if a.is_object() {
+                            a.encode()
+                        } else {
+                            match a.as_str() {
+                                Option.Some(s) => {
+                                    let st = std.text.trim(s)
+                                    if st.len() == 0u64 {
+                                        "{}".clone()
+                                    } else {
+                                        let parsed = try {
+                                            std.json.Value.parse(s)?
+                                        } catch {
+                                            std.json.Bad { .. } => fail bad("tool call function.arguments is not valid JSON"),
+                                        }
+                                        if !parsed.is_object() {
+                                            fail bad("tool call function.arguments must decode to a JSON object")
+                                        }
+                                        s.clone()
+                                    }
+                                },
+                                Option.None => fail bad("tool call function.arguments must be a JSON string or object"),
+                            }
+                        }
+                    },
+                }
+                out.push(tokenizer.ToolCall { id: id, name: ntrim.clone(), arguments: args })
+                i += 1u64
+            }
+        },
+    }
+    let _ = mi
+    out
+}
+
+fn parse_messages(req: std.json.Value) -> Vec<tokenizer.ChatMessage> fails { HttpErr } {
+    let mv = match jget(req, "messages") {
+        Option.Some(m) => m,
+        Option.None => fail bad("messages must not be empty"),
+    }
+    if !mv.is_array() { fail bad("messages must be an array") }
+    let n = mv.len()
+    if n == 0u64 { fail bad("messages must not be empty") }
+    let out = Vec.with_capacity<tokenizer.ChatMessage>(n)
+    let i = 0u64
+    while i < n {
+        let msg = match jat(mv, i) {
+            Option.Some(m) => m,
+            Option.None => fail bad("messages entries must be objects"),
+        }
+        if !msg.is_object() { fail bad("messages entries must be objects") }
+        let role = match jstr(msg, "role") {
+            Option.Some(r) => r,
+            Option.None => fail bad("message role must be a string"),
+        }
+        let content = content_text(jget(msg, "content"))?
+        let reasoning = jstr(msg, "reasoning_content")
+        let name = jstr(msg, "name")
+        let tool_call_id = jstr(msg, "tool_call_id")
+        let tool_calls = parse_tool_calls(msg, i)?
+        out.push(tokenizer.ChatMessage {
+            role: role, content: content, reasoning_content: reasoning,
+            name: name, tool_call_id: tool_call_id, tool_calls: tool_calls,
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn parse_tools(req: std.json.Value) -> Vec<tokenizer.ToolSpec> fails { HttpErr } {
+    let out = Vec.new<tokenizer.ToolSpec>()
+    match jget(req, "tool_choice") {
+        Option.None => (),
+        Option.Some(tc) => {
+            if tc.is_null() {
+                ()
+            } else {
+                match tc.as_str() {
+                    Option.Some(s) => {
+                        if s == "none" { return out }
+                        if s != "auto" && s != "required" {
+                            fail bad("unsupported tool_choice; supported values are auto, none, or required")
+                        }
+                    },
+                    Option.None => fail bad("unsupported tool_choice; supported values are auto, none, or required"),
+                }
+            }
+        },
+    }
+    let tv = match jget(req, "tools") {
+        Option.None => return out,
+        Option.Some(t) => t,
+    }
+    if tv.is_null() { return out }
+    if !tv.is_array() { fail bad("tools must be an array") }
+    let n = tv.len()
+    let i = 0u64
+    while i < n {
+        let item = match jat(tv, i) {
+            Option.Some(x) => x,
+            Option.None => fail bad("tools entries must be objects"),
+        }
+        if !item.is_object() { fail bad("tools entries must be objects") }
+        let tool_type = match jstr(item, "type") {
+            Option.Some(t) => t,
+            Option.None => "function".clone(),
+        }
+        if tool_type != "function" {
+            fail bad("unsupported tool type; only function is supported")
+        }
+        let fnv = match jget(item, "function") {
+            Option.Some(f) => f,
+            Option.None => item.clone(),
+        }
+        if !fnv.is_object() { fail bad("tools entries require a function object") }
+        let name = match jstr(fnv, "name") {
+            Option.Some(s) => s,
+            Option.None => fail bad("tool function.name must be a non-empty string"),
+        }
+        let ntrim = std.text.trim(name)
+        if ntrim.len() == 0u64 {
+            fail bad("tool function.name must be a non-empty string")
+        }
+        let description = match jstr(fnv, "description") {
+            Option.Some(s) => s,
+            Option.None => "".clone(),
+        }
+        let parameters = match jget(fnv, "parameters") {
+            Option.None => tokenizer.JsonVal.Obj { entries: Vec.new<(str, tokenizer.JsonVal)>() },
+            Option.Some(pv) => {
+                if pv.is_null() {
+                    tokenizer.JsonVal.Obj { entries: Vec.new<(str, tokenizer.JsonVal)>() }
+                } else {
+                    let encoded = pv.encode()
+                    let parsed = try {
+                        tokenizer.parse_json(encoded)?
+                    } catch {
+                        tokenizer.TokError { detail: _, .. } => fail bad("tool parameters is not valid JSON"),
+                    }
+                    parsed
+                }
+            },
+        }
+        out.push(tokenizer.ToolSpec {
+            tool_type: tool_type, name: ntrim.clone(), description: description, parameters: parameters,
+        })
+        i += 1u64
+    }
+    out
+}
+
+fn parse_effort_field(req: std.json.Value, fallback: f32) -> f32 fails { HttpErr } {
+    match jget(req, "reasoning_effort") {
+        Option.None => fallback,
+        Option.Some(v) => {
+            if v.is_null() {
+                fallback
+            } else {
+                match v.as_str() {
+                    Option.Some(s) => {
+                        let e = try {
+                            tokenizer.parse_effort(Option.Some(s))?
+                        } catch {
+                            tokenizer.TokError { detail, .. } => { fail bad(detail) },
+                        }
+                        e
+                    },
+                    Option.None => match v.as_f64() {
+                        Option.Some(x) => {
+                            if !(x >= 0.0f64 && x <= 0.99f64) {
+                                fail bad("reasoning_effort must be in [0.0, 0.99]")
+                            }
+                            x.to_f32()
+                        },
+                        Option.None => fail bad("reasoning_effort must be a string or number"),
+                    },
+                }
+            }
+        },
+    }
+}
+
+fn parse_stop_field(req: std.json.Value, mut params: GenParams) -> () fails { HttpErr } {
+    match jget(req, "stop") {
+        Option.None => (),
+        Option.Some(sv) => {
+            if sv.is_null() {
+                ()
+            } else {
+                match sv.as_str() {
+                    Option.Some(s) => {
+                        if s.len() == 0u64 { fail bad("stop must not be an empty string") }
+                        params.stop.push(s.clone())
+                    },
+                    Option.None => {
+                        if sv.is_array() {
+                            let n = sv.len()
+                            if n > 4u64 { fail bad("stop accepts at most 4 sequences") }
+                            let i = 0u64
+                            while i < n {
+                                let item = match jat(sv, i) {
+                                    Option.Some(x) => x,
+                                    Option.None => fail bad("stop entries must be strings"),
+                                }
+                                match item.as_str() {
+                                    Option.Some(s) => {
+                                        if s.len() == 0u64 { fail bad("stop entries must not be empty") }
+                                        params.stop.push(s.clone())
+                                    },
+                                    Option.None => fail bad("stop entries must be strings"),
+                                }
+                                i += 1u64
+                            }
+                        } else {
+                            fail bad("stop must be a string or an array of strings")
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+fn parse_sampling(req: std.json.Value, chat_mode: bool, max_ctx: u64, chat_max_completion: Option<u64>, defaults: ModelDefaults) -> GenParams fails { HttpErr } {
+    let params = gen_params_default()
+    params.chat_mode = chat_mode
+    params.overrides = 0u8
+    params.max_tokens = if chat_mode { std.num.min(DEFAULT_MAX_TOKENS, max_ctx) } else { DEFAULT_MAX_TOKENS }
+    match jget(req, "n") {
+        Option.None => (),
+        Option.Some(nv) => {
+            if !nv.is_null() {
+                match nv.as_u64() {
+                    Option.Some(n) => if n != 1u64 { fail bad("n is not supported: this server returns exactly one choice per request") },
+                    Option.None => fail bad("n must be a nonnegative integer"),
+                }
+            }
+        },
+    }
+    match jget(req, "max_tokens") {
+        Option.None => (),
+        Option.Some(mv) => {
+            if !mv.is_null() {
+                match mv.as_u64() {
+                    Option.Some(n) => {
+                        if n == 0u64 { fail bad("max_tokens must be at least 1") }
+                        params.max_tokens = n
+                    },
+                    Option.None => fail bad("max_tokens must be a positive integer"),
+                }
+            }
+        },
+    }
+    match chat_max_completion {
+        Option.Some(n) => {
+            if n == 0u64 { fail bad("max_completion_tokens must be at least 1") }
+            params.max_tokens = n
+        },
+        Option.None => (),
+    }
+    match jget(req, "temperature") {
+        Option.None => (),
+        Option.Some(v) => {
+            if !v.is_null() {
+                match v.as_f64() {
+                    Option.Some(x) => {
+                        if !std.f64.is_finite(x) || x < 0.0f64 || x > 2.0f64 {
+                            fail bad("temperature must be a finite number in [0.0, 2.0]")
+                        }
+                        params.temperature = x.to_f32()
+                        params.overrides = params.overrides | 1u8
+                    },
+                    Option.None => fail bad("temperature must be a finite number in [0.0, 2.0]"),
+                }
+            }
+        },
+    }
+    match jget(req, "top_p") {
+        Option.None => (),
+        Option.Some(v) => {
+            if !v.is_null() {
+                match v.as_f64() {
+                    Option.Some(x) => {
+                        if !std.f64.is_finite(x) || x <= 0.0f64 || x > 1.0f64 {
+                            fail bad("top_p must be a finite number in (0.0, 1.0]")
+                        }
+                        params.top_p = x.to_f32()
+                        params.overrides = params.overrides | 2u8
+                    },
+                    Option.None => fail bad("top_p must be a finite number in (0.0, 1.0]"),
+                }
+            }
+        },
+    }
+    match jget(req, "top_k") {
+        Option.None => (),
+        Option.Some(v) => {
+            if !v.is_null() {
+                match v.as_u64() {
+                    Option.Some(x) => {
+                        if x > 4294967295u64 { fail bad("top_k is out of range") }
+                        params.top_k = x.to_u32()
+                        params.overrides = params.overrides | 4u8
+                    },
+                    Option.None => fail bad("top_k must be a nonnegative integer"),
+                }
+            }
+        },
+    }
+    match jget(req, "min_p") {
+        Option.None => (),
+        Option.Some(v) => {
+            if !v.is_null() {
+                match v.as_f64() {
+                    Option.Some(x) => {
+                        if !std.f64.is_finite(x) || x < 0.0f64 || x > 1.0f64 {
+                            fail bad("min_p must be a finite number in [0.0, 1.0]")
+                        }
+                        params.min_p = x.to_f32()
+                        params.overrides = params.overrides | 8u8
+                    },
+                    Option.None => fail bad("min_p must be a finite number in [0.0, 1.0]"),
+                }
+            }
+        },
+    }
+    match jget(req, "repeat_penalty") {
+        Option.None => (),
+        Option.Some(v) => if !v.is_null() {
+            match v.as_f64() {
+                Option.Some(x) => {
+                    if !std.f64.is_finite(x) { fail bad("repeat_penalty must be a finite number") }
+                    params.repeat_penalty = x.to_f32()
+                },
+                Option.None => fail bad("repeat_penalty must be a finite number"),
+            }
+        },
+    }
+    match jget(req, "presence_penalty") {
+        Option.None => (),
+        Option.Some(v) => if !v.is_null() {
+            match v.as_f64() {
+                Option.Some(x) => {
+                    if !std.f64.is_finite(x) { fail bad("presence_penalty must be a finite number") }
+                    params.presence_penalty = x.to_f32()
+                },
+                Option.None => fail bad("presence_penalty must be a finite number"),
+            }
+        },
+    }
+    match jget(req, "frequency_penalty") {
+        Option.None => (),
+        Option.Some(v) => if !v.is_null() {
+            match v.as_f64() {
+                Option.Some(x) => {
+                    if !std.f64.is_finite(x) { fail bad("frequency_penalty must be a finite number") }
+                    params.frequency_penalty = x.to_f32()
+                },
+                Option.None => fail bad("frequency_penalty must be a finite number"),
+            }
+        },
+    }
+    match jget(req, "seed") {
+        Option.None => (),
+        Option.Some(sv) => if !sv.is_null() {
+            match sv.as_u64() {
+                Option.Some(n) => params.seed = Option.Some(n),
+                Option.None => fail bad("seed must be a nonnegative integer"),
+            }
+        },
+    }
+    parse_stop_field(req, mut params)?
+    apply_defaults(mut params, defaults)
+    params
+}
+
+fn render_prompt(m: Model, parts: [tokenizer.PromptPart]) -> Vec<u32> fails { HttpErr } {
+    let ids = try {
+        m.encode_parts(parts)?
+    } catch {
+        AppError { detail } => { fail bad(detail) },
+    }
+    ids
+}
+
+fn serve_now_secs() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0i64 { 0u64 } else { (ns.to_u64()) / 1000000000u64 }
+}
+
+fn next_completion_id(prefix: str, mut st: ServerState) -> str {
+    let id = std.text.Builder.new()
+    id.push_str(prefix)
+    id.push_str("-")
+    id.push_u64(st.created)
+    id.push_str("-")
+    id.push_u64(st.seq)
+    st.seq += 1u64
+    id.finish()
+}
+
+fn log_serve_stats(route: str, stats: GenStats) needs { std.sys.Stdio } {
+    let b = std.text.Builder.new()
+    b.push_str(route)
+    b.push_str(" prompt=")
+    b.push_u64(stats.prompt_tokens)
+    b.push_str(" (")
+    b.push_str(std.text.fmt_f64_fixed(stats.prefill_tps(), 1u64))
+    b.push_str(" tok/s) gen=")
+    b.push_u64(stats.completion_tokens)
+    b.push_str(" (")
+    b.push_str(std.text.fmt_f64_fixed(stats.decode_tps(), 1u64))
+    b.push_str(" tok/s) finish=")
+    b.push_str(stats.finish_reason)
+    b.push_str(" cached_prompt_tokens=")
+    b.push_u64(stats.prompt_tokens - stats.prefilled_tokens)
+    std.sys.Stdio.eprintln(b.finish())
+}
+
+fn models_json(cfg: ServerCfg, st: ServerState) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"object\":\"list\",\"data\":[{\"id\":")
+    b.push_str(json_quote(cfg.model_id))
+    b.push_str(",\"object\":\"model\",\"created\":")
+    b.push_u64(st.created)
+    b.push_str(",\"owned_by\":\"inkwell\",\"context_length\":")
+    b.push_u64(cfg.max_ctx)
+    b.push_str(",\"max_model_len\":")
+    b.push_u64(cfg.max_ctx)
+    b.push_str("}]}")
+    b.finish()
+}
+
+fn model_obj_json(cfg: ServerCfg, st: ServerState) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":")
+    b.push_str(json_quote(cfg.model_id))
+    b.push_str(",\"object\":\"model\",\"created\":")
+    b.push_u64(st.created)
+    b.push_str(",\"owned_by\":\"inkwell\",\"context_length\":")
+    b.push_u64(cfg.max_ctx)
+    b.push_str(",\"max_model_len\":")
+    b.push_u64(cfg.max_ctx)
+    b.push_str("}")
+    b.finish()
+}
+
+fn health_json(cfg: ServerCfg, st: ServerState) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"status\":\"ok\",\"model\":")
+    b.push_str(json_quote(cfg.model_id))
+    b.push_str(",\"max_ctx\":")
+    b.push_u64(cfg.max_ctx)
+    b.push_str(",\"active_conns\":1,\"endpoints\":")
+    b.push_str(ROUTES_JSON)
+    b.push_str("}")
+    let _ = st
+    b.finish()
+}
+
+fn handle_chat(fd: i32, body: [u8], mut model: Model, cfg: ServerCfg, mut st: ServerState) -> () needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net, std.sys.Stdio } fails { HttpErr } {
+    let req = parse_body_json(body)?
+    validate_model(req, cfg.model_id)?
+    let messages = parse_messages(req)?
+    let tools = parse_tools(req)?
+    let effort = parse_effort_field(req, cfg.effort)?
+    let max_comp: Option<u64> = match jget(req, "max_completion_tokens") {
+        Option.None => Option.None,
+        Option.Some(v) => {
+            if v.is_null() { Option.None } else {
+                match v.as_u64() {
+                    Option.Some(n) => Option.Some(n),
+                    Option.None => fail bad("max_completion_tokens must be a positive integer"),
+                }
+            }
+        },
+    }
+    let params = parse_sampling(req, true, cfg.max_ctx, max_comp, cfg.defaults)?
+    let parts = try {
+        tokenizer.render_parts(messages.view_of(), tools.view_of(), effort, model.family())?
+    } catch {
+        tokenizer.TokError { detail, .. } => { fail bad(detail) },
+    }
+    let ids = render_prompt(model, parts.view_of())?
+    if ids.len() == 0u64 { fail bad("prompt must not be empty") }
+    if ids.len() > cfg.max_ctx { fail bad("prompt does not fit the context window") }
+    let stream = match jget(req, "stream") {
+        Option.None => false,
+        Option.Some(v) => if v.is_null() { false } else {
+            match v.as_bool() {
+                Option.Some(b) => b,
+                Option.None => fail bad("stream must be a boolean"),
+            }
+        },
+    }
+    let include_usage = match jget(req, "stream_options") {
+        Option.None => false,
+        Option.Some(v) => if v.is_null() { false } else {
+            match jget(v, "include_usage") {
+                Option.Some(b) => if b.is_null() { false } else {
+                    match b.as_bool() { Option.Some(x) => x, Option.None => false }
+                },
+                Option.None => false,
+            }
+        },
+    }
+    let id = next_completion_id("chatcmpl", mut st)
+    if stream {
+        if !sse_begin(fd) { return }
+        let w = writer_chat(fd, id, cfg.model_id, st.created, true, include_usage)
+        let _ = sse_chat_open(fd, w)
+        let stats_opt: Option<GenStats> = try {
+            Option.Some(generate(mut model, ids.view_of(), params, mut w)?)
+        } catch {
+            AppError { detail } => {
+                let _ = sse_error_event(fd, 500u16, "internal_error", detail)
+                Option.None
+            },
+        }
+        match stats_opt {
+            Option.Some(stats) => {
+                if !w.dead {
+                    let _ = sse_chat_finish(fd, w, stats)
+                }
+                log_serve_stats("POST /v1/chat/completions stream=true", stats)
+            },
+            Option.None => (),
+        }
+    } else {
+        let w = writer_chat(fd, id, cfg.model_id, st.created, false, false)
+        let stats_opt: Option<GenStats> = try {
+            Option.Some(generate(mut model, ids.view_of(), params, mut w)?)
+        } catch {
+            AppError { detail } => {
+                let _ = respond_error(fd, 500u16, "internal_error", detail)
+                Option.None
+            },
+        }
+        match stats_opt {
+            Option.Some(stats) => {
+                let _ = respond_json(fd, 200u16, chat_completion_json(w, stats))
+                log_serve_stats("POST /v1/chat/completions stream=false", stats)
+            },
+            Option.None => (),
+        }
+    }
+}
+
+fn extract_prompt(req: std.json.Value) -> str fails { HttpErr } {
+    let pv = match jget(req, "prompt") {
+        Option.Some(v) => v,
+        Option.None => fail bad("prompt must not be empty"),
+    }
+    if pv.is_array() {
+        if pv.len() != 1u64 { fail bad("only a single prompt is supported per request") }
+        let item = match jat(pv, 0u64) {
+            Option.Some(x) => x,
+            Option.None => fail bad("prompt must not be empty"),
+        }
+        match item.as_str() {
+            Option.Some(s) => {
+                if s.len() == 0u64 { fail bad("prompt must not be empty") }
+                s.clone()
+            },
+            Option.None => fail bad("prompt must be a string"),
+        }
+    } else {
+        match pv.as_str() {
+            Option.Some(s) => {
+                if s.len() == 0u64 { fail bad("prompt must not be empty") }
+                s.clone()
+            },
+            Option.None => fail bad("prompt must be a string"),
+        }
+    }
+}
+
+fn handle_completions(fd: i32, body: [u8], mut model: Model, cfg: ServerCfg, mut st: ServerState) -> () needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net, std.sys.Stdio } fails { HttpErr } {
+    let req = parse_body_json(body)?
+    let prompt = extract_prompt(req)?
+    validate_model(req, cfg.model_id)?
+    let params = parse_sampling(req, false, cfg.max_ctx, Option.None, cfg.defaults)?
+    let stream = match jget(req, "stream") {
+        Option.None => false,
+        Option.Some(v) => if v.is_null() { false } else {
+            match v.as_bool() {
+                Option.Some(b) => b,
+                Option.None => fail bad("stream must be a boolean"),
+            }
+        },
+    }
+    let ids = model.encode(prompt, false)
+    if ids.len() == 0u64 { fail bad("prompt must not be empty") }
+    if ids.len() > cfg.max_ctx { fail bad("prompt does not fit the context window") }
+    let id = next_completion_id("cmpl", mut st)
+    if stream {
+        if !sse_begin(fd) { return }
+        let w = writer_completion(fd, id, cfg.model_id, st.created, true)
+        let stats_opt: Option<GenStats> = try {
+            Option.Some(generate(mut model, ids.view_of(), params, mut w)?)
+        } catch {
+            AppError { detail } => {
+                let _ = sse_error_event(fd, 500u16, "internal_error", detail)
+                Option.None
+            },
+        }
+        match stats_opt {
+            Option.Some(stats) => {
+                if !w.dead {
+                    let _ = sse_completion_finish(fd, w, stats)
+                }
+                log_serve_stats("POST /v1/completions stream=true", stats)
+            },
+            Option.None => (),
+        }
+    } else {
+        let w = writer_completion(fd, id, cfg.model_id, st.created, false)
+        let stats_opt: Option<GenStats> = try {
+            Option.Some(generate(mut model, ids.view_of(), params, mut w)?)
+        } catch {
+            AppError { detail } => {
+                let _ = respond_error(fd, 500u16, "internal_error", detail)
+                Option.None
+            },
+        }
+        match stats_opt {
+            Option.Some(stats) => {
+                let _ = respond_json(fd, 200u16, completion_json(w, stats))
+                log_serve_stats("POST /v1/completions stream=false", stats)
+            },
+            Option.None => (),
+        }
+    }
+}
+
+fn handle_tokenize(fd: i32, body: [u8], model: Model, cfg: ServerCfg) -> () needs { std.sys.Net } fails { HttpErr } {
+    if body.len() > MAX_TOKENIZE_BYTES {
+        let b = std.text.Builder.new()
+        b.push_str("tokenize request body is ")
+        b.push_u64(body.len())
+        b.push_str(" bytes; the limit is 1048576")
+        fail http_error(413u16, "payload_too_large", b.finish())
+    }
+    let req = parse_body_json(body)?
+    let text_opt = jstr(req, "text")
+    let prompt_opt = jstr(req, "prompt")
+    let text = match text_opt {
+        Option.Some(t) => {
+            match prompt_opt {
+                Option.Some(_) => fail bad("tokenize accepts only one of 'text' or 'prompt'"),
+                Option.None => t,
+            }
+        },
+        Option.None => match prompt_opt {
+            Option.Some(t) => t,
+            Option.None => fail bad("tokenize requires a 'text' field"),
+        },
+    }
+    let special = match jget(req, "add_special_tokens") {
+        Option.None => false,
+        Option.Some(v) => if v.is_null() { false } else {
+            match v.as_bool() {
+                Option.Some(b) => b,
+                Option.None => fail bad("add_special_tokens must be a boolean"),
+            }
+        },
+    }
+    let ids = model.encode(text, special)
+    let b = std.text.Builder.new()
+    b.push_str("{\"ids\":[")
+    let i = 0u64
+    while i < ids.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_u64(ids[i].to_u64())
+        i += 1u64
+    }
+    b.push_str("],\"tokens\":")
+    b.push_u64(ids.len())
+    b.push_str(",\"length\":")
+    b.push_u64(ids.len())
+    b.push_str("}")
+    let _ = respond_json(fd, 200u16, b.finish())
+    let _ = cfg
+}
+
+fn allowed_method(path: str) -> Option<str> {
+    if path == "/" || path == "/health" || path == "/v1/models" || path == "/v1/models/" {
+        return Option.Some("GET".clone())
+    }
+    if path == "/v1/chat/completions" || path == "/v1/completions" || path == "/tokenize" || path == "/v1/tokenize" {
+        return Option.Some("POST".clone())
+    }
+    if std.text.starts_with(path, "/v1/models/") {
+        let id = path[11u64..path.len()]
+        if id.len() > 0u64 && std.text.find_sub_in(id, 0u64, id.len(), "/") is Option.None {
+            return Option.Some("GET".clone())
+        }
+    }
+    Option.None
+}
+
+fn route_request(fd: i32, req: HttpReq, mut model: Model, cfg: ServerCfg, mut st: ServerState) -> () needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net, std.sys.Stdio } fails { HttpErr } {
+    let method = req.method
+    let path = req.path
+    if method == "OPTIONS" {
+        match allowed_method(path) {
+            Option.Some(_) => { let _ = respond_empty(fd, 204u16) },
+            Option.None => { let _ = respond_error(fd, 404u16, "unknown_endpoint", std.text.concat("unknown endpoint: OPTIONS ", path)) },
+        }
+        return
+    }
+    if method == "GET" && std.text.starts_with(path, "/v1/models/") {
+        let id = path[11u64..path.len()]
+        if id.len() == 0u64 || std.text.find_sub_in(id, 0u64, id.len(), "/") is Option.Some(_) {
+            let _ = respond_error(fd, 404u16, "unknown_endpoint", std.text.concat("unknown endpoint: GET ", path))
+            return
+        }
+        if id == cfg.model_id {
+            let _ = respond_json(fd, 200u16, model_obj_json(cfg, st))
+        } else {
+            let b = std.text.Builder.new()
+            b.push_str("model '")
+            b.push_str(id)
+            b.push_str("' not found; this server serves '")
+            b.push_str(cfg.model_id)
+            b.push_str("'")
+            let _ = respond_error(fd, 404u16, "model_not_found", b.finish())
+        }
+        return
+    }
+    if method == "GET" && path == "/" {
+        let body = "{\"service\":\"inkwell\",\"endpoints\":[\"/\",\"/health\",\"/v1/models\",\"/v1/chat/completions\",\"/v1/completions\",\"/tokenize\"]}"
+        let _ = respond_json(fd, 200u16, body.clone())
+        return
+    }
+    if method == "GET" && path == "/health" {
+        let _ = respond_json(fd, 200u16, health_json(cfg, st))
+        return
+    }
+    if method == "GET" && (path == "/v1/models" || path == "/v1/models/") {
+        let _ = respond_json(fd, 200u16, models_json(cfg, st))
+        return
+    }
+    if method == "POST" && path == "/v1/chat/completions" {
+        handle_chat(fd, req.body.view_of(), mut model, cfg, mut st)?
+        return
+    }
+    if method == "POST" && path == "/v1/completions" {
+        handle_completions(fd, req.body.view_of(), mut model, cfg, mut st)?
+        return
+    }
+    if method == "POST" && (path == "/tokenize" || path == "/v1/tokenize") {
+        handle_tokenize(fd, req.body.view_of(), model, cfg)?
+        return
+    }
+    match allowed_method(path) {
+        Option.Some(allow) => {
+            let b = std.text.Builder.new()
+            b.push_str("method ")
+            b.push_str(method)
+            b.push_str(" is not allowed for ")
+            b.push_str(path)
+            b.push_str("; use ")
+            b.push_str(allow)
+            let _ = respond_error(fd, 405u16, "method_not_allowed", b.finish())
+        },
+        Option.None => {
+            let b = std.text.Builder.new()
+            b.push_str("unknown endpoint: ")
+            b.push_str(method)
+            b.push_str(" ")
+            b.push_str(path)
+            let _ = respond_error(fd, 404u16, "unknown_endpoint", b.finish())
+        },
+    }
+}
+
+fn serve_conn(fd: i32, mut model: Model, cfg: ServerCfg, mut st: ServerState) -> () needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net, std.sys.Stdio } {
+    let req_opt: Option<HttpReq> = try {
+        Option.Some(read_request(fd)?)
+    } catch {
+        HttpErr { status, code, message } => {
+            let _ = respond_error(fd, status, code, message)
+            Option.None
+        },
+    }
+    match req_opt {
+        Option.Some(req) => {
+            let failed: Option<HttpErr> = try {
+                route_request(fd, req, mut model, cfg, mut st)?
+                Option.None
+            } catch {
+                HttpErr { status, code, message } => Option.Some(http_error(status, code, message)),
+            }
+            match failed {
+                Option.Some(e) => { let _ = respond_error(fd, e.status, e.code, e.message) },
+                Option.None => (),
+            }
+        },
+        Option.None => (),
+    }
+}
+
+fn parse_bind_host(h: str) -> std.sys.Ipv4Addr fails { AppError } {
+    if h == "localhost" || h == "127.0.0.1" {
+        return std.sys.Ipv4Addr.from_bits(0x7f000001u32)
+    }
+    if h == "0.0.0.0" {
+        return std.sys.Ipv4Addr.from_bits(0u32)
+    }
+    let ip = try {
+        std.sys.Ipv4Addr.parse(h)?
+    } catch {
+        std.Malformed { .. } => { fail app_err("--host must be an IPv4 address or localhost") },
+    }
+    ip
+}
+
+pub fn serve_command(args: Vec<str>) -> () needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net, std.sys.Stdio } fails { AppError } {
+    let o = parse_serve_opts(args)?
+    let effort = match o.effort {
+        Option.Some(e) => e,
+        Option.None => parse_effort_arg("0")?,
+    }
+    let dir = resolve_model(o.model)?
+    let model = load_model(dir, o.ctx)?
+    defer model.close()
+    let defaults = model.defaults(dir)
+    let fam = model.family()
+    let model_id = model_label(dir, fam)
+    let ip = parse_bind_host(o.host)?
+    let addr = std.sys.SocketAddr.v4(ip, o.port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            let b = std.text.Builder.new()
+            b.push_str("failed to bind ")
+            b.push_str(o.host)
+            b.push_str(":")
+            b.push_u64(o.port.to_u64())
+            fail app_err(b.finish())
+        },
+    }
+    let raw_listener = std.os.into_raw(move listener)
+    let lfd = std.os.from_raw(raw_listener)
+    let bound_port: u16 = try {
+        std.sys.Net.local_port(lfd)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => o.port,
+    }
+    let _ = std.os.into_raw(move lfd)
+    let banner = std.text.Builder.new()
+    banner.push_str("\ninkwell server listening on http://")
+    banner.push_str(o.host)
+    banner.push_str(":")
+    banner.push_u64(bound_port.to_u64())
+    banner.push_str("\n  model:     ")
+    banner.push_str(dir)
+    banner.push_str("\n  max_ctx:   ")
+    banner.push_u64(o.ctx)
+    banner.push_str("\n  served as: ")
+    banner.push_str(model_id)
+    banner.push_str("\n  endpoints: GET /, GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions, POST /tokenize\n")
+    std.sys.Stdio.eprintln(banner.finish())
+    if o.announce_port {
+        let a = std.text.Builder.new()
+        a.push_str("inkwell-ready ")
+        a.push_u64(bound_port.to_u64())
+        a.push_str("\n")
+        let _ = write_stdout(a.finish())
+    }
+    let cfg = ServerCfg { model_id: model_id, max_ctx: o.ctx, effort: effort, defaults: defaults }
+    let st = ServerState { seq: 0u64, created: serve_now_secs() }
+    while true {
+        let l = std.os.from_raw(raw_listener)
+        let client_opt: Option<std.os.Fd> = try {
+            Option.Some(std.sys.Net.accept(l)?)
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => Option.None,
+        }
+        let _ = std.os.into_raw(move l)
+        match client_opt {
+            Option.Some(client) => {
+                let cfd = std.os.into_raw(move client)
+                serve_conn(cfd, mut model, cfg, mut st)
+                close_fd(cfd)
+            },
+            Option.None => (),
+        }
+    }
+}

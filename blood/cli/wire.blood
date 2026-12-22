@@ -1,0 +1,454 @@
+namespace cli
+
+const MODE_IGNORE: u8 = 0u8
+const MODE_STDIO: u8 = 1u8
+const MODE_CHAT: u8 = 2u8
+const MODE_COMPLETION: u8 = 3u8
+
+pub struct Writer {
+    pub mode: u8,
+    pub fd: i32,
+    pub stream: bool,
+    pub include_usage: bool,
+    pub id: str,
+    pub model: str,
+    pub created: u64,
+    pub show_stats: bool,
+    pub content: str,
+    pub reasoning: str,
+    pub tool_calls: Vec<tokenizer.ToolCall>,
+    pub tool_index: u64,
+    pub tool_in_progress: bool,
+    pub dead: bool,
+}
+
+pub fn writer_ignore() -> Writer {
+    Writer {
+        mode: MODE_IGNORE, fd: -1i32, stream: false, include_usage: false,
+        id: "".clone(), model: "".clone(), created: 0u64, show_stats: false,
+        content: "".clone(), reasoning: "".clone(), tool_calls: Vec.new<tokenizer.ToolCall>(),
+        tool_index: 0u64, tool_in_progress: false, dead: false,
+    }
+}
+
+pub fn writer_stdio(show_stats: bool) -> Writer {
+    Writer {
+        mode: MODE_STDIO, fd: -1i32, stream: false, include_usage: false,
+        id: "".clone(), model: "".clone(), created: 0u64, show_stats: show_stats,
+        content: "".clone(), reasoning: "".clone(), tool_calls: Vec.new<tokenizer.ToolCall>(),
+        tool_index: 0u64, tool_in_progress: false, dead: false,
+    }
+}
+
+pub fn writer_chat(fd: i32, id: str, model: str, created: u64, stream: bool, include_usage: bool) -> Writer {
+    Writer {
+        mode: MODE_CHAT, fd: fd, stream: stream, include_usage: include_usage,
+        id: id.clone(), model: model.clone(), created: created, show_stats: false,
+        content: "".clone(), reasoning: "".clone(), tool_calls: Vec.new<tokenizer.ToolCall>(),
+        tool_index: 0u64, tool_in_progress: false, dead: false,
+    }
+}
+
+pub fn writer_completion(fd: i32, id: str, model: str, created: u64, stream: bool) -> Writer {
+    Writer {
+        mode: MODE_COMPLETION, fd: fd, stream: stream, include_usage: false,
+        id: id.clone(), model: model.clone(), created: created, show_stats: false,
+        content: "".clone(), reasoning: "".clone(), tool_calls: Vec.new<tokenizer.ToolCall>(),
+        tool_index: 0u64, tool_in_progress: false, dead: false,
+    }
+}
+
+pub fn sse_begin(fd: i32) -> bool needs { std.sys.Net } {
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n"
+    send_str(fd, head)
+}
+
+fn sse_event(fd: i32, json: str) -> bool needs { std.sys.Net } {
+    let b = std.text.Builder.new()
+    b.push_str("data: ")
+    b.push_str(json)
+    b.push_str("\n\n")
+    send_str(fd, b.finish())
+}
+
+fn sse_done(fd: i32) -> bool needs { std.sys.Net } {
+    send_str(fd, "data: [DONE]\n\n")
+}
+
+pub fn err_json(status: u16, code: str, message: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"error\":{\"message\":")
+    b.push_str(json_quote(message))
+    b.push_str(",\"type\":\"")
+    if status >= 400u16 && status < 500u16 {
+        if status == 404u16 { b.push_str("not_found_error") } else { b.push_str("invalid_request_error") }
+    } else {
+        b.push_str("server_error")
+    }
+    b.push_str("\",\"code\":")
+    b.push_str(json_quote(code))
+    b.push_str("}}")
+    b.finish()
+}
+
+fn chat_delta_content(text: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"content\":")
+    b.push_str(json_quote(text))
+    b.push_str("}")
+    b.finish()
+}
+
+fn chat_delta_reasoning(text: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"reasoning_content\":")
+    b.push_str(json_quote(text))
+    b.push_str("}")
+    b.finish()
+}
+
+fn chat_chunk_json(w: Writer, delta: str, has_finish: bool, finish: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":")
+    b.push_str(json_quote(w.id))
+    b.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    b.push_u64(w.created)
+    b.push_str(",\"model\":")
+    b.push_str(json_quote(w.model))
+    b.push_str(",\"choices\":[{\"index\":0,\"delta\":")
+    b.push_str(delta)
+    b.push_str(",\"finish_reason\":")
+    if has_finish {
+        b.push_str(json_quote(finish))
+    } else {
+        b.push_str("null")
+    }
+    b.push_str("}]}")
+    b.finish()
+}
+
+fn completion_chunk_json(w: Writer, text: str, has_finish: bool, finish: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":")
+    b.push_str(json_quote(w.id))
+    b.push_str(",\"object\":\"text_completion\",\"created\":")
+    b.push_u64(w.created)
+    b.push_str(",\"model\":")
+    b.push_str(json_quote(w.model))
+    b.push_str(",\"choices\":[{\"index\":0,\"text\":")
+    b.push_str(json_quote(text))
+    b.push_str(",\"finish_reason\":")
+    if has_finish {
+        b.push_str(json_quote(finish))
+    } else {
+        b.push_str("null")
+    }
+    b.push_str("}]}")
+    b.finish()
+}
+
+fn usage_json(w: Writer, stats: GenStats) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":")
+    b.push_str(json_quote(w.id))
+    b.push_str(",\"object\":\"chat.completion.chunk\",\"created\":")
+    b.push_u64(w.created)
+    b.push_str(",\"model\":")
+    b.push_str(json_quote(w.model))
+    b.push_str(",\"choices\":[],\"usage\":{\"prompt_tokens\":")
+    b.push_u64(stats.prompt_tokens)
+    b.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+    b.push_u64(stats.prompt_tokens - stats.prefilled_tokens)
+    b.push_str("},\"completion_tokens\":")
+    b.push_u64(stats.completion_tokens)
+    b.push_str(",\"total_tokens\":")
+    b.push_u64(stats.prompt_tokens + stats.completion_tokens)
+    b.push_str("}}")
+    b.finish()
+}
+
+pub fn sse_chat_open(fd: i32, w: Writer) -> bool needs { std.sys.Net } {
+    let delta = "{\"role\":\"assistant\",\"content\":\"\"}".clone()
+    let json = chat_chunk_json(w, delta, false, "".clone())
+    sse_event(fd, json)
+}
+
+fn emit_content(mut w: Writer, text: str) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    if w.dead { return false }
+    if w.mode == MODE_IGNORE { return true }
+    w.content = std.text.concat(w.content.clone(), text)
+    if w.mode == MODE_STDIO {
+        if !write_stdout(text) {
+            w.dead = true
+            return false
+        }
+        return true
+    }
+    if !w.stream { return true }
+    if w.mode == MODE_CHAT {
+        let delta = chat_delta_content(text)
+        let json = chat_chunk_json(w, delta, false, "".clone())
+        if !sse_event(w.fd, json) {
+            w.dead = true
+            return false
+        }
+        return true
+    }
+    let json = completion_chunk_json(w, text, false, "".clone())
+    if !sse_event(w.fd, json) {
+        w.dead = true
+        return false
+    }
+    true
+}
+
+fn emit_reasoning(mut w: Writer, text: str) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    if w.dead { return false }
+    if w.mode == MODE_IGNORE { return true }
+    w.reasoning = std.text.concat(w.reasoning.clone(), text)
+    if w.mode == MODE_STDIO {
+        if w.show_stats {
+            let _ = write_stderr(text)
+        }
+        return true
+    }
+    if !w.stream { return true }
+    if w.mode == MODE_CHAT {
+        let delta = chat_delta_reasoning(text)
+        let json = chat_chunk_json(w, delta, false, "".clone())
+        if !sse_event(w.fd, json) {
+            w.dead = true
+            return false
+        }
+    }
+    true
+}
+
+fn tool_call_id(w: Writer, call: tokenizer.ToolCall, index: u64) -> str {
+    if call.id.len() > 0u64 { return call.id.clone() }
+    let b = std.text.Builder.new()
+    b.push_str("call_")
+    b.push_str(w.id)
+    b.push_str("_")
+    b.push_u64(index)
+    b.finish()
+}
+
+fn emit_tool_call(mut w: Writer, move call: tokenizer.ToolCall) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    if w.dead { return false }
+    if w.mode == MODE_IGNORE { return true }
+    if w.mode == MODE_STDIO {
+        if w.show_stats {
+            let b = std.text.Builder.new()
+            b.push_str("\n  [tool call ")
+            b.push_str(call.name)
+            b.push_str(" ")
+            b.push_str(call.arguments)
+            b.push_str("]")
+            std.sys.Stdio.eprintln(b.finish())
+        }
+        w.tool_calls.push(call)
+        return true
+    }
+    if w.mode == MODE_CHAT && w.stream {
+        let idx = w.tool_index
+        let delta = if w.tool_in_progress {
+            let b = std.text.Builder.new()
+            b.push_str("{\"tool_calls\":[{\"index\":")
+            b.push_u64(idx)
+            b.push_str(",\"function\":{\"arguments\":\"}\"}}]}")
+            b.finish()
+        } else {
+            let b = std.text.Builder.new()
+            b.push_str("{\"tool_calls\":[{\"index\":")
+            b.push_u64(idx)
+            b.push_str(",\"id\":")
+            b.push_str(json_quote(tool_call_id(w, call, idx)))
+            b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+            b.push_str(json_quote(call.name))
+            b.push_str(",\"arguments\":")
+            b.push_str(json_quote(call.arguments))
+            b.push_str("}}]}")
+            b.finish()
+        }
+        w.tool_in_progress = false
+        w.tool_index = idx + 1u64
+        let json = chat_chunk_json(w, delta, false, "".clone())
+        w.tool_calls.push(call)
+        if !sse_event(w.fd, json) {
+            w.dead = true
+            return false
+        }
+        return true
+    }
+    w.tool_calls.push(call)
+    true
+}
+
+fn emit_tool_progress(mut w: Writer, move progress: tokenizer.ToolProgress) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    if w.dead { return false }
+    if w.mode != MODE_CHAT || !w.stream { return true }
+    match progress {
+        tokenizer.ToolProgress.Begin { name } => {
+            let idx = w.tool_index
+            let empty_call = tokenizer.ToolCall { id: "".clone(), name: "".clone(), arguments: "".clone() }
+            let id = tool_call_id(w, empty_call, idx)
+            let b = std.text.Builder.new()
+            b.push_str("{\"tool_calls\":[{\"index\":")
+            b.push_u64(idx)
+            b.push_str(",\"id\":")
+            b.push_str(json_quote(id))
+            b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+            b.push_str(json_quote(name))
+            b.push_str(",\"arguments\":\"\"}}]}")
+            w.tool_in_progress = true
+            let json = chat_chunk_json(w, b.finish(), false, "".clone())
+            if !sse_event(w.fd, json) {
+                w.dead = true
+                return false
+            }
+        },
+        tokenizer.ToolProgress.Arguments { text } => {
+            let b = std.text.Builder.new()
+            b.push_str("{\"tool_calls\":[{\"index\":")
+            b.push_u64(w.tool_index)
+            b.push_str(",\"function\":{\"arguments\":")
+            b.push_str(json_quote(text))
+            b.push_str("}}]}")
+            let json = chat_chunk_json(w, b.finish(), false, "".clone())
+            if !sse_event(w.fd, json) {
+                w.dead = true
+                return false
+            }
+        },
+        tokenizer.ToolProgress.Abort { closing } => {
+            let b = std.text.Builder.new()
+            b.push_str("{\"tool_calls\":[{\"index\":")
+            b.push_u64(w.tool_index)
+            b.push_str(",\"function\":{\"arguments\":")
+            b.push_str(json_quote(closing))
+            b.push_str("}}]}")
+            let json = chat_chunk_json(w, b.finish(), false, "".clone())
+            let _ = sse_event(w.fd, json)
+            let _ = sse_event(w.fd, err_json(500u16, "incomplete_tool_call", "generated tool call did not complete"))
+            let _ = sse_done(w.fd)
+            w.dead = true
+            return false
+        },
+    }
+    true
+}
+
+pub fn emit_chunk(mut w: Writer, move chunk: GenChunk) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    match move chunk {
+        GenChunk.Content { text } => emit_content(mut w, text),
+        GenChunk.Reasoning { text } => emit_reasoning(mut w, text),
+        GenChunk.ToolCall { call } => emit_tool_call(mut w, move call),
+        GenChunk.ToolProgress { progress } => emit_tool_progress(mut w, move progress),
+    }
+}
+
+pub fn sse_chat_finish(fd: i32, w: Writer, stats: GenStats) -> bool needs { std.sys.Net } {
+    let has_calls = w.tool_calls.len() > 0u64
+    let finish = if has_calls && stats.finish_reason == "stop" { "tool_calls".clone() } else { stats.finish_reason.clone() }
+    let empty = "{}".clone()
+    let json = chat_chunk_json(w, empty, true, finish)
+    if !sse_event(fd, json) { return false }
+    if w.include_usage {
+        let u = usage_json(w, stats)
+        if !sse_event(fd, u) { return false }
+    }
+    sse_done(fd)
+}
+
+pub fn sse_completion_finish(fd: i32, w: Writer, stats: GenStats) -> bool needs { std.sys.Net } {
+    let empty = "".clone()
+    let json = completion_chunk_json(w, empty, true, stats.finish_reason)
+    if !sse_event(fd, json) { return false }
+    sse_done(fd)
+}
+
+pub fn usage_obj_json(stats: GenStats) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"prompt_tokens\":")
+    b.push_u64(stats.prompt_tokens)
+    b.push_str(",\"prompt_tokens_details\":{\"cached_tokens\":")
+    b.push_u64(stats.prompt_tokens - stats.prefilled_tokens)
+    b.push_str("},\"completion_tokens\":")
+    b.push_u64(stats.completion_tokens)
+    b.push_str(",\"total_tokens\":")
+    b.push_u64(stats.prompt_tokens + stats.completion_tokens)
+    b.push_str("}")
+    b.finish()
+}
+
+pub fn chat_completion_json(w: Writer, stats: GenStats) -> str {
+    let has_calls = w.tool_calls.len() > 0u64
+    let finish = if has_calls && stats.finish_reason == "stop" { "tool_calls".clone() } else { stats.finish_reason.clone() }
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":")
+    b.push_str(json_quote(w.id))
+    b.push_str(",\"object\":\"chat.completion\",\"created\":")
+    b.push_u64(w.created)
+    b.push_str(",\"model\":")
+    b.push_str(json_quote(w.model))
+    b.push_str(",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":")
+    if has_calls && w.content.len() == 0u64 {
+        b.push_str("null")
+    } else {
+        b.push_str(json_quote(w.content))
+    }
+    if w.reasoning.len() > 0u64 {
+        b.push_str(",\"reasoning_content\":")
+        b.push_str(json_quote(w.reasoning))
+    }
+    if has_calls {
+        b.push_str(",\"tool_calls\":[")
+        let i = 0u64
+        while i < w.tool_calls.len() {
+            if i > 0u64 { b.push_str(",") }
+            let call = w.tool_calls[i]
+            b.push_str("{\"index\":")
+            b.push_u64(i)
+            b.push_str(",\"id\":")
+            b.push_str(json_quote(tool_call_id(w, call, i)))
+            b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+            b.push_str(json_quote(call.name))
+            b.push_str(",\"arguments\":")
+            b.push_str(json_quote(call.arguments))
+            b.push_str("}}")
+            i += 1u64
+        }
+        b.push_str("]")
+    }
+    b.push_str("},\"finish_reason\":")
+    b.push_str(json_quote(finish))
+    b.push_str("}],\"usage\":")
+    b.push_str(usage_obj_json(stats))
+    b.push_str("}")
+    b.finish()
+}
+
+pub fn completion_json(w: Writer, stats: GenStats) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"id\":")
+    b.push_str(json_quote(w.id))
+    b.push_str(",\"object\":\"text_completion\",\"created\":")
+    b.push_u64(w.created)
+    b.push_str(",\"model\":")
+    b.push_str(json_quote(w.model))
+    b.push_str(",\"choices\":[{\"index\":0,\"text\":")
+    b.push_str(json_quote(w.content))
+    b.push_str(",\"finish_reason\":")
+    b.push_str(json_quote(stats.finish_reason))
+    b.push_str("}],\"usage\":")
+    b.push_str(usage_obj_json(stats))
+    b.push_str("}")
+    b.finish()
+}
+
+pub fn sse_error_event(fd: i32, status: u16, code: str, message: str) -> bool needs { std.sys.Net } {
+    let ok = sse_event(fd, err_json(status, code, message))
+    let _ = sse_done(fd)
+    ok
+}

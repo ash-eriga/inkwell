@@ -1,0 +1,146 @@
+namespace cli
+
+test "json quoting and error envelopes" {
+    assert json_quote("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\""
+    let e = err_json(400u16, "invalid_request", "bad")
+    assert std.text.contains(e, "\"type\":\"invalid_request_error\"")
+    assert std.text.contains(e, "\"code\":\"invalid_request\"")
+    let nf = err_json(404u16, "model_not_found", "gone")
+    assert std.text.contains(nf, "\"type\":\"not_found_error\"")
+}
+
+test "run and serve option parsing" {
+    let args = Vec.new<str>()
+    args.push("--model".clone())
+    args.push("/tmp/m".clone())
+    args.push("--ctx".clone())
+    args.push("128".clone())
+    args.push("--temperature".clone())
+    args.push("0".clone())
+    args.push("--max-tokens".clone())
+    args.push("8".clone())
+    args.push("hello".clone())
+    let o = parse_run_opts(args)?
+    assert o.model is Option.Some("/tmp/m")
+    assert o.ctx == 128u64
+    assert o.params.temperature == 0.0f32
+    assert o.params.overrides & 1u8 == 1u8
+    assert o.params.max_tokens == 8u64
+    assert o.prompt is Option.Some("hello")
+
+    let sargs = Vec.new<str>()
+    sargs.push("--host".clone())
+    sargs.push("0.0.0.0".clone())
+    sargs.push("--port".clone())
+    sargs.push("0".clone())
+    sargs.push("--announce-port".clone())
+    sargs.push("--effort".clone())
+    sargs.push("low".clone())
+    let so = parse_serve_opts(sargs)?
+    assert so.host == "0.0.0.0"
+    assert so.port == 0u16
+    assert so.announce_port
+    match so.effort {
+        Option.Some(e) => assert e == 0.2f32,
+        Option.None => assert false,
+    }
+}
+
+test "sampling defaults, overrides, and validation" {
+    let v = std.json.Value.parse("{\"temperature\":0,\"max_tokens\":8,\"stop\":[\"x\",\"y\"]}")?
+    let p = parse_sampling(v, true, 64u64, Option.None, defaults_builtin())?
+    assert p.chat_mode
+    assert p.temperature == 0.0f32
+    assert p.max_tokens == 8u64
+    assert p.stop.len() == 2u64
+    assert p.stop[0] == "x"
+    assert p.overrides & 1u8 == 1u8
+
+    let d = std.json.Value.parse("{\"messages\":[]}")?
+    let p2 = parse_sampling(d, true, 64u64, Option.None, defaults_builtin())?
+    assert p2.temperature == defaults_builtin().temperature
+    assert p2.max_tokens == 64u64
+
+    let bv = std.json.Value.parse("{\"n\":2}")?
+    let badn = try {
+        let _ = parse_sampling(bv, true, 4096u64, Option.None, defaults_builtin())?
+        0u16
+    } catch {
+        HttpErr { status, code, .. } => {
+            assert code == "invalid_request"
+            status
+        },
+    }
+    assert badn == 400u16
+
+    let btv = std.json.Value.parse("{\"temperature\":3}")?
+    let badt = try {
+        let _ = parse_sampling(btv, true, 4096u64, Option.None, defaults_builtin())?
+        0u16
+    } catch {
+        HttpErr { status, .. } => status,
+    }
+    assert badt == 400u16
+}
+
+test "message content parts and tool calls parse" {
+    let v = std.json.Value.parse("{\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},\"b\"]},{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"function\":{\"name\":\"get\",\"arguments\":\"{\\\"q\\\":1}\"}}]}]}")?
+    let msgs = parse_messages(v)?
+    assert msgs.len() == 2u64
+    assert msgs[0].content == "ab"
+    assert msgs[1].content.len() == 0u64
+    assert msgs[1].tool_calls.len() == 1u64
+    assert msgs[1].tool_calls[0].name == "get"
+    assert msgs[1].tool_calls[0].arguments == "{\"q\":1}"
+}
+
+test "nonstream response builders mirror OpenAI shapes" {
+    let w = writer_chat(-1i32, "chatcmpl-1".clone(), "m-1".clone(), 123u64, false, false)
+    w.content = " hi".clone()
+    let stats = GenStats {
+        prompt_tokens: 5u64, prefilled_tokens: 5u64, completion_tokens: 2u64,
+        prefill_ms: 1.0f64, decode_ms: 2.0f64, finish_reason: "stop".clone(),
+    }
+    let body = chat_completion_json(w, stats)
+    assert std.text.contains(body, "\"object\":\"chat.completion\"")
+    assert std.text.contains(body, "\"content\":\" hi\"")
+    assert std.text.contains(body, "\"finish_reason\":\"stop\"")
+    assert std.text.contains(body, "\"total_tokens\":7")
+
+    let cw = writer_completion(-1i32, "cmpl-1".clone(), "m-1".clone(), 123u64, false)
+    cw.content = " Paris".clone()
+    let cbody = completion_json(cw, stats)
+    assert std.text.contains(cbody, "\"object\":\"text_completion\"")
+    assert std.text.contains(cbody, "\"text\":\" Paris\"")
+
+    let tw = writer_chat(-1i32, "chatcmpl-2".clone(), "m-1".clone(), 123u64, false, false)
+    tw.tool_calls.push(tokenizer.ToolCall { id: "".clone(), name: "get".clone(), arguments: "{}".clone() })
+    let tbody = chat_completion_json(tw, stats)
+    assert std.text.contains(tbody, "\"content\":null")
+    assert std.text.contains(tbody, "\"finish_reason\":\"tool_calls\"")
+    assert std.text.contains(tbody, "\"id\":\"call_chatcmpl-2_0\"")
+}
+
+test "tokenize body validation and encoding roundtrip" {
+    let v = std.json.Value.parse("{\"text\":\"hi\"}")?
+    assert jstr(v, "text") is Option.Some("hi")
+    let ev = std.json.Value.parse("{\"messages\":[]}")?
+    let bad = try {
+        let _ = parse_messages(ev)?
+        0u16
+    } catch {
+        HttpErr { status, .. } => status,
+    }
+    assert bad == 400u16
+    let nfv = std.json.Value.parse("{\"model\":\"other\",\"messages\":[]}")?
+    let nf = try {
+        validate_model(nfv, "m-1")?
+        0u16
+    } catch {
+        HttpErr { status, code, .. } => {
+            assert code == "model_not_found"
+            status
+        },
+    }
+    assert nf == 404u16
+}

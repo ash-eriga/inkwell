@@ -1,0 +1,332 @@
+namespace cli
+
+pub fn next_val(args: Vec<str>, mut index: u64, flag: str) -> str fails { AppError } {
+    index += 1u64
+    if index >= args.len() {
+        fail app_err(std.text.concat(flag, " needs a value"))
+    }
+    args[index].clone()
+}
+
+pub fn parse_ctx_val(v: str) -> u64 fails { AppError } {
+    let n = try {
+        std.num.parse_u64(v)?
+    } catch {
+        std.Malformed { .. } => { fail app_err(std.text.concat("--ctx must be 1-2097152, got ", v)) },
+        std.Overflow {} => { fail app_err(std.text.concat("--ctx must be 1-2097152, got ", v)) },
+    }
+    if n == 0u64 || n > 2097152u64 {
+        fail app_err(std.text.concat("--ctx must be 1-2097152, got ", v))
+    }
+    n
+}
+
+pub fn parse_count_val(flag: str, v: str) -> u64 fails { AppError } {
+    let n = try {
+        std.num.parse_u64(v)?
+    } catch {
+        std.Malformed { .. } => { fail app_err(std.text.concat(std.text.concat(flag, " must be at least 1, got "), v)) },
+        std.Overflow {} => { fail app_err(std.text.concat(std.text.concat(flag, " must be at least 1, got "), v)) },
+    }
+    if n == 0u64 {
+        fail app_err(std.text.concat(std.text.concat(flag, " must be at least 1, got "), v))
+    }
+    n
+}
+
+pub fn parse_float_val(flag: str, v: str) -> f32 fails { AppError } {
+    let x = try {
+        std.num.parse_f32(v)?
+    } catch {
+        std.Malformed { .. } => { fail app_err(std.text.concat(std.text.concat(flag, " must be a finite number, got "), v)) },
+    }
+    if !std.f32.is_finite(x) {
+        fail app_err(std.text.concat(std.text.concat(flag, " must be a finite number, got "), v))
+    }
+    x
+}
+
+pub fn parse_port_val(v: str) -> u16 fails { AppError } {
+    let n = try {
+        std.num.parse_u16(v)?
+    } catch {
+        std.Malformed { .. } => { fail app_err(std.text.concat("--port must be 0-65535, got ", v)) },
+        std.Overflow {} => { fail app_err(std.text.concat("--port must be 0-65535, got ", v)) },
+    }
+    n
+}
+
+pub fn parse_effort_arg(v: str) -> f32 fails { AppError } {
+    let r = try {
+        tokenizer.parse_effort(Option.Some(v.clone()))?
+    } catch {
+        tokenizer.TokError { detail, .. } => { fail app_err(detail) },
+    }
+    r
+}
+
+pub fn is_sampling_flag(flag: str) -> bool {
+    flag == "--max-tokens" || flag == "--temperature" || flag == "--top-p" || flag == "--top-k"
+        || flag == "--min-p" || flag == "--repeat-penalty" || flag == "--seed" || flag == "--stop"
+}
+
+pub fn apply_sampling(flag: str, v: str, mut p: GenParams) -> () fails { AppError } {
+    if flag == "--max-tokens" {
+        p.max_tokens = parse_count_val(flag, v)?
+    } else if flag == "--temperature" {
+        p.temperature = parse_float_val(flag, v)?
+        p.overrides = p.overrides | 1u8
+    } else if flag == "--top-p" {
+        p.top_p = parse_float_val(flag, v)?
+        p.overrides = p.overrides | 2u8
+    } else if flag == "--top-k" {
+        p.top_k = parse_count_val(flag, v)?.to_u32()
+        p.overrides = p.overrides | 4u8
+    } else if flag == "--min-p" {
+        p.min_p = parse_float_val(flag, v)?
+        p.overrides = p.overrides | 8u8
+    } else if flag == "--repeat-penalty" {
+        p.repeat_penalty = parse_float_val(flag, v)?
+    } else if flag == "--seed" {
+        let n = try {
+            std.num.parse_u64(v)?
+        } catch {
+            std.Malformed { .. } => { fail app_err(std.text.concat("--seed must be a u64, got ", v)) },
+            std.Overflow {} => { fail app_err(std.text.concat("--seed must be a u64, got ", v)) },
+        }
+        p.seed = Option.Some(n)
+    } else if flag == "--stop" {
+        if v.len() == 0u64 {
+            fail app_err("--stop must not be empty: it is a prefix of every reply")
+        }
+        p.stop.push(v.clone())
+    } else {
+        fail app_err(std.text.concat("unknown flag ", flag))
+    }
+}
+
+/// Accept the LoopCD flags for CLI compatibility. The engine chooses its own
+/// adaptive LoopCD mode at load, so these values are validated but not applied.
+pub fn apply_loopcd(args: Vec<str>, mut index: u64) -> bool fails { AppError } {
+    let flag = args[index]
+    if flag == "--no-loopcd" {
+        return true
+    }
+    if flag == "--loopcd" {
+        let v = next_val(args, mut index, flag)?
+        let low = std.text.lower(v)
+        if !(low == "off" || low == "hidden" || low == "logits" || low == "adaptive") {
+            fail app_err("--loopcd expects off, hidden, logits or adaptive")
+        }
+        return true
+    }
+    if flag == "--loopcd-omega" {
+        let v = next_val(args, mut index, flag)?
+        let _ = parse_float_val(flag, v)?
+        return true
+    }
+    if flag == "--loopcd-ref" {
+        let v = next_val(args, mut index, flag)?
+        let _ = try {
+            std.num.parse_u32(v)?
+        } catch {
+            std.Malformed { .. } => { fail app_err("--loopcd-ref expects a nonnegative u32") },
+            std.Overflow {} => { fail app_err("--loopcd-ref expects a nonnegative u32") },
+        }
+        return true
+    }
+    false
+}
+
+pub struct RunOpts {
+    pub model: Option<str>,
+    pub ctx: u64,
+    pub effort: f32,
+    pub system: Option<str>,
+    pub prompt: Option<str>,
+    pub prompt_file: Option<str>,
+    pub read_stdin: bool,
+    pub show_stats: bool,
+    pub strict_eval: bool,
+    pub params: GenParams,
+}
+
+pub fn parse_run_opts(args: Vec<str>) -> RunOpts fails { AppError } {
+    let opts = RunOpts {
+        model: Option.None, ctx: 4096u64, effort: 0.0f32, system: Option.None,
+        prompt: Option.None, prompt_file: Option.None, read_stdin: false,
+        show_stats: true, strict_eval: false, params: gen_params_default(),
+    }
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--model" {
+            opts.model = Option.Some(next_val(args, mut i, arg)?)
+        } else if arg == "--ctx" {
+            opts.ctx = parse_ctx_val(next_val(args, mut i, arg)?)?
+        } else if arg == "--effort" {
+            opts.effort = parse_effort_arg(next_val(args, mut i, arg)?)?
+        } else if arg == "--system" {
+            opts.system = Option.Some(next_val(args, mut i, arg)?)
+        } else if arg == "--prompt" || arg == "-p" {
+            opts.prompt = Option.Some(next_val(args, mut i, arg)?)
+        } else if arg == "--prompt-file" {
+            opts.prompt_file = Option.Some(next_val(args, mut i, arg)?)
+        } else if arg == "--stdin" {
+            opts.read_stdin = true
+        } else if arg == "--strict-eval" {
+            opts.strict_eval = true
+        } else if arg == "--no-stats" {
+            opts.show_stats = false
+        } else if arg == "--profile" || arg == "--kv-mode" {
+            let _ = next_val(args, mut i, arg)?
+        } else if apply_loopcd(args, mut i)? {
+            ()
+        } else if is_sampling_flag(arg) {
+            let v = next_val(args, mut i, arg)?
+            apply_sampling(arg, v, mut opts.params)?
+        } else if opts.prompt is Option.None && !std.text.starts_with(arg, "-") {
+            opts.prompt = Option.Some(arg.clone())
+        } else {
+            fail app_err(std.text.concat("unknown flag ", arg))
+        }
+        i += 1u64
+    }
+    let sources = 0u64
+    match opts.prompt { Option.Some(_) => sources += 1u64, Option.None => () }
+    match opts.prompt_file { Option.Some(_) => sources += 1u64, Option.None => () }
+    if opts.read_stdin { sources += 1u64 }
+    if sources > 1u64 {
+        fail app_err("use one prompt source: positional/-p, --prompt-file, or --stdin")
+    }
+    opts
+}
+
+pub struct BenchOpts {
+    pub model: Option<str>,
+    pub ctx: u64,
+    pub passes: u64,
+    pub warmup: u64,
+    pub require_ram: bool,
+    pub prompt_len: Option<u64>,
+    pub prompt_file: Option<str>,
+    pub prompt_tokens: Option<Vec<u32>>,
+    pub effort: Option<f32>,
+    pub max_tokens_explicit: bool,
+    pub params: GenParams,
+}
+
+pub fn parse_prompt_tokens(v: str) -> Vec<u32> fails { AppError } {
+    let parts = std.text.split(v, ",")
+    let out = Vec.with_capacity<u32>(parts.len())
+    let i = 0u64
+    while i < parts.len() {
+        let s = std.text.trim(parts[i])
+        let n = try {
+            std.num.parse_u32(s)?
+        } catch {
+            std.Malformed { .. } => { fail app_err("--prompt-tokens expects comma-separated token IDs") },
+            std.Overflow {} => { fail app_err("--prompt-tokens expects comma-separated token IDs") },
+        }
+        out.push(n)
+        i += 1u64
+    }
+    out
+}
+
+pub fn parse_bench_opts(args: Vec<str>) -> BenchOpts fails { AppError } {
+    let opts = BenchOpts {
+        model: Option.None, ctx: 4096u64, passes: 8u64, warmup: 1u64, require_ram: false,
+        prompt_len: Option.None, prompt_file: Option.None, prompt_tokens: Option.None,
+        effort: Option.None, max_tokens_explicit: false, params: gen_params_default(),
+    }
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--model" {
+            opts.model = Option.Some(next_val(args, mut i, arg)?)
+        } else if arg == "--ctx" {
+            opts.ctx = parse_ctx_val(next_val(args, mut i, arg)?)?
+        } else if arg == "--effort" {
+            opts.effort = Option.Some(parse_effort_arg(next_val(args, mut i, arg)?)?)
+        } else if arg == "--warmup" {
+            let v = next_val(args, mut i, arg)?
+            opts.warmup = try {
+                std.num.parse_u64(v)?
+            } catch {
+                std.Malformed { .. } => { fail app_err("--warmup expects a nonnegative integer") },
+                std.Overflow {} => { fail app_err("--warmup expects a nonnegative integer") },
+            }
+        } else if arg == "--require-ram" {
+            opts.require_ram = true
+        } else if arg == "--passes" {
+            opts.passes = parse_count_val(arg, next_val(args, mut i, arg)?)?
+        } else if arg == "--prompt-len" {
+            opts.prompt_len = Option.Some(parse_count_val(arg, next_val(args, mut i, arg)?)?)
+        } else if arg == "--prompt-file" {
+            opts.prompt_file = Option.Some(next_val(args, mut i, arg)?)
+        } else if arg == "--prompt-tokens" {
+            opts.prompt_tokens = Option.Some(parse_prompt_tokens(next_val(args, mut i, arg)?)?)
+        } else if arg == "--profile" || arg == "--kv-mode" {
+            let _ = next_val(args, mut i, arg)?
+        } else if is_sampling_flag(arg) {
+            if arg == "--max-tokens" { opts.max_tokens_explicit = true }
+            let v = next_val(args, mut i, arg)?
+            apply_sampling(arg, v, mut opts.params)?
+        } else {
+            fail app_err(std.text.concat("unknown flag ", arg))
+        }
+        i += 1u64
+    }
+    match opts.prompt_file { Option.Some(_) => match opts.prompt_tokens { Option.Some(_) => fail app_err("--prompt-file and --prompt-tokens are mutually exclusive"), Option.None => () }, Option.None => () }
+    opts
+}
+
+pub struct ServeOpts {
+    pub model: Option<str>,
+    pub host: str,
+    pub port: u16,
+    pub ctx: u64,
+    pub effort: Option<f32>,
+    pub strict_eval: bool,
+    pub announce_port: bool,
+}
+
+pub fn parse_serve_opts(args: Vec<str>) -> ServeOpts fails { AppError } {
+    let opts = ServeOpts {
+        model: Option.None, host: "127.0.0.1".clone(), port: 8080u16, ctx: 4096u64,
+        effort: Option.None, strict_eval: false, announce_port: false,
+    }
+    let i = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--model" {
+            opts.model = Option.Some(next_val(args, mut i, arg)?)
+        } else if arg == "--host" {
+            opts.host = next_val(args, mut i, arg)?
+        } else if arg == "--port" {
+            let v = next_val(args, mut i, arg)?
+            let p = try {
+                std.num.parse_u16(v)?
+            } catch {
+                std.Malformed { .. } => { fail app_err("--port expects a port number 0..65535") },
+                std.Overflow {} => { fail app_err("--port expects a port number 0..65535") },
+            }
+            opts.port = p
+        } else if arg == "--ctx" {
+            opts.ctx = parse_ctx_val(next_val(args, mut i, arg)?)?
+        } else if arg == "--effort" {
+            opts.effort = Option.Some(parse_effort_arg(next_val(args, mut i, arg)?)?)
+        } else if arg == "--strict-eval" {
+            opts.strict_eval = true
+        } else if arg == "--announce-port" {
+            opts.announce_port = true
+        } else if arg == "--profile" || arg == "--kv-mode" {
+            let _ = next_val(args, mut i, arg)?
+        } else {
+            fail app_err(std.text.concat("unknown flag ", arg))
+        }
+        i += 1u64
+    }
+    opts
+}

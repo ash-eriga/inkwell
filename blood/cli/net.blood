@@ -1,0 +1,106 @@
+namespace cli
+
+/// Write all bytes of `s` to a raw socket descriptor.
+pub fn send_str(fd: i32, s: str) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = try {
+        std.sys.Net.send(f, s)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    let raw = std.os.into_raw(move f)
+    let _ = raw
+    ok
+}
+
+/// Read up to `max_bytes` into `buf`; returns bytes read (0 on clean EOF, -1 on error).
+pub fn recv_some(fd: i32, mut buf: std.bytes.Bytes, max_bytes: u64) -> i64 needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: i64 = try {
+        std.sys.Net.recv_upto(f, mut buf, max_bytes)?.to_i64()
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => -1i64,
+    }
+    let raw = std.os.into_raw(move f)
+    let _ = raw
+    got
+}
+
+pub fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16u64)
+    std.json.push_str(mut out, s)
+    let r = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => "\"\"".clone(),
+    }
+    r
+}
+
+pub fn write_stderr(s: str) -> bool needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_err_bytes(s)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    ok
+}
+
+pub fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    let ok = try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => false,
+    }
+    ok
+}
+
+pub fn http_reason(status: u16) -> str {
+    if status == 200u16 { "OK" }
+    else if status == 204u16 { "No Content" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 405u16 { "Method Not Allowed" }
+    else if status == 408u16 { "Request Timeout" }
+    else if status == 413u16 { "Content Too Large" }
+    else if status == 500u16 { "Internal Server Error" }
+    else if status == 503u16 { "Service Unavailable" }
+    else { "Internal Server Error" }
+}
+
+pub fn write_head(fd: i32, status: u16, extra: str) -> bool needs { std.sys.Net } {
+    let b = std.text.Builder.new()
+    b.push_str("HTTP/1.1 ")
+    b.push_u64(status.to_u64())
+    b.push_str(" ")
+    b.push_str(http_reason(status))
+    b.push_str("\r\n")
+    b.push_str(extra)
+    b.push_str("Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nConnection: close\r\n\r\n")
+    send_str(fd, b.finish())
+}
+
+pub fn respond_json(fd: i32, status: u16, body: str) -> bool needs { std.sys.Net } {
+    let b = std.text.Builder.new()
+    b.push_str("Content-Type: application/json\r\nContent-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\n")
+    if !write_head(fd, status, b.finish()) { return false }
+    send_str(fd, body)
+}
+
+pub fn respond_empty(fd: i32, status: u16) -> bool needs { std.sys.Net } {
+    write_head(fd, status, "")
+}
+
+pub fn respond_error(fd: i32, status: u16, code: str, message: str) -> bool needs { std.sys.Net } {
+    respond_json(fd, status, err_json(status, code, message))
+}

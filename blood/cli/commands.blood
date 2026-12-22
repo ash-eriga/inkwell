@@ -1,0 +1,432 @@
+namespace cli
+
+const BUILTIN_PROMPT: str = "Build a complete, self-contained single-file HTML/CSS/JavaScript landing page for a local-first developer observability tool called \"PulseGrid\".\n\nRequirements:\n1. Semantic HTML5 structure with a sticky responsive top navigation bar (brand mark, section links, mobile hamburger menu, and a dark/light theme toggle persisted in localStorage).\n2. Hero section featuring a headline, concise value proposition, primary/secondary CTA buttons, and an interactive tabbed code preview (CLI, HTTP API, and Rust SDK) with a working copy-to-clipboard button and confirmation state.\n3. Feature grid (6 cards) covering zero-copy trace ingestion, local SQLite ring buffers, live flamegraphs, anomaly alerts, OpenTelemetry compatibility, and offline replay, using clean inline SVG icons.\n4. Interactive pricing calculator with a monthly/annual billing toggle (20% annual discount), an events-per-day range slider, seat count selector, and live per-month / per-year totals across Free, Team, and Self-Hosted Enterprise tiers.\n5. Searchable FAQ accordion with at least 6 technical questions where typing filters items in real time and clicking toggles accessible aria-expanded panels.\n6. Contact/demo request form with client-side validation (name, work email, team size, deployment target) that displays inline field errors and a non-reloading submission confirmation banner.\n7. Modern responsive CSS using custom properties for light/dark themes, CSS Grid/Flexbox, focus-visible rings, and smooth reduced-motion-safe transitions.\n\nOutput the full single-file index.html with all CSS and vanilla JavaScript inline. Do not use external CDN libraries, placeholders, or ellipsis; write complete, runnable code from <!DOCTYPE html> through </html>."
+
+fn fmt_f32_short(x: f32) -> str {
+    let s = ""
+    std.text.push_f32_shortest(mut s, x)
+    s
+}
+
+fn opt_str(s: Option<str>, fallback: str) -> str {
+    match s {
+        Option.Some(v) => v.clone(),
+        Option.None => fallback.clone(),
+    }
+}
+
+fn read_text_file(path: str) -> str needs { std.sys.Fs } fails { AppError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => { fail app_err(std.text.concat("cannot read file ", path)) },
+        std.Malformed { .. } => { fail app_err(std.text.concat("cannot read file ", path)) },
+    }
+    text
+}
+
+fn env_models_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("INKWELL_MODELS_DIR") {
+        Option.Some(v) => v,
+        Option.None => {
+            match std.sys.Env.var("HOME") {
+                Option.Some(h) => std.path.join(h, "models"),
+                Option.None => "./models".clone(),
+            }
+        },
+    }
+}
+
+pub fn resolve_model(opt: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } fails { AppError } {
+    match opt {
+        Option.Some(p) => return p.clone(),
+        Option.None => (),
+    }
+    let dir = env_models_dir()
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind: _, path: _ } => {
+            fail app_err(std.text.concat(std.text.concat("no local models in ", dir), "; pass --model <dir> or set INKWELL_MODELS_DIR"))
+        },
+    }
+    let found = Vec.new<str>()
+    for e in entries {
+        if e.kind == std.sys.FileKind.Dir && !std.text.contains(e.name, ".partial.") {
+            let p = std.path.join(dir, e.name)
+            let idx1 = std.path.join(p, "model.safetensors.index.json")
+            let idx2 = std.path.join(p, "index.json")
+            let has1 = try { std.sys.Fs.exists(idx1)? } catch { std.sys.IoError { kind: _, path: _ } => false }
+            let has2 = try { std.sys.Fs.exists(idx2)? } catch { std.sys.IoError { kind: _, path: _ } => false }
+            if has1 || has2 {
+                found.push(p)
+            }
+        }
+    }
+    if found.len() == 1u64 {
+        return found[0].clone()
+    }
+    if found.len() == 0u64 {
+        fail app_err(std.text.concat(std.text.concat("no local models in ", dir), "; pass --model <dir> or set INKWELL_MODELS_DIR"))
+    }
+    fail app_err("several local models: pass --model <dir> to pick one")
+}
+
+fn chat_system(content: str) -> tokenizer.ChatMessage {
+    tokenizer.ChatMessage {
+        role: "system".clone(), content: content.clone(), reasoning_content: Option.None,
+        name: Option.None, tool_call_id: Option.None, tool_calls: Vec.new<tokenizer.ToolCall>(),
+    }
+}
+
+fn chat_user(content: str) -> tokenizer.ChatMessage {
+    tokenizer.ChatMessage {
+        role: "user".clone(), content: content.clone(), reasoning_content: Option.None,
+        name: Option.None, tool_call_id: Option.None, tool_calls: Vec.new<tokenizer.ToolCall>(),
+    }
+}
+
+fn render_chat(messages: [tokenizer.ChatMessage], effort: f32, fam: core.ModelFamily) -> Vec<tokenizer.PromptPart> fails { AppError } {
+    let empty: [tokenizer.ToolSpec; 0] = []
+    let parts = try {
+        tokenizer.render_parts(messages, empty, effort, fam)?
+    } catch {
+        tokenizer.TokError { detail, .. } => { fail app_err(detail) },
+    }
+    parts
+}
+
+fn resolve_prompt(o: RunOpts) -> str needs { std.sys.Fs, std.sys.Stdio } fails { AppError } {
+    match o.prompt {
+        Option.Some(p) => return p.clone(),
+        Option.None => (),
+    }
+    match o.prompt_file {
+        Option.Some(path) => return read_text_file(path)?,
+        Option.None => (),
+    }
+    if o.read_stdin {
+        let bytes = try {
+            std.sys.Stdio.read_all_bytes(16777216u64)?
+        } catch {
+            std.sys.IoError { kind: _, path: _ } => { fail app_err("cannot read prompt from stdin") },
+        }
+        let s = try {
+            bytes.into_str()?
+        } catch {
+            std.Malformed { .. } => { fail app_err("cannot read prompt from stdin") },
+        }
+        return s
+    }
+    fail app_err("run needs a prompt: pass it as the last argument, -p, --prompt-file, or --stdin")
+}
+
+pub fn run_prompt(o: RunOpts) needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net, std.sys.Stdio } fails { AppError } {
+    let prompt = resolve_prompt(o)?
+    let dir = resolve_model(o.model)?
+    let model = load_model(dir, o.ctx)?
+    errdefer model.close()
+    let defaults = model.defaults(dir)
+    let params = clone_params(o.params)
+    apply_defaults(mut params, defaults)
+    let fam = model.family()
+    let messages = Vec.new<tokenizer.ChatMessage>()
+    match o.system {
+        Option.Some(s) => messages.push(chat_system(s)),
+        Option.None => (),
+    }
+    messages.push(chat_user(prompt))
+    let parts = render_chat(messages.view_of(), o.effort, fam)?
+    let ids = model.encode_parts(parts.view_of())?
+    if ids.len() > model.safe_ctx() {
+        fail app_err("prompt does not fit the context window")
+    }
+    if o.strict_eval {
+        let b = std.text.Builder.new()
+        b.push_str("inkwell-eval-provenance: {\"schema\":1,\"surface\":\"run\",\"strict_eval\":true,\"backend\":{\"backend\":\"blood\",\"model_kind\":\"")
+        match fam {
+            core.ModelFamily.Inkling2Mini => b.push_str("inkling2_mini"),
+            core.ModelFamily.Qwen4_35BA3B => b.push_str("qwen4_35b_a3b"),
+        }
+        b.push_str("\",\"max_ctx\":")
+        b.push_u64(o.ctx)
+        b.push_str("},\"sampling\":{\"resolved\":{\"temperature\":")
+        b.push_str(fmt_f32_short(params.temperature))
+        b.push_str(",\"top_k\":")
+        b.push_u64(params.top_k.to_u64())
+        b.push_str(",\"top_p\":")
+        b.push_str(fmt_f32_short(params.top_p))
+        b.push_str(",\"min_p\":")
+        b.push_str(fmt_f32_short(params.min_p))
+        b.push_str("}}}")
+        std.sys.Stdio.eprintln(b.finish())
+    }
+    let w = writer_stdio(o.show_stats)
+    let stats = generate(mut model, ids.view_of(), params, mut w)?
+    if w.content.len() > 0u64 || w.reasoning.len() > 0u64 {
+        let _ = write_stdout("\n")
+    }
+    if o.strict_eval {
+        let b = std.text.Builder.new()
+        b.push_str("inkwell-eval-stats: {\"schema\":1,\"prompt_tokens\":")
+        b.push_u64(stats.prompt_tokens)
+        b.push_str(",\"prefilled_tokens\":")
+        b.push_u64(stats.prefilled_tokens)
+        b.push_str(",\"cached_prompt_tokens\":0,\"completion_tokens\":")
+        b.push_u64(stats.completion_tokens)
+        b.push_str(",\"prefill_ms\":")
+        b.push_str(std.text.fmt_f64_fixed(stats.prefill_ms, 3u64))
+        b.push_str(",\"decode_ms\":")
+        b.push_str(std.text.fmt_f64_fixed(stats.decode_ms, 3u64))
+        b.push_str(",\"finish_reason\":\"")
+        b.push_str(stats.finish_reason)
+        b.push_str("\"}")
+        std.sys.Stdio.eprintln(b.finish())
+    }
+    if o.show_stats {
+        let b = std.text.Builder.new()
+        b.push_str("  [prompt ")
+        b.push_u64(stats.prompt_tokens)
+        b.push_str(" tok | ")
+        b.push_u64(stats.completion_tokens)
+        b.push_str(" tok out | ")
+        b.push_str(std.text.fmt_f64_fixed(stats.decode_ms, 0u64))
+        b.push_str(" ms | ")
+        b.push_str(std.text.fmt_f64_fixed(stats.decode_tps(), 1u64))
+        b.push_str(" tok/s]")
+        std.sys.Stdio.eprintln(b.finish())
+    }
+    model.close()
+}
+
+fn find_stop_opt(text: str, needle: str) -> Option<u64> {
+    std.text.find_sub_in(text, 0u64, text.len(), needle)
+}
+
+fn user_body_index(parts: [tokenizer.PromptPart], content: str) -> Option<u64> {
+    let i = parts.len()
+    while i > 0u64 {
+        i -= 1u64
+        if parts[i].kind == tokenizer.PromptPartKind.Content && parts[i].text == content {
+            return Option.Some(i)
+        }
+    }
+    Option.None
+}
+
+fn resize_prompt(prefix: Vec<u32>, body: Vec<u32>, suffix: Vec<u32>, n: u64) -> Vec<u32> fails { AppError } {
+    let framing = prefix.len() + suffix.len()
+    if n < framing || (n > framing && body.len() == 0u64) {
+        fail app_err("--prompt-len cannot fit the chat framing and user body")
+    }
+    let out = Vec.with_capacity<u32>(n)
+    for id in prefix { out.push(id) }
+    let need = n - framing
+    let bi = 0u64
+    while bi < need {
+        out.push(body[bi % body.len()])
+        bi += 1u64
+    }
+    for id in suffix { out.push(id) }
+    out
+}
+
+fn prompt_ids_for_bench(m: Model, content: str, parts: [tokenizer.PromptPart], o: BenchOpts) -> Vec<u32> fails { AppError } {
+    match o.prompt_tokens {
+        Option.Some(tokens) => {
+            let n = match o.prompt_len {
+                Option.Some(v) => v,
+                Option.None => tokens.len(),
+            }
+            if n >= o.ctx {
+                fail app_err("cyclic prompt must leave room for completion")
+            }
+            let out = Vec.with_capacity<u32>(n)
+            let i = 0u64
+            while i < n {
+                out.push(tokens[i % tokens.len()])
+                i += 1u64
+            }
+            return out
+        },
+        Option.None => (),
+    }
+    match o.prompt_len {
+        Option.Some(n) => {
+            if n == 0u64 || n >= o.ctx {
+                fail app_err("--prompt-len must be positive and leave room in the context for completion")
+            }
+            match user_body_index(parts, content) {
+                Option.None => fail app_err("benchmark template has no user body"),
+                Option.Some(body_i) => {
+                    let prefix = m.encode_parts(parts[0u64..body_i])?
+                    let body = m.encode_parts(parts[body_i..body_i + 1u64])?
+                    let suffix = m.encode_parts(parts[body_i + 1u64..parts.len()])?
+                    resize_prompt(prefix, body, suffix, n)?
+                },
+            }
+        },
+        Option.None => m.encode_parts(parts)?,
+    }
+}
+
+fn bench_header(model: str, prompt_len: u64, warmup: u64, passes: u64, params: GenParams, prompt_kind: str, effort: f32) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("bench ")
+    b.push_str(model)
+    b.push_str(": ")
+    b.push_u64(prompt_len)
+    b.push_str(" prompt tokens, ")
+    b.push_u64(warmup)
+    b.push_str(" warmup + ")
+    b.push_u64(passes)
+    b.push_str(" passes of <= ")
+    b.push_u64(params.max_tokens)
+    b.push_str(" tokens | prompt=")
+    b.push_str(prompt_kind)
+    b.push_str(" temp=")
+    b.push_str(fmt_f32_short(params.temperature))
+    b.push_str(" top_k=")
+    b.push_u64(params.top_k.to_u64())
+    b.push_str(" top_p=")
+    b.push_str(fmt_f32_short(params.top_p))
+    b.push_str(" min_p=")
+    b.push_str(fmt_f32_short(params.min_p))
+    b.push_str(" seed=")
+    match params.seed {
+        Option.Some(s) => {
+            b.push_str("Some(")
+            b.push_u64(s)
+            b.push_str(")")
+        },
+        Option.None => b.push_str("None"),
+    }
+    b.push_str(" | mtp=0 graphs=off kv=fp16_vram ram=0/0 (blood)\n  effort=")
+    b.push_str(fmt_f32_short(effort))
+    b.finish()
+}
+
+pub fn bench(o: BenchOpts) needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net, std.sys.Stdio } fails { AppError } {
+    let effort = match o.effort {
+        Option.Some(v) => v,
+        Option.None => parse_effort_arg("medium")?,
+    }
+    let dir = resolve_model(o.model)?
+    let model = load_model(dir, o.ctx)?
+    errdefer model.close()
+    let fam = model.family()
+    let defaults = model.defaults(dir)
+    let params = clone_params(o.params)
+    apply_defaults(mut params, defaults)
+    if o.require_ram {
+        fail app_err("RAM residency is not reported by the Blood host; --require-ram is unavailable")
+    }
+    let content = match o.prompt_file {
+        Option.Some(path) => read_text_file(path)?,
+        Option.None => BUILTIN_PROMPT.clone(),
+    }
+    let messages = Vec.new<tokenizer.ChatMessage>()
+    messages.push(chat_user(content.clone()))
+    let parts = render_chat(messages.view_of(), effort, fam)?
+    let ids = prompt_ids_for_bench(model, content.clone(), parts.view_of(), o)?
+    if ids.len() == 0u64 || ids.len() >= o.ctx {
+        fail app_err("prompt must be nonempty and leave room for completion")
+    }
+    let safe = model.safe_ctx()
+    if ids.len() >= safe {
+        fail app_err("prompt does not fit the usable context window")
+    }
+    if !o.max_tokens_explicit {
+        params.max_tokens = std.num.min(o.ctx - ids.len(), safe - ids.len())
+    } else if params.max_tokens > safe - ids.len() {
+        params.max_tokens = safe - ids.len()
+    }
+    let prompt_kind = match o.prompt_tokens {
+        Option.Some(_) => "synthetic-cyclic".clone(),
+        Option.None => match o.prompt_len {
+            Option.Some(_) => "resized".clone(),
+            Option.None => match o.prompt_file {
+                Option.Some(_) => "prose-file".clone(),
+                Option.None => "built-in".clone(),
+            },
+        },
+    }
+    let model_id = model_label(dir, fam)
+    let _ = write_stdout(std.text.concat(bench_header(model_id, ids.len(), o.warmup, o.passes, params, prompt_kind, effort), "\n"))
+    let pass_i = 0u64
+    while pass_i < o.warmup {
+        let w = writer_ignore()
+        let stats = generate(mut model, ids.view_of(), params, mut w)?
+        let b = std.text.Builder.new()
+        b.push_str("  warmup ")
+        b.push_u64(pass_i)
+        b.push_str(": ")
+        b.push_str(std.text.fmt_f64_fixed(stats.decode_tps(), 1u64))
+        b.push_str(" tok/s decode | ")
+        b.push_str(std.text.fmt_f64_fixed(stats.prefill_tps(), 1u64))
+        b.push_str(" tok/s prefill")
+        let _ = write_stdout(std.text.concat(b.finish(), "\n"))
+        pass_i += 1u64
+    }
+    let measured = Vec.with_capacity<(f64, f64)>(o.passes)
+    let m_i = 0u64
+    while m_i < o.passes {
+        let w = writer_ignore()
+        let stats = generate(mut model, ids.view_of(), params, mut w)?
+        let d = stats.decode_tps()
+        let p = stats.prefill_tps()
+        measured.push((d, p))
+        let b = std.text.Builder.new()
+        b.push_str("  pass ")
+        b.push_u64(m_i)
+        b.push_str(": ")
+        b.push_u64(stats.completion_tokens)
+        b.push_str(" tok out | ")
+        b.push_str(std.text.fmt_f64_fixed(d, 1u64))
+        b.push_str(" tok/s decode | ")
+        b.push_str(std.text.fmt_f64_fixed(p, 1u64))
+        b.push_str(" tok/s prefill | ")
+        b.push_str(stats.finish_reason)
+        let _ = write_stdout(std.text.concat(b.finish(), "\n"))
+        m_i += 1u64
+    }
+    // sort measured by decode tps
+    let n = measured.len()
+    let idx = 1u64
+    while idx < n {
+        let cur = measured[idx]
+        let j = idx
+        while j > 0u64 {
+            let prev = measured[j - 1u64]
+            if prev.0 <= cur.0 { break }
+            measured[j] = prev
+            j -= 1u64
+        }
+        measured[j] = cur
+        idx += 1u64
+    }
+    let sum_p = 0.0f64
+    let k = 0u64
+    while k < n {
+        sum_p += measured[k].1
+        k += 1u64
+    }
+    let prefill_avg = sum_p / n.to_f64()
+    let dmin = measured[0].0
+    let dmed = measured[n / 2u64].0
+    let dmax = measured[n - 1u64].0
+    let b = std.text.Builder.new()
+    b.push_str("prefill ")
+    b.push_str(std.text.fmt_f64_fixed(prefill_avg, 1u64))
+    b.push_str(" tok/s | decode min ")
+    b.push_str(std.text.fmt_f64_fixed(dmin, 1u64))
+    b.push_str(" / median ")
+    b.push_str(std.text.fmt_f64_fixed(dmed, 1u64))
+    b.push_str(" / max ")
+    b.push_str(std.text.fmt_f64_fixed(dmax, 1u64))
+    b.push_str(" tok/s over ")
+    b.push_u64(o.passes)
+    b.push_str(" passes | ssd_reads=0")
+    let _ = write_stdout(std.text.concat(b.finish(), "\n"))
+    model.close()
+}

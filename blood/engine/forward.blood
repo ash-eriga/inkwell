@@ -458,3 +458,12 @@ pub fn InklingEngine.step_greedy(mut e: InklingEngine, id: u32) -> u32 needs { c
     assert cuda.copy_d2h_u32(mut got, cptr(e.sc.arg_id)) == cuda.CUDA_SUCCESS
     got[0]
 }
+
+/// One step with the full post-softcap logits copied to host memory.
+pub fn InklingEngine.step_logits(mut e: InklingEngine, id: u32) -> Vec<f32> needs { cuda.C, cuda.Kernels, std.Unsafe, std.sys.Host } fails { st.StError } {
+    feed(mut e, id, 1u32)?
+    assert cuda.Stream.sync(e.stream) == cuda.CUDA_SUCCESS
+    let out = Vec.filled<f32>(200058u64, 0.0f32)
+    assert cuda.copy_d2h_f32(mut out, pf32(e.sc.logits)) == cuda.CUDA_SUCCESS
+    out
+}

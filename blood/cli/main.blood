@@ -1,0 +1,64 @@
+namespace cli
+
+fn print_help() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("inkwell 0.1.0 (blood host)")
+    std.sys.Stdio.eprintln("USAGE: inkwell [COMMAND] [OPTIONS]")
+    std.sys.Stdio.eprintln("COMMANDS: run <prompt>, bench, serve, help, --version")
+    std.sys.Stdio.eprintln("OPTIONS: --model <dir> --ctx <n> --effort <level> --system <text> --prompt <t> --prompt-file <p> --stdin --max-tokens <n> --temperature <f> --top-p <f> --top-k <n> --min-p <f> --repeat-penalty <f> --seed <n> --stop <text> --no-stats --strict-eval")
+    std.sys.Stdio.eprintln("SERVE: --host <addr> --port <n> --announce-port")
+}
+
+fn slice_args(args: Vec<str>, from: u64) -> Vec<str> {
+    let out = Vec.with_capacity<str>(args.len() - from)
+    let i = from
+    while i < args.len() {
+        out.push(args[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+fn dispatch(args: Vec<str>) -> u8 needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe, std.sys.Net } fails { AppError } {
+    if args.len() == 0u64 {
+        print_help()
+        return 0u8
+    }
+    let cmd = args[0]
+    let rest = slice_args(args, 1u64)
+    if cmd == "--version" || cmd == "-V" {
+        std.sys.Stdio.eprintln("inkwell 0.1.0 (blood)")
+        0u8
+    } else if cmd == "help" || cmd == "--help" || cmd == "-h" {
+        print_help()
+        0u8
+    } else if cmd == "run" {
+        let opts = parse_run_opts(rest)?
+        run_prompt(opts)?
+        0u8
+    } else if cmd == "bench" {
+        let opts = parse_bench_opts(rest)?
+        bench(opts)?
+        0u8
+    } else if cmd == "serve" {
+        serve_command(rest)?
+        0u8
+    } else {
+        fail app_err("unknown command; try inkwell --help")
+        1u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } {
+        let args = std.os.args()
+        let code = try {
+            dispatch(args)?
+        } catch {
+            AppError { detail, .. } => {
+                std.sys.Stdio.eprintln(std.text.concat("inkwell: ", detail))
+                1u8
+            },
+        }
+        code
+    }
+}
