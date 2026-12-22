@@ -1,0 +1,275 @@
+namespace tokenizer
+
+pub fn Tokenizer.encode_with_special(t: Tokenizer, text: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(text.len() / 4u64 + 8u64)
+    encode_special_into(t, text, mut out)
+    out
+}
+
+pub fn Tokenizer.encode_batch(t: Tokenizer, texts: [str]) -> Vec<u32> {
+    let total = 0u64
+    for text in texts {
+        total += text.len()
+    }
+    let out = Vec.with_capacity<u32>(total / 4u64 + 8u64)
+    for text in texts {
+        encode_range(t, text, 0u64, text.len(), mut out)
+    }
+    out
+}
+
+pub fn Tokenizer.encode(t: Tokenizer, text: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(text.len() / 4u64 + 8u64)
+    encode_range(t, text, 0u64, text.len(), mut out)
+    out
+}
+
+pub fn Tokenizer.encode_into(t: Tokenizer, text: str, mut out: Vec<u32>) -> () {
+    encode_range(t, text, 0u64, text.len(), mut out)
+}
+
+fn encode_range(t: Tokenizer, text: str, from: u64, to: u64, mut out: Vec<u32>) -> () {
+    let pos = from
+    let mapped = ""
+    while split_end_bounded(t.pretok, text, pos, to) is .Some(end) {
+        let done = false
+        if t.direct_ids.len() != 0u64 && end - pos > 1u64 {
+            std.text.clear(mut mapped)
+            let i = pos
+            while i < end {
+                let b = std.text.byte(text, i)
+                let bt = t.byte_token[b.to_u64()]
+                std.text.push(mut mapped, t.vocab.tokens[bt.to_u64()])
+                i += 1u64
+            }
+            match t.vocab.find(mapped) {
+                Option.Some(id) => {
+                    if t.direct_ids[id.to_u64()] != 0u8 {
+                        out.push(id)
+                        done = true
+                    }
+                },
+                Option.None => (),
+            }
+        }
+        if !done {
+            bpe_word_into(t, text, pos, end, mut out)
+        }
+        pos = end
+    }
+}
+
+pub fn Tokenizer.encode_special_into(t: Tokenizer, text: str, mut out: Vec<u32>) -> () {
+    if t.specials.len() == 0u64 {
+        encode_range(t, text, 0u64, text.len(), mut out)
+        return
+    }
+    let total = text.len()
+    let rest = 0u64
+    while rest < total {
+        let at = rest
+        let matched = false
+        while at < total && !matched {
+            let b = std.text.byte(text, at)
+            let cands = t.special_first[b.to_u64()]
+            let ci = 0u64
+            while ci < cands.len() {
+                let id = cands[ci]
+                let tok = t.vocab.tokens[id.to_u64()]
+                if std.text.matches_at(text, at, tok) {
+                    if at > rest {
+                        encode_range(t, text, rest, at, mut out)
+                    }
+                    out.push(id)
+                    rest = at + tok.len()
+                    matched = true
+                    break
+                }
+                ci += 1u64
+            }
+            if !matched {
+                at += 1u64
+            }
+        }
+        if !matched {
+            encode_range(t, text, rest, total, mut out)
+            return
+        }
+    }
+}
+
+fn bpe_word_into(t: Tokenizer, text: str, from: u64, to: u64, mut out: Vec<u32>) -> () {
+    let n = to - from
+    if n == 1u64 {
+        let b = std.text.byte(text, from)
+        out.push(t.byte_token[b.to_u64()])
+        return
+    }
+    if n <= 64u64 {
+        let buf: [u32; 64] = [0u32; 64]
+        let i = 0u64
+        while i < n {
+            let b = std.text.byte(text, from + i)
+            buf[i] = t.byte_token[b.to_u64()]
+            i += 1u64
+        }
+        bpe_symbols_short(t, mut buf, n, mut out)
+    } else {
+        let buf = Vec.with_capacity<u32>(n)
+        let i = 0u64
+        while i < n {
+            let b = std.text.byte(text, from + i)
+            buf.push(t.byte_token[b.to_u64()])
+            i += 1u64
+        }
+        bpe_symbols_long(t, buf.view_of(), mut out)
+    }
+}
+
+fn lookup_merge(t: Tokenizer, a: u32, b: u32) -> Option<u64> {
+    let key = (a.to_u64() << 32u64) | b.to_u64()
+    t.merges.get_cloned(key)
+}
+
+fn bpe_symbols_short(t: Tokenizer, mut syms: [u32], len_in: u64, mut out: Vec<u32>) -> () {
+    let len = len_in
+    while len > 1u64 {
+        let best_i = 0u64
+        let best_rank = 0u64
+        let best_merged = 0u32
+        let found = false
+        let i = 0u64
+        while i + 1u64 < len {
+            match lookup_merge(t, syms[i], syms[i + 1u64]) {
+                Option.Some(val) => {
+                    let rank = val >> 32u64
+                    if !found || rank < best_rank {
+                        best_i = i
+                        best_rank = rank
+                        best_merged = (val & 0xffff_ffffu64).to_u32()
+                        found = true
+                    }
+                },
+                Option.None => (),
+            }
+            i += 1u64
+        }
+        if !found {
+            break
+        }
+        syms[best_i] = best_merged
+        let j = best_i + 1u64
+        while j + 1u64 < len {
+            syms[j] = syms[j + 1u64]
+            j += 1u64
+        }
+        len -= 1u64
+    }
+    let k = 0u64
+    while k < len {
+        out.push(syms[k])
+        k += 1u64
+    }
+}
+
+fn bpe_symbols_long(t: Tokenizer, syms: [u32], mut out: Vec<u32>) -> () {
+    let end_mark: u64 = 18446744073709551615u64
+    let n = syms.len()
+    let nodes = Vec.with_capacity<(u32, u64, u64)>(n)
+    let i = 0u64
+    while i < n {
+        let prev = if i == 0u64 { end_mark } else { i - 1u64 }
+        let next = if i + 1u64 < n { i + 1u64 } else { end_mark }
+        nodes.push((syms[i], prev, next))
+        i += 1u64
+    }
+    let heap = std.BinaryHeap.with_capacity<(u32, u64)>(2u64 * n)
+    i = 0u64
+    while i + 1u64 < n {
+        match lookup_merge(t, syms[i], syms[i + 1u64]) {
+            Option.Some(val) => {
+                let rank = (val >> 32u64).to_u32()
+                heap.push((0xffff_ffffu32 - rank, 0xffff_ffff_ffff_ffffu64 - i))
+            },
+            Option.None => (),
+        }
+        i += 1u64
+    }
+    while heap.pop() is .Some(kv) {
+        let rank = (0xffff_ffffu32 - kv.0).to_u64()
+        let l = 0xffff_ffff_ffff_ffffu64 - kv.1
+        let lnode = nodes[l]
+        let r = lnode.2
+        if r == end_mark {
+            continue
+        }
+        let rnode = nodes[r]
+        match lookup_merge(t, lnode.0, rnode.0) {
+            Option.Some(val) => {
+                if (val >> 32u64) != rank {
+                    continue
+                }
+                let merged = (val & 0xffff_ffffu64).to_u32()
+                let rn = rnode.2
+                nodes[r] = (rnode.0, rnode.1, end_mark)
+                nodes[l] = (merged, lnode.1, rn)
+                if rn != end_mark {
+                    let rnnode = nodes[rn]
+                    nodes[rn] = (rnnode.0, l, rnnode.2)
+                }
+                let p = lnode.1
+                if p != end_mark {
+                    let pnode = nodes[p]
+                    let lnode2 = nodes[l]
+                    match lookup_merge(t, pnode.0, lnode2.0) {
+                        Option.Some(v) => {
+                            let pr = (v >> 32u64).to_u32()
+                            heap.push((0xffff_ffffu32 - pr, 0xffff_ffff_ffff_ffffu64 - p))
+                        },
+                        Option.None => (),
+                    }
+                }
+                if rn != end_mark {
+                    let lnode3 = nodes[l]
+                    let rnnode2 = nodes[rn]
+                    match lookup_merge(t, lnode3.0, rnnode2.0) {
+                        Option.Some(v) => {
+                            let nr = (v >> 32u64).to_u32()
+                            heap.push((0xffff_ffffu32 - nr, 0xffff_ffff_ffff_ffffu64 - l))
+                        },
+                        Option.None => (),
+                    }
+                }
+            },
+            Option.None => continue,
+        }
+    }
+    let k = 0u64
+    while k != end_mark {
+        let nd = nodes[k]
+        out.push(nd.0)
+        k = nd.2
+    }
+}
+
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u32]) -> str fails { TokError } {
+    let bytes = Vec.with_capacity<u8>(ids.len() * 4u64)
+    for id in ids {
+        decode_bytes_into(t, id, mut bytes)?
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+pub fn Tokenizer.decode_bytes_into(t: Tokenizer, id: u32, mut out: Vec<u8>) -> () fails { TokError } {
+    let i = id.to_u64()
+    if i + 1u64 >= t.decoded_idx.len() {
+        let b = std.text.Builder.new()
+        b.push_str("token id ")
+        b.push_u64(i)
+        b.push_str(" out of range")
+        fail tok_err(TokErrorKind.Invalid, b.finish())
+    }
+    let from = t.decoded_idx[i]
+    let to = t.decoded_idx[i + 1u64]
+    out.push_bytes(t.decoded_bytes[from..to])
+}

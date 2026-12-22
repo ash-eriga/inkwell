@@ -1,0 +1,134 @@
+namespace tokenizer
+
+pub fn parts_len(parts: [PromptPart]) -> u64 {
+    let total = 0u64
+    let i = 0u64
+    while i < parts.len() {
+        total += parts[i].text.len()
+        i += 1u64
+    }
+    total
+}
+
+fn encode_one_part(tk: Tokenizer, part: PromptPart, from: u64, to: u64, mut out: Vec<u32>) -> () fails { TokError } {
+    if !std.text.is_char_boundary(part.text, from) || !std.text.is_char_boundary(part.text, to) {
+        fail tok_err(TokErrorKind.Unsupported, "prompt cache offset split a UTF-8 character")
+    }
+    let plen = part.text.len()
+    let special = part.kind == PromptPartKind.Template
+    if from == 0u64 && to == plen {
+        if special {
+            tk.encode_special_into(part.text, mut out)
+        } else {
+            tk.encode_into(part.text, mut out)
+        }
+    } else {
+        let slice: str = part.text[from..to]
+        if special {
+            tk.encode_special_into(slice, mut out)
+        } else {
+            tk.encode_into(slice, mut out)
+        }
+    }
+}
+
+fn encode_parts_range(tk: Tokenizer, parts: [PromptPart], skip: u64, end: u64, mut out: Vec<u32>) -> () fails { TokError } {
+    let pos = 0u64
+    let i = 0u64
+    while i < parts.len() {
+        let part = parts[i]
+        let part_start = pos
+        pos += part.text.len()
+        if pos <= skip {
+            i += 1u64
+            continue
+        }
+        if part_start >= end {
+            break
+        }
+        let from = if skip > part_start { skip - part_start } else { 0u64 }
+        let avail = part.text.len()
+        let raw_to = end - part_start
+        let to = if raw_to < avail { raw_to } else { avail }
+        encode_one_part(tk, part, from, to, mut out)?
+        i += 1u64
+    }
+}
+
+/// Encode rendered parts, template runs with special tokens and content runs
+/// without.
+pub fn encode_parts(tk: Tokenizer, parts: [PromptPart]) -> Vec<u32> fails { TokError } {
+    let out = Vec.new<u32>()
+    encode_parts_range(tk, parts, 0u64, 18446744073709551615u64, mut out)?
+    out
+}
+
+/// Incrementally tokenized chat prompt for a growing conversation.
+pub struct ChatPromptCache {
+    pub ids: Vec<u32>,
+    pub text_len: u64,
+    pub turns: u64,
+    pub effort: f32,
+    pub kind: Option<core.ModelFamily>,
+}
+
+pub fn ChatPromptCache.new() -> ChatPromptCache {
+    ChatPromptCache {
+        ids: Vec.new<u32>(),
+        text_len: 0u64,
+        turns: 0u64,
+        effort: 0.0f32,
+        kind: Option.None,
+    }
+}
+
+pub fn ChatPromptCache.invalidate(mut cache: ChatPromptCache) -> () {
+    cache.ids.clear()
+    cache.text_len = 0u64
+    cache.turns = 0u64
+    cache.effort = 0.0f32
+    cache.kind = Option.None
+}
+
+pub fn ChatPromptCache.encode_rendered(
+    mut cache: ChatPromptCache,
+    tk: Tokenizer,
+    parts: [PromptPart],
+    turns: u64,
+    effort: f32,
+    kind: core.ModelFamily,
+) -> Vec<u32> fails { TokError } {
+    let full_len = parts_len(parts)
+    let body_len = full_len.saturating_sub(seed_len(parts))
+    let same_kind = false
+    match cache.kind {
+        Option.Some(k) => if k == kind { same_kind = true },
+        Option.None => (),
+    }
+    let same_effort = std.f32.to_bits(cache.effort) == std.f32.to_bits(effort)
+    if !same_kind || !same_effort || cache.text_len > body_len || cache.turns >= turns {
+        cache.invalidate()
+        cache.effort = effort
+        cache.kind = Option.Some(kind)
+    }
+    let ids = cache.ids.clone()
+    encode_parts_range(tk, parts, cache.text_len, body_len, mut ids)?
+    let request = ids.clone()
+    encode_parts_range(tk, parts, body_len, full_len, mut request)?
+    cache.ids = ids
+    cache.text_len = body_len
+    cache.turns = turns
+    request
+}
+
+pub fn ChatPromptCache.encode(
+    mut cache: ChatPromptCache,
+    tk: Tokenizer,
+    messages: [ChatMessage],
+    effort: f32,
+    kind: core.ModelFamily,
+) -> Vec<u32> fails { TokError } {
+    let tools: [ToolSpec; 0] = []
+    let parts = render_parts(messages, tools, effort, kind)?
+    cache.encode_rendered(tk, parts.view_of(), messages.len(), effort, kind)?
+}

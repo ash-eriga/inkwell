@@ -1,0 +1,485 @@
+namespace tokenizer.tests
+
+fn tok_id(tk: tokenizer.Tokenizer, name: str) -> u32 fails { tokenizer.TokError } {
+    match tk.token_id(name) {
+        Option.Some(v) => v,
+        Option.None => fail tokenizer.tok_err(tokenizer.TokErrorKind.Invalid, name.clone()),
+    }
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let _ = st
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn fnv_start() -> u64 {
+    14695981039346656037u64
+}
+
+fn fnv_byte(h_in: u64, b: u8) -> u64 {
+    let h = h_in
+    h ^= b.to_u64()
+    std.u64.wrapping_mul(h, 1099511628211u64)
+}
+
+fn hash_ids(ids: [u32]) -> u64 {
+    let h = fnv_start()
+    for id in ids {
+        let v = id.to_u64()
+        let k = 0u64
+        while k < 4u64 {
+            let b = ((v >> (8u64 * k)) & 0xffu64).to_u8()
+            h = fnv_byte(h, b)
+            k += 1u64
+        }
+    }
+    h
+}
+
+fn hash_ids_owned(ids: Vec<u32>) -> u64 {
+    hash_ids(ids.view_of())
+}
+
+fn hash_str(s: str) -> u64 {
+    let h = fnv_start()
+    let i = 0u64
+    while i < s.len() {
+        h = fnv_byte(h, std.text.byte(s, i))
+        i += 1u64
+    }
+    h
+}
+
+fn synthetic() -> (tokenizer.Tokenizer, Vec<(u32, u32)>) fails { tokenizer.TokError } {
+    let pair = tokenizer.byte_maps()
+    let bm = pair.0
+    let tokens = Vec.with_capacity<str>(261u64)
+    let i = 0u64
+    while i < 256u64 {
+        tokens.push(std.text.from_scalar(bm[i]))
+        i += 1u64
+    }
+    tokens.push("ab")
+    tokens.push("abc")
+    tokens.push("de")
+    tokens.push("abcde")
+    tokens.push("<|test|>")
+    let merges = Vec.with_capacity<str>(4u64)
+    merges.push("a b")
+    merges.push("ab c")
+    merges.push("d e")
+    merges.push("abc de")
+    let tk = tokenizer.Tokenizer.from_tables(tokens.view_of(), merges.view_of(), tokenizer.PreTok.Gpt4o, Option.None)?
+    let refs = Vec.with_capacity<(u32, u32)>(4u64)
+    refs.push((97u32, 98u32))
+    refs.push((256u32, 99u32))
+    refs.push((100u32, 101u32))
+    refs.push((257u32, 258u32))
+    (tk, refs)
+}
+
+test "byte map round trips all bytes" {
+    let pair = tokenizer.byte_maps()
+    let b2c = pair.0
+    let c2b = pair.1
+    let b = 0u64
+    while b < 256u64 {
+        let c = b2c[b].to_u64()
+        assert c < 512u64
+        assert c2b[c].to_u64() == b
+        b += 1u64
+    }
+    let sentinels = 0u64
+    for x in c2b {
+        if x == 0xffffu16 {
+            sentinels += 1u64
+        }
+    }
+    assert sentinels == 256u64
+}
+
+test "synthetic encode matches reference BPE" {
+    let pair = synthetic()?
+    let tk = pair.0
+    let m = Vec.new<u32>()
+    m.push(259u32)
+    assert tk.encode("abcde") == m
+    m.clear()
+    m.push(257u32)
+    m.push(32u32)
+    m.push(257u32)
+    assert tk.encode("abc abc") == m
+    m.clear()
+    m.push(258u32)
+    m.push(32u32)
+    m.push(258u32)
+    assert tk.encode("de de") == m
+    m.clear()
+    m.push(100u32)
+    m.push(257u32)
+    assert tk.encode("dabc") == m
+    m.clear()
+    m.push(101u32)
+    assert tk.encode("e") == m
+    m.clear()
+    m.push(259u32)
+    m.push(259u32)
+    assert tk.encode("abcdeabcde") == m
+    let sp = tk.encode_with_special(" <|test|>")
+    m.clear()
+    m.push(32u32)
+    m.push(260u32)
+    assert sp == m
+}
+
+test "heap BPE does not merge from a removed node" {
+    let pair = tokenizer.byte_maps()
+    let bm = pair.0
+    let tokens = Vec.with_capacity<str>(261u64)
+    let i = 0u64
+    while i < 256u64 {
+        tokens.push(std.text.from_scalar(bm[i]))
+        i += 1u64
+    }
+    tokens.push("ab")
+    tokens.push("bc")
+    tokens.push("de")
+    tokens.push("cde")
+    tokens.push("abcde")
+    let merges = Vec.with_capacity<str>(5u64)
+    merges.push("a b")
+    merges.push("b c")
+    merges.push("d e")
+    merges.push("c de")
+    merges.push("ab cde")
+    let tk = tokenizer.Tokenizer.from_tables(tokens.view_of(), merges.view_of(), tokenizer.PreTok.Gpt4o, Option.None)?
+    let got = tk.encode("abcdexxxxxxxxxxxx")
+    assert got.len() == 13u64
+    assert got[0] == 260u32
+    let j = 1u64
+    while j < 13u64 {
+        assert got[j] == 120u32
+        j += 1u64
+    }
+}
+
+test "decode round trips through the byte map" {
+    let pair = synthetic()?
+    let tk = pair.0
+    let text = "abcde abcabc dede"
+    let ids = tk.encode(text)
+    let dec = tk.decode(ids.view_of())?
+    assert dec == text
+}
+
+test "specials are matched verbatim and longest first" {
+    let pair = tokenizer.byte_maps()
+    let bm = pair.0
+    let tokens = Vec.with_capacity<str>(259u64)
+    let i = 0u64
+    while i < 256u64 {
+        tokens.push(std.text.from_scalar(bm[i]))
+        i += 1u64
+    }
+    tokens.push("<|a|>")
+    tokens.push("<|ab|>")
+    tokens.push("<|ab|><|a|>")
+    let merges = Vec.new<str>()
+    let tk = tokenizer.Tokenizer.from_tables(tokens.view_of(), merges.view_of(), tokenizer.PreTok.Gpt4o, Option.None)?
+    let out = tk.encode_with_special("x<|ab|><|a|>y")
+    assert out.len() == 3u64
+    assert out[0] == tok_id(tk, "x")?
+    assert out[1] == tok_id(tk, "<|ab|><|a|>")?
+    assert out[2] == tok_id(tk, "y")?
+    let out2 = tk.encode_with_special("<|a|>!")
+    assert out2.len() == 2u64
+    assert out2[0] == tok_id(tk, "<|a|>")?
+    assert out2[1] == 33u32
+}
+
+test "control token mask word and vocab boundaries" {
+    let ids: [u32; 5] = [0u32, 31u32, 32u32, 33u32, 4294967295u32]
+    let mask = tokenizer.control_mask(ids, 33u64)
+    assert mask.len() == 2u64
+    assert mask[0] == 0x8000_0001u32
+    assert mask[1] == 1u32
+    let zero: [u32; 1] = [0u32]
+    let m0 = tokenizer.control_mask(zero, 0u64)
+    assert m0.len() == 0u64
+}
+
+const PIECE_COUNT: u64 = 54u64
+
+fn pieces() -> Vec<str> {
+    let v = Vec.with_capacity<str>(PIECE_COUNT)
+    v.push("Hello, world!")
+    v.push("it's the '90s and we're CAN'T reVert 'LL")
+    v.push("don't  can't won't 'tis")
+    v.push("1234 12 1 12345")
+    v.push("0x1F 3.14 1,000,000")
+    v.push("  leading spaces")
+    v.push("trailing spaces   ")
+    v.push("tabs\t\tand\tnewlines\n\n\nmixed \n\r\n ")
+    v.push("a\n\nb")
+    v.push("\r\n")
+    v.push("\n\n \n \n\nx")
+    v.push("function_call(arg1, arg2)")
+    v.push("x = y + z * w")
+    v.push("<html><body>hi</body></html>")
+    v.push("user@example.com")
+    v.push("http://example.com/path?q=1&r=2")
+    v.push("C:\\Users\\name\\file.txt")
+    v.push("café naïve résumé")
+    v.push("日本語のテキスト、日本語テキスト")
+    v.push("Привет мир")
+    v.push("Ελληνικά")
+    v.push("العربية")
+    v.push("עברית")
+    v.push("हिन्दी")
+    v.push("ตัวอักษรไทย")
+    v.push("한국어 텍스트")
+    v.push("混exed中English文 text")
+    v.push("emoji 👍🏽 test 🇺🇸")
+    v.push("combining marks: é áͅ ि")
+    v.push("각 hangul jamo")
+    v.push("ʼn̄固a")
+    v.push("''s '''s 's's")
+    v.push("a'b'c")
+    v.push("''")
+    v.push("'")
+    v.push("'s")
+    v.push("s'")
+    v.push(" 's")
+    v.push("' s")
+    v.push("word's")
+    v.push("no\ntrailing")
+    v.push("  \n")
+    v.push(" nbsp ")
+    v.push("ﬀ ligature ﬁ")
+    v.push("½ ¾ numbers Ⅻ")
+    v.push("٠١٢ arabic digits")
+    v.push("foo_bar baz-qux")
+    v.push("ALLCAPS lowercase MiXeD")
+    v.push("aB Ab aA bB AA bb")
+    v.push("ẞß")
+    v.push("İı")
+    v.push("机器学习是人工智能的一个分支")
+    v.push("fn main() { let x = vec![1, 2, 3]; println!(\"{}\", x.len()); }")
+    v.push("The quick brown fox jumps over the lazy dog. It's 1234 tokens, function_call(arg1, arg2), café naïve résumé, 中文混排, and user@example.com;\n")
+    v
+}
+
+fn assert_parity(tk: tokenizer.Tokenizer, want_all_hash: u64, want_all_len: u64, want_corpus_hash: u64, want_corpus_len: u64) -> () fails { tokenizer.TokError } {
+    let ps = pieces()
+    assert ps.len() == PIECE_COUNT
+    let all_ids = Vec.new<u32>()
+    let all_dec = ""
+    for p in ps {
+        let ids = tk.encode(p)
+        let dec = tk.decode(ids.view_of())?
+        assert dec == p
+        let i = 0u64
+        while i < ids.len() {
+            all_ids.push(ids[i])
+            i += 1u64
+        }
+        std.text.push(mut all_dec, p)
+        std.text.push(mut all_dec, "\n")
+    }
+    assert all_ids.len() == want_all_len
+    assert hash_ids_owned(all_ids) == want_all_hash
+    assert hash_str(all_dec) == 11223248791881021335u64
+
+    let unit = "The quick brown fox jumps over the lazy dog. It's 1234 tokens, function_call(arg1, arg2), café naïve résumé, 中文混排, and user@example.com;\n"
+    let corpus = std.text.repeat(unit, 32u64)
+    assert corpus.len() == 4768u64
+    let cids = tk.encode(corpus)
+    assert cids.len() == want_corpus_len
+    assert hash_ids_owned(cids.clone()) == want_corpus_hash
+    assert hash_str(tk.decode(cids.view_of())?) == 14668852929040656933u64
+}
+
+test "real qwen4 tokenizer parity" {
+    provide { std.sys.Host } {
+    let path = "/home/ash/models/qwen4-35b-a3b-exl3-v2-12gb/tokenizer.json"
+    if !path_exists(path) {
+        return
+    }
+    let tk = tokenizer.Tokenizer.from_hf_json(path, Option.Some("<|im_end|>"))?
+    assert tk.vocab_size() == 248077u64
+    assert tk.eos_id() == Option.Some(tok_id(tk, "<|im_end|>")?)
+    let ids = tk.encode_with_special("<|im_start|>user\nHello, world! 你好、世界<|im_end|>")
+    let p0 = tk.encode("Hello, world!")
+    assert p0.len() == 4u64
+    assert p0[0] == 9419u32
+    assert p0[1] == 11u32
+    assert p0[2] == 1814u32
+    assert p0[3] == 0u32
+    let sp = tk.encode_with_special("<|im_start|>user\nHello, world! 你好、世界<|im_end|>\n<|im_start|>assistant\n")
+    assert hash_ids(sp.view_of()) == 16335914953070871948u64
+    assert hash_str(tk.decode(sp.view_of())?) == 9978001893605755767u64
+    assert_parity(tk, 8185439759186222734u64, 359u64, 5341376978854509029u64, 1376u64)?
+    let mask = tk.control_token_mask(tk.vocab_size())
+    assert mask.len() == 7753u64
+    assert hash_ids_owned(mask) == 5582345441237914977u64
+
+    }
+}
+
+test "real inkling tokenizer parity" {
+    provide { std.sys.Host } {
+    let path = "/home/ash/models/inkling/Inkling-2-Mini-UD-IQ2_XXS.gguf"
+    if !path_exists(path) {
+        return
+    }
+    let tk = tokenizer.Tokenizer.from_gguf(path, tokenizer.PreTok.Gpt4o)?
+    assert tk.vocab_size() == 200058u64
+    assert tk.eos_id() == Option.Some(200006u32)
+    assert tk.token_id("<|message_user|>") is .Some(v) && v == 200000u32
+    let sp = tk.encode_with_special("<|message_system|>tool_declare<|content_xml|>{}\n<|end_message|><|message_user|><|content_text|>hi<|end_message|>")
+    assert hash_ids(sp.view_of()) == 13082091218236041107u64
+    assert hash_str(tk.decode(sp.view_of())?) == 1869570854252776613u64
+    assert_parity(tk, 1923978432234661885u64, 398u64, 11160791630508803045u64, 1632u64)?
+    let mask = tk.control_token_mask(tk.vocab_size())
+    assert mask.len() == 6252u64
+    assert hash_ids_owned(mask) == 15860641607984079049u64
+
+    }
+}
+
+fn put_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, text)?;
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn json_quote(mut b: std.text.Builder, s: str) -> () {
+    b.push_str("\"")
+    let i = 0u64
+    while i < s.len() {
+        let cl = match tokenizer.char_at(s, i, s.len()) {
+            Option.Some(v) => v,
+            Option.None => break,
+        }
+        if cl.0 == 34u32 {
+            b.push_str("\\\"")
+        } else if cl.0 == 92u32 {
+            b.push_str("\\\\")
+        } else {
+            b.push_str(std.text.from_scalar(cl.0))
+        }
+        i += cl.1
+    }
+    b.push_str("\"")
+}
+
+fn synth_hf_json(ignore_merges: bool, added_id: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"pre_tokenizer\": {\"type\": \"Split\", \"pattern\": {\"Regex\": \"(?i:'s|'t)\"}}, \"model\": {\"vocab\": {")
+    let pair = tokenizer.byte_maps()
+    let bm = pair.0
+    let i = 0u64
+    while i < 256u64 {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        json_quote(mut b, std.text.from_scalar(bm[i]))
+        b.push_str(": ")
+        b.push_u64(i)
+        i += 1u64
+    }
+    b.push_str(", \"Ġhello\": 256}, \"ignore_merges\": ")
+    if ignore_merges {
+        b.push_str("true")
+    } else {
+        b.push_str("false")
+    }
+    b.push_str("}, \"added_tokens\": [{\"id\": ")
+    b.push_u64(added_id)
+    b.push_str(", \"content\": \"secret\"}]}")
+    b.finish()
+}
+
+test "ignore_merges matches only byte mapped model tokens" {
+    provide { std.sys.Host } {
+        let path = "/tmp/inkwell-blood-tokenizer-synthetic.json"
+        assert put_text(path, synth_hf_json(true, 257u64))
+        let tk = tokenizer.Tokenizer.from_hf_json(path, Option.None)?
+        let ids = tk.encode(" hello")
+        assert ids.len() == 1u64 && ids[0] == 256u32
+        let secret = tk.encode("secret")
+        assert secret.len() == 6u64
+        assert secret[0] == 115u32 && secret[5] == 116u32
+        let sp = tk.encode_with_special("secret")
+        assert sp.len() == 1u64 && sp[0] == 257u32
+
+        assert put_text(path, synth_hf_json(false, 257u64))
+        let tk2 = tokenizer.Tokenizer.from_hf_json(path, Option.None)?
+        let plain = tk2.encode(" hello")
+        let expect: [u32; 6] = [32u32, 104u32, 101u32, 108u32, 108u32, 111u32]
+        assert plain.len() == 6u64
+        let k = 0u64
+        while k < 6u64 {
+            assert plain[k] == expect[k]
+            k += 1u64
+        }
+
+        assert put_text(path, synth_hf_json(true, 4294967295u64))
+        let bad = try {
+            let _ = tokenizer.Tokenizer.from_hf_json(path, Option.None)?
+            false
+        } catch {
+            tokenizer.TokError { .. } => true,
+        }
+        assert bad
+    }
+}
+
+test "from_tables rejects malformed tables" {
+    let pair = tokenizer.byte_maps()
+    let bm = pair.0
+    let tokens = Vec.with_capacity<str>(256u64)
+    let i = 0u64
+    while i < 256u64 {
+        tokens.push(std.text.from_scalar(bm[i]))
+        i += 1u64
+    }
+    let empty_merges: [str; 0] = []
+    let bad_row = try {
+        let m: [str; 1] = ["nospace"]
+        let _ = tokenizer.Tokenizer.from_tables(tokens.view_of(), m, tokenizer.PreTok.Gpt4o, Option.None)?
+        false
+    } catch {
+        tokenizer.TokError { kind, .. } => kind == tokenizer.TokErrorKind.Format,
+    }
+    assert bad_row
+    let unknown = try {
+        let m: [str; 1] = ["a zz"]
+        let _ = tokenizer.Tokenizer.from_tables(tokens.view_of(), m, tokenizer.PreTok.Gpt4o, Option.None)?
+        false
+    } catch {
+        tokenizer.TokError { kind, .. } => kind == tokenizer.TokErrorKind.Format,
+    }
+    assert unknown
+    let missing_byte = try {
+        let fewer = Vec.with_capacity<str>(255u64)
+        let j = 0u64
+        while j < 255u64 {
+            fewer.push(std.text.from_scalar(bm[j]))
+            j += 1u64
+        }
+        let _ = tokenizer.Tokenizer.from_tables(fewer.view_of(), empty_merges, tokenizer.PreTok.Gpt4o, Option.None)?
+        false
+    } catch {
+        tokenizer.TokError { kind, .. } => kind == tokenizer.TokErrorKind.Format,
+    }
+    assert missing_byte
+}

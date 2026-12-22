@@ -1,0 +1,352 @@
+namespace tokenizer.tests
+
+struct StSummary {
+    pub content: str,
+    pub reasoning: str,
+    pub header: str,
+    pub tooljson: str,
+    pub calls: Vec<(str, str)>,
+    pub begin: Vec<str>,
+    pub args: str,
+    pub aborts: u64,
+    pub done: bool,
+    pub text_count: u64,
+}
+
+fn st_add(mut dst: Vec<tokenizer.StreamEvent>, src: Vec<tokenizer.StreamEvent>) -> () {
+    for ev in src {
+        dst.push(ev.clone())
+    }
+}
+
+fn st_summarize(events: [tokenizer.StreamEvent]) -> StSummary {
+    let content = std.text.Builder.new()
+    let reasoning = std.text.Builder.new()
+    let header = std.text.Builder.new()
+    let tooljson = std.text.Builder.new()
+    let calls = Vec.new<(str, str)>()
+    let begin = Vec.new<str>()
+    let args = std.text.Builder.new()
+    let aborts = 0u64
+    let done = false
+    let text_count = 0u64
+    let i = 0u64
+    while i < events.len() {
+        match events[i] {
+            tokenizer.StreamEvent.Text { channel, text } => {
+                text_count += 1u64
+                if channel == tokenizer.StreamChannel.Content {
+                    content.push_str(text)
+                } else if channel == tokenizer.StreamChannel.Reasoning {
+                    reasoning.push_str(text)
+                } else if channel == tokenizer.StreamChannel.Header {
+                    header.push_str(text)
+                } else {
+                    tooljson.push_str(text)
+                }
+            },
+            tokenizer.StreamEvent.ToolCall { call } => {
+                calls.push((call.name.clone(), call.arguments.clone()))
+            },
+            tokenizer.StreamEvent.ToolProgress { progress } => {
+                match progress {
+                    tokenizer.ToolProgress.Begin { name } => begin.push(name.clone()),
+                    tokenizer.ToolProgress.Arguments { text } => args.push_str(text),
+                    tokenizer.ToolProgress.Abort { .. } => aborts += 1u64,
+                }
+            },
+            tokenizer.StreamEvent.Done => done = true,
+        }
+        i += 1u64
+    }
+    StSummary {
+        content: content.finish(),
+        reasoning: reasoning.finish(),
+        header: header.finish(),
+        tooljson: tooljson.finish(),
+        calls: calls,
+        begin: begin,
+        args: args.finish(),
+        aborts: aborts,
+        done: done,
+        text_count: text_count,
+    }
+}
+
+fn st_canonical(s: str) -> str fails { tokenizer.TokError } {
+    let v = tokenizer.parse_json(s)?
+    let b = std.text.Builder.new()
+    tokenizer.push_json_sorted(mut b, v, false)
+    b.finish()
+}
+
+fn st_join_calls(calls: Vec<(str, str)>) -> str {
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < calls.len() {
+        b.push_str(calls[i].0)
+        b.push_str("|")
+        b.push_str(calls[i].1)
+        b.push_str(";")
+        i += 1u64
+    }
+    b.finish()
+}
+
+test "qwen stream parser splits thinking and tool fences" {
+    let p = tokenizer.QwenStreamParser.new()
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, p.feed("<thi"))
+    st_add(mut events, p.feed("nk>step 1</thi"))
+    st_add(mut events, p.feed("nk>answer<tool_"))
+    st_add(mut events, p.feed("call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"))
+    st_add(mut events, p.feed("!"))
+    st_add(mut events, p.finish())
+    let s = st_summarize(events.view_of())
+    assert s.content == "answer!"
+    assert s.reasoning == "step 1"
+    assert s.calls.len() == 1u64
+    assert s.calls[0].0 == "get_weather"
+    assert s.calls[0].1 == "{\"city\":\"Paris\"}"
+    assert s.done
+}
+
+test "inkling text parser classifies channels and parses tool calls" {
+    let p = tokenizer.InklingTextParser.new()
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, p.feed("pre<|message_model|>get_weather<|content_inv"))
+    st_add(mut events, p.feed("oke_tool_json|>{\"args{\"city\":\"Paris\"}}<|end_message|><|message_model|><|content_text|>done<|content_model_end_sampling|>"))
+    st_add(mut events, p.finish())
+    let s = st_summarize(events.view_of())
+    assert std.text.starts_with(s.content, "pre")
+    assert std.text.contains(s.content, "<|content_invoke_tool_json|>{\"args{\"city\":\"Paris\"}}<|end_message|>")
+    assert std.text.ends_with(s.content, "done")
+    assert s.header == "get_weather"
+    assert s.calls.len() == 0u64
+    assert s.done
+    // First raw event must be content "pre".
+    match events[0] {
+        tokenizer.StreamEvent.Text { channel, text } => {
+            assert channel == tokenizer.StreamChannel.Content
+            assert text == "pre"
+        },
+        _ => assert false,
+    }
+
+    let thinking = tokenizer.InklingTextParser.new()
+    let ev2 = thinking.feed("<|content_thinking|>hmm<|end_message|><|content_text|>out")
+    let s2 = st_summarize(ev2.view_of())
+    assert s2.reasoning == "hmm"
+    assert s2.content == "out"
+    assert s2.text_count == 2u64
+    assert !s2.done
+}
+
+test "inkling typed controls parse tool calls and keep malformed frames" {
+    let p = tokenizer.InklingTextParser.new()
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, p.push_control(tokenizer.InklingControl.MessageModel))
+    st_add(mut events, p.push_data("get_weather"))
+    st_add(mut events, p.push_control(tokenizer.InklingControl.ContentInvokeToolJson))
+    st_add(mut events, p.push_data("{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\"}}"))
+    st_add(mut events, p.push_control(tokenizer.InklingControl.EndMessage))
+    st_add(mut events, p.push_control(tokenizer.InklingControl.ContentModelEndSampling))
+    let s = st_summarize(events.view_of())
+    assert s.header == "get_weather"
+    assert s.tooljson == ""
+    assert s.calls.len() == 1u64
+    if s.calls.len() == 1u64 {
+        assert s.calls[0].0 == "get_weather"
+        assert s.calls[0].1 == "{\"city\":\"Paris\"}"
+    }
+    assert s.done
+
+    let bad = tokenizer.InklingTextParser.new()
+    let ev2 = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut ev2, bad.push_control(tokenizer.InklingControl.MessageModel))
+    st_add(mut ev2, bad.push_data("get_weather"))
+    st_add(mut ev2, bad.push_control(tokenizer.InklingControl.ContentInvokeToolJson))
+    st_add(mut ev2, bad.push_data("{\"bad\":1}"))
+    st_add(mut ev2, bad.push_control(tokenizer.InklingControl.EndMessage))
+    let s2 = st_summarize(ev2.view_of())
+    assert s2.calls.len() == 0u64
+    assert s2.content == "<|message_model|>get_weather<|content_invoke_tool_json|>{\"bad\":1}<|end_message|>"
+}
+
+test "qwen typed path parses fenced tool calls with json and raw values" {
+    let p = tokenizer.QwenStreamParser.with_reasoning(true)
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, p.push_data("Let me check."))
+    st_add(mut events, p.push_control(tokenizer.QwenControl.ThinkClose))
+    st_add(mut events, p.push_data("\n\n"))
+    st_add(mut events, p.push_control(tokenizer.QwenControl.ToolOpen))
+    let raw = "\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=days>\n3\n</parameter>\n<parameter=options>\n{\"unit\":\"c\"}\n</parameter>\n<parameter=note>\nline one\nline two\n</parameter>\n<parameter=empty>\n\n</parameter>\n</function>\n"
+    st_add(mut events, p.push_data(raw))
+    st_add(mut events, p.push_control(tokenizer.QwenControl.ToolClose))
+    st_add(mut events, p.finish())
+    let s = st_summarize(events.view_of())
+    assert s.reasoning == "Let me check."
+    assert s.content == "\n\n"
+    assert s.calls.len() == 1u64
+    assert s.done
+    if s.calls.len() == 1u64 {
+        assert s.calls[0].0 == "get_weather"
+        assert st_canonical(s.calls[0].1)? == st_canonical("{\"city\":\"Paris\",\"days\":3,\"options\":{\"unit\":\"c\"},\"note\":\"line one\\nline two\",\"empty\":\"\"}")?
+    }
+}
+
+test "qwen typed tool fragments match final arguments at every character boundary" {
+    let raw = "\r\n<function=edit>\r\n<parameter=path>\r\nold/path\r\n</parameter>\r\n<parameter=path>\nnew/path\n</parameter>\n<parameter=oldText>\nnull is text\n</parameter>\n<parameter=newText>\n\"文字\\n😀\"\n</parameter>\n<parameter=data>\n{\"array\": [0.5, false, null]}\n</parameter>\n<parameter=command>\n{ printf \"\\\\\"; }\r\n</parameter>\r\n</function>\r\n"
+    let expected = "{\"path\":\"new/path\",\"oldText\":\"null is text\",\"newText\":\"文字\\n😀\",\"data\":{\"array\":[0.5,false,null]},\"command\":\"{ printf \\\"\\\\\\\\\\\"; }\"}"
+    let split = 0u64
+    while split <= raw.len() {
+        if std.text.is_char_boundary(raw, split) {
+            let p = tokenizer.QwenStreamParser.with_reasoning(false)
+            let events = Vec.new<tokenizer.StreamEvent>()
+            st_add(mut events, p.push_control(tokenizer.QwenControl.ToolOpen))
+            st_add(mut events, p.push_data(raw[0u64..split].clone()))
+            st_add(mut events, p.push_data(raw[split..raw.len()].clone()))
+            let mid = st_summarize(events.view_of())
+            assert mid.calls.len() == 0u64
+            assert mid.begin.len() == 1u64
+            if mid.begin.len() == 1u64 {
+                assert mid.begin[0] == "edit"
+            }
+            st_add(mut events, p.push_control(tokenizer.QwenControl.ToolClose))
+            let s = st_summarize(events.view_of())
+            assert s.calls.len() == 1u64
+            if s.calls.len() == 1u64 {
+                let joined = std.text.concat(mid.args.clone(), "}")
+                assert st_canonical(joined)? == st_canonical(s.calls[0].1)?
+                assert st_canonical(s.calls[0].1)? == st_canonical(expected)?
+            }
+        }
+        split += 1u64
+    }
+}
+
+test "qwen typed data never recognizes control looking bytes" {
+    let p = tokenizer.QwenStreamParser.with_reasoning(true)
+    let literal = "<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call></think><think>"
+    let ev = p.push_data(literal)
+    let s = st_summarize(ev.view_of())
+    assert s.text_count == 1u64
+    assert s.reasoning == literal
+    assert s.content == ""
+    assert s.calls.len() == 0u64
+
+    let c = tokenizer.QwenStreamParser.with_reasoning(false)
+    let plain = "<function=read>\n<parameter=path>\na\n</parameter>\n</function>"
+    let ev2 = c.push_data(plain)
+    let s2 = st_summarize(ev2.view_of())
+    assert s2.text_count == 1u64
+    assert s2.content == plain
+    assert s2.calls.len() == 0u64
+}
+
+test "qwen textual feed handles partial markers and utf8 chunks" {
+    let p = tokenizer.QwenStreamParser.new()
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, p.feed("<thi"))
+    st_add(mut events, p.feed("nk>réfléchir 😀</thi"))
+    st_add(mut events, p.feed("nk>café 😀<tool_"))
+    st_add(mut events, p.feed("call>\n<function=echo>\n<parameter=text>\nhola 😀\n</parameter>\n</function>\n</tool_"))
+    st_add(mut events, p.feed("call>"))
+    st_add(mut events, p.finish())
+    let s = st_summarize(events.view_of())
+    assert s.reasoning == "réfléchir 😀"
+    assert s.content == "café 😀"
+    assert s.calls.len() == 1u64
+    assert s.done
+    if s.calls.len() == 1u64 {
+        assert s.calls[0].0 == "echo"
+        assert st_canonical(s.calls[0].1)? == st_canonical("{\"text\":\"hola 😀\"}")?
+    }
+}
+
+test "qwen textual feed matches crlf fences and multiline values" {
+    let p = tokenizer.QwenStreamParser.new()
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, p.feed("<think>\nplan\n</think>\n<tool_call>\r\n<function=multi>\r\n<parameter=body>\r\nline 1\r\nline 2\r\n</parameter>\r\n<parameter=count>\r\n2\r\n</parameter>\r\n</function>\r\n</tool_call>"))
+    st_add(mut events, p.finish())
+    let s = st_summarize(events.view_of())
+    assert s.reasoning == "\nplan\n"
+    assert s.content == "\n"
+    assert s.calls.len() == 1u64
+    if s.calls.len() == 1u64 {
+        assert s.calls[0].0 == "multi"
+        assert st_canonical(s.calls[0].1)? == st_canonical("{\"body\":\"line 1\\r\\nline 2\",\"count\":2}")?
+    }
+}
+
+test "qwen tool block rejects json only payloads and bad markup" {
+    let p = tokenizer.QwenStreamParser.with_reasoning(false)
+    let json_payload = "{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}"
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, p.push_control(tokenizer.QwenControl.ToolOpen))
+    st_add(mut events, p.push_data("\n"))
+    st_add(mut events, p.push_data(json_payload))
+    st_add(mut events, p.push_data("\n"))
+    st_add(mut events, p.push_control(tokenizer.QwenControl.ToolClose))
+    st_add(mut events, p.finish())
+    let s = st_summarize(events.view_of())
+    assert s.calls.len() == 0u64
+    assert s.content == std.text.concat("<tool_call>\n", std.text.concat(json_payload, "\n</tool_call>"))
+
+    let inv = tokenizer.QwenStreamParser.with_reasoning(false)
+    let ev2 = Vec.new<tokenizer.StreamEvent>()
+    let raw = "\n<function=read>\n<parameter=path>\n"
+    st_add(mut ev2, inv.push_control(tokenizer.QwenControl.ToolOpen))
+    st_add(mut ev2, inv.push_data(raw))
+    st_add(mut ev2, inv.push_control(tokenizer.QwenControl.ToolClose))
+    st_add(mut ev2, inv.finish())
+    let s2 = st_summarize(ev2.view_of())
+    assert s2.calls.len() == 0u64
+    assert s2.content == std.text.concat("<tool_call>", std.text.concat(raw, "</tool_call>"))
+}
+
+test "incomplete tool blocks and stray controls stay visible" {
+    let p = tokenizer.QwenStreamParser.with_reasoning(false)
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, p.push_control(tokenizer.QwenControl.ToolOpen))
+    st_add(mut events, p.push_data("\n<function=read>"))
+    st_add(mut events, p.finish())
+    let s = st_summarize(events.view_of())
+    assert s.calls.len() == 0u64
+    assert s.content == "<tool_call>\n<function=read>"
+    assert s.done
+
+    let stray = tokenizer.QwenStreamParser.with_reasoning(false)
+    let ev2 = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut ev2, stray.push_data("hi"))
+    st_add(mut ev2, stray.push_control(tokenizer.QwenControl.ThinkClose))
+    st_add(mut ev2, stray.push_data("!"))
+    st_add(mut ev2, stray.push_control(tokenizer.QwenControl.ToolOpen))
+    st_add(mut ev2, stray.push_data("plain "))
+    st_add(mut ev2, stray.push_control(tokenizer.QwenControl.ThinkOpen))
+    st_add(mut ev2, stray.push_control(tokenizer.QwenControl.ToolClose))
+    st_add(mut ev2, stray.finish())
+    let s2 = st_summarize(ev2.view_of())
+    assert s2.calls.len() == 0u64
+    assert std.text.starts_with(s2.content, "hi</think>!<tool_call>plain ")
+    assert std.text.contains(s2.content, "<think>")
+    assert std.text.ends_with(s2.content, "</tool_call>")
+}
+
+test "plain function markup and stray close tags remain text in feed" {
+    let plain = tokenizer.QwenStreamParser.new()
+    let events = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut events, plain.feed("<function=read>\n<parameter=path>\n"))
+    st_add(mut events, plain.feed("a\n</parameter>\n</function>"))
+    st_add(mut events, plain.finish())
+    let s = st_summarize(events.view_of())
+    assert s.calls.len() == 0u64
+    assert s.content == "<function=read>\n<parameter=path>\na\n</parameter>\n</function>"
+
+    let stray = tokenizer.QwenStreamParser.new()
+    let ev2 = Vec.new<tokenizer.StreamEvent>()
+    st_add(mut ev2, stray.feed("text</think>"))
+    st_add(mut ev2, stray.finish())
+    let s2 = st_summarize(ev2.view_of())
+    assert s2.content == "text</think>"
+}

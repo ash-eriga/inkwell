@@ -1,0 +1,267 @@
+namespace tokenizer
+
+/// Which fixed pre-tokenizer rule set a tokenizer runs.
+@derive(Copy, Eq)
+pub enum PreTok {
+    Gpt4o,
+    Qwen,
+}
+
+/// End offset of the pre-token that starts at `pos` over the whole string.
+pub fn split_end(pretok: PreTok, s: str, pos: u64) -> Option<u64> {
+    split_end_bounded(pretok, s, pos, s.len())
+}
+
+/// End offset of the pre-token that starts at `pos`, bounded by `end`.
+pub fn split_end_bounded(pretok: PreTok, s: str, pos: u64, end: u64) -> Option<u64> {
+    let first = match char_at(s, pos, end) {
+        Option.Some(v) => v,
+        Option.None => return Option.None,
+    }
+    let c0 = first.0
+    let l0 = first.1
+    let class = char_class(c0)
+    match pretok {
+        PreTok.Gpt4o => gpt4o_split(s, pos, end, c0, l0, class),
+        PreTok.Qwen => qwen_split(s, pos, end, c0, l0, class),
+    }
+}
+
+fn is_a(c: u32) -> bool {
+    char_class(c) & CLASS_WORD != 0u8 && !is_ascii_lower_scalar(c)
+}
+
+fn is_b(c: u32) -> bool {
+    char_class(c) & CLASS_WORD != 0u8 && !is_ascii_upper_scalar(c)
+}
+
+fn gpt4o_split(s: str, pos: u64, end: u64, c0: u32, l0: u64, class: u8) -> Option<u64> {
+    let prefixed = (class & (CLASS_LETTER | CLASS_NUMBER)) == 0u8
+        && c0 != 13u32 && c0 != 10u32
+    let starts: [Option<u64>; 2] = if prefixed {
+        [Option.Some(pos + l0), Option.Some(pos)]
+    } else {
+        [Option.Some(pos), Option.None]
+    }
+    let si = 0u64
+    while si < 2u64 {
+        match starts[si] {
+            Option.Some(at) => {
+                match a_star_b_plus(s, at, end) {
+                    Option.Some(e) => return Option.Some(contraction_end(s, e, end)),
+                    Option.None => (),
+                }
+            },
+            Option.None => (),
+        }
+        si += 1u64
+    }
+    si = 0u64
+    while si < 2u64 {
+        match starts[si] {
+            Option.Some(at) => {
+                match a_plus_b_star(s, at, end) {
+                    Option.Some(e) => return Option.Some(contraction_end(s, e, end)),
+                    Option.None => (),
+                }
+            },
+            Option.None => (),
+        }
+        si += 1u64
+    }
+    whitespace_or_symbols(s, pos, end, c0, class, true)
+}
+
+fn qwen_split(s: str, pos: u64, end: u64, c0: u32, l0: u64, class: u8) -> Option<u64> {
+    let ce = contraction_end(s, pos, end)
+    if ce > pos {
+        return Option.Some(ce)
+    }
+    let prefixed = (class & (CLASS_LETTER | CLASS_NUMBER)) == 0u8
+        && c0 != 13u32 && c0 != 10u32
+    let i = if prefixed { pos + l0 } else { pos }
+    let word_start = i
+    while char_at(s, i, end) is .Some(cl) {
+        if char_class(cl.0) & CLASS_WORD == 0u8 {
+            break
+        }
+        i += cl.1
+    }
+    if i > word_start {
+        return Option.Some(i)
+    }
+    if prefixed {
+        let j = pos
+        while char_at(s, j, end) is .Some(cl) {
+            if char_class(cl.0) & CLASS_WORD == 0u8 {
+                break
+            }
+            j += cl.1
+        }
+        if j > pos {
+            return Option.Some(j)
+        }
+    }
+    if (class & CLASS_NUMBER) != 0u8 {
+        return Option.Some(pos + l0)
+    }
+    whitespace_or_symbols(s, pos, end, c0, class, false)
+}
+
+fn whitespace_or_symbols(s: str, pos: u64, end: u64, c0: u32, class: u8, gpt4o: bool) -> Option<u64> {
+    if gpt4o {
+        let i = pos
+        let digits = 0u64
+        while digits < 3u64 {
+            match char_at(s, i, end) {
+                Option.Some(cl) => {
+                    if char_class(cl.0) & CLASS_NUMBER == 0u8 {
+                        break
+                    }
+                    i += cl.1
+                    digits += 1u64
+                },
+                Option.None => break,
+            }
+        }
+        if digits > 0u64 {
+            return Option.Some(i)
+        }
+    }
+    let stop = if gpt4o {
+        CLASS_SPACE | CLASS_LETTER | CLASS_NUMBER
+    } else {
+        CLASS_SPACE | CLASS_WORD | CLASS_NUMBER
+    }
+    let space_len = if c0 == 32u32 { 1u64 } else { 0u64 }
+    let i = pos + space_len
+    while char_at(s, i, end) is .Some(cl) {
+        if char_class(cl.0) & stop != 0u8 {
+            break
+        }
+        i += cl.1
+    }
+    if i > pos + space_len {
+        while char_at(s, i, end) is .Some(cl) {
+            if gpt4o {
+                if cl.0 != 13u32 && cl.0 != 10u32 && cl.0 != 47u32 {
+                    break
+                }
+            } else {
+                if cl.0 != 13u32 && cl.0 != 10u32 {
+                    break
+                }
+            }
+            i += 1u64
+        }
+        return Option.Some(i)
+    }
+    if (class & CLASS_SPACE) == 0u8 {
+        return Option.None
+    }
+    i = pos
+    let last_break: Option<u64> = Option.None
+    let last_char = pos
+    while char_at(s, i, end) is .Some(cl) {
+        if char_class(cl.0) & CLASS_SPACE == 0u8 {
+            break
+        }
+        if cl.0 == 13u32 || cl.0 == 10u32 {
+            last_break = Option.Some(i)
+        }
+        last_char = i
+        i += cl.1
+    }
+    match last_break {
+        Option.Some(j) => return Option.Some(j + 1u64),
+        Option.None => (),
+    }
+    if i == end {
+        return Option.Some(i)
+    }
+    if last_char > pos {
+        return Option.Some(last_char)
+    }
+    Option.Some(i)
+}
+
+fn a_star_b_plus(s: str, pos: u64, end: u64) -> Option<u64> {
+    let i = pos
+    let split: Option<u64> = Option.None
+    while char_at(s, i, end) is .Some(cl) {
+        if !is_a(cl.0) {
+            break
+        }
+        if is_b(cl.0) {
+            split = Option.Some(i)
+        }
+        i += cl.1
+    }
+    let start: Option<u64> = Option.None
+    match char_at(s, i, end) {
+        Option.Some(cl) => {
+            if is_b(cl.0) {
+                start = Option.Some(i)
+            }
+        },
+        Option.None => (),
+    }
+    match start {
+        Option.None => start = split,
+        Option.Some(_) => (),
+    }
+    match start {
+        Option.Some(st) => Option.Some(b_run_end(s, st, end)),
+        Option.None => Option.None,
+    }
+}
+
+fn a_plus_b_star(s: str, pos: u64, end: u64) -> Option<u64> {
+    let i = pos
+    while char_at(s, i, end) is .Some(cl) {
+        if !is_a(cl.0) {
+            break
+        }
+        i += cl.1
+    }
+    if i > pos {
+        Option.Some(b_run_end(s, i, end))
+    } else {
+        Option.None
+    }
+}
+
+fn b_run_end(s: str, pos: u64, end: u64) -> u64 {
+    let i = pos
+    while char_at(s, i, end) is .Some(cl) {
+        if !is_b(cl.0) {
+            break
+        }
+        i += cl.1
+    }
+    i
+}
+
+fn contraction_end(s: str, pos: u64, end: u64) -> u64 {
+    if pos + 2u64 > end {
+        return pos
+    }
+    if std.text.byte(s, pos) != 39u8 {
+        return pos
+    }
+    let b1 = std.text.ascii_lower(std.text.byte(s, pos + 1u64))
+    if b1 == 's' || b1 == 't' || b1 == 'm' || b1 == 'd' {
+        return pos + 2u64
+    }
+    if b1 == 'r' || b1 == 'v' {
+        if pos + 3u64 <= end && std.text.ascii_lower(std.text.byte(s, pos + 2u64)) == 'e' {
+            return pos + 3u64
+        }
+    }
+    if b1 == 'l' {
+        if pos + 3u64 <= end && std.text.ascii_lower(std.text.byte(s, pos + 2u64)) == 'l' {
+            return pos + 3u64
+        }
+    }
+    pos
+}

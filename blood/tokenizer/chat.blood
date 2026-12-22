@@ -1,0 +1,366 @@
+namespace tokenizer
+
+pub struct ToolSpec {
+    pub tool_type: str,
+    pub name: str,
+    pub description: str,
+    pub parameters: JsonVal,
+}
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+pub struct ChatMessage {
+    pub role: str,
+    pub content: str,
+    pub reasoning_content: Option<str>,
+    pub name: Option<str>,
+    pub tool_call_id: Option<str>,
+    pub tool_calls: Vec<ToolCall>,
+}
+
+pub fn chat_message(role: str, content: str) -> ChatMessage {
+    ChatMessage {
+        role: role.clone(),
+        content: content.clone(),
+        reasoning_content: Option.None,
+        name: Option.None,
+        tool_call_id: Option.None,
+        tool_calls: Vec.new<ToolCall>(),
+    }
+}
+
+@derive(Copy, Eq)
+pub enum PromptPartKind {
+    Template,
+    Content,
+}
+
+pub struct PromptPart {
+    pub kind: PromptPartKind,
+    pub text: str,
+}
+
+/// A JSON value preserving object insertion order and raw number text.
+pub enum JsonVal {
+    Null,
+    Bool { value: bool },
+    Num { text: str },
+    Str { value: str },
+    Arr { items: Vec<JsonVal> },
+    Obj { entries: Vec<(str, JsonVal)> },
+}
+
+enum JsonParseOutcome {
+    Ok { value: JsonVal },
+    Err { detail: str },
+}
+
+fn json_from_cursor(c: std.json.Cursor) -> JsonVal fails { std.json.Bad } {
+    let kind = c.kind()?
+    match kind {
+        std.json.Kind.Null => JsonVal.Null,
+        std.json.Kind.Bool => JsonVal.Bool { value: c.as_bool()? },
+        std.json.Kind.Number => {
+            let raw = c.raw()?
+            JsonVal.Num { text: std.text.from_utf8_lossy(raw) }
+        },
+        std.json.Kind.Str => JsonVal.Str { value: c.as_str()? },
+        std.json.Kind.Array => {
+            let arr = c
+            let items = Vec.new<JsonVal>()
+            while arr.next_elem()? is .Some(el) {
+                items.push(json_from_cursor(el)?)
+            }
+            JsonVal.Arr { items: items }
+        },
+        std.json.Kind.Object => {
+            let obj = c
+            let entries = Vec.new<(str, JsonVal)>()
+            let index = Map.new<str, u64>()
+            while obj.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                let val = json_from_cursor(f.value)?
+                match index.get_cloned_str(key) {
+                    Option.Some(pos) => {
+                        entries[pos] = (key, val)
+                    },
+                    Option.None => {
+                        let pos = entries.len()
+                        index.insert(key.clone(), pos)
+                        entries.push((key, val))
+                    },
+                }
+            }
+            JsonVal.Obj { entries: entries }
+        },
+    }
+}
+
+fn parse_json_outcome(text: str) -> JsonParseOutcome {
+    let outcome = try {
+        let cur = std.json.Cursor.new(text)
+        let v = {
+            let doc_opt = cur.next_doc()?
+            let doc = match doc_opt {
+                Option.Some(d) => d,
+                Option.None => fail tok_format("expected JSON value"),
+            }
+            json_from_cursor(doc)?
+        }
+        if !cur.at_end() {
+            fail tok_format("trailing characters after JSON value")
+        }
+        JsonParseOutcome.Ok { value: v }
+    } catch {
+        TokError { detail, .. } => JsonParseOutcome.Err { detail: detail },
+        std.json.Bad { at, .. } => {
+            let b = std.text.Builder.new()
+            b.push_str("invalid JSON at byte ")
+            b.push_u64(at)
+            JsonParseOutcome.Err { detail: b.finish() }
+        },
+    }
+    outcome
+}
+
+pub fn parse_json(text: str) -> JsonVal fails { TokError } {
+    match parse_json_outcome(text) {
+        JsonParseOutcome.Ok { value } => value,
+        JsonParseOutcome.Err { detail } => fail tok_format(detail),
+    }
+}
+
+fn push_hex_byte(mut b: std.text.Builder, x: u8) -> () {
+    let digits = "0123456789abcdef"
+    b.push_str_range(digits, ((x >> 4u8) & 0x0fu8).to_u64(), 1u64)
+    b.push_str_range(digits, (x & 0x0fu8).to_u64(), 1u64)
+}
+
+fn push_json_string(mut b: std.text.Builder, s: str) -> () {
+    b.push_str("\"")
+    let i = 0u64
+    while i < s.len() {
+        let cl = match char_at(s, i, s.len()) {
+            Option.Some(v) => v,
+            Option.None => break,
+        }
+        let cp = cl.0
+        if cp == 34u32 {
+            b.push_str("\\\"")
+        } else if cp == 92u32 {
+            b.push_str("\\\\")
+        } else if cp == 8u32 {
+            b.push_str("\\b")
+        } else if cp == 12u32 {
+            b.push_str("\\f")
+        } else if cp == 10u32 {
+            b.push_str("\\n")
+        } else if cp == 13u32 {
+            b.push_str("\\r")
+        } else if cp == 9u32 {
+            b.push_str("\\t")
+        } else if cp < 32u32 {
+            b.push_str("\\u00")
+            push_hex_byte(mut b, cp.to_u8())
+        } else {
+            b.push_str_range(s, i, cl.1)
+        }
+        i += cl.1
+    }
+    b.push_str("\"")
+}
+
+fn push_json_number(mut b: std.text.Builder, text: str) -> () {
+    let is_float = false
+    let i = 0u64
+    while i < text.len() {
+        let c = std.text.byte(text, i)
+        if c == 46u8 || c == 101u8 || c == 69u8 {
+            is_float = true
+            break
+        }
+        i += 1u64
+    }
+    if !is_float {
+        if text == "-0" {
+            b.push_str("0")
+        } else {
+            b.push_str(text)
+        }
+        return
+    }
+    let parsed: Option<f64> = try {
+        Option.Some(std.num.parse_f64(text)?)
+    } catch {
+        std.Malformed { .. } => Option.None,
+    }
+    match parsed {
+        Option.Some(x) => {
+            let s = ""
+            std.text.push_f64_shortest(mut s, x)
+            if std.text.contains(s, ".") || std.text.contains(s, "e") || std.text.contains(s, "E") {
+                b.push_str(s)
+            } else {
+                b.push_str(s)
+                b.push_str(".0")
+            }
+        },
+        Option.None => b.push_str(text),
+    }
+}
+
+fn sorted_entries(entries: Vec<(str, JsonVal)>) -> Vec<u64> {
+    let order = Vec.with_capacity<u64>(entries.len())
+    let i = 0u64
+    while i < entries.len() {
+        order.push(i)
+        i += 1u64
+    }
+    order.sort_by { ia, ib => std.text.cmp(entries[ia].0, entries[ib].0) }
+    order
+}
+
+fn push_json_sorted(mut b: std.text.Builder, v: JsonVal, spaced: bool) -> () {
+    match v {
+        JsonVal.Null => b.push_str("null"),
+        JsonVal.Bool { value } => if value { b.push_str("true") } else { b.push_str("false") },
+        JsonVal.Num { text } => push_json_number(mut b, text),
+        JsonVal.Str { value } => push_json_string(mut b, value),
+        JsonVal.Arr { items } => {
+            b.push_str("[")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    if spaced { b.push_str(", ") } else { b.push_str(",") }
+                }
+                let item = items[i].clone()
+                push_json_sorted(mut b, item, spaced)
+                i += 1u64
+            }
+            b.push_str("]")
+        },
+        JsonVal.Obj { entries } => {
+            let order = sorted_entries(entries)
+            b.push_str("{")
+            let k = 0u64
+            while k < order.len() {
+                if k > 0u64 {
+                    if spaced { b.push_str(", ") } else { b.push_str(",") }
+                }
+                let idx = order[k]
+                let key = entries[idx].0.clone()
+                let val = entries[idx].1.clone()
+                push_json_string(mut b, key)
+                if spaced { b.push_str(": ") } else { b.push_str(":") }
+                push_json_sorted(mut b, val, spaced)
+                k += 1u64
+            }
+            b.push_str("}")
+        },
+    }
+}
+
+fn push_json_ordered(mut b: std.text.Builder, v: JsonVal) -> () {
+    match v {
+        JsonVal.Null => b.push_str("null"),
+        JsonVal.Bool { value } => if value { b.push_str("true") } else { b.push_str("false") },
+        JsonVal.Num { text } => push_json_number(mut b, text),
+        JsonVal.Str { value } => push_json_string(mut b, value),
+        JsonVal.Arr { items } => {
+            b.push_str("[")
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 {
+                    b.push_str(", ")
+                }
+                let item = items[i].clone()
+                push_json_ordered(mut b, item)
+                i += 1u64
+            }
+            b.push_str("]")
+        },
+        JsonVal.Obj { entries } => {
+            b.push_str("{")
+            let k = 0u64
+            while k < entries.len() {
+                if k > 0u64 {
+                    b.push_str(", ")
+                }
+                let key = entries[k].0.clone()
+                let val = entries[k].1.clone()
+                push_json_string(mut b, key)
+                b.push_str(": ")
+                push_json_ordered(mut b, val)
+                k += 1u64
+            }
+            b.push_str("}")
+        },
+    }
+}
+
+fn json_str(v: JsonVal) -> Option<str> {
+    match v {
+        JsonVal.Str { value } => Option.Some(value.clone()),
+        _ => Option.None,
+    }
+}
+
+fn push_tool_error(mut b: std.text.Builder, index: u64, tail: str) -> () {
+    b.push_str("messages[")
+    b.push_u64(index)
+    b.push_str("]: ")
+    b.push_str(tail)
+}
+
+pub fn parse_effort(raw: Option<str>) -> f32 fails { TokError } {
+    let raw_str = match raw {
+        Option.Some(v) => v,
+        Option.None => "",
+    }
+    let s = std.text.trim(raw_str)
+    if s.len() == 0u64 {
+        return 0.0f32
+    }
+    let lower = std.text.ascii_lower_str(s)
+    let value: f32 = if lower == "none" || lower == "off" {
+        0.0f32
+    } else if lower == "minimal" {
+        0.1f32
+    } else if lower == "low" {
+        0.2f32
+    } else if lower == "medium" {
+        0.7f32
+    } else if lower == "high" {
+        0.9f32
+    } else if lower == "xhigh" || lower == "max" {
+        0.99f32
+    } else {
+        let parsed: Option<f32> = try {
+            Option.Some(std.num.parse_f32(lower)?)
+        } catch {
+            std.Malformed { .. } => Option.None,
+        }
+        match parsed {
+            Option.Some(v) => v,
+            Option.None => {
+                let b = std.text.Builder.new()
+                b.push_str("unknown reasoning_effort: ")
+                b.push_str(s)
+                fail tok_err(TokErrorKind.Unsupported, b.finish())
+            },
+        }
+    }
+    if !(value >= 0.0f32 && value <= 0.99f32) {
+        let b = std.text.Builder.new()
+        b.push_str("reasoning_effort must be in [0.0, 0.99], got ")
+        let vs = ""
+        std.text.push_f32_shortest(mut vs, value)
+        b.push_str(vs)
+        fail tok_err(TokErrorKind.Unsupported, b.finish())
+    }
+    value
+}

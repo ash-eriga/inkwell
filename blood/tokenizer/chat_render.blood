@@ -1,0 +1,717 @@
+namespace tokenizer
+
+const MSG_SYSTEM: str = "<|message_system|>"
+const MSG_USER: str = "<|message_user|>"
+const MSG_MODEL: str = "<|message_model|>"
+const MSG_TOOL: str = "<|message_tool|>"
+const CONTENT_TEXT: str = "<|content_text|>"
+const CONTENT_THINKING: str = "<|content_thinking|>"
+const CONTENT_XML: str = "<|content_xml|>"
+const CONTENT_TOOL_JSON: str = "<|content_invoke_tool_json|>"
+const END_MESSAGE: str = "<|end_message|>"
+const MODEL_END_SAMPLING: str = "<|content_model_end_sampling|>"
+const INKLING_SEED_TEXT: str = "<|message_model|><|content_text|>"
+
+const THINK_OPEN: str = "<think>"
+const THINK_CLOSE: str = "</think>"
+
+const IM_START: str = "<|im_start|>"
+const IM_END: str = "<|im_end|>"
+const TOOL_CALL_OPEN: str = "<tool_call>"
+const TOOL_CALL_CLOSE: str = "</tool_call>"
+
+const TOOLS_PREAMBLE: str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"
+const TOOLS_EPILOGUE: str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+const TOOL_EXAMPLE_BODY: str = "<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n"
+
+pub const QWEN_SEED_THINK: str = "<|im_start|>assistant\n<think>"
+pub const QWEN_SEED_OFF: str = "<|im_start|>assistant\n<think></think>"
+
+fn format_effort(effort: f32) -> str {
+    if effort == 0.0f32 {
+        return "0"
+    }
+    let s = ""
+    std.text.push_f32_shortest(mut s, effort)
+    s
+}
+
+fn push_part(mut parts: Vec<PromptPart>, kind: PromptPartKind, text: str) -> () {
+    if text.len() == 0u64 {
+        return
+    }
+    let n = parts.len()
+    if n > 0u64 && parts[n - 1u64].kind == kind {
+        let old = parts[n - 1u64].text.clone()
+        parts[n - 1u64].text = std.text.concat(old, text)
+    } else {
+        parts.push(PromptPart { kind: kind, text: text.clone() })
+    }
+}
+
+fn bytes_range_eq(a: str, a0: u64, b: str, b0: u64, n: u64) -> bool {
+    let i = 0u64
+    while i < n {
+        if std.text.byte(a, a0 + i) != std.text.byte(b, b0 + i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn parts_end_with(parts: [PromptPart], suffix: str) -> bool {
+    let remaining = suffix.len()
+    let pi = parts.len()
+    while remaining > 0u64 && pi > 0u64 {
+        pi -= 1u64
+        let part_len = parts[pi].text.len()
+        let take = if remaining < part_len { remaining } else { part_len }
+        if !bytes_range_eq(suffix, remaining - take, parts[pi].text, part_len - take, take) {
+            return false
+        }
+        remaining -= take
+    }
+    remaining == 0u64
+}
+
+/// Bytes the trailing assistant seed occupies in `parts`.
+pub fn seed_len(parts: [PromptPart]) -> u64 {
+    if parts_end_with(parts, QWEN_SEED_OFF) {
+        QWEN_SEED_OFF.len()
+    } else if parts_end_with(parts, QWEN_SEED_THINK) {
+        QWEN_SEED_THINK.len()
+    } else if parts_end_with(parts, INKLING_SEED_TEXT) {
+        INKLING_SEED_TEXT.len()
+    } else {
+        0u64
+    }
+}
+
+pub fn remove_assistant_seed(mut parts: Vec<PromptPart>) -> () {
+    let remaining = seed_len(parts.view_of())
+    while remaining > 0u64 {
+        let n = parts.len()
+        if n == 0u64 {
+            break
+        }
+        let plen = parts[n - 1u64].text.len()
+        if remaining < plen {
+            let newlen = plen - remaining
+            let clipped: str = parts[n - 1u64].text[0u64..newlen].clone()
+            parts[n - 1u64].text = clipped
+            break
+        }
+        remaining -= plen
+        parts.truncate(n - 1u64)
+    }
+}
+
+fn validate_tools(tools: [ToolSpec]) -> () fails { TokError } {
+    let i = 0u64
+    while i < tools.len() {
+        let trimmed = std.text.trim(tools[i].name)
+        if trimmed.len() == 0u64 {
+            let b = std.text.Builder.new()
+            b.push_str("tools[")
+            b.push_u64(i)
+            b.push_str("].function.name must be a non-empty string")
+            fail tok_err(TokErrorKind.Unsupported, b.finish())
+        }
+        i += 1u64
+    }
+}
+
+fn tool_type_or_function(tool: ToolSpec) -> str {
+    if tool.tool_type.len() == 0u64 {
+        "function"
+    } else {
+        tool.tool_type.clone()
+    }
+}
+
+fn inkling_tool_json(tools: [ToolSpec]) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("[")
+    let i = 0u64
+    while i < tools.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str("{\"description\":")
+        push_json_string(mut b, tools[i].description)
+        b.push_str(",\"name\":")
+        push_json_string(mut b, tools[i].name)
+        b.push_str(",\"parameters\":")
+        let params = tools[i].parameters.clone()
+        push_json_sorted(mut b, params, false)
+        b.push_str(",\"type\":")
+        let ty = tool_type_or_function(tools[i])
+        push_json_string(mut b, ty)
+        b.push_str("}")
+        i += 1u64
+    }
+    b.push_str("]")
+    b.finish()
+}
+
+fn validate_call_base(index: u64, tc: ToolCall, header_name: str) -> () fails { TokError } {
+    if tc.name.len() == 0u64 {
+        let b = std.text.Builder.new()
+        push_tool_error(mut b, index, "tool call function name must not be empty")
+        fail tok_err(TokErrorKind.Unsupported, b.finish())
+    }
+    if header_name.len() != 0u64 && header_name != tc.name {
+        let b = std.text.Builder.new()
+        b.push_str("messages[")
+        b.push_u64(index)
+        b.push_str("]: assistant name ")
+        b.push_str(header_name)
+        b.push_str(" does not match its tool call ")
+        b.push_str(tc.name)
+        fail tok_err(TokErrorKind.Unsupported, b.finish())
+    }
+}
+
+fn parse_call_arguments(index: u64, tc: ToolCall) -> JsonVal fails { TokError } {
+    let trimmed = std.text.trim(tc.arguments)
+    if trimmed.len() == 0u64 {
+        return JsonVal.Obj { entries: Vec.new<(str, JsonVal)>() }
+    }
+    match parse_json_outcome(trimmed) {
+        JsonParseOutcome.Ok { value } => {
+            let is_object = match value {
+                JsonVal.Obj { .. } => true,
+                _ => false,
+            }
+            if !is_object {
+                let b = std.text.Builder.new()
+                b.push_str("messages[")
+                b.push_u64(index)
+                b.push_str("]: tool call '")
+                b.push_str(tc.name)
+                b.push_str("' arguments must be a JSON object")
+                fail tok_err(TokErrorKind.Unsupported, b.finish())
+            }
+            value
+        },
+        JsonParseOutcome.Err { detail } => {
+            let b = std.text.Builder.new()
+            b.push_str("messages[")
+            b.push_u64(index)
+            b.push_str("]: tool call '")
+            b.push_str(tc.name)
+            b.push_str("' arguments must be valid JSON: ")
+            b.push_str(detail)
+            fail tok_err(TokErrorKind.Unsupported, b.finish())
+        },
+    }
+}
+
+fn inkling_tool_payload(index: u64, tc: ToolCall, header_name: str) -> str fails { TokError } {
+    validate_call_base(index, tc, header_name)?
+    let args = parse_call_arguments(index, tc)?
+    let b = std.text.Builder.new()
+    b.push_str("{\"name\":")
+    push_json_string(mut b, tc.name)
+    b.push_str(",\"args\":")
+    push_json_sorted(mut b, args, false)
+    b.push_str("}")
+    b.finish()
+}
+
+fn qwen_tool_arguments(index: u64, tc: ToolCall, header_name: str) -> Vec<(str, str)> fails { TokError } {
+    validate_call_base(index, tc, header_name)?
+    let args = parse_call_arguments(index, tc)?
+    let out = Vec.new<(str, str)>()
+    match args {
+        JsonVal.Obj { entries } => {
+            let i = 0u64
+            while i < entries.len() {
+                let key = entries[i].0.clone()
+                let val = entries[i].1.clone()
+                let text = match val {
+                    JsonVal.Str { value } => value,
+                    other => {
+                        let b = std.text.Builder.new()
+                        push_json_ordered(mut b, other)
+                        b.finish()
+                    },
+                }
+                out.push((key, text))
+                i += 1u64
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+fn qwen_tool_schema(tool: ToolSpec) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"type\": ")
+    let ty = tool_type_or_function(tool)
+    push_json_string(mut b, ty)
+    b.push_str(", \"function\": {\"name\": ")
+    push_json_string(mut b, tool.name)
+    b.push_str(", \"description\": ")
+    push_json_string(mut b, tool.description)
+    b.push_str(", \"parameters\": ")
+    let params = tool.parameters.clone()
+    push_json_sorted(mut b, params, true)
+    b.push_str("}}")
+    b.finish()
+}
+
+pub fn inkling_role_token(role: str) -> Option<str> {
+    if role == "system" || role == "developer" {
+        Option.Some(MSG_SYSTEM)
+    } else if role == "user" {
+        Option.Some(MSG_USER)
+    } else if role == "assistant" {
+        Option.Some(MSG_MODEL)
+    } else if role == "tool" {
+        Option.Some(MSG_TOOL)
+    } else {
+        Option.None
+    }
+}
+
+fn push_header(mut parts: Vec<PromptPart>, role_tok: str, header_name: str, content_tok: str) -> () {
+    push_part(mut parts, PromptPartKind.Template, role_tok)
+    if header_name.len() != 0u64 {
+        push_part(mut parts, PromptPartKind.Content, header_name)
+    }
+    push_part(mut parts, PromptPartKind.Template, content_tok)
+}
+
+struct ToolCallNames {
+    pub by_id: Map<str, str>,
+}
+
+fn ToolCallNames.empty() -> ToolCallNames {
+    ToolCallNames { by_id: Map.new<str, str>() }
+}
+
+fn ToolCallNames.record(mut names: ToolCallNames, msg: ChatMessage) -> () {
+    if msg.role != "assistant" {
+        return
+    }
+    let calls = msg.tool_calls.view_of()
+    let i = 0u64
+    while i < calls.len() {
+        let tc = calls[i]
+        if tc.id.len() != 0u64 && tc.name.len() != 0u64 {
+            names.by_id.insert(tc.id.clone(), tc.name.clone())
+        }
+        i += 1u64
+    }
+}
+
+fn ToolCallNames.header_name(names: ToolCallNames, msg: ChatMessage) -> str {
+    if msg.role == "tool" {
+        match msg.name {
+            Option.Some(v) => {
+                if v.len() != 0u64 {
+                    return v.clone()
+                }
+            },
+            Option.None => (),
+        }
+        match msg.tool_call_id {
+            Option.Some(id) => {
+                if id.len() != 0u64 {
+                    match names.by_id.get_cloned_str(id) {
+                        Option.Some(v) => return v,
+                        Option.None => (),
+                    }
+                }
+            },
+            Option.None => (),
+        }
+        ""
+    } else if msg.role == "assistant" {
+        match msg.name {
+            Option.Some(v) => {
+                if v.len() != 0u64 {
+                    return v.clone()
+                }
+            },
+            Option.None => (),
+        }
+        ""
+    } else {
+        ""
+    }
+}
+
+fn inkling_parts(messages: [ChatMessage], tools: [ToolSpec], effort: f32) -> Vec<PromptPart> fails { TokError } {
+    let parts = Vec.new<PromptPart>()
+    let effort_emitted = false
+    let b0 = std.text.Builder.new()
+    b0.push_str(MSG_SYSTEM)
+    b0.push_str(CONTENT_TEXT)
+    b0.push_str("Thinking effort level: ")
+    let ef = format_effort(effort)
+    b0.push_str(ef)
+    b0.push_str(END_MESSAGE)
+    let effort_block = b0.finish()
+
+    if tools.len() != 0u64 {
+        push_part(mut parts, PromptPartKind.Template, MSG_SYSTEM)
+        push_part(mut parts, PromptPartKind.Content, "tool_declare")
+        push_part(mut parts, PromptPartKind.Template, CONTENT_XML)
+        let tj = inkling_tool_json(tools)
+        push_part(mut parts, PromptPartKind.Content, tj)
+        push_part(mut parts, PromptPartKind.Template, END_MESSAGE)
+    }
+
+    let names = ToolCallNames.empty()
+    let index = 0u64
+    while index < messages.len() {
+        let msg = messages[index]
+        let role = msg.role.clone()
+        let role_tok = match inkling_role_token(role) {
+            Option.Some(t) => t,
+            Option.None => {
+                let b = std.text.Builder.new()
+                b.push_str("messages[")
+                b.push_u64(index)
+                b.push_str("]: unsupported message role: ")
+                b.push_str(role)
+                fail tok_err(TokErrorKind.Unsupported, b.finish())
+            },
+        }
+        if !effort_emitted && role != "system" && role != "developer" {
+            push_part(mut parts, PromptPartKind.Template, effort_block)
+            effort_emitted = true
+        }
+        let header_name = names.header_name(msg)
+        let reasoning_opt: Option<str> = match msg.reasoning_content {
+            Option.Some(v) => if v.len() != 0u64 { Option.Some(v.clone()) } else { Option.None },
+            Option.None => Option.None,
+        }
+        if role == "assistant" {
+            match reasoning_opt {
+                Option.Some(reasoning) => {
+                    push_header(mut parts, role_tok, header_name, CONTENT_THINKING)
+                    push_part(mut parts, PromptPartKind.Content, reasoning)
+                    push_part(mut parts, PromptPartKind.Template, END_MESSAGE)
+                },
+                Option.None => (),
+            }
+        }
+        let has_calls = msg.tool_calls.len() != 0u64
+        let has_reasoning = match reasoning_opt {
+            Option.Some(_) => true,
+            Option.None => false,
+        }
+        if msg.content.len() != 0u64 || role != "assistant" || (!has_reasoning && !has_calls) {
+            push_header(mut parts, role_tok, header_name, CONTENT_TEXT)
+            push_part(mut parts, PromptPartKind.Content, msg.content)
+            push_part(mut parts, PromptPartKind.Template, END_MESSAGE)
+        }
+        if role == "assistant" && has_calls {
+            let calls = msg.tool_calls.view_of()
+            let ci = 0u64
+            while ci < calls.len() {
+                let tc = calls[ci]
+                push_part(mut parts, PromptPartKind.Template, MSG_MODEL)
+                push_part(mut parts, PromptPartKind.Content, tc.name)
+                push_part(mut parts, PromptPartKind.Template, CONTENT_TOOL_JSON)
+                let payload = inkling_tool_payload(index, tc, header_name.clone())?
+                push_part(mut parts, PromptPartKind.Content, payload)
+                push_part(mut parts, PromptPartKind.Template, END_MESSAGE)
+                ci += 1u64
+            }
+        }
+        if role == "assistant" {
+            push_part(mut parts, PromptPartKind.Template, MODEL_END_SAMPLING)
+        }
+        names.record(msg)
+        index += 1u64
+    }
+
+    if !effort_emitted {
+        push_part(mut parts, PromptPartKind.Template, effort_block)
+    }
+    if effort == 0.0f32 && tools.len() == 0u64 {
+        push_part(mut parts, PromptPartKind.Template, INKLING_SEED_TEXT)
+    }
+    parts
+}
+
+fn qwen_role(index: u64, role: str) -> str fails { TokError } {
+    if role == "system" || role == "developer" {
+        "system"
+    } else if role == "user" {
+        "user"
+    } else if role == "assistant" {
+        "assistant"
+    } else if role == "tool" {
+        "tool"
+    } else {
+        let b = std.text.Builder.new()
+        b.push_str("messages[")
+        b.push_u64(index)
+        b.push_str("]: unsupported message role: ")
+        b.push_str(role)
+        fail tok_err(TokErrorKind.Unsupported, b.finish())
+    }
+}
+
+fn qwen_effort_label(effort: f32) -> str {
+    if effort <= 0.0f32 {
+        "off"
+    } else if effort <= 0.2f32 {
+        "low"
+    } else if effort <= 0.9f32 {
+        "high"
+    } else {
+        "xhigh"
+    }
+}
+
+fn qwen_effort_instruction(effort: f32) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("Reasoning effort is set to ")
+    b.push_str(qwen_effort_label(effort))
+    b.push_str(".")
+    b.finish()
+}
+
+fn qwen_call_id_positions(calls: [ToolCall]) -> Map<str, u64> {
+    let index = Map.new<str, u64>()
+    let i = 0u64
+    while i < calls.len() {
+        let tc = calls[i]
+        if tc.id.len() != 0u64 {
+            if !index.contains_str(tc.id) {
+                index.insert(tc.id.clone(), i + 1u64)
+            }
+        }
+        i += 1u64
+    }
+    index
+}
+
+fn qwen_reorder_tool_results(messages: [ChatMessage]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(messages.len())
+    let id_index = Map.new<str, u64>()
+    let n = messages.len()
+    let i = 0u64
+    while i < n {
+        let role = messages[i].role
+        if role == "assistant" {
+            id_index = qwen_call_id_positions(messages[i].tool_calls.view_of())
+            out.push(i)
+            i += 1u64
+            continue
+        }
+        if role != "tool" {
+            out.push(i)
+            i += 1u64
+            continue
+        }
+        let run = Vec.new<(u64, u64, u64)>()
+        let offset = 0u64
+        let unresolved = false
+        while i < n && messages[i].role == "tool" {
+            let matched_opt: Option<u64> = match messages[i].tool_call_id {
+                Option.Some(id) => {
+                    if id.len() != 0u64 {
+                        id_index.get_cloned_str(id)
+                    } else {
+                        Option.None
+                    }
+                },
+                Option.None => Option.None,
+            }
+            let matched = match matched_opt {
+                Option.Some(pos) => pos,
+                Option.None => {
+                    unresolved = true
+                    0u64
+                },
+            }
+            run.push((matched, offset, i))
+            offset += 1u64
+            i += 1u64
+        }
+        if unresolved {
+            let ri = 0u64
+            while ri < run.len() {
+                out.push(run[ri].2)
+                ri += 1u64
+            }
+        } else {
+            run.sort()
+            let ri = 0u64
+            while ri < run.len() {
+                out.push(run[ri].2)
+                ri += 1u64
+            }
+        }
+    }
+    out
+}
+
+fn render_system(mut parts: Vec<PromptPart>, message: ChatMessage) -> () {
+    push_part(mut parts, PromptPartKind.Template, IM_START)
+    push_part(mut parts, PromptPartKind.Template, "system\n")
+    push_part(mut parts, PromptPartKind.Content, message.content)
+    push_part(mut parts, PromptPartKind.Template, IM_END)
+    push_part(mut parts, PromptPartKind.Template, "\n")
+}
+
+fn render_user(mut parts: Vec<PromptPart>, message: ChatMessage) -> () {
+    push_part(mut parts, PromptPartKind.Template, IM_START)
+    push_part(mut parts, PromptPartKind.Template, "user\n")
+    push_part(mut parts, PromptPartKind.Content, message.content)
+    push_part(mut parts, PromptPartKind.Template, IM_END)
+    push_part(mut parts, PromptPartKind.Template, "\n")
+}
+
+fn render_tool(mut parts: Vec<PromptPart>, message: ChatMessage) -> () {
+    push_part(mut parts, PromptPartKind.Template, IM_START)
+    push_part(mut parts, PromptPartKind.Template, "tool\n")
+    push_part(mut parts, PromptPartKind.Content, message.content)
+    push_part(mut parts, PromptPartKind.Template, "\n")
+    push_part(mut parts, PromptPartKind.Template, IM_END)
+    push_part(mut parts, PromptPartKind.Template, "\n")
+}
+
+fn render_assistant(mut parts: Vec<PromptPart>, index: u64, message: ChatMessage) -> () fails { TokError } {
+    push_part(mut parts, PromptPartKind.Template, IM_START)
+    push_part(mut parts, PromptPartKind.Template, "assistant\n")
+
+    let reasoning_raw = match message.reasoning_content {
+        Option.Some(v) => v,
+        Option.None => "",
+    }
+    let reasoning = std.text.trim(reasoning_raw)
+    push_part(mut parts, PromptPartKind.Template, THINK_OPEN)
+    push_part(mut parts, PromptPartKind.Content, reasoning)
+    push_part(mut parts, PromptPartKind.Template, THINK_CLOSE)
+
+    let content = std.text.trim(message.content)
+    push_part(mut parts, PromptPartKind.Content, content)
+
+    let header_name = match message.name {
+        Option.Some(v) => if v.len() != 0u64 { v } else { "" },
+        Option.None => "",
+    }
+    let calls = message.tool_calls.view_of()
+    let ci = 0u64
+    while ci < calls.len() {
+        let tc = calls[ci]
+        let arguments = qwen_tool_arguments(index, tc, header_name.clone())?
+        push_part(mut parts, PromptPartKind.Template, TOOL_CALL_OPEN)
+        push_part(mut parts, PromptPartKind.Template, "\n")
+        let body_b = std.text.Builder.new()
+        body_b.push_str("<function=")
+        body_b.push_str(tc.name)
+        body_b.push_str(">\n")
+        let ai = 0u64
+        while ai < arguments.len() {
+            let pair = arguments[ai]
+            let key = pair.0
+            let value = pair.1
+            body_b.push_str("<parameter=")
+            body_b.push_str(key)
+            body_b.push_str(">\n")
+            body_b.push_str(value)
+            body_b.push_str("\n</parameter>\n")
+            ai += 1u64
+        }
+        body_b.push_str("</function>\n")
+        let body = body_b.finish()
+        push_part(mut parts, PromptPartKind.Content, body)
+        push_part(mut parts, PromptPartKind.Template, TOOL_CALL_CLOSE)
+        ci += 1u64
+    }
+    push_part(mut parts, PromptPartKind.Template, IM_END)
+    push_part(mut parts, PromptPartKind.Template, "\n")
+}
+
+fn push_tools_block(mut parts: Vec<PromptPart>, tool_lines: Vec<str>) -> () {
+    push_part(mut parts, PromptPartKind.Template, TOOLS_PREAMBLE)
+    let i = 0u64
+    while i < tool_lines.len() {
+        push_part(mut parts, PromptPartKind.Content, tool_lines[i])
+        push_part(mut parts, PromptPartKind.Template, "\n")
+        i += 1u64
+    }
+    push_part(mut parts, PromptPartKind.Template, TOOLS_EPILOGUE)
+    push_part(mut parts, PromptPartKind.Template, TOOL_CALL_OPEN)
+    push_part(mut parts, PromptPartKind.Template, "\n")
+    push_part(mut parts, PromptPartKind.Content, TOOL_EXAMPLE_BODY)
+    push_part(mut parts, PromptPartKind.Template, TOOL_CALL_CLOSE)
+}
+
+fn qwen_parts(messages: [ChatMessage], tools: [ToolSpec], effort: f32) -> Vec<PromptPart> fails { TokError } {
+    let vi = 0u64
+    while vi < messages.len() {
+        let _ = qwen_role(vi, messages[vi].role)?
+        vi += 1u64
+    }
+
+    let tool_lines = Vec.with_capacity<str>(tools.len())
+    let ti = 0u64
+    while ti < tools.len() {
+        tool_lines.push(qwen_tool_schema(tools[ti]))
+        ti += 1u64
+    }
+    let parts = Vec.new<PromptPart>()
+
+    push_part(mut parts, PromptPartKind.Template, IM_START)
+    push_part(mut parts, PromptPartKind.Template, "system\n")
+    let instr = qwen_effort_instruction(effort)
+    push_part(mut parts, PromptPartKind.Content, instr)
+    if tool_lines.len() != 0u64 {
+        push_part(mut parts, PromptPartKind.Template, "\n\n")
+        push_tools_block(mut parts, tool_lines)
+    }
+    push_part(mut parts, PromptPartKind.Template, IM_END)
+    push_part(mut parts, PromptPartKind.Template, "\n")
+
+    let order = qwen_reorder_tool_results(messages)
+    let oi = 0u64
+    while oi < order.len() {
+        let index = order[oi]
+        let msg = messages[index]
+        let role = qwen_role(index, msg.role)?
+        if role == "system" {
+            render_system(mut parts, msg)
+        } else if role == "tool" {
+            render_tool(mut parts, msg)
+        } else if role == "assistant" {
+            render_assistant(mut parts, index, msg)?
+        } else {
+            render_user(mut parts, msg)
+        }
+        oi += 1u64
+    }
+
+    push_part(mut parts, PromptPartKind.Template, QWEN_SEED_THINK)
+    if effort <= 0.0f32 {
+        push_part(mut parts, PromptPartKind.Template, THINK_CLOSE)
+    }
+    parts
+}
+
+pub fn render_parts(messages: [ChatMessage], tools: [ToolSpec], effort: f32, kind: core.ModelFamily) -> Vec<PromptPart> fails { TokError } {
+    if !(effort >= 0.0f32 && effort <= 0.99f32) {
+        let b = std.text.Builder.new()
+        b.push_str("reasoning_effort must be in [0.0, 0.99], got ")
+        let ef = ""
+        std.text.push_f32_shortest(mut ef, effort)
+        b.push_str(ef)
+        fail tok_err(TokErrorKind.Unsupported, b.finish())
+    }
+    validate_tools(tools)?
+    match kind {
+        core.ModelFamily.Inkling2Mini => inkling_parts(messages, tools, effort)?,
+        core.ModelFamily.Qwen4_35BA3B => qwen_parts(messages, tools, effort)?,
+    }
+}

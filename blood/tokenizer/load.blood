@@ -1,0 +1,802 @@
+namespace tokenizer
+
+struct AddedTok {
+    pub id: u32,
+    pub content: str,
+}
+
+struct HfParsed {
+    pub vocab_entries: Vec<(str, u32)>,
+    pub added_tokens: Vec<AddedTok>,
+    pub merges: Vec<MergeRow>,
+    pub pattern: Option<str>,
+    pub ignore_merges: bool,
+    pub model_vocab: Map<str, u32>,
+}
+
+/// GPT-2 byte-to-unicode alphabet, plus the reverse table decoding uses.
+pub fn byte_maps() -> ([u32; 256], [u16; 512]) {
+    let b2c: [u32; 256] = [0u32; 256]
+    let c2b: [u16; 512] = [0xffffu16; 512]
+    let n: u32 = 0u32
+    let b = 0u64
+    while b < 256u64 {
+        let printable = (b >= 0x21u64 && b <= 0x7eu64)
+            || (b >= 0xa1u64 && b <= 0xacu64)
+            || (b >= 0xaeu64 && b <= 0xffu64)
+        let c = if printable {
+            b.to_u32()
+        } else {
+            let mapped = 0x100u32 + n
+            n += 1u32
+            mapped
+        }
+        b2c[b] = c
+        c2b[c.to_u64()] = b.to_u16()
+        b += 1u64
+    }
+    (b2c, c2b)
+}
+
+fn pretok_of(pattern: str) -> PreTok fails { TokError } {
+    if std.text.contains(pattern, "(?i:'s") {
+        return PreTok.Qwen
+    }
+    if std.text.contains(pattern, "([^a-z]))") {
+        return PreTok.Gpt4o
+    }
+    let b = std.text.Builder.new()
+    b.push_str("unsupported pre-tokenizer pattern: ")
+    b.push_str(pattern)
+    fail tok_err(TokErrorKind.Unsupported, b.finish())
+}
+
+enum HfOutcome {
+    Ok { parsed: HfParsed },
+    Err { err: TokError },
+}
+
+fn value_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let r = try {
+        Option.Some(v.get(key)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    r
+}
+
+fn value_at(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    let r = try {
+        Option.Some(v.at(i)?)
+    } catch {
+        std.NotFound { .. } => Option.None,
+    }
+    r
+}
+
+fn extract_pattern(v: std.json.Value) -> Option<str> {
+    let ty = match value_get(v, "type") {
+        Option.Some(tv) => match tv.as_str() {
+            Option.Some(s) => s,
+            Option.None => return Option.None,
+        },
+        Option.None => return Option.None,
+    }
+    if ty == "Split" {
+        let pat = match value_get(v, "pattern") {
+            Option.Some(p) => p,
+            Option.None => return Option.None,
+        }
+        match value_get(pat, "Regex") {
+            Option.Some(r) => r.as_str(),
+            Option.None => Option.None,
+        }
+    } else if ty == "Sequence" {
+        let arr = match value_get(v, "pretokenizers") {
+            Option.Some(a) => a,
+            Option.None => return Option.None,
+        }
+        if !arr.is_array() {
+            return Option.None
+        }
+        let n = arr.len()
+        let i = 0u64
+        while i < n {
+            match value_at(arr, i) {
+                Option.Some(child) => {
+                    match extract_pattern(child) {
+                        Option.Some(p) => return Option.Some(p),
+                        Option.None => (),
+                    }
+                },
+                Option.None => (),
+            }
+            i += 1u64
+        }
+        Option.None
+    } else {
+        Option.None
+    }
+}
+
+fn parse_hf_inner(text: str) -> HfParsed fails { TokError, std.json.Bad } {
+    let added = Vec.new<AddedTok>()
+    let vocab_entries = Vec.new<(str, u32)>()
+    let merges = Vec.new<MergeRow>()
+    let pattern: Option<str> = Option.None
+    let model_vocab = Map.new<str, u32>()
+    let ignore_merges = false
+    let saw_model = false
+    let saw_vocab = false
+
+    let root = std.json.Cursor.new(text)
+    while root.next_field()? is .Some(f) {
+        if f.key_eq("added_tokens") {
+            let arr = f.value
+            while arr.next_elem()? is .Some(el) {
+                let id_opt = el.opt_u64("id")?
+                let content_opt = el.opt_str("content")?
+                let id = match id_opt {
+                    Option.Some(v) => v,
+                    Option.None => fail tok_format("tokenizer.json: added token missing id"),
+                }
+                if id > 4294967295u64 {
+                    fail tok_format("tokenizer.json: added token id out of range")
+                }
+                let content = match content_opt {
+                    Option.Some(v) => v,
+                    Option.None => fail tok_format("tokenizer.json: added token missing content"),
+                }
+                added.push(AddedTok { id: id.to_u32(), content: content })
+            }
+        } else if f.key_eq("pre_tokenizer") {
+            let v = f.value.decode<std.json.Value>()?
+            match extract_pattern(v) {
+                Option.Some(p) => pattern = Option.Some(p),
+                Option.None => (),
+            }
+        } else if f.key_eq("model") {
+            saw_model = true
+            let mc = f.value
+            while mc.next_field()? is .Some(mf) {
+                if mf.key_eq("vocab") {
+                    saw_vocab = true
+                    let vc = mf.value
+                    while vc.next_field()? is .Some(vf) {
+                        let tok = vf.key_str()?
+                        let id64 = vf.value.as_u64()?
+                        if id64 > 4294967295u64 {
+                            fail tok_format("tokenizer.json: vocabulary id out of range")
+                        }
+                        let id = id64.to_u32()
+                        vocab_entries.push((tok.clone(), id))
+                        model_vocab.insert(move tok, id)
+                    }
+                } else if mf.key_eq("merges") {
+                    let arr = mf.value
+                    while arr.next_elem()? is .Some(mel) {
+                        match mel.kind()? {
+                            std.json.Kind.Str => {
+                                let s = mel.as_str()?
+                                merges.push(MergeRow.Joined { s: s })
+                            },
+                            std.json.Kind.Array => {
+                                let sub = mel
+                                let a = match sub.next_elem()? {
+                                    Option.Some(c) => {
+                                        if c.kind()? != std.json.Kind.Str {
+                                            fail tok_format("tokenizer.json: invalid merge row")
+                                        }
+                                        c.as_str()?
+                                    },
+                                    Option.None => fail tok_format("tokenizer.json: invalid merge row"),
+                                }
+                                let b = match sub.next_elem()? {
+                                    Option.Some(c) => {
+                                        if c.kind()? != std.json.Kind.Str {
+                                            fail tok_format("tokenizer.json: invalid merge row")
+                                        }
+                                        c.as_str()?
+                                    },
+                                    Option.None => fail tok_format("tokenizer.json: invalid merge row"),
+                                }
+                                match sub.next_elem()? {
+                                    Option.Some(_) => fail tok_format("tokenizer.json: invalid merge row"),
+                                    Option.None => (),
+                                }
+                                merges.push(MergeRow.Pair { a: a, b: b })
+                            },
+                            _ => fail tok_format("tokenizer.json: invalid merge row"),
+                        }
+                    }
+                } else if mf.key_eq("ignore_merges") {
+                    ignore_merges = mf.value.as_bool()?
+                }
+            }
+        }
+    }
+    if !saw_model {
+        fail tok_format("tokenizer.json: missing model")
+    }
+    if !saw_vocab {
+        fail tok_format("tokenizer.json: missing model.vocab")
+    }
+    HfParsed {
+        vocab_entries: vocab_entries,
+        added_tokens: added,
+        merges: merges,
+        pattern: pattern,
+        ignore_merges: ignore_merges,
+        model_vocab: model_vocab,
+    }
+}
+
+fn parse_hf_outcome(text: str) -> HfOutcome {
+    let outcome = try {
+        let parsed = parse_hf_inner(text)?
+        HfOutcome.Ok { parsed: parsed }
+    } catch {
+        TokError { kind, detail } => HfOutcome.Err {
+            err: TokError { kind: kind, detail: detail },
+        },
+        std.json.Bad { at, .. } => {
+            let b = std.text.Builder.new()
+            b.push_str("tokenizer.json: malformed JSON at byte ")
+            b.push_u64(at)
+            HfOutcome.Err {
+                err: TokError { kind: TokErrorKind.Format, detail: b.finish() },
+            }
+        },
+    }
+    outcome
+}
+
+pub fn Tokenizer.from_hf_json(path: str, eos: Option<str>) -> Tokenizer needs { std.sys.Fs } fails { TokError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail tok_err(TokErrorKind.Io, "cannot read tokenizer.json"),
+        std.Malformed { .. } => fail tok_format("tokenizer.json: invalid UTF-8"),
+    }
+    match parse_hf_outcome(text) {
+        HfOutcome.Ok { parsed } => finish_hf(move parsed, eos.clone())?,
+        HfOutcome.Err { err } => fail err,
+    }
+}
+
+fn finish_hf(move parsed: HfParsed, eos: Option<str>) -> Tokenizer fails { TokError } {
+    let max_id: Option<u64> = Option.None
+    for item in parsed.vocab_entries {
+        let id = item.1.to_u64()
+        match max_id {
+            Option.None => max_id = Option.Some(id),
+            Option.Some(m) => if id > m { max_id = Option.Some(id) },
+        }
+    }
+    for at in parsed.added_tokens {
+        let id = at.id.to_u64()
+        match max_id {
+            Option.None => max_id = Option.Some(id),
+            Option.Some(m) => if id > m { max_id = Option.Some(id) },
+        }
+    }
+    let n = match max_id {
+        Option.Some(m) => m + 1u64,
+        Option.None => 0u64,
+    }
+    let total_entries = parsed.vocab_entries.len() + parsed.added_tokens.len()
+    if n > total_entries {
+        fail tok_format("tokenizer.json vocabulary has a gap")
+    }
+    let tokens = Vec.with_capacity<str>(n)
+    let occupied = Vec.filled<u8>(n, 0u8)
+    let i = 0u64
+    while i < n {
+        tokens.push("")
+        i += 1u64
+    }
+    for item in move parsed.vocab_entries {
+        let (tok, id) = item
+        let idx = id.to_u64()
+        if tok.len() == 0u64 || occupied[idx] != 0u8 {
+            let b = std.text.Builder.new()
+            b.push_str("invalid vocabulary entry at id ")
+            b.push_u64(id.to_u64())
+            fail tok_format(b.finish())
+        }
+        occupied[idx] = 1u8
+        tokens[idx] = tok
+    }
+    let specials = Vec.with_capacity<str>(parsed.added_tokens.len())
+    for at in move parsed.added_tokens {
+        let idx = at.id.to_u64()
+        if at.content.len() == 0u64 {
+            let b = std.text.Builder.new()
+            b.push_str("invalid added token at id ")
+            b.push_u64(at.id.to_u64())
+            fail tok_format(b.finish())
+        }
+        if occupied[idx] != 0u8 {
+            if tokens[idx] != at.content {
+                let b = std.text.Builder.new()
+                b.push_str("invalid added token at id ")
+                b.push_u64(at.id.to_u64())
+                fail tok_format(b.finish())
+            }
+        } else {
+            tokens[idx] = at.content.clone()
+            occupied[idx] = 1u8
+        }
+        specials.push(at.content)
+    }
+    let missing = false
+    for o in occupied {
+        if o == 0u8 {
+            missing = true
+            break
+        }
+    }
+    if missing {
+        fail tok_format("tokenizer.json vocabulary has a gap")
+    }
+    let pat = match parsed.pattern {
+        Option.Some(p) => p,
+        Option.None => "",
+    }
+    let pretok = pretok_of(pat)?
+    let tokenizer = build(move tokens, move parsed.merges, pretok, eos.clone(), Option.None, move specials)?
+    let bi = 0u64
+    while bi < 256u64 {
+        let id = tokenizer.byte_token[bi]
+        let token = tokenizer.vocab.tokens[id.to_u64()]
+        let ok = match parsed.model_vocab.get_cloned_str(token) {
+            Option.Some(v) => v == id,
+            Option.None => false,
+        }
+        if !ok {
+            let b = std.text.Builder.new()
+            b.push_str("byte token ")
+            b.push_str(token)
+            b.push_str(" missing from model.vocab")
+            fail tok_format(b.finish())
+        }
+        bi += 1u64
+    }
+    if parsed.ignore_merges {
+        let direct = Vec.filled<u8>(n, 0u8)
+        let vals = parsed.model_vocab.values_view()
+        for id in vals {
+            direct[id.to_u64()] = 1u8
+        }
+        tokenizer.direct_ids = direct
+    }
+    tokenizer
+}
+
+pub fn Tokenizer.from_tables(tokens: [str], merges: [str], pretok: PreTok, eos: Option<u32>) -> Tokenizer fails { TokError } {
+    let tv = Vec.with_capacity<str>(tokens.len())
+    for t in tokens {
+        tv.push(t.clone())
+    }
+    let mv = Vec.with_capacity<str>(merges.len())
+    for m in merges {
+        mv.push(m.clone())
+    }
+    build_tables_owned(move tv, move mv, pretok, eos)?
+}
+
+fn build_tables_owned(move tokens: Vec<str>, move merges: Vec<str>, pretok: PreTok, eos: Option<u32>) -> Tokenizer fails { TokError } {
+    let specials = Vec.new<str>()
+    for tok in tokens {
+        if std.text.starts_with(tok, "<|") && std.text.ends_with(tok, "|>") {
+            specials.push(tok.clone())
+        }
+    }
+    let rows = Vec.with_capacity<MergeRow>(merges.len())
+    for m in move merges {
+        rows.push(MergeRow.Joined { s: m })
+    }
+    build(move tokens, move rows, pretok, Option.None, eos, move specials)?
+}
+
+fn is_ascii_str(s: str) -> bool {
+    let i = 0u64
+    while i < s.len() {
+        if std.text.byte(s, i) >= 0x80u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn split_merge_joined(s: str) -> Option<(str, str)> {
+    if s.len() < 2u64 {
+        return Option.None
+    }
+    let at: Option<u64> = Option.None
+    let i = 1u64
+    while i < s.len() {
+        if std.text.byte(s, i) == 32u8 {
+            at = Option.Some(i)
+            break
+        }
+        i += 1u64
+    }
+    match at {
+        Option.Some(pos) => {
+            let a: str = s[0u64..pos].clone()
+            let b: str = s[pos + 1u64..s.len()].clone()
+            Option.Some((a, b))
+        },
+        Option.None => Option.None,
+    }
+}
+
+fn merge_err(prefix: str, rank: u64, suffix: str) -> TokError {
+    let b = std.text.Builder.new()
+    b.push_str(prefix)
+    b.push_u64(rank)
+    if suffix.len() != 0u64 {
+        b.push_str(" ")
+        b.push_str(suffix)
+    }
+    tok_format(b.finish())
+}
+
+fn build(
+    move tokens: Vec<str>,
+    move merges: Vec<MergeRow>,
+    pretok: PreTok,
+    move eos_str: Option<str>,
+    eos_id: Option<u32>,
+    move specials: Vec<str>,
+) -> Tokenizer fails { TokError } {
+    let ntok = tokens.len()
+    let vocab_tokens = Vec.with_capacity<str>(ntok)
+    let ids = Map.with_capacity<str, u32>(ntok)
+    let idx = 0u64
+    for tok in move tokens {
+        if idx > 4294967295u64 {
+            fail tok_err(TokErrorKind.Invalid, "vocabulary exceeds u32 ids")
+        }
+        let id = idx.to_u32()
+        ids.insert(tok.clone(), id)
+        vocab_tokens.push(tok)
+        idx += 1u64
+    }
+    let vocab = Vocab { tokens: vocab_tokens, ids: ids }
+
+    let byte_maps_pair = byte_maps()
+    let byte_to_char = byte_maps_pair.0
+    let char_to_byte = byte_maps_pair.1
+
+    let decoded = Vec.with_capacity<u8>(2097152u64)
+    let decoded_idx = Vec.with_capacity<u64>(vocab.tokens.len() + 1u64)
+    for tok in vocab.tokens {
+        decoded_idx.push(decoded.len())
+        if is_ascii_str(tok) {
+            decoded.push_str(tok)
+        } else {
+            let i = 0u64
+            let end = tok.len()
+            while char_at(tok, i, end) is .Some(cl) {
+                let cp = cl.0
+                if cp < 512u32 {
+                    let b = char_to_byte[cp.to_u64()]
+                    if b != 0xffffu16 {
+                        decoded.push(b.to_u8())
+                    }
+                }
+                i += cl.1
+            }
+        }
+    }
+    decoded_idx.push(decoded.len())
+
+    let byte_token: [u32; 256] = [0u32; 256]
+    let b = 0u64
+    while b < 256u64 {
+        let chr = std.text.from_scalar(byte_to_char[b])
+        match vocab.find(chr) {
+            Option.Some(id) => byte_token[b] = id,
+            Option.None => {
+                let bld = std.text.Builder.new()
+                bld.push_str("vocabulary is missing byte token for 0x")
+                bld.push_str(fmt_hex_byte(b.to_u8()))
+                fail tok_format(bld.finish())
+            },
+        }
+        b += 1u64
+    }
+
+    let nm = merges.len()
+    let cap = if nm < 262144u64 { 262144u64 } else { nm }
+    let merges_map = Map.with_capacity<u64, u64>(cap)
+    let rank = 0u64
+    for row in move merges {
+        let pair = match row {
+            MergeRow.Joined { s } => split_merge_joined(s),
+            MergeRow.Pair { a, b } => Option.Some((a, b)),
+        }
+        let (a, bb) = match pair {
+            Option.Some(p) => p,
+            Option.None => fail merge_err("malformed merge row", rank, ""),
+        }
+        let left = match vocab.find(a) {
+            Option.Some(id) => id,
+            Option.None => fail merge_err("merge row", rank, "has an unknown half"),
+        }
+        let right = match vocab.find(bb) {
+            Option.Some(id) => id,
+            Option.None => fail merge_err("merge row", rank, "has an unknown half"),
+        }
+        let merged_id = match vocab.find_concat(a, bb) {
+            Option.Some(id) => id,
+            Option.None => fail merge_err("merge row", rank, "result is not a token"),
+        }
+        let key = (left.to_u64() << 32u64) | right.to_u64()
+        let val = ((rank & 0xffff_ffffu64) << 32u64) | merged_id.to_u64()
+        let _ = merges_map.ensure(key, val)
+        rank += 1u64
+    }
+
+    let special_ids = Vec.new<u32>()
+    for s in specials {
+        match vocab.find(s) {
+            Option.Some(id) => special_ids.push(id),
+            Option.None => (),
+        }
+    }
+    let si = 1u64
+    while si < special_ids.len() {
+        let x = special_ids[si]
+        let xl = vocab.tokens[x.to_u64()].len()
+        let j = si
+        while j > 0u64 {
+            let prev = special_ids[j - 1u64]
+            let pl = vocab.tokens[prev.to_u64()].len()
+            if pl < xl {
+                special_ids[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        special_ids[j] = x
+        si += 1u64
+    }
+    let deduped = Vec.with_capacity<u32>(special_ids.len())
+    for id in special_ids {
+        let same = false
+        if deduped.len() > 0u64 {
+            if deduped[deduped.len() - 1u64] == id {
+                same = true
+            }
+        }
+        if !same {
+            deduped.push(id)
+        }
+    }
+    let special_first = Vec.with_capacity<Vec<u32>>(256u64)
+    let bucket_i = 0u64
+    while bucket_i < 256u64 {
+        special_first.push(Vec.new<u32>())
+        bucket_i += 1u64
+    }
+    for id in deduped {
+        let tok = vocab.tokens[id.to_u64()]
+        let fb = std.text.byte(tok, 0u64)
+        special_first[fb.to_u64()].push(id)
+    }
+
+    let eos: Option<u32> = match eos_id {
+        Option.Some(id) => Option.Some(id),
+        Option.None => match eos_str {
+            Option.Some(s) => vocab.find(s),
+            Option.None => Option.None,
+        },
+    }
+
+    Tokenizer {
+        vocab: vocab,
+        merges: merges_map,
+        byte_token: byte_token,
+        direct_ids: Vec.new<u8>(),
+        decoded_bytes: decoded,
+        decoded_idx: decoded_idx,
+        pretok: pretok,
+        specials: deduped,
+        special_first: special_first,
+        eos: eos,
+    }
+}
+
+enum GgufOutcome {
+    Ok { tokens: Vec<str>, merges: Vec<str>, eos: Option<u32> },
+    Err { err: TokError },
+}
+
+struct GgufRd {
+    pub b: [u8],
+    pub pos: u64,
+}
+
+fn GgufRd.take(mut r: GgufRd, n: u64) -> [u8] fails { TokError } {
+        if n > r.b.len() - r.pos {
+            fail tok_format("gguf: truncated")
+        }
+        let from = r.pos
+        r.pos += n
+        let out: [u8] = r.b[from..r.pos]
+        out
+    }
+
+fn GgufRd.u32v(mut r: GgufRd) -> u32 fails { TokError } {
+        if r.b.len() - r.pos < 4u64 {
+            fail tok_format("gguf: truncated")
+        }
+        let v = std.bytes.load_u32_le(r.b, r.pos)
+        r.pos += 4u64
+        v
+    }
+
+fn GgufRd.u64v(mut r: GgufRd) -> u64 fails { TokError } {
+        if r.b.len() - r.pos < 8u64 {
+            fail tok_format("gguf: truncated")
+        }
+        let v = std.bytes.load_u64_le(r.b, r.pos)
+        r.pos += 8u64
+        v
+    }
+
+fn GgufRd.strv(mut r: GgufRd) -> str fails { TokError } {
+    let n = GgufRd.u64v(mut r)?
+    let part = GgufRd.take(mut r, n)?
+    std.text.from_utf8_lossy(part)
+}
+
+fn skip_elem_array(mut r: GgufRd, elem: u32, count: u64) -> () fails { TokError } {
+    let sz: u64 = match elem {
+        0u32 | 1u32 | 7u32 => 1u64,
+        2u32 | 3u32 => 2u64,
+        4u32 | 5u32 | 6u32 => 4u64,
+        10u32 | 11u32 | 12u32 => 8u64,
+        _ => {
+            let bld = std.text.Builder.new()
+            bld.push_str("gguf: elem type ")
+            bld.push_u64(elem.to_u64())
+            fail tok_format(bld.finish())
+        },
+    }
+    let avail = r.b.len() - r.pos
+    if count > avail / sz {
+        fail tok_format("gguf: truncated")
+    }
+    r.pos += count * sz
+}
+
+fn parse_gguf_bytes(bytes: [u8], pretok: PreTok) -> GgufOutcome {
+    let outcome = try {
+        let r = GgufRd { b: bytes, pos: 0u64 }
+        let magic = GgufRd.take(mut r, 4u64)?
+        if magic[0] != 71u8 || magic[1] != 71u8 || magic[2] != 85u8 || magic[3] != 70u8 {
+            fail tok_format("gguf: bad magic")
+        }
+        let ver = GgufRd.u32v(mut r)?
+        if ver != 3u32 && ver != 2u32 {
+            let bld = std.text.Builder.new()
+            bld.push_str("gguf: version ")
+            bld.push_u64(ver.to_u64())
+            bld.push_str(" unsupported")
+            fail tok_format(bld.finish())
+        }
+        let _ntensors = GgufRd.u64v(mut r)?
+        let n_kv = GgufRd.u64v(mut r)?
+        let limit = if n_kv < 1048576u64 { n_kv } else { 1048576u64 }
+        let tokens_opt: Option<Vec<str>> = Option.None
+        let merges_opt: Option<Vec<str>> = Option.None
+        let eos_opt: Option<u32> = Option.None
+        let ki = 0u64
+        while ki < limit {
+            let key = GgufRd.strv(mut r)?
+            let ty = GgufRd.u32v(mut r)?
+            if ty == 9u32 {
+                let elem = GgufRd.u32v(mut r)?
+                let count = GgufRd.u64v(mut r)?
+                if elem == 8u32 {
+                    let want = key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges"
+                    if want {
+                        if count > (r.b.len() - r.pos) / 8u64 {
+                            fail tok_format("gguf: truncated")
+                        }
+                        let arr = Vec.with_capacity<str>(count)
+                        let j = 0u64
+                        while j < count {
+                            arr.push(GgufRd.strv(mut r)?)
+                            j += 1u64
+                        }
+                        if key == "tokenizer.ggml.tokens" {
+                            tokens_opt = Option.Some(arr)
+                        } else {
+                            merges_opt = Option.Some(arr)
+                        }
+                    } else {
+                        let j = 0u64
+                        while j < count {
+                            let n = GgufRd.u64v(mut r)?
+                            let _ = GgufRd.take(mut r, n)?
+                            j += 1u64
+                        }
+                    }
+                } else {
+                    skip_elem_array(mut r, elem, count)?
+                }
+            } else if ty == 0u32 || ty == 4u32 || ty == 5u32 {
+                let val = GgufRd.u32v(mut r)?
+                if key == "tokenizer.ggml.eos_token_id" {
+                    eos_opt = Option.Some(val)
+                }
+            } else if ty == 6u32 {
+                let _ = GgufRd.u32v(mut r)?
+            } else if ty == 7u32 {
+                let _ = GgufRd.take(mut r, 1u64)?
+            } else if ty == 8u32 {
+                let _ = GgufRd.strv(mut r)?
+            } else if ty == 10u32 || ty == 11u32 {
+                let val = GgufRd.u64v(mut r)?
+                if key == "tokenizer.ggml.eos_token_id" {
+                    if val <= 4294967295u64 {
+                        eos_opt = Option.Some(val.to_u32())
+                    }
+                }
+            } else {
+                let bld = std.text.Builder.new()
+                bld.push_str("gguf: kv type ")
+                bld.push_u64(ty.to_u64())
+                fail tok_format(bld.finish())
+            }
+            ki += 1u64
+        }
+        let tokens = match tokens_opt {
+            Option.Some(t) => t,
+            Option.None => fail tok_format("gguf: no tokenizer.ggml.tokens"),
+        }
+        let merges = match merges_opt {
+            Option.Some(m) => m,
+            Option.None => fail tok_format("gguf: no tokenizer.ggml.merges"),
+        }
+        GgufOutcome.Ok { tokens: tokens, merges: merges, eos: eos_opt }
+    } catch {
+        TokError { kind, detail } => GgufOutcome.Err {
+            err: TokError { kind: kind, detail: detail },
+        },
+    }
+    outcome
+}
+
+fn close_map_quiet(move m: std.ReadMap) {
+    let _ = try { m.close()? } catch { std.os.Errno { .. } => () }
+}
+
+/// Load an Inkling tokenizer from the sidecar GGUF's `tokenizer.ggml.*` metadata.
+pub fn Tokenizer.from_gguf(path: str, pretok: PreTok) -> Tokenizer needs { std.sys.Fs } fails { TokError } {
+    let osp = std.path.OsPath.from_str(path)
+    let map_opt = try {
+        Option.Some(std.sys.Fs.mmap_ro_os(osp)?)
+    } catch {
+        std.sys.IoError { .. } => fail tok_err(TokErrorKind.Io, "cannot mmap tokenizer gguf"),
+    }
+    let map = match map_opt {
+        Option.Some(m) => m,
+        Option.None => fail tok_err(TokErrorKind.Io, "cannot mmap tokenizer gguf"),
+    }
+    let outcome = parse_gguf_bytes(map.view_of(), pretok)
+    close_map_quiet(move map)
+    match outcome {
+        GgufOutcome.Ok { tokens, merges, eos } => {
+            build_tables_owned(move tokens, move merges, pretok, eos)?
+        },
+        GgufOutcome.Err { err } => fail err,
+    }
+}

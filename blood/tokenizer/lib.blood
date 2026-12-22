@@ -1,0 +1,132 @@
+namespace tokenizer
+
+@derive(Copy, Eq)
+pub enum TokErrorKind {
+    Io,
+    Format,
+    Invalid,
+    Unsupported,
+}
+
+pub struct TokError {
+    pub kind: TokErrorKind,
+    pub detail: str,
+}
+
+pub fn tok_err(kind: TokErrorKind, detail: str) -> TokError {
+    TokError { kind: kind, detail: detail.clone() }
+}
+
+pub fn tok_format(detail: str) -> TokError {
+    TokError { kind: TokErrorKind.Format, detail: detail.clone() }
+}
+
+pub fn fmt_u64(x: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_u64(x)
+    b.finish()
+}
+
+pub fn fmt_u32(x: u32) -> str {
+    fmt_u64(x.to_u64())
+}
+
+pub fn fmt_hex_byte(b: u8) -> str {
+    let hi = (b >> 4u8) & 0x0fu8
+    let lo = b & 0x0fu8
+    let digits = "0123456789abcdef"
+    let s = ""
+    std.text.push_byte(mut s, std.text.byte(digits, hi.to_u64()))
+    std.text.push_byte(mut s, std.text.byte(digits, lo.to_u64()))
+    s
+}
+
+struct Vocab {
+    pub tokens: Vec<str>,
+    pub ids: Map<str, u32>,
+}
+
+fn Vocab.find(v: Vocab, s: str) -> Option<u32> {
+    v.ids.get_cloned_str(s)
+}
+
+fn Vocab.find_concat(v: Vocab, a: str, b: str) -> Option<u32> {
+    let joined = std.text.concat(a, b)
+    v.find(joined)
+}
+
+enum MergeRow {
+    Joined { s: str },
+    Pair { a: str, b: str },
+}
+
+/// The byte-level BPE tokenizer for one model family.
+pub struct Tokenizer {
+    pub vocab: Vocab,
+    /// \u0060(left << 32 | right) -> (rank << 32 | merged)\u0060 per adjacent pair.
+    pub merges: Map<u64, u64>,
+    pub byte_token: [u32; 256],
+    pub direct_ids: Vec<u8>,
+    /// Flat decoded bytes per token (\u0060decoded_idx[id] .. [id+1]\u0060).
+    pub decoded_bytes: Vec<u8>,
+    /// Offset table into \u0060decoded_bytes\u0060, \u0060n_tokens + 1\u0060 entries.
+    pub decoded_idx: Vec<u64>,
+    pub pretok: PreTok,
+    /// Special tokens, longest first.
+    pub specials: Vec<u32>,
+    /// First byte -> indices into \u0060specials\u0060 that start with it.
+    pub special_first: Vec<Vec<u32>>,
+    pub eos: Option<u32>,
+}
+
+pub fn control_mask(ids: [u32], limit: u64) -> Vec<u32> {
+    let words = limit / 32u64 + if limit % 32u64 != 0u64 { 1u64 } else { 0u64 }
+    let bits = Vec.with_capacity<u32>(words)
+    let i = 0u64
+    while i < words {
+        bits.push(0u32)
+        i += 1u64
+    }
+    for id in ids {
+        let id64 = id.to_u64()
+        if id64 < limit {
+            let word = id64 / 32u64
+            let bit = (id64 % 32u64).to_u32()
+            bits[word] = bits[word] | (1u32 << bit)
+        }
+    }
+    bits
+}
+
+pub fn Tokenizer.control_token_mask(t: Tokenizer, limit: u64) -> Vec<u32> {
+    let ids = Vec.with_capacity<u32>(t.specials.len() + 1u64)
+    for id in t.specials {
+        ids.push(id)
+    }
+    match t.eos {
+        Option.Some(id) => ids.push(id),
+        Option.None => (),
+    }
+    control_mask(ids.view_of(), limit)
+}
+
+pub fn Tokenizer.vocab_size(t: Tokenizer) -> u64 {
+    t.vocab.tokens.len()
+}
+
+pub fn Tokenizer.eos_id(t: Tokenizer) -> Option<u32> {
+    t.eos
+}
+
+pub fn Tokenizer.token_str(t: Tokenizer, id: u32) -> Option<str> {
+    let i = id.to_u64()
+    if i < t.vocab.tokens.len() {
+        Option.Some(t.vocab.tokens[i].clone())
+    } else {
+        Option.None
+    }
+}
+
+pub fn Tokenizer.token_id(t: Tokenizer, token: str) -> Option<u32> {
+    t.vocab.find(token)
+}

@@ -1,0 +1,971 @@
+namespace tokenizer
+
+const TOOL_OPEN_TAG: str = "<tool_call>"
+const TOOL_CLOSE_TAG: str = "</tool_call>"
+const PARAMETER_OPEN: str = "<parameter="
+const PARAMETER_CLOSE: str = "\n</parameter>"
+const END_OF_TEXT_TAG: str = "<|endoftext|>"
+
+@derive(Copy, Eq)
+pub enum StreamChannel {
+    Header,
+    Reasoning,
+    Content,
+    ToolJson,
+}
+
+@derive(Copy, Eq)
+pub enum InklingControl {
+    MessageModel,
+    MessageSystem,
+    MessageUser,
+    MessageTool,
+    ContentThinking,
+    ContentText,
+    ContentXml,
+    ContentInvokeToolJson,
+    EndMessage,
+    ContentModelEndSampling,
+    EndOfText,
+}
+
+@derive(Copy, Eq)
+pub enum QwenControl {
+    ThinkOpen,
+    ThinkClose,
+    ToolOpen,
+    ToolClose,
+}
+
+pub enum ToolProgress {
+    Begin { name: str },
+    Arguments { text: str },
+    Abort { closing: str },
+}
+
+pub enum StreamEvent {
+    Text { channel: StreamChannel, text: str },
+    ToolCall { call: ToolCall },
+    ToolProgress { progress: ToolProgress },
+    Done,
+}
+
+const INKLING_MARKERS: [str; 11] = [
+    "<|content_model_end_sampling|>",
+    "<|content_invoke_tool_json|>",
+    "<|message_system|>",
+    "<|message_model|>",
+    "<|message_user|>",
+    "<|message_tool|>",
+    "<|content_thinking|>",
+    "<|content_text|>",
+    "<|content_xml|>",
+    "<|end_message|>",
+    "<|endoftext|>",
+]
+
+const QWEN_ALL_MARKERS: [str; 4] = [
+    TOOL_OPEN_TAG,
+    TOOL_CLOSE_TAG,
+    THINK_OPEN,
+    THINK_CLOSE,
+]
+
+const QWEN_REASONING_MARKERS: [str; 1] = [THINK_CLOSE]
+const QWEN_TOOL_MARKERS: [str; 1] = [TOOL_CLOSE_TAG]
+const CLOSE_MARKERS: [str; 2] = ["\r\n</parameter>", PARAMETER_CLOSE]
+
+fn first_marker(buf: str, markers: [str]) -> Option<(u64, str)> {
+    let best_pos = 0u64
+    let best_marker = ""
+    let found = false
+    let i = 0u64
+    while i < markers.len() {
+        let m = markers[i]
+        if m.len() > 0u64 {
+            match std.text.find_sub_in(buf, 0u64, buf.len(), m) {
+                Option.Some(pos) => {
+                    if !found || pos < best_pos {
+                        found = true
+                        best_pos = pos
+                        best_marker = m.clone()
+                    }
+                },
+                Option.None => (),
+            }
+        }
+        i += 1u64
+    }
+    if found {
+        Option.Some((best_pos, best_marker.clone()))
+    } else {
+        Option.None
+    }
+}
+
+fn partial_marker_len(buf: str, markers: [str]) -> u64 {
+    let keep = 0u64
+    let i = 0u64
+    while i < markers.len() {
+        let m = markers[i]
+        if m.len() > 1u64 {
+            let max = if m.len() - 1u64 < buf.len() { m.len() - 1u64 } else { buf.len() }
+            let n = 1u64
+            while n <= max {
+                if std.text.ends_with(buf, m[0u64..n]) {
+                    if n > keep {
+                        keep = n
+                    }
+                }
+                n += 1u64
+            }
+        }
+        i += 1u64
+    }
+    keep
+}
+
+fn control_for_marker(marker: str) -> Option<InklingControl> {
+    if marker == MSG_MODEL {
+        Option.Some(InklingControl.MessageModel)
+    } else if marker == MSG_SYSTEM {
+        Option.Some(InklingControl.MessageSystem)
+    } else if marker == MSG_USER {
+        Option.Some(InklingControl.MessageUser)
+    } else if marker == MSG_TOOL {
+        Option.Some(InklingControl.MessageTool)
+    } else if marker == CONTENT_THINKING {
+        Option.Some(InklingControl.ContentThinking)
+    } else if marker == CONTENT_TEXT {
+        Option.Some(InklingControl.ContentText)
+    } else if marker == CONTENT_XML {
+        Option.Some(InklingControl.ContentXml)
+    } else if marker == CONTENT_TOOL_JSON {
+        Option.Some(InklingControl.ContentInvokeToolJson)
+    } else if marker == END_MESSAGE {
+        Option.Some(InklingControl.EndMessage)
+    } else if marker == MODEL_END_SAMPLING {
+        Option.Some(InklingControl.ContentModelEndSampling)
+    } else if marker == END_OF_TEXT_TAG {
+        Option.Some(InklingControl.EndOfText)
+    } else {
+        Option.None
+    }
+}
+
+fn parse_inkling_tool_call(header: str, payload: str) -> Option<ToolCall> {
+    if header.len() == 0u64 {
+        return Option.None
+    }
+    match parse_json_outcome(payload) {
+        JsonParseOutcome.Ok { value } => match value {
+            JsonVal.Obj { entries } => {
+                let name_opt: Option<str> = Option.None
+                let args_opt: Option<JsonVal> = Option.None
+                let ok_shape = true
+                let i = 0u64
+                while i < entries.len() {
+                    let key = entries[i].0
+                    if key == "name" {
+                        match entries[i].1.clone() {
+                            JsonVal.Str { value: s } => name_opt = Option.Some(s),
+                            _ => ok_shape = false,
+                        }
+                    } else if key == "args" {
+                        match entries[i].1.clone() {
+                            JsonVal.Obj { .. } => args_opt = Option.Some(entries[i].1.clone()),
+                            _ => ok_shape = false,
+                        }
+                    }
+                    i += 1u64
+                }
+                if !ok_shape {
+                    return Option.None
+                }
+                match name_opt {
+                    Option.Some(name) => {
+                        if name != header {
+                            return Option.None
+                        }
+                        match args_opt {
+                            Option.Some(args) => {
+                                let b = std.text.Builder.new()
+                                push_json_sorted(mut b, args, false)
+                                Option.Some(ToolCall {
+                                    id: "".clone(),
+                                    name: name.clone(),
+                                    arguments: b.finish(),
+                                })
+                            },
+                            Option.None => Option.None,
+                        }
+                    },
+                    Option.None => Option.None,
+                }
+            },
+            _ => Option.None,
+        },
+        JsonParseOutcome.Err { .. } => Option.None,
+    }
+}
+
+pub struct InklingTextParser {
+    pub buf: str,
+    pub channel: StreamChannel,
+    pub header: str,
+    pub payload: str,
+    header_is_model: bool,
+    done: bool,
+}
+
+pub fn InklingTextParser.new() -> InklingTextParser {
+    InklingTextParser {
+        buf: "".clone(),
+        channel: StreamChannel.Content,
+        header: "".clone(),
+        payload: "".clone(),
+        header_is_model: false,
+        done: false,
+    }
+}
+
+fn InklingTextParser.clear_block(mut p: InklingTextParser) -> () {
+    p.header = "".clone()
+    p.payload = "".clone()
+    p.header_is_model = false
+}
+
+fn InklingTextParser.preserved_header(p: InklingTextParser) -> Option<str> {
+    if p.header.len() == 0u64 {
+        return Option.None
+    }
+    if p.header_is_model {
+        Option.Some(std.text.concat(MSG_MODEL, p.header))
+    } else {
+        Option.Some(p.header.clone())
+    }
+}
+
+fn InklingTextParser.preserved_tool(p: InklingTextParser) -> Option<str> {
+    if p.header.len() == 0u64 && p.payload.len() == 0u64 {
+        return Option.None
+    }
+    let b = std.text.Builder.new()
+    if p.header_is_model {
+        b.push_str(MSG_MODEL)
+    }
+    b.push_str(p.header)
+    b.push_str(CONTENT_TOOL_JSON)
+    b.push_str(p.payload)
+    Option.Some(b.finish())
+}
+
+pub fn InklingTextParser.push_data(mut p: InklingTextParser, text: str) -> Vec<StreamEvent> {
+    let events = Vec.new<StreamEvent>()
+    if text.len() == 0u64 || p.done {
+        return events
+    }
+    match p.channel {
+        StreamChannel.Header => {
+            p.header = std.text.concat(p.header, text)
+            events.push(StreamEvent.Text { channel: StreamChannel.Header, text: text.clone() })
+        },
+        StreamChannel.ToolJson => {
+            p.payload = std.text.concat(p.payload, text)
+        },
+        other => events.push(StreamEvent.Text { channel: other, text: text.clone() }),
+    }
+    events
+}
+
+fn flush_open_tool(mut p: InklingTextParser, mut events: Vec<StreamEvent>) -> () {
+    if p.channel != StreamChannel.ToolJson {
+        return
+    }
+    match p.preserved_tool() {
+        Option.Some(blob) => events.push(StreamEvent.Text { channel: StreamChannel.Content, text: blob }),
+        Option.None => (),
+    }
+    p.clear_block()
+    p.channel = StreamChannel.Content
+}
+
+fn flush_orphan_header(mut p: InklingTextParser, mut events: Vec<StreamEvent>) -> () {
+    if p.channel != StreamChannel.Header {
+        return
+    }
+    match p.preserved_header() {
+        Option.Some(blob) => events.push(StreamEvent.Text { channel: StreamChannel.Content, text: blob }),
+        Option.None => (),
+    }
+    p.clear_block()
+}
+
+pub fn InklingTextParser.push_control(mut p: InklingTextParser, control: InklingControl) -> Vec<StreamEvent> {
+    let events = Vec.new<StreamEvent>()
+    if p.done {
+        return events
+    }
+    if control == InklingControl.MessageModel {
+        flush_open_tool(mut p, mut events)
+        flush_orphan_header(mut p, mut events)
+        p.channel = StreamChannel.Header
+        p.header = "".clone()
+        p.payload = "".clone()
+        p.header_is_model = true
+    } else if control == InklingControl.MessageSystem || control == InklingControl.MessageUser || control == InklingControl.MessageTool {
+        flush_open_tool(mut p, mut events)
+        flush_orphan_header(mut p, mut events)
+        p.channel = StreamChannel.Header
+        p.header = "".clone()
+        p.payload = "".clone()
+        p.header_is_model = false
+    } else if control == InklingControl.ContentThinking {
+        flush_open_tool(mut p, mut events)
+        p.clear_block()
+        p.channel = StreamChannel.Reasoning
+    } else if control == InklingControl.ContentText || control == InklingControl.ContentXml {
+        flush_open_tool(mut p, mut events)
+        p.clear_block()
+        p.channel = StreamChannel.Content
+    } else if control == InklingControl.ContentInvokeToolJson {
+        flush_open_tool(mut p, mut events)
+        p.payload = "".clone()
+        p.channel = StreamChannel.ToolJson
+    } else if control == InklingControl.EndMessage {
+        if p.channel == StreamChannel.ToolJson {
+            let call_opt: Option<ToolCall> = if p.header_is_model {
+                parse_inkling_tool_call(p.header, p.payload)
+            } else {
+                Option.None
+            }
+            match call_opt {
+                Option.Some(call) => events.push(StreamEvent.ToolCall { call: call }),
+                Option.None => {
+                    match p.preserved_tool() {
+                        Option.Some(blob) => {
+                            events.push(StreamEvent.Text {
+                                channel: StreamChannel.Content,
+                                text: std.text.concat(blob, END_MESSAGE),
+                            })
+                        },
+                        Option.None => (),
+                    }
+                },
+            }
+        } else if p.channel == StreamChannel.Header {
+            match p.preserved_header() {
+                Option.Some(blob) => events.push(StreamEvent.Text { channel: StreamChannel.Content, text: blob }),
+                Option.None => (),
+            }
+        }
+        p.clear_block()
+        p.channel = StreamChannel.Content
+    } else if control == InklingControl.ContentModelEndSampling || control == InklingControl.EndOfText {
+        flush_open_tool(mut p, mut events)
+        flush_orphan_header(mut p, mut events)
+        p.clear_block()
+        p.channel = StreamChannel.Content
+        p.done = true
+        events.push(StreamEvent.Done)
+    }
+    events
+}
+
+pub fn InklingTextParser.feed(mut p: InklingTextParser, text: str) -> Vec<StreamEvent> {
+    let events = Vec.new<StreamEvent>()
+    if p.done {
+        return events
+    }
+    p.buf = std.text.concat(p.buf, text)
+    loop {
+        if p.done {
+            p.buf = "".clone()
+            return events
+        }
+        let found = first_marker(p.buf, INKLING_MARKERS)
+        match found {
+            Option.None => {
+                let keep = partial_marker_len(p.buf, INKLING_MARKERS)
+                let take = p.buf.len() - keep
+                if take > 0u64 {
+                    let chunk = p.buf[0u64..take].clone()
+                    p.buf = p.buf[take..p.buf.len()].clone()
+                    let got = p.push_data(chunk)
+                    for ev in got {
+                        events.push(ev.clone())
+                    }
+                }
+                return events
+            },
+            Option.Some(pair) => {
+                let pos = pair.0
+                let marker = pair.1
+                if pos > 0u64 {
+                    let chunk = p.buf[0u64..pos].clone()
+                    p.buf = p.buf[pos..p.buf.len()].clone()
+                    let got = p.push_data(chunk)
+                    for ev in got {
+                        events.push(ev.clone())
+                    }
+                }
+                let mlen = marker.len()
+                p.buf = p.buf[mlen..p.buf.len()].clone()
+                match control_for_marker(marker) {
+                    Option.Some(control) => {
+                        let got = p.push_control(control)
+                        for ev in got {
+                            events.push(ev.clone())
+                        }
+                    },
+                    Option.None => {
+                        let got = p.push_data(marker)
+                        for ev in got {
+                            events.push(ev.clone())
+                        }
+                    },
+                }
+            },
+        }
+    }
+    events
+}
+
+pub fn InklingTextParser.finish(mut p: InklingTextParser) -> Vec<StreamEvent> {
+    let events = Vec.new<StreamEvent>()
+    if !p.done {
+        let rest = p.buf.clone()
+        p.buf = "".clone()
+        if rest.len() > 0u64 {
+            let got = p.push_data(rest)
+            for ev in got {
+                events.push(ev.clone())
+            }
+        }
+        if p.channel == StreamChannel.ToolJson {
+            match p.preserved_tool() {
+                Option.Some(blob) => events.push(StreamEvent.Text { channel: StreamChannel.Content, text: blob }),
+                Option.None => (),
+            }
+        } else if p.channel == StreamChannel.Header {
+            match p.preserved_header() {
+                Option.Some(blob) => events.push(StreamEvent.Text { channel: StreamChannel.Content, text: blob }),
+                Option.None => (),
+            }
+        }
+        p.clear_block()
+        p.done = true
+    }
+    events.push(StreamEvent.Done)
+    events
+}
+
+fn qwen_control_marker(control: QwenControl) -> str {
+    match control {
+        QwenControl.ThinkOpen => THINK_OPEN,
+        QwenControl.ThinkClose => THINK_CLOSE,
+        QwenControl.ToolOpen => TOOL_OPEN_TAG,
+        QwenControl.ToolClose => TOOL_CLOSE_TAG,
+    }
+}
+
+fn split_line_after_gt(text: str) -> Option<(str, str)> {
+    let offset = 0u64
+    loop {
+        let rel_opt = std.text.find_sub_in(text, offset, text.len(), ">")
+        match rel_opt {
+            Option.None => return Option.None,
+            Option.Some(rel) => {
+                let gt = rel
+                let after = gt + 1u64
+                let tail = text[after..text.len()]
+                if std.text.starts_with(tail, "\r\n") {
+                    return Option.Some((text[0u64..gt].clone(), text[after + 2u64..text.len()].clone()))
+                }
+                if std.text.starts_with(tail, "\n") {
+                    return Option.Some((text[0u64..gt].clone(), text[after + 1u64..text.len()].clone()))
+                }
+                offset = gt + 1u64
+            },
+        }
+    }
+    Option.None
+}
+
+fn function_header(raw: str) -> Option<(str, str)> {
+    let rest = if std.text.starts_with(raw, "\r\n") {
+        raw[2u64..raw.len()]
+    } else if std.text.starts_with(raw, "\n") {
+        raw[1u64..raw.len()]
+    } else {
+        return Option.None
+    }
+    if !std.text.starts_with(rest, "<function=") {
+        return Option.None
+    }
+    let after_fn = rest[10u64..rest.len()]
+    match split_line_after_gt(after_fn) {
+        Option.None => Option.None,
+        Option.Some(pair) => {
+            let name = pair.0
+            let after_header = pair.1
+            if name.len() == 0u64 || std.text.contains(name, "\n") || std.text.contains(name, "\r") || std.text.contains(name, ">") {
+                return Option.None
+            }
+            Option.Some((name, after_header))
+        },
+    }
+}
+
+fn find_parameter_start(body: str, from: u64) -> Option<u64> {
+    let search = from
+    loop {
+        match std.text.find_sub_in(body, search, body.len(), PARAMETER_OPEN) {
+            Option.None => return Option.None,
+            Option.Some(pos) => {
+                if pos == 0u64 || std.text.byte(body, pos - 1u64) == '\n' {
+                    return Option.Some(pos)
+                }
+                search = pos + 1u64
+            },
+        }
+    }
+    Option.None
+}
+
+fn find_parameter_value(body: str, value_start: u64) -> Option<(str, u64)> {
+    match std.text.find_sub_in(body, value_start, body.len(), PARAMETER_CLOSE) {
+        Option.None => Option.None,
+        Option.Some(rel) => {
+            let newline = rel
+            let end = if newline > value_start && std.text.byte(body, newline - 1u64) == '\r' {
+                newline - 1u64
+            } else {
+                newline
+            }
+            let after = newline + PARAMETER_CLOSE.len()
+            Option.Some((body[value_start..end].clone(), after))
+        },
+    }
+}
+
+fn parse_qwen_parameters(body: str) -> Option<Vec<(str, JsonVal)>> {
+    let args = Vec.new<(str, JsonVal)>()
+    let search = 0u64
+    loop {
+        match find_parameter_start(body, search) {
+            Option.None => return Option.Some(args),
+            Option.Some(start) => {
+                let key_start = start + PARAMETER_OPEN.len()
+                let header = match split_line_after_gt(body[key_start..body.len()]) {
+                    Option.Some(pair) => pair,
+                    Option.None => return Option.None,
+                }
+                let key = header.0
+                let value_start = body.len() - header.1.len()
+                let vp = match find_parameter_value(body, value_start) {
+                    Option.Some(p) => p,
+                    Option.None => return Option.None,
+                }
+                let value = vp.0
+                let after_close = vp.1
+                let parsed = match parse_json_outcome(value) {
+                    JsonParseOutcome.Ok { value: pv } => pv,
+                    JsonParseOutcome.Err { .. } => JsonVal.Str { value: value.clone() },
+                }
+                let replaced = false
+                let k = 0u64
+                while k < args.len() {
+                    if args[k].0 == key {
+                        args[k] = (key.clone(), parsed.clone())
+                        replaced = true
+                    }
+                    k += 1u64
+                }
+                if !replaced {
+                    args.push((key.clone(), parsed))
+                }
+                search = after_close
+            },
+        }
+    }
+    Option.Some(args)
+}
+
+fn strip_suffix_owned(text: str, suffix: str) -> Option<str> {
+    if !std.text.ends_with(text, suffix) {
+        return Option.None
+    }
+    Option.Some(text[0u64..text.len() - suffix.len()].clone())
+}
+
+fn parse_qwen_tool_call(raw: str) -> Option<ToolCall> {
+    let header = match function_header(raw) {
+        Option.Some(h) => h,
+        Option.None => return Option.None,
+    }
+    let name = header.0
+    let after_header = header.1
+    let body_opt = if std.text.ends_with(after_header, "</function>\r\n") {
+        strip_suffix_owned(after_header, "</function>\r\n")
+    } else {
+        strip_suffix_owned(after_header, "</function>\n")
+    }
+    let body = match body_opt {
+        Option.Some(b) => b,
+        Option.None => return Option.None,
+    }
+    let args = match parse_qwen_parameters(body) {
+        Option.Some(a) => a,
+        Option.None => return Option.None,
+    }
+    let b = std.text.Builder.new()
+    let obj = JsonVal.Obj { entries: args }
+    push_json_sorted(mut b, obj, false)
+    Option.Some(ToolCall {
+        id: "".clone(),
+        name: name.clone(),
+        arguments: b.finish(),
+    })
+}
+
+@derive(Copy, Eq)
+enum QwenPhase {
+    Start,
+    Reasoning,
+    Content,
+    Tool,
+}
+
+@derive(Copy, Eq)
+enum ToolPhase {
+    Function,
+    Seek,
+    Key,
+    Value,
+}
+
+pub struct QwenToolStream {
+    phase: ToolPhase,
+    cursor: u64,
+    arg_key: str,
+    arg_start: u64,
+    separator: str,
+}
+
+pub fn QwenToolStream.new() -> QwenToolStream {
+    QwenToolStream {
+        phase: ToolPhase.Function,
+        cursor: 0u64,
+        arg_key: "".clone(),
+        arg_start: 0u64,
+        separator: "".clone(),
+    }
+}
+
+fn QwenToolStream.seek_parameter(mut p: QwenToolStream, raw: str) -> bool {
+    let tail = raw[p.cursor..raw.len()]
+    if p.cursor > 0u64 && std.text.byte(raw, p.cursor - 1u64) == '\n' {
+        if std.text.starts_with(tail, PARAMETER_OPEN) {
+            p.phase = ToolPhase.Key
+            p.cursor += PARAMETER_OPEN.len()
+            return true
+        }
+        if std.text.starts_with(PARAMETER_OPEN, tail) {
+            return false
+        }
+    }
+    loop {
+        match std.text.find_sub_in(raw, p.cursor, raw.len(), "\n") {
+            Option.None => {
+                p.cursor = raw.len()
+                return false
+            },
+            Option.Some(nl) => {
+                p.cursor = nl + 1u64
+                let t = raw[p.cursor..raw.len()]
+                if std.text.starts_with(t, PARAMETER_OPEN) {
+                    p.phase = ToolPhase.Key
+                    p.cursor += PARAMETER_OPEN.len()
+                    return true
+                }
+                if std.text.starts_with(PARAMETER_OPEN, t) {
+                    return false
+                }
+            },
+        }
+    }
+    false
+}
+
+pub fn QwenToolStream.advance(mut p: QwenToolStream, raw: str, mut events: Vec<StreamEvent>) -> () {
+    let delta = std.text.Builder.new()
+    let has_delta = false
+    loop {
+        if p.phase == ToolPhase.Function {
+            match function_header(raw) {
+                Option.None => break,
+                Option.Some(h) => {
+                    let name = h.0
+                    let body = h.1
+                    events.push(StreamEvent.ToolProgress { progress: ToolProgress.Begin { name: name } })
+                    delta.push_str("{")
+                    has_delta = true
+                    p.cursor = raw.len() - body.len()
+                    p.phase = ToolPhase.Seek
+                },
+            }
+        } else if p.phase == ToolPhase.Seek {
+            if !p.seek_parameter(raw) {
+                break
+            }
+        } else if p.phase == ToolPhase.Key {
+            let tail = raw[p.cursor..raw.len()]
+            match split_line_after_gt(tail) {
+                Option.None => break,
+                Option.Some(pair) => {
+                    p.arg_key = pair.0
+                    let body_tail = pair.1
+                    p.cursor = raw.len() - body_tail.len()
+                    p.arg_start = p.cursor
+                    p.phase = ToolPhase.Value
+                },
+            }
+        } else {
+            let tail = raw[p.cursor..raw.len()]
+            match first_marker(tail, CLOSE_MARKERS) {
+                Option.None => break,
+                Option.Some(mp) => {
+                    let end = p.cursor + mp.0
+                    let marker = mp.1
+                    let value = raw[p.arg_start..end].clone()
+                    let parsed = match parse_json_outcome(value) {
+                        JsonParseOutcome.Ok { value: pv } => pv,
+                        JsonParseOutcome.Err { .. } => JsonVal.Str { value: value.clone() },
+                    }
+                    let old_sep = p.separator.clone()
+                    p.separator = ",".clone()
+                    delta.push_str(old_sep)
+                    push_json_string(mut delta, p.arg_key)
+                    delta.push_str(":")
+                    push_json_sorted(mut delta, parsed, false)
+                    has_delta = true
+                    p.cursor = end + marker.len()
+                    p.phase = ToolPhase.Seek
+                },
+            }
+        }
+    }
+    if has_delta {
+        events.push(StreamEvent.ToolProgress { progress: ToolProgress.Arguments { text: delta.finish() } })
+    }
+}
+
+pub fn QwenToolStream.is_active(p: QwenToolStream) -> bool {
+    p.phase != ToolPhase.Function
+}
+
+pub fn QwenToolStream.abort(p: QwenToolStream, mut events: Vec<StreamEvent>) -> () {
+    if p.phase != ToolPhase.Function {
+        events.push(StreamEvent.ToolProgress { progress: ToolProgress.Abort { closing: "}".clone() } })
+    }
+}
+
+pub struct QwenStreamParser {
+    pub buf: str,
+    pub channel: StreamChannel,
+    pub tool: str,
+    phase: QwenPhase,
+    tool_invalid: bool,
+    tool_stream: QwenToolStream,
+}
+
+pub fn QwenStreamParser.new() -> QwenStreamParser {
+    QwenStreamParser {
+        buf: "".clone(),
+        channel: StreamChannel.Content,
+        tool: "".clone(),
+        phase: QwenPhase.Start,
+        tool_invalid: false,
+        tool_stream: QwenToolStream.new(),
+    }
+}
+
+fn QwenStreamParser.set_phase(mut p: QwenStreamParser, phase: QwenPhase) -> () {
+    p.phase = phase
+    match phase {
+        QwenPhase.Start => p.channel = StreamChannel.Content,
+        QwenPhase.Content => p.channel = StreamChannel.Content,
+        QwenPhase.Reasoning => p.channel = StreamChannel.Reasoning,
+        QwenPhase.Tool => p.channel = StreamChannel.ToolJson,
+    }
+}
+
+pub fn QwenStreamParser.with_reasoning(reasoning: bool) -> QwenStreamParser {
+    let p = QwenStreamParser.new()
+    if reasoning {
+        p.set_phase(QwenPhase.Reasoning)
+    } else {
+        p.set_phase(QwenPhase.Content)
+    }
+    p
+}
+
+fn qwen_active_markers(phase: QwenPhase) -> [str; 4] {
+    if phase == QwenPhase.Reasoning {
+        [THINK_CLOSE, "", "", ""]
+    } else if phase == QwenPhase.Tool {
+        [TOOL_CLOSE_TAG, "", "", ""]
+    } else {
+        QWEN_ALL_MARKERS
+    }
+}
+
+fn QwenStreamParser.data_into(mut p: QwenStreamParser, text: str, mut events: Vec<StreamEvent>) -> () {
+    if text.len() == 0u64 {
+        return
+    }
+    if p.phase == QwenPhase.Tool {
+        p.tool = std.text.concat(p.tool, text)
+        if !p.tool_invalid {
+            let raw = p.tool.clone()
+            p.tool_stream.advance(raw, mut events)
+        }
+    } else if p.phase == QwenPhase.Reasoning {
+        events.push(StreamEvent.Text { channel: StreamChannel.Reasoning, text: text.clone() })
+    } else if p.phase == QwenPhase.Content {
+        events.push(StreamEvent.Text { channel: StreamChannel.Content, text: text.clone() })
+    } else {
+        p.set_phase(QwenPhase.Content)
+        events.push(StreamEvent.Text { channel: StreamChannel.Content, text: text.clone() })
+    }
+}
+
+fn QwenStreamParser.control_into(mut p: QwenStreamParser, control: QwenControl, mut events: Vec<StreamEvent>) -> () {
+    let phase = p.phase
+    if phase == QwenPhase.Tool && control == QwenControl.ToolClose {
+        let raw = p.tool.clone()
+        p.tool = "".clone()
+        let invalid = p.tool_invalid
+        p.tool_invalid = false
+        let old_active = p.tool_stream.is_active()
+        p.tool_stream = QwenToolStream.new()
+        p.set_phase(QwenPhase.Content)
+        if !invalid {
+            match parse_qwen_tool_call(raw) {
+                Option.Some(call) => {
+                    events.push(StreamEvent.ToolCall { call: call })
+                    return
+                },
+                Option.None => (),
+            }
+        }
+        let vis = std.text.Builder.new()
+        vis.push_str(TOOL_OPEN_TAG)
+        vis.push_str(raw)
+        vis.push_str(TOOL_CLOSE_TAG)
+        events.push(StreamEvent.Text { channel: StreamChannel.Content, text: vis.finish() })
+        if old_active {
+            events.push(StreamEvent.ToolProgress { progress: ToolProgress.Abort { closing: "}".clone() } })
+        }
+    } else if phase == QwenPhase.Tool {
+        let marker = qwen_control_marker(control)
+        p.tool_invalid = true
+        p.tool = std.text.concat(p.tool, marker)
+    } else if phase == QwenPhase.Start && control == QwenControl.ThinkOpen {
+        p.set_phase(QwenPhase.Reasoning)
+    } else if (phase == QwenPhase.Start || phase == QwenPhase.Reasoning) && control == QwenControl.ThinkClose {
+        p.set_phase(QwenPhase.Content)
+    } else if (phase == QwenPhase.Start || phase == QwenPhase.Content) && control == QwenControl.ToolOpen {
+        p.tool = "".clone()
+        p.tool_invalid = false
+        p.tool_stream = QwenToolStream.new()
+        p.set_phase(QwenPhase.Tool)
+    } else {
+        if phase == QwenPhase.Start {
+            p.set_phase(QwenPhase.Content)
+        }
+        let channel = if phase == QwenPhase.Reasoning { StreamChannel.Reasoning } else { StreamChannel.Content }
+        events.push(StreamEvent.Text { channel: channel, text: qwen_control_marker(control).clone() })
+    }
+}
+
+pub fn QwenStreamParser.push_data(mut p: QwenStreamParser, text: str) -> Vec<StreamEvent> {
+    let events = Vec.new<StreamEvent>()
+    p.data_into(text, mut events)
+    events
+}
+
+pub fn QwenStreamParser.push_control(mut p: QwenStreamParser, control: QwenControl) -> Vec<StreamEvent> {
+    let events = Vec.new<StreamEvent>()
+    p.control_into(control, mut events)
+    events
+}
+
+fn QwenStreamParser.scan_buf(mut p: QwenStreamParser, mut events: Vec<StreamEvent>) -> () {
+    loop {
+        let markers = qwen_active_markers(p.phase)
+        match first_marker(p.buf, markers) {
+            Option.None => {
+                let keep = partial_marker_len(p.buf, markers)
+                let take = p.buf.len() - keep
+                if take > 0u64 {
+                    let chunk = p.buf[0u64..take].clone()
+                    p.buf = p.buf[take..p.buf.len()].clone()
+                    p.data_into(chunk, mut events)
+                }
+                return
+            },
+            Option.Some(pair) => {
+                let pos = pair.0
+                let marker = pair.1
+                if pos > 0u64 {
+                    let chunk = p.buf[0u64..pos].clone()
+                    p.buf = p.buf[pos..p.buf.len()].clone()
+                    p.data_into(chunk, mut events)
+                }
+                let mlen = marker.len()
+                p.buf = p.buf[mlen..p.buf.len()].clone()
+                let control = if marker == THINK_OPEN {
+                    QwenControl.ThinkOpen
+                } else if marker == THINK_CLOSE {
+                    QwenControl.ThinkClose
+                } else if marker == TOOL_OPEN_TAG {
+                    QwenControl.ToolOpen
+                } else {
+                    QwenControl.ToolClose
+                }
+                p.control_into(control, mut events)
+            },
+        }
+    }
+}
+
+pub fn QwenStreamParser.feed(mut p: QwenStreamParser, text: str) -> Vec<StreamEvent> {
+    let events = Vec.new<StreamEvent>()
+    p.buf = std.text.concat(p.buf, text)
+    p.scan_buf(mut events)
+    events
+}
+
+pub fn QwenStreamParser.finish(mut p: QwenStreamParser) -> Vec<StreamEvent> {
+    let events = Vec.new<StreamEvent>()
+    let rest = p.buf.clone()
+    p.buf = "".clone()
+    p.data_into(rest, mut events)
+    if p.phase == QwenPhase.Tool {
+        let raw = p.tool.clone()
+        p.tool = "".clone()
+        let vis = std.text.Builder.new()
+        vis.push_str(TOOL_OPEN_TAG)
+        vis.push_str(raw)
+        events.push(StreamEvent.Text { channel: StreamChannel.Content, text: vis.finish() })
+        let active = p.tool_stream.is_active()
+        p.tool_stream = QwenToolStream.new()
+        if active {
+            events.push(StreamEvent.ToolProgress { progress: ToolProgress.Abort { closing: "}".clone() } })
+        }
+    }
+    events.push(StreamEvent.Done)
+    events
+}

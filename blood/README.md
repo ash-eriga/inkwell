@@ -7,6 +7,12 @@ branch `exp/blood`. It links the real CUDA kernels from `libinkwell_cuda.a`.
 
 - `core/` — `Exl3K`, `DType`, `KvMode`, `ModelArch` (Inkling2 Mini + Qwen4
   35B-A3B), `RuntimeConfig`, `GenParams`, alignment/budget helpers.
+- `st/` — safetensors/EXL3 model directory: shard headers, tensor table and
+  mmap advice, page-aligned offsets, EXL3/expert/ngram classification.
+- `tokenizer/` — byte-level BPE tokenizer with generated Unicode tables,
+  hand-written GPT-4o/Qwen pre-tokenizers, HF `tokenizer.json` + GGUF
+  metadata loaders, exact special-token scanning, Qwen4/Inkling chat template
+  rendering, incremental prompt cache, and Inkling/Qwen stream parsers.
 - `sampler/` — penalties, splitmix64/xorshift64* RNG, top-k/top-p/min-p
   sampling, scalar exp/softmax, block-sum full-vocab draw, `SamplerScratch`
   reuse, distribution readout. Decode hot path makes zero heap allocations.
@@ -25,7 +31,7 @@ invariants.
 
 ```sh
 cd blood
-blood test            # all 59 tests (runs the GPU tests on this machine)
+blood test            # all 105 tests (runs the GPU tests on this machine)
 blood check           # workspace typecheck
 ```
 
@@ -58,3 +64,4 @@ needing an rpath: Blood's manifest validator rejects absolute paths in
   absolute paths.
 - No `let mut` or `if let`; locals are mutable by default and pattern
   matches use `if x is .Some(v)`.
+- `blood test tokenizer` runs just the tokenizer package tests (32 tests).
