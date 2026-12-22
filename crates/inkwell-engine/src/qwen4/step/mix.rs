@@ -30,7 +30,7 @@ pub(in crate::qwen4) fn hc_mix(
         k::NormReduce::ParallelF32,
         ctx.compute,
     )?;
-    let fused = glue::try_hc_down_m5(down, &xn, &li_rank, rows, ctx.compute)?;
+    let fused = glue::try_hc_down_m(down, &xn, &li_rank, rows, ctx.compute)?;
     if !fused {
         glue::gemv_f16_pf(
             ctx.scratch.w_q8(),

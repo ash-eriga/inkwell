@@ -84,6 +84,21 @@ unsafe extern "C" {
         ov: i64,
         stream: crate::sys::cudaStream_t,
     ) -> i32;
+    fn inkwell_q4c_hc_down_m(
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        m: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
+    fn inkwell_q4c_hc_up_pre_m(
+        w: *const u16,
+        lo: *const f32,
+        xn: *const f32,
+        mixed: *mut f32,
+        m: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     fn inkwell_q4c_gemv_f16_b(
         w: *const u16,
         x: *const f32,
@@ -249,6 +264,39 @@ pub unsafe fn moe_dn(
             stream.raw(),
         ) == 1
     }
+}
+
+/// Fused HC down projection + SiLU(`x * 0.25`) for `m` in `1..=5`.
+///
+/// # Safety
+/// `w`/`x`/`y` must be live, 16-byte-aligned device buffers of `256*8192*2`,
+/// `m*8192*4`, and `m*256*4` bytes.
+pub unsafe fn hc_down_m(
+    w: *const u16,
+    x: *const f32,
+    y: *mut f32,
+    m: i32,
+    stream: &CudaStream,
+) -> bool {
+    // SAFETY: caller validates extents and alignment.
+    unsafe { inkwell_q4c_hc_down_m(w, x, y, m, stream.raw()) == 1 }
+}
+
+/// Fused HC up projection + gate + mix for `m` in `1..=5`.
+///
+/// # Safety
+/// `w`/`lo`/`xn`/`mixed` must be live, aligned device buffers sized for
+/// `[8192, 256]`, `[m, 256]`, `[m, 8192]`, and `[m, 2048]`.
+pub unsafe fn hc_up_pre_m(
+    w: *const u16,
+    lo: *const f32,
+    xn: *const f32,
+    mixed: *mut f32,
+    m: i32,
+    stream: &CudaStream,
+) -> bool {
+    // SAFETY: caller validates extents and alignment.
+    unsafe { inkwell_q4c_hc_up_pre_m(w, lo, xn, mixed, m, stream.raw()) == 1 }
 }
 
 /// Batched hc f16 GEMV through the module.

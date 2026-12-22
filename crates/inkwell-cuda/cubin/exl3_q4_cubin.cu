@@ -21,12 +21,37 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #include "../kernels/exl3/exl3_common.cuh"
 #include "../kernels/exl3/exl3_sgemv.cuh"
 #include "../kernels/exl3/exl3_moe_fused_k.cuh"
 #include "../kernels/exl3/exl3_moe_pascal.cuh"
 #include "../kernels/exl3/exl3_prefill_k.cuh"
+#include "../kernels/exl3/hc_f16_k.cuh"
+
+#define Q4C_HC_WRAPPERS(M) \
+    extern "C" __global__ void q4c_hc_down_m##M(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n, int k) { \
+        q4_hc::gemv_f16_vec_body<M, true, 2, 8192>(w, x, y, n, k); \
+    } \
+    extern "C" __global__ void q4c_hc_up_pre_m##M(const unsigned short* __restrict__ w, const float* __restrict__ lo, const float* __restrict__ xn, float* __restrict__ mixed) { \
+        q4_hc::hc_up_pre_fused_body<M>(w, lo, xn, mixed); \
+    } \
+    extern "C" __global__ void q4c_gemv_f16_vec_m##M(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n, int k) { \
+        q4_hc::gemv_f16_vec_body<M, false, 1, 0>(w, x, y, n, k); \
+    } \
+    extern "C" __global__ void q4c_gemv_f16_rowsplit_8192_m##M(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n, int k) { \
+        q4_hc::gemv_f16_rowsplit_body<M, 8192>(w, x, y, n, k); \
+    } \
+    extern "C" __global__ void q4c_gemv_f16_rowsplit_2048_m##M(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n, int k) { \
+        q4_hc::gemv_f16_rowsplit_body<M, 2048>(w, x, y, n, k); \
+    }
+Q4C_HC_WRAPPERS(1)
+Q4C_HC_WRAPPERS(2)
+Q4C_HC_WRAPPERS(3)
+Q4C_HC_WRAPPERS(4)
+Q4C_HC_WRAPPERS(5)
+#undef Q4C_HC_WRAPPERS
 
 // hc batched f16 GEMV: copied verbatim from kernels/shared/elementwise.cu
 // (one kernel serves m == 1 and the batched rows).
@@ -114,10 +139,12 @@ Q4C_GU_INST(1)
 Q4C_GU_INST(2)
 Q4C_GU_INST(3)
 Q4C_GU_INST(4)
+Q4C_GU_INST(5)
 Q4C_DN_INST(1)
 Q4C_DN_INST(2)
 Q4C_DN_INST(3)
 Q4C_DN_INST(4)
+Q4C_DN_INST(5)
 #undef Q4C_GU_INST
 #undef Q4C_DN_INST
 }  // namespace (reopens the header's unnamed namespace for instantiation)
@@ -160,6 +187,9 @@ template __global__ void exl3::q4_moe_gate_up_rate<3, 4>(const uint8_t*, long lo
 template __global__ void exl3::q4_moe_gate_up_rate<4, 2>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
 template __global__ void exl3::q4_moe_gate_up_rate<4, 3>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
 template __global__ void exl3::q4_moe_gate_up_rate<4, 4>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<5, 2>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<5, 3>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
+template __global__ void exl3::q4_moe_gate_up_rate<5, 4>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
 
 // ---- module runtime ----
 
@@ -178,13 +208,18 @@ struct Q4cState {
     CUfunction gemv_mb_s[4] = {};    // NC 2,3,4
     CUfunction gemv_mb_bp[4] = {};
     CUfunction gemv_mb_bu[4] = {};
-    CUfunction moe_gu[4] = {};       // NP 1..4
-    CUfunction moe_dn[4] = {};
+    CUfunction moe_gu[5] = {};       // NP 1..5
+    CUfunction moe_dn[5] = {};
     CUfunction gemv_rate[5][5] = {};
-    CUfunction moe_gu_rate[4][3] = {};
-    CUfunction moe_gu_split[4][2] = {};
-    CUfunction moe_dn_fast[4][2] = {};
+    CUfunction moe_gu_rate[5][3] = {};
+    CUfunction moe_gu_split[5][2] = {};
+    CUfunction moe_dn_fast[5][2] = {};
     CUfunction f16 = nullptr;
+    CUfunction hc_down[5] = {};
+    CUfunction hc_up_pre[5] = {};
+    CUfunction f16_vec[5] = {};
+    CUfunction f16_rs8192[5] = {};
+    CUfunction f16_rs2048[5] = {};
     CUfunction had_in_pf = nullptr;
     CUfunction had_out_pf = nullptr;
     CUfunction gemm_narrow = nullptr;
@@ -197,6 +232,30 @@ static CUfunction find(CUmodule mod, const char* name) {
     CUfunction f = nullptr;
     if (cuModuleGetFunction(&f, mod, name) != CUDA_SUCCESS) return nullptr;
     return f;
+}
+
+static CUfunction find_anon(CUmodule mod, const char* suffix) {
+    if (CUfunction f = find(mod, suffix)) return f;
+    const size_t slen = strlen(suffix);
+    const unsigned char* base = ink_q4c_cubin_start;
+    const size_t total = static_cast<size_t>(ink_q4c_cubin_end - ink_q4c_cubin_start);
+    const unsigned char* p = base;
+    while (p < base + total) {
+        const size_t rem = static_cast<size_t>((base + total) - p);
+        const void* hit = memchr(p, static_cast<unsigned char>(suffix[0]), rem);
+        if (!hit) break;
+        const unsigned char* q = static_cast<const unsigned char*>(hit);
+        if (static_cast<size_t>((base + total) - q) > slen
+            && memcmp(q, suffix, slen) == 0 && q[slen] == 0) {
+            const unsigned char* s = q;
+            while (s > base && s[-1] != 0) --s;
+            if (static_cast<size_t>(q - s) >= 4 && memcmp(s, "_ZN", 3) == 0) {
+                if (CUfunction f = find(mod, reinterpret_cast<const char*>(s))) return f;
+            }
+        }
+        p = q + 1;
+    }
+    return nullptr;
 }
 
 extern "C" int inkwell_q4c_init() {
@@ -221,20 +280,34 @@ extern "C" int inkwell_q4c_init() {
     ok &= (g_q4c.gemv_m1_bp = find(g_q4c.mod, "_ZN4exl310gemv_batchILi1ELb1EEEvPKjPKfPfiiii")) != nullptr;
     ok &= (g_q4c.gemv_m1_bu = find(g_q4c.mod, "_ZN4exl310gemv_batchILi1ELb0EEEvPKjPKfPfiiii")) != nullptr;
     ok &= (g_q4c.f16 = find(g_q4c.mod, "_Z15gemv_f16_kernelPKtPKfPfiii")) != nullptr;
-    ok &= (g_q4c.had_in_pf = find(g_q4c.mod, "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1216had_in_pf_kernelEPKfPKtPfii")) != nullptr;
-    ok &= (g_q4c.had_out_pf = find(g_q4c.mod, "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1217had_out_pf_kernelEPKfPKtPfii")) != nullptr;
-    ok &= (g_q4c.gemm_narrow = find(g_q4c.mod, "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218gemm_narrow_kernelEPKjPKfPfiiiii")) != nullptr;
-    ok &= (g_q4c.gemm_wide = find(g_q4c.mod, "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1216gemm_wide_kernelEPKjPKfPfiiiii")) != nullptr;
-    static const char* gu_names[4] = {
-        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1221q4_moe_gate_up_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"};
-    static const char* dn_names[4] = {
-        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "_ZN49_GLOBAL__N__daee1e61_16_exl3_q4_cubin_cu_c1f3ef1218q4_moe_down_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx"};
+    static const char* hc_down_names[5] = {"q4c_hc_down_m1", "q4c_hc_down_m2", "q4c_hc_down_m3", "q4c_hc_down_m4", "q4c_hc_down_m5"};
+    static const char* hc_up_names[5] = {"q4c_hc_up_pre_m1", "q4c_hc_up_pre_m2", "q4c_hc_up_pre_m3", "q4c_hc_up_pre_m4", "q4c_hc_up_pre_m5"};
+    static const char* f16_vec_names[5] = {"q4c_gemv_f16_vec_m1", "q4c_gemv_f16_vec_m2", "q4c_gemv_f16_vec_m3", "q4c_gemv_f16_vec_m4", "q4c_gemv_f16_vec_m5"};
+    static const char* f16_rs8_names[5] = {"q4c_gemv_f16_rowsplit_8192_m1", "q4c_gemv_f16_rowsplit_8192_m2", "q4c_gemv_f16_rowsplit_8192_m3", "q4c_gemv_f16_rowsplit_8192_m4", "q4c_gemv_f16_rowsplit_8192_m5"};
+    static const char* f16_rs2_names[5] = {"q4c_gemv_f16_rowsplit_2048_m1", "q4c_gemv_f16_rowsplit_2048_m2", "q4c_gemv_f16_rowsplit_2048_m3", "q4c_gemv_f16_rowsplit_2048_m4", "q4c_gemv_f16_rowsplit_2048_m5"};
+    for (int i = 0; i < 5; ++i) {
+        ok &= (g_q4c.hc_down[i] = find(g_q4c.mod, hc_down_names[i])) != nullptr;
+        ok &= (g_q4c.hc_up_pre[i] = find(g_q4c.mod, hc_up_names[i])) != nullptr;
+        ok &= (g_q4c.f16_vec[i] = find(g_q4c.mod, f16_vec_names[i])) != nullptr;
+        ok &= (g_q4c.f16_rs8192[i] = find(g_q4c.mod, f16_rs8_names[i])) != nullptr;
+        ok &= (g_q4c.f16_rs2048[i] = find(g_q4c.mod, f16_rs2_names[i])) != nullptr;
+    }
+    ok &= (g_q4c.had_in_pf = find_anon(g_q4c.mod, "16had_in_pf_kernelEPKfPKtPfii")) != nullptr;
+    ok &= (g_q4c.had_out_pf = find_anon(g_q4c.mod, "17had_out_pf_kernelEPKfPKtPfii")) != nullptr;
+    ok &= (g_q4c.gemm_narrow = find_anon(g_q4c.mod, "18gemm_narrow_kernelEPKjPKfPfiiiii")) != nullptr;
+    ok &= (g_q4c.gemm_wide = find_anon(g_q4c.mod, "16gemm_wide_kernelEPKjPKfPfiiiii")) != nullptr;
+    static const char* gu_names[5] = {
+        "21q4_moe_gate_up_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
+        "21q4_moe_gate_up_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
+        "21q4_moe_gate_up_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
+        "21q4_moe_gate_up_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
+        "21q4_moe_gate_up_kernelILi5EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"};
+    static const char* dn_names[5] = {
+        "18q4_moe_down_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
+        "18q4_moe_down_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
+        "18q4_moe_down_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
+        "18q4_moe_down_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
+        "18q4_moe_down_kernelILi5EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx"};
     static const char* mb_s_names[4] = {
         "_ZN4exl35sgemv6gemv_sILi2EEEvPKjPKfPfiiii",
         "_ZN4exl35sgemv6gemv_sILi3EEEvPKjPKfPfiiii",
@@ -250,9 +323,9 @@ extern "C" int inkwell_q4c_init() {
         "_ZN4exl310gemv_batchILi3ELb0EEEvPKjPKfPfiiii",
         "_ZN4exl310gemv_batchILi4ELb0EEEvPKjPKfPfiiii",
         "_ZN4exl310gemv_batchILi5ELb0EEEvPKjPKfPfiiii"};
-    for (int i = 0; i < 4; ++i) {
-        ok &= (g_q4c.moe_gu[i] = find(g_q4c.mod, gu_names[i])) != nullptr;
-        ok &= (g_q4c.moe_dn[i] = find(g_q4c.mod, dn_names[i])) != nullptr;
+    for (int i = 0; i < 5; ++i) {
+        ok &= (g_q4c.moe_gu[i] = find_anon(g_q4c.mod, gu_names[i])) != nullptr;
+        ok &= (g_q4c.moe_dn[i] = find_anon(g_q4c.mod, dn_names[i])) != nullptr;
     }
     for (int i = 0; i < 4; ++i) {
         ok &= (g_q4c.gemv_mb_s[i] = find(g_q4c.mod, mb_s_names[i])) != nullptr;
@@ -266,19 +339,20 @@ extern "C" int inkwell_q4c_init() {
         {"_ZN4exl35sgemv11gemv_s_rateILi4ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi5ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi4ELi6ELi0EEEvPKjPKfPfii"},
         {"_ZN4exl35sgemv11gemv_s_rateILi5ELi2ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi3ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi4ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi5ELi0EEEvPKjPKfPfii", "_ZN4exl35sgemv11gemv_s_rateILi5ELi6ELi0EEEvPKjPKfPfii"},
     };
-    static const char* gate_rate_names[4][3] = {
+    static const char* gate_rate_names[5][3] = {
         {"_ZN4exl319q4_moe_gate_up_rateILi1ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi1ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi1ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
         {"_ZN4exl319q4_moe_gate_up_rateILi2ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi2ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi2ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
         {"_ZN4exl319q4_moe_gate_up_rateILi3ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi3ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi3ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
         {"_ZN4exl319q4_moe_gate_up_rateILi4ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi4ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi4ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
+        {"_ZN4exl319q4_moe_gate_up_rateILi5ELi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi5ELi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx", "_ZN4exl319q4_moe_gate_up_rateILi5ELi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"},
     };
     for (int row = 0; row < 5; ++row)
         for (int rate = 0; rate < 5; ++rate)
             ok &= (g_q4c.gemv_rate[row][rate] = find(g_q4c.mod, dense_rate_names[row][rate])) != nullptr;
-    for (int row = 0; row < 4; ++row)
+    for (int row = 0; row < 5; ++row)
         for (int rate = 0; rate < 3; ++rate)
             ok &= (g_q4c.moe_gu_rate[row][rate] = find(g_q4c.mod, gate_rate_names[row][rate])) != nullptr;
-    static const char* split_gu_names[4][2] = {
+    static const char* split_gu_names[5][2] = {
         {"_Z10gate_splitILi1ELi512ELi2EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx",
          "_Z10gate_splitILi1ELi512ELi4EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx"},
         {"_Z10gate_splitILi2ELi512ELi2EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx",
@@ -287,8 +361,10 @@ extern "C" int inkwell_q4c_init() {
          "_Z10gate_splitILi3ELi512ELi4EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx"},
         {"_Z10gate_splitILi4ELi512ELi2EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx",
          "_Z10gate_splitILi4ELi512ELi4EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx"},
+        {"_Z10gate_splitILi5ELi512ELi2EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx",
+         "_Z10gate_splitILi5ELi512ELi4EEvPKhxPKiS3_S3_S3_PKfPfS6_iiiiiixxxxxx"},
     };
-    static const char* fast_dn_names[4][2] = {
+    static const char* fast_dn_names[5][2] = {
         {"_Z16down_specializedILi1ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
          "_Z16down_specializedILi1ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
         {"_Z16down_specializedILi2ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
@@ -297,9 +373,11 @@ extern "C" int inkwell_q4c_init() {
          "_Z16down_specializedILi3ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
         {"_Z16down_specializedILi4ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
          "_Z16down_specializedILi4ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
+        {"_Z16down_specializedILi5ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
+         "_Z16down_specializedILi5ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
     };
     if (prop.minor == 1) {
-        for (int row = 0; row < 4; ++row) {
+        for (int row = 0; row < 5; ++row) {
             for (int bit = 0; bit < 2; ++bit) {
                 g_q4c.moe_gu_split[row][bit] = find(g_q4c.mod, split_gu_names[row][bit]);
                 if (const char* name = fast_dn_names[row][bit])
@@ -383,7 +461,7 @@ extern "C" int inkwell_q4c_moe_gu(const void* bank, long long slot_bytes,
                                   int ka, int halfk, long long ogt, long long ogs,
                                   long long ogv, long long out, long long ous,
                                   long long ouv, void* stream) {
-    if (!Q4C_READY || np < 1 || np > 4) return 0;
+    if (!Q4C_READY || np < 1 || np > 5) return 0;
     const dim3 grid(static_cast<unsigned>(n_items), 2, static_cast<unsigned>(n >> 7));
     void* kp[21] = {&bank, &slot_bytes, &item_slot, &item_pairs, &item_np, &seg,
                     &x, &gu, &xh, &rows, &n_use, &k, &n, &ka, &halfk,
@@ -409,7 +487,7 @@ extern "C" int inkwell_q4c_moe_dn(const void* bank, long long slot_bytes,
                                   int rows, int n_use, int k, int n, int ka,
                                   int halfk, long long ot, long long os,
                                   long long ov, void* stream) {
-    if (!Q4C_READY || np < 1 || np > 4) return 0;
+    if (!Q4C_READY || np < 1 || np > 5) return 0;
     const dim3 grid(static_cast<unsigned>(n_items),
                     static_cast<unsigned>(n >> 7));
     void* kp[17] = {&bank, &slot_bytes, &item_slot, &item_pairs, &item_np, &seg,
@@ -425,13 +503,41 @@ extern "C" int inkwell_q4c_moe_dn(const void* bank, long long slot_bytes,
                == CUDA_SUCCESS ? 1 : 0;
 }
 
+extern "C" int inkwell_q4c_hc_down_m(const void* w, const float* x, float* y, int m, void* stream) {
+    if (!Q4C_READY || m < 1 || m > 5) return 0;
+    int n = 256, k = 8192;
+    void* kp[5] = {&w, &x, &y, &n, &k};
+    return cuLaunchKernel(g_q4c.hc_down[m - 1], 128, 1, 1, 32, 1, 1, 0, (CUstream)stream, kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
+extern "C" int inkwell_q4c_hc_up_pre_m(const void* w, const float* lo, const float* xn,
+                                       float* mixed, int m, void* stream) {
+    if (!Q4C_READY || m < 1 || m > 5) return 0;
+    void* kp[4] = {&w, &lo, &xn, &mixed};
+    return cuLaunchKernel(g_q4c.hc_up_pre[m - 1], 64, 1, 1, 256, 1, 1, 0, (CUstream)stream, kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
 // hc batched f16 GEMV (mirrors elementwise.cu's inkwell_gemv_f16_b).
 extern "C" int inkwell_q4c_gemv_f16_b(const void* w, const float* x, float* y,
                                       int m, int n, int k, void* stream) {
     if (!Q4C_READY) return 0;
     if (m >= 1 && m <= 5 && k > 0 && (k & 7) == 0
         && (reinterpret_cast<uintptr_t>(w) & 15) == 0
-        && (reinterpret_cast<uintptr_t>(x) & 15) == 0) return 0;
+        && (reinterpret_cast<uintptr_t>(x) & 15) == 0) {
+        void* kp[5] = {&w, &x, &y, &n, &k};
+        if (n == 4 && k == 8192) {
+            return cuLaunchKernel(g_q4c.f16_rs8192[m - 1], static_cast<unsigned>(4 * m), 1, 1, 32, 1, 1, 0,
+                                  (CUstream)stream, kp, nullptr) == CUDA_SUCCESS ? 1 : 0;
+        }
+        if (n == 1 && k == 2048) {
+            return cuLaunchKernel(g_q4c.f16_rs2048[m - 1], static_cast<unsigned>(m), 1, 1, 32, 1, 1, 0,
+                                  (CUstream)stream, kp, nullptr) == CUDA_SUCCESS ? 1 : 0;
+        }
+        return cuLaunchKernel(g_q4c.f16_vec[m - 1], static_cast<unsigned>((n + 7) / 8), 1, 1, 256, 1, 1, 0,
+                              (CUstream)stream, kp, nullptr) == CUDA_SUCCESS ? 1 : 0;
+    }
     const dim3 grid(static_cast<unsigned>((n + 7) / 8), static_cast<unsigned>((m + 3) / 4));
     void* kp[6] = {&w, &x, &y, &m, &n, &k};
     return cuLaunchKernel(g_q4c.f16, grid.x, grid.y, 1, 256, 1, 1, 0, (CUstream)stream, kp, nullptr)

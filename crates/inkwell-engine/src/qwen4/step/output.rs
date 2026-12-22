@@ -123,39 +123,49 @@ pub(crate) fn head(ctx: &mut Ctx<'_>, rows: usize, mode: super::HeadMode) -> Res
         k::NormReduce::ParallelF32,
         ctx.compute,
     )?;
-    glue::gemv_f16(
-        &ctx.w.dir,
-        &g.head_down,
-        &xn,
-        &li,
-        rows,
-        k::HC_RANK,
-        k::HC_MULT * k::N_EMBD,
-        ctx.ring,
-        ctx.compute,
-    )?;
-    k::hc_pre_act(&li, rows, k::HC_RANK, k::HC_RANK, 0.25, ctx.compute)?;
-    glue::gemv_f16(
-        &ctx.w.dir,
-        &g.head_up,
-        &li,
-        &gate,
-        rows,
-        k::HC_MULT * k::N_EMBD,
-        k::HC_RANK,
-        ctx.ring,
-        ctx.compute,
-    )?;
-    k::hc_pre(
-        &xn,
-        &gate,
-        &hidden,
-        rows,
-        k::N_EMBD,
-        k::HC_MULT,
-        0.25,
-        ctx.compute,
-    )?;
+    let down_fused = glue::try_hc_down_m(&g.head_down, &xn, &li, rows, ctx.compute)?;
+    if !down_fused {
+        glue::gemv_f16(
+            &ctx.w.dir,
+            &g.head_down,
+            &xn,
+            &li,
+            rows,
+            k::HC_RANK,
+            k::HC_MULT * k::N_EMBD,
+            ctx.ring,
+            ctx.compute,
+        )?;
+        k::hc_pre_act(&li, rows, k::HC_RANK, k::HC_RANK, 0.25, ctx.compute)?;
+    }
+    #[cfg(not(feature = "host-glue"))]
+    let up_fused = (g.head_up.n, g.head_up.k) == (8192, 256)
+        && k::hc_up_pre_fused(&g.head_up.w, &li, &xn, &hidden, rows, ctx.compute)?;
+    #[cfg(feature = "host-glue")]
+    let up_fused = false;
+    if !up_fused {
+        glue::gemv_f16(
+            &ctx.w.dir,
+            &g.head_up,
+            &li,
+            &gate,
+            rows,
+            k::HC_MULT * k::N_EMBD,
+            k::HC_RANK,
+            ctx.ring,
+            ctx.compute,
+        )?;
+        k::hc_pre(
+            &xn,
+            &gate,
+            &hidden,
+            rows,
+            k::N_EMBD,
+            k::HC_MULT,
+            0.25,
+            ctx.compute,
+        )?;
+    }
     exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits, rows, ctx.scratch.w_q8(), ctx.compute)?;
     if mode == super::HeadMode::Logits { return Ok(()); }
     glue::argmax_rows(

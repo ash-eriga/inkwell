@@ -7,7 +7,11 @@ impl SmartMemory {
     }
 
     pub(crate) fn touch_hit(&mut self, key: Key) {
-        self.slots[self.keys[&key]].as_mut().expect("resident slot").1 = true;
+        let slot = self.keys[&key];
+        let was_touched = std::mem::replace(&mut self.slots[slot].as_mut().expect("resident slot").1, true);
+        if was_touched && !self.direct.is_pinned(slot) {
+            self.promote_if_hot(slot);
+        }
     }
 
     pub(crate) fn resident_bytes(&self, key: Key, len: usize) -> &[u8] {

@@ -118,10 +118,13 @@ __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
 
     if (counts) {
         const int r = blockIdx.y;
-        if (!NVFP4) n_kv = pos0 + r + 1;
         const int count = counts[r];
-        n_ids = NVFP4 ? max(0, min(count, q4_nvfp4::id_stride)) : (count < 0 ? n_kv : count);
-        ids = !NVFP4 && count < 0 ? nullptr : ids + (long long)r * 2056;
+        if (!NVFP4) n_kv = pos0 + r + 1;
+        else if (count < 0) n_kv = -count;
+        n_ids = count < 0
+            ? (NVFP4 ? -count : n_kv)
+            : (NVFP4 ? max(0, min(count, q4_nvfp4::id_stride)) : count);
+        ids = count < 0 ? nullptr : ids + (long long)r * 2056;
         q += (long long)r * n_kvh * ratio * DH;
         partial += (long long)r * n_kvh * ratio * n_splits * (DH + 2);
         n_splits = min(n_splits, (n_ids + 31) / 32);
@@ -374,8 +377,9 @@ __global__ void q4_attn_combine_kernel(const float* __restrict__ partial,
                                        const int* counts = nullptr, int pos0 = 0, bool nvfp4 = false) {
     if (counts) {
         const int r = blockIdx.y;
-        const int count = nvfp4 ? max(0, min(counts[r], q4_nvfp4::id_stride))
-            : (counts[r] < 0 ? pos0 + r + 1 : counts[r]);
+        const int count = counts[r] < 0
+            ? (nvfp4 ? -counts[r] : pos0 + r + 1)
+            : (nvfp4 ? max(0, min(counts[r], q4_nvfp4::id_stride)) : counts[r]);
         partial += (long long)r * n_qh * n_splits * (dh + 2);
         n_splits = min(n_splits, (count + 31) / 32);
         gate += (long long)r * n_qh * dh;
