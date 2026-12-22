@@ -79,12 +79,15 @@ impl Seats {
 
     pub(super) fn invalidate(&mut self, end: usize) {
         let was_identity = self.free_list.len() == self.slot_owner.len() - self.identity_len;
+        self.free_list.clear();
         for s in (0..self.slot_owner.len()).rev() {
             let owner = self.slot_owner[s];
             if owner >= 0 && usize::try_from(owner).expect("live owner is nonnegative") >= end {
                 self.cell_to_slot[usize::try_from(owner).expect("live owner is nonnegative")] = -1;
                 self.slot_owner[s] = -1;
                 self.lru_unlink(s);
+            }
+            if self.slot_owner[s] < 0 {
                 self.free_list.push(u32::try_from(s).expect("slot index fits u32"));
             }
         }
@@ -93,6 +96,7 @@ impl Seats {
         } else if self.free_list.len() == self.slot_owner.len() {
             self.identity_len = 0;
         }
+        debug_assert!(self.free_list.windows(2).all(|w| w[0] > w[1]));
     }
 
     #[cfg(test)]

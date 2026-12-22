@@ -108,14 +108,11 @@ pub(super) fn full_attn_rows(
             rows, carry, ctx.compute,
         )?;
         let dense = crate::qwen4::state::QSA_DENSE_CELLS.saturating_sub(layer.cells).min(rows);
-        let max_pools = end / 4;
-        let batch = (ctx.scratch.all("attn_batch").len()
-            / (4 * (max_pools + crate::qwen4::state::QSA_TOP_POOLS + 2))).clamp(1, 32);
-        for first in (dense..rows).step_by(batch) {
-            let n = (rows - first).min(batch);
+        let sparse = rows - dense;
+        if sparse > 0 {
             let stride = k::IDX_N_HEAD * k::IDX_DIM * 4;
-            select_batch(ctx, layer, first, layer.cells + first + 1, n,
-                &idx_q.range(first * stride, n * stride))?;
+            select_batch(ctx, layer, dense, layer.cells + dense + 1, sparse,
+                &idx_q.range(dense * stride, sparse * stride))?;
         }
         layer.cells = end;
         layer.pools = end / 4;
@@ -131,7 +128,6 @@ pub(super) fn full_attn_rows(
             {
                 return Ok(());
             }
-            let sparse = rows - dense;
             let (counts, selected) = super::transfer::d2h_selection(
                 &counts_dev, &ids, dense, sparse, ctx.ring, ctx.compute)?;
             let cells = (0..rows).map(|r| {
