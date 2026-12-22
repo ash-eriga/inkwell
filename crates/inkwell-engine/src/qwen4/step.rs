@@ -233,6 +233,21 @@ pub(super) fn run_layer(
         .unwrap_or(plan.bank);
     let pf_on = !dp_on && rows <= 5 && sources.smart_enabled()
         && matches!(mode, LayerMode::Batch { .. });
+    let mut pf_slots: Vec<u32> = Vec::new();
+    if !dp_on && rows >= 64 && sources.smart_enabled() && matches!(mode, LayerMode::Prefill { .. }) {
+        plan.pred_ev.record(ctx.compute)?;
+        ctx.h2d.wait_event(&plan.pred_ev)?;
+        let all_ids: Vec<u32> = (0..ctx.w.config.n_expert).collect();
+        let direct_ids = sources.filter_direct_hits(il, &all_ids);
+        if pager.prefetch_layer(il, &direct_ids, ctx.w.config.n_expert as usize) > 0 {
+            let mut pf_fills = Vec::new();
+            pager.drain_fills(&mut pf_fills);
+            pf_slots.extend(pf_fills.iter().map(|&(_, _, slot)| slot));
+            let geom = &ctx.w.expert_geom[il as usize];
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }))?;
+            ctx.h2d_ev.record(ctx.h2d)?;
+        }
+    }
     let pred_bytes = rows * k::N_EXPERT_USE * 4;
     if pf_on {
         // Async pre-attention speculative router (m1): enqueue hc_mix[1] +
@@ -252,7 +267,6 @@ pub(super) fn run_layer(
         if rec { deltanet_proj(ctx, l, rows) } else { attn_proj(ctx, l, rows) }
     })?;
     profile::mark("hc_mix", ctx.compute)?;
-    let mut pf_slots: Vec<u32> = Vec::new();
     let launch_prefetch = |plan: &mut super::Plan, pager: &mut Pager, ctx: &mut Ctx<'_>, pf_slots: &mut Vec<u32>| -> Result<()> {
         plan.pred_ev.synchronize()?;
         let pred_u32: Vec<u32> = plan.pred_buf.as_slice()[..pred_bytes].as_chunks::<4>().0.iter()
@@ -300,16 +314,7 @@ pub(super) fn run_layer(
     let y = ctx.scratch.all("y");
     let li_inj = ctx.scratch.all("li_inj");
     run_seg(&mut plan.graphs, (il, 2, rows), ctx.compute, segs_on, || {
-        k::hc_post(
-            &res,
-            &y,
-            &li_inj,
-            rows,
-            k::N_EMBD,
-            k::HC_MULT,
-            0.25,
-            ctx.compute,
-        )?;
+        k::hc_post(&res, &y, &li_inj, rows, k::N_EMBD, k::HC_MULT, 0.25, ctx.compute)?;
         hc_mix(ctx, &l.hc_norm[1], &l.hc_down[1], &l.hc_up[1], &l.inject[1], rows)?;
         ffn_route(ctx, l, rows)
     })?;
@@ -336,7 +341,7 @@ pub(super) fn run_layer(
         route.inflight_slots = pf_slots;
         // Eagerly stage remaining misses on h2d BEFORE ffn_shared so they
         // overlap both ffn_shared and the wave-0 VRAM-hit experts.
-        if rows <= 5 && !route.fills.is_empty() {
+        if !route.fills.is_empty() {
             let geom = &ctx.w.expert_geom[il as usize];
             moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &route.fills, ctx.ring, ctx.h2d, dp, route.scan)?;
             ctx.h2d_ev.record(ctx.h2d)?;
