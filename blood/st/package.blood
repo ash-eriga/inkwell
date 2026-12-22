@@ -1,0 +1,8 @@
+Package {
+    name: "st"
+    version: "0.1.0"
+    deps: [Dep { name: "core" }]
+    ffi: Ffi {
+        symbols: ["getpagesize", "madvise"]
+    }
+}

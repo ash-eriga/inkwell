@@ -1,0 +1,434 @@
+namespace st
+
+enum ShardOutcome {
+    Ok { shard: Shard, parsed: ParsedShard },
+    Err { err: StError },
+}
+
+fn parse_shard_outcome(path: str) -> ShardOutcome needs { std.sys.Fs } {
+    let outcome = try {
+        let pair = parse_shard(path)?
+        ShardOutcome.Ok { shard: pair.0, parsed: pair.1 }
+    } catch {
+        StError { kind, detail, path: p } => ShardOutcome.Err {
+            err: StError { kind: kind, detail: detail, path: p },
+        },
+    }
+    outcome
+}
+
+fn close_shards(move shards: Vec<Shard>) -> () {
+    for s in move shards {
+        s.close()
+    }
+}
+
+fn open_read_opt(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+}
+
+fn advise_path_dontneed(path: str, off: u64, len: u64) -> () needs { std.sys.Fs } {
+    match open_read_opt(path) {
+        Option.Some(fd) => {
+            let bfd = std.os.Fd.borrow(fd)
+            let _ = try {
+                std.sys.advise_file(bfd, off, len, std.sys.FileAdvice.DontNeed)?
+            } catch {
+                std.sys.IoError { .. } => ()
+            }
+            std.sys.Fs.close_quiet(move fd)
+        },
+        Option.None => (),
+    }
+}
+
+fn is_safetensors_name(name: str) -> bool {
+    name.len() > 12u64 && std.text.ends_with(name, ".safetensors")
+}
+
+pub fn ModelDir.open(dir: str) -> ModelDir needs { std.sys.Fs } fails { StError } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            fail StError { kind: StErrorKind.Io, detail: io_kind_name(kind), path: path }
+        }
+    }
+    let paths = Vec.new<str>()
+    for e in entries {
+        if is_safetensors_name(e.name) {
+            paths.push(std.path.join(dir, e.name))
+        }
+    }
+    paths.sort()
+    if paths.len() == 0u64 {
+        let b = std.text.Builder.new()
+        b.push_str("no safetensors files in ")
+        b.push_str(dir)
+        fail format_error(b.finish())
+    }
+    let shards = Vec.with_capacity<Shard>(paths.len())
+    let tensors = Vec.new<TensorEntry>()
+    let metadata = Map.new<str, str>()
+    let err_opt: Option<StError> = Option.None
+    let si = 0u64
+    while si < paths.len() {
+        match parse_shard_outcome(paths[si]) {
+            ShardOutcome.Ok { shard, parsed } => {
+                let ParsedShard { metadata: pmeta, tensors: ptensors } = parsed
+                let ks = pmeta.keys()
+                for k in move ks {
+                    match std.Map.get_cloned_str(pmeta, k) {
+                        Option.Some(v) => metadata.insert(move k, move v),
+                        Option.None => (),
+                    }
+                }
+                tensors.reserve(ptensors.len())
+                for item in move ptensors {
+                    let (name, pt) = item
+                    tensors.push(TensorEntry {
+                        name: move name,
+                        dtype: pt.dtype,
+                        shape: move pt.shape,
+                        offset: pt.offset,
+                        len: pt.len,
+                        shard: si.to_u32(),
+                    })
+                }
+                shards.push(move shard)
+            },
+            ShardOutcome.Err { err } => {
+                err_opt = Option.Some(move err)
+                break
+            },
+        }
+        si += 1u64
+    }
+    match err_opt {
+        Option.Some(err) => {
+            close_shards(move shards)
+            return fail err
+        },
+        Option.None => (),
+    }
+
+    let keys = Vec.with_capacity<(u64, u32, u32)>(tensors.len())
+    let i = 0u64
+    while i < tensors.len() {
+        keys.push((name_hash(tensors[i].name), tensors[i].shard, i.to_u32()))
+        i += 1u64
+    }
+    keys.sort()
+    let dup = false
+    let k = 1u64
+    while k < keys.len() {
+        if keys[k - 1u64].0 == keys[k].0 && keys[k - 1u64].1 == keys[k].1 {
+            dup = true
+            break
+        }
+        k += 1u64
+    }
+    if dup {
+        tensors.sort_by { a, b => std.text.cmp(a.name, b.name) }
+        let j = 0u64
+        while j < tensors.len() {
+            keys[j] = (name_hash(tensors[j].name), tensors[j].shard, j.to_u32())
+            j += 1u64
+        }
+        keys.sort()
+    }
+    let hashes = Vec.with_capacity<u64>(keys.len())
+    let destinations = Vec.filled<u32>(keys.len(), 0u32)
+    let d = 0u64
+    while d < keys.len() {
+        hashes.push(keys[d].0)
+        destinations[keys[d].2.to_u64()] = d.to_u32()
+        d += 1u64
+    }
+    let p = 0u64
+    while p < tensors.len() {
+        while destinations[p] != p.to_u32() {
+            let dest = destinations[p].to_u64()
+            tensors.swap(p, dest)
+            destinations.swap(p, dest)
+        }
+        p += 1u64
+    }
+
+    let dir_out = ModelDir {
+        shards: move shards,
+        hashes: hashes,
+        tensors: tensors,
+        metadata: metadata,
+        exl3: Vec.new<Exl3Tensor>(),
+        experts: Vec.new<ExpertDesc>(),
+        ngram: Option.None,
+    }
+    dir_out.classify()
+    dir_out
+}
+
+pub fn ModelDir.close(move d: ModelDir) -> () {
+    close_shards(move d.shards)
+}
+
+pub fn ModelDir.tensors(md: ModelDir) -> [TensorEntry] {
+    md.tensors.view_of()
+}
+
+pub fn ModelDir.tensor_id(md: ModelDir, name: str) -> Option<u32> {
+    let h = name_hash(name)
+    let at_opt: Option<u64> = try {
+        Option.Some(md.hashes.binary_search(h)?)
+    } catch {
+        std.NotFound { .. } => Option.None
+    }
+    match at_opt {
+        Option.Some(at) => {
+            let lo = at
+            while lo > 0u64 && md.hashes[lo - 1u64] == h {
+                lo -= 1u64
+            }
+            let found: Option<u32> = Option.None
+            let i = lo
+            while i < md.hashes.len() && md.hashes[i] == h {
+                if md.tensors[i].name == name {
+                    found = Option.Some(i.to_u32())
+                }
+                i += 1u64
+            }
+            found
+        },
+        Option.None => Option.None,
+    }
+}
+
+pub fn ModelDir.tensor(md: ModelDir, name: str) -> Option<TensorEntry> {
+    match md.tensor_id(name) {
+        Option.Some(id) => Option.Some(md.tensors[id.to_u64()].clone()),
+        Option.None => Option.None,
+    }
+}
+
+fn ModelDir.data_parts(md: ModelDir, shard_id: u32, offset: u64, len: u64, name: str) -> [u8] fails { StError } {
+    if shard_id.to_u64() >= md.shards.len() {
+        fail format_error("tensor shard out of range")
+    }
+    let start = md.shards[shard_id.to_u64()].data_start.saturating_add(offset)
+    let end = start.saturating_add(len)
+    let view = md.shards[shard_id.to_u64()].map.view_of()
+    if end > view.len() {
+        let b = std.text.Builder.new()
+        b.push_str("tensor ")
+        b.push_str(name)
+        b.push_str(" range ")
+        b.push_u64(start)
+        b.push_str("..")
+        b.push_u64(end)
+        b.push_str(" leaves shard ")
+        b.push_str(md.shards[shard_id.to_u64()].path)
+        fail format_error(b.finish())
+    }
+    view[start..end]
+}
+
+pub fn ModelDir.data(md: ModelDir, t: TensorEntry) -> [u8] fails { StError } {
+    md.data_parts(t.shard, t.offset, t.len, t.name)?
+}
+
+pub fn ModelDir.data_id(md: ModelDir, id: u32) -> [u8] fails { StError } {
+    if id.to_u64() >= md.tensors.len() {
+        fail format_error("tensor id out of range")
+    }
+    let shard_id = md.tensors[id.to_u64()].shard
+    let offset = md.tensors[id.to_u64()].offset
+    let len = md.tensors[id.to_u64()].len
+    md.data_parts(shard_id, offset, len, md.tensors[id.to_u64()].name)?
+}
+
+pub fn ModelDir.data_by_name(md: ModelDir, name: str) -> [u8] fails { StError } {
+    match md.tensor_id(name) {
+        Option.Some(id) => md.data_id(id)?,
+        Option.None => {
+            let b = std.text.Builder.new()
+            b.push_str("unknown tensor ")
+            b.push_str(name)
+            fail format_error(b.finish())
+        },
+    }
+}
+
+pub fn ModelDir.advice_offset(md: ModelDir, t: TensorEntry, off: u64, len: u64) -> (u64, u64) fails { StError } {
+    let data = md.data(t)?
+    if len == 0u64 || off >= data.len() {
+        fail format_error("tensor advice range out of bounds")
+    }
+    let shard = md.shards[t.shard.to_u64()]
+    let start = shard.data_start.saturating_add(t.offset)
+    let cap = data.len() - off
+    let use_len = if len < cap { len } else { cap }
+    (start + off, use_len)
+}
+
+pub fn ModelDir.advise_shard(md: ModelDir, shard: u64, advice: Advice) -> () fails { StError } {
+    if shard >= md.shards.len() {
+        let b = std.text.Builder.new()
+        b.push_str("shard ")
+        b.push_u64(shard)
+        b.push_str(" out of range")
+        fail format_error(b.finish())
+    }
+    let s = md.shards[shard]
+    let res = try {
+        s.map.advise(std_mmap_advice(advice))?
+    } catch {
+        std.os.Errno { .. } => fail StError {
+            kind: StErrorKind.Io,
+            detail: "madvise failed",
+            path: s.path.clone(),
+        }
+    }
+    let _ = res
+}
+
+pub fn ModelDir.drop_shard_pages(md: ModelDir, shard: u64) -> () fails { StError } {
+    md.advise_shard(shard, Advice.DontNeed)?
+}
+
+pub fn ModelDir.advise_tensor(md: ModelDir, t: TensorEntry, advice: Advice) -> () needs { C } fails { StError } {
+    let _ = md.data(t)?
+    let shard = md.shards[t.shard.to_u64()]
+    let start = shard.data_start.saturating_add(t.offset)
+    let view = shard.map.view_of()
+    let rc = madvise_range(view, start, t.len, advice)
+    if rc != 0i32 {
+        fail StError { kind: StErrorKind.Io, detail: "madvise failed", path: shard.path.clone() }
+    }
+}
+
+pub fn ModelDir.drop_tensor_pages(md: ModelDir, t: TensorEntry) -> () needs { C } fails { StError } {
+    let _ = md.data(t)?
+    let shard = md.shards[t.shard.to_u64()]
+    let start = shard.data_start.saturating_add(t.offset)
+    let view = shard.map.view_of()
+    let rc = madvise_range(view, start, t.len, Advice.DontNeed)
+    if rc != 0i32 {
+        fail StError { kind: StErrorKind.Io, detail: "madvise failed", path: shard.path.clone() }
+    }
+}
+
+pub fn ModelDir.advise_willneed_offset(md: ModelDir, t: TensorEntry, off: u64, len: u64) -> () needs { C } fails { StError } {
+    let pair = md.advice_offset(t, off, len)?
+    let shard = md.shards[t.shard.to_u64()]
+    let view = shard.map.view_of()
+    let rc = madvise_range(view, pair.0, pair.1, Advice.WillNeed)
+    if rc != 0i32 {
+        fail StError { kind: StErrorKind.Io, detail: "madvise failed", path: shard.path.clone() }
+    }
+}
+
+pub fn ModelDir.advise_dontneed_offset(md: ModelDir, t: TensorEntry, off: u64, len: u64) -> () needs { C } fails { StError } {
+    let pair = md.advice_offset(t, off, len)?
+    let shard = md.shards[t.shard.to_u64()]
+    let view = shard.map.view_of()
+    let rc = madvise_range(view, pair.0, pair.1, Advice.DontNeed)
+    if rc != 0i32 {
+        fail StError { kind: StErrorKind.Io, detail: "madvise failed", path: shard.path.clone() }
+    }
+}
+
+pub fn ModelDir.advise_dontneed_range(md: ModelDir, t: TensorEntry) -> () needs { C, std.sys.Fs } {
+    if t.shard.to_u64() >= md.shards.len() {
+        return
+    }
+    let shard = md.shards[t.shard.to_u64()]
+    let start = shard.data_start + t.offset
+    let end = start + t.len
+    let view = shard.map.view_of()
+    if end > view.len() {
+        return
+    }
+    let page = page_size()
+    match whole_pages(start, end, page) {
+        Option.Some(pair) => {
+            advise_path_dontneed(shard.path, pair.0.to_u64(), pair.1.to_u64())
+        },
+        Option.None => (),
+    }
+}
+
+pub fn ModelDir.prefetch_tensors(md: ModelDir, ids: [u32]) -> () needs { C } {
+    let page = page_size()
+    if page == 0u64 { return }
+    let spans = Vec.new<(u32, u64, u64)>()
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i].to_u64()
+        if id < md.tensors.len() {
+            let t = md.tensors[id]
+            if t.shard.to_u64() < md.shards.len() {
+                let shard = md.shards[t.shard.to_u64()]
+                let map_len = shard.map.view_of().len()
+                let start = shard.data_start.saturating_add(t.offset)
+                let end = start.saturating_add(t.len)
+                if t.len > 0u64 && end <= map_len {
+                    let start_page = start / page * page
+                    let rem = end % page
+                    if rem == 0u64 {
+                        spans.push((t.shard, start_page, if end < map_len { end } else { map_len }))
+                    } else if end <= u64.MAX - (page - rem) {
+                        let rounded = end + (page - rem)
+                        spans.push((t.shard, start_page, if rounded < map_len { rounded } else { map_len }))
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let merged = coalesced_spans(mut spans)
+    for span in merged {
+        let shard = md.shards[span.0.to_u64()]
+        let view = shard.map.view_of()
+        let _ = madvise_range(view, span.1, span.2 - span.1, Advice.WillNeed)
+    }
+}
+
+pub fn ModelDir.advise_dontneed_tensors(md: ModelDir, ids: [u32]) -> () needs { C, std.sys.Fs } {
+    let page = page_size()
+    if page == 0u64 { return }
+    let spans = Vec.new<(u32, u64, u64)>()
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i].to_u64()
+        if id < md.tensors.len() {
+            let t = md.tensors[id]
+            if t.shard.to_u64() < md.shards.len() {
+                let shard = md.shards[t.shard.to_u64()]
+                let map_len = shard.map.view_of().len()
+                let start = shard.data_start.saturating_add(t.offset)
+                let end = start.saturating_add(t.len)
+                if t.len > 0u64 && end <= map_len {
+                    match whole_pages(start, end, page) {
+                        Option.Some(pair) => {
+                            let pstart = pair.0.to_u64()
+                            spans.push((t.shard, pstart, pstart + pair.1.to_u64()))
+                        },
+                        Option.None => (),
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let merged = coalesced_spans(mut spans)
+    for span in merged {
+        let shard = md.shards[span.0.to_u64()]
+        let view = shard.map.view_of()
+        let _ = madvise_range(view, span.1, span.2 - span.1, Advice.DontNeed)
+        advise_path_dontneed(shard.path, span.1, span.2 - span.1)
+    }
+}

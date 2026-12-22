@@ -1,0 +1,395 @@
+namespace st.tests
+
+fn reset_dir(path: str) -> () needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => () }
+    let _ = try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn put_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+fn push_u64_le(mut out: Vec<u8>, v: u64) -> () {
+    let i = 0u64
+    while i < 8u64 {
+        out.push(((v >> (8u64 * i)) & 0xffu64).to_u8())
+        i += 1u64
+    }
+}
+
+fn single_tensor_file(header: str, header_len: u64, data_len: u64, fill: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    push_u64_le(mut out, header_len)
+    let i = 0u64
+    while i < header_len {
+        let b = if i < header.len() { std.text.byte(header, i) } else { ' ' }
+        out.push(b)
+        i += 1u64
+    }
+    let j = 0u64
+    while j < data_len {
+        out.push(fill)
+        j += 1u64
+    }
+    out
+}
+
+fn row_header(n: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"row\":{\"dtype\":\"U8\",\"shape\":[")
+    b.push_u64(n)
+    b.push_str("],\"data_offsets\":[0,")
+    b.push_u64(n)
+    b.push_str("]}}")
+    b.finish()
+}
+
+fn contains_text(s: str, needle: str) -> bool {
+    std.text.contains(s, needle)
+}
+
+fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        let _ = st
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "name hash matches rustc-hash FxHasher" {
+    assert st.name_hash("") == 13933120620573868840u64
+    assert st.name_hash("a") == 6073466998405137972u64
+    assert st.name_hash("abc") == 5086895497488137410u64
+    assert st.name_hash("model.language_model.layers.30.mlp.experts.10.down_proj.trellis") == 5201799730650075861u64
+    assert st.name_hash("abcdefghijklmnopq") == 15736720117113275503u64
+}
+
+test "mul1 codebook matches the reference" {
+    assert st.mul1_value(0u16).to_bits() == 3227320320u32
+    assert st.mul1_value(1u16).to_bits() == 1059323904u32
+    assert st.mul1_value(12345u16).to_bits() == 3216244736u32
+    assert st.mul1_value(65535u16).to_bits() == 3206938624u32
+    let lut = st.mul1_codebook()
+    assert lut.len() == 65536u64
+    assert lut[1].to_bits() == st.mul1_value(1u16).to_bits()
+    assert lut[65535].to_bits() == st.mul1_value(65535u16).to_bits()
+}
+
+test "exl3_k covers the shipped tile words" {
+    assert st.exl3_k(32u32) is .Some(v) && v == core.Exl3K.K2
+    assert st.exl3_k(64u32) is .Some(v) && v == core.Exl3K.K4
+    assert st.exl3_k(40u32) is .Some(v) && v == core.Exl3K.K2_5
+    assert st.exl3_k(80u32) is .Some(v) && v == core.Exl3K.K5
+    assert st.exl3_k(33u32) is .None
+}
+
+test "ngram row round trips through pack" {
+    let k = 4u64
+    let dim = 32u64
+    let syms = Vec.with_capacity<u16>(dim)
+    let i = 0u64
+    while i < dim {
+        syms.push(((i * 7u64 + 3u64) & 0xfu64).to_u16())
+        i += 1u64
+    }
+    let n_words = 1u64 + dim * k / 16u64
+    let words = Vec.filled<u16>(n_words, 0u16)
+    i = 0u64
+    while i < dim {
+        let b = 0u64
+        while b < k {
+            let bit = i * k + b
+            if ((syms[i] >> b.to_u16()) & 1u16) == 1u16 {
+                let wi = 1u64 + bit / 16u64
+                words[wi] = words[wi] | (1u16 << (bit % 16u64).to_u16())
+            }
+            b += 1u64
+        }
+        i += 1u64
+    }
+    let scale = 0.5f32
+    words[0] = std.f16.to_bits(scale.to_f16())
+    let packed = Vec.with_capacity<u8>(n_words * 2u64)
+    for w in words {
+        packed.push((w & 0xffu16).to_u8())
+        packed.push((w >> 8u16).to_u8())
+    }
+    let out = Vec.filled<f32>(dim, 0.0f32)
+    let nobias: [f32; 0] = []
+    st.decode_ngram_row(packed, 4u32, nobias, mut out)?
+    i = 0u64
+    while i < dim {
+        let state = 0u32
+        let j = 0u64
+        while j < 4u64 {
+            let idx = (i + dim - j) % dim
+            state = state | (syms[idx].to_u32() << (j * k).to_u32())
+            j += 1u64
+        }
+        let expect = st.mul1_value((state & 0xffffu32).to_u16()) * scale
+        assert out[i].to_bits() == expect.to_bits()
+        i += 1u64
+    }
+}
+
+test "ngram row bias and errors" {
+    let k = 4u64
+    let dim = 16u64
+    let n_words = 1u64 + dim * k / 16u64
+    let packed = Vec.filled<u8>(n_words * 2u64, 0u8)
+    packed[0] = std.f16.to_bits(0.25f32.to_f16()).to_u8()
+    packed[1] = (std.f16.to_bits(0.25f32.to_f16()) >> 8u16).to_u8()
+    let bias = Vec.filled<f32>(dim, 0.5f32)
+    let out = Vec.filled<f32>(dim, 0.0f32)
+    st.decode_ngram_row(packed, 4u32, bias, mut out)?
+    let expect = st.mul1_value(0u16) * 0.25f32 + 0.5f32
+    assert out[0].to_bits() == expect.to_bits()
+    let nobias: [f32; 0] = []
+    let bad0 = try { st.decode_ngram_row(packed, 0u32, nobias, mut out)?; false } catch {
+        st.StError { detail, .. } => contains_text(detail, "unsupported ngram ring K")
+    }
+    assert bad0
+    let bad256 = try { st.decode_ngram_row(packed, 256u32, nobias, mut out)?; false } catch {
+        st.StError { detail, .. } => detail == "K must fit u8"
+    }
+    assert bad256
+    let odd = Vec.filled<u8>(3u64, 0u8)
+    let bad_odd = try { st.decode_ngram_row(odd, 4u32, nobias, mut out)?; false } catch {
+        st.StError { detail, .. } => detail == "ring row is not a whole u16 count"
+    }
+    assert bad_odd
+    let small = Vec.filled<f32>(4u64, 0.0f32)
+    let bad_small = try { st.decode_ngram_row(packed, 4u32, nobias, mut small)?; false } catch {
+        st.StError { detail, .. } => contains_text(detail, "row output needs 16 slots, got 4")
+    }
+    assert bad_small
+}
+
+test "whole pages stay inside whole pages" {
+    assert st.whole_pages(1u64, 8193u64, 4096u64) is .Some(p) && p.0 == 4096i64 && p.1 == 4096i64
+    assert st.whole_pages(4096u64, 8192u64, 4096u64) is .Some(p) && p.0 == 4096i64 && p.1 == 4096i64
+    assert st.whole_pages(1u64, 8191u64, 4096u64) is .None
+    assert st.whole_pages(u64.MAX, u64.MAX, 4096u64) is .None
+    assert st.whole_pages(0u64, 8192u64, 0u64) is .None
+}
+
+test "coalesced spans merge touching spans only" {
+    let unit = 4096u64
+    let spans = Vec.new<(u32, u64, u64)>()
+    spans.push((0u32, 4u64 * unit, 5u64 * unit))
+    spans.push((0u32, unit, 3u64 * unit))
+    spans.push((1u32, 0u64, unit))
+    spans.push((0u32, 0u64, 2u64 * unit))
+    spans.push((0u32, unit, 2u64 * unit))
+    let got = st.coalesced_spans(mut spans)
+    assert got.len() == 3u64
+    assert got[0].0 == 0u32 && got[0].1 == 0u64 && got[0].2 == 3u64 * unit
+    assert got[1].0 == 0u32 && got[1].1 == 4u64 * unit && got[1].2 == 5u64 * unit
+    assert got[2].0 == 1u32 && got[2].1 == 0u64 && got[2].2 == unit
+}
+
+test "synthetic safetensors open, data and advice" {
+    provide { std.sys.Host, st.C, std.Unsafe } {
+        let root = "/tmp/inkwell-blood-st-advice"
+        reset_dir(root)
+        let h = row_header(4097u64)
+        let file = single_tensor_file(h, 4088u64, 4097u64, 0x37u8)
+        let path = std.path.join(root, "test.safetensors")
+        assert put_file(path, file)
+        let md = st.ModelDir.open(root)?
+        defer md.close()
+        assert md.tensors().len() == 1u64
+        let t = match md.tensor("row") {
+            Option.Some(v) => v,
+            Option.None => fail std.NotFound {},
+        }
+        assert t.dtype == st.StDType.U8
+        assert t.shape.len() == 1u64 && t.shape[0] == 4097u32
+        assert t.offset == 0u64 && t.len == 4097u64 && t.shard == 0u32
+        let p1 = md.advice_offset(t, 0u64, 4096u64)?
+        assert p1.0 == 4096u64 && p1.1 == 4096u64
+        let p2 = md.advice_offset(t, 4095u64, 32u64)?
+        assert p2.0 == 8191u64 && p2.1 == 2u64
+        md.advise_willneed_offset(t, 0u64, 4096u64)?
+        md.advise_dontneed_offset(t, 0u64, 4096u64)?
+        md.advise_willneed_offset(t, 4095u64, 32u64)?
+        md.advise_dontneed_offset(t, 4095u64, 32u64)?
+        let bad1 = try { md.advise_willneed_offset(t, 4097u64, 1u64)?; false } catch { st.StError { .. } => true }
+        assert bad1
+        let bad2 = try { md.advise_dontneed_offset(t, 4097u64, 1u64)?; false } catch { st.StError { .. } => true }
+        assert bad2
+        let data = md.data(t)?
+        assert data.len() == 4097u64
+        let i = 0u64
+        while i < data.len() {
+            assert data[i] == 0x37u8
+            i += 1u64
+        }
+        md.advise_shard(0u64, st.Advice.Random)?
+        let bad_shard = try { md.advise_shard(3u64, st.Advice.Random)?; false } catch { st.StError { .. } => true }
+        assert bad_shard
+    }
+}
+
+test "releasing tensor pages preserves data on refault" {
+    provide { std.sys.Host, st.C, std.Unsafe } {
+        let root = "/tmp/inkwell-blood-st-release"
+        reset_dir(root)
+        let h = row_header(8193u64)
+        let file = single_tensor_file(h, 4088u64, 8193u64, 0x5au8)
+        let path = std.path.join(root, "test.safetensors")
+        assert put_file(path, file)
+        let md = st.ModelDir.open(root)?
+        defer md.close()
+        let t = match md.tensor("row") {
+            Option.Some(v) => v,
+            Option.None => fail std.NotFound {},
+        }
+        let before = md.data(t)?
+        assert before.len() == 8193u64
+        let i = 0u64
+        while i < before.len() {
+            assert before[i] == 0x5au8
+            i += 1u64
+        }
+        let id = match md.tensor_id("row") { Option.Some(v) => v, Option.None => fail std.NotFound {} }
+        md.advise_dontneed_tensors([id])
+        let after = md.data(t)?
+        assert after.len() == 8193u64
+        i = 0u64
+        while i < after.len() {
+            assert after[i] == 0x5au8
+            i += 1u64
+        }
+        md.advise_dontneed_tensors([id])
+        let after2 = md.data(t)?
+        assert after2.len() == 8193u64
+        i = 0u64
+        while i < after2.len() {
+            assert after2[i] == 0x5au8
+            i += 1u64
+        }
+        md.prefetch_tensors([id])
+        md.drop_tensor_pages(t)?
+        md.advise_dontneed_range(t)
+        md.drop_shard_pages(0u64)?
+        let after3 = md.data(t)?
+        assert after3.len() == 8193u64
+        assert md.tensors().len() == 1u64
+    }
+}
+
+test "duplicate tensor names shadow across shards and metadata merges" {
+    provide { std.sys.Host, st.C, std.Unsafe } {
+        let root = "/tmp/inkwell-blood-st-dup"
+        reset_dir(root)
+        let h1 = "{\"__metadata__\":{\"K\":\"4\",\"tag\":\"first\"},\"x\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]},\"only_a\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[4,6]}}"
+        let f1 = single_tensor_file(h1, 4088u64, 6u64, 0x11u8)
+        let h2 = "{\"__metadata__\":{\"tag\":\"second\"},\"x\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}"
+        let f2 = single_tensor_file(h2, 4088u64, 4u64, 0x22u8)
+        assert put_file(std.path.join(root, "a.safetensors"), f1)
+        assert put_file(std.path.join(root, "b.safetensors"), f2)
+        let md = st.ModelDir.open(root)?
+        defer md.close()
+        assert md.tensors().len() == 3u64
+        let tag = match std.Map.get_cloned_str(md.metadata, "tag") { Option.Some(v) => v, Option.None => fail std.NotFound {} }
+        let kval = match std.Map.get_cloned_str(md.metadata, "K") { Option.Some(v) => v, Option.None => fail std.NotFound {} }
+        assert tag == "second" && kval == "4"
+        let x = match md.tensor("x") { Option.Some(v) => v, Option.None => fail std.NotFound {} }
+        assert x.shard == 1u32
+        let xd = md.data(x)?
+        assert xd.len() == 4u64 && xd[0] == 0x22u8 && xd[3] == 0x22u8
+        let a = match md.tensor("only_a") { Option.Some(v) => v, Option.None => fail std.NotFound {} }
+        assert a.shard == 0u32
+        let ad = md.data(a)?
+        assert ad.len() == 2u64 && ad[0] == 0x11u8
+    }
+}
+
+test "empty directory reports no safetensors files" {
+    provide { std.sys.Host, st.C, std.Unsafe } {
+        let root = "/tmp/inkwell-blood-st-empty"
+        reset_dir(root)
+        let got = try { let md = st.ModelDir.open(root)?; md.close(); false } catch {
+            st.StError { kind, detail, .. } => kind == st.StErrorKind.Format && contains_text(detail, "no safetensors files in "),
+        }
+        assert got
+    }
+}
+
+test "real qwen4 v2 model dir loads and classifies" {
+    provide { std.sys.Host, st.C, std.Unsafe } {
+        let root = "/home/ash/models/qwen4-35b-a3b-exl3-v2-12gb"
+        if !path_exists(root) { return }
+        let md = st.ModelDir.open(root)?
+        defer md.close()
+        assert md.tensors().len() > 100000u64
+        match std.Map.get_cloned_str(md.metadata, "K") {
+            Option.Some(v) => assert v == "4",
+            Option.None => assert false,
+        }
+        let t = match md.tensor("model.language_model.layers.30.mlp.experts.10.down_proj.trellis") {
+            Option.Some(v) => v,
+            Option.None => fail std.NotFound {},
+        }
+        assert t.shape.len() == 3u64
+        assert t.shape[0] == 32u32 && t.shape[1] == 128u32 && t.shape[2] == 32u32
+        let suh = match md.tensor("model.language_model.layers.30.mlp.experts.10.down_proj.suh") {
+            Option.Some(v) => v,
+            Option.None => fail std.NotFound {},
+        }
+        assert suh.shape.len() == 1u64 && suh.shape[0] == 512u32
+        let svh = match md.tensor("model.language_model.layers.30.mlp.experts.10.down_proj.svh") {
+            Option.Some(v) => v,
+            Option.None => fail std.NotFound {},
+        }
+        assert svh.shape.len() == 1u64 && svh.shape[0] == 2048u32
+        assert md.experts.len() == 41u64 * 256u64
+        match md.ngram {
+            Option.Some(ng) => {
+                assert ng.k == 4u32
+                assert ng.row_dim == 128u32
+                assert ng.shards.len() == 128u64
+            },
+            Option.None => assert false,
+        }
+    }
+}
+
+test "real qwen4 v3 model dir loads and classifies" {
+    provide { std.sys.Host, st.C, std.Unsafe } {
+        let root = "/home/ash/models/qwen4-35b-a3b-exl3-v3-12gb"
+        if !path_exists(root) { return }
+        let md = st.ModelDir.open(root)?
+        defer md.close()
+        assert md.tensors().len() > 100000u64
+        assert md.experts.len() > 0u64
+        match md.ngram {
+            Option.Some(ng) => assert ng.k == 4u32 && ng.row_dim == 128u32 && ng.shards.len() == 128u64,
+            Option.None => assert false,
+        }
+        let t = match md.tensor("lm_head.trellis") {
+            Option.Some(v) => v,
+            Option.None => fail std.NotFound {},
+        }
+        assert md.data(t)?.len() > 0u64
+    }
+}
+
+test "real inkling model dir loads and classifies" {
+    provide { std.sys.Host, st.C, std.Unsafe } {
+        let root = "/home/ash/models/inkling"
+        if !path_exists(root) { return }
+        let md = st.ModelDir.open(root)?
+        defer md.close()
+        assert md.tensors().len() > 50000u64
+        assert md.experts.len() > 0u64
+    }
+}

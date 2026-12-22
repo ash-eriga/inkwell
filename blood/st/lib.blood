@@ -1,0 +1,494 @@
+namespace st
+
+/// Failure categories for safetensors loading and memory advice.
+@derive(Copy, Eq, Ord, Hash, std.Show)
+pub enum StErrorKind {
+    Io,
+    Format,
+}
+
+/// One safe-tensors loading or advice failure.
+@derive(std.Eq, std.Show)
+pub struct StError {
+    pub kind: StErrorKind,
+    pub detail: str,
+    pub path: str,
+}
+
+/// Cache-usage hint passed to madvise/posix_fadvise, mirroring memmap2::Advice.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Advice {
+    Normal,
+    Random,
+    Sequential,
+    WillNeed,
+    DontNeed,
+}
+
+/// Element type of a stored tensor, in safetensors spelling.
+@derive(Copy, Eq, Ord, Hash)
+pub enum StDType {
+    F32,
+    F16,
+    Bf16,
+    E4M3,
+    I64,
+    I32,
+    I16,
+    I8,
+    U8,
+    F64,
+}
+
+pub fn StDType.from_keyword(kw: [u8]) -> Option<StDType> {
+    let n = kw.len()
+    if n == 3u64 && kw[0] == 'F' && kw[1] == '3' && kw[2] == '2' {
+        Option.Some(StDType.F32)
+    } else if n == 3u64 && kw[0] == 'F' && kw[1] == '1' && kw[2] == '6' {
+        Option.Some(StDType.F16)
+    } else if n == 4u64 && kw[0] == 'B' && kw[1] == 'F' && kw[2] == '1' && kw[3] == '6' {
+        Option.Some(StDType.Bf16)
+    } else if n == 7u64 && kw[0] == 'F' && kw[1] == '8' && kw[2] == '_' && kw[3] == 'E' && kw[4] == '4' && kw[5] == 'M' && kw[6] == '3' {
+        Option.Some(StDType.E4M3)
+    } else if n == 3u64 && kw[0] == 'I' && kw[1] == '6' && kw[2] == '4' {
+        Option.Some(StDType.I64)
+    } else if n == 3u64 && kw[0] == 'I' && kw[1] == '3' && kw[2] == '2' {
+        Option.Some(StDType.I32)
+    } else if n == 3u64 && kw[0] == 'I' && kw[1] == '1' && kw[2] == '6' {
+        Option.Some(StDType.I16)
+    } else if n == 2u64 && kw[0] == 'I' && kw[1] == '8' {
+        Option.Some(StDType.I8)
+    } else if n == 2u64 && kw[0] == 'U' && kw[1] == '8' {
+        Option.Some(StDType.U8)
+    } else if n == 3u64 && kw[0] == 'F' && kw[1] == '6' && kw[2] == '4' {
+        Option.Some(StDType.F64)
+    } else {
+        Option.None
+    }
+}
+
+pub fn StDType.size(d: StDType) -> u64 {
+    match d {
+        StDType.F64 => 8u64,
+        StDType.I64 => 8u64,
+        StDType.F32 => 4u64,
+        StDType.I32 => 4u64,
+        StDType.F16 => 2u64,
+        StDType.Bf16 => 2u64,
+        StDType.I16 => 2u64,
+        StDType.E4M3 => 1u64,
+        StDType.I8 => 1u64,
+        StDType.U8 => 1u64,
+    }
+}
+
+/// One tensor of one shard, resolved against the mapped file.
+pub struct TensorEntry {
+    pub name: str,
+    pub dtype: StDType,
+    pub shape: Vec<u32>,
+    pub offset: u64,
+    pub len: u64,
+    pub shard: u32,
+}
+
+pub fn TensorEntry.numel(t: TensorEntry) -> u64 {
+    let acc = 1u64
+    let i = 0u64
+    while i < t.shape.len() {
+        acc = sat_mul_u64(acc, t.shape[i].to_u64())
+        i += 1u64
+    }
+    acc
+}
+
+/// One shard file mapped read-only.
+pub struct Shard {
+    pub map: std.ReadMap,
+    pub path: str,
+    data_start: u64,
+}
+
+/// One EXL3 tensor group: a trellis plus its scale vectors.
+pub struct Exl3Tensor {
+    pub base: str,
+    pub k: core.Exl3K,
+    pub rows: u32,
+    pub cols: u32,
+    pub trellis: u32,
+    pub suh: Option<u32>,
+    pub svh: Option<u32>,
+}
+
+/// One routed expert of one layer: the three EXL3 pieces the MoE draws.
+pub struct ExpertDesc {
+    pub layer: u32,
+    pub expert: u32,
+    pub gate: Exl3Tensor,
+    pub up: Exl3Tensor,
+    pub down: Exl3Tensor,
+}
+
+/// The Engram/PLE ngram table: per-row EXL3 rings across many shards.
+pub struct NgramTable {
+    pub k: u32,
+    pub row_dim: u32,
+    pub rows: u64,
+    pub shard_rows: u32,
+    pub shards: Vec<u32>,
+    pub head_bias: Option<u32>,
+    pub head_offsets: Option<u32>,
+    pub head_vocab_sizes: Option<u32>,
+}
+
+/// A loaded model directory: every *.safetensors file mapped and indexed.
+pub struct ModelDir {
+    pub shards: Vec<Shard>,
+    pub hashes: Vec<u64>,
+    pub tensors: Vec<TensorEntry>,
+    pub metadata: Map<str, str>,
+    pub exl3: Vec<Exl3Tensor>,
+    pub experts: Vec<ExpertDesc>,
+    pub ngram: Option<NgramTable>,
+}
+
+/// libc entry points used only for page-size and range madvise.
+extern service C {
+    fn getpagesize() -> i32 = "getpagesize";
+    fn madvise(@ptr addr: [u8], len: u64, advice: i32) -> i32 = "madvise";
+}
+
+// ---------------------------------------------------------------------------
+// small helpers
+// ---------------------------------------------------------------------------
+
+pub fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > u64.MAX / b { return u64.MAX }
+    a * b
+}
+
+fn io_kind_name(kind: std.sys.IoKind) -> str {
+    match kind {
+        std.sys.IoKind.NotFound => "not found",
+        std.sys.IoKind.Denied => "permission denied",
+        std.sys.IoKind.Exists => "already exists",
+        std.sys.IoKind.NotDir => "not a directory",
+        std.sys.IoKind.IsDir => "is a directory",
+        std.sys.IoKind.Invalid => "invalid argument",
+        std.sys.IoKind.Other { .. } => "io error",
+        std.sys.IoKind.NotEmpty => "directory not empty",
+        std.sys.IoKind.TimedOut => "timed out",
+        std.sys.IoKind.BrokenPipe => "broken pipe",
+        std.sys.IoKind.UnexpectedEof => "unexpected eof",
+        std.sys.IoKind.WouldBlock => "would block",
+    }
+}
+
+pub fn wrap_io(e: std.sys.IoError) -> StError {
+    StError { kind: StErrorKind.Io, detail: io_kind_name(e.kind), path: e.path.clone() }
+}
+
+pub fn fmt_u64(x: u64) -> str {
+    let b = std.text.Builder.new()
+    b.push_u64(x)
+    b.finish()
+}
+
+pub fn fmt_u32(x: u32) -> str {
+    fmt_u64(x.to_u64())
+}
+
+pub fn format_error(detail: str) -> StError {
+    StError { kind: StErrorKind.Format, detail: detail.clone(), path: "" }
+}
+
+pub fn utf8_opt(bytes: [u8]) -> Option<str> {
+    if !std.bytes.is_valid_utf8(bytes) { return Option.None }
+    try { Option.Some(std.text.from_utf8_slice(bytes)?) } catch { std.Malformed { .. } => Option.None }
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try { Option.Some(std.text.parse_u64(s)?) } catch {
+        std.Malformed { .. } => Option.None,
+        std.Overflow { .. } => Option.None,
+    }
+}
+
+pub fn parse_u32_opt(s: str) -> Option<u32> {
+    match parse_u64_opt(s) {
+        Option.Some(v) => if v <= u32.MAX.to_u64() { Option.Some(v.to_u32()) } else { Option.None },
+        Option.None => Option.None,
+    }
+}
+
+pub fn parse_u32_digits(bytes: [u8]) -> Option<u32> {
+    if bytes.len() == 0u64 { return Option.None }
+    let v = 0u64
+    let i = 0u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c < '0' || c > '9' { return Option.None }
+        let d = (c - '0').to_u64()
+        if v > (u32.MAX.to_u64() - d) / 10u64 { return Option.None }
+        v = v * 10u64 + d
+        i += 1u64
+    }
+    Option.Some(v.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// FxHasher (rustc-hash 2.1.4) name digest, matching inkwell-st::name_hash
+// ---------------------------------------------------------------------------
+
+fn mix_full_lo_hi(x: u64, y: u64) -> u64 {
+    let lx = x & 0xffffffffu64
+    let hx = x >> 32u64
+    let ly = y & 0xffffffffu64
+    let hy = y >> 32u64
+    let a = lx.wrapping_mul(hy)
+    let b = hx.wrapping_mul(ly)
+    let c = lx.wrapping_mul(ly)
+    let d = hx.wrapping_mul(hy)
+    let mid = (a & 0xffffffffu64).wrapping_add(b & 0xffffffffu64).wrapping_add(c >> 32u64)
+    let lo = (mid << 32u64) | (c & 0xffffffffu64)
+    let hi = d.wrapping_add(a >> 32u64).wrapping_add(b >> 32u64).wrapping_add(mid >> 32u64)
+    lo ^ hi
+}
+
+fn hash_bytes_fx(bytes: [u8]) -> u64 {
+    let len = bytes.len()
+    let s0 = 0x243f6a8885a308d3u64
+    let s1 = 0x13198a2e03707344u64
+    if len <= 16u64 {
+        if len >= 8u64 {
+            s0 = s0 ^ std.bytes.load_u64_le(bytes, 0u64)
+            s1 = s1 ^ std.bytes.load_u64_le(bytes, len - 8u64)
+        } else if len >= 4u64 {
+            s0 = s0 ^ std.bytes.load_u32_le(bytes, 0u64).to_u64()
+            s1 = s1 ^ std.bytes.load_u32_le(bytes, len - 4u64).to_u64()
+        } else if len > 0u64 {
+            let lo = bytes[0].to_u64()
+            let mid_b = bytes[len / 2u64].to_u64()
+            let hi_b = bytes[len - 1u64].to_u64()
+            s0 = s0 ^ lo
+            s1 = s1 ^ ((hi_b << 8u64) | mid_b)
+        }
+    } else {
+        let bulk_len = len - 1u64
+        let at = 0u64
+        while at + 16u64 <= bulk_len {
+            let x = std.bytes.load_u64_le(bytes, at)
+            let y = std.bytes.load_u64_le(bytes, at + 8u64)
+            let t = mix_full_lo_hi(s0 ^ x, 0xa4093822299f31d0u64 ^ y)
+            s0 = s1
+            s1 = t
+            at += 16u64
+        }
+        let suffix = len - 16u64
+        s0 = s0 ^ std.bytes.load_u64_le(bytes, suffix)
+        s1 = s1 ^ std.bytes.load_u64_le(bytes, suffix + 8u64)
+    }
+    mix_full_lo_hi(s0, s1) ^ len
+}
+
+pub fn name_hash(name: str) -> u64 {
+    let k = 0xf1357aea2e62a9c5u64
+    let hb = hash_bytes_fx(name)
+    let h1 = (0u64.wrapping_add(hb)).wrapping_mul(k)
+    let h2 = (h1.wrapping_add(0xffu64)).wrapping_mul(k)
+    std.u64.rotate_left(h2, 26u64)
+}
+
+// ---------------------------------------------------------------------------
+// EXL3 trellis decoding (mirrors crates/inkwell-st/src/trellis.rs)
+// ---------------------------------------------------------------------------
+
+pub fn exl3_k(words: u32) -> Option<core.Exl3K> {
+    match words {
+        24u32 => Option.Some(core.Exl3K.K1_5),
+        32u32 => Option.Some(core.Exl3K.K2),
+        40u32 => Option.Some(core.Exl3K.K2_5),
+        48u32 => Option.Some(core.Exl3K.K3),
+        56u32 => Option.Some(core.Exl3K.K3_5),
+        64u32 => Option.Some(core.Exl3K.K4),
+        80u32 => Option.Some(core.Exl3K.K5),
+        _ => Option.None,
+    }
+}
+
+pub fn mul1_value(state: u16) -> f32 {
+    let prod = state.to_u32().wrapping_mul(0x83dcd12du32)
+    let bsum = (prod & 0xffu32)
+        + ((prod >> 8u32) & 0xffu32)
+        + ((prod >> 16u32) & 0xffu32)
+        + ((prod >> 24u32) & 0xffu32)
+    let h = (1024.0f32 + bsum.to_f32()).to_f16()
+    let mul = std.f16.from_bits(0x1eeeu16)
+    let add = std.f16.from_bits(0xc931u16)
+    (h * mul + add).to_f32()
+}
+
+pub fn mul1_codebook() -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(65536u64)
+    let i = 0u64
+    while i < 65536u64 {
+        out.push(mul1_value(i.to_u16()))
+        i += 1u64
+    }
+    out
+}
+
+fn ngram_word(packed: [u8], w: u64) -> u16 {
+    let at = w * 2u64
+    packed[at].to_u16() | (packed[at + 1u64].to_u16() << 8u16)
+}
+
+fn ngram_sym(packed: [u8], k: u64, n_words: u64, mask: u32, i: u64) -> u32 {
+    let bit = i * k
+    let w = 1u64 + bit / 16u64
+    let window = ngram_word(packed, w).to_u32()
+    if w + 1u64 < n_words {
+        window = window | (ngram_word(packed, w + 1u64).to_u32() << 16u32)
+    }
+    let shift = (bit & 15u64).to_u32()
+    (window >> shift) & mask
+}
+
+/// Decode one ngram ring row; bias empty means absent.
+pub fn decode_ngram_row(packed: [u8], k: u32, bias: [f32], mut out: [f32]) -> () fails { StError } {
+    if k > 255u32 {
+        fail format_error("K must fit u8")
+    }
+    if k < 1u32 || k > 8u32 {
+        let b = std.text.Builder.new()
+        b.push_str("unsupported ngram ring K ")
+        b.push_u64(k.to_u64())
+        fail format_error(b.finish())
+    }
+    if packed.len() < 2u64 || packed.len() % 2u64 != 0u64 {
+        fail format_error("ring row is not a whole u16 count")
+    }
+    let n_words = packed.len() / 2u64
+    let scale = std.f16.from_bits(ngram_word(packed, 0u64)).to_f32()
+    let ku = k.to_u64()
+    let dim = (n_words - 1u64) * 16u64 / ku
+    if out.len() < dim {
+        let b = std.text.Builder.new()
+        b.push_str("row output needs ")
+        b.push_u64(dim)
+        b.push_str(" slots, got ")
+        b.push_u64(out.len())
+        fail format_error(b.finish())
+    }
+    let mask = ((1u32 << k) - 1u32)
+    let taps = (16u64 + ku - 1u64) / ku
+    let state = 0u32
+    let j = 0u64
+    while j < taps {
+        let idx = (dim - (j % dim)) % dim
+        state = state | (ngram_sym(packed, ku, n_words, mask, idx) << (j * ku).to_u32())
+        j += 1u64
+    }
+    state = state & 0xffffu32
+    let has_bias = bias.len() > 0u64
+    let i = 0u64
+    while i < dim {
+        let value = mul1_value(state.to_u16()) * scale
+        if has_bias {
+            value = value + bias[i]
+        }
+        out[i] = value
+        let next_idx = (i + 1u64) % dim
+        state = ((state << k) & 0xffffu32) | ngram_sym(packed, ku, n_words, mask, next_idx)
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// page range helpers
+// ---------------------------------------------------------------------------
+
+pub fn whole_pages(start: u64, end: u64, page: u64) -> Option<(i64, i64)> {
+    if page == 0u64 || (page & (page - 1u64)) != 0u64 {
+        return Option.None
+    }
+    if start > u64.MAX - (page - 1u64) {
+        return Option.None
+    }
+    let s = (start + (page - 1u64)) & ~(page - 1u64)
+    let e = end & ~(page - 1u64)
+    if s >= e {
+        return Option.None
+    }
+    if e > i64.MAX.to_u64() {
+        return Option.None
+    }
+    Option.Some((s.to_i64(), (e - s).to_i64()))
+}
+
+pub fn coalesced_spans(mut spans: Vec<(u32, u64, u64)>) -> Vec<(u32, u64, u64)> {
+    spans.sort()
+    let out = Vec.with_capacity<(u32, u64, u64)>(spans.len())
+    let i = 0u64
+    while i < spans.len() {
+        let shard = spans[i].0
+        let start = spans[i].1
+        let end = spans[i].2
+        i += 1u64
+        while i < spans.len() && spans[i].0 == shard && spans[i].1 <= end {
+            if spans[i].2 > end { end = spans[i].2 }
+            i += 1u64
+        }
+        out.push((shard, start, end))
+    }
+    out
+}
+
+pub fn page_size() -> u64 needs { C } {
+    let p = C.getpagesize()
+    if p <= 0i32 { 4096u64 } else { p.to_u64() }
+}
+
+fn advice_number(a: Advice) -> i32 {
+    match a {
+        Advice.Normal => 0i32,
+        Advice.Random => 1i32,
+        Advice.Sequential => 2i32,
+        Advice.WillNeed => 3i32,
+        Advice.DontNeed => 4i32,
+    }
+}
+
+fn std_mmap_advice(a: Advice) -> std.MmapAdvice {
+    match a {
+        Advice.Normal => std.MmapAdvice.Normal,
+        Advice.Random => std.MmapAdvice.Random,
+        Advice.Sequential => std.MmapAdvice.Sequential,
+        Advice.WillNeed => std.MmapAdvice.WillNeed,
+        Advice.DontNeed => std.MmapAdvice.DontNeed,
+    }
+}
+
+/// Align addr+off down and extend len like memmap2::advise, then call madvise.
+fn madvise_range(addr: [u8], off: u64, len: u64, advice: Advice) -> i32 needs { C } {
+    if len == 0u64 || off >= addr.len() { return -1i32 }
+    let page = page_size()
+    if page == 0u64 { return -1i32 }
+    let alignment = off % page
+    let aligned_off = off - alignment
+    let aligned_len = len + alignment
+    let avail = addr.len() - aligned_off
+    if aligned_len > avail { aligned_len = avail }
+    if aligned_len == 0u64 { return 0i32 }
+    let slice = addr[aligned_off..aligned_off + aligned_len]
+    C.madvise(slice, aligned_len, advice_number(advice))
+}
+
+fn close_map_quiet(move m: std.ReadMap) {
+    let _ = try { m.close()? } catch { std.os.Errno { .. } => () }
+}
+
+pub fn Shard.close(move s: Shard) {
+    close_map_quiet(move s.map)
+}

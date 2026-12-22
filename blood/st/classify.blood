@@ -1,0 +1,307 @@
+namespace st
+
+const NO_ID: u32 = 0xffffffffu32
+
+fn last_dot_opt(name: [u8]) -> Option<u64> {
+    if name.len() == 0u64 { return Option.None }
+    let i = name.len()
+    while i > 0u64 {
+        i -= 1u64
+        if name[i] == '.' { return Option.Some(i) }
+    }
+    Option.None
+}
+
+fn tail_eq(name: [u8], from: u64, lit: str) -> bool {
+    if from > name.len() || name.len() - from != lit.len() {
+        return false
+    }
+    let i = 0u64
+    while i < lit.len() {
+        if name[from + i] != std.text.byte(lit, i) { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn base_slot_index(mut by_base: Map<str, u64>, mut slots: Vec<[u32; 3]>, base: str) -> u64 {
+    match std.Map.index_of_str_opt(by_base, base) {
+        Option.Some(i) => i,
+        Option.None => {
+            let i = slots.len()
+            slots.push([NO_ID, NO_ID, NO_ID])
+            by_base.insert_str_view(base, i)
+            i
+        },
+    }
+}
+
+pub fn ModelDir.classify(mut md: ModelDir) -> () {
+    let by_base = Map.new<str, u64>()
+    let slots = Vec.new<[u32; 3]>()
+    let trellis_ids = Vec.new<(str, u32, core.Exl3K, u32, u32)>()
+    let n = md.tensors.len()
+    let id = 0u64
+    while id < n {
+        match last_dot_opt(md.tensors[id].name) {
+            Option.Some(dot) => {
+                if tail_eq(md.tensors[id].name, dot + 1u64, "trellis") {
+                    let shp_len = md.tensors[id].shape.len()
+                    if shp_len > 0u64 {
+                        let words = md.tensors[id].shape[shp_len - 1u64]
+                        match exl3_k(words) {
+                            Option.Some(k) => {
+                                let rows = md.tensors[id].shape[0].saturating_mul(16u32)
+                                let cols = if shp_len > 1u64 {
+                                    md.tensors[id].shape[1].saturating_mul(16u32)
+                                } else {
+                                    0u32
+                                }
+                                let base = md.tensors[id].name[0..dot]
+                                trellis_ids.push((base.clone(), id.to_u32(), k, rows, cols))
+                                let idx = base_slot_index(mut by_base, mut slots, base.clone())
+                                slots[idx][0] = id.to_u32()
+                            },
+                            Option.None => (),
+                        }
+                    }
+                } else if tail_eq(md.tensors[id].name, dot + 1u64, "suh") {
+                    let base = md.tensors[id].name[0..dot]
+                    let idx = base_slot_index(mut by_base, mut slots, base)
+                    slots[idx][1] = id.to_u32()
+                } else if tail_eq(md.tensors[id].name, dot + 1u64, "svh") {
+                    let base = md.tensors[id].name[0..dot]
+                    let idx = base_slot_index(mut by_base, mut slots, base)
+                    slots[idx][2] = id.to_u32()
+                }
+            },
+            Option.None => (),
+        }
+        id += 1u64
+    }
+
+    let exl3 = Vec.with_capacity<Exl3Tensor>(trellis_ids.len())
+    for item in move trellis_ids {
+        let (base, trellis, k, rows, cols) = item
+        let suh: Option<u32> = Option.None
+        let svh: Option<u32> = Option.None
+        match std.Map.index_of_str_opt(by_base, base) {
+            Option.Some(idx) => {
+                let s0 = slots[idx]
+                if s0[1] != NO_ID { suh = Option.Some(s0[1]) }
+                if s0[2] != NO_ID { svh = Option.Some(s0[2]) }
+            },
+            Option.None => (),
+        }
+        exl3.push(Exl3Tensor {
+            base: move base,
+            k: k,
+            rows: rows,
+            cols: cols,
+            trellis: trellis,
+            suh: suh,
+            svh: svh,
+        })
+    }
+    md.exl3 = exl3
+
+    // Routed experts: ...experts.<E>.<role> groups.
+    let group_map = Map.new<str, u64>()
+    let group_meta = Vec.new<(u32, u32)>()
+    let group_slots = Vec.new<[u32; 3]>()
+    let e = 0u64
+    while e < md.exl3.len() {
+        let base = md.exl3[e].base.clone()
+        let segs = std.text.split_views(base, ".")
+        let found = -1i64
+        let j = 0u64
+        while j < segs.len() {
+            if segs[j] == "experts" {
+                found = j.to_i64()
+                break
+            }
+            j += 1u64
+        }
+        if found >= 2i64 && found.to_u64() + 2u64 < segs.len() {
+            let fi = found.to_u64()
+            let role = segs[fi + 2u64]
+            let slot_opt: Option<u64> = if role == "gate_proj" {
+                Option.Some(0u64)
+            } else if role == "up_proj" {
+                Option.Some(1u64)
+            } else if role == "down_proj" {
+                Option.Some(2u64)
+            } else {
+                Option.None
+            }
+            if slot_opt is .Some(slot) {
+                let layer_opt: Option<u32> = parse_u32_opt(segs[fi - 2u64])
+                let expert_opt: Option<u32> = parse_u32_opt(segs[fi + 1u64])
+                match layer_opt {
+                    Option.Some(layer) => {
+                        match expert_opt {
+                            Option.Some(expert) => {
+                                let end2 = 0u64
+                                let kk = 0u64
+                                while kk <= fi + 1u64 {
+                                    end2 += segs[kk].len()
+                                    if kk < fi + 1u64 { end2 += 1u64 }
+                                    kk += 1u64
+                                }
+                                let key = base[0..end2]
+                                let gi = match std.Map.index_of_str_opt(group_map, key) {
+                                    Option.Some(i) => i,
+                                    Option.None => {
+                                        let i = group_slots.len()
+                                        group_slots.push([NO_ID, NO_ID, NO_ID])
+                                        group_meta.push((layer, expert))
+                                        group_map.insert_str_view(key, i)
+                                        i
+                                    },
+                                }
+                                group_slots[gi][slot] = e.to_u32()
+                            },
+                            Option.None => (),
+                        }
+                    },
+                    Option.None => (),
+                }
+            }
+        }
+        e += 1u64
+    }
+    let experts = Vec.with_capacity<ExpertDesc>(group_slots.len())
+    let gi = 0u64
+    while gi < group_slots.len() {
+        let s = group_slots[gi]
+        if s[0] != NO_ID && s[1] != NO_ID && s[2] != NO_ID {
+            let meta = group_meta[gi]
+            experts.push(ExpertDesc {
+                layer: meta.0,
+                expert: meta.1,
+                gate: md.exl3[s[0].to_u64()].clone(),
+                up: md.exl3[s[1].to_u64()].clone(),
+                down: md.exl3[s[2].to_u64()].clone(),
+            })
+        }
+        gi += 1u64
+    }
+    experts.sort_by { a, b => match std.Ord.cmp(a.layer, b.layer) {
+        std.Ordering.Less => std.Ordering.Less,
+        std.Ordering.Greater => std.Ordering.Greater,
+        std.Ordering.Equal => match std.Ord.cmp(a.expert, b.expert) {
+            std.Ordering.Less => std.Ordering.Less,
+            std.Ordering.Greater => std.Ordering.Greater,
+            std.Ordering.Equal => std.text.cmp(a.gate.base, b.gate.base),
+        },
+    } }
+    md.experts = experts
+    md.build_ngram()
+}
+
+fn ngram_shard_num(name: [u8]) -> Option<u32> {
+    let n = name.len()
+    if n < 6u64 { return Option.None }
+    let pos = -1i64
+    let i = n - 6u64
+    loop {
+        if name[i] == 's' && name[i + 1u64] == 'h' && name[i + 2u64] == 'a'
+            && name[i + 3u64] == 'r' && name[i + 4u64] == 'd' && name[i + 5u64] == '_' {
+            pos = i.to_i64()
+            break
+        }
+        if i == 0u64 { break }
+        i -= 1u64
+    }
+    if pos < 0i64 { return Option.None }
+    let start = pos.to_u64() + 6u64
+    let at = start
+    let val = 0u64
+    let count = 0u64
+    while at < n && name[at] != '.' {
+        let c = name[at]
+        if c < '0' || c > '9' { return Option.None }
+        let d = (c - '0').to_u64()
+        if val > (u32.MAX.to_u64() - d) / 10u64 { return Option.None }
+        val = val * 10u64 + d
+        count += 1u64
+        at += 1u64
+    }
+    if count == 0u64 { return Option.None }
+    Option.Some(val.to_u32())
+}
+
+fn meta_u32(meta: Map<str, str>, key: str, fallback: u32) -> u32 {
+    match std.Map.get_cloned_str(meta, key) {
+        Option.Some(v) => parse_u32_opt(v) ?? fallback,
+        Option.None => fallback,
+    }
+}
+
+fn meta_u64(meta: Map<str, str>, key: str, fallback: u64) -> u64 {
+    match std.Map.get_cloned_str(meta, key) {
+        Option.Some(v) => parse_u64_opt(v) ?? fallback,
+        Option.None => fallback,
+    }
+}
+
+fn ModelDir.find_suffix(md: ModelDir, suffix: str) -> Option<u32> {
+    let i = 0u64
+    while i < md.tensors.len() {
+        if std.text.ends_with(md.tensors[i].name, suffix) {
+            return Option.Some(i.to_u32())
+        }
+        i += 1u64
+    }
+    Option.None
+}
+
+fn ModelDir.build_ngram(mut md: ModelDir) -> () {
+    let pairs = Vec.new<(u32, u32)>()
+    let i = 0u64
+    while i < md.tensors.len() {
+        if std.text.ends_with(md.tensors[i].name, ".trellis") && std.text.contains(md.tensors[i].name, "ngram_embedding.shard_") {
+            match ngram_shard_num(md.tensors[i].name) {
+                Option.Some(num) => pairs.push((num, i.to_u32())),
+                Option.None => (),
+            }
+        }
+        i += 1u64
+    }
+    pairs.sort()
+    if pairs.len() == 0u64 {
+        return
+    }
+    let shards = Vec.with_capacity<u32>(pairs.len())
+    for pair in pairs {
+        shards.push(pair.1)
+    }
+    let trellis_id = shards[0].to_u64()
+    let trellis_rows = if md.tensors[trellis_id].shape.len() > 0u64 {
+        md.tensors[trellis_id].shape[0]
+    } else {
+        0u32
+    }
+    let trellis_cols = if md.tensors[trellis_id].shape.len() > 1u64 {
+        md.tensors[trellis_id].shape[1]
+    } else {
+        0u32
+    }
+    let k = meta_u32(md.metadata, "K", 4u32)
+    let row_dim = meta_u32(md.metadata, "row_dim", trellis_cols)
+    let rows = meta_u64(md.metadata, "rows", trellis_rows.to_u64())
+    let shard_rows = meta_u32(md.metadata, "shard_rows", trellis_rows)
+    let head_bias = md.find_suffix("ngram_embedding.head_bias")
+    let head_offsets = md.find_suffix("ngram_embedding.head_offsets")
+    let head_vocab_sizes = md.find_suffix("ngram_embedding.head_vocab_sizes")
+    md.ngram = Option.Some(NgramTable {
+        k: k,
+        row_dim: row_dim,
+        rows: rows,
+        shard_rows: shard_rows,
+        shards: shards,
+        head_bias: head_bias,
+        head_offsets: head_offsets,
+        head_vocab_sizes: head_vocab_sizes,
+    })
+}

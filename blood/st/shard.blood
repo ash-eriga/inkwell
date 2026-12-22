@@ -1,0 +1,595 @@
+namespace st
+
+struct HeaderTensor {
+    dtype: StDType,
+    shape: [u64; 8],
+    n_shape: u64,
+    data_offsets: (u64, u64),
+}
+
+struct Header {
+    metadata: Option<Map<str, str>>,
+    tensors: Vec<(str, HeaderTensor)>,
+}
+
+pub struct ParsedTensor {
+    pub dtype: StDType,
+    pub shape: Vec<u32>,
+    pub offset: u64,
+    pub len: u64,
+}
+
+pub struct ParsedShard {
+    pub metadata: Map<str, str>,
+    pub tensors: Vec<(str, ParsedTensor)>,
+}
+
+struct HeaderScanner {
+    b: [u8],
+    at: u64,
+}
+
+fn HeaderScanner.err(p: HeaderScanner, what: str) -> StError {
+    let b = std.text.Builder.new()
+    b.push_str(what)
+    b.push_str(" at byte ")
+    b.push_u64(p.at)
+    StError { kind: StErrorKind.Format, detail: b.finish(), path: "" }
+}
+
+fn HeaderScanner.skip_ws(mut p: HeaderScanner) -> () {
+    while p.at < p.b.len() {
+        let c = p.b[p.at]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            p.at += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+fn HeaderScanner.expect(mut p: HeaderScanner, c: u8, what: str) -> () fails { StError } {
+    p.skip_ws()
+    if p.at < p.b.len() && p.b[p.at] == c {
+        p.at += 1u64
+        return
+    }
+    fail p.err(what)
+}
+
+fn hex_digit(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' {
+        Option.Some((c - '0').to_u32())
+    } else if c >= 'a' && c <= 'f' {
+        Option.Some((c - 'a').to_u32() + 10u32)
+    } else if c >= 'A' && c <= 'F' {
+        Option.Some((c - 'A').to_u32() + 10u32)
+    } else {
+        Option.None
+    }
+}
+
+fn HeaderScanner.string(mut p: HeaderScanner) -> str fails { StError } {
+    p.expect('"', "expected string")?
+    let out = std.text.Builder.new()
+    loop {
+        let start = p.at
+        let stop = p.at
+        while stop < p.b.len() {
+            let c = p.b[stop]
+            if c == '"' || c == '\\' || c >= 0x80u8 { break }
+            stop += 1u64
+        }
+        if stop > start {
+            let run = p.b[start..stop]
+            let _ = out.push_utf8(run) ?? ()
+            p.at = stop
+        }
+        if p.at >= p.b.len() {
+            fail p.err("unterminated string")
+        }
+        let ch = p.b[p.at]
+        if ch == '"' {
+            p.at += 1u64
+            return out.finish()
+        } else if ch == '\\' {
+            p.at += 1u64
+            if p.at >= p.b.len() {
+                fail p.err("bad escape")
+            }
+            let esc = p.b[p.at]
+            p.at += 1u64
+            if esc == '"' || esc == '\\' || esc == '/' {
+                out.push_byte(esc)
+            } else if esc == 'b' {
+                out.push_byte(8u8)
+            } else if esc == 'f' {
+                out.push_byte(12u8)
+            } else if esc == 'n' {
+                out.push_byte(10u8)
+            } else if esc == 'r' {
+                out.push_byte(13u8)
+            } else if esc == 't' {
+                out.push_byte(9u8)
+            } else if esc == 'u' {
+                if p.at + 4u64 > p.b.len() {
+                    fail p.err("short unicode escape")
+                }
+                let cp = 0u32
+                let k = 0u64
+                while k < 4u64 {
+                    let h = hex_digit(p.b[p.at + k])
+                    if h is .Some(v) {
+                        cp = (cp << 4u32) | v
+                    } else {
+                        fail p.err("bad hex")
+                    }
+                    k += 1u64
+                }
+                p.at += 4u64
+                if cp > 0x10ffffu32 || (cp >= 0xd800u32 && cp <= 0xdfffu32) {
+                    fail p.err("bad code point")
+                }
+                let _ = out.push_scalar(cp)
+            } else {
+                fail p.err("unknown escape")
+            }
+        } else {
+            let len = if ch >= 0xc0u8 && ch <= 0xdfu8 {
+                2u64
+            } else if ch >= 0xe0u8 && ch <= 0xefu8 {
+                3u64
+            } else if ch >= 0xf0u8 && ch <= 0xf7u8 {
+                4u64
+            } else {
+                fail p.err("invalid utf-8 lead byte")
+            }
+            if p.at + len > p.b.len() {
+                fail p.err("truncated utf-8")
+            }
+            let seq = p.b[p.at..p.at + len]
+            if !std.bytes.is_valid_utf8(seq) {
+                fail p.err("invalid utf-8")
+            }
+            let _ = out.push_utf8(seq) ?? ()
+            p.at += len
+        }
+    }
+}
+
+fn HeaderScanner.parse_uint(mut p: HeaderScanner) -> u64 fails { StError } {
+    p.skip_ws()
+    let start = p.at
+    while p.at < p.b.len() && p.b[p.at] >= '0' && p.b[p.at] <= '9' {
+        p.at += 1u64
+    }
+    if p.at == start {
+        fail p.err("expected number")
+    }
+    let val = 0u64
+    let i = start
+    let limit = u64.MAX / 10u64
+    let last = u64.MAX % 10u64
+    while i < p.at {
+        let d = (p.b[i] - '0').to_u64()
+        if val > limit || (val == limit && d > last) {
+            fail p.err("number too large")
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    val
+}
+
+fn HeaderScanner.dtype(mut p: HeaderScanner) -> StDType fails { StError } {
+    p.expect('"', "expected dtype")?
+    let start = p.at
+    while p.at < p.b.len() && p.b[p.at] != '"' {
+        p.at += 1u64
+    }
+    let kw = p.b[start..p.at]
+    let parsed = StDType.from_keyword(kw)
+    if parsed is .Some(d) {
+        p.expect('"', "expected dtype close")?
+        return d
+    }
+    let b = std.text.Builder.new()
+    b.push_str("unknown dtype ")
+    b.push_str(std.text.from_utf8_lossy(kw))
+    fail p.err(b.finish())
+}
+
+fn HeaderScanner.shape(mut p: HeaderScanner) -> ([u64; 8], u64) fails { StError } {
+    p.expect('[', "expected shape")?
+    let out: [u64; 8] = [0u64; 8]
+    let n = 0u64
+    p.skip_ws()
+    if p.at < p.b.len() && p.b[p.at] == ']' {
+        p.at += 1u64
+        return (out, n)
+    }
+    loop {
+        let v = p.parse_uint()?
+        if n >= 8u64 {
+            fail p.err("shape past 8 dims")
+        }
+        out[n] = v
+        n += 1u64
+        p.skip_ws()
+        if p.at >= p.b.len() {
+            fail p.err("expected , or ]")
+        }
+        let c = p.b[p.at]
+        if c == ',' {
+            p.at += 1u64
+        } else if c == ']' {
+            p.at += 1u64
+            return (out, n)
+        } else {
+            fail p.err("expected , or ]")
+        }
+    }
+}
+
+fn HeaderScanner.offsets(mut p: HeaderScanner) -> (u64, u64) fails { StError } {
+    p.expect('[', "expected array")?
+    let first: [u64; 2] = [0u64; 2]
+    let count = 0u64
+    p.skip_ws()
+    if p.at < p.b.len() && p.b[p.at] == ']' {
+        p.at += 1u64
+        fail p.err("empty data_offsets")
+    }
+    loop {
+        let v = p.parse_uint()?
+        if count < 2u64 {
+            first[count] = v
+            count += 1u64
+        }
+        p.skip_ws()
+        if p.at >= p.b.len() {
+            fail p.err("expected , or ]")
+        }
+        let c = p.b[p.at]
+        if c == ',' {
+            p.at += 1u64
+        } else if c == ']' {
+            p.at += 1u64
+            if count == 2u64 {
+                return (first[0], first[1])
+            }
+            fail p.err("short data_offsets")
+        } else {
+            fail p.err("expected , or ]")
+        }
+    }
+}
+
+fn HeaderScanner.skip_value(mut p: HeaderScanner) -> () fails { StError } {
+    p.skip_ws()
+    if p.at >= p.b.len() {
+        fail p.err("expected a JSON value")
+    }
+    let ch = p.b[p.at]
+    if ch == '"' {
+        let _ = p.string()?
+        return
+    } else if ch == '{' {
+        p.at += 1u64
+        p.skip_ws()
+        if p.at < p.b.len() && p.b[p.at] == '}' {
+            p.at += 1u64
+            return
+        }
+        loop {
+            let _ = p.string()?
+            p.expect(':', "expected :")?
+            p.skip_value()?
+            p.skip_ws()
+            if p.at >= p.b.len() {
+                fail p.err("expected , or }")
+            }
+            let c = p.b[p.at]
+            if c == ',' {
+                p.at += 1u64
+            } else if c == '}' {
+                p.at += 1u64
+                return
+            } else {
+                fail p.err("expected , or }")
+            }
+        }
+    } else if ch == '[' {
+        p.at += 1u64
+        p.skip_ws()
+        if p.at < p.b.len() && p.b[p.at] == ']' {
+            p.at += 1u64
+            return
+        }
+        loop {
+            p.skip_value()?
+            p.skip_ws()
+            if p.at >= p.b.len() {
+                fail p.err("expected , or ]")
+            }
+            let c = p.b[p.at]
+            if c == ',' {
+                p.at += 1u64
+            } else if c == ']' {
+                p.at += 1u64
+                return
+            } else {
+                fail p.err("expected , or ]")
+            }
+        }
+    } else if ch == 't' || ch == 'f' || ch == 'n' {
+        while p.at < p.b.len() {
+            let c = p.b[p.at]
+            let alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            if !alpha { break }
+            p.at += 1u64
+        }
+        return
+    } else if ch == '-' || (ch >= '0' && ch <= '9') {
+        let _ = p.parse_uint()?
+        return
+    }
+    fail p.err("expected a JSON value")
+}
+
+fn parse_header(bytes: [u8]) -> Header fails { StError } {
+    let p = HeaderScanner { b: bytes, at: 0u64 }
+    let meta_opt: Option<Map<str, str>> = Option.None
+    let tensors = Vec.new<(str, HeaderTensor)>()
+    p.expect('{', "expected object")?
+    p.skip_ws()
+    if p.at < p.b.len() && p.b[p.at] == '}' {
+        p.at += 1u64
+        return Header { metadata: meta_opt, tensors: tensors }
+    }
+    loop {
+        let key = p.string()?
+        p.expect(':', "expected :")?
+        if key == "__metadata__" {
+            let meta = Map.new<str, str>()
+            p.expect('{', "expected object")?
+            p.skip_ws()
+            if p.at < p.b.len() && p.b[p.at] == '}' {
+                p.at += 1u64
+            } else {
+                loop {
+                    let k = p.string()?
+                    p.expect(':', "expected :")?
+                    let v = p.string()?
+                    meta.put(move k, move v)
+                    p.skip_ws()
+                    if p.at >= p.b.len() {
+                        fail p.err("expected , or }")
+                    }
+                    let c = p.b[p.at]
+                    if c == ',' {
+                        p.at += 1u64
+                    } else if c == '}' {
+                        p.at += 1u64
+                        break
+                    } else {
+                        fail p.err("expected , or }")
+                    }
+                }
+            }
+            meta_opt = Option.Some(move meta)
+        } else {
+            let dtype = StDType.F32
+            let shape: [u64; 8] = [0u64; 8]
+            let n_shape = 0u64
+            let data_offsets = (0u64, 0u64)
+            p.expect('{', "expected object")?
+            p.skip_ws()
+            if p.at < p.b.len() && p.b[p.at] == '}' {
+                p.at += 1u64
+            } else {
+                loop {
+                    let field = p.string()?
+                    p.expect(':', "expected :")?
+                    if field == "dtype" {
+                        dtype = p.dtype()?
+                    } else if field == "shape" {
+                        let pair = p.shape()?
+                        shape = pair.0
+                        n_shape = pair.1
+                    } else if field == "data_offsets" {
+                        data_offsets = p.offsets()?
+                    } else {
+                        p.skip_value()?
+                    }
+                    p.skip_ws()
+                    if p.at >= p.b.len() {
+                        fail p.err("expected , or }")
+                    }
+                    let c = p.b[p.at]
+                    if c == ',' {
+                        p.at += 1u64
+                    } else if c == '}' {
+                        p.at += 1u64
+                        break
+                    } else {
+                        fail p.err("expected , or }")
+                    }
+                }
+            }
+            tensors.push((move key, HeaderTensor {
+                dtype: dtype,
+                shape: shape,
+                n_shape: n_shape,
+                data_offsets: data_offsets,
+            }))
+        }
+        p.skip_ws()
+        if p.at >= p.b.len() {
+            fail p.err("expected , or }")
+        }
+        let c = p.b[p.at]
+        if c == ',' {
+            p.at += 1u64
+        } else if c == '}' {
+            p.at += 1u64
+            break
+        } else {
+            fail p.err("expected , or }")
+        }
+    }
+    Header { metadata: meta_opt, tensors: tensors }
+}
+
+enum ParseOutcome {
+    Ok { data_start: u64, parsed: ParsedShard },
+    Err { err: StError },
+}
+
+fn parse_shard_body(path: str, map: std.ReadMap) -> ParseOutcome {
+    let outcome = try {
+        let view = map.view_of()
+        if view.len() < 8u64 {
+            let b = std.text.Builder.new()
+            b.push_str("shard ")
+            b.push_str(path)
+            b.push_str(" is too small")
+            fail format_error(b.finish())
+        }
+        let header_len = std.bytes.load_u64_le(view, 0u64)
+        let end = if header_len > u64.MAX - 8u64 {
+            view.len()
+        } else {
+            let want = 8u64 + header_len
+            if want < view.len() { want } else { view.len() }
+        }
+        let header = match p_parse_header(view[8u64..end]) {
+            ParseOutcomeHeader.Ok { header: h } => h,
+            ParseOutcomeHeader.Err { err: e } => {
+                let b = std.text.Builder.new()
+                b.push_str("shard ")
+                b.push_str(path)
+                b.push_str(" header: ")
+                b.push_str(e.detail)
+                fail format_error(b.finish())
+            }
+        }
+        let Header { metadata: meta_opt, tensors: hts } = header
+        let file_len = view.len()
+        let data_start = end
+        let parsed_tensors = Vec.with_capacity<(str, ParsedTensor)>(hts.len())
+        for item in move hts {
+            let (name, h) = item
+            let offset = h.data_offsets.0
+            let stop = h.data_offsets.1
+            let avail = file_len.saturating_sub(data_start)
+            if stop < offset || stop > avail {
+                let b = std.text.Builder.new()
+                b.push_str("shard ")
+                b.push_str(path)
+                b.push_str(" tensor ")
+                b.push_str(name)
+                b.push_str(" has an out-of-file range")
+                fail format_error(b.finish())
+            }
+            let i = 0u64
+            while i < h.n_shape {
+                if h.shape[i] > u32.MAX.to_u64() {
+                    let b = std.text.Builder.new()
+                    b.push_str("shard ")
+                    b.push_str(path)
+                    b.push_str(" tensor ")
+                    b.push_str(name)
+                    b.push_str(" has a dim past u32")
+                    fail format_error(b.finish())
+                }
+                i += 1u64
+            }
+            let numel = 1u64
+            let j = 0u64
+            while j < h.n_shape {
+                numel = sat_mul_u64(numel, h.shape[j])
+                j += 1u64
+            }
+            let bytes = sat_mul_u64(numel, h.dtype.size())
+            if bytes > stop - offset {
+                let b = std.text.Builder.new()
+                b.push_str("shard ")
+                b.push_str(path)
+                b.push_str(" tensor ")
+                b.push_str(name)
+                b.push_str(" stores less than its shape")
+                fail format_error(b.finish())
+            }
+            let shape = Vec.with_capacity<u32>(h.n_shape)
+            let k = 0u64
+            while k < h.n_shape {
+                shape.push(h.shape[k].to_u32())
+                k += 1u64
+            }
+            parsed_tensors.push((move name, ParsedTensor {
+                dtype: h.dtype,
+                shape: shape,
+                offset: offset,
+                len: stop - offset,
+            }))
+        }
+        let meta = match meta_opt {
+            Option.Some(m) => m,
+            Option.None => Map.new<str, str>(),
+        }
+        ParseOutcome.Ok {
+            data_start: data_start,
+            parsed: ParsedShard { metadata: meta, tensors: parsed_tensors },
+        }
+    } catch {
+        StError { kind, detail, path: p } => ParseOutcome.Err {
+            err: StError { kind: kind, detail: detail, path: p },
+        },
+    }
+    outcome
+}
+
+// helper: we need to raise a StError inside try from a parsed Header without
+// storing a failure value in a local.
+fn p_parse_header(bytes: [u8]) -> ParseOutcomeHeader {
+    let outcome = try {
+        ParseOutcomeHeader.Ok { header: parse_header(bytes)? }
+    } catch {
+        StError { kind, detail, path: p } => ParseOutcomeHeader.Err {
+            err: StError { kind: kind, detail: detail, path: p },
+        },
+    }
+    outcome
+}
+
+enum ParseOutcomeHeader {
+    Ok { header: Header },
+    Err { err: StError },
+}
+
+pub fn parse_shard(path: str) -> (Shard, ParsedShard) needs { std.sys.Fs } fails { StError } {
+    let osp = std.path.OsPath.from_str(path)
+    let map_opt = try {
+        Option.Some(std.sys.Fs.mmap_ro_os(osp)?)
+    } catch {
+        std.sys.IoError { kind, path: p } => {
+            fail StError { kind: StErrorKind.Io, detail: io_kind_name(kind), path: p }
+        }
+    }
+    let map = match map_opt {
+        Option.Some(m) => m,
+        Option.None => return fail format_error("mmap failed"),
+    }
+    let outcome = parse_shard_body(path, map)
+    match outcome {
+        ParseOutcome.Ok { data_start, parsed } => {
+            let shard = Shard { map: map, path: path.clone(), data_start: data_start }
+            (shard, parsed)
+        },
+        ParseOutcome.Err { err } => {
+            close_map_quiet(move map)
+            fail err
+        },
+    }
+}
