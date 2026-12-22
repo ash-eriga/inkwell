@@ -30,10 +30,7 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
     let xn = scratch.all("xn");
     let compact = scratch.all("mixed");
     let norm_embed = scratch.all("q");
-    inkwell_cuda::sys::memcpy_2d_async(
-        compact.as_ptr().cast(), width, embeddings.as_const_ptr().cast(), residual,
-        width, rows, inkwell_cuda::sys::MEMCPY_D2D, stream.raw(),
-    )?;
+    compact.copy_2d_d2d(width, &embeddings, residual, width, rows, stream)?;
     k::grouped_norm(&previous, &m.norm_hidden.w, &xn, rows * k::HC_MULT,
         k::HC_MULT, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::ParallelF32, stream)?;
     k::grouped_norm(&compact, &m.norm_embed.w, &norm_embed, rows,

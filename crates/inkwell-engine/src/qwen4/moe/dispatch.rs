@@ -22,6 +22,12 @@ impl Route {
         pending.extend(self.inflight_slots.iter().copied());
         self.slots.iter().map(|slot| pending.contains(slot)).collect()
     }
+
+    /// Whether any drawn slot has a weight transfer in flight (demand fill
+    /// or speculative prefetch).
+    pub(super) fn has_pending_transfers(&self) -> bool {
+        !self.fills.is_empty() || !self.inflight_slots.is_empty()
+    }
 }
 
 #[test]
@@ -33,6 +39,25 @@ fn fill_waves_cover_original_pairs_and_hits_do_not_alias_writes() {
     assert_eq!(hits, [0, 2, 3]);
     assert_eq!(misses, [1, 4]);
     assert!(hits.iter().all(|&i| route.fills.iter().all(|&(_, _, dst)| dst != route.slots[i])));
+}
+
+#[test]
+fn pending_transfers_cover_fills_and_inflight_prefetch_slots() {
+    let mut route = Route {
+        ids: vec![7, 8, 9],
+        slots: vec![3, 5, 4],
+        fills: Vec::new(),
+        inflight_slots: Vec::new(),
+        staged: false,
+        scan: false,
+    };
+    assert!(!route.has_pending_transfers());
+    route.fills.push((0, 8, 5));
+    assert!(route.has_pending_transfers());
+    route.fills.clear();
+    route.inflight_slots.push(5);
+    assert!(route.has_pending_transfers());
+    assert_eq!(route.fill_mask(), [false, true, false]);
 }
 
 /// The router's draws to the host: one D2H sync plus the pager's slot
@@ -175,11 +200,11 @@ pub fn experts_forward(
         stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, route.scan, None)?;
     }
     // The bank writes land on the h2d stream; the event the compute stream
-    // waits on orders them before the miss decodes below read the bank, and
-    // bounds the staged pinned blocks before the ring rewinds. The host
-    // moves on immediately: the copy tail overlaps the hit chains still
-    // running on the compute stream.
-    if !fills.is_empty() {
+    // waits on orders them (and any still-in-flight prefetched slots) before
+    // the miss decodes below read the bank, and bounds the staged pinned
+    // blocks before the ring rewinds. The host moves on immediately: the
+    // copy tail overlaps the hit chains still running on the compute stream.
+    if route.has_pending_transfers() {
         ev.record(h2d)?;
         compute.wait_event(ev)?;
     }

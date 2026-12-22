@@ -75,7 +75,7 @@ pub(super) fn run_fused(
     }
     let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, None)?;
     let slice = descriptors.range(0, stride);
-    if route.fills.is_empty() && route.inflight_slots.is_empty() {
+    if !route.has_pending_transfers() {
         prep.upload(&slice, compute)?;
     } else {
         prep.upload(&slice, h2d)?;

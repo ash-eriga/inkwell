@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use inkwell_core::{Error, Result};
 
+use crate::stream::CudaStream;
 use crate::sys;
 
 /// `MiB` in bytes.
@@ -82,6 +83,62 @@ impl DeviceSlice {
             len,
         }
     }
+
+    /// Stream-ordered 2D D2D copy into this slice: `height` rows of `width`
+    /// bytes with byte row pitches `dst_pitch` and `src_pitch`.
+    ///
+    /// # Errors
+    /// [`Error::Invalid`] when a pitch is below `width` or a row extent
+    /// exceeds its slice.
+    pub fn copy_2d_d2d(
+        &self,
+        dst_pitch: usize,
+        src: &DeviceSlice,
+        src_pitch: usize,
+        width: usize,
+        height: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        copy_2d_extent(dst_pitch, width, height, self.len)?;
+        copy_2d_extent(src_pitch, width, height, src.len)?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        // SAFETY: both row extents were validated against the live slices.
+        unsafe {
+            sys::memcpy_2d_async(
+                self.ptr.cast(),
+                dst_pitch,
+                src.ptr.cast_const().cast(),
+                src_pitch,
+                width,
+                height,
+                sys::MEMCPY_D2D,
+                stream.raw(),
+            )
+        }
+    }
+}
+
+/// Validate one side of a 2D copy: `height` rows of `width` bytes starting
+/// at `pitch` intervals must stay within `len` bytes.
+fn copy_2d_extent(pitch: usize, width: usize, height: usize, len: usize) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Ok(());
+    }
+    if pitch < width {
+        return Err(Error::Invalid(format!("2D copy pitch {pitch} below width {width}")));
+    }
+    let extent = (height - 1)
+        .checked_mul(pitch)
+        .and_then(|rows| rows.checked_add(width))
+        .ok_or_else(|| Error::Invalid("2D copy extent overflow".to_owned()))?;
+    if extent > len {
+        return Err(Error::Invalid(format!(
+            "2D copy needs {extent} bytes, slice has {len}"
+        )));
+    }
+    Ok(())
 }
 
 /// Strict bump VRAM arena.
@@ -426,3 +483,6 @@ impl std::fmt::Debug for PinnedRing {
 pub fn mib(n: usize) -> usize {
     n * MIB
 }
+
+#[cfg(test)]
+mod tests;
