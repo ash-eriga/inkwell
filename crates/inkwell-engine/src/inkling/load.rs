@@ -375,7 +375,7 @@ impl InklingEngine {
             route_ev: (0..128).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>()?,
             route_q: std::collections::VecDeque::new(),
             capturing_visit: false,
-            token_exec: [None; 2],
+            token_exec: [None; 3],
             token_mode: false,
             token_slots: Vec::new(),
             block_slots: Vec::new(),
@@ -391,6 +391,14 @@ impl InklingEngine {
             ev_t1: CudaEvent::timing()?,
             ev_t2: CudaEvent::timing()?,
             ev_t3: CudaEvent::timing()?,
+            ev_a0: CudaEvent::timing()?,
+            ev_a1: CudaEvent::timing()?,
+            ev_r0: CudaEvent::timing()?,
+            ev_r1: CudaEvent::timing()?,
+            ev_c0: CudaEvent::timing()?,
+            ev_c1: CudaEvent::timing()?,
+            ev_c2: CudaEvent::timing()?,
+            ev_c3: CudaEvent::timing()?,
         };
         Ok(eng)
     }

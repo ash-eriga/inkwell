@@ -5,6 +5,7 @@ use super::weights::erng;
 use super::staging::{ST_TAU, ST_NKV, ST_ARG, ST_KVOFF, ST_MIX, ST_MIX_SLICE};
 use super::scratch::swa_window_start;
 use super::helpers::FUSED_MOE;
+use super::profile::PROF_GPU;
 
 impl InklingEngine {
 
@@ -183,6 +184,7 @@ impl InklingEngine {
             )?;
         }
         if self.loopcd.is_none() && FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && !PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
         {

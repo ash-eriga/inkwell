@@ -199,6 +199,52 @@ __device__ __forceinline__ void ch2_run_impl(const uint32_t* __restrict__ tb, in
 #undef SG_D
 }
 
+// Dual-row KA=4 (4-bit) stream-decode core for the LoopCD unembed pair: the
+// trellis words and byte-sum windows are decoded once per K tile and feed two
+// input rows, so each output row keeps the exact arithmetic order of
+// ch2_run_impl<4,0,0,false>.
+template <int TN = 0>
+__device__ __forceinline__ void ch2_run_dual_ka4(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                                 int tk_lo, int tk_hi,
+                                                 const float* __restrict__ xs0,
+                                                 const float* __restrict__ xs1,
+                                                 float& a0, float& a1,
+                                                 float& b0, float& b1) {
+    constexpr int KA = 4;
+    constexpr int NW = 8 * KA;
+    const int t = static_cast<int>(threadIdx.x) & 31;
+    constexpr int R = 32 * NW;
+    int B = (8 * t + 1) * KA - 16;
+    if (B < 0) B += R;
+    const int w0 = B >> 5;
+    const size_t stride = static_cast<size_t>(TN ? TN : tn) * NW;
+    const uint32_t* p = tb + static_cast<size_t>(tn_i) * NW;
+    const uint32_t* rp0 = p + static_cast<size_t>(tk_lo) * stride + w0;
+#pragma unroll 4
+    for (int a = tk_lo; a < tk_hi; ++a, rp0 += stride) {
+        const int kb = a * 16 + (t & 3) * 4;
+        const uint32_t W0 = __ldg(rp0);
+        const uint32_t W1 = __shfl_sync(0xffffffffu, W0, (t + 1) & 31);
+        const uint32_t u04 = __funnelshift_l(W1, W0, 20);
+        const uint32_t u26 = __funnelshift_l(W1, W0, 28);
+        const uint32_t p15 = __byte_perm(W0, W1, 0x0765u);
+        const float f0 = ch2_bs_f32(ch2_mul16_hi(u04));
+        const float f1 = ch2_bs_f32(ch2_mul16_hi(p15));
+        const float f2 = ch2_bs_f32(ch2_mul16_hi(u26));
+        const float f3 = ch2_bs_f32(ch2_mul16_hi(W1));
+        const float f4 = ch2_bs_f32(ch2_mul16_lo(u04));
+        const float f5 = ch2_bs_f32(ch2_mul16_lo(p15));
+        const float f6 = ch2_bs_f32(ch2_mul16_lo(u26));
+        const float f7 = ch2_bs_f32(ch2_mul16_lo(W1));
+        const float4 xv0 = *reinterpret_cast<const float4*>(&xs0[kb]);
+        const float4 xv1 = *reinterpret_cast<const float4*>(&xs1[kb]);
+        a0 = fmaf(xv0.x, f0, a0); a0 = fmaf(xv0.y, f1, a0); a0 = fmaf(xv0.z, f2, a0); a0 = fmaf(xv0.w, f3, a0);
+        a1 = fmaf(xv0.x, f4, a1); a1 = fmaf(xv0.y, f5, a1); a1 = fmaf(xv0.z, f6, a1); a1 = fmaf(xv0.w, f7, a1);
+        b0 = fmaf(xv1.x, f0, b0); b0 = fmaf(xv1.y, f1, b0); b0 = fmaf(xv1.z, f2, b0); b0 = fmaf(xv1.w, f3, b0);
+        b1 = fmaf(xv1.x, f4, b1); b1 = fmaf(xv1.y, f5, b1); b1 = fmaf(xv1.z, f6, b1); b1 = fmaf(xv1.w, f7, b1);
+    }
+}
+
 // TN dispatch: the fused-kernel callers see tn 72 (n=1152) or 144 (n=2304);
 // the compile-time stride keeps the row pointers exact-constant offset form.
 template <int KA, int H>

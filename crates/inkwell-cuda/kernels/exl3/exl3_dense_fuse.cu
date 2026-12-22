@@ -330,6 +330,106 @@ extern "C" void inkwell_dense_had_in_n(const float* const* x, const uint16_t* co
                              static_cast<cudaStream_t>(stream)>>>(a);
 }
 
+// Dual-row KA=4 (4-bit) dense GEMV + had_out for the LoopCD unembed pair:
+// one trellis pass feeds the final and reference rows, each bit-identical
+// to a separate inkwell_exl3_gemv_sf_ch2 launch (nky=1).
+__global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2_dual_ka4(
+                                       const uint32_t* __restrict__ trel,
+                                       const float* __restrict__ xh0,
+                                       const float* __restrict__ xh1,
+                                       const uint16_t* __restrict__ svh,
+                                       float* __restrict__ y0,
+                                       float* __restrict__ y1,
+                                       int tk, int tn) {
+    const int n = tn * 16;
+    __shared__ __align__(16) float xs0[SGEMV_DENSE_MAXK];
+    __shared__ __align__(16) float xs1[SGEMV_DENSE_MAXK];
+    __shared__ float red0[8];
+    __shared__ float red1[8];
+    __shared__ float strip0[128];
+    __shared__ float strip1[128];
+    const int e_hi = tk * 16;
+    float s0 = 0.f, s1 = 0.f;
+    for (int e = static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
+        const float v0 = xh0[e];
+        const float v1 = xh1[e];
+        s0 += v0;
+        s1 += v1;
+        const int r = e & 15;
+        const int idx = (e & ~15) + ((r & 7) >> 1) * 4 + (r & 1) + ((r & 8) ? 2 : 0);
+        xs0[idx] = v0;
+        xs1[idx] = v1;
+    }
+#pragma unroll
+    for (int s = 16; s; s >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, s);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, s);
+    }
+    if ((threadIdx.x & 31) == 0) {
+        const int w = static_cast<int>(threadIdx.x) >> 5;
+        red0[w] = s0;
+        red1[w] = s1;
+    }
+    __syncthreads();
+    float sx0 = 0.f, sx1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sx0 += red0[i];
+        sx1 += red1[i];
+    }
+    const int tn_i = blockIdx.x * 8 + (static_cast<int>(threadIdx.x) >> 5);
+    const bool live = tn_i < tn;
+    float a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
+    if (live) ch2_run_dual_ka4<0>(trel, tn, tn_i, 0, tk, xs0, xs1, a0, a1, b0, b1);
+    a0 += __shfl_xor_sync(0xffffffffu, a0, 1); a1 += __shfl_xor_sync(0xffffffffu, a1, 1);
+    a0 += __shfl_xor_sync(0xffffffffu, a0, 2); a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
+    b0 += __shfl_xor_sync(0xffffffffu, b0, 1); b1 += __shfl_xor_sync(0xffffffffu, b1, 1);
+    b0 += __shfl_xor_sync(0xffffffffu, b0, 2); b1 += __shfl_xor_sync(0xffffffffu, b1, 2);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    float kinv, koff;
+    exl3::affine_consts(kinv, koff);
+    const float off0 = koff * sx0;
+    const float off1 = koff * sx1;
+    const bool wr = live && ((lane & 3) == 0);
+    const int scol = (static_cast<int>(threadIdx.x) >> 5) * 16 + (lane >> 2);
+    if (static_cast<int>(threadIdx.x) < 128) strip0[static_cast<int>(threadIdx.x)] = 0.f;
+    if (static_cast<int>(threadIdx.x) < 128) strip1[static_cast<int>(threadIdx.x)] = 0.f;
+    __syncthreads();
+    if (wr) {
+        strip0[scol] = fmaf(kinv, a0, off0);
+        strip0[scol + 8] = fmaf(kinv, a1, off0);
+        strip1[scol] = fmaf(kinv, b0, off1);
+        strip1[scol + 8] = fmaf(kinv, b1, off1);
+    }
+    __syncthreads();
+    const int c = blockIdx.x * 128 + static_cast<int>(threadIdx.x);
+    const bool live128 = static_cast<int>(threadIdx.x) < 128;
+    for (int s = 1; s < 128; s <<= 1) {
+        const bool hi = live128 && ((static_cast<int>(threadIdx.x) & s) != 0);
+        float u0 = 0.f, u1 = 0.f;
+        if (live128) {
+            const int t = static_cast<int>(threadIdx.x);
+            const float a = strip0[hi ? t - s : t];
+            const float b = strip0[hi ? t : t + s];
+            u0 = hi ? a - b : a + b;
+            const float c0 = strip1[hi ? t - s : t];
+            const float d0 = strip1[hi ? t : t + s];
+            u1 = hi ? c0 - d0 : c0 + d0;
+        }
+        __syncthreads();
+        if (live128) {
+            strip0[static_cast<int>(threadIdx.x)] = u0;
+            strip1[static_cast<int>(threadIdx.x)] = u1;
+        }
+        __syncthreads();
+    }
+    if (live128 && c < n) {
+        const float sv = __half2float(__ushort_as_half(svh[c]));
+        y0[c] = strip0[static_cast<int>(threadIdx.x)] * 0.08838834764831845f * sv;
+        y1[c] = strip1[static_cast<int>(threadIdx.x)] * 0.08838834764831845f * sv;
+    }
+}
+
 extern "C" void inkwell_dense_gemv_sf_ch2(const uint32_t* trel, const float* xh,
                                           const uint16_t* svh, float* y, float* t,
                                           int* ctr, int tk, int tn, int ka, int halfk,
@@ -338,6 +438,16 @@ extern "C" void inkwell_dense_gemv_sf_ch2(const uint32_t* trel, const float* xh,
     dim3 gsz(static_cast<unsigned>(nb), static_cast<unsigned>(nky), 1);
     inkwell_exl3_gemv_sf_ch2<<<gsz, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         trel, xh, svh, y, t, ctr, tk, tn, ka, halfk);
+}
+
+extern "C" void inkwell_dense_gemv_sf_ch2_dual_ka4(const uint32_t* trel, const float* xh0,
+                                                 const float* xh1, const uint16_t* svh,
+                                                 float* y0, float* y1, int tk, int tn,
+                                                 void* stream) {
+    const int nb = (tn + 7) / 8;
+    dim3 gsz(static_cast<unsigned>(nb), 1, 1);
+    inkwell_exl3_gemv_sf_ch2_dual_ka4<<<gsz, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        trel, xh0, xh1, svh, y0, y1, tk, tn);
 }
 
 extern "C" void inkwell_dense_gemv_batchf(const void* args, void* stream) {
