@@ -206,6 +206,135 @@ __global__ void argmax_f32_kernel(const float* __restrict__ x,
     }
 }
 
+// ---- per-block radix top-k over vocab logits (sampled MTP draft/verify) ----
+__device__ __forceinline__ unsigned int topk_order_key(float f) {
+    if (!isfinite(f)) {
+        return 0u;
+    }
+    const unsigned int u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+__global__ void topk_f32_kernel(const float* __restrict__ x,
+                                unsigned int* __restrict__ out_id,
+                                float* __restrict__ out_val,
+                                int n, int k) {
+    const int row = blockIdx.y;
+    const int g = gridDim.x;
+    const int tid = threadIdx.x;
+    const int chunk = (n + g - 1) / g;
+    const int lo = blockIdx.x * chunk;
+    const int hi = lo + chunk < n ? lo + chunk : n;
+    const float* rx = x + (size_t)row * n;
+
+    __shared__ int hist[256];
+    __shared__ unsigned int s_prefix;
+    __shared__ int s_rem;
+    __shared__ int s_gt;
+    __shared__ unsigned int s_id[64];
+    __shared__ float s_val[64];
+    __shared__ int warp_cnt[8];
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_rem = k;
+        s_gt = 0;
+    }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (s_rem > 0) {
+            hist[tid] = 0;
+            __syncthreads();
+            const unsigned int mask = shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
+            const unsigned int want = s_prefix;
+            for (int i = lo + tid; i < hi; i += 256) {
+                const unsigned int key = topk_order_key(__ldg(&rx[i]));
+                if (key != 0u && (key & mask) == want) {
+                    atomicAdd(&hist[(key >> shift) & 0xFFu], 1);
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int cum = 0;
+                int chosen = -1;
+                for (int b = 255; b >= 0; --b) {
+                    const int c = hist[b];
+                    if (cum + c >= s_rem) {
+                        chosen = b;
+                        break;
+                    }
+                    cum += c;
+                }
+                if (chosen >= 0) {
+                    s_prefix |= ((unsigned int)chosen << shift);
+                    s_rem -= cum;
+                } else {
+                    s_prefix = 0u;
+                    s_rem = 0;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const unsigned int thresh = s_prefix;
+    for (int i = lo + tid; i < hi; i += 256) {
+        const float v = __ldg(&rx[i]);
+        const unsigned int key = topk_order_key(v);
+        if (key != 0u && key > thresh) {
+            const int pos = atomicAdd(&s_gt, 1);
+            if (pos < k) {
+                s_id[pos] = (unsigned int)i;
+                s_val[pos] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (thresh != 0u) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        for (int base = lo; base < hi && s_gt < k; base += 256) {
+            const int idx = base + tid;
+            const float v = idx < hi ? __ldg(&rx[idx]) : 0.0f;
+            const bool eq = idx < hi && topk_order_key(v) == thresh;
+            const unsigned int mask = __ballot_sync(0xffffffffu, eq);
+            if (lane == 0) {
+                warp_cnt[warp] = __popc(mask);
+            }
+            __syncthreads();
+            if (eq) {
+                int w_off = 0;
+                for (int w = 0; w < warp; ++w) {
+                    w_off += warp_cnt[w];
+                }
+                const int rank = w_off + __popc(mask & ((1u << lane) - 1u));
+                const int pos = s_gt + rank;
+                if (pos < k) {
+                    s_id[pos] = (unsigned int)idx;
+                    s_val[pos] = v;
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                int tot = 0;
+                for (int w = 0; w < 8; ++w) {
+                    tot += warp_cnt[w];
+                }
+                s_gt += tot;
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < k) {
+        const size_t out_at = ((size_t)row * g + blockIdx.x) * k + tid;
+        out_id[out_at] = tid < s_gt ? s_id[tid] : 0xffffffffu;
+        out_val[out_at] = tid < s_gt ? s_val[tid] : -INFINITY;
+    }
+}
+
 // ---- token embedding gather (M = 1..4 rows, MTP verify) ----
 //
 // Rows `tokens[r]` of a [vocab][n_embd] bf16 or fp16 table are written to
@@ -1078,6 +1207,16 @@ void inkwell_argmax_f32(const float* x, unsigned int* out_id, float* out_val,
     if (g < 1) g = 1;
     const dim3 grid((unsigned)g, (unsigned)rows);
     argmax_f32_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(x, out_id, out_val, n);
+}
+
+void inkwell_topk_f32(const float* x, unsigned int* out_id, float* out_val,
+                      int n, int rows, int k, void* stream) {
+    if (rows <= 0 || rows > ARGMAX_MAX_ROWS || n <= 0 || k <= 0 || k > 64) return;
+    int g = (n + 2047) / 2048;
+    if (g > 32) g = 32;
+    if (g < 1) g = 1;
+    const dim3 grid((unsigned)g, (unsigned)rows);
+    topk_f32_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(x, out_id, out_val, n, k);
 }
 
 void inkwell_embed_gather_bf16(const void* table, const int* tokens, void* out,
