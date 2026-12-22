@@ -1,6 +1,7 @@
 # External Inkwell evaluation harness
 
-`eval/` is an external, black-box paired evaluator for Inkwell. It drives the
+`eval/` is an external, black-box paired evaluator for Inkwell and the single
+benchmark suite for both Qwen4 and Inkling. It drives the
 production `inkwell serve` surface, measures time with its own monotonic
 clock, and grades completed artifacts outside the candidate process. It imports
 no engine crate, calls no `bench`/example binary, and does not build Inkwell.

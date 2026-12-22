@@ -30,17 +30,13 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if git rev-parse --verify HEAD >/dev/null 2>&1; then git diff --cached --check; fi
 fi
 
-stage "Official benchmark guards"
-bash scripts/test-hillclimb-guards.sh
-bash -n scripts/official-bench.sh
-for temperature in 0 0.0; do
-    rc=0
-    bash scripts/official-bench.sh --temperature "$temperature" || rc=$?
-    if [ "$rc" -ne 2 ]; then
-        echo "expected exit 2 for temperature $temperature, got $rc" >&2
-        exit 1
-    fi
-done
+# CI runs the evaluator tests in its own job with the browser and Pi dependencies.
+if [ "${SKIP_EVAL_TESTS:-0}" = 1 ]; then
+    stage "Unified evaluator suite (skipped)"
+else
+    stage "Unified evaluator suite"
+    python3 -B -m unittest discover -s eval/tests -q
+fi
 
 set -- inkwell-core inkwell-st inkwell-tokenizer inkwell-sampler inkwell-pager
 stage "Locked CPU tests"
