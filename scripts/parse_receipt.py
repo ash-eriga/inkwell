@@ -126,6 +126,8 @@ def gpu_receipt(a):
             reasons = [f"missing required IDs: {', '.join(missing) or 'none'}"]
             if len(ignored_ids) != counts["ignored"]:
                 reasons.append(f"ignored inventory mismatch: {len(ignored_ids)} listed vs {counts['ignored']} reported")
+            if len(passed_ids) != counts["passed"]:
+                reasons.append(f"passed inventory mismatch: {len(passed_ids)} listed vs {counts['passed']} reported")
             if unexpected_ignored:
                 reasons.append(f"unexpected ignored tests: {', '.join(unexpected_ignored)}")
             result["reason"] = "incomplete native CUDA test inventory; " + "; ".join(reasons)
