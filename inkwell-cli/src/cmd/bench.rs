@@ -4,6 +4,22 @@ use crate::chat_template::{encode_parts, render_parts, ChatMessage};
 use super::args::{suggest, next_val, parse_ctx, parse_count, is_sampling_flag, apply_sampling};
 use super::run::{load_config, configured_args, load_backend};
 
+/// Built-in realistic coding benchmark prompt (~350 tokens) that exercises
+/// multi-hundred-token prefill and sustained 512-token code generation.
+const BUILTIN_PROMPT: &str = "\
+Build a complete, self-contained single-file HTML/CSS/JavaScript landing page for a local-first developer observability tool called \"PulseGrid\".
+
+Requirements:
+1. Semantic HTML5 structure with a sticky responsive top navigation bar (brand mark, section links, mobile hamburger menu, and a dark/light theme toggle persisted in localStorage).
+2. Hero section featuring a headline, concise value proposition, primary/secondary CTA buttons, and an interactive tabbed code preview (CLI, HTTP API, and Rust SDK) with a working copy-to-clipboard button and confirmation state.
+3. Feature grid (6 cards) covering zero-copy trace ingestion, local SQLite ring buffers, live flamegraphs, anomaly alerts, OpenTelemetry compatibility, and offline replay, using clean inline SVG icons.
+4. Interactive pricing calculator with a monthly/annual billing toggle (20% annual discount), an events-per-day range slider, seat count selector, and live per-month / per-year totals across Free, Team, and Self-Hosted Enterprise tiers.
+5. Searchable FAQ accordion with at least 6 technical questions where typing filters items in real time and clicking toggles accessible aria-expanded panels.
+6. Contact/demo request form with client-side validation (name, work email, team size, deployment target) that displays inline field errors and a non-reloading submission confirmation banner.
+7. Modern responsive CSS using custom properties for light/dark themes, CSS Grid/Flexbox, focus-visible rings, and smooth reduced-motion-safe transitions.
+
+Output the full single-file index.html with all CSS and vanilla JavaScript inline. Do not use external CDN libraries, placeholders, or ellipsis; write complete, runnable code from <!DOCTYPE html> through </html>.";
+
 pub(super) struct BenchOpts {
     model: Option<String>,
     ctx: usize,
@@ -13,6 +29,8 @@ pub(super) struct BenchOpts {
     pub(super) prompt_len: Option<usize>,
     prompt_file: Option<String>,
     prompt_tokens: Option<Vec<u32>>,
+    effort: Option<f32>,
+    max_tokens_explicit: bool,
     pub(super) params: GenParams,
 }
 
@@ -25,13 +43,21 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     let mut prompt_len = None;
     let mut prompt_file = None;
     let mut prompt_tokens = None;
-    let mut params = GenParams { max_tokens: 256, ..GenParams::default() };
+    let mut effort = None;
+    let mut max_tokens_explicit = false;
+    let mut params = GenParams::default();
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
         match arg {
             "--model" => model = Some(next_val(args, &mut index, arg)?),
             "--ctx" => ctx = parse_ctx(&next_val(args, &mut index, arg)?)?,
+            "--effort" => {
+                effort = Some(
+                    chat_template::parse_effort(Some(&next_val(args, &mut index, arg)?))
+                        .map_err(|e| CliError::Usage(e.to_string()))?,
+                );
+            }
             "--warmup" => warmup = next_val(args, &mut index, arg)?.parse().map_err(|_| CliError::Usage("--warmup expects a nonnegative integer".into()))?,
             "--require-ram" => require_ram = true,
             "--passes" => passes = parse_count(arg, &next_val(args, &mut index, arg)?)?,
@@ -43,7 +69,12 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| CliError::Usage("--prompt-tokens expects comma-separated token IDs".into()))?);
             }
-            other if is_sampling_flag(other) => apply_sampling(other, &next_val(args, &mut index, other)?, &mut params)?,
+            other if is_sampling_flag(other) => {
+                if other == "--max-tokens" {
+                    max_tokens_explicit = true;
+                }
+                apply_sampling(other, &next_val(args, &mut index, other)?, &mut params)?;
+            }
             other => {
                 return Err(CliError::Usage(format!(
                     "unknown flag {other}{}",
@@ -56,7 +87,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     if prompt_file.is_some() && prompt_tokens.is_some() {
         return Err(CliError::Usage("--prompt-file and --prompt-tokens are mutually exclusive".into()));
     }
-    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, params })
+    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params })
 }
 
 pub(crate) fn resize_prompt(prefix: Vec<u32>, body: &[u32], suffix: Vec<u32>, n: usize) -> Result<Vec<u32>, CliError> {
@@ -92,7 +123,11 @@ fn check_bench_ram(backend: &dyn Backend, require: bool) -> Result<(), CliError>
 /// \`inkwell bench\`: repeated generation passes with min/median/max throughput.
 pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     let (args, cfg) = configured_args(args, load_config()?)?;
-    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, params } = parse_bench(&args)?;
+    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params } = parse_bench(&args)?;
+    let effort = match effort {
+        Some(v) => v,
+        None => chat_template::parse_effort(Some("medium")).map_err(|e| CliError::Usage(e.to_string()))?,
+    };
     let model = model.or_else(|| cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned()));
     let ctx = if args.iter().any(|v| v == "--ctx") { ctx } else { cfg.defaults.ctx };
     let mut backend = load_backend(model.as_deref(), ctx)?;
@@ -111,7 +146,7 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
         else if prompt_len.is_some() { "resized" }
         else if prompt_file.is_some() { "prose-file" } else { "built-in" };
     let content = prompt_file.as_ref().map_or_else(
-        || Ok("Explain in three sentences why a KV cache makes long-context decoding cheaper than recomputing the prefix.".to_owned()),
+        || Ok(BUILTIN_PROMPT.to_owned()),
         |path| std::fs::read_to_string(path).map_err(|err| CliError::Usage(format!("cannot read prompt file: {err}"))),
     )?;
     let messages = [ChatMessage {
@@ -119,7 +154,7 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
         content,
         ..ChatMessage::default()
     }];
-    let parts = render_parts(&messages, &[], 0.0, backend.model_kind())?;
+    let parts = render_parts(&messages, &[], effort, backend.model_kind())?;
     let encode = |parts: &[chat_template::PromptPart]| {
         encode_parts(&|text, special| backend.encode(text, special), parts)
     };
@@ -142,12 +177,16 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     if ids.is_empty() || ids.len() >= ctx {
         return Err(CliError::Usage("prompt must be nonempty and leave room for completion".into()));
     }
+    if !max_tokens_explicit {
+        params.max_tokens = ctx.saturating_sub(ids.len());
+    }
     let cancel = AtomicBool::new(false);
     let (mtp, graphs, kv, resident, total, mode) = bench_runtime(backend.as_ref())
         .unwrap_or((0, false, "unknown", 0, 0, "unknown".into()));
     let graph = if graphs { "on" } else { "off" };
     println!("{}", benchmark_header(backend.model_id(),
         (ids.len(), warmup, passes), &params, (prompt_kind, graph, kv, &mode), (mtp, resident, total)));
+    println!("  effort={effort}");
     if parity.is_some() {
         eprintln!("inkwell: warning: NON-STANDARD GREEDY temp=0.0 — parity/debug only, NOT an official speed benchmark");
     }
@@ -224,6 +263,15 @@ fn benchmark_header_matches_hillclimb_consumer() {
         "{header}\n  pass 0: 128 tok out | 40.0 tok/s decode | 220.0 tok/s prefill | length\nprefill 220.0 tok/s | decode min 40.0 / median 40.0 / max 40.0 tok/s over 1 passes | ssd_reads=0"
     ).expect("send benchmark receipt");
     assert!(parser.wait().expect("receipt parser status").success());
+}
+
+#[test]
+fn parse_bench_handles_effort_flag() {
+    let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(parse_bench(&args(&[])).expect("default").effort, None);
+    assert_eq!(parse_bench(&args(&["--effort", "none"])).expect("none").effort, Some(0.0));
+    assert_eq!(parse_bench(&args(&["--effort", "medium"])).expect("medium").effort, Some(0.7));
+    assert!(parse_bench(&args(&["--effort", "bogus"])).is_err());
 }
 
 #[test]
