@@ -315,8 +315,12 @@ pub fn memcpy_async(
 ///
 /// # Errors
 /// Returns [`Error::Cuda`] on driver failure.
-#[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
-pub fn memcpy_2d_async(
+///
+/// # Safety
+/// `dst`/`src` must point to live memory matching `kind`, with `height`
+/// rows of `width` bytes at the supplied pitches that fit their allocations.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn memcpy_2d_async(
     dst: *mut c_void,
     dpitch: usize,
     src: *const c_void,
@@ -326,10 +330,9 @@ pub fn memcpy_2d_async(
     kind: c_int,
     stream: cudaStream_t,
 ) -> Result<()> {
-    check(
-        unsafe { cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream) },
-        "cudaMemcpy2DAsync",
-    )
+    // SAFETY: the caller upholds the pointer, pitch, and extent contract.
+    let code = unsafe { cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream) };
+    check(code, "cudaMemcpy2DAsync")
 }
 /// Stream-ordered memset.
 ///

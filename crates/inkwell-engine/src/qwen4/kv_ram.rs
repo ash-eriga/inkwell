@@ -1,3 +1,4 @@
+#[cfg(test)]
 use std::collections::BTreeSet;
 
 use inkwell_core::{Error, Result};
@@ -6,7 +7,9 @@ use inkwell_cuda::{CudaEvent, PinnedBlock, qwen4 as k, stream::CudaStream, sys};
 
 use super::profile;
 mod backing;
+mod seats;
 pub(super) use backing::{host_tile_end, HOST_TILE_ROWS};
+use seats::Seats;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Attention { Split, Online }
@@ -16,75 +19,6 @@ pub(super) const MIN_SEATS: usize = STRIDE;
 const SEATS: usize = 4224;
 pub(super) const STRIDE: usize = 2056;
 const B: usize = k::KV_NVFP4_CELL_BYTES;
-
-#[derive(Debug)]
-struct Seats {
-    cell_to_slot: Vec<i32>,
-    slot_owner: Vec<i32>,
-    slot_stamp: Vec<u64>,
-    free_list: Vec<u32>,
-    stamp: u64,
-}
-
-impl Seats {
-    fn new(cap: usize, seats: usize) -> Self {
-        Self {
-            cell_to_slot: vec![-1; cap],
-            slot_owner: vec![-1; seats],
-            slot_stamp: vec![0; seats],
-            free_list: (0..u32::try_from(seats).expect("seat count fits u32")).rev().collect(),
-            stamp: 0,
-        }
-    }
-
-    fn invalidate(&mut self, end: usize) {
-        for (s, owner) in self.slot_owner.iter_mut().enumerate().rev() {
-            if *owner >= 0 && usize::try_from(*owner).expect("live owner is nonnegative") >= end {
-                self.cell_to_slot[usize::try_from(*owner).expect("live owner is nonnegative")] = -1;
-                *owner = -1;
-                self.free_list.push(u32::try_from(s).expect("slot index fits u32"));
-            }
-        }
-    }
-
-    fn plan_wave(&mut self, needed: &BTreeSet<i32>) -> Vec<(usize, i32)> {
-        self.plan_sorted(needed.len(), needed.iter().copied())
-    }
-
-    fn plan_sorted(&mut self, count: usize, needed: impl Iterator<Item = i32>) -> Vec<(usize, i32)> {
-        assert!(count <= self.slot_owner.len());
-        self.stamp += 1;
-        let mut misses = Vec::new();
-        for c in needed {
-            let s = self.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")];
-            if s < 0 {
-                misses.push(c);
-            } else {
-                self.slot_stamp[usize::try_from(s).expect("live slot is nonnegative")] = self.stamp;
-            }
-        }
-        let mut victims = Vec::new();
-        if misses.len() > self.free_list.len() {
-            victims.extend((0..self.slot_owner.len()).filter(|&s| {
-                self.slot_owner[s] >= 0 && self.slot_stamp[s] != self.stamp
-            }));
-            victims.sort_unstable_by_key(|&s| (self.slot_stamp[s], s));
-        }
-        let mut victims = victims.into_iter();
-        misses.into_iter().map(|c| {
-            let s = self.free_list.pop().map_or_else(
-                || victims.next().expect("wave fits"), |s| usize::try_from(s).expect("slot index fits usize"));
-            let old = self.slot_owner[s];
-            if old >= 0 {
-                self.cell_to_slot[usize::try_from(old).expect("live owner is nonnegative")] = -1;
-            }
-            self.slot_owner[s] = c;
-            self.slot_stamp[s] = self.stamp;
-            self.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")] = i32::try_from(s).expect("slot index fits i32");
-            (usize::try_from(c).expect("cell index is nonnegative"), i32::try_from(s).expect("slot index fits i32"))
-        }).collect()
-    }
-}
 
 #[derive(Debug, Default)]
 struct Wave {
@@ -265,6 +199,10 @@ impl Work {
         Ok(())
     }
 
+    pub(super) fn can_attend_identity(&self, layer: &Layer, pos: usize, rows: usize) -> bool {
+        self.keep && layer.seats.is_identity(pos, rows)
+    }
+
     #[allow(clippy::too_many_arguments, reason = "attention operates on existing device planes")]
     pub(super) fn attend_identity(
         &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, rows: usize, dense: usize,
@@ -273,14 +211,10 @@ impl Work {
         attention: Attention, ring: &mut PinnedRing, stream: &CudaStream,
     ) -> Result<bool> {
         let end = pos + rows;
-        let seats = &mut layer.seats;
-        if !self.keep || end > seats.slot_owner.len()
-            || !seats.slot_owner[..pos].iter().enumerate().all(|(i, &c)| usize::try_from(c) == Ok(i))
-            || !seats.free_list.iter().rev().take(rows).map(|&i| i as usize).eq(pos..end)
-        {
+        if !self.keep || !layer.seats.is_identity(pos, rows) {
             return Ok(false);
         }
-        self.copied.wait(stream)?;
+        let seats = &mut layer.seats;
         let dst = slab.range(pos * B, rows * B);
         k::kv_pack_nvfp4(k_raw, v, &dst, rows, stream)?;
         let appended = seats.plan_sorted(rows, (pos..end).map(|c| i32::try_from(c).expect("seat fits i32")));
@@ -316,9 +250,10 @@ impl Work {
         let rows = selected.len();
         let end = pos + rows;
         if end > layer.bytes.len() / B || selected.iter().enumerate().any(|(r, ids)| {
+            debug_assert!(ids.windows(2).all(|p| p[0] < p[1]));
             ids.is_empty() || ids.len() > STRIDE
-                || ids.windows(2).any(|p| p[0] >= p[1])
-                || ids.iter().any(|&id| usize::try_from(id).map_or(true, |cell| cell > pos + r))
+                || ids[0] < 0
+                || usize::try_from(ids[ids.len() - 1]).map_or(true, |cell| cell > pos + r)
         }) {
             return Err(Error::Invalid("invalid NVFP4 KV selection".into()));
         }
@@ -330,8 +265,7 @@ impl Work {
         if !self.keep { layer.seats.invalidate(0); }
         let first = i32::try_from(pos).map_err(|_| Error::Invalid("KV position exceeds i32".into()))?;
         let limit = i32::try_from(end).map_err(|_| Error::Invalid("KV end exceeds i32".into()))?;
-        let new_cells = (first..limit).collect();
-        let new = layer.seats.plan_wave(&new_cells);
+        let new = layer.seats.plan_sorted(rows, first..limit);
         debug_assert_eq!(new.len(), rows);
         upload_ids(&self.scatter_ids, new.len(), new.iter().map(|&(_, s)| s), ring, stream)?;
         k::kv_scatter_nvfp4(&packed, &self.scatter_ids, slab, rows, stream)?;
@@ -379,10 +313,7 @@ impl Work {
             let active = &selected[first..first + n];
             let ids = self.ids.range(0, n * STRIDE * 4);
             let counts = self.ids.range(ids.len(), n * 4);
-            upload_ids(&self.ids, n * (STRIDE + 1), active.iter().flat_map(|row| {
-                row.iter().map(|&c| layer.seats.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")])
-                    .chain(std::iter::repeat_n(0, STRIDE - row.len()))
-            }).chain(active.iter().map(|row| i32::try_from(row.len()).expect("attention row fits i32"))), ring, stream)?;
+            upload_active_ids(&self.ids, active, &layer.seats.cell_to_slot, ring, stream)?;
             let start = first * row_bytes;
             let len = n * row_bytes;
             let (q, gate, out) = (q.range(start, len), gate.range(start, len), out.range(start, len));
@@ -402,6 +333,44 @@ impl Work {
         }
         Ok(())
     }
+}
+
+fn upload_active_ids(
+    dst: &DeviceSlice, active: &[Vec<i32>], cell_to_slot: &[i32], ring: &mut PinnedRing,
+    stream: &CudaStream,
+) -> Result<()> {
+    let n = active.len();
+    let count = n * (STRIDE + 1);
+    let bytes = count * 4;
+    let mut pinned = ring.alloc(bytes)?;
+    let slice = &mut pinned.as_mut_slice()[..bytes];
+    if cfg!(target_endian = "little") {
+        // SAFETY: `PinnedRing` hands out 256-byte aligned buffers; fallback handles unaligned case.
+        let (pre, out, post) = unsafe { slice.align_to_mut::<i32>() };
+        if pre.is_empty() && post.is_empty() {
+            for (r, row) in active.iter().enumerate() {
+                let dst_row = &mut out[r * STRIDE..r * STRIDE + row.len()];
+                for (slot, &c) in dst_row.iter_mut().zip(row) {
+                    *slot = cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")];
+                }
+                out[n * STRIDE + r] = i32::try_from(row.len()).expect("attention row fits i32");
+            }
+            return sys::memcpy_async(dst.as_ptr().cast(), pinned.ptr().cast(), bytes,
+                sys::MEMCPY_H2D, stream.raw());
+        }
+    }
+    let chunks = slice.as_chunks_mut::<4>().0;
+    for (r, row) in active.iter().enumerate() {
+        for (slot, &c) in chunks[r * STRIDE..r * STRIDE + row.len()].iter_mut().zip(row) {
+            let s = cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")];
+            slot.copy_from_slice(&s.to_le_bytes());
+        }
+        chunks[n * STRIDE + r].copy_from_slice(
+            &i32::try_from(row.len()).expect("attention row fits i32").to_le_bytes(),
+        );
+    }
+    sys::memcpy_async(dst.as_ptr().cast(), pinned.ptr().cast(), bytes,
+        sys::MEMCPY_H2D, stream.raw())
 }
 
 fn upload_ids(

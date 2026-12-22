@@ -1,4 +1,4 @@
-use super::{Ctx, Result, need, exl3_proj, Error, k, sys, glue, select_batch, ATTN_ONLINE, d2h_f32, idx_rmsnorm, idx_rmsnorm_into, h2d_f32, flush_pool, select_cells};
+use super::{Ctx, Result, need, exl3_proj, Error, k, sys, glue, select_batch, select_top_batch, expand_cells, ATTN_ONLINE, h2d_f32};
 
 /// The full-attention half's input projections (static segment tail):
 /// `q`/`k`/`v` and the indexer's `qk` projection.
@@ -50,14 +50,10 @@ pub(super) fn full_attn_rows(
 ) -> Result<()> {
     let q_norm = need(&l.q_norm, "q_norm")?;
     let k_norm = need(&l.k_norm, "k_norm")?;
-    let idx_qn = l
-        .idx_qn_host
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("attention layer without indexer q norm".to_owned()))?;
-    let idx_kn = l
-        .idx_kn_host
-        .as_ref()
-        .ok_or_else(|| Error::Invalid("attention layer without indexer k norm".to_owned()))?;
+    let _ = (
+        l.idx_qn_host.as_ref().ok_or_else(|| Error::Invalid("attention layer without indexer q norm".to_owned()))?,
+        l.idx_kn_host.as_ref().ok_or_else(|| Error::Invalid("attention layer without indexer k norm".to_owned()))?,
+    );
 
     let qfull = ctx.scratch.all("qfull");
     let kk = ctx.scratch.all("kk");
@@ -112,14 +108,11 @@ pub(super) fn full_attn_rows(
             rows, carry, ctx.compute,
         )?;
         let dense = crate::qwen4::state::QSA_DENSE_CELLS.saturating_sub(layer.cells).min(rows);
-        let max_pools = end / 4;
-        let batch = (ctx.scratch.all("attn_batch").len()
-            / (4 * (max_pools + crate::qwen4::state::QSA_TOP_POOLS + 2))).clamp(1, 32);
-        for first in (dense..rows).step_by(batch) {
-            let n = (rows - first).min(batch);
+        let sparse = rows - dense;
+        if sparse > 0 {
             let stride = k::IDX_N_HEAD * k::IDX_DIM * 4;
-            select_batch(ctx, layer, first, layer.cells + first + 1, n,
-                &idx_q.range(first * stride, n * stride))?;
+            select_batch(ctx, layer, dense, layer.cells + dense + 1, sparse,
+                &idx_q.range(dense * stride, sparse * stride))?;
         }
         layer.cells = end;
         layer.pools = end / 4;
@@ -135,7 +128,6 @@ pub(super) fn full_attn_rows(
             {
                 return Ok(());
             }
-            let sparse = rows - dense;
             let (counts, selected) = super::transfer::d2h_selection(
                 &counts_dev, &ids, dense, sparse, ctx.ring, ctx.compute)?;
             let cells = (0..rows).map(|r| {
@@ -197,224 +189,124 @@ pub(super) fn full_attn_rows(
     }
     let layer = plan.attn[il as usize].as_mut()
         .ok_or_else(|| Error::Invalid("plan missing the layer's attention".into()))?;
-    // Dense decode stays entirely on GPU: run qsa_indexer_prep per row with
-    // acc_snaps[r] rollback points, avoiding the d2h_f32 sync on all 10 layers.
-    if layer.cells + rows <= crate::qwen4::state::QSA_DENSE_CELLS {
-        let qn = need(&l.idx_q_norm, "idx_q_norm")?;
-        let kn = need(&l.idx_k_norm, "idx_k_norm")?;
-        if rows == 1 {
-            k::attn_qk_prep(
-                &qfull, &q_norm.w, &kk, &k_norm.w, &q, &kk, &gsig, &freq, pos0,
-                k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::N_ROT, ctx.w.config.rms_eps, ctx.compute,
-            )?;
-            let cell_b = 4 * kv_elems;
-            if layer.kv_ram.is_none() {
-                glue::kv_pack_f16(&layer.kv.range(pos0 * cell_b, cell_b), &kk, &vv,
-                    k::N_HEAD_KV, k::HEAD_DIM, 1, kv_elems, kv_elems, ctx.ring, ctx.compute)?;
-            }
+    // Decode stays GPU-resident for both dense and sparse positions: run
+    // qsa_indexer_prep per row with acc_snaps[r] rollback points, avoiding
+    // d2h_f32 / host rmsnorm / per-row h2d_f32 syncs across all 10 layers.
+    let qn = need(&l.idx_q_norm, "idx_q_norm")?;
+    let kn = need(&l.idx_k_norm, "idx_k_norm")?;
+    if rows == 1 {
+        k::attn_qk_prep(
+            &qfull, &q_norm.w, &kk, &k_norm.w, &q, &kk, &gsig, &freq, pos0,
+            k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::N_ROT, ctx.w.config.rms_eps, ctx.compute,
+        )?;
+        let cell_b = 4 * kv_elems;
+        if layer.kv_ram.is_none() {
+            glue::kv_pack_f16(&layer.kv.range(pos0 * cell_b, cell_b), &kk, &vv,
+                k::N_HEAD_KV, k::HEAD_DIM, 1, kv_elems, kv_elems, ctx.ring, ctx.compute)?;
         }
-        if !layer.acc_on_device {
-            if layer.acc_n != 0 {
-                h2d_f32(&layer.acc_dev, &layer.acc, ctx.ring, ctx.compute)?;
-            } else {
-                sys::memset_async(layer.acc_dev.as_ptr().cast(), 0, k::IDX_DIM * 4, ctx.compute.raw())?;
-            }
-            layer.acc_on_device = true;
-        }
-        let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
-        for r in 0..rows {
-            let carry = layer.acc_n;
-            let pool_bytes = (carry + 1) / 4 * crate::qwen4::state::QSA_ROW;
-            k::qsa_indexer_prep(
-                &idx.range(r * 640 * 4, 640 * 4),
-                &qn.w,
-                &kn.w,
-                &ctx.scratch.all("idx_q").range(r * iq_w, iq_w),
-                &layer.acc_dev,
-                &layer.qsa.range(layer.pools * crate::qwen4::state::QSA_ROW, pool_bytes),
-                1,
-                carry,
-                ctx.compute,
-            )?;
-            if let Some(snap) = layer.acc_snaps.get(r) {
-                k::conv_copy(snap, &layer.acc_dev, k::IDX_DIM, ctx.compute)?;
-            }
-            layer.cells += 1;
-            layer.pools = layer.cells / 4;
-            layer.acc_n = layer.cells % 4;
-            if let Some(marks) = marks.as_deref_mut() {
-                marks.rows[r].push(layer.mark());
-            }
-        }
-        if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
-            let scratch = if rows == 1 { attn_scr } else { ctx.scratch.all("attn_batch") };
-            let counts_dev = ctx.scratch.all("attn_counts");
-            let ids = ctx.scratch.all("sel_ids");
-            if work.attend_identity(ram, &layer.kv, pos0, rows, rows, &kk, &vv,
-                &q, &gsig, &attn_out, &ids, &counts_dev, &scratch,
-                crate::qwen4::kv_ram::Attention::Split, ctx.ring, ctx.compute)?
-            {
-                return Ok(());
-            }
-            let cells: Vec<Vec<i32>> = (0..rows).map(|r| {
-                let end = i32::try_from(pos0 + r + 1).expect("attention cell fits i32");
-                (0..end).collect()
-            }).collect();
-            return work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
-                &scratch, &cells, crate::qwen4::kv_ram::Attention::Split, ctx.ring, ctx.compute);
-        }
-        let attn_w = k::N_HEAD * k::HEAD_DIM * 4;
-        for r in 0..rows {
-            k::attn_fp16(
-                &layer.kv, &bt, 1, &ids_identity, pos0 + r + 1, pos0 + r + 1,
-                &q.range(r * attn_w, attn_w), &gsig.range(r * attn_w, attn_w),
-                &attn_out.range(r * attn_w, attn_w),
-                k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::ATTN_SCALE, &attn_scr, ctx.compute,
-            )?;
-        }
-        return Ok(());
     }
-    let idx_h = d2h_f32(&idx, rows * 640, ctx.ring, ctx.compute)?;
-    let layer = plan.attn[il as usize].as_mut()
-        .ok_or_else(|| Error::Invalid("plan missing the layer's attention".into()))?;
-    if layer.acc_on_device {
-        if layer.acc_n == 0 {
-            layer.acc.fill(0.0);
+    if !layer.acc_on_device {
+        if layer.acc_n != 0 {
+            h2d_f32(&layer.acc_dev, &layer.acc, ctx.ring, ctx.compute)?;
         } else {
-            layer.acc = d2h_f32(&layer.acc_dev, k::IDX_DIM, ctx.ring, ctx.compute)?;
+            sys::memset_async(layer.acc_dev.as_ptr().cast(), 0, k::IDX_DIM * 4, ctx.compute.raw())?;
         }
-        layer.acc_on_device = false;
+        layer.acc_on_device = true;
     }
-
-    let mut ram_cells = Vec::new();
+    let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
     for r in 0..rows {
-        let pos = pos0 + r;
-        let layer = plan.attn[il as usize]
-            .as_mut()
-            .ok_or_else(|| Error::Invalid("plan missing the layer's attention".to_owned()))?;
-        let qfull_r = qfull.range(r * 8192 * 4, 8192 * 4);
-        let kkv = k::N_HEAD_KV * k::HEAD_DIM * 4;
-        let kk_r = kk.range(r * kkv, kkv);
-        let vv_r = vv.range(r * kkv, kkv);
-        let attn_w = k::N_HEAD * k::HEAD_DIM * 4;
-        let q_r = q.range(r * attn_w, attn_w);
-        let gsig_r = gsig.range(r * attn_w, attn_w);
-        let attn_r = attn_out.range(r * attn_w, attn_w);
-        // sparse if this token's append takes the layer past the dense boundary
-        let sparse = layer.cells + 1 > crate::qwen4::state::QSA_DENSE_CELLS;
-        if rows == 1 {
-            k::attn_qk_prep(
-                &qfull_r,
-                &q_norm.w,
-                &kk_r,
-                &k_norm.w,
-                &q_r,
-                &kk_r,
-                &gsig_r,
-                &freq,
-                pos,
-                k::N_HEAD,
-                k::N_HEAD_KV,
-                k::HEAD_DIM,
-                k::N_ROT,
-                ctx.w.config.rms_eps,
-                ctx.compute,
-            )?;
-            // append the KV cell (flat fp16: one cell per position)
-            let cell_b = 2 * k::N_HEAD_KV * k::HEAD_DIM * 2;
-            if layer.kv_ram.is_none() {
-                glue::kv_pack_f16(
-                &layer.kv.range(pos * cell_b, cell_b),
-                &kk_r,
-                &vv_r,
-                k::N_HEAD_KV,
-                k::HEAD_DIM,
-                1,
-                k::N_HEAD_KV * k::HEAD_DIM,
-                k::N_HEAD_KV * k::HEAD_DIM,
-                ctx.ring,
-                ctx.compute,
-                )?;
-            }
+        let carry = layer.acc_n;
+        let pool_bytes = (carry + 1) / 4 * crate::qwen4::state::QSA_ROW;
+        k::qsa_indexer_prep(
+            &idx.range(r * 640 * 4, 640 * 4),
+            &qn.w,
+            &kn.w,
+            &ctx.scratch.all("idx_q").range(r * iq_w, iq_w),
+            &layer.acc_dev,
+            &layer.qsa.range(layer.pools * crate::qwen4::state::QSA_ROW, pool_bytes),
+            1,
+            carry,
+            ctx.compute,
+        )?;
+        if let Some(snap) = layer.acc_snaps.get(r) {
+            k::conv_copy(snap, &layer.acc_dev, k::IDX_DIM, ctx.compute)?;
         }
-        // indexer: norm the key on the host, accumulate, flush every 4th cell
-        let row_at = r * 640;
-        let key = idx_rmsnorm(&idx_h[row_at + 512..row_at + 640], idx_kn)?;
-        if sparse {
-            let mut qn = [0.0f32; k::IDX_N_HEAD * k::IDX_DIM];
-            for h in 0..k::IDX_N_HEAD {
-                idx_rmsnorm_into(
-                    &idx_h[row_at + h * k::IDX_DIM..row_at + (h + 1) * k::IDX_DIM],
-                    idx_qn,
-                    &mut qn[h * k::IDX_DIM..(h + 1) * k::IDX_DIM],
-                );
-            }
-            let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
-            h2d_f32(
-                &ctx.scratch.all("idx_q").range(r * iq_w, iq_w),
-                &qn,
-                ctx.ring,
-                ctx.compute,
-            )?;
-        }
-        for (a, v) in layer.acc.iter_mut().zip(&key) {
-            *a += *v;
-        }
-        layer.acc_n += 1;
         layer.cells += 1;
-        if layer.acc_n == crate::qwen4::state::QSA_POOL {
-            flush_pool(ctx, layer)?;
-        }
+        layer.pools = layer.cells / 4;
+        layer.acc_n = layer.cells % 4;
         if let Some(marks) = marks.as_deref_mut() {
             marks.rows[r].push(layer.mark());
         }
-        // attend: dense over every cell below the boundary, the top-k
-        // selection above it
-        let select = layer.pools > crate::qwen4::state::QSA_TOP_POOLS;
-        if layer.kv_ram.is_some() {
-            let cells = if select {
-                select_cells(ctx, layer, r, &qsa_scores, &qsa_top)?
-            } else {
-                let end = i32::try_from(layer.cells).map_err(|_| Error::Invalid("attention cell count exceeds i32".into()))?;
-                (0..end).collect()
-            };
-            ram_cells.push(cells);
-            continue;
+    }
+    let dense = (crate::qwen4::state::QSA_TOP_POOLS * crate::qwen4::state::QSA_POOL + 3)
+        .saturating_sub(pos0)
+        .min(rows);
+    let sparse = rows - dense;
+    if let (Some(work), Some(ram)) = (&plan.kv_ram_work, layer.kv_ram.as_ref()) {
+        let scratch = if rows == 1 { attn_scr } else { ctx.scratch.all("attn_batch") };
+        if work.can_attend_identity(ram, pos0, rows) {
+            if sparse > 0 {
+                let queries = ctx.scratch.all("idx_q").range(dense * iq_w, sparse * iq_w);
+                select_batch(ctx, layer, dense, pos0 + dense + 1, sparse, &queries)?;
+            }
+            let counts_dev = ctx.scratch.all("attn_counts");
+            let ids = ctx.scratch.all("sel_ids");
+            let ram = layer.kv_ram.as_mut().expect("checked kv_ram");
+            let ok = work.attend_identity(
+                ram, &layer.kv, pos0, rows, dense, &kk, &vv, &q, &gsig, &attn_out,
+                &ids, &counts_dev, &scratch, crate::qwen4::kv_ram::Attention::Split,
+                ctx.ring, ctx.compute,
+            )?;
+            debug_assert!(ok);
+            return Ok(());
         }
-        let (ids, n_ids) = if select {
-            let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
-            let query = ctx.scratch.all("idx_q").range(r * iq_w, iq_w);
-            select_batch(ctx, layer, r, layer.cells, 1, &query)?;
-            (
-                ctx.scratch.all("sel_ids").range(r * 2056 * 4, 2056 * 4),
-                crate::qwen4::state::QSA_TOP_POOLS * crate::qwen4::state::QSA_POOL + layer.acc_n,
-            )
+        let mut ram_cells = Vec::with_capacity(rows);
+        for r in 0..dense {
+            let end = i32::try_from(pos0 + r + 1).map_err(|_| Error::Invalid("attention cell count exceeds i32".into()))?;
+            ram_cells.push((0..end).collect());
+        }
+        if sparse > 0 {
+            let queries = ctx.scratch.all("idx_q").range(dense * iq_w, sparse * iq_w);
+            let top = select_top_batch(ctx, layer, pos0 + dense + 1, sparse, &queries, &qsa_scores, &qsa_top)?;
+            let top_k = crate::qwen4::state::QSA_TOP_POOLS;
+            for i in 0..sparse {
+                let end_r = pos0 + dense + i + 1;
+                ram_cells.push(expand_cells(
+                    top[i * top_k..(i + 1) * top_k].iter().copied(),
+                    end_r / crate::qwen4::state::QSA_POOL,
+                    end_r,
+                )?);
+            }
+        }
+        let ram = layer.kv_ram.as_mut().expect("checked kv_ram");
+        return work.attend(
+            ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out, &scratch, &ram_cells,
+            crate::qwen4::kv_ram::Attention::Split, ctx.ring, ctx.compute,
+        );
+    }
+    if sparse > 0 {
+        let queries = ctx.scratch.all("idx_q").range(dense * iq_w, sparse * iq_w);
+        select_batch(ctx, layer, dense, pos0 + dense + 1, sparse, &queries)?;
+    }
+    let attn_w = k::N_HEAD * k::HEAD_DIM * 4;
+    let sel_ids = ctx.scratch.all("sel_ids");
+    for r in 0..rows {
+        let end_r = pos0 + r + 1;
+        let (ids, n_ids) = if r < dense {
+            (ids_identity, end_r)
         } else {
-            (ids_identity, layer.cells)
+            (
+                sel_ids.range(r * 2056 * 4, 2056 * 4),
+                crate::qwen4::state::QSA_TOP_POOLS * crate::qwen4::state::QSA_POOL
+                    + (end_r % crate::qwen4::state::QSA_POOL),
+            )
         };
         k::attn_fp16(
-            &layer.kv,
-            &bt,
-            1,
-            &ids,
-            n_ids,
-            layer.cells,
-            &q_r,
-            &gsig_r,
-            &attn_r,
-            k::N_HEAD,
-            k::N_HEAD_KV,
-            k::HEAD_DIM,
-            k::ATTN_SCALE,
-            &attn_scr,
-            ctx.compute,
+            &layer.kv, &bt, 1, &ids, n_ids, end_r,
+            &q.range(r * attn_w, attn_w), &gsig.range(r * attn_w, attn_w),
+            &attn_out.range(r * attn_w, attn_w),
+            k::N_HEAD, k::N_HEAD_KV, k::HEAD_DIM, k::ATTN_SCALE, &attn_scr, ctx.compute,
         )?;
-    }
-    let layer = plan.attn[il as usize].as_mut().expect("validated attention layer");
-    if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
-        let scratch = if rows == 1 { attn_scr } else { ctx.scratch.all("attn_batch") };
-        work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
-            &scratch, &ram_cells, crate::qwen4::kv_ram::Attention::Split, ctx.ring, ctx.compute)?;
     }
     Ok(())
 }

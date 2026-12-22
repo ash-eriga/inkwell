@@ -25,6 +25,7 @@ fn seeded_wave_and_rollback_keep_seat_bijection() {
             }
         }
         assert_eq!(seats.free_list.len(), seats.slot_owner.iter().filter(|&&id| id < 0).count());
+        assert!(seats.free_list.windows(2).all(|w| w[0] > w[1]));
     }
 }
 
@@ -60,6 +61,34 @@ fn disjoint_five_rows_split_without_dropping_cells() {
         start += n;
     }
     assert_eq!(start, rows.len());
+}
+
+#[test]
+fn full_reset_restores_identity_free_order() {
+    let mut s = Seats::new(8, 4);
+    assert_eq!(s.plan_sorted(4, 0..4), [(0, 0), (1, 1), (2, 2), (3, 3)]);
+    assert_eq!(s.plan_sorted(1, 4..5), [(4, 0)]);
+    s.invalidate(2);
+    s.invalidate(0);
+    assert_eq!(s.free_list, [3, 2, 1, 0]);
+    assert!(s.is_identity(0, 1));
+    assert_eq!(s.plan_sorted(1, 0..1), [(0, 0)]);
+    assert!(s.is_identity(1, 3));
+    assert_eq!(s.plan_sorted(3, 1..4), [(1, 1), (2, 2), (3, 3)]);
+}
+
+#[test]
+fn partial_rollback_then_reset_restores_identity_free_order() {
+    let mut s = Seats::new(8, 4);
+    assert_eq!(s.plan_sorted(4, 0..4), [(0, 0), (1, 1), (2, 2), (3, 3)]);
+    s.invalidate(2);
+    assert_eq!(s.free_list, [3, 2]);
+    assert_eq!(s.plan_sorted(1, 4..5), [(4, 2)]);
+    s.invalidate(0);
+    assert_eq!(s.free_list, [3, 2, 1, 0]);
+    assert!(s.is_identity(0, 4));
+    assert_eq!(s.plan_sorted(4, 0..4), [(0, 0), (1, 1), (2, 2), (3, 3)]);
+    assert!(s.is_identity(4, 0));
 }
 
 #[test]

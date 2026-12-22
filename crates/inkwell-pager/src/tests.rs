@@ -569,3 +569,41 @@ fn bench_pager_hit_path() {
         per_call[0] / per_call[1]
     );
 }
+
+#[test]
+fn decay_uses_keeps_residency_and_demotes_classes_preserving_order() {
+    let layout = ExpertLayout { bytes_per_expert: vec![16; 2], n_expert: 8, n_expert_used: 1 };
+    let mut p = Pager::new(layout, 2, 4 * 16);
+    let mut slots = Vec::new();
+    p.resolve_into(0, &[0, 1, 2, 3], &mut slots);
+    p.drain_fills(&mut Vec::new());
+    // Promote experts to distinct frequency classes: 0 -> c0, 1 -> c1, 2 -> c2, 3 -> c3.
+    for _ in 0..1 { p.resolve_into(0, &[1], &mut slots); }
+    for _ in 0..3 { p.resolve_into(0, &[2], &mut slots); }
+    for _ in 0..7 { p.resolve_into(0, &[3], &mut slots); }
+    let before = p.resolve(0, &[0, 1, 2, 3]);
+    assert!(before.iter().all(|&s| s != NONE));
+    p.decay_uses();
+    assert_eq!(p.class_len[0], 4);
+    assert!(p.class_len[1..].iter().all(|&n| n == 0));
+    assert_eq!(p.class_layer[0], 4);
+    assert!(p.class_layer[2..].iter().all(|&n| n == 0));
+    assert!(p.slots.iter().all(|s| s.uses == 0));
+    // Every key remains resident with no new misses.
+    let misses_before = p.misses;
+    assert_eq!(p.resolve(0, &[0, 1, 2, 3]), before);
+    assert_eq!(p.misses, misses_before);
+    // Reset order cleanly via another decay, then confirm 2 hits on expert 0
+    // promote it above the decayed experts so expert 1 (not 0) is evicted.
+    p.decay_uses();
+    let s0 = p.slot_map[0];
+    let s1 = p.slot_map[1];
+    assert_eq!(p.head[0], s0);
+    p.resolve_into(0, &[0], &mut slots);
+    p.resolve_into(0, &[0], &mut slots);
+    assert_eq!(p.class_len[1], 1);
+    p.resolve_into(1, &[4], &mut slots);
+    assert_eq!(p.slot_map[0], s0);
+    assert_eq!(p.slot_map[1], NONE);
+    assert_eq!(p.slot_map[8 + 4], s1);
+}

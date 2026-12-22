@@ -92,24 +92,6 @@ pub fn idx_rmsnorm_into(x: &[f32], gamma: &[f32], out: &mut [f32]) {
     }
 }
 
-/// D2H a device f32 plane through the pinned ring (one sync).
-pub(super) fn d2h_f32(
-    src: &DeviceSlice,
-    n: usize,
-    ring: &mut PinnedRing,
-    stream: &CudaStream,
-) -> Result<Vec<f32>> {
-    let block = read_to_host(src, n * 4, ring, stream)?;
-    let v = block.as_slice()[..n * 4]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect();
-    ring.reset();
-    Ok(v)
-}
-
 /// D2H a device i32 plane through the pinned ring (one sync).
 pub(super) fn d2h_selection(
     counts: &DeviceSlice, ids: &DeviceSlice, dense: usize, sparse: usize,

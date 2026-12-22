@@ -304,22 +304,39 @@ impl SmartMemory {
                 })
             };
             if swapped {
-                slab.release(hot_slot);
+                if self.tier != Some(MemoryTier::RamActive) {
+                    slab.release(hot_slot);
+                }
                 crate::qwen4::profile::count("smart_pin_swaps", 1);
             }
             return;
         }
     }
 
-    pub(crate) fn copy_hit(&mut self, key: Key, dst: &mut [u8]) -> bool {
-        let Some(&i) = self.keys.get(&key) else { return false; };
+    pub(crate) fn tier_rank(&self, key: Key) -> u8 {
+        match self.keys.get(&key) {
+            Some(&slot) if self.direct.is_pinned(slot) => 0,
+            Some(_) => 1,
+            None => 2,
+        }
+    }
+
+    pub(crate) fn copy_hit_deferred(&mut self, key: Key, dst: &mut [u8]) -> (bool, Option<usize>) {
+        let Some(&i) = self.keys.get(&key) else { return (false, None); };
         if let Some(bytes) = self.direct.bytes(i, dst.len()) { dst.copy_from_slice(bytes); }
         else { self.slab.copy(i, dst); }
         let was_touched = std::mem::replace(&mut self.slots[i].as_mut().expect("resident slot").1, true);
-        if was_touched && !self.direct.is_pinned(i) {
+        let promote = (was_touched && !self.direct.is_pinned(i)).then_some(i);
+        (true, promote)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_hit(&mut self, key: Key, dst: &mut [u8]) -> bool {
+        let (hit, promote) = self.copy_hit_deferred(key, dst);
+        if let Some(i) = promote {
             self.promote_if_hot(i);
         }
-        true
+        hit
     }
 
     pub(crate) fn admit(&mut self, key: Key, src: &[u8]) -> bool {
@@ -352,7 +369,7 @@ impl SmartMemory {
     }
 
     pub(crate) fn admit_scan(&mut self, key: Key, src: &[u8]) -> bool {
-        self.can_preload() && self.admit(key, src)
+        (self.can_preload() || self.direct.has_free()) && self.admit(key, src)
     }
 }
 

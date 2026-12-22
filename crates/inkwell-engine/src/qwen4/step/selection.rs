@@ -1,4 +1,15 @@
-use super::{Ctx, DeviceSlice, Result, Error, k, q8_quantize, sys, d2h_i32};
+use super::{Ctx, DeviceSlice, Result, Error, k, d2h_i32};
+
+/// Bytes one sparse row needs in `attn_batch`: its score row, its top-pool
+/// row, and its pool-limit metadata.
+fn sparse_row_bytes(max_pools: usize) -> usize {
+    4 * (max_pools + crate::qwen4::state::QSA_TOP_POOLS + 2)
+}
+
+/// Sparse rows that fit in `scratch_bytes`, preserving the prefill batch cap.
+fn sparse_batch_rows(scratch_bytes: usize, max_pools: usize) -> usize {
+    (scratch_bytes / sparse_row_bytes(max_pools)).clamp(1, 32)
+}
 
 // The split-attention scratch is idle until selection for the whole chunk completes.
 pub(super) fn select_batch(
@@ -7,12 +18,25 @@ pub(super) fn select_batch(
 ) -> Result<()> {
     const TOP: usize = crate::qwen4::state::QSA_TOP_POOLS;
     const STRIDE: usize = 2056;
+    if rows == 0 {
+        return Ok(());
+    }
     let max_pools = (end0 + rows - 1) / 4;
+    let batch = sparse_batch_rows(ctx.scratch.all("attn_batch").len(), max_pools);
+    if batch < rows {
+        let stride = k::IDX_N_HEAD * k::IDX_DIM * 4;
+        for off in (0..rows).step_by(batch) {
+            let n = (rows - off).min(batch);
+            select_batch(ctx, layer, first + off, end0 + off, n,
+                &queries.range(off * stride, n * stride))?;
+        }
+        return Ok(());
+    }
     let scratch = ctx.scratch.all("attn_batch");
     let score_bytes = rows * max_pools * 4;
     let top_bytes = rows * TOP * 4;
     let data_bytes = rows * 8;
-    if score_bytes + top_bytes + data_bytes > scratch.len() {
+    if rows * sparse_row_bytes(max_pools) > scratch.len() {
         return Err(Error::Invalid("batched QSA scratch exhausted".into()));
     }
     let data = scratch.range(0, data_bytes);
@@ -33,61 +57,57 @@ pub(super) fn select_batch(
     }
 }
 
-/// Flush the pool being filled: quantize the mean of the accumulator into
-/// the next 136-byte store row and upload it.
-pub(super) fn flush_pool(ctx: &mut Ctx<'_>, layer: &mut crate::qwen4::state::AttnState) -> Result<()> {
-    let mut mean = [0.0f32; k::IDX_DIM];
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "the accumulator holds at most QSA_POOL (4) cells"
-    )]
-    let inv = 1.0 / layer.acc_n as f32;
-    for (m, a) in mean.iter_mut().zip(&layer.acc) {
-        *m = a * inv;
-    }
-    let mut row = [0u8; crate::qwen4::state::QSA_ROW];
-    q8_quantize(&mean, &mut row);
-    let at = layer.pools * crate::qwen4::state::QSA_ROW;
-    let dst = layer.qsa.range(at, crate::qwen4::state::QSA_ROW);
-    let mut block = ctx.ring.alloc(row.len())?;
-    block.as_mut_slice()[..row.len()].copy_from_slice(&row);
-    // The scorer runs on compute too. Keep the block in the pinned ring
-    // until the next synchronized readback instead of draining per pool.
-    sys::memcpy_async(
-        dst.as_ptr().cast(),
-        block.ptr().cast(),
-        row.len(),
-        sys::MEMCPY_H2D,
-        ctx.compute.raw(),
-    )?;
-    layer.pools += 1;
-    layer.acc.iter_mut().for_each(|v| *v = 0.0);
-    layer.acc_n = 0;
-    Ok(())
-}
-
-/// Score every pool with the indexer query, take the top pools, and expand
-/// them to the attended cell list (ascending, tail cells included).
-pub(super) fn select_cells(
+pub(super) fn select_top_batch(
     ctx: &mut Ctx<'_>,
-    layer: &mut crate::qwen4::state::AttnState,
-    r: usize,
-    scores: &DeviceSlice,
-    top_ids: &DeviceSlice,
+    layer: &crate::qwen4::state::AttnState,
+    end0: usize,
+    rows: usize,
+    queries: &DeviceSlice,
+    qsa_scores: &DeviceSlice,
+    qsa_top: &DeviceSlice,
 ) -> Result<Vec<i32>> {
-    let n_top = crate::qwen4::state::QSA_TOP_POOLS.min(layer.pools);
-    let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
-    k::qsa_score_q8(
-        &layer.qsa,
-        &ctx.scratch.all("idx_q").range(r * iq_w, iq_w),
-        scores,
-        layer.pools,
-        k::IDX_SCORE_SCALE,
-        ctx.compute,
-    )?;
-    k::qsa_topk(scores, layer.pools, n_top, top_ids, ctx.compute)?;
-    let top = d2h_i32(top_ids, n_top, ctx.ring, ctx.compute)?;
-    expand_cells(top, layer.pools, layer.cells)
+    const TOP: usize = crate::qwen4::state::QSA_TOP_POOLS;
+    if rows == 0 {
+        return Ok(Vec::new());
+    }
+    let max_pools = (end0 + rows - 1) / 4;
+    let scratch_len = ctx.scratch.all("attn_batch").len();
+    if rows == 1 && scratch_len < sparse_row_bytes(max_pools) {
+        let n_pool = end0 / 4;
+        k::qsa_score_q8(&layer.qsa, queries, qsa_scores, n_pool, k::IDX_SCORE_SCALE, ctx.compute)?;
+        k::qsa_topk(qsa_scores, n_pool, TOP.min(n_pool), qsa_top, ctx.compute)?;
+        return d2h_i32(qsa_top, TOP.min(n_pool), ctx.ring, ctx.compute);
+    }
+    let batch = sparse_batch_rows(scratch_len, max_pools);
+    if batch < rows {
+        let stride = k::IDX_N_HEAD * k::IDX_DIM * 4;
+        let mut top = Vec::with_capacity(rows * TOP);
+        for off in (0..rows).step_by(batch) {
+            let n = (rows - off).min(batch);
+            top.extend(select_top_batch(ctx, layer, end0 + off, n,
+                &queries.range(off * stride, n * stride), qsa_scores, qsa_top)?);
+        }
+        return Ok(top);
+    }
+    let scratch = ctx.scratch.all("attn_batch");
+    let score_bytes = rows * max_pools * 4;
+    let top_bytes = rows * TOP * 4;
+    let data_bytes = rows * 8;
+    if rows * sparse_row_bytes(max_pools) > scratch.len() {
+        return Err(Error::Invalid("batched QSA scratch exhausted".into()));
+    }
+    let data = scratch.range(0, data_bytes);
+    let scores = scratch.range(data_bytes, score_bytes);
+    let ranked = scratch.range(data_bytes + score_bytes, top_bytes);
+    let pools = data.range(0, rows * 4);
+    let limits_dev = data.range(rows * 4, rows * 4);
+    k::qsa_rows_metadata(&pools, &limits_dev, end0, rows, ctx.compute)?;
+    // SAFETY: sparse rows have at least 512 completed pools; pools and limits_dev
+    // are populated on this stream before qsa_rows reads them.
+    unsafe {
+        k::qsa_rows(&layer.qsa, queries, &pools, &scores, &ranked, rows, max_pools, ctx.compute)?;
+    }
+    d2h_i32(&ranked, rows * TOP, ctx.ring, ctx.compute)
 }
 
 pub(super) fn expand_cells(top: impl IntoIterator<Item = i32>, pools: usize, end: usize) -> Result<Vec<i32>> {
@@ -106,4 +126,52 @@ pub(super) fn expand_cells(top: impl IntoIterator<Item = i32>, pools: usize, end
         cells.push(i32::try_from(c).unwrap_or(0));
     }
     Ok(cells)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4::state::plane_specs;
+
+    #[test]
+    fn sparse_verify_rows_batch_to_decode_workspace() {
+        let attn_batch_bytes = plane_specs(crate::qwen4::MAX_ROWS)
+            .into_iter()
+            .find(|(name, _, _)| *name == "attn_batch")
+            .map(|(_, elems, eb)| elems * eb)
+            .expect("attn_batch plane");
+        assert_eq!(attn_batch_bytes, 2_641_920);
+
+        // Five sparse verify rows ending at 600,000 cells.
+        let rows = 5;
+        let end0 = 599_996;
+        let max_pools = (end0 + rows - 1) / 4;
+        assert_eq!(max_pools, 150_000);
+        let single_call = rows * sparse_row_bytes(max_pools);
+        assert_eq!(single_call, 3_010_280);
+        assert!(single_call > attn_batch_bytes);
+
+        let batch = sparse_batch_rows(attn_batch_bytes, max_pools);
+        assert_eq!(batch, 4);
+        let mut start = 0;
+        let mut chunks = Vec::new();
+        while start < rows {
+            let n = (rows - start).min(batch);
+            let pools = (end0 + start + n - 1) / 4;
+            let need = n * sparse_row_bytes(pools);
+            assert!(need <= attn_batch_bytes, "chunk at row {start} needs {need} bytes");
+            chunks.push((start, n));
+            start += n;
+        }
+        assert_eq!(chunks, [(0, 4), (4, 1)]);
+    }
+
+    #[test]
+    fn sparse_batch_rows_clamps_to_valid_range() {
+        assert_eq!(sparse_batch_rows(0, 150_000), 1);
+        assert_eq!(sparse_batch_rows(2_641_920, 767), 32);
+        assert_eq!(sparse_batch_rows(602_056, 150_000), 1);
+        assert_eq!(sparse_batch_rows(602_055, 150_000), 1);
+        assert_eq!(sparse_batch_rows(602_056 * 2, 150_000), 2);
+    }
 }
