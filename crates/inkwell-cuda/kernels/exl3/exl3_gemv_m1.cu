@@ -32,7 +32,7 @@ extern "C" void inkwell_exl3_gemv_m1(const void* trel, const void* xh, void* t,
     }
     // Match verify's core and reserve enough shared memory for all five rows.
     if (64LL * tkc + 32 <= 48 * 1024
-        && tn >= 64) {
+        && tn >= 32) {
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
         exl3::sgemv::launch_strict<1>(tr, x, out, tk, tn, ka, halfk, grid, st);
         return;

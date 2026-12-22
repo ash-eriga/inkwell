@@ -27,7 +27,7 @@ pub(in crate::qwen4) fn hc_mix(
         k::HC_MULT,
         k::N_EMBD,
         ctx.w.config.rms_eps,
-        k::NormReduce::Parallel,
+        k::NormReduce::ParallelF32,
         ctx.compute,
     )?;
     let fused = glue::try_hc_down_m5(down, &xn, &li_rank, rows, ctx.compute)?;

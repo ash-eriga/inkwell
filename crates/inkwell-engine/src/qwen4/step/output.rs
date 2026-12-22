@@ -120,7 +120,7 @@ pub(crate) fn head(ctx: &mut Ctx<'_>, rows: usize, mode: super::HeadMode) -> Res
         k::HC_MULT,
         k::N_EMBD,
         ctx.w.config.rms_eps,
-        k::NormReduce::Parallel,
+        k::NormReduce::ParallelF32,
         ctx.compute,
     )?;
     glue::gemv_f16(

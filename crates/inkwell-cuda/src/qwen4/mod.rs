@@ -101,6 +101,8 @@ pub enum NormReduce {
     /// Strided f64 partials combined in ascending order: faster, one bit off the
     /// serial chain, and only for planes outside the residual stream.
     Parallel,
+    /// Warp-shuffle f32 reduction (`float4` vectorized, avoids 1/32-rate f64 on sm_61).
+    ParallelF32,
 }
 
 impl NormReduce {
@@ -108,6 +110,7 @@ impl NormReduce {
         match self {
             Self::Serial => 0,
             Self::Parallel => 1,
+            Self::ParallelF32 => 3,
         }
     }
 }

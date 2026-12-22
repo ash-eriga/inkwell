@@ -78,6 +78,10 @@ impl SmartMemory {
         Ok(())
     }
 
+    pub(crate) fn has_direct_hit(&self, key: Key) -> bool {
+        self.keys.get(&key).is_some_and(|&slot| self.direct.is_pinned(slot))
+    }
+
     pub(crate) fn lease_direct(&mut self, key: Key) -> Option<Lease> {
         let slot = *self.keys.get(&key)?;
         let resident = Arc::clone(self.direct.slots.get(&slot)?);
