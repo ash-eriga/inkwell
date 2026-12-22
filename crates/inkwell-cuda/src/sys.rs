@@ -72,6 +72,7 @@ unsafe extern "C" {
     fn cudaEventElapsedTime(ms: *mut f32, start: cudaEvent_t, end: cudaEvent_t) -> c_int;
     fn cudaEventDestroy(event: cudaEvent_t) -> c_int;
     fn cudaMemcpyAsync(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int, stream: cudaStream_t) -> c_int;
+    fn cudaMemcpy2DAsync(dst: *mut c_void, dpitch: usize, src: *const c_void, spitch: usize, width: usize, height: usize, kind: c_int, stream: cudaStream_t) -> c_int;
     fn cudaMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
     fn cudaMemsetAsync(ptr: *mut c_void, value: c_int, n: usize, stream: cudaStream_t) -> c_int;
     fn cudaGetErrorString(err: c_int) -> *const c_char;
@@ -308,6 +309,26 @@ pub fn memcpy_async(
     check(
         unsafe { cudaMemcpyAsync(dst, src, n, kind, stream) },
         "cudaMemcpyAsync",
+    )
+}
+/// Stream-ordered 2D async copy (strided rows).
+///
+/// # Errors
+/// Returns [`Error::Cuda`] on driver failure.
+#[allow(clippy::not_unsafe_ptr_arg_deref, clippy::too_many_arguments)]
+pub fn memcpy_2d_async(
+    dst: *mut c_void,
+    dpitch: usize,
+    src: *const c_void,
+    spitch: usize,
+    width: usize,
+    height: usize,
+    kind: c_int,
+    stream: cudaStream_t,
+) -> Result<()> {
+    check(
+        unsafe { cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream) },
+        "cudaMemcpy2DAsync",
     )
 }
 /// Stream-ordered memset.

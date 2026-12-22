@@ -231,23 +231,41 @@ pub fn apply(
         return Err(Error::Invalid("no PLE device state for a PLE checkpoint".to_owned()));
     };
     let ple_emb = scratch.all("ple_emb");
-    for first in (0..rows).step_by(super::MAX_ROWS) {
-        let count = (rows - first).min(super::MAX_ROWS);
-        let bytes = count * 2048 * 4;
-        if dev.pending {
-            dev.copied.synchronize()?;
-            dev.pending = false;
+    if rows > super::MAX_ROWS {
+        for first in (0..rows).step_by(64) {
+            let chunk = (rows - first).min(64);
+            let bytes = chunk * 2048 * 4;
+            let mut block = ring.alloc(bytes)?;
+            for sub in (0..chunk).step_by(super::MAX_ROWS) {
+                let count = (chunk - sub).min(super::MAX_ROWS);
+                let off = sub * 2048 * 4;
+                fill(w, &mut dev.cache, committed, rows_tokens, first + sub, count,
+                    &mut block.as_mut_slice()[off..off + count * 2048 * 4])?;
+            }
+            sys::memcpy_async(
+                ple_emb.range(first * 2048 * 4, bytes).as_ptr().cast(),
+                block.ptr().cast(), bytes, sys::MEMCPY_H2D, compute.raw(),
+            )?;
         }
-        fill(w, &mut dev.cache, committed, rows_tokens, first, count, dev.stage.as_mut_slice())?;
-        sys::memcpy_async(
-            ple_emb.range(first * 2048 * 4, bytes).as_ptr().cast(),
-            dev.stage.ptr().cast(), bytes, sys::MEMCPY_H2D, compute.raw(),
-        )?;
-        if let Err(err) = dev.copied.record(compute) {
-            compute.synchronize()?;
-            return Err(err);
+    } else {
+        for first in (0..rows).step_by(super::MAX_ROWS) {
+            let count = (rows - first).min(super::MAX_ROWS);
+            let bytes = count * 2048 * 4;
+            if dev.pending {
+                dev.copied.synchronize()?;
+                dev.pending = false;
+            }
+            fill(w, &mut dev.cache, committed, rows_tokens, first, count, dev.stage.as_mut_slice())?;
+            sys::memcpy_async(
+                ple_emb.range(first * 2048 * 4, bytes).as_ptr().cast(),
+                dev.stage.ptr().cast(), bytes, sys::MEMCPY_H2D, compute.raw(),
+            )?;
+            if let Err(err) = dev.copied.record(compute) {
+                compute.synchronize()?;
+                return Err(err);
+            }
+            dev.pending = true;
         }
-        dev.pending = true;
     }
     // 2. the two projections off the same embedding plane.
     let key = scratch.all("ple_key");
@@ -296,32 +314,55 @@ pub fn apply(
         compute,
     )?;
     k::ple_normed(&gated, &ple_w.norm_conv.w, &normed, w.config.rms_eps, rows, 2048, 4, compute)?;
-    for r in 0..rows {
+    if snaps.is_none() {
         let hist_in = dev.hist[dev.live];
         let hist_out = dev.hist[1 - dev.live];
         k::ple_conv(
-            &normed.range(r * 8192 * 4, 8192 * 4),
+            &normed,
             &ple_w.conv.w,
             &hist_in,
-            &conv_out.range(r * 8192 * 4, 8192 * 4),
+            &conv_out,
             &hist_out,
-            1,
+            rows,
             8192,
             compute,
         )?;
-        if let Some(snaps) = snaps {
-            if let Some(dst) = snaps.get(r) {
-                k::conv_copy(dst, &hist_out, 9 * 8192, compute)?;
-            }
-        }
         k::ple_res_add(
-            &gated.range(r * 8192 * 4, 8192 * 4),
-            &conv_out.range(r * 8192 * 4, 8192 * 4),
-            &scratch.all("res").range(r * 8192 * 4, 8192 * 4),
-            8192,
+            &gated,
+            &conv_out,
+            &scratch.all("res"),
+            rows * 8192,
             compute,
         )?;
         dev.live = 1 - dev.live;
+    } else {
+        for r in 0..rows {
+            let hist_in = dev.hist[dev.live];
+            let hist_out = dev.hist[1 - dev.live];
+            k::ple_conv(
+                &normed.range(r * 8192 * 4, 8192 * 4),
+                &ple_w.conv.w,
+                &hist_in,
+                &conv_out.range(r * 8192 * 4, 8192 * 4),
+                &hist_out,
+                1,
+                8192,
+                compute,
+            )?;
+            if let Some(snaps) = snaps {
+                if let Some(dst) = snaps.get(r) {
+                    k::conv_copy(dst, &hist_out, 9 * 8192, compute)?;
+                }
+            }
+            k::ple_res_add(
+                &gated.range(r * 8192 * 4, 8192 * 4),
+                &conv_out.range(r * 8192 * 4, 8192 * 4),
+                &scratch.all("res").range(r * 8192 * 4, 8192 * 4),
+                8192,
+                compute,
+            )?;
+            dev.live = 1 - dev.live;
+        }
     }
     Ok(())
 }

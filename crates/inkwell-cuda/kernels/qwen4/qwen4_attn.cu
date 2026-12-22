@@ -717,7 +717,8 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
         __shared__ __align__(16) int valid[2][TILE];
 
         const int end = pos0;
-        const int T = max(0, min(count, 2056));
+        const bool dense = count < 0;
+        const int T = dense ? min(-count, end) : max(0, min(count, 2056));
         const int buf = warp >> 1;
         const bool is_value = (warp & 1) != 0;
         const int base_slot = (lane >> 2) * PAD + (lane & 3) * 8;
@@ -728,7 +729,7 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
 
         const auto fetch_id = [&](int start) -> int {
             const int j = start + buf;
-            return j >= T ? -1 : __ldg(ids_row + j);
+            return j >= T ? -1 : (dense ? j : __ldg(ids_row + j));
         };
         const auto load_cell = [&](int t, unsigned& packed, unsigned& scale_byte) {
             const unsigned char* cell = kv_u8 + static_cast<unsigned>(t) * q4_nvfp4::cell_bytes;

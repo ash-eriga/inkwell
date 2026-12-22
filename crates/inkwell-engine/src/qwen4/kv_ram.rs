@@ -38,7 +38,7 @@ impl Seats {
     }
 
     fn invalidate(&mut self, end: usize) {
-        for (s, owner) in self.slot_owner.iter_mut().enumerate() {
+        for (s, owner) in self.slot_owner.iter_mut().enumerate().rev() {
             if *owner >= 0 && usize::try_from(*owner).expect("live owner is nonnegative") >= end {
                 self.cell_to_slot[usize::try_from(*owner).expect("live owner is nonnegative")] = -1;
                 *owner = -1;
@@ -267,9 +267,10 @@ impl Work {
 
     #[allow(clippy::too_many_arguments, reason = "attention operates on existing device planes")]
     pub(super) fn attend_identity(
-        &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, rows: usize,
+        &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, rows: usize, dense: usize,
         k_raw: &DeviceSlice, v: &DeviceSlice, q: &DeviceSlice, gate: &DeviceSlice,
-        out: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice, stream: &CudaStream,
+        out: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice,
+        ring: &mut PinnedRing, stream: &CudaStream,
     ) -> Result<bool> {
         let end = pos + rows;
         let seats = &mut layer.seats;
@@ -286,6 +287,16 @@ impl Work {
         debug_assert_eq!(appended.len(), rows);
         self.writeback(layer, &dst, pos, rows, stream)?;
         profile::prefill_event("kv_append", stream)?;
+        if dense > 0 {
+            let first = i32::try_from(pos).map_err(|_| Error::Invalid("KV position exceeds i32".into()))?;
+            upload_ids(
+                &counts.range(0, dense * 4),
+                dense,
+                (0..dense).map(|r| -(first + i32::try_from(r).expect("row fits i32") + 1)),
+                ring,
+                stream,
+            )?;
+        }
         k::attn_online_nvfp4_rows(slab, ids, counts, q, gate, out, rows, stream)?;
         profile::prefill_event("attn_nvfp4_kernel", stream)?;
         Ok(true)

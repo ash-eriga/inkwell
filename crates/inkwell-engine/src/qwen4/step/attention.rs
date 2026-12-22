@@ -128,9 +128,9 @@ pub(super) fn full_attn_rows(
         let counts_dev = ctx.scratch.all("attn_counts");
         let ids = ctx.scratch.all("sel_ids");
         if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
-            if dense == 0 && rows > crate::qwen4::MAX_ROWS
-                && work.attend_identity(ram, &layer.kv, pos0, rows, &kk, &vv,
-                    &q, &gsig, &attn_out, &ids, &counts_dev, ctx.compute)?
+            if rows > crate::qwen4::MAX_ROWS
+                && work.attend_identity(ram, &layer.kv, pos0, rows, dense, &kk, &vv,
+                    &q, &gsig, &attn_out, &ids, &counts_dev, ctx.ring, ctx.compute)?
             {
                 return Ok(());
             }

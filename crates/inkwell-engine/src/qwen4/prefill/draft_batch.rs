@@ -30,9 +30,10 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
     let xn = scratch.all("xn");
     let compact = scratch.all("mixed");
     let norm_embed = scratch.all("q");
-    for row in 0..rows {
-        k::conv_copy(&compact.range(row * width, width), &embeddings.range(row * residual, width), width / 4, stream)?;
-    }
+    inkwell_cuda::sys::memcpy_2d_async(
+        compact.as_ptr().cast(), width, embeddings.as_const_ptr().cast(), residual,
+        width, rows, inkwell_cuda::sys::MEMCPY_D2D, stream.raw(),
+    )?;
     k::grouped_norm(&previous, &m.norm_hidden.w, &xn, rows * k::HC_MULT,
         k::HC_MULT, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::ParallelF32, stream)?;
     k::grouped_norm(&compact, &m.norm_embed.w, &norm_embed, rows,
@@ -45,13 +46,9 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
         step::exl3_proj(&m.fc_hidden, &xn.range(offset, rows * width), &xh, &temp,
             &res.range(offset, rows * width), rows, scratch.w_q8(), stream)?;
     }
-    for row in 0..rows {
-        for hc in 0..k::HC_MULT {
-            let dst = res.range(row * residual + hc * width, width);
-            k::moe_combine(&dst, &e.plan.one, Some(&compact.range(row * width, width)),
-                &dst, k::N_EMBD, 1, 1, stream)?;
-        }
-    }
+    let li_inj = scratch.all("li_inj");
+    inkwell_cuda::sys::memset_async(li_inj.as_ptr().cast(), 0, rows * k::HC_MULT * 4, stream.raw())?;
+    k::hc_post(&res, &compact, &li_inj, rows, k::N_EMBD, k::HC_MULT, 0.25, stream)?;
     let l = &m.layer;
     let mut ctx = step::Ctx { w: &e.w, scratch, ring: &mut e.ring, compute: stream,
         h2d: &e.gpu.streams.h2d, h2d_ev: &e.h2d_ev };

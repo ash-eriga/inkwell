@@ -1306,7 +1306,7 @@ void inkwell_gemv_f16_b(const void* w, const float* x, float* y, int m, int n,
     int tiled = __atomic_load_n(&cache, __ATOMIC_RELAXED);
     if (tiled < 0) {
         const char* value = std::getenv("INKWELL_Q4_HC_F16_GEMM");
-        tiled = value && value[0] == '1' && value[1] == '\0';
+        tiled = !(value && value[0] == '0' && value[1] == '\0');
         __atomic_store_n(&cache, tiled, __ATOMIC_RELAXED);
     }
     if (m >= 16 && tiled) {
