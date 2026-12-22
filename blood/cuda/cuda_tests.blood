@@ -28,7 +28,7 @@ fn cpu_rmsnorm(x: [f32], w: [f32], rows: u64, n: u64, eps: f32) -> Vec<f32> {
 }
 
 test "cuda runtime sees the real GPU" {
-    provide { cuda.C, std.Unsafe } {
+    provide { cuda.C, cuda.Kernels, std.Unsafe } {
         let n = cuda.device_count()
         assert n >= 1i32
         let major = cuda.device_attr(cuda.ATTR_CC_MAJOR, 0i32)
@@ -39,7 +39,7 @@ test "cuda runtime sees the real GPU" {
 }
 
 test "inkwell_rmsnorm_f32 runs on real GPU and matches cpu reference" {
-    provide { cuda.C, std.Unsafe } {
+    provide { cuda.C, cuda.Kernels, std.Unsafe } {
         let rows = 2i32
         let n = 8i32
         let xv: [f32; 16] = [
@@ -72,7 +72,7 @@ test "inkwell_rmsnorm_f32 runs on real GPU and matches cpu reference" {
 }
 
 test "inkwell_add_f32 and inkwell_silu_mul_f32 run on real GPU" {
-    provide { cuda.C, std.Unsafe } {
+    provide { cuda.C, cuda.Kernels, std.Unsafe } {
         let n = 4i32
         let a: [f32; 4] = [1.5f32, -2.0f32, 0.0f32, 3.25f32]
         let b: [f32; 4] = [2.25f32, 4.0f32, -1.5f32, 0.75f32]
@@ -111,7 +111,7 @@ test "inkwell_add_f32 and inkwell_silu_mul_f32 run on real GPU" {
 }
 
 test "inkwell_argmax_f32 ties go to lowest index and all-NaN row is sentinel" {
-    provide { cuda.C, std.Unsafe } {
+    provide { cuda.C, cuda.Kernels, std.Unsafe } {
         let n = 5i32
         let rows = 2i32
         let xv: [f32; 10] = [

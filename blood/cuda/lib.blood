@@ -4,30 +4,56 @@ namespace cuda
 pub const CUDA_SUCCESS: i32 = 0i32
 pub const MEMCPY_HOST_TO_DEVICE: i32 = 1i32
 pub const MEMCPY_DEVICE_TO_HOST: i32 = 2i32
+pub const MEMCPY_DEVICE_TO_DEVICE: i32 = 3i32
 /// cudaDeviceAttr values from driver_types.h.
 pub const ATTR_CC_MAJOR: i32 = 75i32
 pub const ATTR_CC_MINOR: i32 = 76i32
+pub const ATTR_MULTIPROCESSOR_COUNT: i32 = 16i32
+pub const STREAM_NON_BLOCKING: u32 = 1u32
+pub const EVENT_DISABLE_TIMING: u32 = 2u32
+pub const GRAPH_CAPTURE_MODE_THREAD_LOCAL: i32 = 1i32
+pub const EVENT_NOT_READY: i32 = 600i32
 
 extern service C {
     fn cudaGetDeviceCount(@ptr mut out: [i32]) -> i32 = "cudaGetDeviceCount";
+    fn cudaSetDevice(device: i32) -> i32 = "cudaSetDevice";
     fn cudaGetDevice(@ptr mut out: [i32]) -> i32 = "cudaGetDevice";
     fn cudaDeviceGetAttribute(@ptr mut out: [i32], attr: i32, device: i32) -> i32 = "cudaDeviceGetAttribute";
+    fn cudaMemGetInfo(@ptr mut free: [u64], @ptr mut total: [u64]) -> i32 = "cudaMemGetInfo";
     fn cudaMalloc(@ptr mut out: [u64], size: u64) -> i32 = "cudaMalloc";
     fn cudaFree(p: std.ffi.MutPtr<u8>) -> i32 = "cudaFree";
+    fn cudaMallocHost(@ptr mut out: [u64], size: u64) -> i32 = "cudaMallocHost";
+    fn cudaFreeHost(p: std.ffi.MutPtr<u8>) -> i32 = "cudaFreeHost";
     fn cudaMemcpy_h2d(dst: std.ffi.MutPtr<u8>, @ptr src: [f32], count: u64, kind: i32) -> i32 = "cudaMemcpy";
+    fn cudaMemcpy_h2d_bytes(dst: std.ffi.MutPtr<u8>, @ptr src: [u8], count: u64, kind: i32) -> i32 = "cudaMemcpy";
     fn cudaMemcpy_d2h(@ptr mut dst: [f32], src: std.ffi.Ptr<f32>, count: u64, kind: i32) -> i32 = "cudaMemcpy";
     fn cudaMemcpy_d2h_u32(@ptr mut dst: [u32], src: std.ffi.Ptr<u8>, count: u64, kind: i32) -> i32 = "cudaMemcpy";
+    fn cudaMemcpyAsync(dst: std.ffi.MutPtr<u8>, src: std.ffi.Ptr<u8>, n: u64, kind: i32, stream: std.ffi.Ptr<u8>) -> i32 = "cudaMemcpyAsync";
+    fn cudaMemcpyAsync_h2d(dst: std.ffi.MutPtr<u8>, @ptr src: [f32], n: u64, kind: i32, stream: std.ffi.Ptr<u8>) -> i32 = "cudaMemcpyAsync";
+    fn cudaMemcpy2DAsync(dst: std.ffi.MutPtr<u8>, dpitch: u64, src: std.ffi.Ptr<u8>, spitch: u64, width: u64, height: u64, kind: i32, stream: std.ffi.Ptr<u8>) -> i32 = "cudaMemcpy2DAsync";
     fn cudaMemset(dst: std.ffi.MutPtr<u8>, value: i32, count: u64) -> i32 = "cudaMemset";
+    fn cudaMemsetAsync(dst: std.ffi.MutPtr<u8>, value: i32, count: u64, stream: std.ffi.Ptr<u8>) -> i32 = "cudaMemsetAsync";
     fn cudaDeviceSynchronize() -> i32 = "cudaDeviceSynchronize";
     fn cudaGetLastError() -> i32 = "cudaGetLastError";
+    fn cudaPeekAtLastError() -> i32 = "cudaPeekAtLastError";
+    fn cudaGetErrorString(code: i32) -> std.ffi.Ptr<u8> = "cudaGetErrorString";
     fn cudaStreamCreate(@ptr mut out: [u64]) -> i32 = "cudaStreamCreate";
+    fn cudaStreamCreateWithPriority(@ptr mut out: [u64], flags: u32, priority: i32) -> i32 = "cudaStreamCreateWithPriority";
     fn cudaStreamSynchronize(stream: std.ffi.Ptr<u8>) -> i32 = "cudaStreamSynchronize";
     fn cudaStreamDestroy(stream: std.ffi.Ptr<u8>) -> i32 = "cudaStreamDestroy";
-
-    fn inkwell_rmsnorm_f32(x: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, rows: i32, n: i32, eps: f32, stream: std.ffi.Ptr<u8>) -> () = "inkwell_rmsnorm_f32";
-    fn inkwell_add_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) -> () = "inkwell_add_f32";
-    fn inkwell_silu_mul_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) -> () = "inkwell_silu_mul_f32";
-    fn inkwell_argmax_f32(x: std.ffi.Ptr<f32>, out_id: std.ffi.MutPtr<u32>, out_val: std.ffi.MutPtr<f32>, n: i32, rows: i32, stream: std.ffi.Ptr<u8>) -> () = "inkwell_argmax_f32";
+    fn cudaStreamWaitEvent(stream: std.ffi.Ptr<u8>, event: std.ffi.Ptr<u8>, flags: u32) -> i32 = "cudaStreamWaitEvent";
+    fn cudaStreamBeginCapture(stream: std.ffi.Ptr<u8>, mode: i32) -> i32 = "cudaStreamBeginCapture";
+    fn cudaStreamEndCapture(stream: std.ffi.Ptr<u8>, @ptr mut graph: [u64]) -> i32 = "cudaStreamEndCapture";
+    fn cudaGraphInstantiateWithFlags(@ptr mut exec: [u64], graph: std.ffi.Ptr<u8>, flags: u64) -> i32 = "cudaGraphInstantiateWithFlags";
+    fn cudaGraphLaunch(exec: std.ffi.Ptr<u8>, stream: std.ffi.Ptr<u8>) -> i32 = "cudaGraphLaunch";
+    fn cudaGraphDestroy(graph: std.ffi.Ptr<u8>) -> i32 = "cudaGraphDestroy";
+    fn cudaGraphExecDestroy(exec: std.ffi.Ptr<u8>) -> i32 = "cudaGraphExecDestroy";
+    fn cudaEventCreateWithFlags(@ptr mut out: [u64], flags: u32) -> i32 = "cudaEventCreateWithFlags";
+    fn cudaEventQuery(event: std.ffi.Ptr<u8>) -> i32 = "cudaEventQuery";
+    fn cudaEventRecord(event: std.ffi.Ptr<u8>, stream: std.ffi.Ptr<u8>) -> i32 = "cudaEventRecord";
+    fn cudaEventSynchronize(event: std.ffi.Ptr<u8>) -> i32 = "cudaEventSynchronize";
+    fn cudaEventElapsedTime(@ptr mut ms: [f32], start: std.ffi.Ptr<u8>, end: std.ffi.Ptr<u8>) -> i32 = "cudaEventElapsedTime";
+    fn cudaEventDestroy(event: std.ffi.Ptr<u8>) -> i32 = "cudaEventDestroy";
 }
 
 pub fn device_count() -> i32 needs { cuda.C } {
@@ -37,6 +63,10 @@ pub fn device_count() -> i32 needs { cuda.C } {
     out[0]
 }
 
+pub fn set_device(device: i32) -> i32 needs { cuda.C } {
+    C.cudaSetDevice(device)
+}
+
 pub fn device_attr(attr: i32, device: i32) -> i32 needs { cuda.C } {
     let out: [i32; 1] = [0i32; 1]
     let rc = C.cudaDeviceGetAttribute(mut out, attr, device)
@@ -44,8 +74,40 @@ pub fn device_attr(attr: i32, device: i32) -> i32 needs { cuda.C } {
     out[0]
 }
 
+pub fn mem_info() -> Option<(u64, u64)> needs { cuda.C } {
+    let free: [u64; 1] = [0u64; 1]
+    let total: [u64; 1] = [0u64; 1]
+    let rc = C.cudaMemGetInfo(mut free, mut total)
+    if rc != CUDA_SUCCESS { return Option.None }
+    Option.Some((free[0], total[0]))
+}
+
 pub fn last_error() -> i32 needs { cuda.C } {
     C.cudaGetLastError()
+}
+
+pub fn peek_last_error() -> i32 needs { cuda.C } {
+    C.cudaPeekAtLastError()
+}
+
+pub fn error_string(code: i32) -> str needs { cuda.C, std.Unsafe } {
+    if code == CUDA_SUCCESS { return "success".clone() }
+    let p = C.cudaGetErrorString(code)
+    if p.is_null() {
+        let b = std.text.Builder.new()
+        b.push_str("cuda error ")
+        b.push_i64(code.to_i64())
+        return b.finish()
+    }
+    let b = std.text.Builder.new()
+    let i = 0u64
+    while i < 512u64 {
+        let v = p.read_at<u8>(i)
+        if v == 0u8 { break }
+        b.push_str(std.text.from_scalar(v.to_u32()))
+        i += 1u64
+    }
+    b.finish()
 }
 
 pub fn alloc_bytes(n: u64) -> std.ffi.MutPtr<u8> needs { cuda.C, std.Unsafe } {
@@ -60,13 +122,34 @@ pub fn free_bytes(p: std.ffi.MutPtr<u8>) needs { cuda.C, std.Unsafe } {
     assert rc == CUDA_SUCCESS
 }
 
+pub fn alloc_host_bytes(n: u64) -> std.ffi.MutPtr<u8> needs { cuda.C, std.Unsafe } {
+    let slot: [u64; 1] = [0u64; 1]
+    let rc = C.cudaMallocHost(mut slot, n)
+    assert rc == CUDA_SUCCESS
+    std.ffi.MutPtr.from_raw<u8>(slot[0])
+}
+
+pub fn free_host_bytes(p: std.ffi.MutPtr<u8>) needs { cuda.C, std.Unsafe } {
+    let rc = C.cudaFreeHost(p)
+    assert rc == CUDA_SUCCESS
+}
+
 pub fn memset(dst: std.ffi.MutPtr<u8>, value: i32, bytes: u64) -> i32 needs { cuda.C, std.Unsafe } {
     C.cudaMemset(dst, value, bytes)
+}
+
+pub fn memset_async(dst: std.ffi.MutPtr<u8>, value: i32, bytes: u64, stream: std.ffi.Ptr<u8>) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaMemsetAsync(dst, value, bytes, stream)
 }
 
 pub fn copy_h2d_f32(dst: std.ffi.MutPtr<u8>, src: [f32]) -> i32 needs { cuda.C, std.Unsafe } {
     let nbytes = src.len() * 4u64
     C.cudaMemcpy_h2d(dst, src, nbytes, MEMCPY_HOST_TO_DEVICE)
+}
+
+pub fn copy_h2d_bytes(dst: std.ffi.MutPtr<u8>, src: [u8]) -> i32 needs { cuda.C, std.Unsafe } {
+    let nbytes = src.len()
+    C.cudaMemcpy_h2d_bytes(dst, src, nbytes, MEMCPY_HOST_TO_DEVICE)
 }
 
 pub fn copy_d2h_f32(mut dst: [f32], src: std.ffi.Ptr<f32>) -> i32 needs { cuda.C, std.Unsafe } {
@@ -77,6 +160,19 @@ pub fn copy_d2h_f32(mut dst: [f32], src: std.ffi.Ptr<f32>) -> i32 needs { cuda.C
 pub fn copy_d2h_u32(mut dst: [u32], src: std.ffi.Ptr<u8>) -> i32 needs { cuda.C, std.Unsafe } {
     let nbytes = dst.len() * 4u64
     C.cudaMemcpy_d2h_u32(mut dst, src, nbytes, MEMCPY_DEVICE_TO_HOST)
+}
+
+pub fn memcpy_async(dst: std.ffi.MutPtr<u8>, src: std.ffi.Ptr<u8>, bytes: u64, kind: i32, stream: std.ffi.Ptr<u8>) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaMemcpyAsync(dst, src, bytes, kind, stream)
+}
+
+pub fn memcpy_async_h2d_f32(dst: std.ffi.MutPtr<u8>, src: [f32], stream: std.ffi.Ptr<u8>) -> i32 needs { cuda.C, std.Unsafe } {
+    let nbytes = src.len() * 4u64
+    C.cudaMemcpyAsync_h2d(dst, src, nbytes, MEMCPY_HOST_TO_DEVICE, stream)
+}
+
+pub fn memcpy_2d_async(dst: std.ffi.MutPtr<u8>, dpitch: u64, src: std.ffi.Ptr<u8>, spitch: u64, width: u64, height: u64, kind: i32, stream: std.ffi.Ptr<u8>) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, kind, stream)
 }
 
 pub fn device_sync() -> i32 needs { cuda.C } {
@@ -96,6 +192,13 @@ pub fn Stream.create() -> Stream needs { cuda.C, std.Unsafe } {
     Stream { ptr: std.ffi.Ptr.from_raw<u8>(slot[0]) }
 }
 
+pub fn Stream.create_with_priority(priority: i32) -> Stream needs { cuda.C, std.Unsafe } {
+    let slot: [u64; 1] = [0u64; 1]
+    let rc = C.cudaStreamCreateWithPriority(mut slot, STREAM_NON_BLOCKING, priority)
+    assert rc == CUDA_SUCCESS
+    Stream { ptr: std.ffi.Ptr.from_raw<u8>(slot[0]) }
+}
+
 pub fn Stream.default() -> Stream needs { std.Unsafe } {
     Stream { ptr: std.ffi.Ptr.null<u8>() }
 }
@@ -104,8 +207,88 @@ pub fn Stream.sync(s: Stream) -> i32 needs { cuda.C, std.Unsafe } {
     C.cudaStreamSynchronize(s.ptr)
 }
 
+pub fn Stream.wait_event(s: Stream, e: Event) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaStreamWaitEvent(s.ptr, e.ptr, 0u32)
+}
+
 pub fn Stream.destroy(s: Stream) -> i32 needs { cuda.C, std.Unsafe } {
     C.cudaStreamDestroy(s.ptr)
+}
+
+@derive(Copy)
+pub struct Event {
+    pub ptr: std.ffi.Ptr<u8>,
+}
+
+pub fn Event.create(timing: bool) -> Event needs { cuda.C, std.Unsafe } {
+    let flags: u32 = if timing { 0u32 } else { EVENT_DISABLE_TIMING }
+    let slot: [u64; 1] = [0u64; 1]
+    let rc = C.cudaEventCreateWithFlags(mut slot, flags)
+    assert rc == CUDA_SUCCESS
+    Event { ptr: std.ffi.Ptr.from_raw<u8>(slot[0]) }
+}
+
+pub fn Event.record(e: Event, s: Stream) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaEventRecord(e.ptr, s.ptr)
+}
+
+pub fn Event.sync(e: Event) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaEventSynchronize(e.ptr)
+}
+
+pub fn Event.query(e: Event) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaEventQuery(e.ptr)
+}
+
+pub fn Event.destroy(e: Event) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaEventDestroy(e.ptr)
+}
+
+pub fn event_elapsed_ms(start: Event, end: Event) -> Option<f32> needs { cuda.C, std.Unsafe } {
+    let out: [f32; 1] = [0.0f32; 1]
+    let rc = C.cudaEventElapsedTime(mut out, start.ptr, end.ptr)
+    if rc != CUDA_SUCCESS { return Option.None }
+    Option.Some(out[0])
+}
+
+@derive(Copy)
+pub struct Graph {
+    pub ptr: std.ffi.Ptr<u8>,
+}
+
+@derive(Copy)
+pub struct GraphExec {
+    pub ptr: std.ffi.Ptr<u8>,
+}
+
+pub fn graph_begin_capture(s: Stream) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaStreamBeginCapture(s.ptr, GRAPH_CAPTURE_MODE_THREAD_LOCAL)
+}
+
+pub fn graph_end_capture(s: Stream) -> Option<Graph> needs { cuda.C, std.Unsafe } {
+    let slot: [u64; 1] = [0u64; 1]
+    let rc = C.cudaStreamEndCapture(s.ptr, mut slot)
+    if rc != CUDA_SUCCESS { return Option.None }
+    Option.Some(Graph { ptr: std.ffi.Ptr.from_raw<u8>(slot[0]) })
+}
+
+pub fn Graph.instantiate(g: Graph) -> Option<GraphExec> needs { cuda.C, std.Unsafe } {
+    let slot: [u64; 1] = [0u64; 1]
+    let rc = C.cudaGraphInstantiateWithFlags(mut slot, g.ptr, 0u64)
+    if rc != CUDA_SUCCESS { return Option.None }
+    Option.Some(GraphExec { ptr: std.ffi.Ptr.from_raw<u8>(slot[0]) })
+}
+
+pub fn GraphExec.launch(exec: GraphExec, s: Stream) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaGraphLaunch(exec.ptr, s.ptr)
+}
+
+pub fn Graph.destroy(g: Graph) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaGraphDestroy(g.ptr)
+}
+
+pub fn GraphExec.destroy(exec: GraphExec) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaGraphExecDestroy(exec.ptr)
 }
 
 /// Pointer views over a device allocation.
@@ -121,26 +304,104 @@ pub fn as_const_u8(p: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<u8> needs { std.Unsafe 
     std.ffi.Ptr.as_const(p)
 }
 
+pub fn as_u8_mut(p: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
+    p
+}
+
 pub fn as_u32_mut(p: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u32> needs { std.Unsafe } {
     std.ffi.MutPtr.from_raw<u32>(std.ffi.MutPtr.raw(p))
+}
+
+pub fn as_const_u32(p: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<u32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(std.ffi.MutPtr.raw(p))
+}
+
+pub fn as_const_u16(p: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<u16> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(std.ffi.MutPtr.raw(p))
+}
+
+pub fn as_const_i32(p: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<i32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(std.ffi.MutPtr.raw(p))
 }
 
 pub fn as_const_f32(p: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<f32> needs { std.Unsafe } {
     std.ffi.Ptr.as_const(as_f32_mut(p))
 }
 
-pub fn rmsnorm_f32(x: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, rows: i32, n: i32, eps: f32, stream: std.ffi.Ptr<u8>) needs { cuda.C } {
-    C.inkwell_rmsnorm_f32(x, w, y, rows, n, eps, stream)
+/// Shared kernel wrappers (bindings live in kernels.blood).
+pub fn rmsnorm_f32(x: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, rows: i32, n: i32, eps: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_rmsnorm_f32(x, w, y, rows, n, eps, stream)
 }
 
-pub fn add_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.C } {
-    C.inkwell_add_f32(x, y, z, n, stream)
+pub fn add_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_add_f32(x, y, z, n, stream)
 }
 
-pub fn silu_mul_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.C } {
-    C.inkwell_silu_mul_f32(x, y, z, n, stream)
+pub fn silu_mul_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_silu_mul_f32(x, y, z, n, stream)
 }
 
-pub fn argmax_f32(x: std.ffi.Ptr<f32>, out_id: std.ffi.MutPtr<u32>, out_val: std.ffi.MutPtr<f32>, n: i32, rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.C } {
-    C.inkwell_argmax_f32(x, out_id, out_val, n, rows, stream)
+pub fn argmax_f32(x: std.ffi.Ptr<f32>, out_id: std.ffi.MutPtr<u32>, out_val: std.ffi.MutPtr<f32>, n: i32, rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_argmax_f32(x, out_id, out_val, n, rows, stream)
+}
+
+pub fn rope_partial_f32(x: std.ffi.MutPtr<f32>, rows: i32, n_rot: i32, base: f32, pos_offset: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_rope_partial_f32(x, rows, n_rot, base, pos_offset, stream)
+}
+
+pub fn embed_gather_bf16(table: std.ffi.Ptr<u8>, tokens: std.ffi.Ptr<i32>, out: std.ffi.MutPtr<u8>, n_embd: i32, rows: i32, out_f16: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_embed_gather_bf16(table, tokens, out, n_embd, rows, out_f16, stream)
+}
+
+pub fn embed_gather_f16(table: std.ffi.Ptr<u8>, tokens: std.ffi.Ptr<i32>, out: std.ffi.MutPtr<u8>, n_embd: i32, rows: i32, out_f16: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_embed_gather_f16(table, tokens, out, n_embd, rows, out_f16, stream)
+}
+
+pub fn gemv_f16(w: std.ffi.Ptr<u8>, x: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, n: i32, k: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_gemv_f16(w, x, y, n, k, stream)
+}
+
+pub fn gemv_f16_b(w: std.ffi.Ptr<u8>, x: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, m: i32, n: i32, k: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_gemv_f16_b(w, x, y, m, n, k, stream)
+}
+
+pub fn kv_pack_f16(dst: std.ffi.MutPtr<u8>, k: std.ffi.Ptr<f32>, v: std.ffi.Ptr<f32>, n_kvh: i32, dh: i32, cells: i32, k_stride: i32, v_stride: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_kv_pack_f16(dst, k, v, n_kvh, dh, cells, k_stride, v_stride, stream)
+}
+
+pub fn f32_to_f16(dst: std.ffi.MutPtr<u8>, src: std.ffi.Ptr<f32>, n: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_f32_to_f16(dst, src, n, stream)
+}
+
+pub fn gate_mul_f32(gates: std.ffi.Ptr<f32>, src: std.ffi.Ptr<f32>, dst: std.ffi.MutPtr<f32>, m: i32, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_gate_mul_f32(gates, src, dst, m, n, stream)
+}
+
+/// EXL3 / Q4 cubin launchers.
+pub fn q4c_init() -> bool needs { cuda.Kernels, std.Unsafe } {
+    Kernels.inkwell_q4c_init() == 1i32
+}
+
+pub fn q4c_gemv_m1(trel: std.ffi.Ptr<u32>, xh: std.ffi.Ptr<f32>, t: std.ffi.MutPtr<f32>, tk: i32, tn: i32, ka: i32, halfk: i32, nky: i32, stream: std.ffi.Ptr<u8>) -> bool needs { cuda.Kernels, std.Unsafe } {
+    Kernels.inkwell_q4c_gemv_m1(trel, xh, t, tk, tn, ka, halfk, nky, stream) == 1i32
+}
+
+pub fn exl3_had_in_b(x: std.ffi.Ptr<f32>, suh: std.ffi.Ptr<u16>, xh: std.ffi.MutPtr<f32>, k: i32, m: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_had_in_b(x, suh, xh, k, m, stream)
+}
+
+pub fn exl3_had_in_gated(a: std.ffi.Ptr<f32>, gate: std.ffi.Ptr<f32>, suh: std.ffi.Ptr<u16>, xh: std.ffi.MutPtr<f32>, k: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_had_in_gated(a, gate, suh, xh, k, stream)
+}
+
+pub fn exl3_had_out_b(t: std.ffi.Ptr<f32>, svh: std.ffi.Ptr<u16>, y: std.ffi.MutPtr<f32>, n: i32, nky: i32, tstride: i32, m: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_had_out_b(t, svh, y, n, nky, tstride, m, stream)
+}
+
+pub fn exl3_gemv_m1(trel: std.ffi.Ptr<u32>, xh: std.ffi.Ptr<f32>, t: std.ffi.MutPtr<f32>, tk: i32, tn: i32, ka: i32, halfk: i32, nky: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_gemv_m1(trel, xh, t, tk, tn, ka, halfk, nky, stream)
+}
+
+pub fn exl3_gemv_mb(trel: std.ffi.Ptr<u32>, xh: std.ffi.Ptr<f32>, t: std.ffi.MutPtr<f32>, nm: i32, tk: i32, tn: i32, ka: i32, halfk: i32, nky: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_gemv_mb(trel, xh, t, nm, tk, tn, ka, halfk, nky, stream)
 }

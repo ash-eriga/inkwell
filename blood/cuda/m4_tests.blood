@@ -1,0 +1,547 @@
+namespace cuda.tests
+
+fn m4_pow2(n_in: i32) -> f64 {
+    let n = n_in
+    let v = 1.0f64
+    if n >= 0i32 {
+        let i = 0i32
+        while i < n {
+            v *= 2.0f64
+            i += 1i32
+        }
+    } else {
+        let i = 0i32
+        while i < -n {
+            v *= 0.5f64
+            i += 1i32
+        }
+    }
+    v
+}
+
+fn m4_f16_to_f64(b: u16) -> f64 {
+    let s = ((b >> 15u16) & 1u16).to_f64()
+    let e = ((b >> 10u16) & 31u16).to_i32()
+    let m = (b & 1023u16).to_f64()
+    if e == 0i32 {
+        if m == 0.0f64 {
+            0.0f64
+        } else {
+            (1.0f64 - 2.0f64 * s) * (m / 1024.0f64) * m4_pow2(-14i32)
+        }
+    } else if e == 31i32 {
+        if m == 0.0f64 { f64.INFINITY } else { f64.NAN }
+    } else {
+        (1.0f64 - 2.0f64 * s) * (1.0f64 + m / 1024.0f64) * m4_pow2(e - 15i32)
+    }
+}
+
+fn m4_had128(mut v: Vec<f64>) -> Vec<f64> {
+    let tmp = Vec.new<f64>()
+    while tmp.len() < 128u64 {
+        tmp.push(0.0f64)
+    }
+    let s = 1u64
+    while s < 128u64 {
+        let t = 0u64
+        while t < 128u64 {
+            let val: f64 = if (t & s) != 0u64 {
+                v[t - s] - v[t]
+            } else {
+                v[t] + v[t + s]
+            }
+            tmp[t] = val
+            t += 1u64
+        }
+        let q = 0u64
+        while q < 128u64 {
+            v[q] = tmp[q]
+            q += 1u64
+        }
+        s = s * 2u64
+    }
+    v.clone()
+}
+
+fn m4_had_in(x: [f32], suh: [u16], k: u64) -> Vec<f64> {
+    let out = Vec.new<f64>()
+    while out.len() < k {
+        out.push(0.0f64)
+    }
+    let inv = 1.0f64 / std.f64.sqrt(128.0f64)
+    let nblk = (k + 127u64) / 128u64
+    let blk = 0u64
+    while blk < nblk {
+        let lo = blk * 128u64
+        let block = Vec.new<f64>()
+        while block.len() < 128u64 {
+            let i = block.len()
+            let val: f64 = if lo + i < k {
+                x[lo + i].to_f64() * m4_f16_to_f64(suh[lo + i])
+            } else {
+                0.0f64
+            }
+            block.push(val)
+        }
+        let transformed = m4_had128(mut block)
+        let i = 0u64
+        while i < 128u64 && lo + i < k {
+            out[lo + i] = transformed[i] * inv
+            i += 1u64
+        }
+        blk += 1u64
+    }
+    out
+}
+
+fn m4_unpack_tile(words16: [u16], ka: u64) -> Vec<u16> {
+    let ring_bits = 256u64 * ka
+    let nwords = ring_bits / 32u64
+    let bits = Vec.new<u8>()
+    while bits.len() < ring_bits {
+        bits.push(0u8)
+    }
+    let j = 0u64
+    while j < nwords {
+        let w = words16[2u64 * j].to_u32() | (words16[2u64 * j + 1u64].to_u32() << 16u32)
+        let b = 0u64
+        while b < 32u64 {
+            let bit = ((w >> (31u32 - b.to_u32())) & 1u32).to_u8()
+            bits[j * 32u64 + b] = bit
+            b += 1u64
+        }
+        j += 1u64
+    }
+    let out = Vec.with_capacity<u16>(256u64)
+    let i = 0u64
+    while i < 256u64 {
+        let start = (i + 1u64) * ka
+        let v = 0u16
+        let b = 0u64
+        while b < 16u64 {
+            let idx = (start + b + ring_bits - 16u64) % ring_bits
+            if bits[idx] != 0u8 {
+                v = v | (1u16 << (15u16 - b.to_u16()))
+            }
+            b += 1u64
+        }
+        out.push(v)
+        i += 1u64
+    }
+    out
+}
+
+fn m4_bytesum(w16: u16) -> f64 {
+    let x = std.u32.wrapping_mul(w16.to_u32(), 0x83DCD12Du32)
+    let s = (x & 0xffu32) + ((x >> 8u32) & 0xffu32) + ((x >> 16u32) & 0xffu32) + ((x >> 24u32) & 0xffu32)
+    s.to_f64()
+}
+
+fn m4_reference(x: [f32], suh: [u16], svh: [u16], words16: [u16], ka: u64) -> Vec<f32> {
+    let xh = m4_had_in(x, suh, 16u64)
+    let tile = m4_unpack_tile(words16, ka)
+    let t = Vec.new<f64>()
+    while t.len() < 16u64 {
+        t.push(0.0f64)
+    }
+    let tt = 0u64
+    while tt < 32u64 {
+        let jj = 0u64
+        while jj < 8u64 {
+            let idx = tt * 8u64 + jj
+            let r = (tt % 4u64) * 2u64 + (jj & 1u64)
+            let r2 = if (jj & 2u64) != 0u64 { r + 8u64 } else { r }
+            let c = tt / 4u64
+            let c2 = if (jj & 4u64) != 0u64 { c + 8u64 } else { c }
+            t[c2] += xh[r2] * m4_bytesum(tile[idx])
+            jj += 1u64
+        }
+        tt += 1u64
+    }
+    let kinv = m4_f16_to_f64(0x1eeeu16)
+    let koff = 1024.0f64 * kinv + m4_f16_to_f64(0xc931u16)
+    let sx = 0.0f64
+    let i = 0u64
+    while i < 16u64 {
+        sx += xh[i]
+        i += 1u64
+    }
+    i = 0u64
+    while i < 16u64 {
+        t[i] = kinv * t[i] + koff * sx
+        i += 1u64
+    }
+    let block = Vec.new<f64>()
+    while block.len() < 128u64 {
+        let bi = block.len()
+        block.push(if bi < 16u64 { t[bi] } else { 0.0f64 })
+    }
+    let transformed = m4_had128(mut block)
+    let inv = 1.0f64 / std.f64.sqrt(128.0f64)
+    let out = Vec.with_capacity<f32>(16u64)
+    i = 0u64
+    while i < 16u64 {
+        out.push((transformed[i] * inv * m4_f16_to_f64(svh[i])).to_f32())
+        i += 1u64
+    }
+    out
+}
+
+fn m4_xorshift_u16(seed: u64, n: u64) -> Vec<u16> {
+    let st = seed | 1u64
+    let out = Vec.with_capacity<u16>(n)
+    let i = 0u64
+    while i < n {
+        st = st ^ (st << 13u64)
+        st = st ^ (st >> 7u64)
+        st = st ^ (st << 17u64)
+        out.push(st.to_u16())
+        i += 1u64
+    }
+    out
+}
+
+fn m4_u16_bytes(words: [u16]) -> Vec<u8> {
+    let b = Vec.with_capacity<u8>(words.len() * 2u64)
+    let i = 0u64
+    while i < words.len() {
+        b.push((words[i] & 0xffu16).to_u8())
+        b.push(((words[i] >> 8u16) & 0xffu16).to_u8())
+        i += 1u64
+    }
+    b
+}
+
+test "pinned host async H2D and events work on a nonblocking stream" {
+    provide { cuda.C, cuda.Kernels, std.Unsafe } {
+        let mi = cuda.mem_info()
+        match mi {
+            Option.Some(pair) => {
+                assert pair.1 > 0u64
+                assert pair.0 <= pair.1
+            },
+            Option.None => assert false,
+        }
+        let err = cuda.error_string(1i32)
+        assert std.text.contains(err, "invalid")
+        assert cuda.error_string(0i32) == "success"
+
+        let host = cuda.alloc_host_bytes(16u64)
+        let hp = std.ffi.MutPtr.from_raw<f32>(std.ffi.MutPtr.raw(host))
+        hp.write_at(0u64, 1.5f32)
+        hp.write_at(1u64, -2.25f32)
+        hp.write_at(2u64, 0.0f32)
+        hp.write_at(3u64, 3.125f32)
+
+        let dev = cuda.alloc_bytes(16u64)
+        let stream = cuda.Stream.create_with_priority(0i32)
+        let ev = cuda.Event.create(true)
+        assert ev.record(stream) == cuda.CUDA_SUCCESS
+        assert cuda.memcpy_async(dev, cuda.as_const_u8(host), 16u64, cuda.MEMCPY_HOST_TO_DEVICE, stream.ptr) == cuda.CUDA_SUCCESS
+        assert ev.record(stream) == cuda.CUDA_SUCCESS
+        assert ev.sync() == cuda.CUDA_SUCCESS
+        assert ev.query() == cuda.CUDA_SUCCESS
+
+        let host2 = cuda.alloc_host_bytes(16u64)
+        assert cuda.memcpy_async(host2, cuda.as_const_u8(dev), 16u64, cuda.MEMCPY_DEVICE_TO_HOST, stream.ptr) == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let hp2 = std.ffi.MutPtr.from_raw<f32>(std.ffi.MutPtr.raw(host2))
+        assert hp2.read_at(0u64) == 1.5f32
+        assert hp2.read_at(1u64) == -2.25f32
+        assert hp2.read_at(2u64) == 0.0f32
+        assert hp2.read_at(3u64) == 3.125f32
+
+        // Slice async H2D and stream-ordered memset.
+        let xv: [f32; 4] = [4.0f32, 5.0f32, 6.0f32, 7.0f32]
+        assert cuda.memcpy_async_h2d_f32(dev, xv, stream.ptr) == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let out: [f32; 4] = [0.0f32; 4]
+        assert cuda.copy_d2h_f32(mut out, cuda.as_const_f32(dev)) == cuda.CUDA_SUCCESS
+        let i = 0u64
+        while i < 4u64 {
+            assert out[i] == xv[i]
+            i += 1u64
+        }
+        assert cuda.memset_async(dev, 0i32, 16u64, stream.ptr) == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let zeros: [f32; 4] = [1.0f32; 4]
+        assert cuda.copy_d2h_f32(mut zeros, cuda.as_const_f32(dev)) == cuda.CUDA_SUCCESS
+        assert zeros[0] == 0.0f32 && zeros[3] == 0.0f32
+
+        assert ev.destroy() == cuda.CUDA_SUCCESS
+        assert stream.destroy() == cuda.CUDA_SUCCESS
+        cuda.free_host_bytes(host2)
+        cuda.free_host_bytes(host)
+        cuda.free_bytes(dev)
+    }
+}
+
+test "CUDA graph capture records add_f32 and replays on changed inputs" {
+    provide { cuda.C, cuda.Kernels, std.Unsafe } {
+        let a: [f32; 4] = [1.0f32, -2.0f32, 3.5f32, 0.25f32]
+        let b: [f32; 4] = [2.0f32, 5.0f32, -1.0f32, 0.75f32]
+        let a_dev = cuda.alloc_bytes(16u64)
+        let b_dev = cuda.alloc_bytes(16u64)
+        let z_dev = cuda.alloc_bytes(16u64)
+        assert cuda.copy_h2d_f32(a_dev, a) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_f32(b_dev, b) == cuda.CUDA_SUCCESS
+        let stream = cuda.Stream.create_with_priority(0i32)
+        assert cuda.graph_begin_capture(stream) == cuda.CUDA_SUCCESS
+        cuda.add_f32(cuda.as_const_f32(a_dev), cuda.as_const_f32(b_dev), cuda.as_f32_mut(z_dev), 4i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        let graph_opt = cuda.graph_end_capture(stream)
+        let graph = match graph_opt {
+            Option.Some(g) => g,
+            Option.None => {
+                assert false
+                cuda.Graph { ptr: std.ffi.Ptr.from_raw<u8>(0u64) }
+            },
+        }
+        let exec_opt = graph.instantiate()
+        let exec = match exec_opt {
+            Option.Some(e) => e,
+            Option.None => {
+                assert false
+                cuda.GraphExec { ptr: std.ffi.Ptr.from_raw<u8>(0u64) }
+            },
+        }
+        assert graph.destroy() == cuda.CUDA_SUCCESS
+
+        assert exec.launch(stream) == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let out1: [f32; 4] = [0.0f32; 4]
+        assert cuda.copy_d2h_f32(mut out1, cuda.as_const_f32(z_dev)) == cuda.CUDA_SUCCESS
+        let i = 0u64
+        while i < 4u64 {
+            assert out1[i] == a[i] + b[i]
+            i += 1u64
+        }
+
+        let a2: [f32; 4] = [-9.0f32, 0.5f32, 10.0f32, -3.0f32]
+        assert cuda.copy_h2d_f32(a_dev, a2) == cuda.CUDA_SUCCESS
+        assert exec.launch(stream) == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let out2: [f32; 4] = [0.0f32; 4]
+        assert cuda.copy_d2h_f32(mut out2, cuda.as_const_f32(z_dev)) == cuda.CUDA_SUCCESS
+        i = 0u64
+        while i < 4u64 {
+            assert out2[i] == a2[i] + b[i]
+            i += 1u64
+        }
+        assert exec.destroy() == cuda.CUDA_SUCCESS
+        assert stream.destroy() == cuda.CUDA_SUCCESS
+        cuda.free_bytes(z_dev)
+        cuda.free_bytes(b_dev)
+        cuda.free_bytes(a_dev)
+    }
+}
+
+test "EXL3 GEMV had_in-gemv-had_out matches affine-exact reference and q4c" {
+    provide { cuda.C, cuda.Kernels, std.Unsafe } {
+        let suh: [u16; 16] = [15012u16, 15073u16, 14336u16, 14397u16, 14459u16, 14520u16, 14582u16, 14643u16, 14705u16, 14766u16, 14828u16, 14889u16, 14950u16, 15012u16, 15073u16, 14336u16]
+        let svh: [u16; 16] = [14336u16, 14397u16, 14459u16, 14520u16, 14582u16, 14643u16, 14705u16, 14766u16, 14828u16, 14889u16, 14950u16, 15012u16, 15073u16, 14336u16, 14397u16, 14459u16]
+        let x: [f32; 16] = [-1.0f32, -0.875f32, -0.75f32, -0.625f32, -0.5f32, -0.375f32, -0.25f32, -0.125f32, 0.0f32, 0.125f32, 0.25f32, 0.375f32, 0.5f32, 0.625f32, 0.75f32, 0.875f32]
+        let words_vec = m4_xorshift_u16(0xAB00u64, 32u64)
+        let words: [u16; 32] = [words_vec[0], words_vec[1], words_vec[2], words_vec[3], words_vec[4], words_vec[5], words_vec[6], words_vec[7], words_vec[8], words_vec[9], words_vec[10], words_vec[11], words_vec[12], words_vec[13], words_vec[14], words_vec[15], words_vec[16], words_vec[17], words_vec[18], words_vec[19], words_vec[20], words_vec[21], words_vec[22], words_vec[23], words_vec[24], words_vec[25], words_vec[26], words_vec[27], words_vec[28], words_vec[29], words_vec[30], words_vec[31]]
+        let want = m4_reference(x, suh, svh, words, 2u64)
+
+        let trel_bytes = m4_u16_bytes(words)
+        let suh_bytes = m4_u16_bytes(suh)
+        let svh_bytes = m4_u16_bytes(svh)
+        let trel_dev = cuda.alloc_bytes(64u64)
+        let suh_dev = cuda.alloc_bytes(32u64)
+        let svh_dev = cuda.alloc_bytes(32u64)
+        let x_dev = cuda.alloc_bytes(64u64)
+        let xh_dev = cuda.alloc_bytes(64u64)
+        let t_dev = cuda.alloc_bytes(64u64)
+        let y_dev = cuda.alloc_bytes(64u64)
+        assert cuda.copy_h2d_bytes(trel_dev, trel_bytes.view_of()) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_bytes(suh_dev, suh_bytes.view_of()) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_bytes(svh_dev, svh_bytes.view_of()) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_f32(x_dev, x) == cuda.CUDA_SUCCESS
+        let stream = cuda.Stream.create_with_priority(0i32)
+
+        cuda.exl3_had_in_b(cuda.as_const_f32(x_dev), cuda.as_const_u16(suh_dev), cuda.as_f32_mut(xh_dev), 16i32, 1i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        cuda.exl3_gemv_m1(cuda.as_const_u32(trel_dev), cuda.as_const_f32(xh_dev), cuda.as_f32_mut(t_dev), 1i32, 1i32, 2i32, 0i32, 1i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        cuda.exl3_had_out_b(cuda.as_const_f32(t_dev), cuda.as_const_u16(svh_dev), cuda.as_f32_mut(y_dev), 16i32, 1i32, 16i32, 1i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let got: [f32; 16] = [0.0f32; 16]
+        assert cuda.copy_d2h_f32(mut got, cuda.as_const_f32(y_dev)) == cuda.CUDA_SUCCESS
+        let maxd = 0.0f32
+        let mag = 0.0f32
+        let i = 0u64
+        while i < 16u64 {
+            let d = std.f32.abs(got[i] - want[i])
+            if d > maxd { maxd = d }
+            if std.f32.abs(got[i]) > mag { mag = std.f32.abs(got[i]) }
+            i += 1u64
+        }
+        assert mag > 0.01f32
+        assert maxd <= 5.0e-4f32
+
+        // q4c cubin path must load and match the affine-exact chain.
+        let q4_ok = cuda.q4c_init()
+        assert q4_ok
+        let t2_dev = cuda.alloc_bytes(64u64)
+        let y2_dev = cuda.alloc_bytes(64u64)
+        let q4_launched = cuda.q4c_gemv_m1(cuda.as_const_u32(trel_dev), cuda.as_const_f32(xh_dev), cuda.as_f32_mut(t2_dev), 1i32, 1i32, 2i32, 0i32, 1i32, stream.ptr)
+        assert q4_launched
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        cuda.exl3_had_out_b(cuda.as_const_f32(t2_dev), cuda.as_const_u16(svh_dev), cuda.as_f32_mut(y2_dev), 16i32, 1i32, 16i32, 1i32, stream.ptr)
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let got2: [f32; 16] = [0.0f32; 16]
+        assert cuda.copy_d2h_f32(mut got2, cuda.as_const_f32(y2_dev)) == cuda.CUDA_SUCCESS
+        let maxd2 = 0.0f32
+        i = 0u64
+        while i < 16u64 {
+            let d = std.f32.abs(got2[i] - want[i])
+            if d > maxd2 { maxd2 = d }
+            i += 1u64
+        }
+        assert maxd2 <= 5.0e-4f32
+
+        assert stream.destroy() == cuda.CUDA_SUCCESS
+        cuda.free_bytes(y2_dev)
+        cuda.free_bytes(t2_dev)
+        cuda.free_bytes(y_dev)
+        cuda.free_bytes(t_dev)
+        cuda.free_bytes(xh_dev)
+        cuda.free_bytes(x_dev)
+        cuda.free_bytes(svh_dev)
+        cuda.free_bytes(suh_dev)
+        cuda.free_bytes(trel_dev)
+    }
+}
+
+fn m4_i32_bytes(vals: [i32]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(vals.len() * 4u64)
+    let i = 0u64
+    while i < vals.len() {
+        let v = vals[i].to_u32()
+        out.push((v & 0xffu32).to_u8())
+        out.push(((v >> 8u32) & 0xffu32).to_u8())
+        out.push(((v >> 16u32) & 0xffu32).to_u8())
+        out.push(((v >> 24u32) & 0xffu32).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "shared kernels f32_to_f16 gemv_f16 embed_gather gate_mul rope and kv_pack launch" {
+    provide { cuda.C, cuda.Kernels, std.Unsafe } {
+        let stream = cuda.Stream.create_with_priority(0i32)
+        // f32_to_f16: 2x2 weights [1,2; 3,4]
+        let wf: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let wf_dev = cuda.alloc_bytes(16u64)
+        let w16_dev = cuda.alloc_bytes(8u64)
+        assert cuda.copy_h2d_f32(wf_dev, wf) == cuda.CUDA_SUCCESS
+        cuda.f32_to_f16(cuda.as_u8_mut(w16_dev), cuda.as_const_f32(wf_dev), 4i64, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+
+        // m=1 and m=2 gemv_f16 over the same f16 weights.
+        let x1: [f32; 2] = [1.0f32, 1.0f32]
+        let x1_dev = cuda.alloc_bytes(8u64)
+        let y1_dev = cuda.alloc_bytes(8u64)
+        assert cuda.copy_h2d_f32(x1_dev, x1) == cuda.CUDA_SUCCESS
+        cuda.gemv_f16(cuda.as_const_u8(w16_dev), cuda.as_const_f32(x1_dev), cuda.as_f32_mut(y1_dev), 2i32, 2i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        let x2: [f32; 4] = [1.0f32, 1.0f32, 2.0f32, 3.0f32]
+        let x2_dev = cuda.alloc_bytes(16u64)
+        let y2_dev = cuda.alloc_bytes(16u64)
+        assert cuda.copy_h2d_f32(x2_dev, x2) == cuda.CUDA_SUCCESS
+        cuda.gemv_f16_b(cuda.as_const_u8(w16_dev), cuda.as_const_f32(x2_dev), cuda.as_f32_mut(y2_dev), 2i32, 2i32, 2i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let y1: [f32; 2] = [0.0f32; 2]
+        let y2: [f32; 4] = [0.0f32; 4]
+        assert cuda.copy_d2h_f32(mut y1, cuda.as_const_f32(y1_dev)) == cuda.CUDA_SUCCESS
+        assert cuda.copy_d2h_f32(mut y2, cuda.as_const_f32(y2_dev)) == cuda.CUDA_SUCCESS
+        assert y1[0] == 3.0f32 && y1[1] == 7.0f32
+        assert y2[0] == 3.0f32 && y2[1] == 7.0f32 && y2[2] == 8.0f32 && y2[3] == 18.0f32
+
+        // f16 embedding gather: 2 rows x 4 cols.
+        let table_f: [f32; 8] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32, 7.0f32, 8.0f32]
+        let table_f_dev = cuda.alloc_bytes(32u64)
+        let table16_dev = cuda.alloc_bytes(16u64)
+        assert cuda.copy_h2d_f32(table_f_dev, table_f) == cuda.CUDA_SUCCESS
+        cuda.f32_to_f16(cuda.as_u8_mut(table16_dev), cuda.as_const_f32(table_f_dev), 8i64, stream.ptr)
+        let tok_bytes = m4_i32_bytes([1i32, 0i32])
+        let tok_dev = cuda.alloc_bytes(8u64)
+        let emb_dev = cuda.alloc_bytes(32u64)
+        assert cuda.copy_h2d_bytes(tok_dev, tok_bytes.view_of()) == cuda.CUDA_SUCCESS
+        cuda.embed_gather_f16(cuda.as_const_u8(table16_dev), cuda.as_const_i32(tok_dev), cuda.as_u8_mut(emb_dev), 4i32, 2i32, 0i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let emb: [f32; 8] = [0.0f32; 8]
+        assert cuda.copy_d2h_f32(mut emb, cuda.as_const_f32(emb_dev)) == cuda.CUDA_SUCCESS
+        let want_emb: [f32; 8] = [5.0f32, 6.0f32, 7.0f32, 8.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let i = 0u64
+        while i < 8u64 {
+            assert emb[i] == want_emb[i]
+            i += 1u64
+        }
+
+        // gate_mul: sigmoid(0)=0.5, sigmoid(1)=0.7310586 on two rows of 3.
+        let gates: [f32; 2] = [0.0f32, 1.0f32]
+        let src: [f32; 6] = [1.0f32, 2.0f32, 3.0f32, 4.0f32, 5.0f32, 6.0f32]
+        let g_dev = cuda.alloc_bytes(8u64)
+        let s_dev = cuda.alloc_bytes(24u64)
+        let d_dev = cuda.alloc_bytes(24u64)
+        assert cuda.copy_h2d_f32(g_dev, gates) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_f32(s_dev, src) == cuda.CUDA_SUCCESS
+        cuda.gate_mul_f32(cuda.as_const_f32(g_dev), cuda.as_const_f32(s_dev), cuda.as_f32_mut(d_dev), 2i32, 3i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        // rope_partial on zeros succeeds and stays zero.
+        let rz: [f32; 8] = [0.0f32; 8]
+        let rz_dev = cuda.alloc_bytes(32u64)
+        assert cuda.copy_h2d_f32(rz_dev, rz) == cuda.CUDA_SUCCESS
+        cuda.rope_partial_f32(cuda.as_f32_mut(rz_dev), 2i32, 2i32, 10000.0f32, 0i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        // kv_pack_f16 packs 2 cells of 1 head x 2 dims.
+        let kv: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        let k_dev = cuda.alloc_bytes(16u64)
+        let v_dev = cuda.alloc_bytes(16u64)
+        let kvout_dev = cuda.alloc_bytes(16u64)
+        assert cuda.copy_h2d_f32(k_dev, kv) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_f32(v_dev, [5.0f32, 6.0f32, 7.0f32, 8.0f32]) == cuda.CUDA_SUCCESS
+        cuda.kv_pack_f16(cuda.as_u8_mut(kvout_dev), cuda.as_const_f32(k_dev), cuda.as_const_f32(v_dev), 1i32, 2i32, 2i32, 2i32, 2i32, stream.ptr)
+        assert cuda.peek_last_error() == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+
+        let gout: [f32; 6] = [0.0f32; 6]
+        assert cuda.copy_d2h_f32(mut gout, cuda.as_const_f32(d_dev)) == cuda.CUDA_SUCCESS
+        assert std.f32.abs(gout[0] - 0.5f32) <= 1.0e-6f32
+        assert std.f32.abs(gout[2] - 1.5f32) <= 1.0e-6f32
+        assert std.f32.abs(gout[3] - 4.0f32 * 0.7310586f32) <= 1.0e-5f32
+        assert std.f32.abs(gout[5] - 6.0f32 * 0.7310586f32) <= 1.0e-5f32
+        let rout: [f32; 8] = [1.0f32; 8]
+        assert cuda.copy_d2h_f32(mut rout, cuda.as_const_f32(rz_dev)) == cuda.CUDA_SUCCESS
+        i = 0u64
+        while i < 8u64 {
+            assert rout[i] == 0.0f32
+            i += 1u64
+        }
+
+        assert stream.destroy() == cuda.CUDA_SUCCESS
+        cuda.free_bytes(kvout_dev)
+        cuda.free_bytes(v_dev)
+        cuda.free_bytes(k_dev)
+        cuda.free_bytes(rz_dev)
+        cuda.free_bytes(d_dev)
+        cuda.free_bytes(s_dev)
+        cuda.free_bytes(g_dev)
+        cuda.free_bytes(emb_dev)
+        cuda.free_bytes(tok_dev)
+        cuda.free_bytes(table16_dev)
+        cuda.free_bytes(table_f_dev)
+        cuda.free_bytes(y2_dev)
+        cuda.free_bytes(x2_dev)
+        cuda.free_bytes(y1_dev)
+        cuda.free_bytes(x1_dev)
+        cuda.free_bytes(w16_dev)
+        cuda.free_bytes(wf_dev)
+    }
+}
