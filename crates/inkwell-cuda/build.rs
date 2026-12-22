@@ -20,17 +20,17 @@ use std::time::SystemTime;
 
 const DEFAULT_CUDA_HOME: &str = "/home/ash/lfm-gtx1060-bench/cuda-12.6";
 const DEFAULT_CUDA_CC: &str = "/usr/bin/clang++";
-const ARCH: &str = "sm_61";
+
 
 #[path = "build_support/cache.rs"]
 mod cache;
 use cache::{fingerprint, lock, publish_archive};
 #[path = "build_support/compile.rs"]
 mod compile;
-use compile::{CLANG_FLAGS, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps};
+use compile::{CLANG_FLAGS, DEFAULT_ARCH, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
 #[path = "build_support/cubin.rs"]
 mod cubin;
-use cubin::{NVCC_ENV, embed, nvcc_compile, q4_compile};
+use cubin::{NVCC_ENV, embed, nvcc_compile};
 
 #[cfg(test)]
 #[path = "build_support/tests.rs"]
@@ -73,7 +73,8 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", cc.display());
 
-    let arch = env::var("INKWELL_CUDA_ARCH").unwrap_or_else(|_| ARCH.to_string());
+    let raw_arch = env::var("INKWELL_CUDA_ARCH").unwrap_or_else(|_| DEFAULT_ARCH.to_owned());
+    let arches = parse_arches(&raw_arch).unwrap_or_else(|error| panic!("{error}"));
 
     if !cc.exists() {
         panic!(
@@ -108,7 +109,10 @@ fn main() {
     }
     let cc_version = compiler_version(&cc);
     let cc_version = String::from_utf8_lossy(&cc_version);
-    let mut flags = vec!["-x", "cuda", "-I", "-c", "-o", &arch, &cc_version];
+    let arch_flags = arches.iter().map(|arch| format!("--cuda-gpu-arch={arch}")).collect::<Vec<_>>();
+    let mut flags = vec!["-x", "cuda", "--cuda-include-ptx=all", "-I", "-c", "-o"];
+    flags.extend(arch_flags.iter().map(String::as_str));
+    flags.push(cc_version.as_ref());
     flags.extend(CLANG_FLAGS);
     let tool_key = fingerprint(&[&cc], &flags, cache::sdk_fingerprint(&cuda_home)).expect("hash CUDA compiler and SDK");
     let cuda_path = cuda_home.to_string_lossy();
@@ -145,13 +149,13 @@ fn main() {
                 let cc = &cc;
                 let cuda_home = &cuda_home;
                 let include = &include;
-                let arch = &arch;
+                let arches = &arches;
                 scope.spawn(move || loop {
                     let i = next.fetch_add(1, Ordering::SeqCst);
                     if i >= jobs.len() {
                         break;
                     }
-                    if !compile_one(&jobs[i], cc, arch, cuda_home, include) {
+                    if !compile_one(&jobs[i], cc, arches, cuda_home, include) {
                         failed.fetch_add(1, Ordering::SeqCst);
                     }
                 });
@@ -190,13 +194,15 @@ fn main() {
         let moe_src = cubin.join("exl3_moe_cubin.cu");
         if moe_src.is_file() {
             let obj = modules.join("exl3_moe_cubin.o");
-            nvcc_compile(&cache, &nvcc, &gxx, &moe_src, "-c", &obj, &[], tools);
+            nvcc_compile(&cache, &nvcc, &gxx, &moe_src, "-c", &obj, &[], tools, &arches);
             let cuasm = Path::new("/home/ash/.cache/inkwell-sass-reasm/CuAssembler/bin/cuasm.py");
             let python = Path::new("/home/ash/.cache/inkwell-sass-reasm/cuasm-venv/bin/python");
             let payload = modules.join("ch2nopless.payload");
             let real = modules.join("ch2nopless.real.cubin");
             let mut usable = false;
-            if cuasm.is_file() && python.is_file() {
+            if !arches.iter().any(|arch| arch == "sm_61") {
+                println!("cargo:warning=ch2nopless: target architectures omit sm_61; MoE gemv uses the clang-built kernel");
+            } else if cuasm.is_file() && python.is_file() {
                 let _ = fs::remove_file(&real);
                 let result = Command::new(python)
                     .arg(ch2.join("build_nopless.py"))
@@ -228,10 +234,10 @@ fn main() {
 
         let aux_src = cubin.join("exl3_aux_cubin.cu");
         if aux_src.is_file() {
-            let payload = modules.join("exl3_aux.cubin");
+            let payload = modules.join("exl3_aux.fatbin");
             let host = modules.join("exl3_aux_host.o");
-            for (mode, out) in [("-cubin", &payload), ("-c", &host)] {
-                nvcc_compile(&cache, &nvcc, &gxx, &aux_src, mode, out, &[], tools);
+            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
+                nvcc_compile(&cache, &nvcc, &gxx, &aux_src, mode, out, &[], tools, &arches);
             }
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "ch2aux", &payload, tools));
@@ -239,10 +245,12 @@ fn main() {
 
         let q4_src = cubin.join("exl3_q4_cubin.cu");
         if q4_src.is_file() {
-            let payload = modules.join("exl3_q4.cubin");
+            let payload = modules.join("exl3_q4.fatbin");
             let host = modules.join("exl3_q4_cubin.o");
-            let outputs = [("-cubin", payload.as_path()), ("-c", host.as_path())];
-            q4_compile(&cache, &nvcc, &gxx, &manifest, &q4_src, &outputs, tools);
+            let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
+            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
+                nvcc_compile(&cache, &nvcc, &gxx, &q4_src, mode, out, &includes, tools, &arches);
+            }
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "q4c", &payload, tools));
         }

@@ -17,6 +17,7 @@ REQUIRED_CUDA_PARITY = frozenset({
     "moe_fused_gold_oracle_gate",
     "qkvr_prep_matches_f64_refops",
 })
+ALLOWED_IGNORED_CUDA_TESTS = frozenset({"gemv_kernel_throughput_table"})
 
 
 def unique(pattern, source):
@@ -88,15 +89,22 @@ def gpu_receipt(a):
     read = lambda name: (a.work / name).read_text() if (a.work / name).exists() else ""
     cuda_log = read("cuda")
     statuses = re.findall(
-        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) filtered out;", cuda_log, re.M
+        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;(?: \d+ measured;)? (\d+) filtered out;", cuda_log, re.M
     )
     counts = {k: sum(int(row[i]) for row in statuses)
               for i, k in enumerate(("passed", "failed", "ignored"), 1)}
     cuda_ok = counts["passed"] > 0 and counts["failed"] == 0 and all(row[0] == "ok" for row in statuses)
     passed_ids = re.findall(r"^test ([\w:]+) \.\.\. ok$", cuda_log, re.M)
+    ignored_ids = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", cuda_log, re.M)
+    unexpected_ignored = sorted(set(ignored_ids).difference(ALLOWED_IGNORED_CUDA_TESTS))
     missing = sorted(REQUIRED_CUDA_PARITY.difference(passed_ids)) if not a.op else []
-    incomplete = not a.op and (missing or counts["ignored"] or any(int(row[4]) for row in statuses)
-                               or len(passed_ids) != counts["passed"])
+    incomplete = not a.op and (
+        missing
+        or len(ignored_ids) != counts["ignored"]
+        or bool(unexpected_ignored)
+        or any(int(row[4]) for row in statuses)
+        or len(passed_ids) != counts["passed"]
+    )
     devices = []
     for line in read("gpu").splitlines():
         name, total, free = line.rsplit(",", 2)
@@ -114,10 +122,17 @@ def gpu_receipt(a):
                   binary_version=read("binary-version").strip() or None,
                   binary_provenance=read("binary-provenance").strip() or None)
     if status == "fail" and a.reason == "ok":
-        result["reason"] = (
-            f"incomplete native CUDA test inventory; missing required IDs: {', '.join(missing) or 'none'}"
-            if incomplete else "missing GPU metadata or no passing native CUDA tests"
-        )
+        if incomplete:
+            reasons = [f"missing required IDs: {', '.join(missing) or 'none'}"]
+            if len(ignored_ids) != counts["ignored"]:
+                reasons.append(f"ignored inventory mismatch: {len(ignored_ids)} listed vs {counts['ignored']} reported")
+            if len(passed_ids) != counts["passed"]:
+                reasons.append(f"passed inventory mismatch: {len(passed_ids)} listed vs {counts['passed']} reported")
+            if unexpected_ignored:
+                reasons.append(f"unexpected ignored tests: {', '.join(unexpected_ignored)}")
+            result["reason"] = "incomplete native CUDA test inventory; " + "; ".join(reasons)
+        else:
+            result["reason"] = "missing GPU metadata or no passing native CUDA tests"
     write(a.out, result)
     return 0 if status == "pass" else 1
 

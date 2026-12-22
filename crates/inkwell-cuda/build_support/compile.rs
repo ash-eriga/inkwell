@@ -10,6 +10,37 @@ pub(super) const CLANG_FLAGS: &[&str] = &[
     "-Wno-unused-value",
 ];
 
+pub(super) const DEFAULT_ARCH: &str = "sm_61";
+
+/// Parse `INKWELL_CUDA_ARCH` (single or comma-separated `sm_XX` entries).
+///
+/// # Errors
+///
+/// Returns a message naming the offending entry when the list is malformed.
+pub(super) fn parse_arches(raw: &str) -> Result<Vec<String>, String> {
+    let mut arches = Vec::new();
+    for entry in raw.split(',') {
+        let arch = entry.trim();
+        let Some(digits) = arch.strip_prefix("sm_") else {
+            return Err(format!(
+                "invalid INKWELL_CUDA_ARCH entry {arch:?}; expected sm_XX (for example sm_61 or sm_61,sm_75)"
+            ));
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "invalid INKWELL_CUDA_ARCH entry {arch:?}; expected sm_XX (for example sm_61 or sm_61,sm_75)"
+            ));
+        }
+        if !arches.iter().any(|seen| seen == arch) {
+            arches.push(arch.to_owned());
+        }
+    }
+    if arches.is_empty() {
+        return Err("INKWELL_CUDA_ARCH is empty; expected sm_XX".to_owned());
+    }
+    Ok(arches)
+}
+
 pub(super) fn compiler_version(tool: &Path) -> Vec<u8> {
     let result = Command::new(tool).arg("--version").output().expect("query CUDA compiler version");
     assert!(result.status.success(), "cannot query {}", tool.display());
@@ -97,20 +128,24 @@ pub(super) struct Job {
 
 }
 
-pub(super) fn compile_one(job: &Job, cc: &Path, arch: &str, cuda_home: &Path, include: &Path) -> bool {
-    eprintln!("[inkwell build] clang CUDA {arch} {}", job.src.display());
-    let status = Command::new(cc)
-        .args(["-x", "cuda"])
-        .arg(format!("--cuda-path={}", cuda_home.display()))
-        .arg(format!("--cuda-gpu-arch={arch}"))
+pub(super) fn compile_one(job: &Job, cc: &Path, arches: &[String], cuda_home: &Path, include: &Path) -> bool {
+    let arch_list = arches.join(",");
+    eprintln!("[inkwell build] clang CUDA {arch_list} {}", job.src.display());
+    let mut cmd = Command::new(cc);
+    cmd.args(["-x", "cuda"])
+        .arg(format!("--cuda-path={}", cuda_home.display()));
+    for arch in arches {
+        cmd.arg(format!("--cuda-gpu-arch={arch}"));
+    }
+    cmd.arg("--cuda-include-ptx=all")
         .args(CLANG_FLAGS.iter().copied())
         .arg("-I")
         .arg(include)
         .arg("-c")
         .arg(&job.src)
         .arg("-o")
-        .arg(&job.tmp)
-        .status();
+        .arg(&job.tmp);
+    let status = cmd.status();
     match status {
         Ok(s) if s.success() => {
             fs::rename(&job.tmp, &job.obj).expect("publish clang CUDA object");

@@ -8,7 +8,7 @@ use crate::prepared::{
     PrepareContext, PrepareError, PreparedRequest, RequestSurface, SamplingFieldSource,
 };
 use super::args::{suggest, nearest, edit_distance, parse_port, parse_ctx, parse_run_opts};
-use super::bench::{parse_bench, resize_prompt, bench_summary};
+use super::bench::{bench_prompt_ids, parse_bench, resize_prompt, bench_summary};
 #[cfg(not(feature = "cuda"))]
 use super::bench::bench;
 
@@ -76,6 +76,80 @@ fn bench_prompt_resize_preserves_framing() {
         assert_eq!(resize_prompt(vec![1, 2], &[3, 4], vec![5, 1, 6], n).unwrap(), expected);
     }
     assert!(resize_prompt(vec![1, 2], &[3, 4], vec![5, 1, 6], 4).is_err());
+}
+
+
+#[test]
+fn qwen4_prompt_resize_targets_user_body_and_keeps_framing() {
+    use inkwell_core::ModelKind;
+    use crate::backend::{Backend, MockBackend};
+    use crate::chat_template::{encode_parts, render_parts, PromptPartKind};
+
+    let effort = crate::chat_template::parse_effort(Some("high")).expect("effort");
+    let backend = MockBackend::new();
+    let encode = |parts: &[crate::chat_template::PromptPart]| -> Result<Vec<u32>, CliError> {
+        Ok(encode_parts(&|text, special| backend.encode(text, special), parts)?)
+    };
+    let render = |content: &str| {
+        render_parts(
+            &[ChatMessage { role: "user".to_owned(), content: content.to_owned(), ..ChatMessage::default() }],
+            &[],
+            effort,
+            ModelKind::Qwen4_35BA3B,
+        )
+        .expect("render qwen4 prompt")
+    };
+
+    // Long prompt: truncate the user body to hit --prompt-len while keeping the
+    // system effort framing (the previous position() picked that Content part).
+    let long = "word ".repeat(240);
+    let long_parts = render(&long);
+    let effort_text = long_parts
+        .iter()
+        .find(|part| part.kind == PromptPartKind::Content && part.text != long)
+        .expect("system effort instruction")
+        .text
+        .clone();
+    assert!(effort_text.contains("Reasoning effort"));
+    let body = long_parts
+        .iter()
+        .rposition(|part| part.kind == PromptPartKind::Content && part.text == long)
+        .expect("user body part");
+    assert!(body > 1, "user body must follow the system effort instruction");
+    let prefix = encode(&long_parts[..body]).expect("long prefix");
+    let suffix = encode(&long_parts[body + 1..]).expect("long suffix");
+    let target = 512;
+    assert!(target < encode(&long_parts).expect("full long prompt").len());
+    let ids = bench_prompt_ids(&long_parts, &long, None, Some(target), 4096, encode).expect("resized long ids");
+    assert_eq!(ids.len(), target);
+    assert!(ids.starts_with(&prefix));
+    assert!(ids.ends_with(&suffix));
+    let effort_ids = encode(std::slice::from_ref(
+        long_parts.iter().find(|part| part.kind == PromptPartKind::Content && part.text == effort_text).expect("effort part"),
+    ))
+    .expect("effort ids");
+    assert!(prefix.windows(effort_ids.len()).any(|window| window == effort_ids.as_slice()));
+    assert!(!ids[prefix.len()..target - suffix.len()]
+        .windows(effort_ids.len())
+        .any(|window| window == effort_ids.as_slice()));
+
+    // Short prompt: cycle the user body, not the effort instruction, to reach
+    // the exact target token count.
+    let short = "hello world".to_owned();
+    let short_parts = render(&short);
+    let body = short_parts
+        .iter()
+        .rposition(|part| part.kind == PromptPartKind::Content && part.text == short)
+        .expect("short user body");
+    let prefix = encode(&short_parts[..body]).expect("short prefix");
+    let suffix = encode(&short_parts[body + 1..]).expect("short suffix");
+    let body_ids = encode(&short_parts[body..=body]).expect("short body ids");
+    let target = prefix.len() + suffix.len() + body_ids.len() * 3 + 7;
+    let ids = bench_prompt_ids(&short_parts, &short, None, Some(target), 4096, encode).expect("resized short ids");
+    assert_eq!(ids.len(), target);
+    assert!(ids.starts_with(&prefix));
+    assert!(ids.ends_with(&suffix));
+    assert_eq!(ids[prefix.len()..prefix.len() + body_ids.len()], body_ids);
 }
 
 #[test]

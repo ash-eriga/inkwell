@@ -35,7 +35,7 @@ export CUDA_HOME=/usr/local/cuda  # Set this to your toolkit directory.
 cargo build --release -p inkwell-cli --features server
 ```
 
-The binary is at `target/release/inkwell`. CUDA is enabled by default; omit `--features server` if you only need the CLI. The CUDA build defaults to `sm_61`; set `INKWELL_CUDA_ARCH` to your architecture if needed. Set `INKWELL_CUDA_CC` if Clang is not installed at `/usr/bin/clang++`.
+The binary is at `target/release/inkwell`. CUDA is enabled by default; omit `--features server` if you only need the CLI. The CUDA build defaults to `sm_61` and embeds PTX for forward compatibility, so newer NVIDIA GPUs can JIT the kernels. Set `INKWELL_CUDA_ARCH` to one architecture or a comma-separated list (for example `sm_75` or `sm_61,sm_75`) to emit native SASS for your GPU alongside PTX; both the Clang and nvcc kernel paths honor it. Set `INKWELL_CUDA_CC` if Clang is not installed at `/usr/bin/clang++`.
 
 The examples below use `inkwell` on your `PATH`. You can also run `./target/release/inkwell` from the workspace.
 

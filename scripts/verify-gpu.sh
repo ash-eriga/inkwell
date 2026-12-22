@@ -127,8 +127,9 @@ test_args=(-- --test-threads=1)
 [[ -z $op ]] || test_args+=("$op")
 TIMEFORMAT=%3R
 rc=0
-{ time cargo test --locked --release "-j$jobs" -p inkwell-cuda "${target[@]}" "${test_args[@]}" >"$work/cuda" 2>&1; } 2>"$work/time" || rc=$?
+{ time cargo test --locked --release "-j$jobs" -p inkwell-cuda "${target[@]}" "${test_args[@]}" >"$work/cuda" 2>"$work/cuda-stderr"; } 2>"$work/time" || rc=$?
 wall=$(<"$work/time")
+cat "$work/cuda-stderr"
 cat "$work/cuda"
 ((rc == 0)) || finish 6 "native CUDA tests failed"
 if ((skip)); then

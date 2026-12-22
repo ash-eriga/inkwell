@@ -98,6 +98,38 @@ pub(crate) fn resize_prompt(prefix: Vec<u32>, body: &[u32], suffix: Vec<u32>, n:
     Ok(prefix.into_iter().chain(body.iter().copied().cycle().take(n - framing)).chain(suffix).collect())
 }
 
+fn user_body_index(parts: &[chat_template::PromptPart], content: &str) -> Result<usize, CliError> {
+    parts
+        .iter()
+        .rposition(|part| part.kind == chat_template::PromptPartKind::Content && part.text == content)
+        .ok_or_else(|| CliError::Usage("benchmark template has no user body".into()))
+}
+
+pub(crate) fn bench_prompt_ids(
+    parts: &[chat_template::PromptPart],
+    content: &str,
+    prompt_tokens: Option<Vec<u32>>,
+    prompt_len: Option<usize>,
+    ctx: usize,
+    encode: impl Fn(&[chat_template::PromptPart]) -> Result<Vec<u32>, CliError>,
+) -> Result<Vec<u32>, CliError> {
+    if let Some(tokens) = prompt_tokens {
+        let n = prompt_len.unwrap_or(tokens.len());
+        if n >= ctx {
+            return Err(CliError::Usage("cyclic prompt must leave room for completion".into()));
+        }
+        Ok(tokens.into_iter().cycle().take(n).collect())
+    } else if let Some(n) = prompt_len {
+        if n == 0 || n >= ctx {
+            return Err(CliError::Usage("--prompt-len must be positive and leave room in the context for completion".into()));
+        }
+        let body = user_body_index(parts, content)?;
+        resize_prompt(encode(&parts[..body])?, &encode(&parts[body..=body])?, encode(&parts[body + 1..])?, n)
+    } else {
+        encode(parts)
+    }
+}
+
 fn bench_runtime(backend: &dyn Backend) -> Option<(usize, bool, &'static str, usize, usize, String)> {
     #[cfg(feature = "cuda")]
     { backend.runtime_summary().map(|s| (s.mtp_drafts, s.graphs_enabled, s.kv_mode, s.experts_resident, s.experts_total, s.host_ram_mode)) }
@@ -151,29 +183,14 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     )?;
     let messages = [ChatMessage {
         role: "user".to_owned(),
-        content,
+        content: content.clone(),
         ..ChatMessage::default()
     }];
     let parts = render_parts(&messages, &[], effort, backend.model_kind())?;
     let encode = |parts: &[chat_template::PromptPart]| {
-        encode_parts(&|text, special| backend.encode(text, special), parts)
+        encode_parts(&|text, special| backend.encode(text, special), parts).map_err(CliError::from)
     };
-    let ids = if let Some(tokens) = prompt_tokens {
-        let n = prompt_len.unwrap_or(tokens.len());
-        if n >= ctx {
-            return Err(CliError::Usage("cyclic prompt must leave room for completion".into()));
-        }
-        tokens.into_iter().cycle().take(n).collect::<Vec<_>>()
-    } else if let Some(n) = prompt_len {
-        if n == 0 || n >= ctx {
-            return Err(CliError::Usage("--prompt-len must be positive and leave room in the context for completion".into()));
-        }
-        let body = parts.iter().position(|part| part.kind == chat_template::PromptPartKind::Content)
-            .ok_or_else(|| CliError::Usage("benchmark template has no user body".into()))?;
-        resize_prompt(encode(&parts[..body])?, &encode(&parts[body..=body])?, encode(&parts[body + 1..])?, n)?
-    } else {
-        encode(&parts)?
-    };
+    let ids = bench_prompt_ids(&parts, &content, prompt_tokens, prompt_len, ctx, encode)?;
     if ids.is_empty() || ids.len() >= ctx {
         return Err(CliError::Usage("prompt must be nonempty and leave room for completion".into()));
     }

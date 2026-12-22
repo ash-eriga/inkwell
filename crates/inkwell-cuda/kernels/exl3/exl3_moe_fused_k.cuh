@@ -271,7 +271,7 @@ namespace {
 // the silu'd `act` plane ([rows*n_use][k] f32); k <= 512.
 // ---------------------------------------------------------------------------
 template <int NP>
-__global__ void __launch_bounds__(256) q4_moe_down_kernel(
+__device__ __forceinline__ void q4_moe_down_body(
     const uint8_t* __restrict__ bank, long long slot_bytes,
     const int* __restrict__ item_slot, const int* __restrict__ item_pairs,
     const int* __restrict__ item_np, const int* __restrict__ seg,
@@ -329,6 +329,18 @@ __global__ void __launch_bounds__(256) q4_moe_down_kernel(
         }
         __syncthreads();
     }
+}
+
+template <int NP>
+__global__ void __launch_bounds__(256) q4_moe_down_kernel(
+    const uint8_t* __restrict__ bank, long long slot_bytes,
+    const int* __restrict__ item_slot, const int* __restrict__ item_pairs,
+    const int* __restrict__ item_np, const int* __restrict__ seg,
+    const float* __restrict__ act,
+    float* __restrict__ dn, int rows, int n_use, int k, int n, int ka,
+    int halfk, long long off_t, long long off_suh, long long off_svh) {
+    q4_moe_down_body<NP>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, act,
+                         dn, rows, n_use, k, n, ka, halfk, off_t, off_suh, off_svh);
 }
 
 }  // namespace
