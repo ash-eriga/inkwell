@@ -1,0 +1,387 @@
+namespace core
+
+/// EXL3 trellis bit-rate family, mirroring crates/inkwell-core/src/dtypes.rs.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Exl3K {
+    K1_5,
+    K2,
+    K2_5,
+    K3,
+    K3_5,
+    K4,
+    K5,
+}
+
+pub fn Exl3K.trellis_size(k: Exl3K) -> u32 {
+    match k {
+        Exl3K.K1_5 => 4u32,
+        Exl3K.K2 => 4u32,
+        Exl3K.K2_5 => 8u32,
+        Exl3K.K3 => 8u32,
+        Exl3K.K3_5 => 16u32,
+        Exl3K.K4 => 16u32,
+        Exl3K.K5 => 32u32,
+    }
+}
+
+pub fn Exl3K.bpw(k: Exl3K) -> f32 {
+    match k {
+        Exl3K.K1_5 => 1.5f32,
+        Exl3K.K2 => 2.0f32,
+        Exl3K.K2_5 => 2.5f32,
+        Exl3K.K3 => 3.0f32,
+        Exl3K.K3_5 => 3.5f32,
+        Exl3K.K4 => 4.0f32,
+        Exl3K.K5 => 5.0f32,
+    }
+}
+
+/// Parse a bit rate in bits-per-weight into the nearest shipped EXL3 rate.
+pub fn Exl3K.from_bpw(bpw: f32) -> Option<Exl3K> {
+    if !std.f32.is_finite(bpw) {
+        return Option.None
+    }
+    let doubled = bpw * 2.0f32
+    if doubled < 0.0f32 || doubled > 20.0f32 {
+        return Option.None
+    }
+    let rounded = std.f32.round(doubled).to_i32()
+    match rounded {
+        3 => Option.Some(Exl3K.K1_5),
+        4 => Option.Some(Exl3K.K2),
+        5 => Option.Some(Exl3K.K2_5),
+        6 => Option.Some(Exl3K.K3),
+        7 => Option.Some(Exl3K.K3_5),
+        8 => Option.Some(Exl3K.K4),
+        10 => Option.Some(Exl3K.K5),
+        _ => Option.None,
+    }
+}
+
+/// Element format of weights, KV state, or compute buffers.
+@derive(Copy, Eq, Ord, Hash)
+pub enum DType {
+    F32,
+    F16,
+    BF16,
+    E4M3,
+    Q8_0,
+    Exl3 { k: Exl3K },
+}
+
+pub fn DType.fixed_bytes(d: DType) -> u64 {
+    match d {
+        DType.F32 => 4u64,
+        DType.F16 => 2u64,
+        DType.BF16 => 2u64,
+        DType.E4M3 => 1u64,
+        DType.Q8_0 => 0u64,
+        DType.Exl3 { .. } => 0u64,
+    }
+}
+
+pub fn DType.is_quantized(d: DType) -> bool {
+    match d {
+        DType.Q8_0 => true,
+        DType.Exl3 { .. } => true,
+        _ => false,
+    }
+}
+
+pub fn DType.name(d: DType) -> str {
+    match d {
+        DType.F32 => "f32",
+        DType.F16 => "f16",
+        DType.BF16 => "bf16",
+        DType.E4M3 => "e4m3",
+        DType.Q8_0 => "q8_0",
+        DType.Exl3 { .. } => "exl3",
+    }
+}
+
+/// KV storage policy (mirrors ResourceConfig.kv_mode).
+@derive(Copy, Eq, Ord, Hash)
+pub enum KvMode {
+    Nvfp4Ram,
+    Fp16Vram,
+}
+
+pub fn KvMode.parse(text: str) -> Option<KvMode> {
+    if text.len() == 0u64 || text == "nvfp4_ram" {
+        Option.Some(KvMode.Nvfp4Ram)
+    } else if text == "fp16_vram" {
+        Option.Some(KvMode.Fp16Vram)
+    } else {
+        Option.None
+    }
+}
+
+pub fn KvMode.name(m: KvMode) -> str {
+    match m {
+        KvMode.Nvfp4Ram => "nvfp4_ram",
+        KvMode.Fp16Vram => "fp16_vram",
+    }
+}
+
+/// Which checkpoint family a model descriptor describes.
+@derive(Copy, Eq, Ord, Hash)
+pub enum ModelFamily {
+    Inkling2Mini,
+    Qwen4_35BA3B,
+}
+
+/// Static model architecture geometry.
+@derive(Copy, Eq, Ord, Hash)
+pub struct ModelArch {
+    pub family: ModelFamily,
+    pub n_layer: u32,
+    pub n_embd: u32,
+    pub n_head: u32,
+    pub n_head_kv: u32,
+    pub head_dim: u32,
+    pub n_expert: u32,
+    pub n_expert_used: u32,
+    pub expert_ff: u32,
+    pub vocab: u32,
+    pub ctx_train: u32,
+    pub rms_eps_bits: u32,
+    // Inkling loop schedule; zero for non-looped models.
+    pub n_loop: u32,
+    pub loop_start: u32,
+    pub loop_end: u32,
+    // Qwen4 full-attention interval; zero for Inkling.
+    pub full_attn_interval: u32,
+    pub ssm_d_state: u32,
+    pub ssm_n_v_head: u32,
+}
+
+pub fn ModelArch.inkling2_mini() -> ModelArch {
+    ModelArch {
+        family: ModelFamily.Inkling2Mini,
+        n_layer: 24u32,
+        n_embd: 2304u32,
+        n_head: 24u32,
+        n_head_kv: 8u32,
+        head_dim: 128u32,
+        n_expert: 128u32,
+        n_expert_used: 8u32,
+        expert_ff: 1152u32,
+        vocab: 201024u32,
+        ctx_train: 1048576u32,
+        rms_eps_bits: 1.0e-6f32.to_bits(),
+        n_loop: 3u32,
+        loop_start: 6u32,
+        loop_end: 18u32,
+        full_attn_interval: 6u32,
+        ssm_d_state: 0u32,
+        ssm_n_v_head: 0u32,
+    }
+}
+
+pub fn ModelArch.qwen4_35b_a3b() -> ModelArch {
+    ModelArch {
+        family: ModelFamily.Qwen4_35BA3B,
+        n_layer: 40u32,
+        n_embd: 2048u32,
+        n_head: 16u32,
+        n_head_kv: 2u32,
+        head_dim: 256u32,
+        n_expert: 256u32,
+        n_expert_used: 8u32,
+        expert_ff: 512u32,
+        vocab: 0u32,
+        ctx_train: 131072u32,
+        rms_eps_bits: 1.0e-6f32.to_bits(),
+        n_loop: 0u32,
+        loop_start: 0u32,
+        loop_end: 0u32,
+        full_attn_interval: 4u32,
+        ssm_d_state: 128u32,
+        ssm_n_v_head: 32u32,
+    }
+}
+
+pub fn ModelArch.rms_eps(m: ModelArch) -> f32 {
+    f32.from_bits(m.rms_eps_bits)
+}
+
+pub fn ModelArch.n_visits(m: ModelArch) -> u32 {
+    let looped = m.loop_end.saturating_sub(m.loop_start).saturating_mul(m.n_loop)
+    m.loop_start.saturating_add(looped).saturating_add(m.n_layer.saturating_sub(m.loop_end))
+}
+
+pub fn ModelArch.is_full_attn(m: ModelArch, layer: u32) -> bool {
+    m.full_attn_interval != 0u32 && layer % m.full_attn_interval == m.full_attn_interval - 1u32
+}
+
+pub fn ModelArch.is_recurrent(m: ModelArch, layer: u32) -> bool {
+    m.family == ModelFamily.Qwen4_35BA3B
+        && m.full_attn_interval != 0u32
+        && !((layer + 1u32) % m.full_attn_interval == 0u32)
+}
+
+pub fn ModelArch.ssm_state_len(m: ModelArch) -> u64 {
+    m.ssm_n_v_head.to_u64() * m.ssm_d_state.to_u64() * m.ssm_d_state.to_u64()
+}
+
+/// Validate the geometry downstream sizing relies on. None means valid.
+pub fn ModelArch.validate(m: ModelArch) -> Option<str> {
+    if m.n_layer == 0u32 { return Option.Some("n_layer must be > 0") }
+    if m.n_embd == 0u32 { return Option.Some("n_embd must be > 0") }
+    if m.n_head == 0u32 { return Option.Some("n_head must be > 0") }
+    if m.n_head_kv == 0u32 { return Option.Some("n_head_kv must be > 0") }
+    if m.head_dim == 0u32 { return Option.Some("head_dim must be > 0") }
+    if m.n_expert == 0u32 { return Option.Some("n_expert must be > 0") }
+    if m.n_expert_used > m.n_expert { return Option.Some("n_expert_used > n_expert") }
+    if m.family == ModelFamily.Inkling2Mini {
+        if m.n_loop == 0u32 { return Option.Some("n_loop must be > 0") }
+        if m.n_loop > 64u32 { return Option.Some("n_loop exceeds 64 passes") }
+        if m.loop_start > m.loop_end || m.loop_end > m.n_layer {
+            return Option.Some("loop region outside 0..n_layer")
+        }
+        if m.n_visits() > 1024u32 { return Option.Some("n_visits exceeds 1024") }
+    }
+    let eps = m.rms_eps()
+    if !std.f32.is_finite(eps) || eps <= 0.0f32 {
+        return Option.Some("rms_eps must be finite and > 0")
+    }
+    Option.None
+}
+
+/// Mutable startup resource limits for a runtime session.
+pub struct RuntimeConfig {
+    pub vram_cap_mib: Option<u64>,
+    pub vram_reserve_mib: Option<u64>,
+    pub kv_mode: KvMode,
+    pub host_ram_mb: Option<u64>,
+    pub host_ram_reserve_mib: u64,
+    pub max_ctx: u32,
+    pub n_threads: u32,
+}
+
+pub fn RuntimeConfig.default() -> RuntimeConfig {
+    RuntimeConfig {
+        vram_cap_mib: Option.None,
+        vram_reserve_mib: Option.None,
+        kv_mode: KvMode.Nvfp4Ram,
+        host_ram_mb: Option.None,
+        host_ram_reserve_mib: 3072u64,
+        max_ctx: 32768u32,
+        n_threads: 4u32,
+    }
+}
+
+pub fn RuntimeConfig.validate(c: RuntimeConfig) -> Option<str> {
+    if c.max_ctx == 0u32 { return Option.Some("max_ctx must be > 0") }
+    if c.n_threads == 0u32 { return Option.Some("n_threads must be > 0") }
+    match c.vram_cap_mib {
+        Option.Some(cap) => {
+            if c.vram_reserve_mib is .Some(reserve) {
+                if reserve >= cap { return Option.Some("vram_reserve_mib >= vram_cap_mib") }
+            }
+        },
+        Option.None => (),
+    }
+    Option.None
+}
+
+pub fn RuntimeConfig.vram_budget_mib(c: RuntimeConfig, total_mib: u64) -> u64 {
+    let cap = match c.vram_cap_mib {
+        Option.Some(v) => v,
+        Option.None => total_mib,
+    }
+    let ceiling = std.num.min(cap, total_mib)
+    let reserve = match c.vram_reserve_mib {
+        Option.Some(v) => v,
+        Option.None => ceiling / 10u64,
+    }
+    ceiling.saturating_sub(reserve)
+}
+
+/// Per-request decode sampling parameters.
+pub struct GenParams {
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repeat_penalty: f32,
+    pub frequency_penalty: f32,
+    pub presence_penalty: f32,
+    pub penalty_last_n: u32,
+    pub seed: u64,
+}
+
+pub fn GenParams.default() -> GenParams {
+    GenParams {
+        max_tokens: 256u32,
+        temperature: 1.0f32,
+        top_k: 0u32,
+        top_p: 1.0f32,
+        min_p: 0.0f32,
+        repeat_penalty: 1.0f32,
+        frequency_penalty: 0.0f32,
+        presence_penalty: 0.0f32,
+        penalty_last_n: 0u32,
+        seed: 0u64,
+    }
+}
+
+pub fn GenParams.validate(p: GenParams) -> Option<str> {
+    if p.max_tokens == 0u32 { return Option.Some("max_tokens must be > 0") }
+    if std.f32.is_nan(p.top_p) || p.top_p < 0.0f32 || p.top_p > 1.0f32 {
+        return Option.Some("top_p outside 0..=1")
+    }
+    if std.f32.is_nan(p.min_p) || p.min_p < 0.0f32 {
+        return Option.Some("min_p must be >= 0")
+    }
+    if std.f32.is_nan(p.temperature) {
+        return Option.Some("temperature must not be NaN")
+    }
+    if std.f32.is_nan(p.repeat_penalty) || std.f32.is_nan(p.frequency_penalty) || std.f32.is_nan(p.presence_penalty) {
+        return Option.Some("penalties must not be NaN")
+    }
+    Option.None
+}
+
+/// Alignment and budget helpers shared by pager/scheduler code.
+pub fn is_pow2(x: u64) -> bool {
+    x != 0u64 && (x & (x - 1u64)) == 0u64
+}
+
+/// Round n up to the next multiple of align. None for align 0, non-power-of-two, or overflow.
+pub fn align_up(n: u64, align: u64) -> Option<u64> {
+    if align == 0u64 { return Option.None }
+    if !is_pow2(align) { return Option.None }
+    let rem = n % align
+    if rem == 0u64 { return Option.Some(n) }
+    let delta = align - rem
+    if n > u64.MAX - delta { return Option.None }
+    Option.Some(n + delta)
+}
+
+pub fn align_down(n: u64, align: u64) -> Option<u64> {
+    if align == 0u64 { return Option.None }
+    if !is_pow2(align) { return Option.None }
+    Option.Some(n - (n % align))
+}
+
+/// Number of fixed-size slots that fit in a byte budget.
+pub fn slots_for_bytes(cache_bytes: u64, slot_bytes: u64) -> Option<u64> {
+    if slot_bytes == 0u64 { return Option.None }
+    Option.Some(cache_bytes / slot_bytes)
+}
+
+/// Bytes needed for a KV cache of ctx tokens across n_layer * n_head_kv * head_dim values.
+pub fn kv_cache_bytes(ctx: u64, n_layer: u64, n_head_kv: u64, head_dim: u64, elem_bytes: u64) -> Option<u64> {
+    // K and V each hold one tensor per layer.
+    let per_token = n_layer * n_head_kv * head_dim * elem_bytes * 2u64
+    // Detect u64 overflow without relying on wrap semantics.
+    if per_token == 0u64 && (n_layer != 0u64 || n_head_kv != 0u64 || head_dim != 0u64 || elem_bytes != 0u64) {
+        return Option.None
+    }
+    if ctx != 0u64 && per_token > u64.MAX / ctx {
+        return Option.None
+    }
+    Option.Some(per_token * ctx)
+}

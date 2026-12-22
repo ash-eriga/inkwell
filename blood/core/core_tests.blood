@@ -1,0 +1,107 @@
+namespace core.tests
+
+test "exl3 rates round trip and trellis sizes" {
+    let rates: [f32; 7] = [1.5f32, 2.0f32, 2.5f32, 3.0f32, 3.5f32, 4.0f32, 5.0f32]
+    for bpw in rates {
+        let k: core.Exl3K = match core.Exl3K.from_bpw(bpw) {
+            Option.Some(v) => v,
+            Option.None => { assert false; core.Exl3K.K2 },
+        }
+        assert k.bpw() == bpw
+    }
+    assert core.Exl3K.K3.trellis_size() == 8u32
+    assert core.Exl3K.from_bpw(6.0f32) is Option.None
+    assert core.Exl3K.from_bpw(f32.NAN) is Option.None
+}
+
+test "dtype layout" {
+    assert core.DType.F32.fixed_bytes() == 4u64
+    assert core.DType.F16.fixed_bytes() == 2u64
+    assert core.DType.BF16.fixed_bytes() == 2u64
+    assert core.DType.E4M3.fixed_bytes() == 1u64
+    assert core.DType.Q8_0.is_quantized()
+    assert core.DType.Exl3 { k: core.Exl3K.K4 }.is_quantized()
+    assert !core.DType.F16.is_quantized()
+    assert core.DType.Exl3 { k: core.Exl3K.K2_5 }.name() == "exl3"
+}
+
+test "kv mode parsing" {
+    assert core.KvMode.parse("") == Option.Some(core.KvMode.Nvfp4Ram)
+    assert core.KvMode.parse("nvfp4_ram") == Option.Some(core.KvMode.Nvfp4Ram)
+    assert core.KvMode.parse("fp16_vram") == Option.Some(core.KvMode.Fp16Vram)
+    assert core.KvMode.parse("bogus") is Option.None
+    assert core.KvMode.Fp16Vram.name() == "fp16_vram"
+}
+
+test "inkling visits match rust reference" {
+    let cfg = core.ModelArch.inkling2_mini()
+    assert cfg.validate() is Option.None
+    assert cfg.n_visits() == 48u32
+    assert cfg.is_full_attn(5u32)
+    assert cfg.is_full_attn(11u32)
+    assert !cfg.is_full_attn(4u32)
+    assert !cfg.is_recurrent(0u32)
+    // 6..18 looped 3x, rest once = 6 + 36 + 6
+    assert cfg.n_layer == 24u32
+}
+
+test "qwen4 layout and validation" {
+    let cfg = core.ModelArch.qwen4_35b_a3b()
+    assert cfg.validate() is Option.None
+    assert cfg.ssm_state_len() == 32u64 * 128u64 * 128u64
+    assert cfg.is_recurrent(0u32)
+    assert !cfg.is_recurrent(3u32)
+    assert !cfg.is_recurrent(39u32)
+    let bad = cfg
+    bad.n_layer = 0u32
+    assert bad.validate() is Option.Some(_)
+    let bad2 = core.ModelArch.inkling2_mini()
+    bad2.n_loop = 0u32
+    assert bad2.validate() is Option.Some(_)
+    let bad3 = core.ModelArch.qwen4_35b_a3b()
+    bad3.n_expert_used = bad3.n_expert + 1u32
+    assert bad3.validate() is Option.Some(_)
+}
+
+test "runtime config defaults and budget" {
+    let cfg = core.RuntimeConfig.default()
+    assert cfg.validate() is Option.None
+    assert cfg.kv_mode == core.KvMode.Nvfp4Ram
+    assert cfg.vram_budget_mib(8192u64) == 8192u64 - 819u64
+    let capped = cfg
+    capped.vram_cap_mib = Option.Some(6144u64)
+    capped.vram_reserve_mib = Option.Some(1024u64)
+    assert capped.validate() is Option.None
+    assert capped.vram_budget_mib(24576u64) == 5120u64
+    let invalid = cfg
+    invalid.max_ctx = 0u32
+    assert invalid.validate() is Option.Some(_)
+}
+
+test "gen params defaults and validation" {
+    let p = core.GenParams.default()
+    assert p.validate() is Option.None
+    assert p.temperature == 1.0f32
+    assert p.top_p == 1.0f32
+    assert p.top_k == 0u32
+    let bad = p
+    bad.top_p = 1.5f32
+    assert bad.validate() is Option.Some(_)
+    bad = p
+    bad.temperature = f32.NAN
+    assert bad.validate() is Option.Some(_)
+}
+
+test "align and budget helpers" {
+    assert core.align_up(1u64, 64u64) == Option.Some(64u64)
+    assert core.align_up(64u64, 64u64) == Option.Some(64u64)
+    assert core.align_up(65u64, 64u64) == Option.Some(128u64)
+    assert core.align_down(65u64, 64u64) == Option.Some(64u64)
+    assert core.align_up(1u64, 3u64) is Option.None
+    assert core.align_up(1u64, 0u64) is Option.None
+    assert core.align_up(u64.MAX, 64u64) is Option.None
+    assert core.slots_for_bytes(12288u64, 1024u64) == Option.Some(12u64)
+    assert core.slots_for_bytes(12288u64, 0u64) is Option.None
+    assert core.kv_cache_bytes(4096u64, 40u64, 2u64, 256u64, 2u64) == Option.Some(4096u64 * 40u64 * 2u64 * 256u64 * 2u64 * 2u64)
+    assert core.kv_cache_bytes(u64.MAX, 40u64, 2u64, 256u64, 2u64) is Option.None
+}

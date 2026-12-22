@@ -1,0 +1,603 @@
+namespace sampler
+
+/// Repetition/frequency/presence penalties, mirroring crates/inkwell-sampler/src/penalties.rs.
+@derive(Copy)
+pub struct Penalties {
+    pub repeat: f32,
+    pub frequency: f32,
+    pub presence: f32,
+    pub last_n: u32,
+}
+
+pub fn Penalties.none() -> Penalties {
+    Penalties { repeat: 1.0f32, frequency: 0.0f32, presence: 0.0f32, last_n: 0u32 }
+}
+
+pub fn Penalties.is_active(p: Penalties) -> bool {
+    let repeat_on = p.repeat > 0.0f32 && std.f32.abs(p.repeat - 1.0f32) > f32.EPSILON
+    let subtract_on = p.frequency != 0.0f32 || p.presence != 0.0f32
+    (repeat_on || subtract_on) && p.last_n != 0u32
+}
+
+/// Apply penalties to logits over the trailing recent-token window.
+/// The hot path uses a fixed stack buffer so decode penalties need no heap.
+pub fn apply_penalties(mut logits: [f32], recent: [u32], p: Penalties) {
+    let repeat_on = p.repeat > 0.0f32 && std.f32.abs(p.repeat - 1.0f32) > f32.EPSILON
+    let subtract_on = p.frequency != 0.0f32 || p.presence != 0.0f32
+    if (!repeat_on && !subtract_on) || p.last_n == 0u32 {
+        return
+    }
+    let window_len64 = std.num.min(recent.len(), p.last_n.to_u64())
+    if window_len64 == 0u64 { return }
+    let start = recent.len() - window_len64
+    let n = window_len64
+    let ids: [u32; 512] = [0u32; 512]
+    let use_stack = n <= 512u64
+    let overflow: Vec<u32> = []
+    if use_stack {
+        let k = 0u64
+        while k < n {
+            ids[k] = recent[start + k]
+            k += 1u64
+        }
+        sort_u32(mut ids, n)
+    } else {
+        let k = 0u64
+        while k < n {
+            overflow.push(recent[start + k])
+            k += 1u64
+        }
+        overflow.sort()
+    }
+    let pos = 0u64
+    while pos < n {
+        let token = if use_stack { ids[pos] } else { overflow[pos] }
+        let count = 1u32
+        while pos + count.to_u64() < n {
+            let next = if use_stack { ids[pos + count.to_u64()] } else { overflow[pos + count.to_u64()] }
+            if next != token { break }
+            count += 1u32
+        }
+        pos += count.to_u64()
+        if token.to_u64() >= logits.len() { continue }
+        let idx = token.to_u64()
+        let original = logits[idx]
+        let logit = original
+        if repeat_on {
+            if logit > 0.0f32 { logit = logit / p.repeat } else { logit = logit * p.repeat }
+        }
+        if subtract_on {
+            logit = logit - (p.frequency * count.to_f32() + p.presence)
+        }
+        logits[idx] = logit
+    }
+}
+
+/// Stable in-place insertion sort over a small u32 slice (zero allocations).
+pub fn sort_u32(mut xs: [u32; 512], n: u64) {
+    let i = 1u64
+    while i < n {
+        let v = xs[i]
+        let j = i
+        while j > 0u64 {
+            let prev = xs[j - 1u64]
+            if prev <= v { break }
+            xs[j] = prev
+            j -= 1u64
+        }
+        xs[j] = v
+        i += 1u64
+    }
+}
+
+/// Deterministic xorshift64* RNG seeded through the splitmix64 finalizer.
+pub struct Rng {
+    pub state: u64,
+}
+
+pub fn Rng.new(seed: u64) -> Rng {
+    let z = seed.wrapping_add(0x9e3779b97f4a7c15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94d049bb133111ebu64)
+    z = z ^ (z >> 31u64)
+    Rng { state: if z == 0u64 { 0x9e3779b97f4a7c15u64 } else { z } }
+}
+
+pub fn Rng.uniform(mut r: Rng) -> f32 {
+    r.state = r.state ^ (r.state >> 12u64)
+    r.state = r.state ^ (r.state << 25u64)
+    r.state = r.state ^ (r.state >> 27u64)
+    let v = r.state.wrapping_mul(0x2545f4914f6cdd1du64)
+    (v >> 40u64).to_f32() * (1.0f32 / 16777216.0f32)
+}
+
+/// Sampling configuration.
+@derive(Copy)
+pub struct Sampler {
+    pub top_k: u32,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub temperature: f32,
+}
+
+pub fn Sampler.default() -> Sampler {
+    Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }
+}
+
+pub fn Sampler.top_p_eff(s: Sampler) -> f32 {
+    if std.f32.is_nan(s.top_p) { 1.0f32 }
+    else if s.top_p < 0.0f32 { 0.0f32 }
+    else if s.top_p > 1.0f32 { 1.0f32 }
+    else { s.top_p }
+}
+
+pub fn Sampler.min_p_eff(s: Sampler) -> f32 {
+    if std.f32.is_nan(s.min_p) { 0.0f32 }
+    else if s.min_p < 0.0f32 { 0.0f32 }
+    else { s.min_p }
+}
+
+@derive(Copy)
+pub struct Candidate {
+    pub id: u32,
+    pub weight: f32,
+}
+
+/// Reusable per-request sampling memory, matching Rust's SamplerScratch.
+pub struct SamplerScratch {
+    pub heap: Vec<u64>,
+    pub cand: Vec<Candidate>,
+}
+
+pub fn SamplerScratch.new(top_k: u32) -> SamplerScratch {
+    let cap = if top_k > 64u32 { top_k.to_u64() } else { 64u64 }
+    SamplerScratch {
+        heap: Vec.with_capacity<u64>(cap),
+        cand: Vec.with_capacity<Candidate>(cap),
+    }
+}
+
+pub fn SamplerScratch.default() -> SamplerScratch {
+    SamplerScratch.new(64u32)
+}
+
+/// Frozen exponential constants matching Rust's scalar exp_fast path.
+pub const EXP_LOG2E: f32 = 1.442695f32
+pub const EXP_LN2_HI: f32 = 0.69314575f32
+pub const EXP_LN2_LO: f32 = 1.4286068e-6f32
+pub const EXP_MIN: f32 = -88.0f32
+pub const EXP_MAX: f32 = 88.7f32
+pub const EXP_MAGIC: f32 = 12582912.0f32
+pub const EXP_C1: f32 = 0.5f32
+pub const EXP_C2: f32 = 0.16666667f32
+pub const EXP_C3: f32 = 0.041666668f32
+pub const EXP_C4: f32 = 0.008333334f32
+pub const EXP_C5: f32 = 0.0013888889f32
+pub const EXP_C6: f32 = 0.0001984127f32
+pub const EXP_C7: f32 = 0.000024801588f32
+
+pub fn exp_fast(x: f32) -> f32 {
+    if x < EXP_MIN { return 0.0f32 }
+    if x > EXP_MAX { return f32.INFINITY }
+    let k = x * EXP_LOG2E + EXP_MAGIC - EXP_MAGIC
+    let r = x - k * EXP_LN2_HI
+    r = r - k * EXP_LN2_LO
+    let p = EXP_C7
+    p = p * r + EXP_C6
+    p = p * r + EXP_C5
+    p = p * r + EXP_C4
+    p = p * r + EXP_C3
+    p = p * r + EXP_C2
+    p = p * r + EXP_C1
+    let y = (p * r + 1.0f32) * r + 1.0f32
+    let ki = std.f32.to_i32(k)
+    let biased = (ki + 127i32).to_u32()
+    let scale = f32.from_bits(biased << 23u32)
+    y * scale
+}
+
+pub fn desc_key(v: f32) -> u32 {
+    let b = v.to_bits()
+    let mid = if (b & 0x80000000u32) == 0u32 { b | 0x80000000u32 } else { b ^ 0xffffffffu32 }
+    mid ^ 0xffffffffu32
+}
+
+pub fn key_logit(key: u32) -> f32 {
+    let asc = key ^ 0xffffffffu32
+    let bits = if (asc & 0x80000000u32) != 0u32 { asc & 0x7fffffffu32 } else { asc ^ 0xffffffffu32 }
+    f32.from_bits(bits)
+}
+
+pub fn pack(l: f32, id: u32) -> u64 {
+    (desc_key(l).to_u64() << 32u64) | id.to_u64()
+}
+
+/// Index of the maximum, ties keep the first (leftmost) index.
+pub fn argmax(logits: [f32]) -> u64 {
+    let bi = 0u64
+    let bv = logits[0]
+    let i = 1u64
+    while i < logits.len() {
+        if logits[i] > bv {
+            bi = i
+            bv = logits[i]
+        }
+        i += 1u64
+    }
+    bi
+}
+
+/// First index of the maximum over finite logits only.
+pub fn argmax_finite(logits: [f32]) -> Option<u64> {
+    let found = false
+    let bi = 0u64
+    let bv = f32.NEG_INFINITY
+    let i = 0u64
+    while i < logits.len() {
+        let l = logits[i]
+        if std.f32.is_finite(l) && (!found || l > bv) {
+            found = true
+            bi = i
+            bv = l
+        }
+        i += 1u64
+    }
+    if found { Option.Some(bi) } else { Option.None }
+}
+
+/// Maximum of the finite logits, or None when none is finite.
+pub fn finite_max(logits: [f32]) -> Option<f32> {
+    let best = f32.NEG_INFINITY
+    let i = 0u64
+    while i < logits.len() {
+        let l = logits[i]
+        let v = if std.f32.is_finite(l) { l } else { f32.NEG_INFINITY }
+        best = std.f32.max(best, v)
+        i += 1u64
+    }
+    if best > f32.NEG_INFINITY { Option.Some(best) } else { Option.None }
+}
+
+pub fn SamplerScratch.build_heap(mut s: SamplerScratch) {
+    let n = s.heap.len()
+    let at = n / 2u64
+    while at > 0u64 {
+        at -= 1u64
+        s.sift_down(at)
+    }
+}
+
+pub fn SamplerScratch.sift_down(mut s: SamplerScratch, at: u64) {
+    let n = s.heap.len()
+    let cur = at
+    while true {
+        let l = 2u64 * cur + 1u64
+        let r = 2u64 * cur + 2u64
+        let m = cur
+        if l < n && s.heap[l] > s.heap[m] { m = l }
+        if r < n && s.heap[r] > s.heap[m] { m = r }
+        if m == cur { return }
+        s.heap.swap(m, cur)
+        cur = m
+    }
+}
+
+/// One fused pass keeping the best k finite logits in scratch.heap.
+/// Returns the top logit (0 when no finite logit exists).
+pub fn SamplerScratch.top_k_pass(mut s: SamplerScratch, logits: [f32], k: u64) -> f32 {
+    s.heap.clear()
+    s.cand.clear()
+    if k == 0u64 { return 0.0f32 }
+    let i = 0u64
+    while i < logits.len() && s.heap.len() < k {
+        let l = logits[i]
+        if std.f32.is_finite(l) {
+            s.heap.push(pack(l, i.to_u32()))
+        }
+        i += 1u64
+    }
+    if s.heap.len() == k {
+        s.build_heap()
+        let packed_worst = s.heap[0]
+        let worst = key_logit((packed_worst >> 32u64).to_u32())
+        let worst_id = packed_worst.to_u32()
+        while i < logits.len() {
+            let l = logits[i]
+            let id = i.to_u32()
+            i += 1u64
+            if std.f32.is_finite(l) && l >= worst && !(l == worst && id > worst_id) {
+                s.heap[0] = pack(l, id)
+                s.sift_down(0u64)
+                packed_worst = s.heap[0]
+                worst = key_logit((packed_worst >> 32u64).to_u32())
+                worst_id = packed_worst.to_u32()
+            }
+        }
+    }
+    s.heap.sort()
+    let idx = 0u64
+    while idx < s.heap.len() {
+        let p = s.heap[idx]
+        s.cand.push(Candidate { id: p.to_u32(), weight: key_logit((p >> 32u64).to_u32()) })
+        idx += 1u64
+    }
+    if s.cand.len() > 0u64 { s.cand[0].weight } else { 0.0f32 }
+}
+
+pub fn SamplerScratch.softmax_weights(mut s: SamplerScratch, max: f32, inv_t: f32) -> f32 {
+    let sum = 0.0f32
+    let i = 0u64
+    while i < s.cand.len() {
+        let c = s.cand[i]
+        let w = exp_fast((c.weight - max) * inv_t)
+        s.cand[i] = Candidate { id: c.id, weight: w }
+        sum += w
+        i += 1u64
+    }
+    sum
+}
+
+pub fn SamplerScratch.apply_thresholds(mut s: SamplerScratch, sum: f32, top_p: f32, min_p: f32) {
+    if s.cand.len() == 0u64 { return }
+    let min_thresh = if min_p > 0.0f32 { s.cand[0].weight * std.f32.min(min_p, 1.0f32) } else { f32.NEG_INFINITY }
+    let top_thresh = if std.f32.is_nan(sum) { 0.0f32 } else { top_p * sum }
+    let cutoff = 0u64
+    let acc = 0.0f32
+    let i = 0u64
+    while i < s.cand.len() {
+        let w = s.cand[i].weight
+        if std.f32.is_nan(w) || w < min_thresh { break }
+        acc += w
+        cutoff = i + 1u64
+        if acc >= top_thresh { break }
+        i += 1u64
+    }
+    let final_cutoff = if cutoff == 0u64 { 1u64 } else { cutoff }
+    s.cand.truncate(final_cutoff)
+}
+
+pub fn draw_mass(cand: [Candidate], mut rng: Rng) -> u32 {
+    let total = 0.0f64
+    let i = 0u64
+    while i < cand.len() {
+        total += cand[i].weight.to_f64()
+        i += 1u64
+    }
+    let threshold = rng.uniform().to_f64() * total
+    let last = 0u32
+    let k = 0u64
+    while k < cand.len() {
+        let w = cand[k].weight.to_f64()
+        if w > 0.0f64 {
+            last = cand[k].id
+            if threshold < w { return cand[k].id }
+            threshold -= w
+        }
+        k += 1u64
+    }
+    last
+}
+
+pub fn draw(cand: [Candidate], mut rng: Rng) -> u32 {
+    let sum = 0.0f64
+    let i = 0u64
+    while i < cand.len() {
+        sum += cand[i].weight.to_f64()
+        i += 1u64
+    }
+    let threshold = rng.uniform().to_f64() * sum
+    let acc = 0.0f64
+    let last = 0u32
+    let k = 0u64
+    while k < cand.len() {
+        let w = cand[k].weight.to_f64()
+        if w > 0.0f64 {
+            last = cand[k].id
+            if threshold < w { return cand[k].id }
+            threshold -= w
+        }
+        k += 1u64
+    }
+    last
+}
+
+pub const DRAW_BLOCK: u64 = 256u64
+pub const DRAW_BLOCKS: u64 = 1024u64
+
+pub fn exp_sum(logits: [f32], max: f32, inv_t: f32) -> f32 {
+    let sum = 0.0f32
+    let i = 0u64
+    while i < logits.len() {
+        let l = logits[i]
+        if std.f32.is_finite(l) {
+            sum += exp_fast((l - max) * inv_t)
+        }
+        i += 1u64
+    }
+    sum
+}
+
+pub fn last_positive(logits: [f32], max: f32, inv_t: f32) -> u32 {
+    let i = logits.len()
+    while i > 0u64 {
+        i -= 1u64
+        let l = logits[i]
+        if std.f32.is_finite(l) && exp_fast((l - max) * inv_t) > 0.0f32 {
+            return i.to_u32()
+        }
+    }
+    0u32
+}
+
+pub fn draw_weights(logits: [f32], max: f32, inv_t: f32, target: f32, mut rng: Rng) -> u32 {
+    let acc = 0.0f32
+    let i = 0u64
+    while i < logits.len() {
+        let l = logits[i]
+        if std.f32.is_finite(l) {
+            let w = exp_fast((l - max) * inv_t)
+            if w > 0.0f32 {
+                acc += w
+                if acc >= target { return i.to_u32() }
+            }
+        }
+        i += 1u64
+    }
+    last_positive(logits, max, inv_t)
+}
+
+pub fn draw_full(logits: [f32], max: f32, inv_t: f32, mut rng: Rng) -> u32 {
+    let n = logits.len()
+    let nblocks = (n + DRAW_BLOCK - 1u64) / DRAW_BLOCK
+    if n <= DRAW_BLOCK || nblocks > DRAW_BLOCKS {
+        let sum = exp_sum(logits, max, inv_t)
+        let target = rng.uniform() * sum
+        return draw_weights(logits, max, inv_t, target, mut rng)
+    }
+    let blocks: [f32; 1024] = [0.0f32; 1024]
+    let total = 0.0f32
+    let b = 0u64
+    while b < nblocks {
+        let start = b * DRAW_BLOCK
+        let end = std.num.min(start + DRAW_BLOCK, n)
+        let s = 0.0f32
+        let j = start
+        while j < end {
+            let l = logits[j]
+            if std.f32.is_finite(l) {
+                s += exp_fast((l - max) * inv_t)
+            }
+            j += 1u64
+        }
+        blocks[b] = s
+        total += s
+        b += 1u64
+    }
+    let target = rng.uniform() * total
+    let acc = 0.0f32
+    let bb = 0u64
+    while bb < nblocks {
+        let sum = blocks[bb]
+        if sum > 0.0f32 && acc + sum >= target {
+            let start = bb * DRAW_BLOCK
+            let end = std.num.min(start + DRAW_BLOCK, n)
+            let j = start
+            while j < end {
+                let l = logits[j]
+                if std.f32.is_finite(l) {
+                    let w = exp_fast((l - max) * inv_t)
+                    if w > 0.0f32 {
+                        acc += w
+                        if acc >= target { return j.to_u32() }
+                    }
+                }
+                j += 1u64
+            }
+        } else {
+            acc += sum
+        }
+        bb += 1u64
+    }
+    last_positive(logits, max, inv_t)
+}
+
+pub fn Sampler.weights(s: Sampler, logits: [f32], mut scratch: SamplerScratch) {
+    assert logits.len() > 0u64
+    let t = s.temperature
+    if !std.f32.is_finite(t) || t <= 0.0f32 {
+        let i = argmax(logits)
+        let chosen = if std.f32.is_finite(logits[i]) {
+            i
+        } else {
+            match argmax_finite(logits) {
+                Option.Some(v) => v,
+                Option.None => 0u64,
+            }
+        }
+        scratch.cand.clear()
+        scratch.cand.push(Candidate { id: chosen.to_u32(), weight: 1.0f32 })
+        return
+    }
+    let inv_t = std.f32.min(1.0f32 / t, f32.MAX)
+    let top_p = s.top_p_eff()
+    let min_p = s.min_p_eff()
+    if (s.top_k != 0u32 && s.top_k.to_u64() < logits.len()) || top_p < 1.0f32 || min_p > 0.0f32 {
+        let k = if s.top_k == 0u32 { logits.len() } else { std.num.min(s.top_k.to_u64(), logits.len()) }
+        let max = scratch.top_k_pass(logits, k)
+        let sum = scratch.softmax_weights(max, inv_t)
+        scratch.apply_thresholds(sum, top_p, min_p)
+    } else {
+        scratch.cand.clear()
+        match finite_max(logits) {
+            Option.Some(max) => {
+                let i = 0u64
+                while i < logits.len() {
+                    let l = logits[i]
+                    if std.f32.is_finite(l) {
+                        scratch.cand.push(Candidate { id: i.to_u32(), weight: exp_fast((l - max) * inv_t) })
+                    }
+                    i += 1u64
+                }
+            },
+            Option.None => (),
+        }
+    }
+    if scratch.cand.len() == 0u64 {
+        scratch.cand.push(Candidate { id: 0u32, weight: 1.0f32 })
+    }
+}
+
+/// Sample one token id from logits, reusing scratch. Mirrors Rust sample_into.
+pub fn Sampler.sample_into(s: Sampler, logits: [f32], mut rng: Rng, mut scratch: SamplerScratch) -> u32 {
+    let t = s.temperature
+    if std.f32.is_finite(t) && t > 0.0f32 && s.top_k == 0u32 && s.top_p_eff() >= 1.0f32 && s.min_p_eff() <= 0.0f32 {
+        assert logits.len() > 0u64
+        match finite_max(logits) {
+            Option.Some(max) => {
+                let inv_t = std.f32.min(1.0f32 / t, f32.MAX)
+                return draw_full(logits, max, inv_t, mut rng)
+            },
+            Option.None => return 0u32,
+        }
+    }
+    s.weights(logits, mut scratch)
+    if !std.f32.is_finite(s.temperature) || s.temperature <= 0.0f32 {
+        scratch.cand[0].id
+    } else {
+        draw(scratch.cand.view_of(), mut rng)
+    }
+}
+
+/// Convenience form with a fresh scratch (allocates scratch once).
+pub fn Sampler.sample(s: Sampler, logits: [f32], mut rng: Rng) -> u32 {
+    let scratch = SamplerScratch.new(if s.top_k > 64u32 { s.top_k } else { 64u32 })
+    s.sample_into(logits, mut rng, mut scratch)
+}
+
+@derive(Copy)
+pub struct ProbSample {
+    pub id: u32,
+    pub prob: f64,
+}
+
+/// Materialize the post-filter distribution that sampling uses.
+pub fn Sampler.distribution(s: Sampler, logits: [f32], mut scratch: SamplerScratch) -> Vec<ProbSample> {
+    s.weights(logits, mut scratch)
+    let sum = 0.0f64
+    let i = 0u64
+    while i < scratch.cand.len() {
+        sum += scratch.cand[i].weight.to_f64()
+        i += 1u64
+    }
+    let probs: Vec<ProbSample> = []
+    let j = 0u64
+    while j < scratch.cand.len() {
+        let c = scratch.cand[j]
+        if c.weight > 0.0f32 {
+            probs.push(ProbSample { id: c.id, prob: c.weight.to_f64() / sum })
+        }
+        j += 1u64
+    }
+    probs.sort_by { a, b => a.id.cmp(b.id) }
+    probs
+}

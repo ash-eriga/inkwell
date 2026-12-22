@@ -1,0 +1,317 @@
+namespace sampler.tests
+
+fn smooth_logits(n: u64) -> Vec<f32> {
+    let state = 0x123456789abcdef0u64
+    let v = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        state = state ^ (state << 13u64)
+        state = state ^ (state >> 7u64)
+        state = state ^ (state << 17u64)
+        let r = (state >> 11u64).to_f32() / 9007199254740992.0f32
+        let x = (r - 0.5f32) * 4.0f32 + if i % 37u64 == 0u64 { 0.4f32 } else { 0.0f32 }
+        v.push(x)
+        i += 1u64
+    }
+    v
+}
+
+priv fn assert_chain(logits: [f32], s: sampler.Sampler, seed: u64, expected: [u32; 5]) {
+    let rng = sampler.Rng.new(seed)
+    let scratch = sampler.SamplerScratch.new(s.top_k)
+    let i = 0u64
+    while i < 5u64 {
+        let got = s.sample_into(logits, mut rng, mut scratch)
+        assert got == expected[i]
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sample_budgeted(s: sampler.Sampler, logits: [f32], mut rng: sampler.Rng, mut scratch: sampler.SamplerScratch) -> u32 {
+    s.sample_into(logits, mut rng, mut scratch)
+}
+
+test "sampled chains match rust parity (vocab 100)" {
+    let logits = smooth_logits(100u64)
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 1u64, [23u32, 33u32, 54u32, 37u32, 20u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 7u64, [0u32, 23u32, 54u32, 31u32, 83u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 11u64, [23u32, 17u32, 52u32, 52u32, 10u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 1u64, [23u32, 72u32, 54u32, 37u32, 79u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 7u64, [0u32, 23u32, 43u32, 32u32, 96u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 11u64, [23u32, 83u32, 30u32, 30u32, 10u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 1u64, [30u32, 79u32, 33u32, 22u32, 81u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 7u64, [7u32, 23u32, 32u32, 48u32, 58u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 11u64, [30u32, 61u32, 74u32, 74u32, 37u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 1u64, [37u32, 35u32, 23u32, 74u32, 35u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 7u64, [0u32, 37u32, 37u32, 54u32, 10u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 11u64, [37u32, 16u32, 31u32, 31u32, 43u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 1u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 7u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 11u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 1u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 7u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 11u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 1u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 7u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 11u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+}
+
+test "sampled chains match rust parity (vocab 4096)" {
+    let logits = smooth_logits(4096u64)
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 1u64, [1517u32, 375u32, 3145u32, 2664u32, 375u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 7u64, [37u32, 1480u32, 2886u32, 2472u32, 1887u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 11u64, [1517u32, 1743u32, 154u32, 154u32, 2122u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 1u64, [1480u32, 144u32, 2886u32, 3922u32, 2179u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 7u64, [37u32, 2664u32, 2886u32, 1505u32, 2736u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 11u64, [1480u32, 1887u32, 23u32, 23u32, 274u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 1u64, [1223u32, 3473u32, 1536u32, 968u32, 3526u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 7u64, [329u32, 1075u32, 1478u32, 2265u32, 2684u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 11u64, [1223u32, 2814u32, 3255u32, 3249u32, 1835u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 1u64, [3700u32, 274u32, 1591u32, 1221u32, 274u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 7u64, [74u32, 1221u32, 1591u32, 1480u32, 1628u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 11u64, [3700u32, 2886u32, 3589u32, 3589u32, 3922u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 1u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 7u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 11u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 1u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 7u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 11u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 1u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 7u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 11u64, [0u32, 0u32, 0u32, 0u32, 0u32])
+}
+
+test "sampled chains match rust parity (vocab 300000, block-bypass path)" {
+    let logits = smooth_logits(300000u64)
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 1u64, [190550u32, 150775u32, 191993u32, 34188u32, 140526u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 7u64, [286454u32, 229067u32, 191993u32, 261553u32, 77996u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.8f32 }, 11u64, [190550u32, 141599u32, 278943u32, 278943u32, 297628u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 1u64, [190550u32, 278943u32, 191993u32, 87431u32, 6253u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 7u64, [286454u32, 34188u32, 118585u32, 72816u32, 256965u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }, 11u64, [190550u32, 77996u32, 165279u32, 165279u32, 119658u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 1u64, [37851u32, 269915u32, 213934u32, 72335u32, 269915u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 7u64, [22496u32, 72335u32, 213934u32, 34188u32, 190550u32])
+    assert_chain(logits, sampler.Sampler { top_k: 20u32, top_p: 0.9f32, min_p: 0.02f32, temperature: 0.7f32 }, 11u64, [37851u32, 176601u32, 191993u32, 191993u32, 87431u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 1u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 7u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+    assert_chain(logits, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 11u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 1u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 7u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 0.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 11u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 1u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 7u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+    assert_chain(logits, sampler.Sampler { top_k: 40u32, top_p: 1.0f32, min_p: 1.0f32, temperature: 1.0f32 }, 11u64, [39109u32, 39109u32, 39109u32, 39109u32, 39109u32])
+}
+
+test "post-filter distributions match rust parity" {
+    let logits = smooth_logits(32u64)
+    let scratch = sampler.SamplerScratch.new(64u32)
+    {
+        let d = sampler.Sampler { top_k: 8u32, top_p: 0.9f32, min_p: 0.05f32, temperature: 0.7f32 }.distribution(logits.view_of(), mut scratch)
+        assert d.len() == 7u64
+        assert d[0u64].id == 0u32
+        assert (d[0u64].prob - 0.3260620334f64).abs() < 1e-5f64
+        assert d[1u64].id == 10u32
+        assert (d[1u64].prob - 0.1158095551f64).abs() < 1e-5f64
+        assert d[2u64].id == 16u32
+        assert (d[2u64].prob - 0.1155155258f64).abs() < 1e-5f64
+        assert d[3u64].id == 17u32
+        assert (d[3u64].prob - 0.0803793152f64).abs() < 1e-5f64
+        assert d[4u64].id == 23u32
+        assert (d[4u64].prob - 0.1877531661f64).abs() < 1e-5f64
+        assert d[5u64].id == 30u32
+        assert (d[5u64].prob - 0.0678000411f64).abs() < 1e-5f64
+        assert d[6u64].id == 31u32
+        assert (d[6u64].prob - 0.1066803633f64).abs() < 1e-5f64
+    }
+    {
+        let d = sampler.Sampler { top_k: 4u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.5f32 }.distribution(logits.view_of(), mut scratch)
+        assert d.len() == 4u64
+        assert d[0u64].id == 0u32
+        assert (d[0u64].prob - 0.5180197986f64).abs() < 1e-5f64
+        assert d[1u64].id == 10u32
+        assert (d[1u64].prob - 0.1216096879f64).abs() < 1e-5f64
+        assert d[2u64].id == 16u32
+        assert (d[2u64].prob - 0.1211776346f64).abs() < 1e-5f64
+        assert d[3u64].id == 23u32
+        assert (d[3u64].prob - 0.2391928789f64).abs() < 1e-5f64
+    }
+    {
+        let d = sampler.Sampler { top_k: 0u32, top_p: 0.5f32, min_p: 0.0f32, temperature: 1.0f32 }.distribution(logits.view_of(), mut scratch)
+        assert d.len() == 5u64
+        assert d[0u64].id == 0u32
+        assert (d[0u64].prob - 0.3220455953f64).abs() < 1e-5f64
+        assert d[1u64].id == 10u32
+        assert (d[1u64].prob - 0.1560372401f64).abs() < 1e-5f64
+        assert d[2u64].id == 16u32
+        assert (d[2u64].prob - 0.1557598184f64).abs() < 1e-5f64
+        assert d[3u64].id == 23u32
+        assert (d[3u64].prob - 0.2188357738f64).abs() < 1e-5f64
+        assert d[4u64].id == 31u32
+        assert (d[4u64].prob - 0.1473215723f64).abs() < 1e-5f64
+    }
+}
+
+test "rng stream matches rust bit-for-bit" {
+    {
+        let rng = sampler.Rng.new(0u64)
+        assert rng.uniform().to_bits() == 0x3ef77968u32
+        assert rng.uniform().to_bits() == 0x3f5e7fe4u32
+        assert rng.uniform().to_bits() == 0x3f33c638u32
+        assert rng.uniform().to_bits() == 0x3f6073afu32
+        assert rng.uniform().to_bits() == 0x3efe5f3cu32
+    }
+    {
+        let rng = sampler.Rng.new(1u64)
+        assert rng.uniform().to_bits() == 0x3e968d4au32
+        assert rng.uniform().to_bits() == 0x3f57e1f1u32
+        assert rng.uniform().to_bits() == 0x3ebe29d8u32
+        assert rng.uniform().to_bits() == 0x3e6cb1d0u32
+        assert rng.uniform().to_bits() == 0x3f5bea40u32
+    }
+    {
+        let rng = sampler.Rng.new(2u64)
+        assert rng.uniform().to_bits() == 0x3f0a6f1au32
+        assert rng.uniform().to_bits() == 0x3dacf468u32
+        assert rng.uniform().to_bits() == 0x3f6617cbu32
+        assert rng.uniform().to_bits() == 0x3dc98190u32
+        assert rng.uniform().to_bits() == 0x3ebe538cu32
+    }
+    {
+        let rng = sampler.Rng.new(42u64)
+        assert rng.uniform().to_bits() == 0x3e46c3b0u32
+        assert rng.uniform().to_bits() == 0x3f1008a3u32
+        assert rng.uniform().to_bits() == 0x3ef8e2e6u32
+        assert rng.uniform().to_bits() == 0x3e8ace58u32
+        assert rng.uniform().to_bits() == 0x3f4dbd2cu32
+    }
+    {
+        let rng = sampler.Rng.new(11400714819323198485u64)
+        assert rng.uniform().to_bits() == 0x3cf6c680u32
+        assert rng.uniform().to_bits() == 0x3e4e2990u32
+        assert rng.uniform().to_bits() == 0x3e651354u32
+        assert rng.uniform().to_bits() == 0x3f6eb54bu32
+        assert rng.uniform().to_bits() == 0x3f6a62e8u32
+    }
+}
+
+// Rust's inkwell-sampler takes the AVX2 8-lane sum for the two-pass full-vocab path;
+// Blood implements the scalar Rust reference order, which matches the scalar oracle
+// computed from the same exp_fast/draw_weights formulas.
+test "two-pass full-vocab matches rust scalar reference (vocab 300000)" {
+    let logits = smooth_logits(300000u64)
+    let s = sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }
+    assert_chain(logits, s, 1u64, [88517u32, 252877u32, 111767u32, 69737u32, 257682u32])
+    assert_chain(logits, s, 7u64, [24519u32, 77836u32, 106511u32, 166526u32, 196063u32])
+    assert_chain(logits, s, 11u64, [88456u32, 206115u32, 238476u32, 238294u32, 134787u32])
+}
+
+test "greedy picks first strict max and skips NaN" {
+    let s = sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }
+    let logits: Vec<f32> = Vec.filled<f32>(100u64, 0.0f32)
+    logits[42u64] = 5.0f32
+    logits[77u64] = 5.0f32
+    assert s.sample(logits.view_of(), mut sampler.Rng.new(1u64)) == 42u32
+    logits[42u64] = f32.NAN
+    logits[43u64] = 4.0f32
+    logits[77u64] = 5.0f32
+    assert s.sample(logits.view_of(), mut sampler.Rng.new(1u64)) == 77u32
+}
+
+test "penalties match rust exact bits" {
+    let logits: Vec<f32> = Vec.filled<f32>(50u64, 10.0f32)
+    let recent: [u32; 5] = [3u32, 3u32, 3u32, 1000u32, 7u32]
+    sampler.apply_penalties(mut logits.view_of_mut(), recent, sampler.Penalties { repeat: 2.0f32, frequency: 0.5f32, presence: 0.25f32, last_n: 10u32 })
+    assert logits[3u64].to_bits() == 0x40500000u32
+    assert logits[7u64].to_bits() == 0x40880000u32
+    assert logits[4u64].to_bits() == 0x41200000u32
+}
+
+test "penalties honour last_n, sign and inactive settings" {
+    let logits: Vec<f32> = Vec.filled<f32>(8u64, -4.0f32)
+    logits[1u64] = 4.0f32
+    sampler.apply_penalties(mut logits.view_of_mut(), [1u32, 2u32], sampler.Penalties { repeat: 2.0f32, frequency: 0.0f32, presence: 0.5f32, last_n: 1u32 })
+    assert logits[1u64] == 4.0f32
+    assert logits[2u64] == -4.0f32 * 2.0f32 - 0.5f32
+    let logits2: Vec<f32> = Vec.filled<f32>(4u64, 1.0f32)
+    sampler.apply_penalties(mut logits2.view_of_mut(), [0u32, 0u32], sampler.Penalties.none())
+    assert logits2[0u64] == 1.0f32
+    assert !sampler.Penalties.none().is_active()
+    assert sampler.Penalties { repeat: 1.2f32, frequency: 0.0f32, presence: 0.0f32, last_n: 4u32 }.is_active()
+}
+
+test "edge logits chain matches rust parity" {
+    let edge: [f32; 8] = [f32.NAN, -0.0f32, f32.INFINITY, 2.0f32, f32.NEG_INFINITY, 2.0f32, 1.0f32, f32.NAN]
+    assert_chain(edge, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }, 9u64, [3u32, 3u32, 3u32, 3u32, 3u32])
+    assert_chain(edge, sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 1.0f32 }, 9u64, [3u32, 5u32, 5u32, 5u32, 5u32])
+    assert_chain(edge, sampler.Sampler { top_k: 3u32, top_p: 0.9f32, min_p: 0.0f32, temperature: 0.9f32 }, 9u64, [3u32, 5u32, 5u32, 5u32, 5u32])
+    assert_chain(edge, sampler.Sampler { top_k: 0u32, top_p: f32.NAN, min_p: f32.NAN, temperature: 1.0f32 }, 9u64, [3u32, 5u32, 5u32, 5u32, 5u32])
+    let all_nan: [f32; 8] = [f32.NAN, f32.NAN, f32.NAN, f32.NAN, f32.NAN, f32.NAN, f32.NAN, f32.NAN]
+    assert sampler.Sampler { top_k: 0u32, top_p: 1.0f32, min_p: 0.0f32, temperature: 0.0f32 }.sample(all_nan, mut sampler.Rng.new(1u64)) == 0u32
+    assert sampler.Sampler.default().sample(all_nan, mut sampler.Rng.new(1u64)) == 0u32
+    let single: [f32; 1] = [1.5f32]
+    assert sampler.Sampler { top_k: 40u32, top_p: 0.5f32, min_p: 0.9f32, temperature: 0.7f32 }.sample(single, mut sampler.Rng.new(1u64)) == 0u32
+}
+
+test "unlimited top_k still applies thresholds" {
+    let base: [f32; 3] = [1.0f32, 0.0f32, -1.0f32]
+    let seed = 0u64
+    while seed < 1000u64 {
+        for top_k in [0u32, 3u32, 4u32] {
+            let s = sampler.Sampler { top_k: top_k, top_p: 0.5f32, min_p: 0.0f32, temperature: 1.0f32 }
+            assert s.sample(base, mut sampler.Rng.new(seed)) == 0u32
+        }
+        seed += 1u64
+    }
+}
+
+test "decode sampling hot path allocates zero heap" {
+    let logits = smooth_logits(4096u64)
+    let s = sampler.Sampler { top_k: 40u32, top_p: 0.95f32, min_p: 0.05f32, temperature: 0.8f32 }
+    let scratch = sampler.SamplerScratch.new(40u32)
+    let warm_rng = sampler.Rng.new(11u64)
+    let first = s.sample_into(logits.view_of(), mut warm_rng, mut scratch)
+    let rng = sampler.Rng.new(11u64)
+    let before = std.perf.heap_allocs()
+    let second = sample_budgeted(s, logits.view_of(), mut rng, mut scratch)
+    let after = std.perf.heap_allocs()
+    assert second == first
+    assert after == before
+}
+
+test "exp_fast tracks libm across the softmax range" {
+    let x = -40.0f32
+    while x < 1.0f32 {
+        let got = sampler.exp_fast(x)
+        let want = std.f32.exp(x)
+        assert std.f32.abs(got - want) <= std.f32.abs(want) * 1e-4f32 + 1e-12f32
+        x = x + 0.5f32
+    }
+}
+
+test "sampled ids stay in vocab and satisfy distributions" {
+    verify.property(name: "sampler_props", seed: 494u64, trials: 100u64) { mut t =>
+        let n = t.uint_span(1u64, 32u64)
+        let logits: Vec<f32> = []
+        let i = 0u64
+        while i < n {
+            let v = t.uint_span(0u64, 1000u64).to_f32() / 100.0f32 - 5.0f32
+            logits.push(v)
+            i += 1u64
+        }
+        let s = sampler.Sampler { top_k: 8u32, top_p: 0.9f32, min_p: 0.05f32, temperature: 0.8f32 }
+        let rng = sampler.Rng.new(t.uint_span(0u64, 100000u64))
+        let scratch = sampler.SamplerScratch.new(8u32)
+        let id = s.sample_into(logits.view_of(), mut rng, mut scratch)
+        let valid = id.to_u64() < n
+        let d = s.distribution(logits.view_of(), mut scratch)
+        let mass = 0.0f64
+        let j = 0u64
+        while j < d.len() {
+            mass += d[j].prob
+            j += 1u64
+        }
+        valid && (mass - 1.0f64).abs() < 1e-5f64
+    }
+}

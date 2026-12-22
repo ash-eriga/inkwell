@@ -1,0 +1,141 @@
+namespace cuda.tests
+
+fn approx(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+fn cpu_rmsnorm(x: [f32], w: [f32], rows: u64, n: u64, eps: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(rows * n)
+    let r = 0u64
+    while r < rows {
+        let sum = 0.0f64
+        let i = 0u64
+        while i < n {
+            let v = x[r * n + i].to_f64()
+            sum += v * v
+            i += 1u64
+        }
+        let rms = std.f64.sqrt(sum / n.to_f64() + eps.to_f64())
+        let j = 0u64
+        while j < n {
+            let y = (x[r * n + j].to_f64() / rms) * w[j].to_f64()
+            out.push(y.to_f32())
+            j += 1u64
+        }
+        r += 1u64
+    }
+    out
+}
+
+test "cuda runtime sees the real GPU" {
+    provide { cuda.C, std.Unsafe } {
+        let n = cuda.device_count()
+        assert n >= 1i32
+        let major = cuda.device_attr(cuda.ATTR_CC_MAJOR, 0i32)
+        let minor = cuda.device_attr(cuda.ATTR_CC_MINOR, 0i32)
+        assert major == 6i32 && minor == 1i32
+        assert cuda.last_error() == cuda.CUDA_SUCCESS
+    }
+}
+
+test "inkwell_rmsnorm_f32 runs on real GPU and matches cpu reference" {
+    provide { cuda.C, std.Unsafe } {
+        let rows = 2i32
+        let n = 8i32
+        let xv: [f32; 16] = [
+            0.5f32, -1.0f32, 2.0f32, 0.25f32, -0.75f32, 1.5f32, -2.5f32, 0.125f32,
+            -0.25f32, 0.75f32, 1.25f32, -1.75f32, 0.5f32, 2.0f32, -0.5f32, 1.0f32,
+        ]
+        let wv: [f32; 8] = [1.0f32, 0.5f32, 1.5f32, -1.0f32, 0.75f32, 2.0f32, -0.5f32, 1.25f32]
+        let x_dev = cuda.alloc_bytes(16u64 * 4u64)
+        let w_dev = cuda.alloc_bytes(8u64 * 4u64)
+        let y_dev = cuda.alloc_bytes(16u64 * 4u64)
+        assert cuda.copy_h2d_f32(x_dev, xv) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_f32(w_dev, wv) == cuda.CUDA_SUCCESS
+        let stream = cuda.Stream.create()
+        cuda.rmsnorm_f32(cuda.as_const_f32(x_dev), cuda.as_const_f32(w_dev), cuda.as_f32_mut(y_dev), rows, n, 1.0e-6f32, stream.ptr)
+        assert cuda.last_error() == cuda.CUDA_SUCCESS
+        assert stream.sync() == cuda.CUDA_SUCCESS
+        let out: [f32; 16] = [0.0f32; 16]
+        assert cuda.copy_d2h_f32(mut out, cuda.as_const_f32(y_dev)) == cuda.CUDA_SUCCESS
+        let expected = cpu_rmsnorm(xv, wv, 2u64, 8u64, 0.000001f32)
+        let k = 0u64
+        while k < 16u64 {
+            assert approx(out[k], expected[k], 0.0001f32)
+            k += 1u64
+        }
+        assert stream.destroy() == cuda.CUDA_SUCCESS
+        cuda.free_bytes(y_dev)
+        cuda.free_bytes(w_dev)
+        cuda.free_bytes(x_dev)
+    }
+}
+
+test "inkwell_add_f32 and inkwell_silu_mul_f32 run on real GPU" {
+    provide { cuda.C, std.Unsafe } {
+        let n = 4i32
+        let a: [f32; 4] = [1.5f32, -2.0f32, 0.0f32, 3.25f32]
+        let b: [f32; 4] = [2.25f32, 4.0f32, -1.5f32, 0.75f32]
+        let a_dev = cuda.alloc_bytes(16u64)
+        let b_dev = cuda.alloc_bytes(16u64)
+        let z_dev = cuda.alloc_bytes(16u64)
+        assert cuda.copy_h2d_f32(a_dev, a) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_f32(b_dev, b) == cuda.CUDA_SUCCESS
+        let stream = cuda.Stream.create()
+        cuda.add_f32(cuda.as_const_f32(a_dev), cuda.as_const_f32(b_dev), cuda.as_f32_mut(z_dev), n, stream.ptr)
+        assert cuda.device_sync() == cuda.CUDA_SUCCESS
+        let sum: [f32; 4] = [0.0f32; 4]
+        assert cuda.copy_d2h_f32(mut sum, cuda.as_const_f32(z_dev)) == cuda.CUDA_SUCCESS
+        assert sum[0] == 3.75f32 && sum[1] == 2.0f32 && sum[2] == -1.5f32 && sum[3] == 4.0f32
+
+        // x / (1 + exp(-x)) * y
+        let x: [f32; 4] = [0.0f32, 1.0f32, -1.0f32, 2.0f32]
+        let y: [f32; 4] = [1.0f32, 1.0f32, 0.5f32, 2.0f32]
+        let want: [f32; 4] = [0.0f32, 0.7310586f32, -0.13447072f32, 3.5231884f32]
+        assert cuda.copy_h2d_f32(a_dev, x) == cuda.CUDA_SUCCESS
+        assert cuda.copy_h2d_f32(b_dev, y) == cuda.CUDA_SUCCESS
+        cuda.silu_mul_f32(cuda.as_const_f32(a_dev), cuda.as_const_f32(b_dev), cuda.as_f32_mut(z_dev), n, stream.ptr)
+        assert cuda.device_sync() == cuda.CUDA_SUCCESS
+        let got: [f32; 4] = [0.0f32; 4]
+        assert cuda.copy_d2h_f32(mut got, cuda.as_const_f32(z_dev)) == cuda.CUDA_SUCCESS
+        let k = 0u64
+        while k < 4u64 {
+            assert approx(got[k], want[k], 0.00001f32)
+            k += 1u64
+        }
+        assert stream.destroy() == cuda.CUDA_SUCCESS
+        cuda.free_bytes(z_dev)
+        cuda.free_bytes(b_dev)
+        cuda.free_bytes(a_dev)
+    }
+}
+
+test "inkwell_argmax_f32 ties go to lowest index and all-NaN row is sentinel" {
+    provide { cuda.C, std.Unsafe } {
+        let n = 5i32
+        let rows = 2i32
+        let xv: [f32; 10] = [
+            1.0f32, 3.0f32, 3.0f32, f32.NAN, 2.0f32,
+            f32.NAN, f32.NAN, f32.NAN, f32.NAN, f32.NAN,
+        ]
+        let x_dev = cuda.alloc_bytes(40u64)
+        let id_dev = cuda.alloc_bytes(8u64)
+        let val_dev = cuda.alloc_bytes(8u64)
+        assert cuda.copy_h2d_f32(x_dev, xv) == cuda.CUDA_SUCCESS
+        let stream = cuda.Stream.create()
+        cuda.argmax_f32(cuda.as_const_f32(x_dev), cuda.as_u32_mut(id_dev), cuda.as_f32_mut(val_dev), n, rows, stream.ptr)
+        assert cuda.device_sync() == cuda.CUDA_SUCCESS
+        let ids: [u32; 2] = [0u32; 2]
+        let vals: [f32; 2] = [0.0f32; 2]
+        assert cuda.copy_d2h_u32(mut ids, cuda.as_const_u8(id_dev)) == cuda.CUDA_SUCCESS
+        assert cuda.copy_d2h_f32(mut vals, cuda.as_const_f32(val_dev)) == cuda.CUDA_SUCCESS
+        assert ids[0] == 1u32
+        assert vals[0] == 3.0f32
+        assert ids[1] == 0xffffffffu32
+        assert vals[1] == f32.NEG_INFINITY
+        assert stream.destroy() == cuda.CUDA_SUCCESS
+        cuda.free_bytes(val_dev)
+        cuda.free_bytes(id_dev)
+        cuda.free_bytes(x_dev)
+    }
+}

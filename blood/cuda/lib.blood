@@ -1,0 +1,146 @@
+namespace cuda
+
+/// cudaError_t success value.
+pub const CUDA_SUCCESS: i32 = 0i32
+pub const MEMCPY_HOST_TO_DEVICE: i32 = 1i32
+pub const MEMCPY_DEVICE_TO_HOST: i32 = 2i32
+/// cudaDeviceAttr values from driver_types.h.
+pub const ATTR_CC_MAJOR: i32 = 75i32
+pub const ATTR_CC_MINOR: i32 = 76i32
+
+extern service C {
+    fn cudaGetDeviceCount(@ptr mut out: [i32]) -> i32 = "cudaGetDeviceCount";
+    fn cudaGetDevice(@ptr mut out: [i32]) -> i32 = "cudaGetDevice";
+    fn cudaDeviceGetAttribute(@ptr mut out: [i32], attr: i32, device: i32) -> i32 = "cudaDeviceGetAttribute";
+    fn cudaMalloc(@ptr mut out: [u64], size: u64) -> i32 = "cudaMalloc";
+    fn cudaFree(p: std.ffi.MutPtr<u8>) -> i32 = "cudaFree";
+    fn cudaMemcpy_h2d(dst: std.ffi.MutPtr<u8>, @ptr src: [f32], count: u64, kind: i32) -> i32 = "cudaMemcpy";
+    fn cudaMemcpy_d2h(@ptr mut dst: [f32], src: std.ffi.Ptr<f32>, count: u64, kind: i32) -> i32 = "cudaMemcpy";
+    fn cudaMemcpy_d2h_u32(@ptr mut dst: [u32], src: std.ffi.Ptr<u8>, count: u64, kind: i32) -> i32 = "cudaMemcpy";
+    fn cudaMemset(dst: std.ffi.MutPtr<u8>, value: i32, count: u64) -> i32 = "cudaMemset";
+    fn cudaDeviceSynchronize() -> i32 = "cudaDeviceSynchronize";
+    fn cudaGetLastError() -> i32 = "cudaGetLastError";
+    fn cudaStreamCreate(@ptr mut out: [u64]) -> i32 = "cudaStreamCreate";
+    fn cudaStreamSynchronize(stream: std.ffi.Ptr<u8>) -> i32 = "cudaStreamSynchronize";
+    fn cudaStreamDestroy(stream: std.ffi.Ptr<u8>) -> i32 = "cudaStreamDestroy";
+
+    fn inkwell_rmsnorm_f32(x: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, rows: i32, n: i32, eps: f32, stream: std.ffi.Ptr<u8>) -> () = "inkwell_rmsnorm_f32";
+    fn inkwell_add_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) -> () = "inkwell_add_f32";
+    fn inkwell_silu_mul_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) -> () = "inkwell_silu_mul_f32";
+    fn inkwell_argmax_f32(x: std.ffi.Ptr<f32>, out_id: std.ffi.MutPtr<u32>, out_val: std.ffi.MutPtr<f32>, n: i32, rows: i32, stream: std.ffi.Ptr<u8>) -> () = "inkwell_argmax_f32";
+}
+
+pub fn device_count() -> i32 needs { cuda.C } {
+    let out: [i32; 1] = [0i32; 1]
+    let rc = C.cudaGetDeviceCount(mut out)
+    if rc != CUDA_SUCCESS { return -1i32 }
+    out[0]
+}
+
+pub fn device_attr(attr: i32, device: i32) -> i32 needs { cuda.C } {
+    let out: [i32; 1] = [0i32; 1]
+    let rc = C.cudaDeviceGetAttribute(mut out, attr, device)
+    if rc != CUDA_SUCCESS { return -1i32 }
+    out[0]
+}
+
+pub fn last_error() -> i32 needs { cuda.C } {
+    C.cudaGetLastError()
+}
+
+pub fn alloc_bytes(n: u64) -> std.ffi.MutPtr<u8> needs { cuda.C, std.Unsafe } {
+    let slot: [u64; 1] = [0u64; 1]
+    let rc = C.cudaMalloc(mut slot, n)
+    assert rc == CUDA_SUCCESS
+    std.ffi.MutPtr.from_raw<u8>(slot[0])
+}
+
+pub fn free_bytes(p: std.ffi.MutPtr<u8>) needs { cuda.C, std.Unsafe } {
+    let rc = C.cudaFree(p)
+    assert rc == CUDA_SUCCESS
+}
+
+pub fn memset(dst: std.ffi.MutPtr<u8>, value: i32, bytes: u64) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaMemset(dst, value, bytes)
+}
+
+pub fn copy_h2d_f32(dst: std.ffi.MutPtr<u8>, src: [f32]) -> i32 needs { cuda.C, std.Unsafe } {
+    let nbytes = src.len() * 4u64
+    C.cudaMemcpy_h2d(dst, src, nbytes, MEMCPY_HOST_TO_DEVICE)
+}
+
+pub fn copy_d2h_f32(mut dst: [f32], src: std.ffi.Ptr<f32>) -> i32 needs { cuda.C, std.Unsafe } {
+    let nbytes = dst.len() * 4u64
+    C.cudaMemcpy_d2h(mut dst, src, nbytes, MEMCPY_DEVICE_TO_HOST)
+}
+
+pub fn copy_d2h_u32(mut dst: [u32], src: std.ffi.Ptr<u8>) -> i32 needs { cuda.C, std.Unsafe } {
+    let nbytes = dst.len() * 4u64
+    C.cudaMemcpy_d2h_u32(mut dst, src, nbytes, MEMCPY_DEVICE_TO_HOST)
+}
+
+pub fn device_sync() -> i32 needs { cuda.C } {
+    C.cudaDeviceSynchronize()
+}
+
+/// Owned non-default CUDA stream handle.
+@derive(Copy)
+pub struct Stream {
+    pub ptr: std.ffi.Ptr<u8>,
+}
+
+pub fn Stream.create() -> Stream needs { cuda.C, std.Unsafe } {
+    let slot: [u64; 1] = [0u64; 1]
+    let rc = C.cudaStreamCreate(mut slot)
+    assert rc == CUDA_SUCCESS
+    Stream { ptr: std.ffi.Ptr.from_raw<u8>(slot[0]) }
+}
+
+pub fn Stream.default() -> Stream needs { std.Unsafe } {
+    Stream { ptr: std.ffi.Ptr.null<u8>() }
+}
+
+pub fn Stream.sync(s: Stream) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaStreamSynchronize(s.ptr)
+}
+
+pub fn Stream.destroy(s: Stream) -> i32 needs { cuda.C, std.Unsafe } {
+    C.cudaStreamDestroy(s.ptr)
+}
+
+/// Pointer views over a device allocation.
+pub fn as_f32_mut(p: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<f32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f32>(std.ffi.MutPtr.raw(p))
+}
+
+pub fn as_f32(p: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<f32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<f32>(std.ffi.MutPtr.raw(p))
+}
+
+pub fn as_const_u8(p: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.as_const(p)
+}
+
+pub fn as_u32_mut(p: std.ffi.MutPtr<u8>) -> std.ffi.MutPtr<u32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(std.ffi.MutPtr.raw(p))
+}
+
+pub fn as_const_f32(p: std.ffi.MutPtr<u8>) -> std.ffi.Ptr<f32> needs { std.Unsafe } {
+    std.ffi.Ptr.as_const(as_f32_mut(p))
+}
+
+pub fn rmsnorm_f32(x: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, rows: i32, n: i32, eps: f32, stream: std.ffi.Ptr<u8>) needs { cuda.C } {
+    C.inkwell_rmsnorm_f32(x, w, y, rows, n, eps, stream)
+}
+
+pub fn add_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.C } {
+    C.inkwell_add_f32(x, y, z, n, stream)
+}
+
+pub fn silu_mul_f32(x: std.ffi.Ptr<f32>, y: std.ffi.Ptr<f32>, z: std.ffi.MutPtr<f32>, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.C } {
+    C.inkwell_silu_mul_f32(x, y, z, n, stream)
+}
+
+pub fn argmax_f32(x: std.ffi.Ptr<f32>, out_id: std.ffi.MutPtr<u32>, out_val: std.ffi.MutPtr<f32>, n: i32, rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.C } {
+    C.inkwell_argmax_f32(x, out_id, out_val, n, rows, stream)
+}

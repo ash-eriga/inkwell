@@ -1,0 +1,1043 @@
+namespace pager.tests
+
+fn layout(n_layers: u64, n_expert: u32) -> pager.ExpertLayout {
+    pager.ExpertLayout {
+        bytes_per_expert: Vec.filled<u64>(n_layers, 1024u64),
+        n_expert: n_expert,
+        n_expert_used: 2u32,
+    }
+}
+
+fn mk_pager(n_slots: u64) -> pager.Pager {
+    let l = layout(4u64, 8u32)
+    pager.Pager.new(move l, 4u64, n_slots * 1024u64)
+}
+
+fn want_u32(xs: [u32]) -> Vec<u32> {
+    let v = Vec.new<u32>()
+    let i = 0u64
+    while i < xs.len() {
+        v.push(xs[i])
+        i += 1u64
+    }
+    v
+}
+
+fn want_fills(xs: [(u32, u32, u32)]) -> Vec<(u32, u32, u32)> {
+    let v = Vec.new<(u32, u32, u32)>()
+    let i = 0u64
+    while i < xs.len() {
+        v.push(xs[i])
+        i += 1u64
+    }
+    v
+}
+
+fn want_pairs(xs: [(u64, i32)]) -> Vec<(u64, i32)> {
+    let v = Vec.new<(u64, i32)>()
+    let i = 0u64
+    while i < xs.len() {
+        v.push(xs[i])
+        i += 1u64
+    }
+    v
+}
+
+fn slot_at(p: pager.Pager, l: u64, e: u64) -> u32 {
+    p.slot_map[l * p.layout.n_expert.to_u64() + e]
+}
+
+test "fixed slots choose ranked demand and survive rolling eviction" {
+    let l = layout(4u64, 8u32)
+    let p = pager.Pager.partitioned(move l, 4u64, 12u64 * 1024u64, 1u32)
+    assert p.resolve(0u32, [2u32, 3u32, 3u32]) == want_u32([4u32, 0u32, 0u32])
+    assert p.fixed_resident() == 1u64
+    assert p.hits == 1u64 && p.misses == 2u64
+    assert p.take_fills() == want_fills([(0u32, 3u32, 0u32), (0u32, 2u32, 4u32)])
+    let layers: [u32; 7] = [1u32, 2u32, 3u32, 0u32, 1u32, 2u32, 3u32]
+    for layer in layers {
+        let r = p.resolve(layer, [0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 7u32])
+        assert r.len() == 8u64
+        let k = 0u64
+        while k < r.len() {
+            assert r[k] != pager.NONE
+            k += 1u64
+        }
+        p.take_fills()
+    }
+    assert p.fixed_resident() == 4u64
+    assert p.resolve(0u32, [3u32]) == want_u32([0u32])
+    assert p.take_fills().len() == 0u64
+    let ev = p.take_evictions()
+    let has03 = false
+    let i = 0u64
+    while i < ev.len() {
+        if ev[i] == (0u32, 3u32) { has03 = true }
+        i += 1u64
+    }
+    assert !has03
+    p.clear_rolling()
+    assert p.resident_keys().len() == 4u64
+    assert p.resolve(0u32, [3u32, 2u32]) == want_u32([0u32, 4u32])
+    assert p.take_fills() == want_fills([(0u32, 2u32, 4u32)])
+}
+
+test "next prefill preserves permanent residency but forgets borrowed slots" {
+    let p = mk_pager(2u64)
+    assert p.resolve(0u32, [0u32, 1u32]) == want_u32([0u32, 1u32])
+    p.take_fills()
+    p.resolve(0u32, [0u32, 0u32])
+    p.resize(4u64)
+    assert p.resolve(1u32, [0u32, 1u32]) == want_u32([2u32, 3u32])
+    p.take_fills()
+    p.resolve(1u32, [0u32, 0u32])
+    p.resize(2u64)
+    assert p.resolve(0u32, [0u32, 1u32]) == want_u32([0u32, 1u32])
+    assert p.take_fills().len() == 0u64
+    assert slot_at(p, 1u64, 0u64) == pager.NONE
+    assert slot_at(p, 1u64, 1u64) == pager.NONE
+    let sum_cl = 0u32
+    let k = 0u64
+    while k < 8u64 {
+        sum_cl += p.class_len[k]
+        k += 1u64
+    }
+    assert sum_cl == 2u32
+    let sum_l = 0u32
+    let j = 0u64
+    while j < p.class_layer.len() {
+        sum_l += p.class_layer[j]
+        j += 1u64
+    }
+    assert sum_l == 2u32
+    p.resize(4u64)
+    assert p.resolve(1u32, [0u32, 1u32]) == want_u32([2u32, 3u32])
+    assert p.take_fills() == want_fills([(1u32, 0u32, 2u32), (1u32, 1u32, 3u32)])
+}
+
+test "shrink discards only pending fills for removed slots" {
+    let p = mk_pager(1u64)
+    p.resize(3u64)
+    assert p.resolve(0u32, [0u32, 1u32]) == want_u32([0u32, 1u32])
+    p.resize(1u64)
+    assert p.resolve(1u32, [2u32]) == want_u32([0u32])
+    assert p.take_fills() == want_fills([(1u32, 2u32, 0u32)])
+    p.resize(3u64)
+    assert p.resolve(2u32, [0u32, 1u32]) == want_u32([1u32, 2u32])
+}
+
+test "free slots are allocated in order" {
+    let p = mk_pager(4u64)
+    assert p.free_head == 0u32
+    assert p.resolve(0u32, [0u32, 1u32]) == want_u32([0u32, 1u32])
+    assert p.free_head == 2u32
+    assert p.resolve(0u32, [2u32, 3u32]) == want_u32([2u32, 3u32])
+    assert p.free_head == pager.NONE
+    assert p.n_slots() == 4u64
+}
+
+test "evicts lru of lowest class" {
+    let p = mk_pager(2u64)
+    assert p.resolve(1u32, [0u32]) == want_u32([0u32])
+    assert p.resolve(1u32, [1u32]) == want_u32([1u32])
+    assert p.resolve(0u32, [2u32]) == want_u32([0u32])
+    assert slot_at(p, 1u64, 0u64) == pager.NONE
+    assert slot_at(p, 0u64, 2u64) == 0u32
+    assert slot_at(p, 1u64, 1u64) == 1u32
+}
+
+test "hits promote a slot out of class zero" {
+    let p = mk_pager(2u64)
+    p.resolve(1u32, [0u32])
+    p.resolve(1u32, [1u32])
+    p.resolve(1u32, [0u32])
+    p.resolve(1u32, [0u32])
+    assert pager.class_of(p.slots[0u64].uses) == 1u64
+    p.resolve(0u32, [2u32])
+    assert slot_at(p, 1u64, 0u64) == 0u32
+    assert slot_at(p, 1u64, 1u64) == pager.NONE
+    assert slot_at(p, 0u64, 2u64) == 1u32
+}
+
+test "resolve never evicts its own layer" {
+    let p = mk_pager(1u64)
+    p.resolve(1u32, [0u32])
+    assert p.resolve(1u32, [1u32]) == want_u32([pager.NONE])
+    assert slot_at(p, 1u64, 0u64) == 0u32
+    assert slot_at(p, 1u64, 1u64) == pager.NONE
+}
+
+test "prefetch fills free slots then cold slots" {
+    let p = mk_pager(2u64)
+    let budget = 4096u64
+    assert p.prefetch(1u32, [0u32, 1u32, 2u32], mut budget) == 2u32
+    assert budget == 2048u64
+    assert p.prefetch_bytes == 2048u64
+    assert slot_at(p, 1u64, 0u64) == 0u32
+    assert slot_at(p, 1u64, 1u64) == 1u32
+    let b2 = 4096u64
+    assert p.prefetch(0u32, [2u32], mut b2) == 1u32
+    assert slot_at(p, 1u64, 0u64) == pager.NONE
+    assert slot_at(p, 0u64, 2u64) == 0u32
+}
+
+test "prefetch skips cached and warm slots" {
+    let p = mk_pager(1u64)
+    p.resolve(1u32, [0u32])
+    p.resolve(1u32, [0u32])
+    p.resolve(1u32, [0u32])
+    let budget = 4096u64
+    assert p.prefetch(1u32, [0u32], mut budget) == 0u32
+    assert p.prefetch(0u32, [1u32, 2u32, 3u32], mut budget) == 0u32
+    assert budget == 4096u64
+    assert slot_at(p, 1u64, 0u64) == 0u32
+}
+
+test "prefetch respects byte budget" {
+    let p = mk_pager(4u64)
+    let budget = 1024u64
+    assert p.prefetch(1u32, [0u32, 1u32], mut budget) == 1u32
+    assert budget == 0u64
+}
+
+test "uses saturate instead of overflowing" {
+    let p = mk_pager(1u64)
+    p.resolve(1u32, [0u32])
+    p.slots[0u64].uses = u32.MAX
+    p.resolve(1u32, [0u32])
+    assert p.slots[0u64].uses == u32.MAX
+}
+
+test "out of range layer and expert are ignored" {
+    let p = mk_pager(2u64)
+    assert p.resolve(99u32, [0u32, 1u32]) == want_u32([pager.NONE, pager.NONE])
+    assert p.resolve(0u32, [0u32, 200u32]) == want_u32([0u32, pager.NONE])
+    assert slot_at(p, 0u64, 0u64) == 0u32
+    let budget = 4096u64
+    assert p.prefetch(99u32, [0u32], mut budget) == 0u32
+    assert p.prefetch(0u32, [200u32], mut budget) == 0u32
+    assert budget == 4096u64
+}
+
+test "single slot cache thrashes without panicking" {
+    let p = mk_pager(1u64)
+    assert p.resolve(1u32, [0u32]) == want_u32([0u32])
+    assert p.resolve(0u32, [1u32]) == want_u32([0u32])
+    assert p.resolve(2u32, [2u32]) == want_u32([0u32])
+    assert p.misses == 3u64
+    assert p.hits == 0u64
+    assert p.fills_len() == 1u64
+    assert p.take_fills() == want_fills([(2u32, 2u32, 0u32)])
+    assert p.fills_len() == 0u64
+}
+
+test "evicting a pending fill slot rewrites the fill" {
+    let p = mk_pager(2u64)
+    let budget = 4096u64
+    assert p.prefetch(1u32, [0u32, 1u32], mut budget) == 2u32
+    assert p.fills_len() == 2u64
+    assert p.resolve(0u32, [5u32]) == want_u32([0u32])
+    let fills = p.take_fills()
+    assert fills.len() == 2u64
+    assert fills == want_fills([(0u32, 5u32, 0u32), (1u32, 1u32, 1u32)])
+    let i = 0u64
+    while i < fills.len() {
+        let f = fills[i]
+        assert slot_at(p, f.0.to_u64(), f.1.to_u64()) == f.2
+        i += 1u64
+    }
+    let k = 0u64
+    while k < p.pending_fill.len() {
+        assert p.pending_fill[k] == pager.NONE
+        k += 1u64
+    }
+}
+
+test "take fills returns at most one entry per slot" {
+    let p = mk_pager(1u64)
+    let budget = 1u64 << 20u64
+    let round = 0u32
+    while round < 8u32 {
+        assert p.prefetch(1u32, [round], mut budget) == 1u32
+        assert p.fills_len() == 1u64
+        assert p.prefetch(2u32, [round], mut budget) == 1u32
+        assert p.fills_len() == 1u64
+        assert p.resolve(3u32, [round]) == want_u32([0u32])
+        let fills = p.take_fills()
+        assert fills == want_fills([(3u32, round, 0u32)])
+        assert p.fills_len() == 0u64
+        round += 1u32
+    }
+    assert p.misses == 8u64
+    assert p.hits == 0u64
+}
+
+test "repeated hits keep lru order intact" {
+    let p = mk_pager(3u64)
+    p.resolve(1u32, [0u32, 1u32, 2u32])
+    let k = 0u32
+    while k < 3u32 {
+        p.resolve(1u32, [2u32])
+        k += 1u32
+    }
+    assert pager.class_of(p.slots[2u64].uses) == 1u64
+    assert p.head[0] == 0u32 && p.tail[0] == 1u32
+    assert p.head[1] == 2u32 && p.tail[1] == 2u32
+    assert p.resolve(0u32, [7u32]) == want_u32([0u32])
+    assert slot_at(p, 1u64, 0u64) == pager.NONE
+    assert slot_at(p, 1u64, 2u64) == 2u32
+}
+
+test "resolve from a fully protected cache returns none" {
+    let p = mk_pager(3u64)
+    assert p.resolve(1u32, [0u32, 1u32, 2u32]) == want_u32([0u32, 1u32, 2u32])
+    assert p.resolve(1u32, [3u32]) == want_u32([pager.NONE])
+    assert p.misses == 4u64
+    assert p.fills_len() == 3u64
+    assert slot_at(p, 1u64, 0u64) == 0u32
+    assert p.resolve(0u32, [3u32]) == want_u32([0u32])
+    assert slot_at(p, 1u64, 0u64) == pager.NONE
+    assert slot_at(p, 0u64, 3u64) == 0u32
+    assert p.misses == 5u64
+}
+
+test "victim skips protected classes but finds a later one" {
+    let p = mk_pager(3u64)
+    assert p.resolve(1u32, [0u32, 1u32]) == want_u32([0u32, 1u32])
+    assert p.resolve(2u32, [3u32]) == want_u32([2u32])
+    p.resolve(2u32, [3u32])
+    p.resolve(2u32, [3u32])
+    assert pager.class_of(p.slots[2u64].uses) == 1u64
+    assert p.head[0] == 0u32 && p.head[1] == 2u32
+    assert p.resolve(1u32, [4u32]) == want_u32([2u32])
+    assert slot_at(p, 2u64, 3u64) == pager.NONE
+    assert slot_at(p, 1u64, 4u64) == 2u32
+}
+
+test "resolve batch never aliases slots" {
+    let p = mk_pager(2u64)
+    let slots = p.resolve(0u32, [5u32, 6u32, 7u32])
+    assert slots.len() == 3u64
+    assert slots[0] != slots[1]
+    assert slots[2] == pager.NONE
+    assert slot_at(p, 0u64, 5u64) == slots[0]
+    assert slot_at(p, 0u64, 6u64) == slots[1]
+    assert slot_at(p, 0u64, 7u64) == pager.NONE
+    assert p.resolve(0u32, [5u32, 5u32]) == want_u32([slots[0], slots[0]])
+}
+
+test "alternating layers share the pool fairly" {
+    let p = mk_pager(2u64)
+    let k = 0u32
+    while k < 10u32 {
+        assert p.resolve(0u32, [0u32]) == want_u32([0u32])
+        assert p.resolve(1u32, [1u32]) == want_u32([1u32])
+        k += 1u32
+    }
+    assert p.hits == 18u64
+    assert p.misses == 2u64
+    assert slot_at(p, 0u64, 0u64) == 0u32
+    assert slot_at(p, 1u64, 1u64) == 1u32
+}
+
+test "class of boundary table" {
+    assert pager.class_of(0u32) == 0u64
+    assert pager.class_of(1u32) == 0u64
+    assert pager.class_of(2u32) == 1u64
+    assert pager.class_of(3u32) == 1u64
+    assert pager.class_of(4u32) == 2u64
+    assert pager.class_of(7u32) == 2u64
+    assert pager.class_of(8u32) == 3u64
+    assert pager.class_of(255u32) == 7u64
+    assert pager.class_of(u32.MAX) == 7u64
+}
+
+test "drain fills matches take fills and reuses buffers" {
+    let a = mk_pager(4u64)
+    let b = mk_pager(4u64)
+    let out = Vec.new<(u32, u32, u32)>()
+    let ba = 4096u64
+    assert a.prefetch(1u32, [0u32, 1u32, 2u32, 3u32], mut ba) == 4u32
+    let bb = 4096u64
+    assert b.prefetch(1u32, [0u32, 1u32, 2u32, 3u32], mut bb) == 4u32
+    a.drain_fills(mut out)
+    assert out.len() == 4u64
+    assert out == b.take_fills()
+    let out_cap = out.cap()
+    let plan_cap = a.fills.cap()
+    let round = 0u32
+    while round < 8u32 {
+        assert a.resolve(0u32, [round]) == b.resolve(0u32, [round])
+        a.drain_fills(mut out)
+        assert out == b.take_fills()
+        assert out.cap() == out_cap
+        assert a.fills.cap() == plan_cap
+        round += 1u32
+    }
+    let k = 0u64
+    while k < a.pending_fill.len() {
+        assert a.pending_fill[k] == pager.NONE
+        k += 1u64
+    }
+    assert a.fills_len() == 0u64
+}
+
+test "resolve into matches resolve and reuses capacity" {
+    let a = mk_pager(4u64)
+    let b = mk_pager(4u64)
+    let out = Vec.new<u32>()
+    let want = a.resolve(0u32, [0u32, 1u32])
+    b.resolve_into(0u32, [0u32, 1u32], mut out)
+    assert out == want
+    let want2 = a.resolve(0u32, [2u32, 3u32, 4u32])
+    b.resolve_into(0u32, [2u32, 3u32, 4u32], mut out)
+    assert out == want2
+    let want3 = a.resolve(1u32, [5u32])
+    b.resolve_into(1u32, [5u32], mut out)
+    assert out == want3
+    let want4 = a.resolve(3u32, [0u32, 7u32, 200u32])
+    b.resolve_into(3u32, [0u32, 7u32, 200u32], mut out)
+    assert out == want4
+    let want5 = a.resolve(9u32, [1u32, 2u32])
+    b.resolve_into(9u32, [1u32, 2u32], mut out)
+    assert out == want5
+    assert a.hits == b.hits && a.misses == b.misses
+    assert a.fills_len() == b.fills_len()
+    assert a.take_fills() == b.take_fills()
+    let out2 = Vec.with_capacity<u32>(8u64)
+    b.resolve_into(1u32, [0u32, 1u32, 2u32], mut out2)
+    let cap2 = out2.cap()
+    b.resolve_into(1u32, [0u32], mut out2)
+    assert out2.len() == 1u64
+    assert out2.cap() == cap2
+}
+
+test "decay uses keeps residency and demotes classes preserving order" {
+    let l = pager.ExpertLayout { bytes_per_expert: Vec.filled<u64>(2u64, 16u64), n_expert: 8u32, n_expert_used: 1u32 }
+    let p = pager.Pager.new(move l, 2u64, 4u64 * 16u64)
+    let slots = Vec.new<u32>()
+    let sink = Vec.new<(u32, u32, u32)>()
+    p.resolve_into(0u32, [0u32, 1u32, 2u32, 3u32], mut slots)
+    p.drain_fills(mut sink)
+    p.resolve_into(0u32, [1u32], mut slots)
+    let k = 0u32
+    while k < 3u32 { p.resolve_into(0u32, [2u32], mut slots); k += 1u32 }
+    let k2 = 0u32
+    while k2 < 7u32 { p.resolve_into(0u32, [3u32], mut slots); k2 += 1u32 }
+    let before = p.resolve(0u32, [0u32, 1u32, 2u32, 3u32])
+    let bi = 0u64
+    while bi < before.len() {
+        assert before[bi] != pager.NONE
+        bi += 1u64
+    }
+    p.decay_uses()
+    assert p.class_len[0] == 4u32
+    let c = 1u64
+    while c < 8u64 {
+        assert p.class_len[c] == 0u32
+        c += 1u64
+    }
+    assert p.class_layer[0] == 4u32
+    let cl = 2u64
+    while cl < p.class_layer.len() {
+        assert p.class_layer[cl] == 0u32
+        cl += 1u64
+    }
+    let si = 0u64
+    while si < p.slots.len() {
+        assert p.slots[si].uses == 0u32
+        si += 1u64
+    }
+    let misses_before = p.misses
+    assert p.resolve(0u32, [0u32, 1u32, 2u32, 3u32]) == before
+    assert p.misses == misses_before
+    p.decay_uses()
+    let s0 = p.slot_map[0u64]
+    let s1 = p.slot_map[1u64]
+    assert p.head[0] == s0
+    p.resolve_into(0u32, [0u32], mut slots)
+    p.resolve_into(0u32, [0u32], mut slots)
+    assert p.class_len[1] == 1u32
+    p.resolve_into(1u32, [4u32], mut slots)
+    assert p.slot_map[0u64] == s0
+    assert p.slot_map[1u64] == pager.NONE
+    assert p.slot_map[8u64 + 4u64] == s1
+}
+
+// --- Seats tests ---
+
+fn all_cells(n: i32) -> Vec<i32> {
+    let v = Vec.new<i32>()
+    let i = 0i32
+    while i < n {
+        v.push(i)
+        i += 1i32
+    }
+    v
+}
+
+test "seats: wave protects hits and evicts oldest" {
+    let s = pager.Seats.new(10u64, 3u64)
+    assert s.plan_wave([0i32, 1i32, 2i32]) == want_pairs([(0u64, 0i32), (1u64, 1i32), (2u64, 2i32)])
+    assert s.plan_wave([0i32]).len() == 0u64
+    assert s.plan_wave([1i32, 3i32]) == want_pairs([(3u64, 2i32)])
+    assert s.cell_to_slot[1u64] == 1i32
+    assert s.cell_to_slot[2u64] == -1i32
+}
+
+test "seats: full reset restores identity free order" {
+    let s = pager.Seats.new(8u64, 4u64)
+    assert s.plan_sorted([0i32, 1i32, 2i32, 3i32]) == want_pairs([(0u64, 0i32), (1u64, 1i32), (2u64, 2i32), (3u64, 3i32)])
+    assert s.plan_sorted([4i32]) == want_pairs([(4u64, 0i32)])
+    s.invalidate(2u64)
+    s.invalidate(0u64)
+    assert s.free_list == want_u32([3u32, 2u32, 1u32, 0u32])
+    assert s.is_identity(0u64, 1u64)
+    assert s.plan_sorted([0i32]) == want_pairs([(0u64, 0i32)])
+    assert s.is_identity(1u64, 3u64)
+    assert s.plan_sorted([1i32, 2i32, 3i32]) == want_pairs([(1u64, 1i32), (2u64, 2i32), (3u64, 3i32)])
+}
+
+test "seats: partial rollback then reset restores identity free order" {
+    let s = pager.Seats.new(8u64, 4u64)
+    assert s.plan_sorted([0i32, 1i32, 2i32, 3i32]) == want_pairs([(0u64, 0i32), (1u64, 1i32), (2u64, 2i32), (3u64, 3i32)])
+    s.invalidate(2u64)
+    assert s.free_list == want_u32([3u32, 2u32])
+    assert s.plan_sorted([4i32]) == want_pairs([(4u64, 2i32)])
+    s.invalidate(0u64)
+    assert s.free_list == want_u32([3u32, 2u32, 1u32, 0u32])
+    assert s.is_identity(0u64, 4u64)
+    assert s.plan_sorted([0i32, 1i32, 2i32, 3i32]) == want_pairs([(0u64, 0i32), (1u64, 1i32), (2u64, 2i32), (3u64, 3i32)])
+    assert s.is_identity(4u64, 0u64)
+}
+
+test "seats: rollback preserves accepted then reset reuploads all" {
+    let accepted = 1i32
+    while accepted <= 5i32 {
+        let s = pager.Seats.new(16u64, 8u64)
+        let batch: [i32; 5] = [0i32, 1i32, 2i32, 3i32, 4i32]
+        assert s.plan_wave(batch).len() == 5u64
+        s.invalidate(accepted.to_u64())
+        let c = 0i32
+        while c < 5i32 {
+            assert (s.cell_to_slot[c.to_u64()] >= 0i32) == (c < accepted)
+            c += 1i32
+        }
+        assert s.plan_wave(batch).len() == (5i32 - accepted).to_u64()
+        s.invalidate(0u64)
+        s.invalidate(0u64)
+        assert s.free_list.len() == 8u64
+        assert s.plan_wave(batch).len() == 5u64
+        accepted += 1i32
+    }
+}
+
+test "seats: seeded wave and rollback keep seat bijection" {
+    let s = pager.Seats.new(64u64, 8u64)
+    let seed = 23u32
+    let step = 0u32
+    while step < 200u32 {
+        let needed = Vec.new<i32>()
+        let k = 0u32
+        while k < 8u32 {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            needed.push((seed >> 26u32).to_i32())
+            k += 1u32
+        }
+        needed.sort()
+        needed.dedup()
+        if step % 3u32 == 0u32 {
+            s.invalidate((step % 64u32).to_u64())
+        }
+        let misses = 0u64
+        let ni = 0u64
+        while ni < needed.len() {
+            if s.cell_to_slot[needed[ni].to_u64()] < 0i32 { misses += 1u64 }
+            ni += 1u64
+        }
+        assert s.plan_wave(needed.view_of()).len() == misses
+        // all needed cells map to a slot owned by that cell
+        let nj = 0u64
+        while nj < needed.len() {
+            let id = needed[nj]
+            let slot = s.cell_to_slot[id.to_u64()].to_u64()
+            assert s.slot_owner[slot] == id
+            nj += 1u64
+        }
+        let slot_i = 0u64
+        while slot_i < s.slot_owner.len() {
+            let owner = s.slot_owner[slot_i]
+            if owner < 0i32 {
+                let found = false
+                let fl = 0u64
+                while fl < s.free_list.len() {
+                    if s.free_list[fl] == slot_i.to_u32() { found = true }
+                    fl += 1u64
+                }
+                assert found
+            } else {
+                assert s.cell_to_slot[owner.to_u64()] == slot_i.to_i32()
+            }
+            slot_i += 1u64
+        }
+        let free_count = 0u64
+        let si2 = 0u64
+        while si2 < s.slot_owner.len() {
+            if s.slot_owner[si2] < 0i32 { free_count += 1u64 }
+            si2 += 1u64
+        }
+        assert s.free_list.len() == free_count
+        let d = 1u64
+        while d < s.free_list.len() {
+            assert s.free_list[d - 1u64] > s.free_list[d]
+            d += 1u64
+        }
+        step += 1u32
+    }
+}
+
+// --- verify model checking for Seats ---
+
+@derive(Eq, Hash)
+pub struct SeatState {
+    pub cells: Vec<i32>,
+    pub owners: Vec<i32>,
+    pub free: Vec<u32>,
+    pub lru_prev: Vec<i32>,
+    pub lru_next: Vec<i32>,
+    pub lru_head: i32,
+    pub lru_tail: i32,
+    pub identity_len: u64,
+}
+
+@derive(Copy, Eq, Hash)
+pub enum SeatAct {
+    Plan1(u32),
+    Plan2(u32, u32),
+    Invalidate(u32),
+}
+
+@derive(Copy)
+pub struct SeatModel {
+    pub cap: u32,
+    pub seats: u32,
+}
+
+fn seats_snapshot(s: pager.Seats) -> SeatState {
+    SeatState {
+        cells: s.cell_to_slot.clone(),
+        owners: s.slot_owner.clone(),
+        free: s.free_list.clone(),
+        lru_prev: s.lru_prev.clone(),
+        lru_next: s.lru_next.clone(),
+        lru_head: s.lru_head,
+        lru_tail: s.lru_tail,
+        identity_len: s.identity_len,
+    }
+}
+
+fn seats_restore(st: SeatState) -> pager.Seats {
+    pager.Seats {
+        cell_to_slot: st.cells.clone(),
+        slot_owner: st.owners.clone(),
+        slot_stamp: Vec.filled<u64>(st.owners.len(), 0u64),
+        free_list: st.free.clone(),
+        lru_prev: st.lru_prev.clone(),
+        lru_next: st.lru_next.clone(),
+        lru_head: st.lru_head,
+        lru_tail: st.lru_tail,
+        identity_len: st.identity_len,
+        stamp: 0u64,
+    }
+}
+
+impl verify.Model<SeatState, SeatAct> for SeatModel {
+    fn init(m: Self, mut out: Vec<SeatState>) {
+        let s = pager.Seats.new(m.cap.to_u64(), m.seats.to_u64())
+        out.push(seats_snapshot(s))
+    }
+    fn actions(m: Self, _s: SeatState, mut out: Vec<SeatAct>) {
+        let c = 0u32
+        while c < m.cap {
+            out.push(SeatAct.Plan1(c))
+            c += 1u32
+        }
+        let a = 0u32
+        while a < m.cap {
+            let b = a + 1u32
+            while b < m.cap {
+                out.push(SeatAct.Plan2(a, b))
+                b += 1u32
+            }
+            a += 1u32
+        }
+        let e = 0u32
+        while e <= m.cap {
+            out.push(SeatAct.Invalidate(e))
+            e += 1u32
+        }
+    }
+    fn step(m: Self, s: SeatState, a: SeatAct) -> Option<SeatState> {
+        let real = seats_restore(s)
+        match a {
+            SeatAct.Plan1(c) => {
+                if c >= m.cap { return Option.None }
+                real.plan_sorted([c.to_i32()])
+                Option.Some(seats_snapshot(real))
+            },
+            SeatAct.Plan2(a, b) => {
+                if a >= b || b >= m.cap { return Option.None }
+                real.plan_sorted([a.to_i32(), b.to_i32()])
+                Option.Some(seats_snapshot(real))
+            },
+            SeatAct.Invalidate(e) => {
+                if e > m.cap { return Option.None }
+                real.invalidate(e.to_u64())
+                Option.Some(seats_snapshot(real))
+            },
+        }
+    }
+    fn check(m: Self, s: SeatState, mut broken: Vec<verify.FailureId>) {
+        let n_slots = s.owners.len()
+        let n_cells = s.cells.len()
+        let seats = m.seats.to_u64()
+        let bad = false
+        // free list: strictly descending, unique, matches free slots
+        let free_count = 0u64
+        let i = 0u64
+        while i < n_slots {
+            if s.owners[i] < 0i32 { free_count += 1u64 }
+            i += 1u64
+        }
+        if s.free.len() != free_count { bad = true }
+        let k = 1u64
+        while k < s.free.len() {
+            if s.free[k - 1u64] <= s.free[k] { bad = true }
+            k += 1u64
+        }
+        let f = 0u64
+        while f < s.free.len() {
+            let slot = s.free[f].to_u64()
+            if slot >= n_slots { bad = true }
+            else if s.owners[slot] >= 0i32 { bad = true }
+            f += 1u64
+        }
+        // bijection owner <-> cell_to_slot, and every free slot listed
+        let c = 0u64
+        while c < n_cells {
+            let slot = s.cells[c]
+            if slot >= 0i32 {
+                let su = slot.to_u64()
+                if su >= n_slots { bad = true }
+                else if s.owners[su] != c.to_i32() { bad = true }
+                let j = c + 1u64
+                while j < n_cells {
+                    if s.cells[j] == slot { bad = true }
+                    j += 1u64
+                }
+            }
+            c += 1u64
+        }
+        let j2 = 0u64
+        while j2 < n_slots {
+            let owner = s.owners[j2]
+            if owner >= 0i32 {
+                if owner.to_u64() >= n_cells || s.cells[owner.to_u64()] != j2.to_i32() { bad = true }
+                // live slot appears in LRU list
+                let in_lru = false
+                let node = s.lru_head
+                let steps = 0u64
+                while node >= 0i32 && steps <= n_slots {
+                    if node.to_u64() == j2 { in_lru = true }
+                    node = s.lru_next[node.to_u64()]
+                    steps += 1u64
+                }
+                if !in_lru { bad = true }
+            } else if !s.free.contains(j2.to_u32()) {
+                bad = true
+            }
+            j2 += 1u64
+        }
+        // LRU linked list: head..tail visits live slots exactly once, prev/next consistent
+        let visited = Vec.filled<bool>(n_slots, false)
+        let count = 0u64
+        let prev = -1i32
+        let node = s.lru_head
+        let guard = 0u64
+        while node >= 0i32 && guard <= n_slots {
+            let nu = node.to_u64()
+            if nu >= n_slots { bad = true; node = -1i32 }
+            else {
+                if visited[nu] { bad = true }
+                visited[nu] = true
+                if s.owners[nu] < 0i32 { bad = true }
+                if s.lru_prev[nu] != prev { bad = true }
+                prev = node
+                count += 1u64
+                node = s.lru_next[nu]
+            }
+            guard += 1u64
+        }
+        if node >= 0i32 { bad = true }
+        if s.lru_head < 0i32 {
+            if s.lru_tail >= 0i32 { bad = true }
+            if count != 0u64 { bad = true }
+        } else if prev != s.lru_tail { bad = true }
+        // dead slots are not linked
+        let d = 0u64
+        while d < n_slots {
+            if s.owners[d] < 0i32 {
+                if s.lru_prev[d] != -1i32 || s.lru_next[d] != -1i32 { bad = true }
+            }
+            d += 1u64
+        }
+        // identity prefix invariant
+        if s.identity_len > seats { bad = true }
+        if s.identity_len > 0u64 {
+            let p = 0u64
+            while p < s.identity_len {
+                if s.owners[p] != p.to_i32() { bad = true }
+                if s.cells[p] != p.to_i32() { bad = true }
+                p += 1u64
+            }
+            if s.free.len() != seats - s.identity_len { bad = true }
+            let fq = 0u64
+            while fq < s.free.len() {
+                if s.free[fq] != (seats - 1u64 - fq).to_u32() { bad = true }
+                fq += 1u64
+            }
+        }
+        if bad {
+            broken.push(verify.FailureId.invariant("seats", verify.FailureKind.Custom("seat-invariant")))
+        }
+    }
+}
+
+test "seats verify model proves every reachable state keeps bijection, free order, LRU and identity invariants" {
+    let m: SeatModel = SeatModel { cap: 4u32, seats: 2u32 }
+    let found = verify.spec<SeatModel, SeatState, SeatAct>(m).try_explore(.{ name: "seats", max_states: .Some(20000u64) })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states: n, edges, depth, .. } } {
+        assert n > 0u64
+        assert edges > n
+        assert depth > 0u32
+        assert n == 35u64
+    } else {
+        assert false
+    }
+}
+
+test "seats verify model explores a three-seat pool without violating invariants" {
+    let m: SeatModel = SeatModel { cap: 5u32, seats: 3u32 }
+    let found = verify.spec<SeatModel, SeatState, SeatAct>(m).try_explore(.{ name: "seats3", max_states: .Some(20000u64) })
+    if found.verdict is verify.Proof.Proved { stats: verify.ProofStats.Graph { states: n, edges, depth, .. } } {
+        assert n == 476u64
+        assert edges > n
+        assert depth > 0u32
+    } else {
+        assert false
+    }
+}
+
+// --- pager invariant property test with shrinking ---
+
+fn pager_invariants_hold(p: pager.Pager) -> bool {
+    let n_layers = p.layout.bytes_per_expert.len()
+    let n_expert = p.n_expert.to_u64()
+    let fixed = p.fixed_slots.to_u64()
+    // slot_map -> slot -> slot_map round trip and range checks
+    let l = 0u64
+    while l < n_layers {
+        let e = 0u64
+        while e < n_expert {
+            let slot = p.slot_map[l * n_expert + e]
+            if slot != pager.NONE {
+                if slot.to_u64() >= p.slots.len() { return false }
+                let s = p.slots[slot.to_u64()]
+                if s.layer != l.to_u32() || s.expert != e.to_u32() { return false }
+            }
+            e += 1u64
+        }
+        l += 1u64
+    }
+    let i = 0u64
+    while i < p.slots.len() {
+        let s = p.slots[i]
+        if s.layer != pager.NONE {
+            if s.layer.to_u64() >= n_layers || s.expert.to_u64() >= n_expert { return false }
+            if p.slot_map[s.layer.to_u64() * n_expert + s.expert.to_u64()] != i.to_u32() { return false }
+        } else if s.lru_prev != pager.NONE || s.lru_next != pager.NONE {
+            return false
+        }
+        i += 1u64
+    }
+    // class lists: exact membership, count, tail, ordering of pointer and class
+    let seen = Vec.filled<bool>(p.slots.len(), false)
+    let c = 0u64
+    while c < pager.N_CLASS {
+        let count = 0u32
+        let prev = pager.NONE
+        let node = p.head[c]
+        let guard = 0u64
+        while node != pager.NONE && guard <= p.slots.len() {
+            if node.to_u64() >= p.slots.len() { return false }
+            if seen[node.to_u64()] { return false }
+            seen[node.to_u64()] = true
+            let s = p.slots[node.to_u64()]
+            if s.layer == pager.NONE { return false }
+            if node < p.fixed_slots { return false }
+            if s.lru_prev != prev { return false }
+            if pager.class_of(s.uses) != c { return false }
+            count += 1u32
+            prev = node
+            node = s.lru_next
+            guard += 1u64
+        }
+        if node != pager.NONE { return false }
+        if prev != p.tail[c] { return false }
+        if count != p.class_len[c] { return false }
+        let sum = 0u32
+        let ll = 0u64
+        while ll < n_layers {
+            sum += p.class_layer[c * n_layers + ll]
+            ll += 1u64
+        }
+        if sum != count { return false }
+        c += 1u64
+    }
+    let r = fixed
+    while r < p.slots.len() {
+        if p.slots[r].layer != pager.NONE && !seen[r] { return false }
+        r += 1u64
+    }
+    // fills and pending_fill agree
+    let f = 0u64
+    while f < p.fills.len() {
+        let fl = p.fills[f]
+        if fl.2.to_u64() >= p.slots.len() { return false }
+        let s = p.slots[fl.2.to_u64()]
+        if s.layer != fl.0 || s.expert != fl.1 { return false }
+        if p.pending_fill[fl.2.to_u64()] != f.to_u32() { return false }
+        f += 1u64
+    }
+    let pf = 0u64
+    while pf < p.pending_fill.len() {
+        let idx = p.pending_fill[pf]
+        if idx != pager.NONE {
+            if idx.to_u64() >= p.fills.len() { return false }
+            if p.fills[idx.to_u64()].2.to_u64() != pf { return false }
+        }
+        pf += 1u64
+    }
+    true
+}
+
+test "pager invariant property holds over random operation sequences" {
+    verify.property(name: "pager_invariants", seed: 11u64, trials: 64u64, shrink_replays: 256u64) { mut t =>
+        let l = pager.ExpertLayout {
+            bytes_per_expert: Vec.filled<u64>(3u64, 1024u64),
+            n_expert: 4u32,
+            n_expert_used: 2u32,
+        }
+        let p = pager.Pager.partitioned(move l, 3u64, 8u64 * 1024u64, 1u32)
+        let pins = Vec.new<(u32, u32, u32)>()
+        let ok = true
+        let steps = t.uint_span(0u64, 24u64)
+        let s = 0u64
+        while s < steps && ok {
+            let op = t.pick(7u64)
+            if op == 0u64 {
+                let layer = t.uint_span(0u64, 2u64).to_u32()
+                let e0 = t.uint_span(0u64, 4u64).to_u32()
+                let e1 = t.uint_span(0u64, 4u64).to_u32()
+                p.resolve(layer, [e0, e1])
+            } else if op == 1u64 {
+                let layer = t.uint_span(0u64, 2u64).to_u32()
+                let e0 = t.uint_span(0u64, 4u64).to_u32()
+                let e1 = t.uint_span(0u64, 4u64).to_u32()
+                let budget = t.uint_span(0u64, 2048u64)
+                p.prefetch(layer, [e0, e1], mut budget)
+            } else if op == 2u64 {
+                let drained = p.take_fills()
+                if drained.len() > 64u64 { ok = false }
+            } else if op == 3u64 {
+                p.decay_uses()
+            } else if op == 4u64 {
+                let n_slots = t.uint_span(4u64, 8u64)
+                p.resize(n_slots)
+            } else if op == 5u64 {
+                p.clear_rolling()
+            } else {
+                let layer = t.uint_span(0u64, 2u64).to_u32()
+                let e0 = t.uint_span(0u64, 4u64).to_u32()
+                let e1 = t.uint_span(0u64, 4u64).to_u32()
+                let limit = t.uint_span(0u64, 3u64)
+                p.prefetch_layer(layer, [e0, e1], limit)
+            }
+            if ok && !pager_invariants_hold(p) { ok = false }
+            // capture fixed pins and verify existing pins never move
+            if ok {
+                let fi = 0u64
+                while fi < p.fixed_slots.to_u64() {
+                    let sl = p.slots[fi]
+                    if sl.layer != pager.NONE {
+                        let known = false
+                        let pi = 0u64
+                        while pi < pins.len() {
+                            if pins[pi].2 == fi.to_u32() {
+                                known = true
+                                if pins[pi].0 != sl.layer || pins[pi].1 != sl.expert { ok = false }
+                            }
+                            pi += 1u64
+                        }
+                        if !known {
+                            if p.slot_map[sl.layer.to_u64() * p.n_expert.to_u64() + sl.expert.to_u64()] != fi.to_u32() { ok = false }
+                            pins.push((sl.layer, sl.expert, fi.to_u32()))
+                        }
+                    }
+                    fi += 1u64
+                }
+            }
+            s += 1u64
+        }
+        ok
+    }
+}
+
+test "pager invariant property holds with no fixed slots" {
+    verify.property(name: "pager_invariants_no_fixed", seed: 29u64, trials: 64u64, shrink_replays: 256u64) { mut t =>
+        let l = pager.ExpertLayout {
+            bytes_per_expert: Vec.filled<u64>(3u64, 1024u64),
+            n_expert: 4u32,
+            n_expert_used: 2u32,
+        }
+        let p = pager.Pager.new(move l, 3u64, 6u64 * 1024u64)
+        let ok = true
+        let steps = t.uint_span(0u64, 24u64)
+        let s = 0u64
+        while s < steps && ok {
+            let op = t.pick(5u64)
+            if op == 0u64 {
+                let layer = t.uint_span(0u64, 2u64).to_u32()
+                let e0 = t.uint_span(0u64, 4u64).to_u32()
+                let e1 = t.uint_span(0u64, 4u64).to_u32()
+                p.resolve(layer, [e0, e1])
+            } else if op == 1u64 {
+                let layer = t.uint_span(0u64, 2u64).to_u32()
+                let e0 = t.uint_span(0u64, 4u64).to_u32()
+                let e1 = t.uint_span(0u64, 4u64).to_u32()
+                let budget = t.uint_span(0u64, 2048u64)
+                p.prefetch(layer, [e0, e1], mut budget)
+            } else if op == 2u64 {
+                p.take_fills()
+            } else if op == 3u64 {
+                p.decay_uses()
+            } else {
+                let n_slots = t.uint_span(1u64, 6u64)
+                p.resize(n_slots)
+            }
+            if ok && !pager_invariants_hold(p) { ok = false }
+            s += 1u64
+        }
+        ok
+    }
+}

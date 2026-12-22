@@ -1,0 +1,8 @@
+.blood/
+*.o
+*.a
+*.so
+*.dll
+*.exe
+cuda/lib/
+out/

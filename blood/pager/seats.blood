@@ -1,0 +1,176 @@
+namespace pager
+
+/// Intrusive-LRU seat allocator over a fixed slot pool, mirroring
+/// crates/inkwell-engine/src/qwen4/kv_ram/seats.rs.
+///
+/// free_list stays strictly descending (largest free slot index first), so a
+/// full reset restores the identity seating order for the next wave.
+pub struct Seats {
+    pub cell_to_slot: Vec<i32>,
+    pub slot_owner: Vec<i32>,
+    pub slot_stamp: Vec<u64>,
+    pub free_list: Vec<u32>,
+    pub lru_prev: Vec<i32>,
+    pub lru_next: Vec<i32>,
+    pub lru_head: i32,
+    pub lru_tail: i32,
+    pub identity_len: u64,
+    pub stamp: u64,
+}
+
+pub fn Seats.new(cap: u64, seats: u64) -> Seats {
+    let free_list = Vec.with_capacity<u32>(seats)
+    let i = seats
+    let k = i
+    while k > 0u64 {
+        k -= 1u64
+        free_list.push(k.to_u32())
+    }
+    Seats {
+        cell_to_slot: Vec.filled<i32>(cap, -1i32),
+        slot_owner: Vec.filled<i32>(seats, -1i32),
+        slot_stamp: Vec.filled<u64>(seats, 0u64),
+        free_list: free_list,
+        lru_prev: Vec.filled<i32>(seats, -1i32),
+        lru_next: Vec.filled<i32>(seats, -1i32),
+        lru_head: -1i32,
+        lru_tail: -1i32,
+        identity_len: 0u64,
+        stamp: 0u64,
+    }
+}
+
+pub fn Seats.lru_unlink(mut s: Seats, slot: u64) {
+    let p = s.lru_prev[slot]
+    let n = s.lru_next[slot]
+    if p < 0i32 {
+        s.lru_head = n
+    } else {
+        s.lru_next[p.to_u64()] = n
+    }
+    if n < 0i32 {
+        s.lru_tail = p
+    } else {
+        s.lru_prev[n.to_u64()] = p
+    }
+    s.lru_prev[slot] = -1i32
+    s.lru_next[slot] = -1i32
+}
+
+pub fn Seats.lru_link_tail(mut s: Seats, slot: u64) {
+    let si = slot.to_i32()
+    s.lru_prev[slot] = s.lru_tail
+    s.lru_next[slot] = -1i32
+    if s.lru_tail < 0i32 {
+        s.lru_head = si
+    } else {
+        let tail = s.lru_tail.to_u64()
+        s.lru_next[tail] = si
+    }
+    s.lru_tail = si
+}
+
+pub fn Seats.is_identity(p: Seats, pos: u64, rows: u64) -> bool {
+    let end = pos + rows
+    end <= p.slot_owner.len()
+        && p.identity_len == pos
+        && p.free_list.len() == p.slot_owner.len() - pos
+}
+
+pub fn Seats.invalidate(mut s: Seats, end: u64) {
+    let was_identity = s.free_list.len() == s.slot_owner.len() - s.identity_len
+    s.free_list.clear()
+    let idx = s.slot_owner.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let owner = s.slot_owner[idx]
+        if owner >= 0i32 && owner.to_u64() >= end {
+            s.cell_to_slot[owner.to_u64()] = -1i32
+            s.slot_owner[idx] = -1i32
+            s.lru_unlink(idx)
+        }
+        if s.slot_owner[idx] < 0i32 {
+            s.free_list.push(idx.to_u32())
+        }
+    }
+    if was_identity {
+        s.identity_len = std.num.min(s.identity_len, end)
+    } else if s.free_list.len() == s.slot_owner.len() {
+        s.identity_len = 0u64
+    }
+}
+
+/// Plan a wave of needed cell ids (sorted unique order matches Rust's BTreeSet iteration).
+/// Returns (cell, slot) pairs for each miss only.
+pub fn Seats.plan_sorted(mut s: Seats, needed: [i32]) -> Vec<(u64, i32)> {
+    assert needed.len() <= s.slot_owner.len()
+    s.stamp += 1u64
+    let stamp = s.stamp
+    let misses = Vec.with_capacity<i32>(needed.len())
+    let i = 0u64
+    while i < needed.len() {
+        let c = needed[i]
+        let cu = c.to_u64()
+        let sl = s.cell_to_slot[cu]
+        if sl < 0i32 {
+            misses.push(c)
+        } else {
+            let su = sl.to_u64()
+            s.slot_stamp[su] = stamp
+            if s.lru_tail != sl {
+                s.lru_unlink(su)
+                s.lru_link_tail(su)
+            }
+        }
+        i += 1u64
+    }
+    let out = Vec.with_capacity<(u64, i32)>(misses.len())
+    let identity_base = s.free_list.len() == s.slot_owner.len() - s.identity_len
+    let identity = identity_base
+    let cur = s.lru_head
+    let mi = 0u64
+    while mi < misses.len() {
+        let c = misses[mi]
+        let slot_u = 0u64
+        if s.free_list.len() > 0u64 {
+            let last = s.free_list.len() - 1u64
+            slot_u = s.free_list[last].to_u64()
+            s.free_list.truncate(last)
+        } else {
+            let v = 0u64
+            let found = false
+            while !found {
+                let vu = cur.to_u64()
+                cur = s.lru_next[vu]
+                if s.slot_stamp[vu] != stamp {
+                    v = vu
+                    found = true
+                }
+            }
+            identity = false
+            let old = s.slot_owner[v]
+            s.cell_to_slot[old.to_u64()] = -1i32
+            s.lru_unlink(v)
+            slot_u = v
+        }
+        let cu = c.to_u64()
+        if identity && cu == s.identity_len && slot_u == s.identity_len {
+            s.identity_len += 1u64
+        } else {
+            identity = false
+            s.identity_len = 0u64
+        }
+        s.slot_owner[slot_u] = c
+        s.slot_stamp[slot_u] = stamp
+        s.cell_to_slot[cu] = slot_u.to_i32()
+        s.lru_link_tail(slot_u)
+        out.push((cu, slot_u.to_i32()))
+        mi += 1u64
+    }
+    out
+}
+
+/// Wave helper matching the Rust test-only plan_wave (needed is sorted unique order).
+pub fn Seats.plan_wave(mut s: Seats, needed: [i32]) -> Vec<(u64, i32)> {
+    s.plan_sorted(needed)
+}

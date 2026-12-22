@@ -1,0 +1,627 @@
+namespace pager
+
+/// Slot value meaning "not cached".
+pub const NONE: u32 = 0xffffffffu32
+
+/// Number of frequency classes (class = floor(log2(uses)), clamped).
+pub const N_CLASS: u64 = 8u64
+
+/// Per-layer expert byte geometry, mirroring crates/inkwell-pager/src/layout.rs.
+pub struct ExpertLayout {
+    pub bytes_per_expert: Vec<u64>,
+    pub n_expert: u32,
+    pub n_expert_used: u32,
+}
+
+pub fn ExpertLayout.slot_bytes(l: ExpertLayout) -> u64 {
+    let best = 0u64
+    let i = 0u64
+    while i < l.bytes_per_expert.len() {
+        let v = l.bytes_per_expert[i]
+        if v > best { best = v }
+        i += 1u64
+    }
+    best
+}
+
+/// Slot record inside the pager. Layer NONE marks a free slot.
+@derive(Copy)
+pub struct Slot {
+    pub layer: u32,
+    pub expert: u32,
+    pub lru_prev: u32,
+    pub lru_next: u32,
+    pub free_next: u32,
+    pub uses: u32,
+}
+
+pub fn free_slot() -> Slot {
+    Slot { layer: NONE, expert: NONE, lru_prev: NONE, lru_next: NONE, free_next: NONE, uses: 0u32 }
+}
+
+/// Frequency class: floor(log2(uses)), 0 for uses 0 or 1, clamped at 7.
+pub fn class_of(uses: u32) -> u64 {
+    if uses == 0u32 { return 0u64 }
+    let v = (31u32 - uses.leading_zeros()).to_u64()
+    if v > 7u64 { 7u64 } else { v }
+}
+
+/// Frequency-class LRU over expert slots, ported from crates/inkwell-pager/src/pager.rs.
+pub struct Pager {
+    pub slots: Vec<Slot>,
+    pub head: [u32; 8],
+    pub tail: [u32; 8],
+    pub free_head: u32,
+    pub fixed_next: Vec<u32>,
+    pub fixed_slots: u32,
+    pub slot_map: Vec<u32>,
+    pub evictions: Vec<(u32, u32)>,
+    pub class_len: [u32; 8],
+    pub class_layer: Vec<u32>,
+    pub layout: ExpertLayout,
+    pub n_expert: u32,
+    pub fills: Vec<(u32, u32, u32)>,
+    pub pending_fill: Vec<u32>,
+    pub hits: u64,
+    pub misses: u64,
+    pub prefetch_bytes: u64,
+}
+
+pub fn Pager.new(move layout: ExpertLayout, n_layers: u64, cache_bytes: u64) -> Pager {
+    Pager.partitioned(move layout, n_layers, cache_bytes, 0u32)
+}
+
+/// Reserve an equal number of non-evictable demand slots per layer.
+pub fn Pager.partitioned(move layout: ExpertLayout, n_layers: u64, cache_bytes: u64, fixed_per_layer: u32) -> Pager {
+    let slot_bytes = layout.slot_bytes()
+    if slot_bytes == 0u64 { slot_bytes = 1u64 }
+    let n_slots = cache_bytes / slot_bytes
+    let fixed = n_layers * fixed_per_layer.to_u64()
+    assert fixed_per_layer == 0u32 || (fixed_per_layer.to_u64() <= layout.n_expert.to_u64() && n_slots.saturating_sub(fixed) >= layout.n_expert.to_u64())
+    assert n_slots >= 1u64
+    assert layout.bytes_per_expert.len() == n_layers
+    let slot_map = Vec.filled<u32>(n_layers * layout.n_expert.to_u64(), NONE)
+    let slots = Vec.filled<Slot>(n_slots, free_slot())
+    let i = 0u64
+    while i < n_slots {
+        slots[i].free_next = if i + 1u64 < n_slots { (i + 1u64).to_u32() } else { NONE }
+        i += 1u64
+    }
+    let fixed_next = Vec.new<u32>()
+    if fixed != 0u64 {
+        let l = 0u64
+        while l < n_layers {
+            fixed_next.push((l * fixed_per_layer.to_u64()).to_u32())
+            l += 1u64
+        }
+    }
+    let n_expert = layout.n_expert
+    let head: [u32; 8] = [NONE; 8]
+    let tail: [u32; 8] = [NONE; 8]
+    let class_len: [u32; 8] = [0u32; 8]
+    Pager {
+        slots: slots,
+        head: head,
+        tail: tail,
+        free_head: fixed.to_u32(),
+        fixed_next: fixed_next,
+        fixed_slots: fixed.to_u32(),
+        slot_map: slot_map,
+        evictions: Vec.new<(u32, u32)>(),
+        class_len: class_len,
+        class_layer: Vec.filled<u32>(N_CLASS * n_layers, 0u32),
+        layout: move layout,
+        n_expert: n_expert,
+        fills: Vec.new<(u32, u32, u32)>(),
+        pending_fill: Vec.filled<u32>(n_slots, NONE),
+        hits: 0u64,
+        misses: 0u64,
+        prefetch_bytes: 0u64,
+    }
+}
+
+pub fn Pager.n_slots(p: Pager) -> u64 {
+    p.slots.len()
+}
+
+pub fn Pager.n_layers(p: Pager) -> u64 {
+    p.layout.bytes_per_expert.len()
+}
+
+/// Iterate over the currently assigned slot keys (layer, expert).
+pub fn Pager.resident_keys(p: Pager) -> Vec<(u32, u32)> {
+    let out = Vec.new<(u32, u32)>()
+    let i = 0u64
+    while i < p.slots.len() {
+        let s = p.slots[i]
+        if s.layer != NONE {
+            out.push((s.layer, s.expert))
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn Pager.pop_free(mut p: Pager) -> Option<u32> {
+    let s = p.free_head
+    if s == NONE { return Option.None }
+    p.free_head = p.slots[s.to_u64()].free_next
+    p.slots[s.to_u64()].free_next = NONE
+    Option.Some(s)
+}
+
+pub fn Pager.unlink(mut p: Pager, s: u32, c: u64) {
+    let su = s.to_u64()
+    let prev = p.slots[su].lru_prev
+    let next = p.slots[su].lru_next
+    if prev == NONE { p.head[c] = next } else { p.slots[prev.to_u64()].lru_next = next }
+    if next == NONE { p.tail[c] = prev } else { p.slots[next.to_u64()].lru_prev = prev }
+    p.slots[su].lru_prev = NONE
+    p.slots[su].lru_next = NONE
+}
+
+pub fn Pager.link_mru(mut p: Pager, s: u32, c: u64) {
+    let su = s.to_u64()
+    p.slots[su].lru_prev = p.tail[c]
+    p.slots[su].lru_next = NONE
+    if p.tail[c] == NONE {
+        p.head[c] = s
+    } else {
+        p.slots[p.tail[c].to_u64()].lru_next = s
+    }
+    p.tail[c] = s
+}
+
+/// Record a demand hit on slot s: bump uses, promote class if needed, make MRU.
+pub fn Pager.touch(mut p: Pager, s: u32) {
+    let su = s.to_u64()
+    let old_c = class_of(p.slots[su].uses)
+    let uses = p.slots[su].uses.saturating_add(1u32)
+    let new_c = class_of(uses)
+    p.slots[su].uses = uses
+    if new_c == old_c && p.slots[su].lru_next == NONE {
+        return
+    }
+    p.unlink(s, old_c)
+    if new_c != old_c {
+        let n_layers = p.n_layers()
+        let layer = p.slots[su].layer.to_u64()
+        p.class_len[old_c] -= 1u32
+        p.class_layer[old_c * n_layers + layer] -= 1u32
+        p.class_len[new_c] += 1u32
+        p.class_layer[new_c * n_layers + layer] += 1u32
+    }
+    p.link_mru(s, new_c)
+}
+
+pub fn Pager.class_has_unprotected(p: Pager, c: u64, protected: u32) -> bool {
+    let n_layers = p.n_layers()
+    let idx = c * n_layers + protected.to_u64()
+    let pinned = p.class_layer[idx]
+    pinned < p.class_len[c]
+}
+
+/// Victim: a free slot or the LRU slot of the lowest populated class outside protected.
+pub fn Pager.victim(mut p: Pager, protected: u32) -> Option<u32> {
+    match p.pop_free() {
+        Option.Some(s) => return Option.Some(s),
+        Option.None => (),
+    }
+    let c = 0u64
+    while c < N_CLASS {
+        if p.class_has_unprotected(c, protected) {
+            let s = p.head[c]
+            let found = NONE
+            let stop = false
+            while !stop && s != NONE {
+                if p.slots[s.to_u64()].layer != protected {
+                    found = s
+                    stop = true
+                } else {
+                    s = p.slots[s.to_u64()].lru_next
+                }
+            }
+            if found != NONE { return Option.Some(found) }
+        }
+        c += 1u64
+    }
+    Option.None
+}
+
+pub fn Pager.cold_victim(mut p: Pager, protected: u32) -> Option<u32> {
+    match p.pop_free() {
+        Option.Some(s) => return Option.Some(s),
+        Option.None => (),
+    }
+    if !p.class_has_unprotected(0u64, protected) {
+        return Option.None
+    }
+    let s = p.head[0]
+    let found = NONE
+    let stop = false
+    while !stop && s != NONE {
+        if p.slots[s.to_u64()].layer != protected {
+            found = s
+            stop = true
+        } else {
+            s = p.slots[s.to_u64()].lru_next
+        }
+    }
+    if found != NONE { Option.Some(found) } else { Option.None }
+}
+
+pub fn Pager.remove_resident(mut p: Pager, slot: u32) {
+    let n_layers = p.n_layers()
+    let su = slot.to_u64()
+    let old_layer = p.slots[su].layer
+    let old_expert = p.slots[su].expert
+    if old_layer != NONE {
+        p.evictions.push((old_layer, old_expert))
+        p.slot_map[old_layer.to_u64() * p.n_expert.to_u64() + old_expert.to_u64()] = NONE
+        let c = class_of(p.slots[su].uses)
+        p.unlink(slot, c)
+        p.class_len[c] -= 1u32
+        p.class_layer[c * n_layers + old_layer.to_u64()] -= 1u32
+    }
+}
+
+pub fn Pager.evict_into(mut p: Pager, slot: u32, layer: u32, expert: u32) {
+    p.remove_resident(slot)
+    let su = slot.to_u64()
+    p.slots[su].layer = layer
+    p.slots[su].expert = expert
+    p.slots[su].uses = 0u32
+    p.link_mru(slot, 0u64)
+    p.class_len[0] += 1u32
+    p.class_layer[layer.to_u64()] += 1u32
+    p.slot_map[layer.to_u64() * p.n_expert.to_u64() + expert.to_u64()] = slot
+    let pending = p.pending_fill[su]
+    if pending == NONE {
+        p.pending_fill[su] = p.fills.len().to_u32()
+        p.fills.push((layer, expert, slot))
+    } else {
+        p.fills[pending.to_u64()] = (layer, expert, slot)
+    }
+}
+
+pub fn Pager.resolve(mut p: Pager, layer: u32, ids: [u32]) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(ids.len())
+    p.resolve_into(layer, ids, mut out)
+    out
+}
+
+pub fn Pager.resolve_into(mut p: Pager, layer: u32, ids: [u32], mut out: Vec<u32>) {
+    out.clear()
+    let l = layer.to_u64()
+    if l >= p.n_layers() {
+        let i = 0u64
+        while i < ids.len() {
+            out.push(NONE)
+            i += 1u64
+        }
+        return
+    }
+    let n_e = p.n_expert
+    let base = l * n_e.to_u64()
+    p.populate_fixed(layer, ids)
+    let i = 0u64
+    while i < ids.len() {
+        let e = ids[i]
+        if e >= n_e {
+            out.push(NONE)
+        } else {
+            let slot = p.slot_map[base + e.to_u64()]
+            if slot == NONE {
+                p.misses += 1u64
+                match p.victim(layer) {
+                    Option.Some(v) => {
+                        p.evict_into(v, layer, e)
+                        out.push(v)
+                    },
+                    Option.None => out.push(NONE),
+                }
+            } else if slot < p.fixed_slots {
+                if p.slots[slot.to_u64()].uses == 0u32 {
+                    p.slots[slot.to_u64()].uses = 1u32
+                    p.misses += 1u64
+                } else {
+                    p.hits += 1u64
+                }
+                out.push(slot)
+            } else {
+                p.hits += 1u64
+                p.touch(slot)
+                out.push(slot)
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Speculative prefetch into free or cold (class-0, non-protected) slots, bounded by budget bytes.
+pub fn Pager.prefetch(mut p: Pager, layer: u32, ids: [u32], mut budget: u64) -> u32 {
+    let l = layer.to_u64()
+    if l >= p.n_layers() {
+        return 0u32
+    }
+    let n_e = p.n_expert
+    let base = l * n_e.to_u64()
+    let need = p.layout.bytes_per_expert[l]
+    let n = 0u32
+    let i = 0u64
+    let stop = false
+    while !stop && i < ids.len() {
+        let e = ids[i]
+        i += 1u64
+        if e >= n_e {
+            // skip out-of-range id
+        } else if p.slot_map[base + e.to_u64()] != NONE {
+            // already cached
+        } else if budget < need {
+            stop = true
+        } else {
+            match p.cold_victim(layer) {
+                Option.Some(v) => {
+                    p.evict_into(v, layer, e)
+                    budget -= need
+                    p.prefetch_bytes += need
+                    n += 1u32
+                },
+                Option.None => stop = true,
+            }
+        }
+    }
+    n
+}
+
+pub fn Pager.prefetch_layer(mut p: Pager, layer: u32, ids: [u32], limit: u64) -> u32 {
+    let l = layer.to_u64()
+    if l >= p.n_layers() || limit == 0u64 {
+        return 0u32
+    }
+    let n_e = p.n_expert
+    let base = l * n_e.to_u64()
+    let need = p.layout.bytes_per_expert[l]
+    let n = 0u64
+    let i = 0u64
+    let stop = false
+    while !stop && i < ids.len() {
+        let e = ids[i]
+        i += 1u64
+        if n >= limit {
+            stop = true
+        } else if e >= n_e || p.slot_map[base + e.to_u64()] != NONE {
+            // skip
+        } else {
+            match p.victim(layer) {
+                Option.Some(v) => {
+                    p.evict_into(v, layer, e)
+                    p.prefetch_bytes += need
+                    n += 1u64
+                },
+                Option.None => stop = true,
+            }
+        }
+    }
+    n.to_u32()
+}
+
+pub fn Pager.fills_len(p: Pager) -> u64 {
+    p.fills.len()
+}
+
+pub fn Pager.take_evictions(mut p: Pager) -> Vec<(u32, u32)> {
+    let out = Vec.with_capacity<(u32, u32)>(p.evictions.len())
+    let i = 0u64
+    while i < p.evictions.len() {
+        out.push(p.evictions[i])
+        i += 1u64
+    }
+    p.evictions.clear()
+    out
+}
+
+pub fn Pager.clear_evictions(mut p: Pager) {
+    p.evictions.clear()
+}
+
+pub fn Pager.take_fills(mut p: Pager) -> Vec<(u32, u32, u32)> {
+    let out = Vec.with_capacity<(u32, u32, u32)>(p.fills.len())
+    p.drain_fills(mut out)
+    out
+}
+
+pub fn Pager.drain_fills(mut p: Pager, mut out: Vec<(u32, u32, u32)>) {
+    out.clear()
+    out.reserve(p.fills.len())
+    let i = 0u64
+    while i < p.fills.len() {
+        let f = p.fills[i]
+        p.pending_fill[f.2.to_u64()] = NONE
+        out.push(f)
+        i += 1u64
+    }
+    p.fills.clear()
+}
+
+/// Count live assignments, not reserved capacity, in the fixed bank.
+pub fn Pager.fixed_resident(p: Pager) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < p.fixed_slots.to_u64() {
+        if p.slots[i].layer != NONE { count += 1u64 }
+        i += 1u64
+    }
+    count
+}
+
+/// Reset request-local rolling assignments, leaving fixed weights live.
+pub fn Pager.clear_rolling(mut p: Pager) {
+    let n = p.n_expert.to_u64()
+    let len = p.slots.len()
+    let i = p.fixed_slots.to_u64()
+    while i < len {
+        let layer = p.slots[i].layer
+        let expert = p.slots[i].expert
+        if layer != NONE {
+            p.slot_map[layer.to_u64() * n + expert.to_u64()] = NONE
+        }
+        p.slots[i].layer = NONE
+        p.slots[i].expert = NONE
+        p.slots[i].lru_prev = NONE
+        p.slots[i].lru_next = NONE
+        p.slots[i].free_next = if i + 1u64 < len { (i + 1u64).to_u32() } else { NONE }
+        p.slots[i].uses = 0u32
+        i += 1u64
+    }
+    p.free_head = p.fixed_slots
+    let k = 0u64
+    while k < N_CLASS {
+        p.head[k] = NONE
+        p.tail[k] = NONE
+        p.class_len[k] = 0u32
+        k += 1u64
+    }
+    let j = 0u64
+    while j < p.class_layer.len() {
+        p.class_layer[j] = 0u32
+        j += 1u64
+    }
+    p.evictions.clear()
+    p.fills.clear()
+    let m = 0u64
+    while m < p.pending_fill.len() {
+        p.pending_fill[m] = NONE
+        m += 1u64
+    }
+    p.hits = 0u64
+    p.misses = 0u64
+    p.prefetch_bytes = 0u64
+}
+
+pub fn Pager.populate_fixed(mut p: Pager, layer: u32, ids: [u32]) {
+    let l = layer.to_u64()
+    if l >= p.fixed_next.len() { return }
+    let start = p.fixed_next[l]
+    let end = (p.fixed_slots / p.n_layers().to_u32()) * (layer + 1u32)
+    if start == end { return }
+    let n = p.n_expert.to_u64()
+    let base = l * n
+    let counts = Vec.filled<u32>(n, 0u32)
+    let i = 0u64
+    while i < ids.len() {
+        let id = ids[i].to_u64()
+        if id < n {
+            counts[id] += 1u32
+        }
+        i += 1u64
+    }
+    let ranked = Vec.new<(u32, u32)>()
+    let e = 0u64
+    while e < n {
+        let count = counts[e]
+        if count > 0u32 && p.slot_map[base + e] == NONE {
+            ranked.push((e.to_u32(), count))
+        }
+        e += 1u64
+    }
+    ranked.sort_by { a, b =>
+        if a.1 != b.1 { b.1.cmp(a.1) } else { a.0.cmp(b.0) }
+    }
+    let slot = start
+    let ri = 0u64
+    while slot < end && ri < ranked.len() {
+        let expert = ranked[ri].0
+        let su = slot.to_u64()
+        p.slots[su].layer = layer
+        p.slots[su].expert = expert
+        p.slot_map[base + expert.to_u64()] = slot
+        p.pending_fill[su] = p.fills.len().to_u32()
+        p.fills.push((layer, expert, slot))
+        p.fixed_next[l] = slot + 1u32
+        slot += 1u32
+        ri += 1u64
+    }
+}
+
+/// Demote all live rolling slots to class 0 (uses = 0), preserving relative order.
+pub fn Pager.decay_uses(mut p: Pager) {
+    let s0 = p.head[0]
+    let cur = s0
+    while cur != NONE {
+        if cur >= p.fixed_slots {
+            p.slots[cur.to_u64()].uses = 0u32
+        }
+        cur = p.slots[cur.to_u64()].lru_next
+    }
+    let n_layers = p.n_layers()
+    let c = 1u64
+    while c < N_CLASS {
+        let s = p.head[c]
+        let node = s
+        while node != NONE {
+            let next = p.slots[node.to_u64()].lru_next
+            let layer = p.slots[node.to_u64()].layer.to_u64()
+            p.unlink(node, c)
+            p.class_len[c] -= 1u32
+            p.class_layer[c * n_layers + layer] -= 1u32
+            p.slots[node.to_u64()].uses = 0u32
+            p.link_mru(node, 0u64)
+            p.class_len[0] += 1u32
+            p.class_layer[layer] += 1u32
+            node = next
+        }
+        c += 1u64
+    }
+}
+
+/// Change the usable bank size, invalidating only the removed tail.
+pub fn Pager.resize(mut p: Pager, n_slots: u64) {
+    assert n_slots > p.fixed_slots.to_u64()
+    let old = p.slots.len()
+    if n_slots == old { return }
+    if n_slots < old {
+        let s = n_slots
+        while s < old {
+            p.remove_resident(s.to_u32())
+            s += 1u64
+        }
+        let kept = Vec.new<(u32, u32, u32)>()
+        let i = 0u64
+        while i < p.fills.len() {
+            let f = p.fills[i]
+            if f.2.to_u64() < n_slots {
+                kept.push(f)
+            }
+            i += 1u64
+        }
+        p.fills.clear()
+        let k = 0u64
+        while k < kept.len() {
+            let f = kept[k]
+            p.fills.push(f)
+            p.pending_fill[f.2.to_u64()] = k.to_u32()
+            k += 1u64
+        }
+        p.slots.truncate(n_slots)
+        p.pending_fill.truncate(n_slots)
+    } else {
+        while p.slots.len() < n_slots {
+            p.slots.push(free_slot())
+        }
+        while p.pending_fill.len() < n_slots {
+            p.pending_fill.push(NONE)
+        }
+    }
+    p.free_head = NONE
+    let fixed = p.fixed_slots.to_u64()
+    let idx = n_slots
+    let j = idx
+    while j > fixed {
+        j -= 1u64
+        if p.slots[j].layer == NONE {
+            p.slots[j].free_next = p.free_head
+            p.free_head = j.to_u32()
+        }
+    }
+}

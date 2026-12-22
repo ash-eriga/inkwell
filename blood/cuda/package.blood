@@ -1,0 +1,11 @@
+Package {
+    name: "cuda"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["cudaGetDeviceCount", "cudaGetDevice", "cudaDeviceGetAttribute", "cudaMalloc", "cudaFree", "cudaMemcpy", "cudaMemset", "cudaDeviceSynchronize", "cudaGetLastError", "cudaStreamCreate", "cudaStreamSynchronize", "cudaStreamDestroy", "inkwell_rmsnorm_f32", "inkwell_add_f32", "inkwell_silu_mul_f32", "inkwell_argmax_f32"]
+        linux: Link {
+            lib_dirs: ["lib"]
+            libs: ["inkwell_cuda", "cudart", "cuda", "m", "dl", "pthread"]
+        }
+    }
+}
