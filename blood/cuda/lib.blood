@@ -474,3 +474,102 @@ pub fn exl3_situ_pair(gu: std.ffi.Ptr<f32>, sgu: std.ffi.Ptr<f32>, hid: std.ffi.
 pub fn exl3_expert_wsum(dn: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, sd: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, ncols: i64, nslots: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
     Kernels.inkwell_exl3_expert_wsum(dn, w, sd, out, ncols, nslots, stream)
 }
+
+
+// ---- Qwen4 engine kernel wrappers ----------------------------------------
+
+pub fn q4c_hc_down_m(w: std.ffi.Ptr<u16>, x: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, m: i32, stream: std.ffi.Ptr<u8>) -> bool needs { cuda.Kernels, std.Unsafe } {
+    Kernels.inkwell_q4c_hc_down_m(w, x, y, m, stream) == 1i32
+}
+
+pub fn q4c_hc_up_pre_m(w: std.ffi.Ptr<u16>, lo: std.ffi.Ptr<f32>, xn: std.ffi.Ptr<f32>, mixed: std.ffi.MutPtr<f32>, m: i32, stream: std.ffi.Ptr<u8>) -> bool needs { cuda.Kernels, std.Unsafe } {
+    Kernels.inkwell_q4c_hc_up_pre_m(w, lo, xn, mixed, m, stream) == 1i32
+}
+
+pub fn q4c_gemv_f16_b(w: std.ffi.Ptr<u16>, x: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, m: i32, n: i32, k: i32, stream: std.ffi.Ptr<u8>) -> bool needs { cuda.Kernels, std.Unsafe } {
+    Kernels.inkwell_q4c_gemv_f16_b(w, x, y, m, n, k, stream) == 1i32
+}
+
+pub fn qwen4_hc_down_m(w: std.ffi.Ptr<u8>, x: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, m: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_hc_down_m(w, x, y, m, stream)
+}
+
+pub fn qwen4_hc_up_pre_fused(w: std.ffi.Ptr<u8>, lo: std.ffi.Ptr<f32>, xn: std.ffi.Ptr<f32>, mixed: std.ffi.MutPtr<f32>, rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_hc_up_pre_fused(w, lo, xn, mixed, rows, stream)
+}
+
+pub fn qwen4_grouped_norm(x: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, y: std.ffi.MutPtr<f32>, rows: i32, streams: i32, n: i32, eps: f32, par: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_grouped_norm(x, w, y, rows, streams, n, eps, par, stream)
+}
+
+pub fn qwen4_hc_pre_act(x: std.ffi.MutPtr<f32>, rows: i32, stride: i32, n: i32, inv_hc: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_hc_pre_act(x, rows, stride, n, inv_hc, stream)
+}
+
+pub fn qwen4_hc_pre(xn: std.ffi.Ptr<f32>, gate: std.ffi.Ptr<f32>, mixed: std.ffi.MutPtr<f32>, rows: i32, n: i32, hc: i32, inv_hc: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_hc_pre(xn, gate, mixed, rows, n, hc, inv_hc, stream)
+}
+
+pub fn qwen4_hc_post(res: std.ffi.MutPtr<f32>, block: std.ffi.Ptr<f32>, inject: std.ffi.Ptr<f32>, rows: i32, n: i32, hc: i32, inv_hc: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_hc_post(res, block, inject, rows, n, hc, inv_hc, stream)
+}
+
+pub fn qwen4_ple_norm_gate(res: std.ffi.Ptr<f32>, key: std.ffi.Ptr<f32>, val: std.ffi.Ptr<f32>, gk: std.ffi.Ptr<f32>, gq: std.ffi.Ptr<f32>, gated: std.ffi.MutPtr<f32>, qnorm: std.ffi.MutPtr<f32>, eps: f32, scale: f32, rows: i32, n: i32, hc: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_ple_norm_gate(res, key, val, gk, gq, gated, qnorm, eps, scale, rows, n, hc, stream)
+}
+
+pub fn qwen4_ple_normed(gated: std.ffi.Ptr<f32>, gc: std.ffi.Ptr<f32>, normed: std.ffi.MutPtr<f32>, eps: f32, rows: i32, n: i32, hc: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_ple_normed(gated, gc, normed, eps, rows, n, hc, stream)
+}
+
+pub fn qwen4_ple_conv(normed: std.ffi.Ptr<f32>, convw: std.ffi.Ptr<f32>, hist0: std.ffi.Ptr<f32>, conv_out: std.ffi.MutPtr<f32>, hist_out: std.ffi.MutPtr<f32>, rows: i32, channels: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_ple_conv(normed, convw, hist0, conv_out, hist_out, rows, channels, stream)
+}
+
+pub fn qwen4_ple_res_add(gated: std.ffi.Ptr<f32>, conv_out: std.ffi.Ptr<f32>, res: std.ffi.MutPtr<f32>, total: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_ple_res_add(gated, conv_out, res, total, stream)
+}
+
+pub fn qwen4_conv1d_ring(state: std.ffi.MutPtr<f32>, x: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, channels: i32, k: i32, pos: u32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_conv1d_ring(state, x, w, out, channels, k, pos, stream)
+}
+
+pub fn qwen4_conv_copy(dst: std.ffi.MutPtr<f32>, src: std.ffi.Ptr<f32>, n: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_conv_copy(dst, src, n, stream)
+}
+
+pub fn qwen4_deltanet_gate(ba: std.ffi.Ptr<f32>, dt_bias: std.ffi.Ptr<f32>, a: std.ffi.Ptr<f32>, beta: std.ffi.MutPtr<f32>, gate: std.ffi.MutPtr<f32>, n: i32, rows: i32, ba_pitch: i64, g_pitch: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_deltanet_gate(ba, dt_bias, a, beta, gate, n, rows, ba_pitch, g_pitch, stream)
+}
+
+pub fn qwen4_deltanet_step(state: std.ffi.MutPtr<f32>, q: std.ffi.Ptr<f32>, k: std.ffi.Ptr<f32>, v: std.ffi.Ptr<f32>, gate: std.ffi.Ptr<f32>, beta: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, n_kh: i32, n_vh: i32, dk: i32, dv: i32, l2_eps: f32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_deltanet_step(state, q, k, v, gate, beta, out, n_kh, n_vh, dk, dv, l2_eps, stream)
+}
+
+pub fn qwen4_gated_rmsnorm(x: std.ffi.Ptr<f32>, z: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, n_heads: i32, dh: i32, rows: i32, eps: f32, z_off: i32, use_silu: i32, x_pitch: i64, z_pitch: i64, o_pitch: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_gated_rmsnorm(x, z, w, out, n_heads, dh, rows, eps, z_off, use_silu, x_pitch, z_pitch, o_pitch, stream)
+}
+
+pub fn qwen4_attn_qk_prep(qfull: std.ffi.Ptr<f32>, qn: std.ffi.Ptr<f32>, kraw: std.ffi.Ptr<f32>, kn: std.ffi.Ptr<f32>, q: std.ffi.MutPtr<f32>, k: std.ffi.MutPtr<f32>, gsig: std.ffi.MutPtr<f32>, freq: std.ffi.Ptr<f64>, pos: i64, n_qh: i32, n_kvh: i32, dh: i32, n_rot: i32, eps: f32, fp32: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_attn_qk_prep(qfull, qn, kraw, kn, q, k, gsig, freq, pos, n_qh, n_kvh, dh, n_rot, eps, fp32, stream)
+}
+
+pub fn qwen4_attn_fp16(kv: std.ffi.Ptr<u8>, bt: std.ffi.Ptr<i32>, page_tokens: i32, ids: std.ffi.Ptr<i32>, n_ids: i32, n_kv: i32, q: std.ffi.Ptr<f32>, gate: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, n_qh: i32, n_kvh: i32, dh: i32, scale: f32, scratch: std.ffi.MutPtr<f32>, scratch_bytes: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_attn_fp16(kv, bt, page_tokens, ids, n_ids, n_kv, q, gate, out, n_qh, n_kvh, dh, scale, scratch, scratch_bytes, stream)
+}
+
+pub fn qwen4_moe_route(logits: std.ffi.Ptr<f32>, ids: std.ffi.MutPtr<i32>, weights: std.ffi.MutPtr<f32>, n_experts: i32, n_use: i32, rows: i32, sigmoid_gate: i32, prob_out: std.ffi.MutPtr<f32>, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_moe_route(logits, ids, weights, n_experts, n_use, rows, sigmoid_gate, prob_out, stream)
+}
+
+pub fn qwen4_moe_combine(dn: std.ffi.Ptr<f32>, w: std.ffi.Ptr<f32>, shared: std.ffi.Ptr<f32>, out: std.ffi.MutPtr<f32>, ncols: i32, n_slots: i32, rows: i32, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_qwen4_moe_combine(dn, w, shared, out, ncols, n_slots, rows, stream)
+}
+
+pub fn exl3_swiglu_pair(y: std.ffi.MutPtr<f32>, gu: std.ffi.Ptr<f32>, nslots: i64, ncols: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_swiglu_pair(y, gu, nslots, ncols, stream)
+}
+
+pub fn exl3_swiglu_split(y: std.ffi.MutPtr<f32>, gu: std.ffi.Ptr<f32>, un: i64, nslots: i64, ncols: i64, stream: std.ffi.Ptr<u8>) needs { cuda.Kernels } {
+    Kernels.inkwell_exl3_swiglu_split(y, gu, un, nslots, ncols, stream)
+}

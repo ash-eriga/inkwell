@@ -1,0 +1,1088 @@
+namespace engine
+
+// ==========================================================================
+// Qwen4-35B-A3B host engine (Blood port of crates/inkwell-engine/qwen4).
+// Single-token exact sequential path: HC hyper-connections, 30 DeltaNet
+// recurrent layers + 10 full-attention layers, Engram/PLE at layer 1,
+// shared+routed MoE with per-token VRAM expert staging, K6 lm_head.
+// ==========================================================================
+
+const Q_N_LAYER: u32 = 40u32
+const Q_N_EMBD: u64 = 2048u64
+const Q_HC_MULT: u64 = 4u64
+const Q_HC_RANK: u64 = 256u64
+const Q_RMS_EPS: f32 = 0.000001f32
+const Q_EOS_DEFAULT: u32 = 248044u32
+const Q_VOCAB: i32 = 248320i32
+const Q_N_EXPERT: u64 = 256u64
+const Q_N_USE: u64 = 8u64
+const Q_ATTN_SCR_BYTES: i64 = 528384i64
+
+@derive(Copy)
+pub struct QExl3 {
+    pub trel: u64,
+    pub suh: u64,
+    pub svh: u64,
+    pub k: u64,
+    pub n: u64,
+    pub ka: i32,
+    pub halfk: i32,
+    pub nky: i32,
+}
+
+@derive(Copy)
+pub struct QF16 {
+    pub w: u64,
+    pub n: u64,
+    pub k: u64,
+}
+
+@derive(Copy)
+pub struct QProjGeom {
+    pub k: u64,
+    pub n: u64,
+    pub ka: i32,
+    pub halfk: i32,
+    pub trel_off: u64,
+    pub suh_off: u64,
+    pub svh_off: u64,
+    pub trel_b: u64,
+}
+
+@derive(Copy)
+pub struct QExpertGeom {
+    pub gate: QProjGeom,
+    pub up: QProjGeom,
+    pub down: QProjGeom,
+    pub total: u64,
+}
+
+@derive(Copy)
+pub struct QExpertIds {
+    pub gate_t: u32,
+    pub gate_s: u32,
+    pub gate_v: u32,
+    pub up_t: u32,
+    pub up_s: u32,
+    pub up_v: u32,
+    pub down_t: u32,
+    pub down_s: u32,
+    pub down_v: u32,
+}
+
+@derive(Copy)
+pub struct QLayer {
+    pub rec: bool,
+    pub hc_down0: QF16,
+    pub hc_down1: QF16,
+    pub hc_up0: QF16,
+    pub hc_up1: QF16,
+    pub hc_norm0: u64,
+    pub hc_norm1: u64,
+    pub inject0: QF16,
+    pub inject1: QF16,
+    pub in_qkv: QExl3,
+    pub in_z: QExl3,
+    pub in_ab: QF16,
+    pub a_vec: u64,
+    pub dt_bias: u64,
+    pub conv_w: u64,
+    pub ssm_norm: u64,
+    pub out_proj: QExl3,
+    pub q_proj: QExl3,
+    pub k_proj: QExl3,
+    pub v_proj: QExl3,
+    pub o_proj: QExl3,
+    pub q_norm: u64,
+    pub k_norm: u64,
+    pub router: QF16,
+    pub shexp_gate: QF16,
+    pub sh_g: QExl3,
+    pub sh_u: QExl3,
+    pub sh_d: QExl3,
+    pub state: u64,
+    pub conv: u64,
+    pub kv: u64,
+    pub geom: QExpertGeom,
+}
+
+@derive(Copy)
+pub struct QScratch {
+    pub res: u64,
+    pub xn: u64,
+    pub li_rank: u64,
+    pub li_inj: u64,
+    pub mixed: u64,
+    pub y: u64,
+    pub qfull: u64,
+    pub kk: u64,
+    pub vv: u64,
+    pub q: u64,
+    pub gsig: u64,
+    pub attn_out: u64,
+    pub qkv: u64,
+    pub z: u64,
+    pub ba: u64,
+    pub bg: u64,
+    pub conv_out: u64,
+    pub dn_out: u64,
+    pub dn_norm: u64,
+    pub sh_gu: u64,
+    pub sh_act: u64,
+    pub sh_y: u64,
+    pub sg: u64,
+    pub router: u64,
+    pub moe_ids: u64,
+    pub moe_w: u64,
+    pub moe_dn: u64,
+    pub gu: u64,
+    pub act: u64,
+    pub xh: u64,
+    pub t: u64,
+    pub logits: u64,
+    pub arg_id: u64,
+    pub arg_val: u64,
+    pub prob_dummy: u64,
+}
+
+pub struct QPle {
+    pub present: bool,
+    pub key: QF16,
+    pub value: QF16,
+    pub conv: u64,
+    pub norm_key: u64,
+    pub norm_query: u64,
+    pub norm_conv: u64,
+    pub emb: u64,
+    pub key_out: u64,
+    pub val_out: u64,
+    pub gated: u64,
+    pub qnorm: u64,
+    pub normed: u64,
+    pub conv_out: u64,
+    pub hist0: u64,
+    pub hist1: u64,
+    pub live: u32,
+    pub ng_shards: Vec<u32>,
+    pub ng_k: u32,
+    pub ng_shard_rows: u64,
+    pub bias: Vec<f32>,
+    pub offs: Vec<u64>,
+    pub vocab: Vec<u64>,
+    pub mult: Vec<u64>,
+}
+
+pub struct Qwen4Engine {
+    pub md: st.ModelDir,
+    pub embed_id: u32,
+    pub stream: cuda.Stream,
+    pub tokenizer: tokenizer.Tokenizer,
+    pub eos: u32,
+    pub max_ctx: u32,
+    pub layers: Vec<QLayer>,
+    pub head_down: QF16,
+    pub head_up: QF16,
+    pub head_norm: u64,
+    pub lm_head: QExl3,
+    pub ple: QPle,
+    pub experts: Vec<QExpertIds>,
+    pub slots: u64,
+    pub slot_stride: u64,
+    pub pos: u32,
+    pub tokens: Vec<u32>,
+    pub sc: QScratch,
+    pub freq: u64,
+    pub bt: u64,
+    pub ids_ident: u64,
+    pub attn_scr: u64,
+}
+
+// ---- raw helpers -----------------------------------------------------------
+
+fn q_mptr(a: u64) -> std.ffi.MutPtr<u8> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u8>(a)
+}
+fn q_cptr(a: u64) -> std.ffi.Ptr<u8> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u8>(a)
+}
+fn q_pf32(a: u64) -> std.ffi.Ptr<f32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<f32>(a)
+}
+fn q_pmf32(a: u64) -> std.ffi.MutPtr<f32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<f32>(a)
+}
+fn q_pu32(a: u64) -> std.ffi.Ptr<u32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u32>(a)
+}
+fn q_pmu32(a: u64) -> std.ffi.MutPtr<u32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<u32>(a)
+}
+fn q_pu16(a: u64) -> std.ffi.Ptr<u16> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<u16>(a)
+}
+fn q_pi32(a: u64) -> std.ffi.Ptr<i32> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<i32>(a)
+}
+fn q_pmi32(a: u64) -> std.ffi.MutPtr<i32> needs { std.Unsafe } {
+    std.ffi.MutPtr.from_raw<i32>(a)
+}
+fn q_pf64(a: u64) -> std.ffi.Ptr<f64> needs { std.Unsafe } {
+    std.ffi.Ptr.from_raw<f64>(a)
+}
+
+fn q_alloc_raw(n: u64) -> u64 needs { cuda.C, std.Unsafe } {
+    cuda.alloc_bytes(std.num.max<u64>(n, 256u64)).raw()
+}
+fn q_alloc_f32(n: u64) -> u64 needs { cuda.C, std.Unsafe } {
+    q_alloc_raw(std.num.max<u64>(n, 1u64) * 4u64)
+}
+fn q_alloc_zero_f32(n: u64) -> u64 needs { cuda.C, std.Unsafe } {
+    let a = q_alloc_f32(n)
+    assert cuda.memset(q_mptr(a), 0i32, std.num.max<u64>(n, 1u64) * 4u64) == cuda.CUDA_SUCCESS
+    a
+}
+fn q_upload_bytes(dst: u64, bytes: [u8]) -> () needs { cuda.C, std.Unsafe } {
+    assert cuda.copy_h2d_bytes(q_mptr(dst), bytes) == cuda.CUDA_SUCCESS
+}
+fn q_upload_f32(dst: u64, vals: [f32]) -> () needs { cuda.C, std.Unsafe } {
+    assert cuda.copy_h2d_f32(q_mptr(dst), vals) == cuda.CUDA_SUCCESS
+}
+fn q_upload_vec_f32(vals: Vec<f32>) -> u64 needs { cuda.C, std.Unsafe } {
+    let a = q_alloc_f32(vals.len())
+    q_upload_f32(a, vals.view_of())
+    a
+}
+fn q_upload_vec_bytes(bytes: Vec<u8>) -> u64 needs { cuda.C, std.Unsafe } {
+    let a = q_alloc_raw(bytes.len())
+    q_upload_bytes(a, bytes.view_of())
+    a
+}
+
+fn q_nky_of(k: u64) -> i32 {
+    if k / 16u64 >= 128u64 { 2i32 } else { 1i32 }
+}
+
+fn q_rate_of(k: core.Exl3K) -> (i32, i32) {
+    match k {
+        core.Exl3K.K1_5 => (1i32, 1i32),
+        core.Exl3K.K2 => (2i32, 0i32),
+        core.Exl3K.K2_5 => (2i32, 1i32),
+        core.Exl3K.K3 => (3i32, 0i32),
+        core.Exl3K.K3_5 => (3i32, 1i32),
+        core.Exl3K.K4 => (4i32, 0i32),
+        core.Exl3K.K5 => (5i32, 0i32),
+    }
+}
+
+fn q_bytes_to_f32(src: [u8]) -> Vec<f32> {
+    let n = src.len() / 4u64
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let b0 = src[i * 4u64].to_u32()
+        let b1 = src[i * 4u64 + 1u64].to_u32()
+        let b2 = src[i * 4u64 + 2u64].to_u32()
+        let b3 = src[i * 4u64 + 3u64].to_u32()
+        out.push(f32.from_bits(b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)))
+        i += 1u64
+    }
+    out
+}
+
+fn q_f16_to_f32(src: [u8]) -> Vec<f32> {
+    let n = src.len() / 2u64
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let w = src[i * 2u64].to_u16() | (src[i * 2u64 + 1u64].to_u16() << 8u16)
+        out.push(std.f16.to_f32(std.f16.from_bits(w)))
+        i += 1u64
+    }
+    out
+}
+
+fn q_bf16_to_f32(src: [u8]) -> Vec<f32> {
+    let n = src.len() / 2u64
+    let out = Vec.with_capacity<f32>(n)
+    let i = 0u64
+    while i < n {
+        let lo = src[i * 2u64].to_u32()
+        let hi = src[i * 2u64 + 1u64].to_u32()
+        let bits = (lo | (hi << 8u32)) << 16u32
+        out.push(f32.from_bits(bits))
+        i += 1u64
+    }
+    out
+}
+
+fn q_u64_to_le_bytes(x: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(8u64)
+    let j = 0u32
+    while j < 8u32 {
+        out.push(((x >> (j * 8u32).to_u64()) & 0xffu64).to_u8())
+        j += 1u32
+    }
+    out
+}
+
+// ---- weight loading --------------------------------------------------------
+
+fn q_upload_tensor(md: st.ModelDir, name: str) -> u64 needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let t = match md.tensor(name) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", name)),
+    }
+    let d = md.data(t)?
+    let a = q_alloc_raw(d.len())
+    q_upload_bytes(a, d)
+    a
+}
+
+fn q_upload_name_to(md: st.ModelDir, name: str, dst: u64) -> () needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let t = match md.tensor(name) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", name)),
+    }
+    let d = md.data(t)?
+    q_upload_bytes(dst, d)
+}
+
+fn q_load_f16(md: st.ModelDir, name: str, n: u64, k: u64) -> QF16 needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let w = q_upload_tensor(md, name)?
+    QF16 { w: w, n: n, k: k }
+}
+
+fn q_norm_vals(md: st.ModelDir, name: str, n: u64, fold: bool) -> Vec<f32> needs { std.Unsafe } fails { st.StError } {
+    let t = match md.tensor(name) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", name)),
+    }
+    let d = md.data(t)?
+    let vals = match t.dtype {
+        st.StDType.F32 => q_bytes_to_f32(d),
+        st.StDType.F16 => q_f16_to_f32(d),
+        st.StDType.Bf16 => q_bf16_to_f32(d),
+        _ => fail st.format_error(std.text.concat("unsupported norm dtype ", name)),
+    }
+    if vals.len() != n {
+        fail st.format_error(std.text.concat("bad norm length ", name))
+    }
+    if fold {
+        let i = 0u64
+        while i < n {
+            vals[i] = vals[i] + 1.0f32
+            i += 1u64
+        }
+    }
+    vals
+}
+
+fn q_load_f32(md: st.ModelDir, name: str, n: u64, fold: bool) -> u64 needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let vals = q_norm_vals(md, name, n, fold)?
+    q_upload_vec_f32(vals)
+}
+
+fn q_load_exl3(md: st.ModelDir, base: str) -> QExl3 needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let tn = std.text.concat(base, ".trellis")
+    let t = match md.tensor(tn) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", tn)),
+    }
+    if t.shape.len() != 3u64 {
+        fail st.format_error(std.text.concat("bad trellis rank ", base))
+    }
+    let k = t.shape[0].to_u64() * 16u64
+    let n = t.shape[1].to_u64() * 16u64
+    let w32 = t.shape[2].to_u64() / 2u64
+    let ka = 0i32
+    let halfk = 0i32
+    if w32 % 8u64 == 0u64 {
+        ka = (w32 / 8u64).to_i32()
+    } else {
+        ka = ((w32 - 4u64) / 8u64).to_i32()
+        halfk = 1i32
+    }
+    let trel = q_upload_tensor(md, tn)?
+    let suh = q_upload_tensor(md, std.text.concat(base, ".suh"))?
+    let svh = q_upload_tensor(md, std.text.concat(base, ".svh"))?
+    QExl3 { trel: trel, suh: suh, svh: svh, k: k, n: n, ka: ka, halfk: halfk, nky: q_nky_of(k) }
+}
+
+fn q_i64_vals(md: st.ModelDir, name: str, n: u64) -> Vec<u64> fails { st.StError } {
+    let t = match md.tensor(name) {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error(std.text.concat("missing tensor ", name)),
+    }
+    let d = md.data(t)?
+    if d.len() != n * 8u64 {
+        fail st.format_error(std.text.concat("bad i64 vector ", name))
+    }
+    let out = Vec.with_capacity<u64>(n)
+    let i = 0u64
+    while i < n {
+        let b0 = d[i * 8u64].to_u64()
+        let b1 = d[i * 8u64 + 1u64].to_u64()
+        let b2 = d[i * 8u64 + 2u64].to_u64()
+        let b3 = d[i * 8u64 + 3u64].to_u64()
+        let b4 = d[i * 8u64 + 4u64].to_u64()
+        let b5 = d[i * 8u64 + 5u64].to_u64()
+        let b6 = d[i * 8u64 + 6u64].to_u64()
+        let b7 = d[i * 8u64 + 7u64].to_u64()
+        out.push(b0 | (b1 << 8u64) | (b2 << 16u64) | (b3 << 24u64) | (b4 << 32u64) | (b5 << 40u64) | (b6 << 48u64) | (b7 << 56u64))
+        i += 1u64
+    }
+    out
+}
+
+fn q_align256(v: u64) -> u64 {
+    ((v + 255u64) / 256u64) * 256u64
+}
+
+fn q_proj_geom(k: u64, n: u64, ka: i32, halfk: i32, base: u64) -> QProjGeom {
+    let words = (8i32 * ka + 4i32 * halfk).to_u64()
+    let trel_b = (k / 16u64) * (n / 16u64) * words * 4u64
+    let suh_off = base + q_align256(trel_b)
+    let svh_off = q_align256(suh_off + k * 2u64)
+    QProjGeom { k: k, n: n, ka: ka, halfk: halfk, trel_off: base, suh_off: suh_off, svh_off: svh_off, trel_b: trel_b }
+}
+
+fn q_build_geom(k_in: u64, ff: u64, ka: i32, halfk: i32) -> QExpertGeom {
+    let g = q_proj_geom(k_in, ff, ka, halfk, 0u64)
+    let u = q_proj_geom(k_in, ff, ka, halfk, q_align256(g.svh_off + ff * 2u64))
+    let d = q_proj_geom(ff, k_in, ka, halfk, q_align256(u.svh_off + ff * 2u64))
+    QExpertGeom { gate: g, up: u, down: d, total: q_align256(d.svh_off + k_in * 2u64) }
+}
+
+fn q_zero_exl3() -> QExl3 {
+    QExl3 { trel: 0u64, suh: 0u64, svh: 0u64, k: 0u64, n: 0u64, ka: 0i32, halfk: 0i32, nky: 1i32 }
+}
+fn q_zero_f16() -> QF16 { QF16 { w: 0u64, n: 0u64, k: 0u64 } }
+fn q_zero_geom() -> QExpertGeom {
+    let p = QProjGeom { k: 0u64, n: 0u64, ka: 0i32, halfk: 0i32, trel_off: 0u64, suh_off: 0u64, svh_off: 0u64, trel_b: 0u64 }
+    QExpertGeom { gate: p, up: p, down: p, total: 0u64 }
+}
+fn q_zero_expert_ids() -> QExpertIds {
+    QExpertIds { gate_t: 0u32, gate_s: 0u32, gate_v: 0u32, up_t: 0u32, up_s: 0u32, up_v: 0u32, down_t: 0u32, down_s: 0u32, down_v: 0u32 }
+}
+
+fn q_opt_id(v: Option<u32>) -> u32 {
+    match v {
+        Option.Some(x) => x,
+        Option.None => 0u32,
+    }
+}
+
+fn q_build_experts(md: st.ModelDir) -> Vec<QExpertIds> {
+    let table = Vec.filled<QExpertIds>(Q_N_LAYER.to_u64() * Q_N_EXPERT, q_zero_expert_ids())
+    for d in md.experts {
+        if std.text.starts_with(d.gate.base, "model.") {
+            let l = d.layer.to_u64()
+            let e = d.expert.to_u64()
+            if l < Q_N_LAYER.to_u64() && e < Q_N_EXPERT {
+                let ix = l * Q_N_EXPERT + e
+                table[ix] = QExpertIds {
+                    gate_t: d.gate.trellis,
+                    gate_s: q_opt_id(d.gate.suh),
+                    gate_v: q_opt_id(d.gate.svh),
+                    up_t: d.up.trellis,
+                    up_s: q_opt_id(d.up.suh),
+                    up_v: q_opt_id(d.up.svh),
+                    down_t: d.down.trellis,
+                    down_s: q_opt_id(d.down.suh),
+                    down_v: q_opt_id(d.down.svh),
+                }
+            }
+        }
+    }
+    table
+}
+
+fn q_layer_geom(md: st.ModelDir, layer: u32) -> QExpertGeom fails { st.StError } {
+    for d in md.experts {
+        if std.text.starts_with(d.gate.base, "model.") && d.layer == layer && d.expert == 0u32 {
+            let k_in = d.gate.rows.to_u64()
+            let ff = d.gate.cols.to_u64()
+            let (ka, halfk) = q_rate_of(d.gate.k)
+            return q_build_geom(k_in, ff, ka, halfk)
+        }
+    }
+    fail st.format_error("no expert geometry for layer")
+}
+
+fn q_load_ple(md: st.ModelDir, max_ctx: u32) -> QPle needs { cuda.C, std.Unsafe } fails { st.StError } {
+    let base = "model.language_model.layers.1.ple"
+    let kp_name = std.text.concat(base, ".key_proj.weight")
+    let has = match md.tensor(kp_name) {
+        Option.Some(_) => true,
+        Option.None => false,
+    }
+    if !has {
+        return QPle {
+            present: false,
+            key: q_zero_f16(), value: q_zero_f16(),
+            conv: 0u64, norm_key: 0u64, norm_query: 0u64, norm_conv: 0u64,
+            emb: 0u64, key_out: 0u64, val_out: 0u64, gated: 0u64, qnorm: 0u64, normed: 0u64, conv_out: 0u64,
+            hist0: 0u64, hist1: 0u64, live: 0u32,
+            ng_shards: Vec.new<u32>(), ng_k: 4u32, ng_shard_rows: 1u64,
+            bias: Vec.new<f32>(), offs: Vec.new<u64>(), vocab: Vec.new<u64>(), mult: Vec.new<u64>(),
+        }
+    }
+    let key = q_load_f16(md, kp_name, 8192u64, 2048u64)?
+    let value = q_load_f16(md, std.text.concat(base, ".value_proj.weight"), 2048u64, 2048u64)?
+    let conv = q_load_f32(md, std.text.concat(base, ".conv1d.weight"), 8192u64 * 4u64, false)?
+    let norm_key = q_load_f32(md, std.text.concat(base, ".norm_key.weight"), 8192u64, true)?
+    let norm_query = q_load_f32(md, std.text.concat(base, ".norm_query.weight"), 8192u64, true)?
+    let norm_conv = q_load_f32(md, std.text.concat(base, ".norm_conv.weight"), 8192u64, true)?
+    let ng = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    let bias = q_norm_vals(md, std.text.concat(ng, ".head_bias"), 16u64 * 128u64, false)?
+    let offs = q_i64_vals(md, std.text.concat(ng, ".head_offsets"), 16u64)?
+    let vocab = q_i64_vals(md, std.text.concat(ng, ".head_vocab_sizes"), 16u64)?
+    let mult = q_i64_vals(md, std.text.concat(ng, ".layer_multipliers"), 3u64)?
+    let ng_k = match md.ngram { Option.Some(v) => v.k, Option.None => fail st.format_error("missing ngram table") }
+    let ng_shard_rows = match md.ngram { Option.Some(v) => v.shard_rows.to_u64(), Option.None => 1u64 }
+    let shards = match md.ngram { Option.Some(v) => v.shards.clone(), Option.None => Vec.new<u32>() }
+    let emb = q_alloc_f32(2048u64)
+    let key_out = q_alloc_f32(8192u64)
+    let val_out = q_alloc_f32(2048u64)
+    let gated = q_alloc_f32(8192u64)
+    let qnorm = q_alloc_f32(8192u64)
+    let normed = q_alloc_f32(8192u64)
+    let conv_out = q_alloc_f32(8192u64)
+    let hist0 = q_alloc_zero_f32(9u64 * 8192u64)
+    let hist1 = q_alloc_zero_f32(9u64 * 8192u64)
+    QPle {
+        present: true, key: key, value: value, conv: conv,
+        norm_key: norm_key, norm_query: norm_query, norm_conv: norm_conv,
+        emb: emb, key_out: key_out, val_out: val_out, gated: gated, qnorm: qnorm, normed: normed, conv_out: conv_out,
+        hist0: hist0, hist1: hist1, live: 0u32,
+        ng_shards: shards, ng_k: ng_k, ng_shard_rows: ng_shard_rows,
+        bias: bias, offs: offs, vocab: vocab, mult: mult,
+    }
+}
+
+fn q_load_scratch() -> QScratch needs { cuda.C, std.Unsafe } {
+    QScratch {
+        res: q_alloc_zero_f32(8192u64),
+        xn: q_alloc_f32(8192u64),
+        li_rank: q_alloc_f32(256u64),
+        li_inj: q_alloc_f32(4u64),
+        mixed: q_alloc_f32(2048u64),
+        y: q_alloc_f32(2048u64),
+        qfull: q_alloc_f32(8192u64),
+        kk: q_alloc_f32(512u64),
+        vv: q_alloc_f32(512u64),
+        q: q_alloc_f32(4096u64),
+        gsig: q_alloc_f32(4096u64),
+        attn_out: q_alloc_f32(4096u64),
+        qkv: q_alloc_f32(8192u64),
+        z: q_alloc_f32(4096u64),
+        ba: q_alloc_f32(64u64),
+        bg: q_alloc_f32(64u64),
+        conv_out: q_alloc_f32(8192u64),
+        dn_out: q_alloc_f32(4096u64),
+        dn_norm: q_alloc_f32(4096u64),
+        sh_gu: q_alloc_f32(1024u64),
+        sh_act: q_alloc_f32(512u64),
+        sh_y: q_alloc_f32(2048u64),
+        sg: q_alloc_f32(4u64),
+        router: q_alloc_f32(256u64),
+        moe_ids: q_alloc_zero_f32(8u64),
+        moe_w: q_alloc_f32(8u64),
+        moe_dn: q_alloc_f32(8u64 * 2048u64),
+        gu: q_alloc_f32(1024u64),
+        act: q_alloc_f32(512u64),
+        xh: q_alloc_f32(8192u64),
+        t: q_alloc_f32(500000u64),
+        logits: q_alloc_f32(248320u64),
+        arg_id: q_alloc_zero_f32(1u64),
+        arg_val: q_alloc_f32(1u64),
+        prob_dummy: q_alloc_zero_f32(256u64),
+    }
+}
+
+// ---- engine open / close ---------------------------------------------------
+
+pub fn load_qwen4(dir: str, max_ctx: u64) -> Qwen4Engine needs { std.sys.Host, cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError, tokenizer.TokError } {
+    cuda.set_device(0)
+    let _q4c = cuda.q4c_init()
+    let stream = cuda.Stream.create()
+    let md = st.ModelDir.open(dir)?
+    errdefer st.ModelDir.close(move md)
+    let tok_path = std.path.join(dir, "tokenizer.json")
+    let tok = tokenizer.Tokenizer.from_hf_json(tok_path, Option.Some("<|endoftext|>"))?
+    let eos = match tok.eos_id() { Option.Some(v) => v, Option.None => Q_EOS_DEFAULT }
+    let embed_id = match md.tensor_id("model.language_model.embed_tokens.weight") {
+        Option.Some(v) => v,
+        Option.None => fail st.format_error("missing embed_tokens"),
+    }
+    let layers = Vec.with_capacity<QLayer>(Q_N_LAYER.to_u64())
+    let il = 0u32
+    while il < Q_N_LAYER {
+        let p = std.text.concat("model.language_model.layers.", st.fmt_u32(il))
+        let ahc = std.text.concat(p, ".attn_hyper_connection")
+        let mhc = std.text.concat(p, ".mlp_hyper_connection")
+        let hc_down0 = q_load_f16(md, std.text.concat(ahc, ".input_mix_weight_down.weight"), 256u64, 8192u64)?
+        let hc_up0 = q_load_f16(md, std.text.concat(ahc, ".input_mix_weight_up.weight"), 8192u64, 256u64)?
+        let hc_norm0 = q_load_f32(md, std.text.concat(ahc, ".hc_norm.weight"), 8192u64, true)?
+        let inject0 = q_load_f16(md, std.text.concat(ahc, ".block_inject_weight.weight"), 4u64, 8192u64)?
+        let hc_down1 = q_load_f16(md, std.text.concat(mhc, ".input_mix_weight_down.weight"), 256u64, 8192u64)?
+        let hc_up1 = q_load_f16(md, std.text.concat(mhc, ".input_mix_weight_up.weight"), 8192u64, 256u64)?
+        let hc_norm1 = q_load_f32(md, std.text.concat(mhc, ".hc_norm.weight"), 8192u64, true)?
+        let inject1 = q_load_f16(md, std.text.concat(mhc, ".block_inject_weight.weight"), 4u64, 8192u64)?
+        let router = q_load_f16(md, std.text.concat(p, ".mlp.gate.weight"), 256u64, 2048u64)?
+        let shexp_gate = q_load_f16(md, std.text.concat(p, ".mlp.shared_expert_gate.weight"), 1u64, 2048u64)?
+        let sh_g = q_load_exl3(md, std.text.concat(p, ".mlp.shared_expert.gate_proj"))?
+        let sh_u = q_load_exl3(md, std.text.concat(p, ".mlp.shared_expert.up_proj"))?
+        let sh_d = q_load_exl3(md, std.text.concat(p, ".mlp.shared_expert.down_proj"))?
+        let geom = q_layer_geom(md, il)?
+        let rec = (il + 1u32) % 4u32 != 0u32
+        let in_qkv = q_zero_exl3()
+        let in_z = q_zero_exl3()
+        let in_ab = q_zero_f16()
+        let a_vec = 0u64
+        let dt_bias = 0u64
+        let conv_w = 0u64
+        let ssm_norm = 0u64
+        let out_proj = q_zero_exl3()
+        let q_proj = q_zero_exl3()
+        let k_proj = q_zero_exl3()
+        let v_proj = q_zero_exl3()
+        let o_proj = q_zero_exl3()
+        let q_norm = 0u64
+        let k_norm = 0u64
+        let state = 0u64
+        let conv = 0u64
+        let kv = 0u64
+        if rec {
+            let lp = std.text.concat(p, ".linear_attn.")
+            in_qkv = q_load_exl3(md, std.text.concat(lp, "in_proj_qkv"))?
+            in_z = q_load_exl3(md, std.text.concat(lp, "in_proj_z"))?
+            let ab = q_alloc_raw(64u64 * 2048u64 * 2u64)
+            q_upload_name_to(md, std.text.concat(lp, "in_proj_b.weight"), ab)?
+            q_upload_name_to(md, std.text.concat(lp, "in_proj_a.weight"), ab + 32u64 * 2048u64 * 2u64)?
+            in_ab = QF16 { w: ab, n: 64u64, k: 2048u64 }
+            let alog = q_norm_vals(md, std.text.concat(lp, "A_log"), 32u64, false)?
+            let av = Vec.with_capacity<f32>(32u64)
+            for v in alog {
+                av.push(-std.f32.exp(v))
+            }
+            a_vec = q_upload_vec_f32(av)
+            dt_bias = q_load_f32(md, std.text.concat(lp, "dt_bias"), 32u64, false)?
+            conv_w = q_load_f32(md, std.text.concat(lp, "conv1d.weight"), 8192u64 * 4u64, false)?
+            ssm_norm = q_load_f32(md, std.text.concat(lp, "norm.weight"), 128u64, false)?
+            out_proj = q_load_exl3(md, std.text.concat(lp, "out_proj"))?
+            state = q_alloc_zero_f32(32u64 * 128u64 * 128u64)
+            conv = q_alloc_zero_f32(3u64 * 8192u64)
+        } else {
+            let sp = std.text.concat(p, ".self_attn.")
+            q_proj = q_load_exl3(md, std.text.concat(sp, "q_proj"))?
+            k_proj = q_load_exl3(md, std.text.concat(sp, "k_proj"))?
+            v_proj = q_load_exl3(md, std.text.concat(sp, "v_proj"))?
+            o_proj = q_load_exl3(md, std.text.concat(sp, "o_proj"))?
+            q_norm = q_load_f32(md, std.text.concat(sp, "q_norm.weight"), 256u64, true)?
+            k_norm = q_load_f32(md, std.text.concat(sp, "k_norm.weight"), 256u64, true)?
+            kv = q_alloc_raw(max_ctx * 2048u64)
+        }
+        layers.push(QLayer {
+            rec: rec,
+            hc_down0: hc_down0, hc_down1: hc_down1,
+            hc_up0: hc_up0, hc_up1: hc_up1,
+            hc_norm0: hc_norm0, hc_norm1: hc_norm1,
+            inject0: inject0, inject1: inject1,
+            in_qkv: in_qkv, in_z: in_z, in_ab: in_ab, a_vec: a_vec, dt_bias: dt_bias,
+            conv_w: conv_w, ssm_norm: ssm_norm, out_proj: out_proj,
+            q_proj: q_proj, k_proj: k_proj, v_proj: v_proj, o_proj: o_proj,
+            q_norm: q_norm, k_norm: k_norm,
+            router: router, shexp_gate: shexp_gate,
+            sh_g: sh_g, sh_u: sh_u, sh_d: sh_d,
+            state: state, conv: conv, kv: kv,
+            geom: geom,
+        })
+        il += 1u32
+    }
+    let hp = "model.language_model.hyper_connection_mixer"
+    let head_down = q_load_f16(md, std.text.concat(hp, ".input_mix_weight_down.weight"), 256u64, 8192u64)?
+    let head_up = q_load_f16(md, std.text.concat(hp, ".input_mix_weight_up.weight"), 8192u64, 256u64)?
+    let head_norm = q_load_f32(md, std.text.concat(hp, ".hc_norm.weight"), 8192u64, true)?
+    let lm_head = q_load_exl3(md, "lm_head")?
+    let ple = q_load_ple(md, max_ctx.to_u32())?
+    let experts = q_build_experts(md)
+    let slot_stride = q_layer_geom(md, 0u32)?.total
+    let slots = q_alloc_raw(slot_stride * Q_N_USE)
+    let sc = q_load_scratch()
+    let freq = q_alloc_raw(32u64 * 8u64)
+    let fb = Vec.with_capacity<u8>(32u64 * 8u64)
+    let fp = 0u64
+    while fp < 32u64 {
+        let expo = -2.0f64 * fp.to_f64() / 64.0f64
+        let f = std.f64.pow(10000000.0f64, expo)
+        let bits = std.f64.to_bits(f)
+        let j = 0u32
+        while j < 8u32 {
+            fb.push(((bits >> (j * 8u32).to_u64()) & 0xffu64).to_u8())
+            j += 1u32
+        }
+        fp += 1u64
+    }
+    q_upload_bytes(freq, fb.view_of())
+    let bt = q_alloc_zero_f32(1u64)
+    let ident = Vec.with_capacity<u8>(max_ctx * 4u64)
+    let ii = 0u32
+    while ii < max_ctx {
+        let x = ii
+        ident.push((x & 0xffu32).to_u8())
+        ident.push(((x >> 8u32) & 0xffu32).to_u8())
+        ident.push(((x >> 16u32) & 0xffu32).to_u8())
+        ident.push(((x >> 24u32) & 0xffu32).to_u8())
+        ii += 1u32
+    }
+    let ids_ident = q_upload_vec_bytes(ident)
+    let attn_scr = q_alloc_f32(16u64 * 32u64 * 258u64)
+    Qwen4Engine {
+        md: md, embed_id: embed_id, stream: stream, tokenizer: tok, eos: eos,
+        max_ctx: max_ctx.to_u32(), layers: layers,
+        head_down: head_down, head_up: head_up, head_norm: head_norm, lm_head: lm_head,
+        ple: ple, experts: experts, slots: slots, slot_stride: slot_stride,
+        pos: 0u32, tokens: Vec.new<u32>(), sc: sc,
+        freq: freq, bt: bt, ids_ident: ids_ident, attn_scr: attn_scr,
+    }
+}
+
+pub fn Qwen4Engine.reset(mut e: Qwen4Engine) -> () needs { cuda.C, std.Unsafe } {
+    assert cuda.Stream.sync(e.stream) == cuda.CUDA_SUCCESS
+    e.pos = 0u32
+    e.tokens.clear()
+    let i = 0u64
+    while i < Q_N_LAYER.to_u64() {
+        let l = e.layers[i]
+        if l.rec {
+            assert cuda.memset(q_mptr(l.state), 0i32, 32u64 * 128u64 * 128u64 * 4u64) == cuda.CUDA_SUCCESS
+            assert cuda.memset(q_mptr(l.conv), 0i32, 3u64 * 8192u64 * 4u64) == cuda.CUDA_SUCCESS
+        }
+        i += 1u64
+    }
+    if e.ple.present {
+        assert cuda.memset(q_mptr(e.ple.hist0), 0i32, 9u64 * 8192u64 * 4u64) == cuda.CUDA_SUCCESS
+        assert cuda.memset(q_mptr(e.ple.hist1), 0i32, 9u64 * 8192u64 * 4u64) == cuda.CUDA_SUCCESS
+        e.ple.live = 0u32
+    }
+}
+
+pub fn Qwen4Engine.close(move e: Qwen4Engine) -> () {
+    st.ModelDir.close(move e.md)
+}
+
+// ---- kernel wrappers -------------------------------------------------------
+
+fn q_gemv_f16(w: u64, x: u64, y: u64, n: i32, k: i32, stream: cuda.Stream) needs { cuda.Kernels, std.Unsafe } {
+    let done = cuda.q4c_gemv_f16_b(q_pu16(w), q_pf32(x), q_pmf32(y), 1i32, n, k, stream.ptr)
+    if !done {
+        cuda.gemv_f16(q_cptr(w), q_pf32(x), q_pmf32(y), n, k, stream.ptr)
+    }
+}
+
+fn q_exl3_proj(w: QExl3, x: u64, xh: u64, t: u64, y: u64, stream: cuda.Stream) needs { cuda.Kernels, std.Unsafe } {
+    q_exl3_chain(w, x, xh, t, y, w.nky, stream)
+}
+
+fn q_exl3_chain(w: QExl3, x: u64, xh: u64, t: u64, y: u64, nky: i32, stream: cuda.Stream) needs { cuda.Kernels, std.Unsafe } {
+    let k = w.k.to_i32()
+    let n = w.n.to_i32()
+    let tk = (w.k / 16u64).to_i32()
+    let tn = (w.n / 16u64).to_i32()
+    cuda.exl3_had_in_b(q_pf32(x), q_pu16(w.suh), q_pmf32(xh), k, 1i32, stream.ptr)
+    let done = cuda.q4c_gemv_m1(q_pu32(w.trel), q_pf32(xh), q_pmf32(t), tk, tn, w.ka, w.halfk, nky, stream.ptr)
+    if !done {
+        cuda.exl3_gemv_m1(q_pu32(w.trel), q_pf32(xh), q_pmf32(t), tk, tn, w.ka, w.halfk, nky, stream.ptr)
+    }
+    cuda.exl3_had_out_b(q_pf32(t), q_pu16(w.svh), q_pmf32(y), n, nky, n, 1i32, stream.ptr)
+}
+
+fn q_hc_mix(e: Qwen4Engine, norm_w: u64, down: QF16, up: QF16, inject: QF16) needs { cuda.Kernels, std.Unsafe } {
+    let sc = e.sc
+    let stream = e.stream
+    cuda.qwen4_grouped_norm(q_pf32(sc.res), q_pf32(norm_w), q_pmf32(sc.xn), 4i32, 4i32, 2048i32, Q_RMS_EPS, 3i32, stream.ptr)
+    let fused = cuda.q4c_hc_down_m(q_pu16(down.w), q_pf32(sc.xn), q_pmf32(sc.li_rank), 1i32, stream.ptr)
+    if !fused {
+        cuda.qwen4_hc_down_m(q_cptr(down.w), q_pf32(sc.xn), q_pmf32(sc.li_rank), 1i32, stream.ptr)
+    }
+    q_gemv_f16(inject.w, sc.xn, sc.li_inj, 4i32, 8192i32, stream)
+    let upf = cuda.q4c_hc_up_pre_m(q_pu16(up.w), q_pf32(sc.li_rank), q_pf32(sc.xn), q_pmf32(sc.mixed), 1i32, stream.ptr)
+    if !upf {
+        cuda.qwen4_hc_up_pre_fused(q_cptr(up.w), q_pf32(sc.li_rank), q_pf32(sc.xn), q_pmf32(sc.mixed), 1i32, stream.ptr)
+    }
+}
+
+fn q_hc_post(e: Qwen4Engine, y: u64) needs { cuda.Kernels, std.Unsafe } {
+    let sc = e.sc
+    cuda.qwen4_hc_post(q_pmf32(sc.res), q_pf32(y), q_pf32(sc.li_inj), 1i32, 2048i32, 4i32, 0.25f32, e.stream.ptr)
+}
+
+fn q_ple_emb(e: Qwen4Engine, cur: u32) -> Vec<f32> fails { st.StError } {
+    let eos = e.eos
+    let n_tok = e.tokens.len()
+    let c0 = cur
+    let c1 = eos
+    let c2 = eos
+    if n_tok >= 1u64 {
+        let p1 = e.tokens[n_tok - 1u64]
+        if p1 != eos {
+            c1 = p1
+            if n_tok >= 2u64 {
+                let p2 = e.tokens[n_tok - 2u64]
+                if p2 != eos {
+                    c2 = p2
+                }
+            }
+        }
+    }
+    let out = Vec.filled<f32>(2048u64, 0.0f32)
+    let mult = e.ple.mult.view_of()
+    let vocab = e.ple.vocab.view_of()
+    let offs = e.ple.offs.view_of()
+    let bias_all = e.ple.bias.view_of()
+    let n = 2u32
+    while n <= 3u32 {
+        let mixed = std.u64.wrapping_mul(c0.to_u64(), mult[0u64])
+        let j = 1u32
+        while j < n {
+            let ctxj = if j == 1u32 { c1 } else { c2 }
+            mixed = mixed ^ std.u64.wrapping_mul(ctxj.to_u64(), mult[j.to_u64()])
+            j += 1u32
+        }
+        let base = (n - 2u32) * 8u32
+        let g = 0u32
+        while g < 8u32 {
+            let h = base + g
+            let id = (mixed % vocab[h.to_u64()] + offs[h.to_u64()]).to_u32()
+            let global = id.to_u64()
+            let shard = global / e.ple.ng_shard_rows
+            let ns = e.ple.ng_shards.len()
+            let si = if shard < ns { shard } else { ns - 1u64 }
+            let tre_id = e.ple.ng_shards[si]
+            let d = st.ModelDir.data_id(e.md, tre_id)?
+            let at = (global % e.ple.ng_shard_rows) * 66u64
+            let lo = h.to_u64() * 128u64
+            let hi = lo + 128u64
+            let bias = bias_all[lo..hi]
+            let dec = Vec.filled<f32>(128u64, 0.0f32)
+            st.decode_ngram_row(d[at..at + 66u64], e.ple.ng_k, bias, mut dec)?
+            let i = 0u64
+            while i < 128u64 {
+                out[lo + i] = dec[i]
+                i += 1u64
+            }
+            g += 1u32
+        }
+        n += 1u32
+    }
+    out
+}
+
+fn q_apply_ple(mut e: Qwen4Engine, cur: u32) -> () needs { cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError } {
+    let emb_host = q_ple_emb(e, cur)?
+    let sc = e.sc
+    let stream = e.stream
+    let p_emb = e.ple.emb
+    let p_key_w = e.ple.key.w
+    let p_val_w = e.ple.value.w
+    let p_key_out = e.ple.key_out
+    let p_val_out = e.ple.val_out
+    let p_norm_key = e.ple.norm_key
+    let p_norm_query = e.ple.norm_query
+    let p_norm_conv = e.ple.norm_conv
+    let p_gated = e.ple.gated
+    let p_qnorm = e.ple.qnorm
+    let p_normed = e.ple.normed
+    let p_conv = e.ple.conv
+    let p_conv_out = e.ple.conv_out
+    let p_live = e.ple.live
+    let p_hist0 = e.ple.hist0
+    let p_hist1 = e.ple.hist1
+    q_upload_f32(p_emb, emb_host.view_of())
+    q_gemv_f16(p_key_w, p_emb, p_key_out, 8192i32, 2048i32, stream)
+    q_gemv_f16(p_val_w, p_emb, p_val_out, 2048i32, 2048i32, stream)
+    let scale = 1.0f32 / std.f32.sqrt(2048.0f32)
+    cuda.qwen4_ple_norm_gate(q_pf32(sc.res), q_pf32(p_key_out), q_pf32(p_val_out), q_pf32(p_norm_key), q_pf32(p_norm_query), q_pmf32(p_gated), q_pmf32(p_qnorm), Q_RMS_EPS, scale, 1i32, 2048i32, 4i32, stream.ptr)
+    cuda.qwen4_ple_normed(q_pf32(p_gated), q_pf32(p_norm_conv), q_pmf32(p_normed), Q_RMS_EPS, 1i32, 2048i32, 4i32, stream.ptr)
+    let hist_in = if p_live == 0u32 { p_hist0 } else { p_hist1 }
+    let hist_out = if p_live == 0u32 { p_hist1 } else { p_hist0 }
+    cuda.qwen4_ple_conv(q_pf32(p_normed), q_pf32(p_conv), q_pf32(hist_in), q_pmf32(p_conv_out), q_pmf32(hist_out), 1i32, 8192i32, stream.ptr)
+    cuda.qwen4_ple_res_add(q_pf32(p_gated), q_pf32(p_conv_out), q_pmf32(sc.res), 8192i32, stream.ptr)
+    e.ple.live = 1u32 - p_live
+}
+
+fn q_ffn_route(mut e: Qwen4Engine, l: QLayer) -> Vec<i32> needs { cuda.C, cuda.Kernels, std.Unsafe } {
+    let sc = e.sc
+    let stream = e.stream
+    q_gemv_f16(l.router.w, sc.mixed, sc.router, 256i32, 2048i32, stream)
+    cuda.qwen4_moe_route(q_pf32(sc.router), q_pmi32(sc.moe_ids), q_pmf32(sc.moe_w), 256i32, 8i32, 1i32, 0i32, q_pmf32(sc.prob_dummy), stream.ptr)
+    assert cuda.Stream.sync(stream) == cuda.CUDA_SUCCESS
+    let rb: [u32; 8] = [0u32; 8]
+    assert cuda.copy_d2h_u32(mut rb, q_cptr(sc.moe_ids)) == cuda.CUDA_SUCCESS
+    let ids = Vec.with_capacity<i32>(8u64)
+    let i = 0u64
+    while i < 8u64 {
+        ids.push(rb[i].to_i32())
+        i += 1u64
+    }
+    ids
+}
+
+fn q_ffn_shared(e: Qwen4Engine, l: QLayer) needs { cuda.Kernels, std.Unsafe } {
+    let sc = e.sc
+    let stream = e.stream
+    q_exl3_proj(l.sh_g, sc.mixed, sc.xh, sc.t, sc.sh_gu, stream)
+    q_exl3_proj(l.sh_u, sc.mixed, sc.xh, sc.t, sc.sh_gu + 512u64 * 4u64, stream)
+    cuda.exl3_swiglu_split(q_pmf32(sc.sh_act), q_pf32(sc.sh_gu), 512i64, 1i64, 512i64, stream.ptr)
+    q_exl3_proj(l.sh_d, sc.sh_act, sc.xh, sc.t, sc.sh_y, stream)
+    q_gemv_f16(l.shexp_gate.w, sc.mixed, sc.sg, 1i32, 2048i32, stream)
+    cuda.gate_mul_f32(q_pf32(sc.sg), q_pf32(sc.sh_y), q_pmf32(sc.sh_y), 1i32, 2048i32, stream.ptr)
+}
+
+fn q_experts(mut e: Qwen4Engine, il: u32, ids: Vec<i32>) -> () needs { cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError } {
+    let sc = e.sc
+    let stream = e.stream
+    let l = e.layers[il.to_u64()]
+    let geom = l.geom
+    let nky = q_nky_of(geom.gate.k)
+    let s = 0u64
+    while s < 8u64 {
+        let eid = ids[s].to_u32()
+        let xi = e.experts[il.to_u64() * 256u64 + eid.to_u64()]
+        let base = e.slots + s * e.slot_stride
+        let d0 = st.ModelDir.data_id(e.md, xi.gate_t)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.gate.trel_off), d0) == cuda.CUDA_SUCCESS
+        let d1 = st.ModelDir.data_id(e.md, xi.gate_s)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.gate.suh_off), d1) == cuda.CUDA_SUCCESS
+        let d2 = st.ModelDir.data_id(e.md, xi.gate_v)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.gate.svh_off), d2) == cuda.CUDA_SUCCESS
+        let d3 = st.ModelDir.data_id(e.md, xi.up_t)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.up.trel_off), d3) == cuda.CUDA_SUCCESS
+        let d4 = st.ModelDir.data_id(e.md, xi.up_s)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.up.suh_off), d4) == cuda.CUDA_SUCCESS
+        let d5 = st.ModelDir.data_id(e.md, xi.up_v)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.up.svh_off), d5) == cuda.CUDA_SUCCESS
+        let d6 = st.ModelDir.data_id(e.md, xi.down_t)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.down.trel_off), d6) == cuda.CUDA_SUCCESS
+        let d7 = st.ModelDir.data_id(e.md, xi.down_s)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.down.suh_off), d7) == cuda.CUDA_SUCCESS
+        let d8 = st.ModelDir.data_id(e.md, xi.down_v)?
+        assert cuda.copy_h2d_bytes(q_mptr(base + geom.down.svh_off), d8) == cuda.CUDA_SUCCESS
+        let g = QExl3 {
+            trel: base + geom.gate.trel_off, suh: base + geom.gate.suh_off, svh: base + geom.gate.svh_off,
+            k: geom.gate.k, n: geom.gate.n, ka: geom.gate.ka, halfk: geom.gate.halfk, nky: nky,
+        }
+        let u = QExl3 {
+            trel: base + geom.up.trel_off, suh: base + geom.up.suh_off, svh: base + geom.up.svh_off,
+            k: geom.up.k, n: geom.up.n, ka: geom.up.ka, halfk: geom.up.halfk, nky: nky,
+        }
+        let dw = QExl3 {
+            trel: base + geom.down.trel_off, suh: base + geom.down.suh_off, svh: base + geom.down.svh_off,
+            k: geom.down.k, n: geom.down.n, ka: geom.down.ka, halfk: geom.down.halfk, nky: nky,
+        }
+        q_exl3_chain(g, sc.mixed, sc.xh, sc.t, sc.gu, nky, stream)
+        q_exl3_chain(u, sc.mixed, sc.xh, sc.t, sc.gu + 512u64 * 4u64, nky, stream)
+        cuda.exl3_swiglu_pair(q_pmf32(sc.act), q_pf32(sc.gu), 1i64, 512i64, stream.ptr)
+        q_exl3_chain(dw, sc.act, sc.xh, sc.t, sc.moe_dn + s * 2048u64 * 4u64, nky, stream)
+        s += 1u64
+    }
+}
+
+fn q_head(e: Qwen4Engine) needs { cuda.Kernels, std.Unsafe } {
+    let sc = e.sc
+    let stream = e.stream
+    cuda.qwen4_grouped_norm(q_pf32(sc.res), q_pf32(e.head_norm), q_pmf32(sc.xn), 4i32, 4i32, 2048i32, Q_RMS_EPS, 3i32, stream.ptr)
+    let fused = cuda.q4c_hc_down_m(q_pu16(e.head_down.w), q_pf32(sc.xn), q_pmf32(sc.li_rank), 1i32, stream.ptr)
+    if !fused {
+        cuda.qwen4_hc_down_m(q_cptr(e.head_down.w), q_pf32(sc.xn), q_pmf32(sc.li_rank), 1i32, stream.ptr)
+    }
+    let upf = cuda.q4c_hc_up_pre_m(q_pu16(e.head_up.w), q_pf32(sc.li_rank), q_pf32(sc.xn), q_pmf32(sc.mixed), 1i32, stream.ptr)
+    if !upf {
+        cuda.qwen4_hc_up_pre_fused(q_cptr(e.head_up.w), q_pf32(sc.li_rank), q_pf32(sc.xn), q_pmf32(sc.mixed), 1i32, stream.ptr)
+    }
+    q_exl3_proj(e.lm_head, sc.mixed, sc.xh, sc.t, sc.logits, stream)
+    cuda.argmax_f32(q_pf32(sc.logits), q_pmu32(sc.arg_id), q_pmf32(sc.arg_val), Q_VOCAB, 1i32, stream.ptr)
+}
+
+fn q_feed(mut e: Qwen4Engine, id: u32, with_head: u32) -> () needs { cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError } {
+    assert cuda.Stream.sync(e.stream) == cuda.CUDA_SUCCESS
+    let raw = st.ModelDir.data_id(e.md, e.embed_id)?
+    let off = id.to_u64() * 4096u64
+    let row = std.num.min<u64>(off + 4096u64, raw.len())
+    if off + 4096u64 > raw.len() {
+        fail st.format_error("embedding token out of range")
+    }
+    let emb = q_bf16_to_f32(raw[off..row])
+    let res0 = Vec.filled<f32>(8192u64, 0.0f32)
+    let i = 0u64
+    while i < 2048u64 {
+        let v = emb[i]
+        res0[i] = v
+        res0[2048u64 + i] = v
+        res0[4096u64 + i] = v
+        res0[6144u64 + i] = v
+        i += 1u64
+    }
+    q_upload_f32(e.sc.res, res0.view_of())
+    let pos = e.pos
+    let sc = e.sc
+    let pp = e.ple.present
+    let stream = e.stream
+    let il = 0u32
+    while il < Q_N_LAYER {
+        let l = e.layers[il.to_u64()]
+        if pp && il == 1u32 {
+            q_apply_ple(mut e, id)?
+        }
+        q_hc_mix(e, l.hc_norm0, l.hc_down0, l.hc_up0, l.inject0)
+        if l.rec {
+            q_exl3_proj(l.in_qkv, sc.mixed, sc.xh, sc.t, sc.qkv, stream)
+            q_exl3_proj(l.in_z, sc.mixed, sc.xh, sc.t, sc.z, stream)
+            q_gemv_f16(l.in_ab.w, sc.mixed, sc.ba, 64i32, 2048i32, stream)
+            cuda.qwen4_deltanet_gate(q_pf32(sc.ba), q_pf32(l.dt_bias), q_pf32(l.a_vec), q_pmf32(sc.bg), q_pmf32(sc.bg + 32u64 * 4u64), 32i32, 1i32, 64i64, 64i64, stream.ptr)
+            cuda.qwen4_conv1d_ring(q_pmf32(l.conv), q_pf32(sc.qkv), q_pf32(l.conv_w), q_pmf32(sc.conv_out), 8192i32, 4i32, pos, stream.ptr)
+            cuda.qwen4_deltanet_step(q_pmf32(l.state), q_pf32(sc.conv_out), q_pf32(sc.conv_out + 2048u64 * 4u64), q_pf32(sc.conv_out + 4096u64 * 4u64), q_pf32(sc.bg + 32u64 * 4u64), q_pf32(sc.bg), q_pmf32(sc.dn_out), 16i32, 32i32, 128i32, 128i32, Q_RMS_EPS, stream.ptr)
+            cuda.qwen4_gated_rmsnorm(q_pf32(sc.dn_out), q_pf32(sc.z), q_pf32(l.ssm_norm), q_pmf32(sc.dn_norm), 32i32, 128i32, 1i32, Q_RMS_EPS, 0i32, 0i32, 4096i64, 4096i64, 4096i64, stream.ptr)
+            q_exl3_proj(l.out_proj, sc.dn_norm, sc.xh, sc.t, sc.y, stream)
+        } else {
+            q_exl3_proj(l.q_proj, sc.mixed, sc.xh, sc.t, sc.qfull, stream)
+            q_exl3_proj(l.k_proj, sc.mixed, sc.xh, sc.t, sc.kk, stream)
+            q_exl3_proj(l.v_proj, sc.mixed, sc.xh, sc.t, sc.vv, stream)
+            cuda.qwen4_attn_qk_prep(q_pf32(sc.qfull), q_pf32(l.q_norm), q_pf32(sc.kk), q_pf32(l.k_norm), q_pmf32(sc.q), q_pmf32(sc.kk), q_pmf32(sc.gsig), q_pf64(e.freq), pos.to_i64(), 16i32, 2i32, 256i32, 64i32, Q_RMS_EPS, 0i32, stream.ptr)
+            cuda.kv_pack_f16(q_mptr(l.kv + pos.to_u64() * 2048u64), q_pf32(sc.kk), q_pf32(sc.vv), 2i32, 256i32, 1i32, 512i32, 512i32, stream.ptr)
+            let nids = (pos + 1u32).to_i32()
+            cuda.qwen4_attn_fp16(q_cptr(l.kv), q_pi32(e.bt), 1i32, q_pi32(e.ids_ident), nids, nids, q_pf32(sc.q), q_pf32(sc.gsig), q_pmf32(sc.attn_out), 16i32, 2i32, 256i32, 0.0625f32, q_pmf32(e.attn_scr), Q_ATTN_SCR_BYTES, stream.ptr)
+            q_exl3_proj(l.o_proj, sc.attn_out, sc.xh, sc.t, sc.y, stream)
+        }
+        q_hc_post(e, sc.y)
+        q_hc_mix(e, l.hc_norm1, l.hc_down1, l.hc_up1, l.inject1)
+        let ids = q_ffn_route(mut e, l)
+        q_ffn_shared(e, l)
+        q_experts(mut e, il, ids)?
+        cuda.qwen4_moe_combine(q_pf32(sc.moe_dn), q_pf32(sc.moe_w), q_pf32(sc.sh_y), q_pmf32(sc.y), 2048i32, 8i32, 1i32, stream.ptr)
+        q_hc_post(e, sc.y)
+        il += 1u32
+    }
+    if with_head != 0u32 {
+        q_head(e)
+    }
+    e.pos = e.pos + 1u32
+    e.tokens.push(id)
+}
+
+pub fn Qwen4Engine.prefill(mut e: Qwen4Engine, ids: [u32]) -> () needs { cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError } {
+    let i = 0u64
+    while i < ids.len() {
+        q_feed(mut e, ids[i], 0u32)?
+        i += 1u64
+    }
+}
+
+pub fn Qwen4Engine.step_greedy(mut e: Qwen4Engine, id: u32) -> u32 needs { cuda.C, cuda.Kernels, std.Unsafe } fails { st.StError } {
+    q_feed(mut e, id, 1u32)?
+    assert cuda.Stream.sync(e.stream) == cuda.CUDA_SUCCESS
+    let got: [u32; 1] = [0u32; 1]
+    assert cuda.copy_d2h_u32(mut got, q_cptr(e.sc.arg_id)) == cuda.CUDA_SUCCESS
+    got[0]
+}
