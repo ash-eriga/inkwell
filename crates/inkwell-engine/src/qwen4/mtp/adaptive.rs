@@ -117,7 +117,7 @@ impl Adaptive {
 
     /// Start a new sequence with the statistics carried from prior work.
     pub(crate) fn reset(&mut self) {
-        if self.fill_ema < FILL_EXIT {
+        if self.fill_ema < FILL_EXIT || self.high_acceptance() {
             self.mode = DepthMode::Max;
             self.decided = false;
         } else if self.mode == DepthMode::Max && !self.decided && self.fill_bound() {
@@ -173,7 +173,7 @@ impl Adaptive {
             };
         }
         if self.mode == DepthMode::Min {
-            if self.fill_ema < FILL_EXIT {
+            if self.fill_ema < FILL_EXIT || self.high_acceptance() {
                 self.mode = DepthMode::Max;
                 self.decided = false;
             } else if !self.decided && self.trial_groups >= TRIAL_GROUPS {
@@ -191,10 +191,14 @@ impl Adaptive {
         }
     }
 
+    fn high_acceptance(&self) -> bool {
+        self.first.attempts >= ACCEPT_SAMPLES && self.first.rate() > ACCEPT_GUARD
+    }
+
     fn fill_bound(&self) -> bool {
         self.fill_ema >= FILL_ENTER
             && self.first.attempts >= ACCEPT_SAMPLES
-            && self.first.rate() <= ACCEPT_GUARD
+            && !self.high_acceptance()
     }
 }
 
@@ -279,6 +283,42 @@ mod tests {
             adaptive.observe(obs(1, 0, 100));
         }
         assert!(adaptive.fill_ema < FILL_EXIT);
+        assert_eq!(adaptive.mode, DepthMode::Max);
+        assert_eq!(adaptive.choose(4), 4);
+    }
+
+    #[test]
+    fn rising_acceptance_exits_minimum_depth_at_steady_fill() {
+        let mut adaptive = Adaptive::new(4, 320);
+        for _ in 0..10 {
+            adaptive.observe(Observation {
+                drafts: 4, accepted: 0, fills: 800, core_ms: 80.0,
+            });
+        }
+        assert_eq!(adaptive.mode, DepthMode::Min);
+        for _ in 0..TRIAL_GROUPS {
+            adaptive.observe(Observation {
+                drafts: 1, accepted: 1, fills: 300, core_ms: 40.0,
+            });
+        }
+        assert!(adaptive.decided);
+        assert_eq!(adaptive.mode, DepthMode::Min);
+        // Sustained first-draft hits hold ~50% fill while acceptance climbs
+        // past ACCEPT_GUARD; the guard must release minimum depth without
+        // waiting for a fill drop below FILL_EXIT.
+        for _ in 0..80 {
+            adaptive.observe(Observation {
+                drafts: 1, accepted: 1, fills: 300, core_ms: 40.0,
+            });
+            if adaptive.mode == DepthMode::Max {
+                break;
+            }
+        }
+        assert_eq!(adaptive.mode, DepthMode::Max);
+        assert!(!adaptive.decided);
+        assert!(adaptive.fill_ema >= FILL_EXIT);
+        assert_eq!(adaptive.choose(4), 4);
+        adaptive.reset();
         assert_eq!(adaptive.mode, DepthMode::Max);
         assert_eq!(adaptive.choose(4), 4);
     }
