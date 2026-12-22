@@ -152,14 +152,15 @@ accounting (`cached_tokens=0` at 41 tokens, below the cache threshold).
 
 | Metric | Published GTX 1060 (V2, `4438580`) | This run, RTX 2060 (V3, `4abacdee2f6e`) |
 |---|---|---|
-| Prefill @ ~4K | 252.29 tok/s warm (prefill-turn-v1) | 467.0 tok/s (bench ladder) |
+| Prefill (lengths not matched) | 252.29 tok/s warm @ 1,484-tok packet (prefill-turn-v1) | 467.0 tok/s @ 3,840-tok prompt (bench ladder 4096 rung) |
 | Decode @ ~4K | 37.72 warm / 35.22 cold (decode-turn-v1) | 23.3 tok/s (bench ladder) |
 | Decode @ 64K | 23.8 tok/s | 20.1 tok/s |
 
-Different GPU (sm_75 vs sm_61), different preset (V3 vs V2), different commit. The 2060
-prefill is higher and decode lower than the published 1060 4K numbers; the data does not
-separate whether the decode gap is the heavier V3 preset, the sm_75 kernel path, or the
-no-AVX2 host. Recorded as-is.
+Different GPU (sm_75 vs sm_61), different preset (V3 vs V2), different commit, and different
+prefill lengths — the published figure is a 1,484-token packet while this run's ladder rung uses
+a 3,840-token prompt, so the prefill row is not a matched workload. The 2060 prefill is higher
+and decode lower than the published 1060 numbers; the data does not separate whether the decode
+gap is the heavier V3 preset, the sm_75 kernel path, or the no-AVX2 host. Recorded as-is.
 
 ## Notes for maintainers
 
