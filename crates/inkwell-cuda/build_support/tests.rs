@@ -38,8 +38,33 @@ fn sdk_updates_at_the_same_path_change_the_clang_key() {
     fs::remove_dir_all(sdk).expect("remove SDK fixture");
 }
 use super::cache::mtime;
-use super::cubin::replace_mirror;
+use super::compile::parse_arches;
+use super::cubin::gencode_flags;
 use std::os::unix::fs::PermissionsExt;
+
+#[test]
+fn cuda_arch_parses_single_and_comma_lists() {
+    assert_eq!(parse_arches("sm_61").unwrap(), ["sm_61"]);
+    assert_eq!(parse_arches(" sm_61 , sm_75 ").unwrap(), ["sm_61", "sm_75"]);
+    assert_eq!(parse_arches("sm_86,sm_61,sm_86").unwrap(), ["sm_86", "sm_61"]);
+    for invalid in ["", "61", "sm_", "sm_abc", "sm_61,", "compute_61", "sm_61,sm_xx"] {
+        assert!(parse_arches(invalid).is_err(), "{invalid:?} must be rejected");
+    }
+}
+
+#[test]
+fn nvcc_gencode_emits_sass_and_ptx_for_each_arch() {
+    let arches = parse_arches("sm_61,sm_75").unwrap();
+    assert_eq!(
+        gencode_flags(&arches),
+        [
+            "-gencode", "arch=compute_61,code=sm_61",
+            "-gencode", "arch=compute_61,code=compute_61",
+            "-gencode", "arch=compute_75,code=sm_75",
+            "-gencode", "arch=compute_75,code=compute_75",
+        ]
+    );
+}
 
 #[test]
 fn host_cxx_resolves_executables_on_path_and_explicit_paths() {
@@ -80,8 +105,9 @@ fn optional_artifact_invalidates_on_content_and_tool_path() {
     fs::write(&gxx_a, "identical host compiler").expect("host compiler fixture");
     fs::copy(&gxx_a, &gxx_b).expect("second host compiler fixture");
     let obj = root.join("unit.o");
+    let arches = parse_arches("sm_61").unwrap();
     let run = |gxx: &Path, mode: &str| {
-        nvcc_compile(&root, &nvcc, gxx, &src, mode, &obj, &[], fingerprint(&[&nvcc, gxx], &[], 0));
+        nvcc_compile(&root, &nvcc, gxx, &src, mode, &obj, &[], fingerprint(&[&nvcc, gxx], &[], 0), &arches);
         fs::metadata(&count).expect("compilation count").len()
     };
     assert_eq!(run(&gxx_a, "-c"), 1);
@@ -91,27 +117,17 @@ fn optional_artifact_invalidates_on_content_and_tool_path() {
     assert_eq!(mtime(&inner), Some(modified));
     assert_eq!(run(&gxx_a, "-c"), 2);
     assert_eq!(run(&gxx_b, "-c"), 3);
-    assert_eq!(run(&gxx_b, "-cubin"), 4);
+    assert_eq!(run(&gxx_b, "-fatbin"), 4);
     let other_obj = root.join("other.o");
-    let run_other = || nvcc_compile(&root, &nvcc, &gxx_b, &other, "-c", &other_obj, &[], fingerprint(&[&nvcc, &gxx_b], &[], 0));
+    let run_other = || nvcc_compile(&root, &nvcc, &gxx_b, &other, "-c", &other_obj, &[], fingerprint(&[&nvcc, &gxx_b], &[], 0), &arches);
     run_other();
     let bytes = fs::read(&other_obj).expect("artifact bytes");
     assert_eq!(bytes, b"artifact");
     fs::write(&src, "// changed TU").expect("change source");
-    assert_eq!(run(&gxx_b, "-cubin"), 6);
+    assert_eq!(run(&gxx_b, "-fatbin"), 6);
     fs::remove_file(&other_obj).expect("remove staged object only");
     run_other();
     assert_eq!(fs::metadata(&count).expect("compile count").len(), 6);
     assert_eq!(fs::read(&other_obj).expect("cached bytes"), bytes);
-
-    let mirror_src = root.join("headers");
-    let mirror_dst = root.join("mirror");
-    fs::create_dir(&mirror_src).expect("create header source");
-    fs::write(mirror_src.join("removed.h"), "").expect("create obsolete header");
-    replace_mirror(&mirror_src, &mirror_dst);
-    assert!(mirror_dst.join("removed.h").is_file());
-    fs::remove_file(mirror_src.join("removed.h")).expect("remove obsolete header");
-    replace_mirror(&mirror_src, &mirror_dst);
-    assert!(!mirror_dst.join("removed.h").exists());
     fs::remove_dir_all(root).expect("remove fixture");
 }

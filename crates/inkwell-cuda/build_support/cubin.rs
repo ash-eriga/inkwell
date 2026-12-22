@@ -1,22 +1,36 @@
-use super::{lock, fingerprint, local_deps, collect_files, Path, PathBuf, fs, Command};
+use super::{fingerprint, local_deps, collect_files, Path, PathBuf, fs, Command};
 use super::cache::{cached, materialize, write_if_changed};
 
-pub(super) const NVCC_FLAGS: &[&str] = &[
-    "-O3", "-std=c++17", "-gencode", "arch=compute_61,code=sm_61", "-ccbin",
-];
+pub(super) const NVCC_FLAGS: &[&str] = &["-O3", "-std=c++17"];
 
 pub(super) const NVCC_ENV: &[&str] = &[
     "PATH", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CPATH", "CPLUS_INCLUDE_PATH",
     "COMPILER_PATH", "GCC_EXEC_PREFIX",
 ];
 
-#[expect(clippy::too_many_arguments, reason = "Compiler invocation uses separate tool, input, output and cache paths")]
-pub(super) fn nvcc_compile(cache: &Path, nvcc: &Path, gxx: &Path, src: &Path, mode: &str, out: &Path, includes: &[PathBuf], tools: Option<u64>) {
+/// Build nvcc `-gencode` flags for each requested architecture: native SASS
+/// (`code=sm_XX`) plus PTX (`code=compute_XX`) so newer GPUs can JIT.
+pub(super) fn gencode_flags(arches: &[String]) -> Vec<String> {
+    let mut flags = Vec::with_capacity(arches.len() * 4);
+    for arch in arches {
+        let cc = arch.strip_prefix("sm_").expect("parse_arches validates sm_XX");
+        flags.push("-gencode".to_owned());
+        flags.push(format!("arch=compute_{cc},code=sm_{cc}"));
+        flags.push("-gencode".to_owned());
+        flags.push(format!("arch=compute_{cc},code=compute_{cc}"));
+    }
+    flags
+}
+
+#[expect(clippy::too_many_arguments, reason = "Compiler invocation uses separate tool, input, output, cache and arch paths")]
+pub(super) fn nvcc_compile(cache: &Path, nvcc: &Path, gxx: &Path, src: &Path, mode: &str, out: &Path, includes: &[PathBuf], tools: Option<u64>, arches: &[String]) {
     let root = src.parent().and_then(Path::parent).expect("CUDA source root");
     let headers = ["kernels", "cubin"].iter().flat_map(|dir| collect_files(&root.join(dir), &["h", "cuh"])).collect::<Vec<_>>();
     let deps = local_deps(src, includes, &headers);
     let paths = std::iter::once(src).chain(deps.iter().map(PathBuf::as_path)).collect::<Vec<_>>();
+    let gencode = gencode_flags(arches);
     let mut flags = NVCC_FLAGS.to_vec();
+    flags.extend(gencode.iter().map(String::as_str));
     flags.extend([mode, "-o"]);
     let include_text = includes.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
     for include in &include_text {
@@ -28,7 +42,7 @@ pub(super) fn nvcc_compile(cache: &Path, nvcc: &Path, gxx: &Path, src: &Path, mo
     let artifact = dir.join(out.file_name().expect("CUDA artifact name"));
     if !artifact.is_file() {
         let mut cmd = Command::new(nvcc);
-        cmd.args(NVCC_FLAGS).arg(gxx);
+        cmd.args(NVCC_FLAGS).arg("-ccbin").arg(gxx).args(&gencode);
         for include in includes {
             cmd.arg("-I").arg(include);
         }
@@ -66,51 +80,4 @@ pub(super) fn embed(gxx: &Path, cache: &Path, name: &str, payload: &Path, tools:
         fs::rename(tmp, &obj).expect("publish cubin embed");
     });
     obj
-}
-
-pub(super) const Q4_ROOT: &str = "/home/ash/.cache/inkwell-q4c-build";
-
-pub(super) fn mirror(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).expect("create canonical Q4 CUDA include directory");
-    for entry in fs::read_dir(src).expect("read Q4 CUDA includes") {
-        let entry = entry.expect("read Q4 CUDA include entry");
-        let target = dst.join(entry.file_name());
-        if entry.file_type().expect("read Q4 CUDA include type").is_dir() {
-            mirror(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).expect("stage Q4 CUDA include");
-        }
-    }
-}
-
-pub(super) fn replace_mirror(src: &Path, dst: &Path) {
-    match fs::remove_dir_all(dst) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => panic!("clear canonical Q4 mirror: {e}"),
-    }
-    mirror(src, dst);
-}
-
-pub(super) fn q4_compile(cache: &Path, nvcc: &Path, gxx: &Path, manifest: &Path, src: &Path, outputs: &[(&str, &Path)], tools: Option<u64>) {
-    // nvcc's anonymous-namespace symbols include the source path. Keep the
-    // canonical spelling used by the driver lookups, but serialize staging
-    // and compilation even when the builds use different target directories.
-    let root = Path::new(Q4_ROOT);
-    if fs::create_dir_all(root.join("cubin")).is_err() {
-        println!("cargo:warning=Q4 CUDA staging unavailable; module lookup may fall back to clang kernels");
-        for &(mode, out) in outputs {
-            nvcc_compile(cache, nvcc, gxx, src, mode, out, &[manifest.join("kernels/include"), manifest.join("kernels")], tools);
-        }
-        return;
-    }
-    let _guard = lock(&root.join(".lock"));
-    for dir in ["kernels/exl3", "kernels/include"] {
-        replace_mirror(&manifest.join(dir), &root.join(dir));
-    }
-    let staged = root.join("cubin/exl3_q4_cubin.cu");
-    fs::copy(src, &staged).expect("stage Q4 CUDA source");
-    for &(mode, out) in outputs {
-        nvcc_compile(cache, nvcc, gxx, &staged, mode, out, &[root.join("kernels/include"), root.join("kernels")], tools);
-    }
 }

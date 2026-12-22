@@ -13,6 +13,12 @@
 
 #include "exl3_common.cuh"
 
+#ifdef INKWELL_Q4_EXTERN_C
+#define INKWELL_Q4_KERNEL extern "C"
+#else
+#define INKWELL_Q4_KERNEL
+#endif
+
 namespace {
 
 constexpr float PF_INV_SQRT128 = 0.08838834764831845f;
@@ -71,7 +77,7 @@ __device__ __forceinline__ void store_q8_warp(float (&v)[4], size_t at, int lane
 }
 
 // Four independent H128 segments per block, one complete warp per segment.
-__global__ void had_in_pf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ suh,
+INKWELL_Q4_KERNEL __global__ void had_in_pf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ suh,
                                  float* __restrict__ xh, int m, int k) {
     const int row = blockIdx.y;
     const int lane = threadIdx.x & 31;
@@ -123,7 +129,7 @@ __global__ void had_in_pf_kernel_q8(const float* __restrict__ x, const uint16_t*
 }
 
 // y[row] = svh .* (H128 * t[row]) / sqrt(128); four float4 lanes per warp.
-__global__ void had_out_pf_kernel(const float* __restrict__ tmat, const uint16_t* __restrict__ svh,
+INKWELL_Q4_KERNEL __global__ void had_out_pf_kernel(const float* __restrict__ tmat, const uint16_t* __restrict__ svh,
                                   float* __restrict__ y, int m, int n) {
     const int row = blockIdx.y;
     const int lane = threadIdx.x & 31;
@@ -248,7 +254,7 @@ __global__ void exl3_quant_f32_to_q8_k32(const float* x, int* packed, float2* sc
 // BM=32/BN=64 dense-tile core, 128 threads, 4x4 register tile. The strided
 // column map keeps each shared-memory scalar load contiguous across adjacent
 // lanes; the reference reduction order is preserved for every output.
-__global__ void __launch_bounds__(128) gemm_narrow_kernel(const uint32_t* __restrict__ trel,
+INKWELL_Q4_KERNEL __global__ void __launch_bounds__(128) gemm_narrow_kernel(const uint32_t* __restrict__ trel,
                                                           const float* __restrict__ x,
                                                           float* __restrict__ y, int M, int tk,
                                                           int tn, int ka, int hk) {
@@ -350,7 +356,7 @@ __global__ void __launch_bounds__(128) gemm_narrow_kernel(const uint32_t* __rest
 // BM=64/BN=64 dense-tile core, 128 threads, 4x8 register tile, double-buffered
 // smem; the strided column map makes each shared-memory scalar load contiguous
 // across adjacent lanes and preserves the reference reduction order.
-__global__ void __launch_bounds__(128) gemm_wide_kernel(const uint32_t* __restrict__ trel,
+INKWELL_Q4_KERNEL __global__ void __launch_bounds__(128) gemm_wide_kernel(const uint32_t* __restrict__ trel,
                                                         const float* __restrict__ x,
                                                         float* __restrict__ y, int M, int tk,
                                                         int tn, int ka, int hk) {
@@ -888,3 +894,5 @@ __global__ void __launch_bounds__(512, 1) exl3_gemm_pf_dp4a_bm128(
 }
 
 }  // namespace
+
+#undef INKWELL_Q4_KERNEL

@@ -21,13 +21,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 
 #include "../kernels/exl3/exl3_common.cuh"
 #include "../kernels/exl3/exl3_sgemv.cuh"
 #include "../kernels/exl3/exl3_moe_fused_k.cuh"
 #include "../kernels/exl3/exl3_moe_pascal.cuh"
+#define INKWELL_Q4_EXTERN_C 1
 #include "../kernels/exl3/exl3_prefill_k.cuh"
+#undef INKWELL_Q4_EXTERN_C
 #include "../kernels/exl3/hc_f16_k.cuh"
 
 #define Q4C_HC_WRAPPERS(M) \
@@ -103,9 +104,9 @@ __global__ void gemv_f16_kernel(const unsigned short* __restrict__ w,
     }
 }
 
-// Explicit instantiations: fix every kernel the launchers address by name
-// into this module's cubin (the anon-namespace instantiations reopen the
-// header's unnamed namespace; `__restrict__` is part of the parameter type).
+// Explicit instantiations: fix every templated kernel the launchers address
+// by name into this module's fatbin (`__restrict__` is part of the parameter
+// type). Named-namespace templates mangle deterministically across checkouts.
 template __global__ void exl3::sgemv::gemv_s<1>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::sgemv::gemv_s<2>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::sgemv::gemv_s<3>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
@@ -121,33 +122,39 @@ template __global__ void exl3::gemv_batch<4, true>(const uint32_t* __restrict__,
 template __global__ void exl3::gemv_batch<5, true>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::gemv_batch<4, false>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
 template __global__ void exl3::gemv_batch<5, false>(const uint32_t* __restrict__, const float* __restrict__, float* __restrict__, int, int, int, int);
-namespace {
-#define Q4C_GU_INST(NP) \
-    template __global__ void q4_moe_gate_up_kernel<NP>( \
-        const uint8_t* __restrict__, long long, const int* __restrict__, \
-        const int* __restrict__, const int* __restrict__, const int* __restrict__, \
-        const float* __restrict__, float* __restrict__, float* __restrict__, \
-        int, int, int, int, int, int, long long, long long, long long, \
-        long long, long long, long long);
-#define Q4C_DN_INST(NP) \
-    template __global__ void q4_moe_down_kernel<NP>( \
-        const uint8_t* __restrict__, long long, const int* __restrict__, \
-        const int* __restrict__, const int* __restrict__, const int* __restrict__, \
-        const float* __restrict__, float* __restrict__, \
-        int, int, int, int, int, int, long long, long long, long long);
-Q4C_GU_INST(1)
-Q4C_GU_INST(2)
-Q4C_GU_INST(3)
-Q4C_GU_INST(4)
-Q4C_GU_INST(5)
-Q4C_DN_INST(1)
-Q4C_DN_INST(2)
-Q4C_DN_INST(3)
-Q4C_DN_INST(4)
-Q4C_DN_INST(5)
-#undef Q4C_GU_INST
-#undef Q4C_DN_INST
-}  // namespace (reopens the header's unnamed namespace for instantiation)
+// Deterministic extern "C" entry points for the header kernels that live in
+// an unnamed namespace. The embedded fatbin carries SASS and PTX; explicit
+// names avoid nvcc's path-dependent anonymous-namespace mangling.
+#define Q4C_MOE_WRAPPERS(NP) \
+    extern "C" __global__ void __launch_bounds__(256) q4c_moe_gu_np##NP( \
+        const unsigned char* __restrict__ bank, long long slot_bytes, \
+        const int* __restrict__ item_slot, const int* __restrict__ item_pairs, \
+        const int* __restrict__ item_np, const int* __restrict__ seg, \
+        const float* __restrict__ x, float* __restrict__ gu, \
+        float* __restrict__ xh_buf, int rows, int n_use, int k, int n, \
+        int ka, int halfk, long long off_gt, long long off_gs, \
+        long long off_gv, long long off_ut, long long off_us, \
+        long long off_uv) { \
+        q4_moe_gate_up_body<NP, 0>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, \
+            x, gu, xh_buf, rows, n_use, k, n, ka, halfk, off_gt, off_gs, off_gv, \
+            off_ut, off_us, off_uv); \
+    } \
+    extern "C" __global__ void __launch_bounds__(256) q4c_moe_dn_np##NP( \
+        const unsigned char* __restrict__ bank, long long slot_bytes, \
+        const int* __restrict__ item_slot, const int* __restrict__ item_pairs, \
+        const int* __restrict__ item_np, const int* __restrict__ seg, \
+        const float* __restrict__ act, float* __restrict__ dn, int rows, \
+        int n_use, int k, int n, int ka, int halfk, long long off_t, \
+        long long off_suh, long long off_svh) { \
+        q4_moe_down_body<NP>(bank, slot_bytes, item_slot, item_pairs, item_np, seg, \
+            act, dn, rows, n_use, k, n, ka, halfk, off_t, off_suh, off_svh); \
+    }
+Q4C_MOE_WRAPPERS(1)
+Q4C_MOE_WRAPPERS(2)
+Q4C_MOE_WRAPPERS(3)
+Q4C_MOE_WRAPPERS(4)
+Q4C_MOE_WRAPPERS(5)
+#undef Q4C_MOE_WRAPPERS
 
 template __global__ void exl3::sgemv::gemv_s_rate<1, 2, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<1, 3, 0>(const uint32_t*, const float*, float*, int, int);
@@ -234,30 +241,6 @@ static CUfunction find(CUmodule mod, const char* name) {
     return f;
 }
 
-static CUfunction find_anon(CUmodule mod, const char* suffix) {
-    if (CUfunction f = find(mod, suffix)) return f;
-    const size_t slen = strlen(suffix);
-    const unsigned char* base = ink_q4c_cubin_start;
-    const size_t total = static_cast<size_t>(ink_q4c_cubin_end - ink_q4c_cubin_start);
-    const unsigned char* p = base;
-    while (p < base + total) {
-        const size_t rem = static_cast<size_t>((base + total) - p);
-        const void* hit = memchr(p, static_cast<unsigned char>(suffix[0]), rem);
-        if (!hit) break;
-        const unsigned char* q = static_cast<const unsigned char*>(hit);
-        if (static_cast<size_t>((base + total) - q) > slen
-            && memcmp(q, suffix, slen) == 0 && q[slen] == 0) {
-            const unsigned char* s = q;
-            while (s > base && s[-1] != 0) --s;
-            if (static_cast<size_t>(q - s) >= 4 && memcmp(s, "_ZN", 3) == 0) {
-                if (CUfunction f = find(mod, reinterpret_cast<const char*>(s))) return f;
-            }
-        }
-        p = q + 1;
-    }
-    return nullptr;
-}
-
 extern "C" int inkwell_q4c_init() {
     if (g_q4c.state) return g_q4c.state == 1;
     g_q4c.state = 2;
@@ -292,22 +275,14 @@ extern "C" int inkwell_q4c_init() {
         ok &= (g_q4c.f16_rs8192[i] = find(g_q4c.mod, f16_rs8_names[i])) != nullptr;
         ok &= (g_q4c.f16_rs2048[i] = find(g_q4c.mod, f16_rs2_names[i])) != nullptr;
     }
-    ok &= (g_q4c.had_in_pf = find_anon(g_q4c.mod, "16had_in_pf_kernelEPKfPKtPfii")) != nullptr;
-    ok &= (g_q4c.had_out_pf = find_anon(g_q4c.mod, "17had_out_pf_kernelEPKfPKtPfii")) != nullptr;
-    ok &= (g_q4c.gemm_narrow = find_anon(g_q4c.mod, "18gemm_narrow_kernelEPKjPKfPfiiiii")) != nullptr;
-    ok &= (g_q4c.gemm_wide = find_anon(g_q4c.mod, "16gemm_wide_kernelEPKjPKfPfiiiii")) != nullptr;
+    ok &= (g_q4c.had_in_pf = find(g_q4c.mod, "had_in_pf_kernel")) != nullptr;
+    ok &= (g_q4c.had_out_pf = find(g_q4c.mod, "had_out_pf_kernel")) != nullptr;
+    ok &= (g_q4c.gemm_narrow = find(g_q4c.mod, "gemm_narrow_kernel")) != nullptr;
+    ok &= (g_q4c.gemm_wide = find(g_q4c.mod, "gemm_wide_kernel")) != nullptr;
     static const char* gu_names[5] = {
-        "21q4_moe_gate_up_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "21q4_moe_gate_up_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "21q4_moe_gate_up_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "21q4_moe_gate_up_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx",
-        "21q4_moe_gate_up_kernelILi5EEEvPKhxPKiS4_S4_S4_PKfPfS7_iiiiiixxxxxx"};
+        "q4c_moe_gu_np1", "q4c_moe_gu_np2", "q4c_moe_gu_np3", "q4c_moe_gu_np4", "q4c_moe_gu_np5"};
     static const char* dn_names[5] = {
-        "18q4_moe_down_kernelILi1EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "18q4_moe_down_kernelILi2EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "18q4_moe_down_kernelILi3EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "18q4_moe_down_kernelILi4EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx",
-        "18q4_moe_down_kernelILi5EEEvPKhxPKiS4_S4_S4_PKfPfiiiiiixxx"};
+        "q4c_moe_dn_np1", "q4c_moe_dn_np2", "q4c_moe_dn_np3", "q4c_moe_dn_np4", "q4c_moe_dn_np5"};
     static const char* mb_s_names[4] = {
         "_ZN4exl35sgemv6gemv_sILi2EEEvPKjPKfPfiiii",
         "_ZN4exl35sgemv6gemv_sILi3EEEvPKjPKfPfiiii",
@@ -324,8 +299,8 @@ extern "C" int inkwell_q4c_init() {
         "_ZN4exl310gemv_batchILi4ELb0EEEvPKjPKfPfiiii",
         "_ZN4exl310gemv_batchILi5ELb0EEEvPKjPKfPfiiii"};
     for (int i = 0; i < 5; ++i) {
-        ok &= (g_q4c.moe_gu[i] = find_anon(g_q4c.mod, gu_names[i])) != nullptr;
-        ok &= (g_q4c.moe_dn[i] = find_anon(g_q4c.mod, dn_names[i])) != nullptr;
+        ok &= (g_q4c.moe_gu[i] = find(g_q4c.mod, gu_names[i])) != nullptr;
+        ok &= (g_q4c.moe_dn[i] = find(g_q4c.mod, dn_names[i])) != nullptr;
     }
     for (int i = 0; i < 4; ++i) {
         ok &= (g_q4c.gemv_mb_s[i] = find(g_q4c.mod, mb_s_names[i])) != nullptr;
