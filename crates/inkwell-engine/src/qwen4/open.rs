@@ -1,4 +1,4 @@
-use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
+use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, mtp, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
 
 impl Engine {
     /// Open the Qwen4 checkpoint named by `INKWELL_MODEL` (a directory).
@@ -30,6 +30,7 @@ impl Engine {
         };
         check_geometry(cfg)?;
         let drafts = runtime.qwen4().mtp_drafts;
+        let adaptive_mtp = runtime.qwen4().adaptive_mtp && drafts > 0;
         let reclaim_mtp = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.reclaim_mtp);
         if reclaim_mtp && drafts > 0 {
             return Err(Error::Invalid(
@@ -247,6 +248,11 @@ impl Engine {
                 total / mib(1),
             );
         }
+        let fill_draws_per_row = if dp.is_some() {
+            0
+        } else {
+            w.config.n_layer as usize * w.config.n_expert_used as usize
+        };
         let mut engine = Self {
             w,
             gpu,
@@ -270,11 +276,16 @@ impl Engine {
             mtp_embed_cache: vec![None; 2048],
             samp_scratch: SamplerScratch::new(64),
             drafts,
+            mtp_adaptive: adaptive_mtp.then(|| mtp::Adaptive::new(drafts, fill_draws_per_row)),
             min_draft_prob: runtime.qwen4().mtp_policy.min_draft_prob,
             reclaim_mtp,
             prefill_rows,
             force_reject: inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.force_reject),
             h2d_ev: CudaEvent::dependency()?,
+            h2d_evs: (0..moe::MAX_FILL_CHUNKS)
+                .map(|_| CudaEvent::dependency())
+                .collect::<Result<Vec<_>>>()?,
+            group_fills: std::sync::atomic::AtomicU64::new(0),
         };
         // The staging stream must be quiet before the event sees first use.
         engine.gpu.streams.h2d.synchronize()?;

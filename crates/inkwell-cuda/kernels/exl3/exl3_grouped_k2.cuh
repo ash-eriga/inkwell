@@ -1,14 +1,6 @@
 namespace {
-__device__ __forceinline__ unsigned grouped_k2_mul16(unsigned state) {
-    unsigned r;
-    asm("{\n\t.reg .u16 lo, hi;\n\t.reg .u32 t, p;\n\tmov.b32 {lo, hi}, %1;\n\tmul.wide.u16 t, lo, 0xd12d;\n\tmul.wide.u16 p, lo, 0x83dc;\n\tmov.b32 p, {0, p};\n\tadd.u32 %0, p, t;\n\t}"
-        : "=r"(r)
-        : "r"(state));
-    return r;
-}
-
 __device__ __forceinline__ unsigned grouped_k2_q8(unsigned state) {
-    const int v = static_cast<int>(exl3::bytesum_u32(grouped_k2_mul16(state), 0u)) - 510;
+    const int v = static_cast<int>(exl3::bytesum_u32(exl3::mul16_low(state), 0u)) - 510;
     // The parity bit implements ties-to-even at a half-integer.
     const int q = (v + 1 + ((v >> 2) & 1)) >> 2;
     return static_cast<unsigned>(max(-127,min(127,q))) & 255u;

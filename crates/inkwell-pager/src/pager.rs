@@ -426,6 +426,12 @@ impl Pager {
         std::mem::take(&mut self.evictions)
     }
 
+    /// Drop the eviction log without replaying it (the host pager path
+    /// never mirrors evictions into a device dispatch table).
+    pub fn clear_evictions(&mut self) {
+        self.evictions.clear();
+    }
+
     /// Consume the fill plan: one `(layer, expert, slot)` entry per pending
     /// fill, in the order the pager produced them.
     ///

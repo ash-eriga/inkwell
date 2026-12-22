@@ -62,6 +62,7 @@ pub fn route_ids(
     pager.resolve_into(layer, &ids_u32, &mut slots);
     let mut fills: Vec<(u32, u32, u32)> = Vec::new();
     pager.drain_fills(&mut fills);
+    pager.clear_evictions();
     profile::count("moe_fills", fills.len() as u64);
     profile::mark("moe_pager", compute)?;
     Ok(Route {
@@ -107,6 +108,7 @@ pub fn experts_forward(
     h2d: &CudaStream,
     compute: &CudaStream,
     ev: &CudaEvent,
+    evs: &[CudaEvent],
     scratch: &Scratch,
     dp: Option<&Dp>,
 ) -> Result<()> {
@@ -117,7 +119,7 @@ pub fn experts_forward(
         && !*NO_FUSED.get_or_init(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_NOFUSED").is_ok());
     if fused {
         run_fused(
-            w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev,
+            w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev, evs,
             scratch, dp,
         )?;
         profile::mark("moe_chain", compute)?;
@@ -170,7 +172,7 @@ pub fn experts_forward(
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream,
     // host copies in parallel).
     if !route.staged {
-        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, route.scan)?;
+        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, route.scan, None)?;
     }
     // The bank writes land on the h2d stream; the event the compute stream
     // waits on orders them before the miss decodes below read the bank, and

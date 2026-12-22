@@ -107,6 +107,10 @@ pub struct Ctx<'a> {
     /// the h2d-completion event the compute stream waits on (the `MoE` miss
     /// copies' ordering point)
     pub h2d_ev: &'a CudaEvent,
+    /// per-chunk fill completion events (overlapped `MoE` decode)
+    pub h2d_evs: &'a [CudaEvent],
+    /// optional per-pass host-pager fill counter
+    pub fills: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for Ctx<'_> {
@@ -155,10 +159,10 @@ pub(crate) fn run_layers(
         return Err(Error::Invalid("tiled prefill scratch does not support the head".into()));
     }
     // graphs pay off at decode row counts only: a prefill chunk's launch
-    // overhead is already amortized over its rows. Single-row passes only:
-    // the M=4 verify enqueues a cross-stream `h2d_ev` wait right before the
-    // first segment-4 capture, and a capture that inherits the unrecorded
-    // dependency crashes on replay (CUDA 700, deterministic at M=4).
+    // overhead is already amortized over its rows, and tiled prefill scratch
+    // is transient (it has no head planes). Decode/verify batches of
+    // 1..=MAX_ROWS share the persistent scratch, weights and state, so every
+    // static segment is pointer-stable and replayable for rows 2..=MAX_ROWS.
     let segs_on = graph_eligible((ctx.scratch.has_head() && plan.graphs.on()).then_some(rows));
     for il in 0..ctx.w.config.n_layer {
         if cancelled() {
@@ -242,7 +246,7 @@ pub(super) fn run_layer(
             pager.drain_fills(&mut pf_fills);
             pf_slots.extend(pf_fills.iter().map(|&(_, _, slot)| slot));
             let geom = &ctx.w.expert_geom[il as usize];
-            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }))?;
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }), None)?;
             ctx.h2d_ev.record(ctx.h2d)?;
         }
     }
@@ -301,13 +305,16 @@ pub(super) fn run_layer(
             ctx.ring,
             ctx.compute,
         )?;
+        if let Some(fills) = ctx.fills {
+            fills.fetch_add(route.fills.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         route.scan = matches!(mode, LayerMode::Prefill { scan: true });
         route.inflight_slots = pf_slots;
-        // Eagerly stage remaining misses on h2d BEFORE ffn_shared so they
-        // overlap both ffn_shared and the wave-0 VRAM-hit experts.
-        if !route.fills.is_empty() {
+        // Eagerly stage remaining misses before ffn_shared on prefill; decode
+        // leaves staging to run_fused so wave-0 overlaps chunked H2D fills.
+        if rows > 5 && !route.fills.is_empty() {
             let geom = &ctx.w.expert_geom[il as usize];
-            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &route.fills, ctx.ring, ctx.h2d, dp, route.scan)?;
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &route.fills, ctx.ring, ctx.h2d, dp, route.scan, None)?;
             ctx.h2d_ev.record(ctx.h2d)?;
             route.staged = true;
         }
@@ -347,6 +354,7 @@ pub(super) fn run_layer(
             ctx.h2d,
             ctx.compute,
             ctx.h2d_ev,
+            ctx.h2d_evs,
             ctx.scratch,
             dp,
         ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;
@@ -449,11 +457,14 @@ use transfer::{need, d2h_i32, d2h_f32, h2d_f32};
 static ATTN_ONLINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 fn graph_eligible(rows: Option<usize>) -> bool {
-    rows == Some(1)
+    rows.is_some_and(|rows| (1..=super::MAX_ROWS).contains(&rows))
 }
 
 #[test]
-fn transient_scratch_cannot_capture_single_row_tail() {
+fn graph_eligibility_covers_decode_rows_and_rejects_transient_scratch() {
     assert!(!graph_eligible(None));
-    assert!(graph_eligible(Some(1)));
+    for rows in 1..=super::MAX_ROWS {
+        assert!(graph_eligible(Some(rows)));
+    }
+    assert!(!graph_eligible(Some(super::MAX_ROWS + 1)));
 }

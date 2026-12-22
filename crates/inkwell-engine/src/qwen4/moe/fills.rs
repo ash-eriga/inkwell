@@ -1,4 +1,4 @@
-use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, PinnedRing, CudaStream, Dp, Result, sys, PinnedBlock, profile, fill_block};
+use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, PinnedRing, CudaStream, CudaEvent, Dp, Error, Result, sys, PinnedBlock, profile, fill_block};
 
 /// A raw destination pointer into a pinned ring block.
 ///
@@ -24,6 +24,62 @@ impl SlotDst {
 // outside the writing threads' joined scope and the enqueued copies.
 unsafe impl Send for SlotDst {}
 
+/// Tracks one event per chunk of a layer's fills. The chunks are fixed
+/// slices of the fill list; `push` is called once per enqueued copy, and the
+/// chunk's completion event is recorded on the H2D stream as soon as its last
+/// slot has been queued (regardless of staging order).
+pub struct ChunkSink<'a> {
+    events: &'a [CudaEvent],
+    h2d: &'a CudaStream,
+    slots: Vec<Vec<u32>>,
+    remaining: Vec<usize>,
+    recorded: Vec<bool>,
+}
+
+impl<'a> ChunkSink<'a> {
+    pub(super) fn new(fills: &[(u32, u32, u32)], events: &'a [CudaEvent], h2d: &'a CudaStream, target: usize) -> Self {
+        let count = target.min(events.len()).max(1).min(fills.len().max(1));
+        let chunk_size = fills.len().div_ceil(count).max(1);
+        let slots: Vec<Vec<u32>> = fills.chunks(chunk_size)
+            .map(|chunk| chunk.iter().map(|&(_, _, slot)| slot).collect())
+            .collect();
+        let remaining = slots.iter().map(Vec::len).collect();
+        let recorded = vec![false; slots.len()];
+        Self { events, h2d, slots, remaining, recorded }
+    }
+
+    pub(super) fn slots(&self) -> &[Vec<u32>] {
+        &self.slots
+    }
+
+    pub(super) fn push(&mut self, slot: u32) -> Result<()> {
+        let Some(ci) = self.slots.iter().position(|chunk| chunk.contains(&slot)) else {
+            return Err(Error::Invalid(format!("fill slot {slot} outside its chunk plan")));
+        };
+        self.remaining[ci] = self.remaining[ci]
+            .checked_sub(1)
+            .ok_or_else(|| Error::Invalid(format!("fill slot {slot} enqueued twice")))?;
+        if self.remaining[ci] == 0 && !self.recorded[ci] {
+            let Some(event) = self.events.get(ci) else {
+                return Err(Error::Invalid(format!("fill chunk {ci} has no completion event")));
+            };
+            event.record(self.h2d)?;
+            self.recorded[ci] = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(self) -> Result<Vec<Vec<u32>>> {
+        if let Some(i) = self.remaining.iter().position(|&left| left != 0) {
+            return Err(Error::Invalid(format!("fill chunk {i} never completed staging")));
+        }
+        if let Some(i) = self.recorded.iter().position(|&done| !done) {
+            return Err(Error::Invalid(format!("fill chunk {i} has no completion event")));
+        }
+        Ok(self.slots)
+    }
+}
+
 /// Stage `fills` in parallel: allocate one pinned slot block per miss, copy
 /// the nine mmap pieces into the blocks on a small thread pool (the copies
 /// are disjoint and dominate warm-cache fill latency), then enqueue the H2D
@@ -45,6 +101,7 @@ pub(crate) fn stage_fills(
     h2d: &CudaStream,
     dp: Option<&Dp>,
     scan: bool,
+    mut chunks: Option<&mut ChunkSink<'_>>,
 ) -> Result<()> {
     if fills.is_empty() {
         return Ok(());
@@ -65,9 +122,110 @@ pub(crate) fn stage_fills(
                     sys::MEMCPY_H2D,
                     h2d.raw(),
                 )?;
+                if let Some(sink) = chunks.as_deref_mut() {
+                    sink.push(slot)?;
+                }
             }
         }
         return Ok(());
+    }
+    let md = &w.dir;
+    if let Some(cache) = &sources.smart {
+        // Stage chunk by chunk in plan order so each chunk's completion event
+        // fires before later chunks' copies, even though the cache serves
+        // direct leases first inside a chunk.
+        let chunk_slots: Vec<Vec<u32>> = match chunks.as_deref() {
+            Some(sink) => sink.slots().to_vec(),
+            None => vec![fills.iter().map(|&(_, _, slot)| slot).collect()],
+        };
+        let expert_of = |slot: u32| fills.iter()
+            .find(|&&(_, _, s)| s == slot)
+            .map(|&(_, expert, _)| expert)
+            .expect("fill slot present in the fill list");
+        let mut stage = || -> Result<()> {
+            let mut guard = cache.lock().expect("smart cache poisoned");
+            guard.reap_direct()?;
+            guard.sample(crate::smart_mem::Sample::Throttled);
+            let enqueue = |slot: u32, block: &PinnedBlock| -> Result<()> {
+                let dst = bank.range(slot as usize * slot_bytes, slot_bytes);
+                sys::memcpy_async(dst.as_ptr().cast(), block.ptr().cast(), slot_bytes,
+                    sys::MEMCPY_H2D, h2d.raw())?;
+                Ok(())
+            };
+            let mut direct_hits = 0usize;
+            let mut resident_hits = 0usize;
+            for chunk in &chunk_slots {
+                let mut direct = Vec::new();
+                let mut remaining = Vec::new();
+                for &slot in chunk {
+                    let expert = expert_of(slot);
+                    if let Some(lease) = guard.lease_direct((layer, expert)) {
+                        direct.push((slot, lease));
+                    } else {
+                        remaining.push((expert, slot));
+                    }
+                }
+                for (slot, lease) in direct {
+                    let transfer = lease.enqueue(&bank.range(slot as usize * slot_bytes, slot_bytes), h2d)?;
+                    guard.retain_direct(transfer);
+                    direct_hits += 1;
+                    if let Some(sink) = chunks.as_deref_mut() { sink.push(slot)?; }
+                }
+                let (resident, cold): (Vec<_>, Vec<_>) = remaining.into_iter()
+                    .partition(|&(expert, _)| guard.has_hit((layer, expert)));
+                resident_hits += resident.len();
+                if sources.fill_threads > 1 && resident.len() >= 2 {
+                    let mut pool = sources.fill_pool.as_ref().expect("enabled copy pool")
+                        .lock().expect("expert copy pool poisoned");
+                    for wave in resident.chunks(sources.fill_threads) {
+                        let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
+                            .collect::<Result<Vec<_>>>()?;
+                        for &(expert, _) in wave { guard.touch_hit((layer, expert)); }
+                        pool.copy_wave(wave.iter().zip(blocks.iter_mut().map(PinnedBlock::as_mut_slice))
+                            .map(|(&(expert, _), dst)| (guard.resident_bytes((layer, expert), dst.len()), dst)));
+                        for (&(_, slot), block) in wave.iter().zip(&blocks) {
+                            enqueue(slot, block)?;
+                            if let Some(sink) = chunks.as_deref_mut() { sink.push(slot)?; }
+                        }
+                    }
+                } else {
+                    for (expert, slot) in resident {
+                        let mut block = ring.alloc(slot_bytes)?;
+                        let hit = guard.copy_hit((layer, expert), block.as_mut_slice());
+                        debug_assert!(hit);
+                        enqueue(slot, &block)?;
+                        if let Some(sink) = chunks.as_deref_mut() { sink.push(slot)?; }
+                    }
+                }
+                for wave in cold.chunks(8) {
+                    #[cfg(target_os = "linux")]
+                    md.prefetch_tensors(wave.iter().flat_map(|&(expert, _)| sources.get(layer, expert)));
+                    for &(expert, slot) in wave {
+                        let mut block = ring.alloc(slot_bytes)?;
+                        let host = block.as_mut_slice();
+                        if fill_block(md, sources, geom, layer, expert, host)? {
+                            sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        let admitted = if (slot as usize) < sources.exclusive_slots { false }
+                            else if scan { guard.admit_scan((layer, expert), host) }
+                            else { guard.admit((layer, expert), host) };
+                        if admitted || (slot as usize) < sources.exclusive_slots {
+                            md.advise_dontneed_tensors(sources.get(layer, expert).iter());
+                        }
+                        enqueue(slot, &block)?;
+                        if let Some(sink) = chunks.as_deref_mut() { sink.push(slot)?; }
+                    }
+                }
+            }
+            profile::count("ram_lookups", fills.len() as u64);
+            profile::count("ram_direct_hits", direct_hits as u64);
+            profile::count("ram_hits", (direct_hits + resident_hits) as u64);
+            Ok(())
+        };
+        return stage().inspect_err(|_| {
+            // Earlier fills may already be queued without the caller's event.
+            let _ = h2d.synchronize();
+        });
     }
     // the copies are disjoint and host-bandwidth-bound; a layer visit has
     // only a handful of misses, so stay single-threaded below a batch whose
@@ -79,84 +237,6 @@ pub(crate) fn stage_fills(
     } else {
         1
     };
-    let md = &w.dir;
-    if let Some(cache) = &sources.smart {
-        let mut stage = || -> Result<()> {
-            let mut guard = cache.lock().expect("smart cache poisoned");
-            guard.reap_direct()?;
-            guard.sample(crate::smart_mem::Sample::Throttled);
-            let enqueue = |slot: u32, block: &PinnedBlock| -> Result<()> {
-                let dst = bank.range(slot as usize * slot_bytes, slot_bytes);
-                sys::memcpy_async(dst.as_ptr().cast(), block.ptr().cast(), slot_bytes,
-                    sys::MEMCPY_H2D, h2d.raw())?;
-                Ok(())
-            };
-            let mut direct = Vec::new();
-            let mut remaining = Vec::new();
-            for &(_, expert, slot) in fills {
-                if let Some(lease) = guard.lease_direct((layer, expert)) {
-                    direct.push((slot, lease));
-                } else {
-                    remaining.push((expert, slot));
-                }
-            }
-            drop(guard);
-            let mut transfers = Vec::with_capacity(direct.len());
-            for (slot, lease) in direct {
-                transfers.push(lease.enqueue(&bank.range(slot as usize * slot_bytes, slot_bytes), h2d)?);
-            }
-            let mut guard = cache.lock().expect("smart cache poisoned");
-            let direct_hits = transfers.len();
-            for transfer in transfers { guard.retain_direct(transfer); }
-            profile::count("ram_lookups", fills.len() as u64);
-            profile::count("ram_direct_hits", direct_hits as u64);
-            let (resident, cold): (Vec<_>, Vec<_>) = remaining.into_iter()
-                .partition(|&(expert, _)| guard.has_hit((layer, expert)));
-            profile::count("ram_hits", (direct_hits + resident.len()) as u64);
-            if sources.fill_threads > 1 && resident.len() >= 2 {
-                let mut pool = sources.fill_pool.as_ref().expect("enabled copy pool")
-                    .lock().expect("expert copy pool poisoned");
-                for wave in resident.chunks(sources.fill_threads) {
-                    let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
-                        .collect::<Result<Vec<_>>>()?;
-                    for &(expert, _) in wave { guard.touch_hit((layer, expert)); }
-                    pool.copy_wave(wave.iter().zip(blocks.iter_mut().map(PinnedBlock::as_mut_slice))
-                        .map(|(&(expert, _), dst)| (guard.resident_bytes((layer, expert), dst.len()), dst)));
-                    for (&(_, slot), block) in wave.iter().zip(&blocks) { enqueue(slot, block)?; }
-                }
-            } else {
-                for (expert, slot) in resident {
-                    let mut block = ring.alloc(slot_bytes)?;
-                    let hit = guard.copy_hit((layer, expert), block.as_mut_slice());
-                    debug_assert!(hit);
-                    enqueue(slot, &block)?;
-                }
-            }
-            for wave in cold.chunks(8) {
-                #[cfg(target_os = "linux")]
-                md.prefetch_tensors(wave.iter().flat_map(|&(expert, _)| sources.get(layer, expert)));
-                for &(expert, slot) in wave {
-                    let mut block = ring.alloc(slot_bytes)?;
-                    let host = block.as_mut_slice();
-                    if fill_block(md, sources, geom, layer, expert, host)? {
-                        sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    let admitted = if (slot as usize) < sources.exclusive_slots { false }
-                        else if scan { guard.admit_scan((layer, expert), host) }
-                        else { guard.admit((layer, expert), host) };
-                    if admitted || (slot as usize) < sources.exclusive_slots {
-                        md.advise_dontneed_tensors(sources.get(layer, expert).iter());
-                    }
-                    enqueue(slot, &block)?;
-                }
-            }
-            Ok(())
-        };
-        return stage().inspect_err(|_| {
-            // Earlier fills may already be queued without the caller's event.
-            let _ = h2d.synchronize();
-        });
-    }
     let mut blocks = (0..fills.len()).map(|_| ring.alloc(slot_bytes)).collect::<Result<Vec<_>>>()?;
     let mut pool = sources.hot.as_ref().map(|p| p.lock().expect("expert cache poisoned"));
     let hits = pool.as_mut().map(|pool| {
@@ -232,6 +312,9 @@ pub(crate) fn stage_fills(
                 sys::MEMCPY_H2D,
                 h2d.raw(),
             )?;
+        }
+        if let Some(sink) = chunks.as_deref_mut() {
+            sink.push(slot)?;
         }
     }
     Ok(())

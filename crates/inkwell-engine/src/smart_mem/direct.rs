@@ -27,7 +27,7 @@ impl Direct {
 
     fn configure(&mut self, slots: usize, stride: usize) {
         if slots == 0 { return; }
-        let Ok(events) = (0..256).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>() else { return; };
+        let Ok(events) = (0..1024).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>() else { return; };
         let Ok(free) = PinnedBlock::fixed_pool(slots, stride) else { return; };
         self.free = free;
         self.events = events;
@@ -96,8 +96,9 @@ impl SmartMemory {
 }
 
 fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: usize, reserve: usize) -> usize {
-    let cap = cap_mib.unwrap_or(4096).saturating_mul(MIB);
-    let spare = available.saturating_sub(reserve).saturating_sub(512 * MIB);
+    let cap = cap_mib.unwrap_or(5120).saturating_mul(MIB);
+    let headroom = if cap_mib.is_some() { 512 * MIB } else { 1024 * MIB };
+    let spare = available.saturating_sub(reserve).saturating_sub(headroom);
     total.min(cap.min(spare) / stride)
 }
 

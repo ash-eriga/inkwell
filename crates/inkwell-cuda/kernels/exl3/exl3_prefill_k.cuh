@@ -507,7 +507,7 @@ __global__ void exl3_dequant_to_q8_kernel(
             paired ? a >> (16 - g.s3) : b >> (16 - g.s1)};
 #pragma unroll
         for (int i = 0; i < 4; ++i)
-            v[p][i] = exl3::q8_weight(exl3::bytesum_u32((state[i] & 65535u) * 0x83DCD12Du, 0u));
+            v[p][i] = exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(state[i]), 0u));
     }
     const auto pack = [&](int p, int i) {
         return v[p][i] | (v[p][i+1] << 8) | (v[p+1][i] << 16) | (v[p+1][i+1] << 24);
@@ -708,7 +708,7 @@ __global__ void __launch_bounds__(256, 2) exl3_gemm_pf_dp4a(
             const unsigned b = paired ? a : __funnelshift_l(
                 r[3], r[2], geo.d2);
             const auto q = [](unsigned v) {
-                return exl3::q8_weight(exl3::bytesum_u32((v & 65535u) * 0x83DCD12Du, 0u));
+                return exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(v), 0u));
             };
             f[0] = q(a >> 16);
             f[1] = q(a >> (16-geo.s1));
@@ -822,7 +822,7 @@ __global__ void __launch_bounds__(512, 1) exl3_gemm_pf_dp4a_bm128(
             const unsigned b = paired ? a : __funnelshift_l(
                 r[3], r[2], geo.d2);
             const auto q = [](unsigned v) {
-                return exl3::q8_weight(exl3::bytesum_u32((v & 65535u) * 0x83DCD12Du, 0u));
+                return exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(v), 0u));
             };
             f[0] = q(a >> 16);
             f[1] = q(a >> (16-geo.s1));

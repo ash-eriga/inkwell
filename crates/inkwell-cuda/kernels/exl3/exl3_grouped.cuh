@@ -128,8 +128,8 @@ __global__ void __launch_bounds__(128) grouped_moe_dp4a(const char* bank, const 
                     const unsigned bb = paired ? a : __funnelshift_l(ring[geo.m1b], ring[geo.m0b], geo.d2);
                     const unsigned v0 = chunk == 0 ? a >> 16 : paired ? a >> (16-geo.s2) : bb >> 16;
                     const unsigned v1 = chunk == 0 ? a >> (16-geo.s1) : paired ? a >> (16-geo.s3) : bb >> (16-geo.s1);
-                    packed |= exl3::q8_weight(exl3::bytesum_u32((v0 & 65535u)*0x83DCD12Du,0u)) << (16*g);
-                    packed |= exl3::q8_weight(exl3::bytesum_u32((v1 & 65535u)*0x83DCD12Du,0u)) << (16*g+8);
+                    packed |= exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(v0),0u)) << (16*g);
+                    packed |= exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(v1),0u)) << (16*g+8);
                 }
                 w[stage][j][tid] = static_cast<int>(packed);
             }
@@ -178,7 +178,7 @@ __device__ __forceinline__ uint4 grouped_fetch_windows(
 }
 
 __device__ __forceinline__ unsigned grouped_q8_window(unsigned state) {
-    return exl3::q8_weight(exl3::bytesum_u32((state & 65535u)*0x83DCD12Du, 0u));
+    return exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(state), 0u));
 }
 
 __device__ __forceinline__ uint2 grouped_unpack_windows(

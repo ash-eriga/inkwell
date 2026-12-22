@@ -127,6 +127,8 @@ pub struct Engine {
     pub samp_scratch: SamplerScratch,
     /// speculative drafts per group (1..=3)
     pub drafts: usize,
+    /// live draft-depth policy; `None` when `INKWELL_MTP_DRAFTS` fixes the depth
+    pub(crate) mtp_adaptive: Option<mtp::Adaptive>,
     min_draft_prob: f64,
     reclaim_mtp: bool,
     prefill_rows: usize,
@@ -134,6 +136,10 @@ pub struct Engine {
     pub force_reject: bool,
     /// the h2d-completion event the `MoE` miss copies are ordered by
     pub h2d_ev: CudaEvent,
+    /// per-chunk fill completion events for overlapped `MoE` decode
+    pub h2d_evs: Vec<CudaEvent>,
+    /// host-pager fills accumulated during the current verify group
+    pub(crate) group_fills: std::sync::atomic::AtomicU64,
 }
 
 impl Drop for Engine {
