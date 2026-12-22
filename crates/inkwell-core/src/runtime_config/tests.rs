@@ -94,3 +94,15 @@ fn numeric_and_enum_settings_reject_invalid_explicit_values() {
     assert_eq!(config.loopcd().mode, LoopCdMode::Hidden);
     assert_eq!(config.loopcd().omega.map(f32::to_bits), Some(0.5_f32.to_bits()));
 }
+
+#[test]
+fn inkling_prefill_chunk_is_bounded() {
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert_eq!(defaults.inkling().prefill_chunk, 128);
+    let off = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "0")]).expect("off");
+    assert_eq!(off.inkling().prefill_chunk, 0);
+    let max = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "128")]).expect("max");
+    assert_eq!(max.inkling().prefill_chunk, 128);
+    let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "129")]).expect_err("over max");
+    assert!(err.to_string().contains("INKWELL_INK_PREFILL_CHUNK"));
+}

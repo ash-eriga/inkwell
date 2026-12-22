@@ -1,4 +1,4 @@
-use super::Inputs;
+use super::{Inputs, Result};
 
 /// Graph switches.
 #[derive(Debug, Clone, Copy, Default)]
@@ -90,11 +90,14 @@ pub struct InklingConfigPolicy {
     pub graph_policy: InklingGraphPolicy,
     /// Enabled unless `INKWELL_NO_RMS_MUL3` is set.
     pub rms_mul3: bool,
+    /// Chunked Inkling prefill size in tokens; 0 disables the chunked path.
+    pub prefill_chunk: usize,
 }
 
-pub(super) fn parse(input: &Inputs) -> InklingConfigPolicy {
+pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let present = |key| input.present(key);
-    InklingConfigPolicy {
+    let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=128)?.unwrap_or(128);
+    Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
                     dense_fuse: !present("INKWELL_NO_DENSE_FUSE"),
@@ -128,5 +131,6 @@ pub(super) fn parse(input: &Inputs) -> InklingConfigPolicy {
                     visit_graph: !present("INKWELL_NO_VISIT_GRAPH"),
                 },
                 rms_mul3: !present("INKWELL_NO_RMS_MUL3"),
-            }
+                prefill_chunk,
+            })
 }
