@@ -14,13 +14,22 @@ Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB 
 | `prefill-turn-v1` | 1,484 non-cyclic real tokens; 0 cached prefix tokens; 6/6 ID extractions | **252.29 tok/s warm** (Q2–Q4 median, 0 B SSD reads); **122.69 tok/s cold Q1** |
 | `pi-html-v1` | Pi 1.10.0 three-turn HTML bug fix; 79/79 Chromium desktop/mobile checks | **20.47 s end to end**; **1.02 s final visible TTFT** |
 
-### What's New in v0.2.5 (Diagnostic A/B vs v0.2.0)
+### What's New in v0.2.5 (GTX 1060 6 GB Diagnostics)
 
-Local paired `eval/evaluator.py diagnostic` and `inkwell bench` runs on GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, active desktop session. These are diagnostic comparisons, not official reward runs (see [the benchmark policy](docs/BENCHMARK_POLICY.md)). Baseline is v0.2.0 `4abacdee2f6e`, candidate is master `8f375b5a435e`, measured on the same machine and session.
+Local paired `eval/evaluator.py diagnostic` and `inkwell bench` runs on GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, active desktop session. These are diagnostic comparisons, not official reward runs (see [the benchmark policy](docs/BENCHMARK_POLICY.md)). Sampling for `inkwell bench`: `--effort none --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.05 --seed 42`.
+
+**Earlier paired A/B vs v0.2.0 (`4abacdee2f6e`)** on master `8f375b5a435e` (a pre-#35 ancestor of v0.2.5), measured on the same machine and session:
 
 - **Qwen4-35B-A3B EXL3 at 4K (`ctx=4096`):** warm `inkwell bench` improved **+28.1% decode** (`40.6` vs `31.7 tok/s`) and **+19.2% prefill** (`232.9` vs `195.4 tok/s`) on `v2-12GB`. A dedicated RAM-resident 4K bench (`--profile dedicated --require-ram`, 512-token prompt, 2 passes) measured **44.6 tok/s median decode** / **293.2 tok/s prefill** with **0 SSD reads**. On `v3-12GB`, warm decode improved **+30.0%** (`43.8` vs `33.7 tok/s`) and prefill **+18.9%** (`261.2` vs `219.6 tok/s`).
-- **Inkling-2-Mini at 4K:** chunked prefill measured **4.89×** faster (`84.1` vs `17.2 tok/s`) and decode **+6.3%** (`15.2` vs `14.3 tok/s`), cutting total benchmark time from `190.5 s` to `97.1 s`.
+- **Inkling-2-Mini at 4K:** chunked prefill measured **4.89×** faster (`84.1` vs `17.2 tok/s`) and decode **+6.3%** (`15.2` vs `14.3 tok/s`), cutting total benchmark time from `190.5 s` to `97.1 s`. PR #35 does not modify Inkling kernels.
 - **`pi-html-v1` (diagnostic):** end-to-end time fell **-16.9%** (`33.0 s` vs `39.8 s`) with an identical passing HTML artifact.
+
+**Final v0.2.5 measurements after PR #35** (code commit `238bd8b7f3fc`; 512-token code prompt for 4K, 60,000-token code prompt for 64K, `--max-tokens 256`, 1 warmup + 4 passes for 4K, 2 passes for 64K):
+
+- **Qwen4-35B-A3B `v2-12GB` 4K:** `--profile dedicated` measured **43.9 tok/s median decode** (`38.6–47.2` across four passes) and **297.1 tok/s mean prefill** (peak **318.1**), `ram=10240/10240 (all)`, `ssd_reads=0`, peak process swap `30.4 MiB`. `--profile desktop --kv-mode nvfp4_ram` measured **42.9 tok/s median decode** (`36.0–43.4`) and **243.0 tok/s mean prefill** (peak **302.7**), `ssd_reads=3195`, `0 MiB` process swap.
+- **Qwen4-35B-A3B `v2-12GB` 64K (`ctx=65536`):** `--profile dedicated` pass 0 `15.7 tok/s decode / 211.6 tok/s prefill`, pass 1 `19.6 / 183.5`; **19.6 tok/s median decode** / **197.6 tok/s mean prefill**, `ssd_reads=17832`, peak process swap `2.57 GiB` under desktop host-memory pressure. A second dedicated run (`ram=9730/10240`) measured pass 0 `17.8 / 174.6` and pass 1 `16.3 / 219.2` (median `17.8`, mean prefill `196.9`, swap `1.25 GiB`); the 60K `--profile desktop` attempt thrashed (pass 0 `6.5 / 101.7`) and was not used.
+- **Qwen4-35B-A3B `v3-12GB` 4K:** `--profile dedicated` median **40.7 tok/s decode** / mean **193.0 tok/s prefill** (peak **303.2**) with `935 MiB` swap; `--profile desktop --kv-mode nvfp4_ram` median **46.3 tok/s decode** / mean **314.4 tok/s prefill** (peak **321.1**), `ssd_reads=777`, `0 MiB` swap.
+- **PR #35 Pascal kernel and long-context staging gains:** lossless `sm_61` EXL3/MoE/attention/DeltaNet kernel and paging work (zero fast-math, byte-exact greedy parity) reported paired A/B **+5.3% to +10.5%** 4K dedicated decode (`45.2–47.8` vs `39.2–45.4 tok/s`) and up to **+25.8%** 16K prefill (`267.5` vs `212.7 tok/s`).
 - **Multi-GPU forward compatibility:** release binaries now bundle native `sm_61` SASS plus embedded PTX (verified with `CUDA_FORCE_PTX_JIT=1`), and both the Clang and nvcc paths honor single or comma-separated `INKWELL_CUDA_ARCH` values. This fixes the `sm_61`-only release binary failure reported in [#29](https://github.com/ash-eriga/inkwell/issues/29).
 
 ### Community Field Reports
