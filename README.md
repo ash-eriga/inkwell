@@ -4,9 +4,9 @@
 
 ## Verified Benchmarks
 
-### v0.2.0 Baseline Reference (`4438580`)
+### Historical Reference (`4438580`)
 
-These numbers are the v0.2.0 baseline reference. Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, SATA SSD, Qwen 4 35B-A3B EXL3 `v2-12GB`, `nvfp4_ram`, MTP-4, and exact FP64 norms. All runs met the reserves used for these measurements (3,072 MiB RAM and 1,120 MiB VRAM) with 0 MiB process swap. Cold Q1 is the first measured request after evaluator warmup.
+Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, SATA SSD, Qwen 4 35B-A3B EXL3 `v2-12GB`, `nvfp4_ram`, MTP-4, and exact FP64 norms. All runs met the reserves used for these measurements (3,072 MiB RAM and 1,120 MiB VRAM) with 0 MiB process swap. Cold Q1 is the first measured request after evaluator warmup.
 
 | Benchmark | Workload and checks | Result |
 | --- | --- | --- |
@@ -25,7 +25,7 @@ Local paired `eval/evaluator.py diagnostic` and `inkwell bench` runs on GTX 1060
 
 ### Community Field Reports
 
-- [RTX 2060 6 GB (`sm_75`) Qwen4-35B-A3B EXL3 `v3-12GB` field report](docs/field-report-2026-12-21-rtx2060-qwen4.md) by `@CtrlStackOnX`: a diagnostic v0.2.0 source-build run on an RTX 2060 6 GB (`sm_75`) and Pentium G3258 (no AVX2), covering 512→64K context (`428.0 tok/s` prefill / `20.1 tok/s` decode at 64K, `ssd_reads=0`), 128K needle-at-depth retrieval (15/60/75%), and tool calling (10/12). The `sm_61`-only release binary failure surfaced in that report ([#29](https://github.com/ash-eriga/inkwell/issues/29)) is resolved in v0.2.5 via embedded PTX.
+- [RTX 2060 6 GB (`sm_75`) Qwen4-35B-A3B EXL3 `v3-12GB` field report](docs/field-report-2026-12-21-rtx2060-qwen4.md) by `@CtrlStackOnX`: a diagnostic v0.2.0 source-build run on an RTX 2060 6 GB (`sm_75`) and Pentium G3258 (no AVX2), covering 512→64K context (`428.0 tok/s` prefill / `20.1 tok/s` decode at 64K, `ssd_reads=0`), 128K needle-at-depth retrieval (15/60/75%), and tool calling (10/12).
 
 ## Quick Install (Linux x86_64 · CUDA 12)
 
