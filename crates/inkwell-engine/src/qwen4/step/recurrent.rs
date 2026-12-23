@@ -166,11 +166,23 @@ pub(super) fn deltanet_delta(
         // 4-row groups and folds each group's withheld updates right after it,
         // in ascending order, so every row commits exactly as a serial pass
         // would.
-        if rows <= crate::qwen4::MAX_ROWS {
+        if rows == crate::qwen4::MAX_ROWS {
+            k::deltanet_step_multi5_folded(
+                &st.state,
+                &rows_abi,
+                &st.pending_cur(),
+                &st.pending_prev(),
+                st.pending_slots,
+                k::SSM_N_K_HEAD,
+                k::SSM_N_V_HEAD,
+                ctx.w.config.rms_eps,
+                ctx.compute,
+            )?;
+        } else if rows <= crate::qwen4::MAX_ROWS {
             k::deltanet_step_multi(
                 &st.state,
                 &rows_abi,
-                &st.pending,
+                &st.pending_cur(),
                 k::DELTANET_PENDING,
                 k::SSM_N_K_HEAD,
                 k::SSM_N_V_HEAD,
@@ -178,6 +190,7 @@ pub(super) fn deltanet_delta(
                 ctx.compute,
             )?;
         } else {
+            let pending = st.pending_cur();
             for g in 0..rows.div_ceil(4) {
                 let at = g * 4;
                 let m = (rows - at).min(4);
@@ -192,7 +205,7 @@ pub(super) fn deltanet_delta(
                 k::deltanet_step_multi(
                     &st.state,
                     &group,
-                    &st.pending,
+                    &pending,
                     k::DELTANET_PENDING,
                     k::SSM_N_K_HEAD,
                     k::SSM_N_V_HEAD,
@@ -202,7 +215,7 @@ pub(super) fn deltanet_delta(
                 for slot in 0..m - 1 {
                     k::deltanet_fold(
                         &st.state,
-                        &st.pending.range(
+                        &pending.range(
                             slot * k::DELTANET_PENDING * 4,
                             k::DELTANET_PENDING * 4,
                         ),

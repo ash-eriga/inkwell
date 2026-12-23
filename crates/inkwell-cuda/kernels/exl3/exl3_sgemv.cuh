@@ -53,13 +53,14 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
                                     int tk_lo, int tk_hi, const float* __restrict__ xs,
                                     int xstride, int x_off, float (&a0)[NC], float (&a1)[NC]) {
     constexpr int NW = 8 * KA + 4 * H;
+    constexpr bool NEED_LO = (7 * KA + 4 * H) > 16;
     const int t = static_cast<int>(threadIdx.x) & 31;
     constexpr int R = 32 * NW;
     int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
     if (B < 0) B += R;
     const int w0 = B >> 5, o = B & 31;
     const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
-    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const int w2 = NEED_LO ? ((w1 + 1 == NW) ? 0 : w1 + 1) : 0;
     const int r0 = 2 * (t & 3);
     const size_t stride = static_cast<size_t>(tn) * NW;
     const uint32_t* p = tb + static_cast<size_t>(tn_i) * NW;
@@ -71,8 +72,13 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
     const auto row = [&](int a) {
         const uint32_t* q = p + static_cast<size_t>(a) * stride;
         const int kb = (a - tk_lo) * 16 + r0;
-        const uint32_t W0 = __ldg(q + w0), W1 = __ldg(q + w1), W2 = __ldg(q + w2);
-        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
+        const uint32_t W0 = __ldg(q + w0), W1 = __ldg(q + w1);
+        const uint32_t hi = __funnelshift_l(W1, W0, o);
+        uint32_t lo = 0u;
+        if constexpr (NEED_LO) {
+            const uint32_t W2 = __ldg(q + w2);
+            lo = __funnelshift_l(W2, W1, o);
+        }
         uint32_t pp[8];
 #define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
         pp[0] = mul16(win<SG_D(0)>(hi, lo));
@@ -86,7 +92,7 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
 #undef SG_D
         float f[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) f[j] = static_cast<float>(static_cast<int>(bytesum_u32(pp[j], 0u)));
+        for (int j = 0; j < 8; ++j) f[j] = bs_f32_from_mul(pp[j]);
 #pragma unroll
         for (int tt = 0; tt < NC; ++tt) {
             const float2 xa = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kb]);
@@ -127,21 +133,27 @@ __device__ __forceinline__ void run_ptr(const uint32_t* __restrict__ tb, int tn,
                                         int tk_lo, int tk_hi, const float* __restrict__ xs,
                                         int xstride, int x_off, float (&a0)[NC], float (&a1)[NC]) {
     constexpr int NW = 8 * KA + 4 * H;
+    constexpr bool NEED_LO = (7 * KA + 4 * H) > 16;
     const int t = static_cast<int>(threadIdx.x) & 31;
     constexpr int R = 32 * NW;
     int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
     if (B < 0) B += R;
     const int w0 = B >> 5, o = B & 31;
     const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
-    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const int w2 = NEED_LO ? ((w1 + 1 == NW) ? 0 : w1 + 1) : 0;
     const int r0 = 2 * (t & 3);
     const size_t stride = static_cast<size_t>(tn) * NW;
     const uint32_t* q = tb + static_cast<size_t>(tn_i) * NW
                            + static_cast<size_t>(tk_lo) * stride;
     int kb = r0;
     const auto row = [&](const uint32_t* qrow, int kbo) {
-        const uint32_t W0 = __ldg(qrow + w0), W1 = __ldg(qrow + w1), W2 = __ldg(qrow + w2);
-        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
+        const uint32_t W0 = __ldg(qrow + w0), W1 = __ldg(qrow + w1);
+        const uint32_t hi = __funnelshift_l(W1, W0, o);
+        uint32_t lo = 0u;
+        if constexpr (NEED_LO) {
+            const uint32_t W2 = __ldg(qrow + w2);
+            lo = __funnelshift_l(W2, W1, o);
+        }
         uint32_t pp[8];
 #define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
         pp[0] = mul16(win<SG_D(0)>(hi, lo));
@@ -155,7 +167,7 @@ __device__ __forceinline__ void run_ptr(const uint32_t* __restrict__ tb, int tn,
 #undef SG_D
         float f[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) f[j] = static_cast<float>(static_cast<int>(bytesum_u32(pp[j], 0u)));
+        for (int j = 0; j < 8; ++j) f[j] = bs_f32_from_mul(pp[j]);
 #pragma unroll
         for (int tt = 0; tt < NC; ++tt) {
             const float2 xa = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kbo]);
@@ -213,13 +225,14 @@ __device__ __forceinline__ void run_dense(const uint32_t* __restrict__ tb, int t
                                           int tk_lo, int tk_hi, const float* __restrict__ xs,
                                           int xstride, float (&a0)[NC], float (&a1)[NC]) {
     constexpr int NW = 8 * KA + 4 * H;
+    constexpr bool NEED_LO = (7 * KA + 4 * H) > 16;
     const int t = static_cast<int>(threadIdx.x) & 31;
     constexpr int R = 32 * NW;
     int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
     if (B < 0) B += R;
     const int w0 = B >> 5, o = B & 31;
     const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
-    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const int w2 = NEED_LO ? ((w1 + 1 == NW) ? 0 : w1 + 1) : 0;
     const size_t stride = static_cast<size_t>(tn) * NW;
     const uint32_t* q = tb + static_cast<size_t>(tn_i) * NW
                            + static_cast<size_t>(tk_lo) * stride;
@@ -227,8 +240,13 @@ __device__ __forceinline__ void run_dense(const uint32_t* __restrict__ tb, int t
     constexpr int XROW = 4 * XP;
     const float* xp = xs + (t & 3) * XP;
     const auto row = [&](const uint32_t* qrow, const float* xrow) {
-        const uint32_t W0 = __ldg(qrow + w0), W1 = __ldg(qrow + w1), W2 = __ldg(qrow + w2);
-        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
+        const uint32_t W0 = __ldg(qrow + w0), W1 = __ldg(qrow + w1);
+        const uint32_t hi = __funnelshift_l(W1, W0, o);
+        uint32_t lo = 0u;
+        if constexpr (NEED_LO) {
+            const uint32_t W2 = __ldg(qrow + w2);
+            lo = __funnelshift_l(W2, W1, o);
+        }
         uint32_t pp[8];
 #define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
         pp[0] = mul16(win<SG_D(0)>(hi, lo));
@@ -242,7 +260,7 @@ __device__ __forceinline__ void run_dense(const uint32_t* __restrict__ tb, int t
 #undef SG_D
         float f[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) f[j] = static_cast<float>(static_cast<int>(bytesum_u32(pp[j], 0u)));
+        for (int j = 0; j < 8; ++j) f[j] = bs_f32_from_mul(pp[j]);
 #pragma unroll
         for (int tt = 0; tt < NC; ++tt) {
             const float4 xv = *reinterpret_cast<const float4*>(xrow + tt * 4);

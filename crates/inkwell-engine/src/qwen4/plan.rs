@@ -24,7 +24,7 @@ pub(super) fn build_plan(
         if cfg.is_recurrent(l) {
             let state = perm.alloc(state_len)?;
             let conv = perm.alloc(conv_len)?;
-            let pending = perm.alloc(pending_len)?;
+            let pending = perm.alloc(pending_len * 2)?;
             let snaps = (0..MAX_ROWS - 1)
                 .map(|_| perm.alloc(conv_len))
                 .collect::<Result<Vec<_>>>()?;
@@ -32,6 +32,8 @@ pub(super) fn build_plan(
                 state,
                 conv,
                 pending,
+                pending_bank: 0,
+                pending_slots: 0,
                 snaps,
             }));
             attn.push(None);
@@ -119,6 +121,24 @@ pub(super) fn build_plan(
 }
 
 impl Plan {
+    pub(super) fn flush_deltanet_pending(&mut self, stream: &inkwell_cuda::stream::CudaStream) -> Result<()> {
+        let mut by_slots: [Vec<(DeviceSlice, DeviceSlice)>; MAX_DRAFTS] = Default::default();
+        for st in self.rec.iter_mut().flatten() {
+            if st.pending_slots > 0 {
+                let slot = st.pending_slots - 1;
+                by_slots[slot].push((st.state, st.pending_prev()));
+                st.pending_slots = 0;
+            }
+        }
+        for (i, batch) in by_slots.iter().enumerate() {
+            if !batch.is_empty() {
+                let refs: Vec<_> = batch.iter().map(|(s, p)| (s, p)).collect();
+                k::deltanet_fold_layers(&refs, i + 1, stream)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn ensure_host_kv(&mut self, end: usize, sources: &super::ExpertSources) -> Result<()> {
         if self.kv_ram_work.is_none() || end <= self.kv_ram_rows { return Ok(()); }
         let end = kv_ram::host_tile_end(end, self.ctx_cap);

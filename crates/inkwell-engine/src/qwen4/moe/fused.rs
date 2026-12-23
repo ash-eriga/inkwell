@@ -1,4 +1,4 @@
-use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, Route, PinnedRing, CudaStream, CudaEvent, Scratch, Dp, Result, NP_MAX, MAX_FILL_CHUNKS, ChunkSink, stage_fills, k};
+use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, Route, PinnedRing, CudaStream, CudaEvent, Scratch, Dp, Result, NP_MAX, MAX_FILL_CHUNKS, ChunkSink, stage_fills, stage_fills_streaming, k};
 use super::wave::{launch_wave, prepare_wave};
 
 /// Descriptor slot stride for one fused wave: the maximum encoded size of a
@@ -32,28 +32,48 @@ pub(super) fn run_fused(
 ) -> Result<()> {
     let descriptors = scratch.all("moe_host_desc");
     let stride = desc_stride(rows);
-    if rows <= 5 && !route.fills.is_empty() && !evs.is_empty() && !route.staged {
+    if !route.fills.is_empty() && !evs.is_empty() && !route.staged {
         let mask = route.fill_mask();
+        let has_hit = mask.contains(&false);
+        let has_inflight = !route.inflight_slots.is_empty();
         let mut slot = 0usize;
-        if mask.contains(&false) {
+        if has_hit {
             let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, Some((&mask, false)))?;
             let slice = descriptors.range(slot * stride, stride);
             slot += 1;
-            // Descriptor and fill copies share the copy engine; a descriptor
-            // copy on the lower-priority compute stream would starve behind
-            // the high-priority H2D stream until every fill finished.
-            prep.upload(&slice, h2d)?;
-            ev.record(h2d)?;
-            compute.wait_event(ev)?;
+            if has_inflight {
+                // Keep `ev` pointing at prefetch_layer's completion event.
+                prep.upload(&slice, compute)?;
+            } else {
+                // Upload descriptor ahead of fill DMAs on the H2D stream so it
+                // never starves behind them on the lower-priority compute stream.
+                prep.upload(&slice, h2d)?;
+                ev.record(h2d)?;
+                compute.wait_event(ev)?;
+            }
             launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, &slice, &prep)?;
         }
+        if has_inflight {
+            let inf_mask: Vec<bool> = route.slots.iter()
+                .map(|s| route.inflight_slots.contains(s))
+                .collect();
+            if inf_mask.contains(&true) {
+                let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, Some((&inf_mask, true)))?;
+                let slice = descriptors.range(slot * stride, stride);
+                slot += 1;
+                prep.upload(&slice, compute)?;
+                compute.wait_event(ev)?;
+                launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, &slice, &prep)?;
+            }
+        }
+        let max_chunks = (1 + MAX_FILL_CHUNKS).saturating_sub(slot).max(1);
         let mut fills = route.fills.clone();
         sources.sort_fills_by_tier(layer, &mut fills);
-        let mut sink = ChunkSink::new(&fills, evs, h2d, MAX_FILL_CHUNKS);
+        let mut sink = ChunkSink::new(&fills, evs, h2d, max_chunks);
         let mut waves = Vec::with_capacity(sink.slots().len());
         for chunk_slots in sink.slots() {
             let chunk_mask: Vec<bool> = route.slots.iter()
-                .map(|slot| chunk_slots.contains(slot))
+                .map(|s| chunk_slots.contains(s))
                 .collect();
             let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, Some((&chunk_mask, true)))?;
             let slice = descriptors.range(slot * stride, stride);
@@ -63,14 +83,14 @@ pub(super) fn run_fused(
             waves.push((prep, slice));
             slot += 1;
         }
-        stage_fills(w, sources, bank, geom.total, geom, layer, &fills, ring, h2d, dp,
-            route.scan, Some(&mut sink))?;
+        stage_fills_streaming(w, sources, bank, geom.total, geom, layer, &fills, ring, h2d, dp,
+            route.scan, Some(&mut sink), |ci, ring| {
+                compute.wait_event(&evs[ci])?;
+                let (prep, slice) = &waves[ci];
+                launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, slice, prep)
+            })?;
         let chunks = sink.finish()?;
         debug_assert_eq!(chunks.len(), waves.len());
-        for (i, (prep, slice)) in waves.iter().enumerate() {
-            compute.wait_event(&evs[i])?;
-            launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, slice, prep)?;
-        }
         return Ok(());
     }
     let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, None)?;

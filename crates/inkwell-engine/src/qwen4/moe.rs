@@ -36,6 +36,6 @@ mod panel;
 pub(crate) use panel::{fill_block};
 use panel::{d2h_i32, expert_chain, grouped_cap_for, grouped_batches, run_panel};
 mod fills;
-pub(crate) use fills::{ChunkSink, stage_fills, stage_expert_pub};
+pub(crate) use fills::{ChunkSink, stage_fills, stage_fills_streaming, stage_expert_pub};
 mod direct;
 pub use direct::{experts_forward_dp};

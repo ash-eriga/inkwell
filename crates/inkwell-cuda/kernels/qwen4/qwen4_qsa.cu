@@ -37,7 +37,7 @@ __global__ void q4_qsa_score_q8_kernel(const unsigned char* __restrict__ idx,
     const int p = base + slot;
     for (int i = t * 4; i < bytes; i += POOLS * LANES * 4) {
         *reinterpret_cast<unsigned int*>(&srow[i]) =
-            *reinterpret_cast<const unsigned int*>(&src[i]);
+            __ldg(reinterpret_cast<const unsigned int*>(&src[i]));
     }
     for (int r = 0; r < rows; ++r) {
         const int visible = pools ? pools[r] : n_pool;
@@ -121,6 +121,8 @@ __global__ void q4_qsa_topk_kernel(const float* __restrict__ scores, int n, int 
     }
     __syncthreads();
 
+    const int lane = threadIdx.x & 31;
+    const int limit = (n + 1023) & ~1023;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int b = threadIdx.x; b < 256; b += blockDim.x) {
             hist[b] = 0;
@@ -128,10 +130,31 @@ __global__ void q4_qsa_topk_kernel(const float* __restrict__ scores, int n, int 
         __syncthreads();
         const unsigned int mask = shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
         const unsigned int want = prefix;
-        for (int i = threadIdx.x; i < n; i += blockDim.x) {
-            const unsigned int key = q4_order_key(scores[i]);
-            if ((key & mask) == want) {
-                atomicAdd(&hist[(key >> shift) & 0xFF], 1);
+        if (shift >= 16) {
+            // Warp-aggregate top-byte histogram updates: exponent clustering on
+            // Pascal sm_61 serializes 32-lane shared atomics onto 1-2 bins.
+            for (int i = threadIdx.x; i < limit; i += blockDim.x) {
+                const bool valid = i < n;
+                const unsigned int key = valid ? q4_order_key(__ldg(&scores[i])) : 0u;
+                const unsigned int bin = (key >> shift) & 0xFFu;
+                unsigned int m = __ballot_sync(0xffffffffu, valid && (key & mask) == want);
+                while (m) {
+                    const int leader = __ffs(m) - 1;
+                    const unsigned int leader_bin = __shfl_sync(0xffffffffu, bin, leader);
+                    const unsigned int same =
+                        __ballot_sync(0xffffffffu, (m & (1u << lane)) && bin == leader_bin);
+                    if (lane == leader) {
+                        atomicAdd(&hist[leader_bin], __popc(same));
+                    }
+                    m &= ~same;
+                }
+            }
+        } else {
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const unsigned int key = q4_order_key(__ldg(&scores[i]));
+                if ((key & mask) == want) {
+                    atomicAdd(&hist[(key >> shift) & 0xFFu], 1);
+                }
             }
         }
         __syncthreads();
@@ -154,7 +177,6 @@ __global__ void q4_qsa_topk_kernel(const float* __restrict__ scores, int n, int 
 
     // Radix leaves the tie allowance in remaining. Scan both predicates in
     // index order, clipping only the equal-key prefix at that allowance.
-    const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const unsigned lower = (1u << lane) - 1;
     const int quota = remaining;
@@ -237,26 +259,33 @@ __global__ void q4_qsa_indexer_prep_rows_kernel(float* idx, const float* qn,
     const int row = blockIdx.x, h = blockIdx.y, t = threadIdx.x;
     float* x = idx + row * 640 + h * 128;
     __shared__ double inv;
+    __shared__ double dsq[128];
     __shared__ float sums[128];
+    const float xv = x[t];
     // The reference uses a sequential FP64 reciprocal, not RMS rsqrt.
     if constexpr (FP32) {
-        sums[t] = __fmul_rn(x[t], x[t]);
+        sums[t] = __fmul_rn(xv, xv);
         __syncthreads();
         for (int width = 64; width > 0; width >>= 1) {
             if (t < width) sums[t] = __fadd_rn(sums[t], sums[t + width]);
             __syncthreads();
         }
         if (t == 0) sums[0] = __fdiv_rn(1.0f, __fadd_rn(sums[0] / 128.0f, 1e-6f));
-    } else if (t == 0) {
-        double ss = 0.0;
-        for (int i = 0; i < 128; ++i) {
-            const double v = x[i];
-            ss = __dadd_rn(ss, __dmul_rn(v, v));
+    } else {
+        // Compute all 128 FP64 squares in parallel, then sum in exact ascending order.
+        const double vd = (double)xv;
+        dsq[t] = __dmul_rn(vd, vd);
+        __syncthreads();
+        if (t == 0) {
+            double ss = 0.0;
+            for (int i = 0; i < 128; ++i) {
+                ss = __dadd_rn(ss, dsq[i]);
+            }
+            inv = __ddiv_rn(1.0, __dadd_rn(ss / 128.0, 1e-6));
         }
-        inv = __ddiv_rn(1.0, __dadd_rn(ss / 128.0, 1e-6));
     }
     __syncthreads();
-    const float norm = FP32 ? __fmul_rn(x[t], sums[0]) : __double2float_rn(__dmul_rn(x[t], inv));
+    const float norm = FP32 ? __fmul_rn(xv, sums[0]) : __double2float_rn(__dmul_rn(xv, inv));
     if (h == 4) {
         x[t] = __fmul_rn(norm, kn[t]);
     } else {
@@ -275,8 +304,12 @@ __device__ unsigned short q4_qsa_scale_bits(float d) {
     return isnan(d) ? 0x7e00 : __half_as_ushort(__float2half_rn(d));
 }
 
+struct Q4QsaSnaps { float* ptr[5]; };
+
+template <bool SNAP = false>
 __global__ void q4_qsa_pool_flush_rows_kernel(const float* idx, float* acc,
-                                              unsigned char* qsa, int rows, int carry) {
+                                              unsigned char* qsa, int rows, int carry,
+                                              Q4QsaSnaps snaps) {
     const int t = threadIdx.x, pool = blockIdx.x;
     const int complete = (carry + rows) / 4;
     if (pool < complete) {
@@ -309,14 +342,30 @@ __global__ void q4_qsa_pool_flush_rows_kernel(const float* idx, float* acc,
         const int z = isnan(rounded) ? 0 : __float2int_rz(fminf(127.0f, fmaxf(-127.0f, rounded)));
         dst[2 + lane] = static_cast<unsigned char>(z);
     }
-    // Only CTA 0 reads the carry, so it can update the residual in place.
+    // Only CTA 0 reads the carry, so it can update the residual (and emit
+    // exact per-row rollback snapshots) in place.
     if (pool == 0) {
-        const int start = complete * 4 - carry;
-        float sum = start < 0 ? acc[t] : 0.0f;
-        for (int r = max(0, start); r < rows; ++r) {
-            sum = __fadd_rn(sum, idx[r * 640 + 512 + t]);
+        if constexpr (SNAP) {
+            float cur = acc[t];
+            int c = carry;
+            for (int r = 0; r < rows; ++r) {
+                cur = __fadd_rn(cur, idx[r * 640 + 512 + t]);
+                c += 1;
+                if (c == 4) {
+                    cur = 0.0f;
+                    c = 0;
+                }
+                snaps.ptr[r][t] = cur;
+            }
+            acc[t] = cur;
+        } else {
+            const int start = complete * 4 - carry;
+            float sum = start < 0 ? acc[t] : 0.0f;
+            for (int r = max(0, start); r < rows; ++r) {
+                sum = __fadd_rn(sum, idx[r * 640 + 512 + t]);
+            }
+            acc[t] = sum;
         }
-        acc[t] = sum;
     }
 }
 
@@ -343,8 +392,25 @@ void inkwell_qwen4_qsa_indexer_prep(float* idx, const float* qn, const float* kn
         q4_qsa_indexer_prep_rows_kernel<false><<<dim3(rows, 5), 128, 0, s>>>(idx, qn, kn, q);
     }
     const int complete = (carry + rows) / 4;
-    q4_qsa_pool_flush_rows_kernel<<<complete > 0 ? complete : 1, 128, 0, s>>>(
-        idx, acc, static_cast<unsigned char*>(qsa), rows, carry);
+    q4_qsa_pool_flush_rows_kernel<false><<<complete > 0 ? complete : 1, 128, 0, s>>>(
+        idx, acc, static_cast<unsigned char*>(qsa), rows, carry, Q4QsaSnaps{});
+}
+
+void inkwell_qwen4_qsa_indexer_prep_snaps(float* idx, const float* qn, const float* kn,
+                                          float* q, float* acc, void* qsa,
+                                          float* const* snap_ptrs, int rows,
+                                          int carry, int fp32, void* stream) {
+    const auto s = (cudaStream_t)stream;
+    Q4QsaSnaps snaps{};
+    for (int r = 0; r < rows && r < 5; ++r) snaps.ptr[r] = snap_ptrs[r];
+    if (fp32) {
+        q4_qsa_indexer_prep_rows_kernel<true><<<dim3(rows, 5), 128, 0, s>>>(idx, qn, kn, q);
+    } else {
+        q4_qsa_indexer_prep_rows_kernel<false><<<dim3(rows, 5), 128, 0, s>>>(idx, qn, kn, q);
+    }
+    const int complete = (carry + rows) / 4;
+    q4_qsa_pool_flush_rows_kernel<true><<<complete > 0 ? complete : 1, 128, 0, s>>>(
+        idx, acc, static_cast<unsigned char*>(qsa), rows, carry, snaps);
 }
 
 void inkwell_qwen4_qsa_rows_metadata(int* pools, int* ends, int end0, int rows, void* stream) {
