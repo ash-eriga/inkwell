@@ -1,4 +1,4 @@
-use super::{CudaStream, DELTANET_PENDING, DeviceSlice, Error, NormGate, Result, SSM_CONV_CHANNELS, SSM_D_STATE, SSM_N_K_HEAD, SSM_N_V_HEAD, c_void, check, dim, inkwell_qwen4_deltanet_chunk, inkwell_qwen4_deltanet_fold, inkwell_qwen4_deltanet_fold_layers, inkwell_qwen4_deltanet_gate, inkwell_qwen4_deltanet_step, inkwell_qwen4_deltanet_step_multi, inkwell_qwen4_deltanet_step_pending, inkwell_qwen4_gated_rmsnorm, pitch};
+use super::{CudaStream, DELTANET_PENDING, DeviceSlice, Error, NormGate, Result, SSM_CONV_CHANNELS, SSM_D_STATE, SSM_N_K_HEAD, SSM_N_V_HEAD, c_void, check, dim, inkwell_qwen4_deltanet_chunk, inkwell_qwen4_deltanet_fold, inkwell_qwen4_deltanet_fold_layers, inkwell_qwen4_deltanet_gate, inkwell_qwen4_deltanet_step, inkwell_qwen4_deltanet_step_multi, inkwell_qwen4_deltanet_step_multi5_folded, inkwell_qwen4_deltanet_step_pending, inkwell_qwen4_gated_rmsnorm, pitch};
 
 /// The two per-head scalars of the delta rule over `rows` tokens:
 /// `beta = sigmoid(ba[v])`, `gate = softplus(ba[n + v] + dt_bias[v]) * a[v]`.
@@ -285,6 +285,48 @@ pub fn deltanet_step_multi(
             dim(ctx, "dv", SSM_D_STATE)?,
             l2_eps,
             stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Five verify rows through one state pass, folding `prev_slots` updates from
+/// `prev_pending` into registers before row 0.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad dimensions/slots, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+pub fn deltanet_step_multi5_folded(
+    state: &DeviceSlice, rows: &DeltaRows<'_>, pending: &DeviceSlice,
+    prev_pending: &DeviceSlice, prev_slots: usize, n_kh: usize, n_vh: usize,
+    l2_eps: f32, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_deltanet_step_multi5_folded";
+    if rows.q.len() != 5 || rows.k.len() != 5 || rows.v.len() != 5
+        || rows.gate.len() != 5 || rows.beta.len() != 5 || rows.out.len() != 5
+        || prev_slots > 4
+    {
+        return Err(Error::Invalid(format!("{ctx}: invalid rows or prev_slots {prev_slots}")));
+    }
+    let mut ptrs = [core::ptr::null::<c_void>(); 30];
+    for i in 0..5 {
+        ptrs[i] = rows.q[i].as_const_ptr().cast();
+        ptrs[5 + i] = rows.k[i].as_const_ptr().cast();
+        ptrs[10 + i] = rows.v[i].as_const_ptr().cast();
+        ptrs[15 + i] = rows.gate[i].as_const_ptr().cast();
+        ptrs[20 + i] = rows.beta[i].as_const_ptr().cast();
+        ptrs[25 + i] = rows.out[i].as_f32().cast();
+    }
+    // SAFETY: caller provides live device buffers; `prev_pending` is distinct from `pending`.
+    unsafe {
+        inkwell_qwen4_deltanet_step_multi5_folded(
+            state.as_f32(), ptrs.as_ptr(), pending.as_f32(),
+            dim(ctx, "pending_stride", DELTANET_PENDING)?,
+            if prev_slots > 0 { prev_pending.as_f32() } else { core::ptr::null() },
+            dim(ctx, "prev_slots", prev_slots)?,
+            dim(ctx, "n_kh", n_kh)?, dim(ctx, "n_vh", n_vh)?,
+            dim(ctx, "dk", SSM_D_STATE)?, dim(ctx, "dv", SSM_D_STATE)?,
+            l2_eps, stream.raw(),
         );
     }
     check(ctx)

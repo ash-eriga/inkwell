@@ -214,28 +214,53 @@ pub(super) fn full_attn_rows(
         layer.acc_on_device = true;
     }
     let iq_w = k::IDX_N_HEAD * k::IDX_DIM * 4;
-    for r in 0..rows {
+    if layer.acc_snaps.len() >= rows {
         let carry = layer.acc_n;
-        let pool_bytes = (carry + 1) / 4 * crate::qwen4::state::QSA_ROW;
-        k::qsa_indexer_prep(
-            &idx.range(r * 640 * 4, 640 * 4),
+        let pool_bytes = (carry + rows) / 4 * crate::qwen4::state::QSA_ROW;
+        k::qsa_indexer_prep_snaps(
+            &idx,
             &qn.w,
             &kn.w,
-            &ctx.scratch.all("idx_q").range(r * iq_w, iq_w),
+            &ctx.scratch.all("idx_q"),
             &layer.acc_dev,
             &layer.qsa.range(layer.pools * crate::qwen4::state::QSA_ROW, pool_bytes),
-            1,
+            &layer.acc_snaps,
+            rows,
             carry,
             ctx.compute,
         )?;
-        if let Some(snap) = layer.acc_snaps.get(r) {
-            k::conv_copy(snap, &layer.acc_dev, k::IDX_DIM, ctx.compute)?;
+        for r in 0..rows {
+            layer.cells += 1;
+            layer.pools = layer.cells / 4;
+            layer.acc_n = layer.cells % 4;
+            if let Some(marks) = marks.as_deref_mut() {
+                marks.rows[r].push(layer.mark());
+            }
         }
-        layer.cells += 1;
-        layer.pools = layer.cells / 4;
-        layer.acc_n = layer.cells % 4;
-        if let Some(marks) = marks.as_deref_mut() {
-            marks.rows[r].push(layer.mark());
+    } else {
+        for r in 0..rows {
+            let carry = layer.acc_n;
+            let pool_bytes = (carry + 1) / 4 * crate::qwen4::state::QSA_ROW;
+            k::qsa_indexer_prep(
+                &idx.range(r * 640 * 4, 640 * 4),
+                &qn.w,
+                &kn.w,
+                &ctx.scratch.all("idx_q").range(r * iq_w, iq_w),
+                &layer.acc_dev,
+                &layer.qsa.range(layer.pools * crate::qwen4::state::QSA_ROW, pool_bytes),
+                1,
+                carry,
+                ctx.compute,
+            )?;
+            if let Some(snap) = layer.acc_snaps.get(r) {
+                k::conv_copy(snap, &layer.acc_dev, k::IDX_DIM, ctx.compute)?;
+            }
+            layer.cells += 1;
+            layer.pools = layer.cells / 4;
+            layer.acc_n = layer.cells % 4;
+            if let Some(marks) = marks.as_deref_mut() {
+                marks.rows[r].push(layer.mark());
+            }
         }
     }
     let dense = (crate::qwen4::state::QSA_TOP_POOLS * crate::qwen4::state::QSA_POOL + 3)

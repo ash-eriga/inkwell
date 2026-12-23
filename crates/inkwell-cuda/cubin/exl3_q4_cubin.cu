@@ -29,7 +29,67 @@
 #define INKWELL_Q4_EXTERN_C 1
 #include "../kernels/exl3/exl3_prefill_k.cuh"
 #undef INKWELL_Q4_EXTERN_C
+#include "../kernels/exl3/exl3_pf_fused.cuh"
+#include "../kernels/exl3/exl3_grouped_k2.cuh"
+#include "../kernels/exl3/hc_f16_dp4a_k.cuh"
 #include "../kernels/exl3/hc_f16_k.cuh"
+
+extern "C" __global__ void __launch_bounds__(64, 10) q4c_grouped_r8_k2_gu(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+    exl3_grouped_k2::grouped_moe_dp4a_narrow_k2_body<false, 8, 2>(bank, descs, xh, out, geom);
+}
+extern "C" __global__ void __launch_bounds__(64, 10) q4c_grouped_r8_k2_dn(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+    exl3_grouped_k2::grouped_moe_dp4a_narrow_k2_body<true, 8, 2>(bank, descs, xh, out, geom);
+}
+extern "C" __global__ void __launch_bounds__(64, 10) q4c_grouped_k2_gu(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+    exl3_grouped_k2::grouped_moe_dp4a_k2_body<false>(bank, descs, xh, out, geom);
+}
+extern "C" __global__ void __launch_bounds__(64, 10) q4c_grouped_k2_dn(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+    exl3_grouped_k2::grouped_moe_dp4a_k2_body<true>(bank, descs, xh, out, geom);
+}
+extern "C" __global__ void __launch_bounds__(128, 6) q4c_grouped_r32_k2_gu(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+    exl3_grouped_k2::grouped_moe_dp4a_r32_k2_body<false>(bank, descs, xh, out, geom);
+}
+extern "C" __global__ void __launch_bounds__(128, 6) q4c_grouped_r32_k2_dn(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+    exl3_grouped_k2::grouped_moe_dp4a_r32_k2_body<true>(bank, descs, xh, out, geom);
+}
+extern "C" __global__ void __launch_bounds__(256, 3) q4c_grouped_wide_k2_gu(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+    exl3_grouped_k2::grouped_moe_dp4a_wide_k2_body<false>(bank, descs, xh, out, geom);
+}
+extern "C" __global__ void __launch_bounds__(256, 3) q4c_grouped_wide_k2_dn(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+    exl3_grouped_k2::grouped_moe_dp4a_wide_k2_body<true>(bank, descs, xh, out, geom);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) q4c_f16_dp4a_64(
+    const uint4* __restrict__ w, const uint4* __restrict__ x,
+    const float* __restrict__ dx, const float* __restrict__ dw,
+    float* __restrict__ out, int n, int k, int m) {
+    q4_hc_dp4a::gemm_q8_dp4a_f16_body<64, 128>(w, x, dx, dw, out, n, k, m);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) q4c_f16_dp4a_128(
+    const uint4* __restrict__ w, const uint4* __restrict__ x,
+    const float* __restrict__ dx, const float* __restrict__ dw,
+    float* __restrict__ out, int n, int k, int m) {
+    q4_hc_dp4a::gemm_q8_dp4a_f16_body<128, 256>(w, x, dx, dw, out, n, k, m);
+}
+
+#define Q4C_PF_FUSED_WRAPPERS(KA) \
+    extern "C" __global__ void __launch_bounds__(256, 2) q4c_pf_fused_k##KA( \
+        const uint32_t* __restrict__ trel, const int8_t* __restrict__ x, \
+        const float2* __restrict__ dx, float* __restrict__ out, int n, int k, int m) { \
+        exl3_pf::fused_wide_128_body<KA>(trel, x, dx, out, n, k, m); \
+    }
+Q4C_PF_FUSED_WRAPPERS(2)
+Q4C_PF_FUSED_WRAPPERS(3)
+Q4C_PF_FUSED_WRAPPERS(4)
+Q4C_PF_FUSED_WRAPPERS(5)
+#undef Q4C_PF_FUSED_WRAPPERS
 
 #define Q4C_HC_WRAPPERS(M) \
     extern "C" __global__ void q4c_hc_down_m##M(const unsigned short* __restrict__ w, const float* __restrict__ x, float* __restrict__ y, int n, int k) { \
@@ -231,6 +291,13 @@ struct Q4cState {
     CUfunction had_out_pf = nullptr;
     CUfunction gemm_narrow = nullptr;
     CUfunction gemm_wide = nullptr;
+    CUfunction pf_fused[4] = {};     // KA 2..5
+    CUfunction grouped_r8_k2[2] = {};
+    CUfunction grouped_k2[2] = {};
+    CUfunction grouped_r32_k2[2] = {};
+    CUfunction grouped_wide_k2[2] = {};
+    CUfunction f16_dp4a_64 = nullptr;
+    CUfunction f16_dp4a_128 = nullptr;
     int state = 0;   // 0 uninitialised, 1 enabled, 2 unavailable
 };
 static Q4cState g_q4c;
@@ -352,6 +419,21 @@ extern "C" int inkwell_q4c_init() {
          "_Z16down_specializedILi5ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
     };
     if (prop.minor == 1) {
+        static const char* pf_fused_names[4] = {
+            "q4c_pf_fused_k2", "q4c_pf_fused_k3", "q4c_pf_fused_k4", "q4c_pf_fused_k5"};
+        for (int i = 0; i < 4; ++i) {
+            g_q4c.pf_fused[i] = find(g_q4c.mod, pf_fused_names[i]);
+        }
+        g_q4c.grouped_r8_k2[0] = find(g_q4c.mod, "q4c_grouped_r8_k2_gu");
+        g_q4c.grouped_r8_k2[1] = find(g_q4c.mod, "q4c_grouped_r8_k2_dn");
+        g_q4c.grouped_k2[0] = find(g_q4c.mod, "q4c_grouped_k2_gu");
+        g_q4c.grouped_k2[1] = find(g_q4c.mod, "q4c_grouped_k2_dn");
+        g_q4c.grouped_r32_k2[0] = find(g_q4c.mod, "q4c_grouped_r32_k2_gu");
+        g_q4c.grouped_r32_k2[1] = find(g_q4c.mod, "q4c_grouped_r32_k2_dn");
+        g_q4c.grouped_wide_k2[0] = find(g_q4c.mod, "q4c_grouped_wide_k2_gu");
+        g_q4c.grouped_wide_k2[1] = find(g_q4c.mod, "q4c_grouped_wide_k2_dn");
+        g_q4c.f16_dp4a_64 = find(g_q4c.mod, "q4c_f16_dp4a_64");
+        g_q4c.f16_dp4a_128 = find(g_q4c.mod, "q4c_f16_dp4a_128");
         for (int row = 0; row < 5; ++row) {
             for (int bit = 0; bit < 2; ++bit) {
                 g_q4c.moe_gu_split[row][bit] = find(g_q4c.mod, split_gu_names[row][bit]);
@@ -444,7 +526,9 @@ extern "C" int inkwell_q4c_moe_gu(const void* bank, long long slot_bytes,
     const int rate = exl3::gate_rate_index(ka, halfk);
     if (k == 2048 && n == 512 && halfk == 0 && (ka == 2 || ka == 4)) {
         const CUfunction split = g_q4c.moe_gu_split[np - 1][ka / 2 - 1];
-        if (split && cuLaunchKernel(split, grid.x, grid.y, grid.z, 512, 1, 1,
+        const int cpb = (n_items >= 10) ? 4 : (n_items >= 5 ? 2 : 1);
+        const unsigned gz = grid.z / static_cast<unsigned>(cpb);
+        if (split && cuLaunchKernel(split, grid.x, grid.y, gz, 512, 1, 1,
                                     static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)
                          == CUDA_SUCCESS) return 1;
     }
@@ -469,7 +553,9 @@ extern "C" int inkwell_q4c_moe_dn(const void* bank, long long slot_bytes,
                     &act, &dn, &rows, &n_use, &k, &n, &ka, &halfk, &ot, &os, &ov};
     if (k == 512 && n == 2048 && halfk == 0 && (ka == 2 || ka == 4)) {
         const CUfunction fast = g_q4c.moe_dn_fast[np - 1][ka / 2 - 1];
-        if (fast && cuLaunchKernel(fast, grid.x, grid.y, 1, 256, 1, 1,
+        const int cpb = (n_items >= 20) ? 8 : (n_items >= 10 ? 4 : (n_items >= 5 ? 2 : 1));
+        const unsigned gy = grid.y / static_cast<unsigned>(cpb);
+        if (fast && cuLaunchKernel(fast, grid.x, gy, 1, 256, 1, 1,
                                    static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)
                         == CUDA_SUCCESS) return 1;
     }
@@ -553,5 +639,90 @@ extern "C" int inkwell_q4c_gemm_pf(const void* trel, const void* xh, void* t,
     const dim3 gw(static_cast<unsigned>(tn + 3) / 4, static_cast<unsigned>((m + 63) / 64));
     void* kp[8] = {&trel, &xh, &t, &m, &tk, &tn, &ka, &halfk};
     return cuLaunchKernel(g_q4c.gemm_wide, gw.x, gw.y, 1, 128, 1, 1, 0, (CUstream)stream, kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
+// Fused EXL3 trellis decode + DP4A prefill GEMM (mirrors exl3_pf::launch_fused).
+extern "C" int inkwell_q4c_pf_fused(const void* trel, const void* x, const void* dx,
+                                    void* t, int m, int n, int k, int tn, int ka,
+                                    void* stream) {
+    if (!Q4C_READY || ka < 2 || ka > 5) return 0;
+    const CUfunction f = g_q4c.pf_fused[ka - 2];
+    if (!f) return 0;
+    const unsigned gy = static_cast<unsigned>((m + 127) / 128);
+    void* kp[7] = {&trel, &x, &dx, &t, &n, &k, &m};
+    return cuLaunchKernel(f, static_cast<unsigned>(tn / 4), gy, 1, 256, 1, 1, 0,
+                          (CUstream)stream, kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
+// Grouped KA=2 MoE DP4A prefill GEMMs (mirrors exl3_grouped_k2.cuh).
+extern "C" int inkwell_q4c_grouped_r8_k2(const void* bank, const void* desc, const void* xh,
+                                         void* out, const void* geom, int tiles, int down,
+                                         void* stream) {
+    if (!Q4C_READY || (down != 0 && down != 1)) return 0;
+    const CUfunction f = g_q4c.grouped_r8_k2[down];
+    if (!f) return 0;
+    GroupedGeom g = *static_cast<const GroupedGeom*>(geom);
+    void* kp[5] = {&bank, &desc, &xh, &out, &g};
+    return cuLaunchKernel(f, down ? 32u : 8u, down ? 1u : 2u, static_cast<unsigned>(tiles),
+                          64, 1, 1, 0, (CUstream)stream, kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
+extern "C" int inkwell_q4c_grouped_k2(const void* bank, const void* desc, const void* xh,
+                                      void* out, const void* geom, int tiles, int down,
+                                      void* stream) {
+    if (!Q4C_READY || (down != 0 && down != 1)) return 0;
+    const CUfunction f = g_q4c.grouped_k2[down];
+    if (!f) return 0;
+    GroupedGeom g = *static_cast<const GroupedGeom*>(geom);
+    void* kp[5] = {&bank, &desc, &xh, &out, &g};
+    return cuLaunchKernel(f, down ? 32u : 8u, down ? 1u : 2u, static_cast<unsigned>(tiles),
+                          64, 1, 1, 0, (CUstream)stream, kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
+extern "C" int inkwell_q4c_grouped_r32_k2(const void* bank, const void* desc, const void* xh,
+                                          void* out, const void* geom, int tiles, int down,
+                                          void* stream) {
+    if (!Q4C_READY || (down != 0 && down != 1)) return 0;
+    const CUfunction f = g_q4c.grouped_r32_k2[down];
+    if (!f) return 0;
+    GroupedGeom g = *static_cast<const GroupedGeom*>(geom);
+    void* kp[5] = {&bank, &desc, &xh, &out, &g};
+    return cuLaunchKernel(f, down ? 32u : 8u, down ? 1u : 2u, static_cast<unsigned>(tiles),
+                          128, 1, 1, 0, (CUstream)stream, kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
+extern "C" int inkwell_q4c_grouped_wide_k2(const void* bank, const void* desc, const void* xh,
+                                           void* out, const void* geom, int tiles, int down,
+                                           void* stream) {
+    if (!Q4C_READY || (down != 0 && down != 1)) return 0;
+    const CUfunction f = g_q4c.grouped_wide_k2[down];
+    if (!f) return 0;
+    GroupedGeom g = *static_cast<const GroupedGeom*>(geom);
+    void* kp[5] = {&bank, &desc, &xh, &out, &g};
+    return cuLaunchKernel(f, down ? 32u : 8u, down ? 1u : 2u, static_cast<unsigned>(tiles),
+                          256, 1, 1, 0, (CUstream)stream, kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
+// HCx4 F16 DP4A prefill GEMM (mirrors elementwise.cu's inkwell_try_gemm_f16_dp4a).
+extern "C" int inkwell_q4c_gemm_q8_dp4a_f16(const void* w, const void* x, const void* dx,
+                                            const void* dw, void* out, int n, int k, int m,
+                                            void* stream) {
+    if (!Q4C_READY) return 0;
+    // Route narrow outputs (hc_down n=256, router n=256) to BM=64 so m=256
+    // launches 16 blocks across 10 SMs instead of 8 blocks (20-60% idle).
+    const bool narrow = m <= 64 || (n <= 256 && m >= 128);
+    const CUfunction f = narrow ? g_q4c.f16_dp4a_64 : g_q4c.f16_dp4a_128;
+    if (!f) return 0;
+    const unsigned gx = static_cast<unsigned>((n + 63) / 64);
+    const unsigned gy = static_cast<unsigned>((m + (narrow ? 63 : 127)) / (narrow ? 64 : 128));
+    void* kp[8] = {&w, &x, &dx, &dw, &out, &n, &k, &m};
+    return cuLaunchKernel(f, gx, gy, 1, narrow ? 128u : 256u, 1, 1, 0,
+                          (CUstream)stream, kp, nullptr)
                == CUDA_SUCCESS ? 1 : 0;
 }

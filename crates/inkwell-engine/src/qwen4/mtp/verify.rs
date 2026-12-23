@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use super::adaptive::Observation;
-use super::{Engine, Result, GroupOut, Error, victim_count, k, MTP_KV_POS, draft_node, HeadOut, draft_chain, draft_vocab_rows, RowMarks, sys, profile, ALPHA, undo, fold, set_res_in, push_cell_impl, CellInput};
+use super::{Engine, Result, GroupOut, Error, victim_count, k, MTP_KV_POS, draft_node, HeadOut, draft_chain, draft_vocab_rows, RowMarks, sys, profile, ALPHA, undo, defer_fold, set_res_in, push_cell_impl, CellInput};
 
 /// One verify group at the session's next position: draft, verify in one
 /// batched pass, accept the longest verified prefix, restore and fold.
@@ -205,7 +205,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let mut marks = RowMarks::new(rows);
     let head_mode = if sampling.is_some() { crate::qwen4::step::HeadMode::Logits }
         else { crate::qwen4::step::HeadMode::Argmax };
-    e.pass_marked(&rows_tokens, pos, &mut marks, head_mode)?;
+    e.pass_marked_async(&rows_tokens, pos, &mut marks, head_mode)?;
     let (hits, a, next) = if let Some(mut s) = sampling {
         let n = e.scratch.width("logits");
         let plane = e.scratch.all("logits");
@@ -277,7 +277,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     if a + 1 < rows {
         undo(e, a, &marks)?;
     }
-    fold(e, a)?;
+    defer_fold(e, a);
     e.sess.tokens.extend_from_slice(&rows_tokens[..=a]);
     if actual_kd > 0 {
         // Link zero already used the trunk residual. Later links write

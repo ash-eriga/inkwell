@@ -120,8 +120,20 @@ pub fn fold(e: &mut Engine, n_slots: usize) -> Result<()> {
         return Ok(());
     }
     let s = &e.gpu.streams.compute;
-    let layers: Vec<_> = e.plan.rec.iter().flatten().map(|st| (&st.state, &st.pending)).collect();
-    k::deltanet_fold_layers(&layers, n_slots, s)
+    let layers: Vec<_> = e.plan.rec.iter().flatten().map(|st| (st.state, st.pending_cur())).collect();
+    let refs: Vec<_> = layers.iter().map(|(state, pending)| (state, pending)).collect();
+    k::deltanet_fold_layers(&refs, n_slots, s)
+}
+
+/// Defer folding `n_slots` withheld `DeltaNet` updates until the next
+/// 5-row verify step loads the state into registers (exact `fmaf` order).
+pub(super) fn defer_fold(e: &mut Engine, n_slots: usize) {
+    for st in e.plan.rec.iter_mut().flatten() {
+        st.pending_slots = n_slots;
+        if n_slots > 0 {
+            st.pending_bank ^= 1;
+        }
+    }
 }
 
 /// Give back everything rows `a + 1..` of the last verify batch wrote,

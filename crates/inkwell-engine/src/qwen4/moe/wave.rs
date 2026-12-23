@@ -7,9 +7,13 @@ use super::{DeviceSlice, ExpertGeom, PinnedBlock, PinnedRing, Route, CudaStream,
 pub(super) struct WavePrep {
     pub(super) counts: [usize; NP_MAX],
     pub(super) wide: Vec<(u32, Vec<i32>)>,
+    pub(super) mid: Vec<(u32, Vec<i32>)>,
     pub(super) grouped: Vec<(u32, Vec<i32>)>,
+    pub(super) tiny: Vec<(u32, Vec<i32>)>,
     pub(super) panels: Vec<(u32, Vec<i32>)>,
+    tiny_cap: usize,
     cap: usize,
+    mid_cap: usize,
     wide_cap: usize,
     layout: Layout,
     encoded: Option<PinnedBlock>,
@@ -49,20 +53,28 @@ pub(super) fn prepare_wave(
     let xh = scratch.all("moe_xh");
     let raw = scratch.all("moe_act");
     let desc = scratch.all("moe_ipairs");
+    let k2_shapes = [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
+        == [(2048, 512), (2048, 512), (512, 2048)];
+    let all_k2 = k2_shapes
+        && geom.gate.rate.ka == 2 && !geom.gate.rate.halfk
+        && geom.up.rate.ka == 2 && !geom.up.rate.halfk
+        && geom.down.rate.ka == 2 && !geom.down.rate.halfk;
+    let tiny_cap = if all_k2 { grouped_cap_for::<8>(xh.len(), gu.len(), raw.len(), desc.len()) } else { 0 };
     let cap = grouped_cap_for::<16>(xh.len(), gu.len(), raw.len(), desc.len());
     let grouped_range = (cap != 0 && exl3::pf_dp4a_enabled()
         && policy.narrow_dp4a
-        && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
-            == [(2048, 512), (2048, 512), (512, 2048)]
+        && k2_shapes
         && exl3::grouped_supported()).then_some(policy.narrow_range);
+    let mid_cap = if all_k2 { grouped_cap_for::<32>(xh.len(), gu.len(), raw.len(), desc.len()) } else { 0 };
     let wide_cap = grouped_cap_for::<64>(xh.len(), gu.len(), raw.len(), desc.len());
     let wide_max = (wide_cap != 0 && exl3::pf_dp4a_enabled()
         && policy.wide_grouped
-        && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
-            == [(2048, 512), (2048, 512), (512, 2048)]
+        && k2_shapes
         && exl3::grouped_supported()).then_some(policy.wide_max);
     let mut wide = Vec::<(u32, Vec<i32>)>::new();
+    let mut mid = Vec::<(u32, Vec<i32>)>::new();
     let mut grouped = Vec::<(u32, Vec<i32>)>::new();
+    let mut tiny = Vec::<(u32, Vec<i32>)>::new();
     let mut panels = Vec::<(u32, Vec<i32>)>::new();
     let mut visits = [0usize; k::N_EXPERT];
     if panel_min.is_some() || grouped_range.is_some() || wide_max.is_some() {
@@ -82,9 +94,12 @@ pub(super) fn prepare_wave(
         let pair = (r * n_use + s) as i32;
         let count = visits[*e as usize];
         let target = if let Some(max) = wide_max.filter(|_| count >= 16) {
-            if count <= max { Some(&mut wide) } else { Some(&mut panels) }
+            if count <= 32 && mid_cap != 0 { Some(&mut mid) }
+            else if count <= max { Some(&mut wide) }
+            else { Some(&mut panels) }
         } else if let Some((min, max)) = grouped_range {
             if count > max { Some(&mut panels) }
+            else if count <= 8 && count >= min && tiny_cap != 0 { Some(&mut tiny) }
             else if count >= min { Some(&mut grouped) }
             else { None }
         } else if panel_min.is_some_and(|min| count >= min) {
@@ -141,7 +156,7 @@ pub(super) fn prepare_wave(
             profile::count(pairs, (count * (np + 1)) as u64);
         }
     }
-    Ok(WavePrep { counts, wide, grouped, panels, cap, wide_cap, layout, encoded })
+    Ok(WavePrep { counts, wide, mid, grouped, tiny, panels, tiny_cap, cap, mid_cap, wide_cap, layout, encoded })
 }
 
 /// Launch one prepared wave's fused kernels off its descriptor slot.
@@ -181,7 +196,7 @@ pub(super) fn launch_wave(
         k::moe_down(bank, slot_bytes, &islot, &ipairs, &inp, &seg, np, &act, dn,
             n_g, rows, n_use, d.k, d.n, d.rate, d_offs, compute)?;
     }
-    if !prep.grouped.is_empty() || !prep.wide.is_empty() {
+    if !prep.tiny.is_empty() || !prep.grouped.is_empty() || !prep.mid.is_empty() || !prep.wide.is_empty() {
         let proj = |p: &crate::qwen4::weights::ProjGeom| exl3::GroupedProj {
             trel: p.trel_off, suh: p.suh_off, svh: p.svh_off,
             ka: i32::from(p.rate.ka), hk: i32::from(p.rate.halfk),
@@ -189,8 +204,14 @@ pub(super) fn launch_wave(
         let spec = exl3::GroupedGeom {
             proj: [proj(g), proj(u), proj(d)], slot_bytes,
         };
+        if !prep.tiny.is_empty() {
+            grouped_batches::<8>(&prep.tiny, prep.tiny_cap, &spec, bank, x, dn, &xh, &gu, &raw, &desc, n_use, ring, compute)?;
+        }
         if !prep.grouped.is_empty() {
             grouped_batches::<16>(&prep.grouped, prep.cap, &spec, bank, x, dn, &xh, &gu, &raw, &desc, n_use, ring, compute)?;
+        }
+        if !prep.mid.is_empty() {
+            grouped_batches::<32>(&prep.mid, prep.mid_cap, &spec, bank, x, dn, &xh, &gu, &raw, &desc, n_use, ring, compute)?;
         }
         if !prep.wide.is_empty() {
             grouped_batches::<64>(&prep.wide, prep.wide_cap, &spec, bank, x, dn, &xh, &gu, &raw, &desc, n_use, ring, compute)?;

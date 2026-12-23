@@ -1,4 +1,4 @@
-use super::{ATTN_SCALE, CudaStream, DeviceSlice, Error, HEAD_DIM, KV_NVFP4_CELL_BYTES, N_HEAD, N_HEAD_KV, Result, check, dim, inkwell_qwen4_attn_fp16_rows, inkwell_qwen4_attn_nvfp4_rows, inkwell_qwen4_attn_online_fp16_rows, inkwell_qwen4_attn_online_nvfp4_rows, inkwell_qwen4_attn_online_rows, inkwell_qwen4_attn_paged_q8, inkwell_qwen4_kv_pack_nvfp4, inkwell_qwen4_kv_scatter_nvfp4, pitch};
+use super::{ATTN_SCALE, CudaStream, DeviceSlice, Error, HEAD_DIM, KV_NVFP4_CELL_BYTES, N_HEAD, N_HEAD_KV, Result, check, dim, inkwell_qwen4_attn_fp16_rows, inkwell_qwen4_attn_nvfp4_rows, inkwell_qwen4_attn_online_fp16_rows, inkwell_qwen4_attn_online_nvfp4_rows, inkwell_qwen4_attn_online_nvfp4_rows_dense, inkwell_qwen4_attn_online_rows, inkwell_qwen4_attn_paged_q8, inkwell_qwen4_kv_pack_nvfp4, inkwell_qwen4_kv_scatter_nvfp4, pitch};
 use super::attention::{nvfp4_capacity, nvfp4_extent};
 
 /// Pack post-RoPE K and projected V. Nonfinite channels encode as zero.
@@ -40,7 +40,7 @@ pub fn kv_scatter_nvfp4(
         return Ok(());
     }
     let ctx = "kv_scatter_nvfp4";
-    if n_entrants > 10_560
+    if n_entrants > 32_768
         || !nvfp4_extent(src, n_entrants * KV_NVFP4_CELL_BYTES, 16)
         || !nvfp4_extent(dst_slots, n_entrants * 4, 4)
     {
@@ -121,6 +121,41 @@ pub fn attn_online_nvfp4_rows(
     // SAFETY: all planes are sized and aligned; the kernel bounds counts and slots.
     unsafe {
         inkwell_qwen4_attn_online_nvfp4_rows(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
+            counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+            slots, dim(ctx, "rows", rows)?, stream.raw());
+    }
+    check(ctx)
+}
+
+/// Online attention over identity-mapped causal slab slots for fully dense
+/// chunks, using the BM=2 dense fast path when `rows >= 2`.
+///
+/// # Safety
+/// Callers must pass identity-mapped slab indices (`seat == cell`) and dense
+/// negative row counts. Sparse/mixed chunks and remapped waves must use
+/// [`attn_online_nvfp4_rows`].
+///
+/// # Errors
+/// Invalid extents, alignment, or a CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_online_nvfp4_rows_dense(
+    slab: &DeviceSlice,
+    slot_ids: &DeviceSlice,
+    counts: &DeviceSlice,
+    q: &DeviceSlice,
+    gate: &DeviceSlice,
+    out: &DeviceSlice,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "attn_online_nvfp4_rows_dense";
+    if !(1..=256).contains(&rows) {
+        return Err(Error::Invalid("invalid NVFP4 online attention rows".into()));
+    }
+    let slots = nvfp4_attention_capacity(slab, slot_ids, counts, [q, gate, out], rows)?;
+    // SAFETY: all planes are sized and aligned; the kernel bounds counts and slots.
+    unsafe {
+        inkwell_qwen4_attn_online_nvfp4_rows_dense(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
             counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
             slots, dim(ctx, "rows", rows)?, stream.raw());
     }
