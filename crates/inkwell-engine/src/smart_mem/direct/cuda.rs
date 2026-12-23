@@ -3,7 +3,7 @@ use std::{collections::HashMap, sync::Arc};
 use inkwell_core::Result;
 use inkwell_cuda::{CudaEvent, CudaStream, DeviceSlice, PinnedBlock, sys};
 
-use super::{Key, MIB, SmartMemory};
+use crate::smart_mem::{Key, MIB, SmartMemory};
 
 #[derive(Debug)]
 pub(super) struct Resident {
@@ -12,7 +12,7 @@ pub(super) struct Resident {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct Direct {
+pub(in crate::smart_mem) struct Direct {
     slots: HashMap<usize, Arc<Resident>>,
     pending: Vec<Transfer>,
     free: Vec<PinnedBlock>,
@@ -21,13 +21,13 @@ pub(super) struct Direct {
 }
 
 impl Direct {
-    pub(super) fn free_slots(&self) -> usize { self.free.len() }
-    pub(super) fn resident_slots(&self) -> usize { self.slots.len() }
-    pub(super) fn cap(&self) -> usize { self.slots.len() + self.free.len() }
-    pub(super) fn has_free(&self) -> bool { !self.free.is_empty() }
-    pub(super) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
+    pub(in crate::smart_mem) fn free_slots(&self) -> usize { self.free.len() }
+    pub(in crate::smart_mem) fn resident_slots(&self) -> usize { self.slots.len() }
+    pub(in crate::smart_mem) fn cap(&self) -> usize { self.slots.len() + self.free.len() }
+    pub(in crate::smart_mem) fn has_free(&self) -> bool { !self.free.is_empty() }
+    pub(in crate::smart_mem) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
 
-    fn configure(&mut self, slots: usize, stride: usize) {
+    pub(in crate::smart_mem) fn configure(&mut self, slots: usize, stride: usize) {
         if slots == 0 { return; }
         let Ok(events) = (0..1024).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>() else { return; };
         let Ok(free) = PinnedBlock::fixed_pool(slots, stride) else { return; };
@@ -35,21 +35,21 @@ impl Direct {
         self.events = events;
     }
 
-    pub(super) fn bytes(&self, slot: usize, len: usize) -> Option<&[u8]> {
+    pub(in crate::smart_mem) fn bytes(&self, slot: usize, len: usize) -> Option<&[u8]> {
         self.slots.get(&slot).map(|r| &r.bytes.as_slice()[..len])
     }
 
-    pub(super) fn leased(&self, slot: usize) -> bool {
+    pub(in crate::smart_mem) fn leased(&self, slot: usize) -> bool {
         self.slots.get(&slot).is_some_and(|r| Arc::strong_count(r) > 1)
     }
 
-    pub(super) fn release(&mut self, slot: usize) {
+    pub(in crate::smart_mem) fn release(&mut self, slot: usize) {
         if let Some(r) = self.slots.remove(&slot) {
             self.free.push(Arc::try_unwrap(r).expect("leased slots cannot be evicted").bytes);
         }
     }
 
-    pub(super) fn admit(&mut self, slot: usize, src: &[u8], _reserve: usize) -> bool {
+    pub(in crate::smart_mem) fn admit(&mut self, slot: usize, src: &[u8], _reserve: usize) -> bool {
         let Some(mut bytes) = self.free.pop() else { return false; };
         bytes.as_mut_slice()[..src.len()].copy_from_slice(src);
         self.epoch = self.epoch.wrapping_add(1);
@@ -57,7 +57,7 @@ impl Direct {
         true
     }
 
-    pub(super) fn swap_pin(
+    pub(in crate::smart_mem) fn swap_pin(
         &mut self,
         hot_slot: usize,
         hot_src: &[u8],
@@ -84,9 +84,9 @@ impl SmartMemory {
 
     pub(crate) fn configure_direct(&mut self, cap_mib: Option<usize>) {
         let stride = self.slab.stride;
-        let slots = pinned_slots(cap_mib, self.slots.len(), stride, super::available_bytes(), self.reserve);
+        let slots = pinned_slots(cap_mib, self.slots.len(), stride, crate::smart_mem::available_bytes(), self.reserve);
         self.direct.configure(slots, stride);
-        self.sample(super::Sample::Immediate);
+        self.sample(crate::smart_mem::Sample::Immediate);
     }
 
     pub(crate) fn reap_direct(&mut self) -> Result<()> {
@@ -140,12 +140,12 @@ fn pressure_discards_anonymous_slots_before_pinned_slots() {
     cache.direct.configure(2, cache.slab.stride);
     assert_eq!(cache.direct.free_slots(), 2);
     cache.reserve = 3072 * MIB;
-    cache.tier = Some(super::MemoryTier::RamActive);
+    cache.tier = Some(crate::smart_mem::MemoryTier::RamActive);
     cache.target = 4;
     for expert in 0..4 {
         assert!(cache.admit((0, expert), &[u8::try_from(expert).unwrap(); 4096]));
     }
-    cache.update(&super::PressureSample { available: 3071 * MIB, ..Default::default() });
+    cache.update(&crate::smart_mem::PressureSample { available: 3071 * MIB, ..Default::default() });
     assert_eq!(cache.target, 2);
     assert_eq!(cache.resident(), 2);
     assert_eq!(cache.direct.resident_slots(), 2);
@@ -163,13 +163,13 @@ fn paid_pinned_slots_stay_usable_under_pressure_and_hot_slab_promotes() {
     cache.direct.configure(2, cache.slab.stride);
     cache.reserve = 3072 * MIB;
     // Severe pressure before any admission must still allow filling the 2 paid-for pinned slots.
-    cache.update(&super::PressureSample { available: 2048 * MIB, ..Default::default() });
+    cache.update(&crate::smart_mem::PressureSample { available: 2048 * MIB, ..Default::default() });
     assert_eq!(cache.target, 2);
     assert!(cache.admit((0, 0), &[10; 4096]));
     assert!(cache.admit((0, 1), &[11; 4096]));
     assert_eq!(cache.direct.resident_slots(), 2);
     // Admit two more into the slab while Active, then hit (0, 2) twice to promote it.
-    cache.tier = Some(super::MemoryTier::RamActive);
+    cache.tier = Some(crate::smart_mem::MemoryTier::RamActive);
     cache.target = 4;
     assert!(cache.admit((0, 2), &[12; 4096]));
     assert!(cache.admit((0, 3), &[13; 4096]));

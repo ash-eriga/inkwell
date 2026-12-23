@@ -9,7 +9,7 @@ inkwell-core = { workspace = true }
 inkwell-tokenizer = { workspace = true }
 inkwell-st = { workspace = true }
 inkwell-pager = { workspace = true }
-inkwell-cuda = { workspace = true }
+inkwell-cuda = { workspace = true, optional = true }
 inkwell-sampler = { workspace = true }
 memmap2 = { workspace = true }
 
@@ -17,6 +17,10 @@ memmap2 = { workspace = true }
 serde_json = { workspace = true }
 
 [features]
+default = ["cuda"]
+# The shipping engine needs the CUDA backend. Build with
+# --no-default-features only to run the CPU-only SmartMemory leak tests.
+cuda = ["dep:inkwell-cuda"]
 # Bring-up arm: every fused-glue call site runs its slow host fallback
 # (D2H, CPU, H2D) so the engine compiles and can be correctness-brought-up
 # before the P2-Glue kernels land. The device path is the only supported

@@ -132,6 +132,11 @@ wall=$(<"$work/time")
 cat "$work/cuda-stderr"
 cat "$work/cuda"
 ((rc == 0)) || finish 6 "native CUDA tests failed"
+sm_rc=0
+{ time cargo test --locked --release "-j$jobs" "${target[@]}" -p inkwell-engine --lib smart_mem:: -- --test-threads=1 >"$work/smart_mem" 2>"$work/smart_mem-stderr"; } 2>"$work/smart_mem-time" || sm_rc=$?
+cat "$work/smart_mem-stderr"
+cat "$work/smart_mem"
+((sm_rc == 0)) || finish 6 "SmartMemory leak tests failed"
 if ((skip)); then
     parity=skipped
 else

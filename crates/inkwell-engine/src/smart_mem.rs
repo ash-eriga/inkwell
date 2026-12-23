@@ -2,6 +2,13 @@ use std::{collections::HashMap, time::{Duration, Instant}};
 pub(crate) mod fill;
 mod direct;
 
+fn count_metric(name: &'static str, delta: u64) {
+    #[cfg(feature = "cuda")]
+    crate::qwen4::profile::count(name, delta);
+    #[cfg(not(feature = "cuda"))]
+    let _ = (name, delta);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sample { Immediate, Throttled }
 
@@ -220,13 +227,13 @@ impl SmartMemory {
                 _ => {}
             }
             self.tier = Some(tier);
-            crate::qwen4::profile::count("smart_tier", match tier { MemoryTier::RamActive => 1, MemoryTier::RamConstrained => 2, MemoryTier::SsdOffload => 3 });
+            count_metric("smart_tier", match tier { MemoryTier::RamActive => 1, MemoryTier::RamConstrained => 2, MemoryTier::SsdOffload => 3 });
         }
         self.target = target;
         for _ in 0..resident.saturating_sub(target) {
             if !self.evict() { break; }
         }
-        crate::qwen4::profile::count("smart_ram_slots", self.keys.len() as u64);
+        count_metric("smart_ram_slots", self.keys.len() as u64);
     }
 
     pub(crate) fn reclaim_bytes(&mut self, bytes: usize) {
@@ -246,6 +253,7 @@ impl SmartMemory {
         }
     }
 
+    #[expect(clippy::fn_params_excessive_bools, reason = "selects whether pinned slots may be replaced")]
     fn take_victim(&mut self, allow_pinned: bool) -> Option<usize> {
         if self.keys.is_empty() { return None; }
         for _ in 0..self.slots.len().saturating_mul(2) {
@@ -257,7 +265,7 @@ impl SmartMemory {
             self.keys.remove(key);
             self.slots[i] = None;
             self.direct.release(i);
-            crate::qwen4::profile::count("smart_ram_evictions", 1);
+            count_metric("smart_ram_evictions", 1);
             return Some(i);
         }
         None
@@ -327,7 +335,7 @@ impl SmartMemory {
             if swapped {
                 // The hot bytes now live in the pinned slot; the old anonymous copy is dead in every tier.
                 slab.release(hot_slot);
-                crate::qwen4::profile::count("smart_pin_swaps", 1);
+                count_metric("smart_pin_swaps", 1);
             }
             return;
         }
@@ -380,7 +388,7 @@ impl SmartMemory {
         else { self.slab.write(i, src); }
         self.slots[i] = Some((key, false));
         self.keys.insert(key, i);
-        crate::qwen4::profile::count("smart_ram_promotions", 1);
+        count_metric("smart_ram_promotions", 1);
         true
     }
 
@@ -395,6 +403,11 @@ impl SmartMemory {
 
 
 impl SmartMemory {
+    #[cfg(all(test, not(feature = "cuda")))]
+    fn configure_test_pins(&mut self, slots: usize) {
+        self.direct.configure(slots, self.slab.stride);
+    }
+
     pub(crate) fn resident(&self) -> usize { self.keys.len() }
 
     pub(crate) fn audit(&self, gpu: impl Iterator<Item = Key>) -> (usize, usize, usize, usize, usize, usize) {

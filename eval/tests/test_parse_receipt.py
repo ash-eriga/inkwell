@@ -15,6 +15,7 @@ parse_receipt = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(parse_receipt)
 
 PARITY_IDS = sorted(parse_receipt.REQUIRED_CUDA_PARITY)
+SMART_MEM_IDS = sorted(parse_receipt.REQUIRED_SMART_MEM_TESTS)
 
 
 def make_cuda_log(*, result="ok", missing=(), ignored=(), failed=0, filtered=0,
@@ -31,6 +32,20 @@ def make_cuda_log(*, result="ok", missing=(), ignored=(), failed=0, filtered=0,
     return "\n".join(lines) + "\n"
 
 
+def make_smart_mem_log(*, result="ok", missing=(), ignored=(), failed=0, filtered=59,
+                        foreign=(), ignored_count=None):
+    passed = [name for name in SMART_MEM_IDS if name not in missing]
+    lines = [f"test {name} ... ok" for name in passed]
+    lines += [f"test {name} ... ok" for name in foreign]
+    lines += [f"test {name} ... ignored, debug only" for name in ignored]
+    ignored_total = len(ignored) if ignored_count is None else ignored_count
+    lines.append(
+        f"test result: {result}. {len(passed) + len(foreign)} passed; {failed} failed; "
+        f"{ignored_total} ignored; {filtered} filtered out; finished in 0.01s"
+    )
+    return "\n".join(lines) + "\n"
+
+
 class ParseReceiptGpuTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="inkwell-parse-receipt-")
@@ -41,8 +56,13 @@ class ParseReceiptGpuTests(unittest.TestCase):
         (self.work / "gpu").write_text("NVIDIA GeForce GTX 1060, 6144, 5000\n", encoding="utf-8")
         (self.work / "mem").write_text("MemAvailable: 8388608 kB\n", encoding="utf-8")
 
-    def run_receipt(self, cuda_log, **overrides):
+    def run_receipt(self, cuda_log, smart_mem_log=None, **overrides):
         (self.work / "cuda").write_text(cuda_log, encoding="utf-8")
+        (self.work / "smart_mem").write_text(
+            make_smart_mem_log() if smart_mem_log is None else smart_mem_log,
+            encoding="utf-8",
+        )
+        (self.work / "smart_mem-time").write_text("0.250\n", encoding="utf-8")
         args = dict(
             work=self.work,
             out=self.out,
@@ -101,6 +121,55 @@ class ParseReceiptGpuTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(receipt["status"], "fail")
         self.assertIn("ignored inventory mismatch", receipt["reason"])
+
+    def test_smart_mem_inventory_is_required_and_reported(self):
+        rc, receipt = self.run_receipt(make_cuda_log())
+        self.assertEqual(rc, 0)
+        self.assertEqual(receipt["status"], "pass")
+        self.assertEqual(receipt["smart_mem_tests"]["passed"], len(SMART_MEM_IDS))
+        self.assertEqual(receipt["smart_mem_tests"]["filter"], "smart_mem::")
+        self.assertEqual(receipt["smart_mem_tests"]["wall_s"], 0.25)
+
+    def test_missing_required_smart_mem_id_fails(self):
+        missing = SMART_MEM_IDS[0]
+        rc, receipt = self.run_receipt(make_cuda_log(), smart_mem_log=make_smart_mem_log(missing=(missing,)))
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("missing required SmartMemory IDs", receipt["reason"])
+        self.assertIn(missing, receipt["reason"])
+
+    def test_unexpected_ignored_smart_mem_test_fails(self):
+        rc, receipt = self.run_receipt(
+            make_cuda_log(),
+            smart_mem_log=make_smart_mem_log(ignored=("smart_mem::tests::ignored_leak",)),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("unexpected ignored SmartMemory tests: smart_mem::tests::ignored_leak", receipt["reason"])
+
+    def test_non_smart_mem_test_in_inventory_fails(self):
+        rc, receipt = self.run_receipt(
+            make_cuda_log(),
+            smart_mem_log=make_smart_mem_log(foreign=("qwen4::other_test",)),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("non-SmartMemory tests in inventory: qwen4::other_test", receipt["reason"])
+
+    def test_smart_mem_ignored_inventory_mismatch_fails(self):
+        rc, receipt = self.run_receipt(
+            make_cuda_log(),
+            smart_mem_log=make_smart_mem_log(ignored=("smart_mem::tests::ignored_leak",), ignored_count=2),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("SmartMemory ignored inventory mismatch", receipt["reason"])
+
+    def test_missing_smart_mem_log_fails(self):
+        rc, receipt = self.run_receipt(make_cuda_log(), smart_mem_log="")
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("SmartMemory tests did not pass", receipt["reason"])
 
 
 if __name__ == "__main__":

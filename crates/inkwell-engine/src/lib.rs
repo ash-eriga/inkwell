@@ -7,23 +7,32 @@
 //! same for [`Engine::Inkling`] and [`Engine::Qwen4`], so the CLI and the
 //! server drive either engine through one match.
 
+#[cfg(feature = "cuda")]
 pub mod inkling;
+#[cfg(feature = "cuda")]
 pub mod qwen4;
+#[cfg(feature = "cuda")]
 mod loopcd;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod smart_mem;
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod test_device;
 
+#[cfg(feature = "cuda")]
 use std::path::Path;
 
+#[cfg(feature = "cuda")]
 use inkwell_core::{Error, InklingConfig, ModelKind, Qwen4Config, Result};
+#[cfg(feature = "cuda")]
 use inkwell_tokenizer::Tokenizer;
 
 /// The Qwen4 family's end-of-turn token (`ChatML`): the checkpoint's
 /// `tokenizer.json` marks it as `eos`.
+#[cfg(feature = "cuda")]
 const QWEN4_EOS: &str = "<|im_end|>";
 
 /// Which checkpoint the engine was built for, with its typed config.
+#[cfg(feature = "cuda")]
 #[derive(Debug)]
 pub enum ModelConfig {
     /// Inkling-2-Mini EXL3
@@ -32,6 +41,7 @@ pub enum ModelConfig {
     Qwen4(Qwen4Config),
 }
 
+#[cfg(feature = "cuda")]
 impl ModelConfig {
     /// The model family.
     #[must_use]
@@ -46,6 +56,7 @@ impl ModelConfig {
 /// The Qwen4 engine with its `tokenizer.json` vocabulary: the engine drives
 /// kernels only, so the vocab rides beside it and the [`Engine`] facade can
 /// tokenize and detokenize for both families.
+#[cfg(feature = "cuda")]
 #[derive(Debug)]
 pub struct Qwen4Engine {
     /// the kernel engine
@@ -57,6 +68,7 @@ pub struct Qwen4Engine {
 }
 
 /// The engine over a loaded model.
+#[cfg(feature = "cuda")]
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
@@ -69,6 +81,7 @@ pub enum Engine {
     Qwen4(Qwen4Engine),
 }
 
+#[cfg(feature = "cuda")]
 impl Engine {
     /// Build an engine for the checkpoint directory named by `INKWELL_MODEL`.
     /// The session window is the CLI's default context (`4096`); pass
@@ -355,6 +368,7 @@ impl Engine {
 }
 
 /// Live loaded-engine benchmark settings.
+#[cfg(feature = "cuda")]
 #[derive(Debug, Clone)]
 pub struct RuntimeSummary {
     /// Active draft limit.
@@ -372,11 +386,13 @@ pub struct RuntimeSummary {
     /// Configured host RAM tier.
     pub host_ram_mode: String,
 }
+#[cfg(feature = "cuda")]
 impl RuntimeSummary {
     /// Whether the complete expert set is resident.
     #[must_use]
     pub fn all_experts_in_ram(&self) -> bool { self.experts_total > 0 && self.experts_resident == self.experts_total }
 }
+#[cfg(feature = "cuda")]
 impl Engine {
     /// Inspect the loaded engine, without inferring residency from environment settings.
     #[must_use]

@@ -43,9 +43,12 @@ stage "Locked CPU tests"
 # Several crates ship an example named bench.
 for package do cargo test --locked -p "$package"; done
 cargo test --locked -p inkwell-cli --no-default-features --features server
+stage "Deterministic SmartMemory leak tests"
+cargo test --locked -p inkwell-engine --no-default-features --lib -- --test-threads=1
 stage "Strict CPU Clippy"
 for package do cargo clippy --locked -p "$package" --all-targets -- -D warnings; done
 cargo clippy --locked -p inkwell-cli --no-default-features --features server --all-targets -- -D warnings
+cargo clippy --locked -p inkwell-engine --no-default-features --lib --tests -- -D warnings
 
 stage "Baseline x86-64 ISA"
 cargo build --locked -p inkwell-cli --no-default-features --features server
