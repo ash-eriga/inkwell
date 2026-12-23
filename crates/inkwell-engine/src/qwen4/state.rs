@@ -32,12 +32,29 @@ pub struct RecState {
     pub state: DeviceSlice,
     /// `(k-1) * 8192` f32 ring
     pub conv: DeviceSlice,
-    /// `4 * DELTANET_PENDING` f32 (the verify's staged updates; slot `r - 1`
-    /// holds row `r`'s withheld rank-1 update)
+    /// `2 * 4 * DELTANET_PENDING` f32 (double-buffered verify updates; the
+    /// active bank holds this group's staged updates while the other bank
+    /// keeps the accepted prefix waiting to fuse into the next step).
     pub pending: DeviceSlice,
+    /// Active bank index (`0` or `1`) for `pending`.
+    pub pending_bank: usize,
+    /// Accepted updates in the previous bank waiting to be folded.
+    pub pending_slots: usize,
     /// conv-ring snapshots: `snaps[j]` is the ring before verify row `j + 1`,
     /// which is the ring a rollback to `j` accepted rows restores
     pub snaps: Vec<DeviceSlice>,
+}
+
+impl RecState {
+    pub(super) fn pending_cur(&self) -> DeviceSlice {
+        let half = self.pending.len() / 2;
+        self.pending.range(self.pending_bank * half, half)
+    }
+
+    pub(super) fn pending_prev(&self) -> DeviceSlice {
+        let half = self.pending.len() / 2;
+        self.pending.range((1 - self.pending_bank) * half, half)
+    }
 }
 
 /// One full-attention layer's sparse-tier state.
@@ -211,8 +228,18 @@ impl Scratch {
     pub(super) fn new_tiled_in(slice: &DeviceSlice, rows: usize, compact: bool) -> Result<(Self, usize)> {
         let mut offset = 0usize;
         let specs = Self::tiled_specs(rows).map(|(name, elems, eb)| {
-            // The small-NP gate/up keeps its transform in shared memory.
-            (name, if compact && name == "moe_xh" { rows * 9216 } else { elems }, eb)
+            // The small-NP gate/up keeps its transform in shared memory, and
+            // prefill (rows > MAX_ROWS) never splits K (nky = 1); keeping half
+            // of the split-K planes still covers <= MAX_ROWS tails while
+            // freeing 15.125 MiB so 4K fits in one 40-layer pass (17 chunks).
+            let elems = if compact && name == "moe_xh" {
+                rows * 9216
+            } else if rows >= 10 && matches!(name, "t_wide" | "t_z" | "t2" | "t1" | "t_idx") {
+                elems / 2
+            } else {
+                elems
+            };
+            (name, elems, eb)
         });
         let scratch = Self::from_specs(rows, specs, |bytes| {
             let start = offset.next_multiple_of(inkwell_cuda::arena::ARENA_ALIGN);

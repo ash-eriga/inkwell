@@ -1,42 +1,44 @@
 // One descriptor per 16-row tile: bank slot, valid rows, then pair IDs.
+#include "exl3_grouped_geom.cuh"
 namespace {
-constexpr int GR = 16;
-constexpr int GX = 81920;
-struct GroupedProj { size_t trel, suh, svh; int ka, hk; };
-struct GroupedGeom { GroupedProj p[3]; size_t slot_bytes; };
-__device__ const char* grouped_bank(const char* bank, const int* desc, GroupedGeom geom) {
-    return bank + static_cast<size_t>(desc[0]) * geom.slot_bytes;
-}
 template<int R>
-__global__ void grouped_had_in_q8(const float* x, const char* bank,
-    const int* descs, char* xh, GroupedGeom geom, int n_use) {
+__global__ void grouped_had_in_q8(const float* __restrict__ x, const char* __restrict__ bank,
+    const int* __restrict__ descs, char* __restrict__ xh, GroupedGeom geom, int n_use) {
     const int p = blockIdx.z & 1, tile = blockIdx.z >> 1, k = 2048;
     const int* desc = descs + tile * (R + 2);
+    const int m = __ldg(desc + 1);
+    const int row0 = blockIdx.y * 4;
+    const int lane = threadIdx.x & 31;
+    const int seg = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row0 >= m || seg >= k / 128) return;
     const auto* suh = reinterpret_cast<const uint16_t*>(grouped_bank(bank, desc, geom) + geom.p[p].suh);
     auto* q = reinterpret_cast<int*>(xh + tile * (R * 5120) + p * (R * 2560));
     auto* scales = reinterpret_cast<float2*>(q + R * 512);
-    const int row = blockIdx.y;
-    const int lane = threadIdx.x & 31;
-    const int seg = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (row >= desc[1] || seg >= k / 128) return;
     const int e = seg * 128 + lane * 4;
-    const size_t at = static_cast<size_t>(desc[2+row] / n_use) * k + e;
-    const float4 in = *reinterpret_cast<const float4*>(x + at);
-    const uint2 w = *reinterpret_cast<const uint2*>(suh + e);
-    float v[4] = {__fmul_rn(in.x, __half2float(__ushort_as_half(w.x & 0xffffu))),
-                  __fmul_rn(in.y, __half2float(__ushort_as_half(w.x >> 16))),
-                  __fmul_rn(in.z, __half2float(__ushort_as_half(w.y & 0xffffu))),
-                  __fmul_rn(in.w, __half2float(__ushort_as_half(w.y >> 16)))};
-    had128_warp(v, lane * 4);
-    const size_t dst = (static_cast<size_t>(e / 32) * R + row) * 32 + e % 32;
-    store_q8_warp(v, dst, lane, q, scales);
+    const uint2 w = __ldg(reinterpret_cast<const uint2*>(suh + e));
+    const float s0 = __half2float(__ushort_as_half(static_cast<uint16_t>(w.x & 0xffffu)));
+    const float s1 = __half2float(__ushort_as_half(static_cast<uint16_t>(w.x >> 16)));
+    const float s2 = __half2float(__ushort_as_half(static_cast<uint16_t>(w.y & 0xffffu)));
+    const float s3 = __half2float(__ushort_as_half(static_cast<uint16_t>(w.y >> 16)));
+    const size_t dst_base = static_cast<size_t>(e / 32) * R * 32 + (e % 32);
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        if (row >= m) break;
+        const size_t at = static_cast<size_t>(__ldg(desc + 2 + row) / n_use) * k + e;
+        const float4 in = __ldg(reinterpret_cast<const float4*>(x + at));
+        float v[4] = {__fmul_rn(in.x, s0), __fmul_rn(in.y, s1),
+                      __fmul_rn(in.z, s2), __fmul_rn(in.w, s3)};
+        had128_warp(v, lane * 4);
+        store_q8_warp(v, dst_base + static_cast<size_t>(row) * 32, lane, q, scales);
+    }
 }
 template<int R>
-__global__ void grouped_swiglu_q8(const float* gu, const char* bank,
-    const int* descs, char* xh, GroupedGeom geom) {
-    const int tile = blockIdx.y, row = blockIdx.x;
+__global__ void grouped_swiglu_q8(const float* __restrict__ gu, const char* __restrict__ bank,
+    const int* __restrict__ descs, char* __restrict__ xh, GroupedGeom geom) {
+    const int tile = blockIdx.y, row0 = blockIdx.x * 4;
     const int* desc = descs + tile * (R + 2);
-    if (row >= desc[1]) return;
+    const int m = __ldg(desc + 1);
+    if (row0 >= m) return;
     const char* base = grouped_bank(bank, desc, geom);
     const auto* gs = reinterpret_cast<const uint16_t*>(base + geom.p[0].svh);
     const auto* us = reinterpret_cast<const uint16_t*>(base + geom.p[1].svh);
@@ -47,49 +49,78 @@ __global__ void grouped_swiglu_q8(const float* gu, const char* bank,
     auto* scales = reinterpret_cast<float2*>(q + R * 128);
     const int lane = threadIdx.x & 31;
     const int col = (threadIdx.x >> 5) * 128 + lane * 4;
-    const size_t at = static_cast<size_t>(row) * 512 + col;
-    const float4 gv = *reinterpret_cast<const float4*>(gt + at);
-    const float4 uv = *reinterpret_cast<const float4*>(ut + at);
-    float g[4] = {gv.x, gv.y, gv.z, gv.w};
-    float u[4] = {uv.x, uv.y, uv.z, uv.w};
-    had128_warp(g, lane * 4);
-    had128_warp(u, lane * 4);
+    const uint2 gw = __ldg(reinterpret_cast<const uint2*>(gs + col));
+    const uint2 uw = __ldg(reinterpret_cast<const uint2*>(us + col));
+    const uint2 dw = __ldg(reinterpret_cast<const uint2*>(ds + col));
+    const float g_s[4] = {
+        __half2float(__ushort_as_half(static_cast<uint16_t>(gw.x & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(gw.x >> 16))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(gw.y & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(gw.y >> 16)))};
+    const float u_s[4] = {
+        __half2float(__ushort_as_half(static_cast<uint16_t>(uw.x & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(uw.x >> 16))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(uw.y & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(uw.y >> 16)))};
+    const float d_s[4] = {
+        __half2float(__ushort_as_half(static_cast<uint16_t>(dw.x & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(dw.x >> 16))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(dw.y & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(dw.y >> 16)))};
+    const size_t dst_base = static_cast<size_t>(col / 32) * R * 32 + (col % 32);
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        if (row >= m) break;
+        const size_t at = static_cast<size_t>(row) * 512 + col;
+        const float4 gv = __ldg(reinterpret_cast<const float4*>(gt + at));
+        const float4 uv = __ldg(reinterpret_cast<const float4*>(ut + at));
+        float g[4] = {gv.x, gv.y, gv.z, gv.w};
+        float u[4] = {uv.x, uv.y, uv.z, uv.w};
+        had128_warp(g, lane * 4);
+        had128_warp(u, lane * 4);
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float gate = __fmul_rn(__fmul_rn(g[i], PF_INV_SQRT128),
-                                     __half2float(__ushort_as_half(gs[col + i])));
-        const float up = __fmul_rn(__fmul_rn(u[i], PF_INV_SQRT128),
-                                   __half2float(__ushort_as_half(us[col + i])));
-        const float act = __fmul_rn(gate / (1.f + expf(-gate)), up);
-        g[i] = __fmul_rn(act, __half2float(__ushort_as_half(ds[col + i])));
+        for (int i = 0; i < 4; ++i) {
+            const float gate = __fmul_rn(__fmul_rn(g[i], PF_INV_SQRT128), g_s[i]);
+            const float up = __fmul_rn(__fmul_rn(u[i], PF_INV_SQRT128), u_s[i]);
+            const float act = __fmul_rn(gate / (1.f + expf(-gate)), up);
+            g[i] = __fmul_rn(act, d_s[i]);
+        }
+        had128_warp(g, lane * 4);
+        store_q8_warp(g, dst_base + static_cast<size_t>(row) * 32, lane, q, scales);
     }
-    had128_warp(g, lane * 4);
-    const size_t dst = (static_cast<size_t>(col / 32) * R + row) * 32 + col % 32;
-    store_q8_warp(g, dst, lane, q, scales);
 }
 template<int R>
-__global__ void grouped_had_out_scatter(const float* raw, float* y, const char* bank,
-    const int* descs, GroupedGeom geom) {
+__global__ void grouped_had_out_scatter(const float* __restrict__ raw, float* __restrict__ y,
+    const char* __restrict__ bank, const int* __restrict__ descs, GroupedGeom geom) {
     const int tile = blockIdx.z, n = 2048;
     const int* desc = descs + tile * (R + 2);
-    const float* tmat = raw + tile * R * n;
-    const auto* svh = reinterpret_cast<const uint16_t*>(grouped_bank(bank, desc, geom) + geom.p[2].svh);
-    const int row = blockIdx.y;
+    const int m = __ldg(desc + 1);
+    const int row0 = blockIdx.y * 4;
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     const int seg = blockIdx.x * (blockDim.x >> 5) + wid;
     const int base = seg * 128;
-    if (row >= desc[1] || seg >= n / 128) return;
+    if (row0 >= m || seg >= n / 128) return;
+    const float* tmat = raw + tile * R * n;
+    const auto* svh = reinterpret_cast<const uint16_t*>(grouped_bank(bank, desc, geom) + geom.p[2].svh);
     const int e0 = base + lane * 4;
-    const float4 tv = *reinterpret_cast<const float4*>(tmat + static_cast<size_t>(row) * n + e0);
-    float v[4] = {tv.x, tv.y, tv.z, tv.w};
-    had128_warp(v, lane * 4);
-    const uint2 sv = *reinterpret_cast<const uint2*>(svh + e0);
-    *reinterpret_cast<float4*>(y + static_cast<size_t>(desc[2+row]) * n + e0) = make_float4(
-        __fmul_rn(__fmul_rn(v[0], PF_INV_SQRT128), __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu)))),
-        __fmul_rn(__fmul_rn(v[1], PF_INV_SQRT128), __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16)))),
-        __fmul_rn(__fmul_rn(v[2], PF_INV_SQRT128), __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu)))),
-        __fmul_rn(__fmul_rn(v[3], PF_INV_SQRT128), __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16)))));
+    const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + e0));
+    const float s0 = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu)));
+    const float s1 = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16)));
+    const float s2 = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu)));
+    const float s3 = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16)));
+    for (int r = 0; r < 4; ++r) {
+        const int row = row0 + r;
+        if (row >= m) break;
+        const float4 tv = __ldg(reinterpret_cast<const float4*>(tmat + static_cast<size_t>(row) * n + e0));
+        float v[4] = {tv.x, tv.y, tv.z, tv.w};
+        had128_warp(v, lane * 4);
+        *reinterpret_cast<float4*>(y + static_cast<size_t>(__ldg(desc + 2 + row)) * n + e0) = make_float4(
+            __fmul_rn(__fmul_rn(v[0], PF_INV_SQRT128), s0),
+            __fmul_rn(__fmul_rn(v[1], PF_INV_SQRT128), s1),
+            __fmul_rn(__fmul_rn(v[2], PF_INV_SQRT128), s2),
+            __fmul_rn(__fmul_rn(v[3], PF_INV_SQRT128), s3));
+    }
 }
 
 template<bool Down>

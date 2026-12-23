@@ -174,10 +174,15 @@ impl SmartMemory {
             target = 0;
             MemoryTier::SsdOffload
         } else if severe {
-            let mut deficit = if avail < self.reserve { (self.reserve - avail).saturating_add(256 * MIB) } else { 0 };
-            if psi >= 20.0 {
-                deficit = deficit.max(resident.saturating_mul(self.slab.stride) / 4).max(256 * MIB);
-            }
+            let base_deficit = if avail < self.reserve { (self.reserve - avail).saturating_add(256 * MIB) } else { 0 };
+            // Cap single-tick PSI shrink to 512 MiB so brief reclaim bursts
+            // do not flush gigabytes and trigger SSD read storms.
+            let psi_deficit = if psi >= 20.0 {
+                (resident.saturating_mul(self.slab.stride) / 4).clamp(256 * MIB, 512 * MIB)
+            } else {
+                0
+            };
+            let deficit = base_deficit.max(psi_deficit);
             // Pre-allocated pinned slots are already deducted from MemAvailable.
             target = resident.saturating_sub(deficit.div_ceil(self.slab.stride))
                 .max(direct_cap);
@@ -258,8 +263,24 @@ impl SmartMemory {
         None
     }
 
+    pub(crate) fn drop_exclusive(&mut self, key: Key) {
+        let Some(&i) = self.keys.get(&key) else { return; };
+        if self.direct.is_pinned(i) {
+            // Leave active DMA leases intact, but make pinned duplicates
+            // first-in-line for replacement by hot rolling experts.
+            if let Some((_, touched)) = self.slots[i].as_mut() {
+                *touched = false;
+            }
+            return;
+        }
+        self.keys.remove(&key);
+        self.slots[i] = None;
+        self.slab.release(i);
+        self.free.push(i);
+    }
+
     pub(crate) fn promote_if_hot(&mut self, hot_slot: usize) {
-        if self.direct.is_pinned(hot_slot) || self.direct.cap() == 0 {
+        if self.slots[hot_slot].is_none() || self.direct.is_pinned(hot_slot) || self.direct.cap() == 0 {
             return;
         }
         let len = self.slot_bytes;

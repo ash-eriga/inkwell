@@ -14,9 +14,11 @@ impl Engine {
         let zero = |buf: &DeviceSlice| {
             inkwell_cuda::sys::memset_async(buf.as_ptr().cast(), 0, buf.len(), stream)
         };
-        for st in self.plan.rec.iter().flatten() {
+        for st in self.plan.rec.iter_mut().flatten() {
             zero(&st.state)?;
             zero(&st.conv)?;
+            st.pending_bank = 0;
+            st.pending_slots = 0;
         }
         if let Some(ple) = &mut self.plan.ple {
             ple.live = 0;
@@ -193,6 +195,29 @@ impl Engine {
         marks: &mut state::RowMarks,
         head_mode: step::HeadMode,
     ) -> Result<()> {
+        self.pass_marked_inner(tokens, pos0, marks, head_mode, false)
+    }
+
+    /// [`Self::pass_marked`] with wait-free embedding staging in `chain_ring`.
+    /// The caller must drain `compute` and reset `chain_ring` before reuse.
+    pub(crate) fn pass_marked_async(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        marks: &mut state::RowMarks,
+        head_mode: step::HeadMode,
+    ) -> Result<()> {
+        self.pass_marked_inner(tokens, pos0, marks, head_mode, true)
+    }
+
+    fn pass_marked_inner(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        marks: &mut state::RowMarks,
+        head_mode: step::HeadMode,
+        async_emb: bool,
+    ) -> Result<()> {
         let rows = tokens.len();
         if let Some(bank) = self.plan.shared_bank {
             let decoded = pos0.saturating_sub(self.sess.prefilled_until);
@@ -203,7 +228,11 @@ impl Engine {
                 self.pager.resize(slots);
             }
         }
-        self.place_embeddings(tokens)?;
+        if async_emb {
+            self.place_embeddings_async(tokens)?;
+        } else {
+            self.place_embeddings(tokens)?;
+        }
         self.group_fills.store(0, std::sync::atomic::Ordering::Relaxed);
         let snaps = self.plan.ple_snaps.clone();
         let fills = &self.group_fills;
@@ -264,6 +293,45 @@ impl Engine {
             None,
             step::HeadMode::Skip,
             &|| false,
+        )
+    }
+
+    fn place_embeddings_async(&mut self, tokens: &[u32]) -> Result<()> {
+        if tokens.len() > MAX_ROWS {
+            return Err(Error::Invalid(format!(
+                "pass of {} rows exceeds the engine's {MAX_ROWS}",
+                tokens.len()
+            )));
+        }
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        let res = self.scratch.all("res");
+        let emb = &self.w.global.embed;
+        let data = self.w.dir.data(emb)?;
+        let row_b = self.w.config.n_embd as usize * 2;
+        let mut block = self.chain_ring.alloc(tokens.len() * 8192 * 4)?;
+        let host = block.as_mut_slice();
+        for (r, t) in tokens.iter().enumerate() {
+            let at = *t as usize * row_b;
+            if at + row_b > data.len() {
+                return Err(Error::Format(format!("token {t} past the embedding table")));
+            }
+            let row = &mut host[r * 8192 * 4..(r + 1) * 8192 * 4];
+            for (i, c) in data[at..at + row_b].as_chunks::<2>().0.iter().enumerate() {
+                let v = bf16_to_f32(u16::from_le_bytes(*c));
+                row[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for s in 1..k::HC_MULT {
+                row.copy_within(..row_b * 2, s * 2048 * 4);
+            }
+        }
+        inkwell_cuda::sys::memcpy_async(
+            res.as_ptr().cast(),
+            block.ptr().cast(),
+            tokens.len() * 8192 * 4,
+            inkwell_cuda::sys::MEMCPY_H2D,
+            self.gpu.streams.compute.raw(),
         )
     }
 

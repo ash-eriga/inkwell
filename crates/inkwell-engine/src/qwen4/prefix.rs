@@ -88,6 +88,9 @@ impl Checkpoint {
             self.ple_live = Some(ple.live);
             self.capture_plane(e, ple.hist[ple.live])?;
         }
+        if e.plan.rec[layer].as_ref().is_some_and(|st| st.pending_slots > 0) {
+            e.plan.flush_deltanet_pending(&e.gpu.streams.compute)?;
+        }
         if let Some(rec) = &e.plan.rec[layer] {
             for plane in [rec.state, rec.conv] {
                 self.capture_plane(e, plane)?;

@@ -232,7 +232,11 @@ impl Work {
             )?;
         }
         if attention == Attention::Online {
-            k::attn_online_nvfp4_rows(slab, ids, counts, q, gate, out, rows, stream)?;
+            if dense == rows && rows >= 2 {
+                k::attn_online_nvfp4_rows_dense(slab, ids, counts, q, gate, out, rows, stream)?;
+            } else {
+                k::attn_online_nvfp4_rows(slab, ids, counts, q, gate, out, rows, stream)?;
+            }
         } else {
             k::attn_nvfp4_rows(slab, ids, counts, q, gate, out, scratch, rows, 32, stream)?;
         }
@@ -287,8 +291,10 @@ impl Work {
             let old_count = entrants.iter().take_while(|&&(c, _)| c < pos).count();
             profile::count("kv_ram_bytes_h2d", (old_count * B) as u64);
             if old_count != 0 {
+                let old = &entrants[..old_count];
                 for slot in layer.pending.iter_mut().flatten() {
-                    if entrants[..old_count].iter().any(|&(cell, _)| slot.live.contains(&cell)) {
+                    let lo = old.partition_point(|&(cell, _)| cell < slot.live.start);
+                    if old.get(lo).is_some_and(|&(cell, _)| cell < slot.live.end) {
                         slot.retire(&mut layer.bytes)?;
                     }
                 }

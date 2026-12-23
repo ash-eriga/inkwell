@@ -76,7 +76,7 @@ __global__ void dequant_q8(
 // BM=128, NTHR=256, BN=64; one (col, half, p-pair) decode thread per block,
 // 8 weights per 32-K step. Layout and arithmetic follow the two-kernel path.
 template <int KA>
-__global__ void __launch_bounds__(256, 2) fused_wide_128(
+__device__ __forceinline__ void fused_wide_128_body(
     const uint32_t* __restrict__ trel, const int8_t* __restrict__ x,
     const float2* __restrict__ dx, float* __restrict__ out, int n, int k, int m) {
 #if __CUDA_ARCH__ >= 610
@@ -105,9 +105,17 @@ __global__ void __launch_bounds__(256, 2) fused_wide_128(
     geo<KA>(dcol & 15, 2 * dpair, m0a, m1a, da);
     geo<KA>(dcol & 15, 2 * dpair + 1, m0b, m1b, db);
     const size_t ring_stride = static_cast<size_t>(2) * tn * WORDS;
-    const uint32_t* ring0 =
+    const uint32_t* ring_ptr =
         trel + (static_cast<size_t>(dhalf) * tn + (c0 + dcol) / 16) * WORDS;
-    unsigned rw0[4], rw1[4];
+    const int gr = r0 + (tid >> 1);
+    const int src = gr < m ? gr : r0;
+    const uint4* x_ptr = reinterpret_cast<const uint4*>(x) + static_cast<size_t>(src) * 2 + (tid & 1);
+    const size_t x_stride = static_cast<size_t>(m) * 2;
+    const bool dx_load = tid < BM;
+    const int dx_g = r0 + tid;
+    const bool dx_valid = dx_load && dx_g < m;
+    const float2* dx_ptr = dx + (dx_valid ? dx_g : 0);
+    unsigned rw0[2], rw1[2];
     uint4 px;
     float2 dxr;
     float acc[RM][RN];
@@ -119,21 +127,18 @@ __global__ void __launch_bounds__(256, 2) fused_wide_128(
             acc[i][j] = 0.f;
             iacc[i][j] = 0;
         }
-    auto stage = [&](int b) {
-        const uint32_t* ring = ring0 + static_cast<size_t>(b) * ring_stride;
-        rw0[0] = __ldg(ring + m0a);
-        rw0[1] = __ldg(ring + m1a);
-        rw1[0] = __ldg(ring + m0b);
-        rw1[1] = __ldg(ring + m1b);
-        const int gr = r0 + (tid >> 1);
-        const int src = gr < m ? gr : r0;
-        px = reinterpret_cast<const uint4*>(x)[(static_cast<size_t>(b) * m + src) * 2 + (tid & 1)];
-        if (tid < BM) {
-            const int g = r0 + tid;
-            dxr = g < m ? __ldg(dx + static_cast<size_t>(b) * m + g) : make_float2(0.f, 0.f);
-        }
+    auto stage = [&]() {
+        rw0[0] = __ldg(ring_ptr + m0a);
+        rw0[1] = __ldg(ring_ptr + m1a);
+        rw1[0] = __ldg(ring_ptr + m0b);
+        rw1[1] = __ldg(ring_ptr + m1b);
+        px = __ldg(x_ptr);
+        if (dx_load) dxr = dx_valid ? __ldg(dx_ptr) : make_float2(0.f, 0.f);
+        ring_ptr += ring_stride;
+        x_ptr += x_stride;
+        dx_ptr += m;
     };
-    auto decode = [&](const unsigned (&r)[4], int d, unsigned (&v)[4]) {
+    auto decode = [&](const unsigned (&r)[2], int d, unsigned (&v)[4]) {
         const unsigned a = __funnelshift_l(r[1], r[0], d);
         constexpr int S1 = KA, S2 = 2 * KA, S3 = 3 * KA;
         v[0] = q8_fast(a >> 16);
@@ -154,16 +159,16 @@ __global__ void __launch_bounds__(256, 2) fused_wide_128(
         const uint32_t v[4] = {px.x, px.y, px.z, px.w};
 #pragma unroll
         for (int q = 0; q < 4; ++q) sx[slot][4 * (tid & 1) + q][tid >> 1] = v[q];
-        if (tid < BM) sdx[slot][tid] = dxr;
+        if (dx_load) sdx[slot][tid] = dxr;
     };
 
-    stage(0);
+    stage();
     store(0);
     __syncthreads();
     for (int b = 0; b < nblk; ++b) {
         const int cur = b & 1;
         const bool more = b + 1 < nblk;
-        if (more) stage(b + 1);
+        if (more) stage();
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const int4 xv4 = *(const int4*)&sx[cur][q][ty * RM];
@@ -192,18 +197,45 @@ __global__ void __launch_bounds__(256, 2) fused_wide_128(
         if (more) store(cur ^ 1);
         __syncthreads();
     }
+    const float s4 = 4.f * kinv;
+    const bool fast_store = (c0 + BN <= n) && ((n & 3) == 0)
+        && (((uintptr_t)out & 15u) == 0);
+    if (fast_store) {
 #pragma unroll
-    for (int i = 0; i < RM; ++i) {
-        const int gr = r0 + ty * RM + i;
-        if (gr >= m) continue;
+        for (int i = 0; i < RM; ++i) {
+            const int gr = r0 + ty * RM + i;
+            if (gr >= m) continue;
+            const float bias = residual * input_sum[i];
+            float* o = out + static_cast<size_t>(gr) * n + c0 + tx * RN;
+            *reinterpret_cast<float4*>(o) = make_float4(
+                fmaf(s4, acc[i][0], bias), fmaf(s4, acc[i][1], bias),
+                fmaf(s4, acc[i][2], bias), fmaf(s4, acc[i][3], bias));
+            *reinterpret_cast<float4*>(o + 4) = make_float4(
+                fmaf(s4, acc[i][4], bias), fmaf(s4, acc[i][5], bias),
+                fmaf(s4, acc[i][6], bias), fmaf(s4, acc[i][7], bias));
+        }
+    } else {
 #pragma unroll
-        for (int j = 0; j < RN; ++j) {
-            const int gc = c0 + tx * RN + j;
-            if (gc < n)
-                out[(size_t)gr * n + gc] = fmaf(4.f * kinv, acc[i][j], residual * input_sum[i]);
+        for (int i = 0; i < RM; ++i) {
+            const int gr = r0 + ty * RM + i;
+            if (gr >= m) continue;
+            const float bias = residual * input_sum[i];
+#pragma unroll
+            for (int j = 0; j < RN; ++j) {
+                const int gc = c0 + tx * RN + j;
+                if (gc < n)
+                    out[(size_t)gr * n + gc] = fmaf(s4, acc[i][j], bias);
+            }
         }
     }
 #endif
+}
+
+template <int KA>
+__global__ void __launch_bounds__(256, 2) fused_wide_128(
+    const uint32_t* __restrict__ trel, const int8_t* __restrict__ x,
+    const float2* __restrict__ dx, float* __restrict__ out, int n, int k, int m) {
+    fused_wide_128_body<KA>(trel, x, dx, out, n, k, m);
 }
 
 template <int KA>

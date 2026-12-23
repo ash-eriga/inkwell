@@ -97,6 +97,20 @@ unsafe extern "C" {
         l2_eps: f32,
         stream: cudaStream_t,
     );
+    pub(super) fn inkwell_qwen4_deltanet_step_multi5_folded(
+        state: *mut f32,
+        ptrs: *const *const c_void,
+        pending: *mut f32,
+        pending_stride: i32,
+        prev_pending: *const f32,
+        prev_slots: i32,
+        n_kh: i32,
+        n_vh: i32,
+        dk: i32,
+        dv: i32,
+        l2_eps: f32,
+        stream: cudaStream_t,
+    );
     pub(super) fn inkwell_qwen4_deltanet_chunk(
         state: *mut f32, qkv: *const f32, bg: *const f32, out: *mut f32,
         rows: i32, n_kh: i32, n_vh: i32, eps: f32, stream: cudaStream_t,
@@ -167,6 +181,7 @@ unsafe extern "C" {
     pub(super) fn inkwell_qwen4_kv_scatter_nvfp4(src: *const u8, slots: *const i32, slab: *mut u8, entrants: i32, capacity: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_attn_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, partial: *mut f32, slots: i32, rows: i32, split_cap: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_attn_online_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, stream: *mut core::ffi::c_void);
+    pub(super) fn inkwell_qwen4_attn_online_nvfp4_rows_dense(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_attn_online_fp16_rows(
         kv: *const c_void, ids: *const i32, counts: *const i32, q: *const f32,
         gate: *const f32, out: *mut f32, pos0: i32, rows: i32,
@@ -243,6 +258,11 @@ unsafe extern "C" {
     pub(super) fn inkwell_qwen4_qsa_indexer_prep(
         idx: *mut f32, qn: *const f32, kn: *const f32, q: *mut f32,
         acc: *mut f32, qsa: *mut c_void, rows: i32, carry: i32, fp32: i32, stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_qwen4_qsa_indexer_prep_snaps(
+        idx: *mut f32, qn: *const f32, kn: *const f32, q: *mut f32,
+        acc: *mut f32, qsa: *mut c_void, snap_ptrs: *const *mut f32,
+        rows: i32, carry: i32, fp32: i32, stream: cudaStream_t,
     );
     pub(super) fn inkwell_qwen4_qsa_rows_metadata(
         pools: *mut i32, ends: *mut i32, end0: i32, rows: i32, stream: cudaStream_t,

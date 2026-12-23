@@ -176,10 +176,10 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                     .or(input.bounded("INKWELL_Q4_MTP_DRAFTS", 0..=4)?)
                     .unwrap_or(4),
                 adaptive_mtp: !present("INKWELL_MTP_DRAFTS") && !present("INKWELL_Q4_MTP_DRAFTS"),
-                kv_seats: bounded("INKWELL_Q4_KV_SEATS", 256..=10_560, 10_560)?,
+                kv_seats: bounded("INKWELL_Q4_KV_SEATS", 256..=32_768, 18_432)?,
                 prefill_rows: bounded("INKWELL_Q4_PF_ROWS", 1..=256, 256)?,
                 draft_vocab: bounded("INKWELL_DRAFT_VOCAB", 0..=usize::MAX, 32_768)?,
-                graphs: present("INKWELL_Q4_GRAPHS"),
+                graphs: input.switch("INKWELL_Q4_GRAPHS")?,
                 norm_f32: input.switch("INKWELL_Q4_NORM_F32")?,
                 hc_norm_f32: input.switch("INKWELL_Q4_HC_NORM_F32")?,
             })

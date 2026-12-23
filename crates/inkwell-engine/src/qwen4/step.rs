@@ -164,6 +164,9 @@ pub(crate) fn run_layers(
     // 1..=MAX_ROWS share the persistent scratch, weights and state, so every
     // static segment is pointer-stable and replayable for rows 2..=MAX_ROWS.
     let segs_on = graph_eligible((ctx.scratch.has_head() && plan.graphs.on()).then_some(rows));
+    if rows != super::MAX_ROWS || !with_head {
+        plan.flush_deltanet_pending(ctx.compute)?;
+    }
     for il in 0..ctx.w.config.n_layer {
         if cancelled() {
             return Err(Error::Cancelled);
@@ -264,9 +267,14 @@ pub(super) fn run_layer(
         let commit_chunk = rows > 1 && !with_head && marks.is_none();
         deltanet_conv(ctx, l, st, rows, pos0, commit_chunk.then_some(()), marks.as_ref().map(|_| ()))?;
         let segment = if commit_chunk { 5 } else { 1 };
-        run_seg(&mut plan.graphs, (il, segment, rows), ctx.compute, segs_on, || {
+        run_seg(&mut plan.graphs, (il, segment, rows), ctx.compute, segs_on && commit_chunk, || {
             deltanet_delta(ctx, st, l, rows, commit_chunk.then_some(()))
         })?;
+        if rows == super::MAX_ROWS && !commit_chunk {
+            if let Some(st) = plan.rec[il as usize].as_mut() {
+                st.pending_slots = 0;
+            }
+        }
     } else {
         full_attn_rows(ctx, plan, l, il, rows, pos0, marks)?;
         let o_proj = need(&l.o_proj, "o_proj")?;
@@ -310,14 +318,6 @@ pub(super) fn run_layer(
         }
         route.scan = matches!(mode, LayerMode::Prefill { scan: true });
         route.inflight_slots = pf_slots;
-        // Eagerly stage remaining misses before ffn_shared on prefill; decode
-        // leaves staging to run_fused so wave-0 overlaps chunked H2D fills.
-        if rows > 5 && !route.fills.is_empty() {
-            let geom = &ctx.w.expert_geom[il as usize];
-            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &route.fills, ctx.ring, ctx.h2d, dp, route.scan, None)?;
-            ctx.h2d_ev.record(ctx.h2d)?;
-            route.staged = true;
-        }
         Some(route)
     };
     run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;

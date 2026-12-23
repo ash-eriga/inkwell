@@ -1,4 +1,4 @@
-use super::{CudaStream, DeviceSlice, Error, IDX_SCORE_SCALE, Result, check, dim, inkwell_qwen4_qsa_expand_rows, inkwell_qwen4_qsa_indexer_prep, inkwell_qwen4_qsa_rows, inkwell_qwen4_qsa_rows_metadata};
+use super::{CudaStream, DeviceSlice, Error, IDX_SCORE_SCALE, Result, check, dim, inkwell_qwen4_qsa_expand_rows, inkwell_qwen4_qsa_indexer_prep, inkwell_qwen4_qsa_indexer_prep_snaps, inkwell_qwen4_qsa_rows, inkwell_qwen4_qsa_rows_metadata};
 
 /// Batched QSA scoring and top-512; pool counts must be in `512..=stride`.
 ///
@@ -49,6 +49,41 @@ pub fn qsa_indexer_prep(
             idx.as_f32(), qn.as_f32(), kn.as_f32(), q.as_f32(), acc.as_f32(),
             qsa.as_ptr().cast(), dim(ctx, "rows", rows)?, dim(ctx, "carry", carry)?,
             i32::from(super::norm_f32()?),
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Normalize `rows` (`1..=5`) indexer projections, flush completed pools, and
+/// record each row's post-row residual accumulator snapshot in one launch pair.
+///
+/// # Errors
+/// Invalid extents or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_indexer_prep_snaps(
+    idx: &DeviceSlice, qn: &DeviceSlice, kn: &DeviceSlice, q: &DeviceSlice,
+    acc: &DeviceSlice, qsa: &DeviceSlice, snaps: &[DeviceSlice],
+    rows: usize, carry: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_qsa_indexer_prep_snaps";
+    if !(1..=5).contains(&rows) || carry >= 4 || snaps.len() < rows
+        || idx.len() < rows * 640 * 4 || q.len() < rows * 512 * 4
+        || qsa.len() < (carry + rows) / 4 * 136
+        || [qn, kn, acc].iter().any(|x| x.len() < 128 * 4)
+        || snaps.iter().take(rows).any(|x| x.len() < 128 * 4)
+    {
+        return Err(Error::Invalid("invalid indexer snap preparation extents".into()));
+    }
+    let mut ptrs = [core::ptr::null_mut::<f32>(); 5];
+    for (dst, s) in ptrs.iter_mut().zip(snaps.iter().take(rows)) {
+        *dst = s.as_f32();
+    }
+    unsafe {
+        inkwell_qwen4_qsa_indexer_prep_snaps(
+            idx.as_f32(), qn.as_f32(), kn.as_f32(), q.as_f32(), acc.as_f32(),
+            qsa.as_ptr().cast(), ptrs.as_ptr(), dim(ctx, "rows", rows)?,
+            dim(ctx, "carry", carry)?, i32::from(super::norm_f32()?),
             stream.raw(),
         );
     }

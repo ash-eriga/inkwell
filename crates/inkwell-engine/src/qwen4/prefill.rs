@@ -201,6 +201,7 @@ fn run_tiled(
         residuals.push(storage.range(start + tile * res_len, res_len));
     }
     let mut i = 0;
+    e.plan.flush_deltanet_pending(&e.gpu.streams.compute)?;
     while i < tokens.len() {
         let end = (i + residuals.len() * rows).min(tokens.len());
         let block_capture = capture.as_mut()

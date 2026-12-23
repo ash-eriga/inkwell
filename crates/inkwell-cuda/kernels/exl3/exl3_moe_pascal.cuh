@@ -80,34 +80,40 @@ __global__ void __launch_bounds__(BLOCK, 1024 / BLOCK) gate_split(
     }
     float kinv, koff;
     exl3::affine_consts(kinv, koff);
+    const int cpb = 4 / static_cast<int>(gridDim.z);
+    const int chunk_base = static_cast<int>(blockIdx.z) * cpb;
+    for (int c = 0; c < cpb; ++c) {
+        const int chunk_tile = chunk_base + c;
 #pragma unroll 1
-    for (int t = warp % TILES; t < 8; t += TILES) {
-        float a0[NP] = {}, a1[NP] = {};
-        exl3::sgemv::run_ptr<KA, 0, NP>(trel, N / 16, blockIdx.z * 8 + t,
-            z * (HALF / 16), (z + 1) * (HALF / 16), xs, K, z * HALF, a0, a1);
+        for (int t = warp % TILES; t < 8; t += TILES) {
+            float a0[NP] = {}, a1[NP] = {};
+            exl3::sgemv::run_ptr<KA, 0, NP>(trel, N / 16, chunk_tile * 8 + t,
+                z * (HALF / 16), (z + 1) * (HALF / 16), xs, K, z * HALF, a0, a1);
 #pragma unroll
-        for (int j = 0; j < NP; ++j) {
-            a0[j] += __shfl_xor_sync(0xffffffffu, a0[j], 1);
-            a1[j] += __shfl_xor_sync(0xffffffffu, a1[j], 1);
-            a0[j] += __shfl_xor_sync(0xffffffffu, a0[j], 2);
-            a1[j] += __shfl_xor_sync(0xffffffffu, a1[j], 2);
-            if ((lane & 3) == 0) {
-                const float bias = koff * sx[j];
-                part[z][j][t * 16 + (lane >> 2)] = fmaf(kinv, a0[j], bias);
-                part[z][j][t * 16 + (lane >> 2) + 8] = fmaf(kinv, a1[j], bias);
+            for (int j = 0; j < NP; ++j) {
+                a0[j] += __shfl_xor_sync(0xffffffffu, a0[j], 1);
+                a1[j] += __shfl_xor_sync(0xffffffffu, a1[j], 1);
+                a0[j] += __shfl_xor_sync(0xffffffffu, a0[j], 2);
+                a1[j] += __shfl_xor_sync(0xffffffffu, a1[j], 2);
+                if ((lane & 3) == 0) {
+                    const float bias = koff * sx[j];
+                    part[z][j][t * 16 + (lane >> 2)] = fmaf(kinv, a0[j], bias);
+                    part[z][j][t * 16 + (lane >> 2) + 8] = fmaf(kinv, a1[j], bias);
+                }
             }
         }
-    }
-    __syncthreads();
-    if (warp < np) {
-        const int chunk = blockIdx.z * 128;
+        __syncthreads();
+        if (warp < np) {
+            const int chunk = chunk_tile * 128;
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int e = q * 32 + lane;
-            part[0][warp][e] = (0.f + part[0][warp][e]) + part[1][warp][e];
+            for (int q = 0; q < 4; ++q) {
+                const int e = q * 32 + lane;
+                part[0][warp][e] = (0.f + part[0][warp][e]) + part[1][warp][e];
+            }
+            had_out_warp(gu + static_cast<size_t>(pairs[warp]) * (2 * N) + up * N + chunk,
+                             part[0][warp], svh + chunk);
         }
-        had_out_warp(gu + static_cast<size_t>(pairs[warp]) * (2 * N) + up * N + chunk,
-                         part[0][warp], svh + chunk);
+        if (c + 1 < cpb) __syncthreads();
     }
 }
 
@@ -143,11 +149,18 @@ __global__ void __launch_bounds__(256, 4) down_specialized(
         sx[j][0] = sx0[j];
         sx[j][1] = 0.f;
     }
-    sgemv_rounds<NP, KA, true>(trel, xs, &tstage[0][0], 128, n / 16, tk, KA, 0,
-                        1, blockIdx.y * 8, 1, tk, sx, kinv, koff);
-    __syncthreads();
-    const int warp = threadIdx.x >> 5, chunk = blockIdx.y * 128;
-    if (warp < np) had_out_warp(dn + static_cast<size_t>(pairs[warp]) * n + chunk, tstage[warp], svh + chunk);
+    const int cpb = 16 / static_cast<int>(gridDim.y);
+    const int chunk_base = static_cast<int>(blockIdx.y) * cpb;
+    const int warp = threadIdx.x >> 5;
+    for (int c = 0; c < cpb; ++c) {
+        const int chunk_tile = chunk_base + c;
+        const int chunk = chunk_tile * 128;
+        sgemv_rounds<NP, KA, true>(trel, xs, &tstage[0][0], 128, n / 16, tk, KA, 0,
+                            1, chunk_tile * 8, 1, tk, sx, kinv, koff);
+        __syncthreads();
+        if (warp < np) had_out_warp(dn + static_cast<size_t>(pairs[warp]) * n + chunk, tstage[warp], svh + chunk);
+        if (c + 1 < cpb) __syncthreads();
+    }
 }
 
 #define G(NP, BLOCK, KA) \

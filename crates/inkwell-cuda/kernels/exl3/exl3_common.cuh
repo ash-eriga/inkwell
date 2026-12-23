@@ -70,8 +70,20 @@ __device__ __forceinline__ uint32_t mul16_low(uint32_t u) {
 
 // bytesum((w16 & 0xffff) * MUL) as float; the affine decode (KINV * bs + KOFF)
 // is applied around the dot product so sum(x) hoists out of the inner loop.
+// On sm_61+, fold the IEEE-754 2^23 bias into dp4a's free addend and subtract
+// 8388608.0f: exact (0 ULP, since bytesum in [0, 1020] has no carry into the
+// exponent), replacing 1/4-rate I2F with full-rate FADD.
+__device__ __forceinline__ float bs_f32_from_mul(uint32_t p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    const uint32_t r = bytesum_u32(p, 0x4b000000u);
+    return __fsub_rn(__uint_as_float(r), 8388608.0f);
+#else
+    return static_cast<float>(bytesum_u32(p, 0u));
+#endif
+}
+
 __device__ __forceinline__ float bs_f32(uint32_t w16) {
-    return static_cast<float>(bytesum_u32(mul16_low(w16), 0u));
+    return bs_f32_from_mul(mul16_low(w16));
 }
 
 __device__ __forceinline__ void affine_consts(float& kinv, float& koff) {

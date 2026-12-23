@@ -14,6 +14,11 @@
 #include "exl3_prefill_k.cuh"
 #include "exl3_pf_fused.cuh"
 
+extern "C" int inkwell_q4c_pf_fused(const void* trel, const void* x, const void* dx,
+                                    void* t, int m, int n, int k, int tn, int ka,
+                                    void* stream);
+extern "C" void inkwell_f16_dp4a_invalidate_cache();
+
 extern "C" void inkwell_exl3_had_in_pf(const void* x, const void* suh, void* xh, int m, int k,
                                        void* stream) {
     const dim3 grid(static_cast<unsigned>((k - 1) / 512 + 1), static_cast<unsigned>(m));
@@ -110,15 +115,20 @@ extern "C" int inkwell_exl3_try_pf_fused(const uint32_t* trel, const float* x,
         const bool paired = pf_dp4a_capability() == 61 && hk == 0 && ka >= 2 && ka <= 5;
         bool fused = false;
         if (m > 64 && paired) {
-            switch (ka) {
-                case 2: exl3_pf::launch_fused<2>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
-                case 3: exl3_pf::launch_fused<3>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
-                case 4: exl3_pf::launch_fused<4>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
-                case 5: exl3_pf::launch_fused<5>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
-                default: break;
+            if (inkwell_q4c_pf_fused(trel, x8, dx, t, m, n, k, tn, ka, stream)) {
+                fused = true;
+            } else {
+                switch (ka) {
+                    case 2: exl3_pf::launch_fused<2>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
+                    case 3: exl3_pf::launch_fused<3>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
+                    case 4: exl3_pf::launch_fused<4>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
+                    case 5: exl3_pf::launch_fused<5>(trel, x8, dx, t, m, n, k, tn, st); fused = true; break;
+                    default: break;
+                }
             }
         }
         if (!fused) {
+            inkwell_f16_dp4a_invalidate_cache();
             bool deq = false;
             if (paired) {
                 switch (ka) {
@@ -147,6 +157,19 @@ extern "C" int inkwell_exl3_try_pf_fused(const uint32_t* trel, const float* x,
 #include "exl3_grouped.cuh"
 #include "exl3_grouped_k2.cuh"
 
+extern "C" int inkwell_q4c_grouped_r8_k2(const void* bank, const void* desc, const void* xh,
+                                         void* out, const void* geom, int tiles, int down,
+                                         void* stream);
+extern "C" int inkwell_q4c_grouped_k2(const void* bank, const void* desc, const void* xh,
+                                      void* out, const void* geom, int tiles, int down,
+                                      void* stream);
+extern "C" int inkwell_q4c_grouped_r32_k2(const void* bank, const void* desc, const void* xh,
+                                          void* out, const void* geom, int tiles, int down,
+                                          void* stream);
+extern "C" int inkwell_q4c_grouped_wide_k2(const void* bank, const void* desc, const void* xh,
+                                           void* out, const void* geom, int tiles, int down,
+                                           void* stream);
+
 extern "C" int inkwell_exl3_grouped_supported() { return pf_dp4a_supported(); }
 
 extern "C" void inkwell_exl3_grouped(const float* x, const char* bank,
@@ -158,32 +181,56 @@ extern "C" void inkwell_exl3_grouped(const float* x, const char* bank,
                               && geom->p[1].ka == 2 && geom->p[1].hk == 0;
     const bool down_k2 = pascal && geom->p[2].ka == 2 && geom->p[2].hk == 0;
     if (rows == 64) {
-        grouped_had_in_q8<64><<<dim3(4,64,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
+        grouped_had_in_q8<64><<<dim3(4,16,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
         if (gu_k2) {
-            grouped_moe_dp4a_wide_k2<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
+            if (!inkwell_q4c_grouped_wide_k2(bank,desc,xh,gu,geom,tiles,0,stream))
+                exl3_grouped_k2::grouped_moe_dp4a_wide_k2<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
         } else {
             grouped_moe_dp4a_wide<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
         }
-        grouped_swiglu_q8<64><<<dim3(64,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
+        grouped_swiglu_q8<64><<<dim3(16,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
         if (down_k2) {
-            grouped_moe_dp4a_wide_k2<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
+            if (!inkwell_q4c_grouped_wide_k2(bank,desc,xh,raw,geom,tiles,1,stream))
+                exl3_grouped_k2::grouped_moe_dp4a_wide_k2<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
         } else {
             grouped_moe_dp4a_wide<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
         }
-        grouped_had_out_scatter<64><<<dim3(4,64,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
+        grouped_had_out_scatter<64><<<dim3(4,16,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
         return;
     }
-    grouped_had_in_q8<16><<<dim3(4,16,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
+    if (rows == 32) {
+        grouped_had_in_q8<32><<<dim3(4,8,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
+        if (!inkwell_q4c_grouped_r32_k2(bank,desc,xh,gu,geom,tiles,0,stream))
+            exl3_grouped_k2::grouped_moe_dp4a_r32_k2<false><<<dim3(8,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
+        grouped_swiglu_q8<32><<<dim3(8,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
+        if (!inkwell_q4c_grouped_r32_k2(bank,desc,xh,raw,geom,tiles,1,stream))
+            exl3_grouped_k2::grouped_moe_dp4a_r32_k2<true><<<dim3(32,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
+        grouped_had_out_scatter<32><<<dim3(4,8,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
+        return;
+    }
+    if (rows == 8) {
+        grouped_had_in_q8<8><<<dim3(4,2,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
+        if (!inkwell_q4c_grouped_r8_k2(bank,desc,xh,gu,geom,tiles,0,stream))
+            exl3_grouped_k2::grouped_moe_dp4a_r8_k2<false><<<dim3(8,2,tiles),64,0,st>>>(bank,desc,xh,gu,*geom);
+        grouped_swiglu_q8<8><<<dim3(2,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
+        if (!inkwell_q4c_grouped_r8_k2(bank,desc,xh,raw,geom,tiles,1,stream))
+            exl3_grouped_k2::grouped_moe_dp4a_r8_k2<true><<<dim3(32,1,tiles),64,0,st>>>(bank,desc,xh,raw,*geom);
+        grouped_had_out_scatter<8><<<dim3(4,2,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
+        return;
+    }
+    grouped_had_in_q8<16><<<dim3(4,4,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
     if (gu_k2) {
-        grouped_moe_dp4a_k2<false><<<dim3(8,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
+        if (!inkwell_q4c_grouped_k2(bank,desc,xh,gu,geom,tiles,0,stream))
+            exl3_grouped_k2::grouped_moe_dp4a_k2<false><<<dim3(8,2,tiles),64,0,st>>>(bank,desc,xh,gu,*geom);
     } else {
         grouped_moe_dp4a<false><<<dim3(4,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
     }
-    grouped_swiglu_q8<16><<<dim3(16,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
+    grouped_swiglu_q8<16><<<dim3(4,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
     if (down_k2) {
-        grouped_moe_dp4a_k2<true><<<dim3(32,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
+        if (!inkwell_q4c_grouped_k2(bank,desc,xh,raw,geom,tiles,1,stream))
+            exl3_grouped_k2::grouped_moe_dp4a_k2<true><<<dim3(32,1,tiles),64,0,st>>>(bank,desc,xh,raw,*geom);
     } else {
         grouped_moe_dp4a<true><<<dim3(16,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
     }
-    grouped_had_out_scatter<16><<<dim3(4,16,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
+    grouped_had_out_scatter<16><<<dim3(4,4,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
 }
