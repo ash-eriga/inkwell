@@ -178,10 +178,13 @@ fn paid_pinned_slots_stay_usable_under_pressure_and_hot_slab_promotes() {
     assert!(cache.copy_hit((0, 2), &mut out)); // 1st hit sets touched
     assert_eq!(out, [12; 4096]);
     assert!(!cache.has_direct_hit((0, 2)));
-    assert!(cache.copy_hit((0, 2), &mut out)); // 2nd hit promotes to pinned
+    let hot = cache.keys[&(0, 2)];
+    assert!(cache.copy_hit((0, 2), &mut out)); // 2nd hit swaps into a pinned slot
     assert_eq!(out, [12; 4096]);
     assert!(cache.has_direct_hit((0, 2)));
     assert!(!cache.has_direct_hit((0, 0)));
+    // The promoted slot's anonymous pages are discarded, not left behind as dead RSS.
+    assert_eq!(cache.slab.slice(hot, 4096), [0; 4096]);
     // Both promoted and demoted experts preserve exact bytes.
     assert!(cache.copy_hit((0, 0), &mut out));
     assert_eq!(out, [10; 4096]);

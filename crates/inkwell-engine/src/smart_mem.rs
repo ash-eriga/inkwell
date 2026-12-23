@@ -325,9 +325,8 @@ impl SmartMemory {
                 })
             };
             if swapped {
-                if self.tier != Some(MemoryTier::RamActive) {
-                    slab.release(hot_slot);
-                }
+                // The hot bytes now live in the pinned slot; the old anonymous copy is dead in every tier.
+                slab.release(hot_slot);
                 crate::qwen4::profile::count("smart_pin_swaps", 1);
             }
             return;
