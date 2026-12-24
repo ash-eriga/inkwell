@@ -110,6 +110,12 @@ python3 eval/evaluator.py diagnostic \
   [--log-dir ...] [--label ...]
 ```
 
+A diagnostic run reuses the checkpoint digest from an earlier run when the path,
+inode, size, mtime and ctime of every file are unchanged. The receipt records this
+as `provenance.checkpoint.sha256_source: "stat_cache"`. Entries live in
+`~/.cache/inkwell-eval/checkpoints`; delete them to force a full hash. Official
+runs always hash every byte.
+
 Diagnostic mode has no trust anchor/manifest and permits overrides (including
 greedy `--temperature 0`, custom seeds/tasks, `--env KEY=VALUE`). Its receipt has
 `kind: "inkwell-eval-diagnostic"`, `official: false`, `status: "diagnostic"`, and

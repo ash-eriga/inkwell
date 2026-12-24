@@ -29,7 +29,7 @@ from .scoring import canonical_preparation_issues, compare_cell, overall_verdict
 from .tasks import CANONICAL_FAMILIES, Task, generate_tasks
 from .trust import (
     FreshSplitSpec, certification_block, certification_limits, cells_from_manifest,
-    critical_grader_files, fresh_split_from_manifest, generate_fresh_private_seed,
+    critical_grader_files, diagnostic_tree_sha256, fresh_split_from_manifest, generate_fresh_private_seed,
     policy_from_manifest, sampling_from_manifest, sha256_bytes, sha256_file, tree_sha256,
 )
 
@@ -591,7 +591,10 @@ def _execute(run: OfficialRun | DiagnosticRun) -> dict[str, Any]:
             validate_sandbox(model, serve=surface_name == "serve")
         except SandboxUnavailable as exc:
             raise EvaluationError(str(exc)) from exc
-    checkpoint_sha = tree_sha256(model_path)
+    if official:
+        checkpoint_sha, checkpoint_source = tree_sha256(model_path), "content"
+    else:
+        checkpoint_sha, checkpoint_source = diagnostic_tree_sha256(model_path)
     if checkpoint_expected is not None and checkpoint_sha != checkpoint_expected:
         raise EvaluationError(
             f"checkpoint sha256 mismatch: expected {checkpoint_expected}, actual {checkpoint_sha}"
@@ -742,6 +745,7 @@ def _execute(run: OfficialRun | DiagnosticRun) -> dict[str, Any]:
             "checkpoint": {
                 "path": str(model_path.resolve()),
                 "sha256": checkpoint_sha,
+                "sha256_source": checkpoint_source,
                 "expected_sha256": checkpoint_expected,
                 "matches_expected_sha256": None if checkpoint_expected is None else checkpoint_sha == checkpoint_expected,
             },
