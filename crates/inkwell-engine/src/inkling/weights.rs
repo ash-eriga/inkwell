@@ -146,17 +146,23 @@ pub(super) fn drop_shard_cache(dir: &Path) {
 pub(super) struct Up {
     pub(super) ring: PinnedRing,
     pub(super) stream: CudaStream,
+    /// Device buffers uploaded by this helper, freed on drop.
+    owned: Vec<DeviceSlice>,
 }
 
 impl Up {
     pub(super) fn new(stream: CudaStream) -> Result<Self> {
-        Ok(Self { ring: PinnedRing::new(32 << 20, 8 << 20)?, stream })
+        Ok(Self { ring: PinnedRing::new(32 << 20, 8 << 20)?, stream, owned: Vec::new() })
     }
 
     /// Allocate device memory and copy `bytes` into it (stream-ordered,
     /// synchronized before return so the slice is safe to hand to kernels).
     pub(super) fn upload(&mut self, bytes: &[u8]) -> Result<DeviceSlice> {
-        let ptr = sys::malloc(bytes.len().max(256))?;
+        let len = bytes.len().max(256);
+        let ptr = sys::malloc(len)?;
+        let slice = unsafe { DeviceSlice::from_raw(ptr.cast(), len) };
+        // Register before the fallible copies so an upload error still frees it.
+        self.owned.push(slice);
         let mut off = 0usize;
         while off < bytes.len() {
             let n = (bytes.len() - off).min(8 << 20);
@@ -164,7 +170,7 @@ impl Up {
             pin.as_mut_slice()[..n].copy_from_slice(&bytes[off..off + n]);
             unsafe {
                 sys::memcpy_async(
-                    ptr.cast::<u8>().add(off).cast(),
+                    slice.as_ptr().add(off).cast(),
                     pin.ptr().cast(),
                     n,
                     sys::MEMCPY_H2D,
@@ -176,7 +182,19 @@ impl Up {
             self.ring.reset();
             off += n;
         }
-        Ok(unsafe { DeviceSlice::from_raw(ptr.cast(), bytes.len().max(256)) })
+        Ok(slice)
+    }
+}
+
+impl Drop for Up {
+    fn drop(&mut self) {
+        // Drain the upload stream before freeing device buffers it may have
+        // written to.
+        let _ = self.stream.synchronize();
+        for slice in self.owned.drain(..) {
+            // SAFETY: each slice came from `sys::malloc` in `upload`.
+            unsafe { sys::free(slice.as_ptr().cast()) };
+        }
     }
 }
 

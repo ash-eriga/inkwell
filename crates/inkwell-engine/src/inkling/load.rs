@@ -8,8 +8,8 @@ use super::profile::{PROF, PROF_GPU};
 use super::weights::{bf16_to_f32, f32_bytes, Exl3W, drop_shard_cache, Up, LayerGlue, Ws, GLUE_TAIL, rd_bf16, rd_f32, rd_packed, transpose_taps};
 use super::tokenizer::load_tokenizer;
 use super::staging::{ST_TOTSIZE, Stage};
-use super::scratch::{build_kv, alloc_f32, alloc_bytes, alloc_i32};
-use super::residency::{pin_host_uninit, ExpertPool};
+use super::scratch::{build_kv, alloc_bytes, OwnedAllocs};
+use super::residency::ExpertPool;
 use super::chunk::ChunkScratch;
 use super::helpers::{FUSED_MOE, CH2_MOE};
 
@@ -49,6 +49,7 @@ impl InklingEngine {
             std::sync::atomic::Ordering::Relaxed,
         );
         sys::init(0)?;
+        let mut mem = OwnedAllocs::new();
         let stream = CudaStream::new()?;
         // eager CH2 module init: the selftest allocates and synchronizes,
         // which is illegal inside the per-visit graph captures later
@@ -248,9 +249,9 @@ impl InklingEngine {
             + usize::try_from(emb_t.offset).map_err(|_| Error::Format("embed tensor offset".into()))?;
 
         // ---- KV caches (F16): one slot per visit
-        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx)?;
+        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx, &mut mem)?;
         let kv_conv = (0..kv_k.len())
-            .map(|_| alloc_f32(6 * 1024))
+            .map(|_| mem.alloc_f32(6 * 1024))
             .collect::<Result<Vec<_>>>()?;
 
         let ws = Ws {
@@ -296,7 +297,7 @@ impl InklingEngine {
         let glue_dev = up.upload(&f32_bytes(&blob))?;
         let ws = Box::new(Ws { glue_dev, ..ws });
 
-        let sc = Self::alloc_scratch(max_ctx.max(cfg.swa as usize))?;
+        let sc = Self::alloc_scratch(max_ctx.max(cfg.swa as usize), &mut mem)?;
         let scratch_bytes = sc.1;
         let sc = sc.0;
         let sc = Box::new(sc);
@@ -316,8 +317,8 @@ impl InklingEngine {
                 None
             };
             Some(LoopCd {
-                cfg: contrast, rows: 0, snapshot: alloc_f32(33 * 2304)?,
-                logits: alloc_f32(201_088)?, weight: alloc_f32(1)?, mask,
+                cfg: contrast, rows: 0, snapshot: mem.alloc_f32(33 * 2304)?,
+                logits: mem.alloc_f32(201_088)?, weight: mem.alloc_f32(1)?, mask,
             })
         };
         let loopcd_bytes = loopcd.as_ref().map_or(0, |s| {
@@ -330,10 +331,10 @@ impl InklingEngine {
         // misses stage through one bulk H2D per projection instead of the
         // gemv streaming its weights over PCIe.
         let conv_a = (0..cfg.n_visits() as usize)
-            .map(|_| alloc_f32(3 * 2304))
+            .map(|_| mem.alloc_f32(3 * 2304))
             .collect::<Result<Vec<_>>>()?;
         let conv_f = (0..cfg.n_visits() as usize)
-            .map(|_| alloc_f32(3 * 2304))
+            .map(|_| mem.alloc_f32(3 * 2304))
             .collect::<Result<Vec<_>>>()?;
         let prefix_bytes = kv_conv.iter().chain(&conv_a).chain(&conv_f).map(DeviceSlice::len).sum();
         let prefix = super::prefix::Checkpoint::new(prefix_bytes)?;
@@ -348,11 +349,13 @@ impl InklingEngine {
         } else {
             None
         };
-        let pool = ExpertPool::load(&md)?;
+        let pool = ExpertPool::load(&md, &mut mem)?;
         if let Some(ch) = chunk.as_mut() {
             let max_stride = pool.strides.iter().copied().max().unwrap_or(256).max(256);
             let stage_slots = super::chunk::MOE_STAGE_SLOTS;
             let per_buf = stage_slots / 2;
+            // ChunkScratch owns and frees this buffer in its Drop, so it is
+            // deliberately not tracked in `mem`.
             if let Ok(stage) = alloc_bytes(stage_slots * max_stride) {
                 ch.set_stage(stage, stage_slots, per_buf * max_stride);
             }
@@ -373,12 +376,12 @@ impl InklingEngine {
             down: PinnedRing::new(64 << 20, 8 << 20)?,
             ws,
             pool,
-            stage: unsafe { Stage::new(sys::malloc_host(ST_TOTSIZE)?.cast::<u8>()) },
+            stage: unsafe { Stage::new(mem.pin_host(ST_TOTSIZE)?.as_ptr().cast::<u8>()) },
             segs: std::collections::HashMap::new(),
-            nkv_dev: alloc_i32(1)?,
-            kvoff_dev: alloc_i32(1)?,
-            mix_dev: alloc_bytes(48 * 168)?,
-            tok_dev: alloc_f32(48 * 4)?,
+            nkv_dev: mem.alloc_i32(1)?,
+            kvoff_dev: mem.alloc_i32(1)?,
+            mix_dev: mem.alloc_bytes(48 * 168)?,
+            tok_dev: mem.alloc_f32(48 * 4)?,
             max_ctx,
             kv_cap,
             kv_k,
@@ -393,7 +396,7 @@ impl InklingEngine {
             pos: 0,
             prefix: Some(prefix),
             greedy_id: 0,
-            route_pin: pin_host_uninit(128 * 64)?,
+            route_pin: mem.pin_host(128 * 64)?,
             route_ev: (0..128).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>()?,
             route_q: std::collections::VecDeque::new(),
             capturing_visit: false,
@@ -423,6 +426,7 @@ impl InklingEngine {
             ev_c3: CudaEvent::timing()?,
             chunk_ev_copy: [CudaEvent::dependency()?, CudaEvent::dependency()?],
             chunk_ev_done: [CudaEvent::dependency()?, CudaEvent::dependency()?],
+            _allocs: mem,
         };
         Ok(eng)
     }

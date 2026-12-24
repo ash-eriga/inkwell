@@ -3,7 +3,7 @@ use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice};
 use inkwell_pager::{ExpertLayout, Pager};
 use inkwell_st::ModelDir;
 use super::weights::{rate_of, nky_of, ProjGeom, ExpertGeom};
-use super::scratch::alloc_bytes;
+use super::scratch::{OwnedAllocs, OwnedPinned};
 use super::expert_copy::{geom_proj_base, copy_expert};
 use super::helpers::fused_dev_pager;
 
@@ -35,12 +35,6 @@ pub(super) fn prefix_sums(v: &[usize]) -> Vec<u32> {
         acc += x as u32;
     }
     out
-}
-
-/// Allocate `bytes` of pinned host memory without copying (filled in place).
-pub(super) fn pin_host_uninit(bytes: usize) -> Result<DeviceSlice> {
-    let ptr = sys::malloc_host(bytes.max(256))?;
-    Ok(unsafe { DeviceSlice::from_raw(ptr.cast(), bytes.max(256)) })
 }
 
 /// Expert blob geometry for one expert, from its classified tensors.
@@ -141,7 +135,7 @@ impl ExpertPool {
     /// # Errors
     /// Missing tensors, unsupported shapes, or CUDA failures.
     #[expect(clippy::too_many_lines, reason = "one linear load pipeline: classify, pin, table, upload")]
-    pub(super) fn load(md: &ModelDir) -> Result<Self> {
+    pub(super) fn load(md: &ModelDir, mem: &mut OwnedAllocs) -> Result<Self> {
         let n_layers = 24usize;
         let mut geom: Vec<Vec<Option<ExpertGeom>>> =
             (0..n_layers).map(|_| (0..128).map(|_| None).collect()).collect();
@@ -222,7 +216,7 @@ impl ExpertPool {
                 Some(o)
             })
             .collect();
-        let cache = alloc_bytes(cache_bytes)?;
+        let cache = mem.alloc_bytes(cache_bytes)?;
         let pager = Pager::new(
             ExpertLayout {
                 bytes_per_expert: layer_bytes.clone(),
@@ -246,7 +240,7 @@ impl ExpertPool {
         // Pin the host copies, then fill them in place from the mmaps.
         let mut host = Vec::with_capacity(n_layers);
         for (l, lgeom) in geom.iter().enumerate() {
-            let buf = pin_host_uninit(layer_used[l])?;
+            let buf = mem.pin_host(layer_used[l])?;
             let ptr = buf.as_ptr();
             for (x, g) in lgeom.iter().enumerate() {
                 copy_expert(md, &geom_proj_base(&md.experts, l, x, 0)?, ptr, g.host_off + g.off[0], g.gate.trel_bytes())?;
@@ -262,18 +256,18 @@ impl ExpertPool {
         // dispatch tables: every expert starts addressed at its pinned host
         // blob (zero-copy reads inside the gemv); the pump rewrites entries
         // to VRAM slots as the pager stages them. Rates are static.
-        let desc_rows = alloc_bytes(n_layers * 128 * 9 * 8)?;
-        let desc_rates = alloc_bytes(n_layers * 128 * 8)?;
-        let desc_pin = pin_host_uninit(4 << 20)?;
+        let desc_rows = mem.alloc_bytes(n_layers * 128 * 9 * 8)?;
+        let desc_rates = mem.alloc_bytes(n_layers * 128 * 8)?;
+        let desc_pin = mem.pin_host(4 << 20)?;
         let n_keys = n_layers * 128;
         // tags + LFU counters + 128 per-visit rings of 8 map/miss entries
-        let dp = alloc_bytes(n_slots * 4 + n_keys * 4 + 2 * 128 * 8 * 4)?;
+        let dp = mem.alloc_bytes(n_slots * 4 + n_keys * 4 + 2 * 128 * 8 * 4)?;
         // pending-fill part counters (one per slot), resolve hit/miss stats,
         // per-expert blob sizes for the fill kernel, and its H2D byte total
-        let pctl = alloc_bytes(n_slots * 4)?;
-        let hm = alloc_bytes(16)?;
-        let fill_bytes = alloc_bytes(8)?;
-        let bytes_tab = alloc_bytes(n_layers * 128 * 8)?;
+        let pctl = mem.alloc_bytes(n_slots * 4)?;
+        let hm = mem.alloc_bytes(16)?;
+        let fill_bytes = mem.alloc_bytes(8)?;
+        let bytes_tab = mem.alloc_bytes(n_layers * 128 * 8)?;
         let mut rows_h = vec![0u64; n_layers * 128 * 9];
         let mut rates_h = vec![0u8; n_layers * 128 * 8];
         let mut bytes_h = vec![0u64; n_layers * 128];
@@ -295,7 +289,7 @@ impl ExpertPool {
                 r[5] = u8::from(g.down.rate.halfk);
             }
         }
-        let pin = pin_host_uninit(rows_h.len() * 8 + rates_h.len())?;
+        let pin = OwnedPinned::new(rows_h.len() * 8 + rates_h.len())?;
         // SAFETY: the pinned block holds exactly rows + rates bytes and is
         // exclusively owned here until the uploads drain below.
         let base = pin.as_ptr();
@@ -304,25 +298,11 @@ impl ExpertPool {
             #[expect(clippy::arithmetic_side_effects, reason = "allocation is exactly rows + rates bytes")]
             base.add(rows_h.len() * 8).copy_from_nonoverlapping(rates_h.as_ptr(), rates_h.len());
         }
-        sys::memcpy_async(
-            desc_rows.as_ptr().cast(),
-            base.cast(),
-            rows_h.len() * 8,
-            sys::MEMCPY_H2D,
-            h2d.raw(),
-        )?;
-        sys::memcpy_async(
-            desc_rates.as_ptr().cast(),
-            unsafe { base.add(rows_h.len() * 8) }.cast(),
-            rates_h.len(),
-            sys::MEMCPY_H2D,
-            h2d.raw(),
-        )?;
         // seed the pager state: every slot free (-1), every counter, ring
         // map and miss entry -1 (the resolve overwrites the rings per visit;
         // map -1 makes the pump skip an undrained ring)
         let dp_seed_len = n_slots * 4 + n_keys * 4 + 2 * 128 * 8 * 4;
-        let dp_pin = pin_host_uninit(dp_seed_len)?;
+        let dp_pin = OwnedPinned::new(dp_seed_len)?;
         // SAFETY: the pinned block is exclusively owned here until the
         // upload drains below.
         unsafe {
@@ -331,7 +311,6 @@ impl ExpertPool {
                 dp_pin.as_ptr().cast::<i32>().add(i).write(-1);
             }
         }
-        sys::memcpy_async(dp.as_ptr().cast(), dp_pin.as_ptr().cast(), dp_seed_len, sys::MEMCPY_H2D, h2d.raw())?;
         // pending part counters, stats counters and the fill kernel's byte
         // table start zeroed; one pinned seed image covers all of them. The
         // byte table lands at its upload offset FIRST, before any of the
@@ -340,7 +319,7 @@ impl ExpertPool {
         // copy and seed a counter with blob bytes.
         let tab_off = n_slots * 4 + 16 + 8;
         let zero_len = tab_off + n_layers * 128 * 8;
-        let zero_pin = pin_host_uninit(zero_len)?;
+        let zero_pin = OwnedPinned::new(zero_len)?;
         // SAFETY: the pinned block is exclusively owned here until the
         // upload drains below.
         unsafe {
@@ -351,21 +330,33 @@ impl ExpertPool {
                 n_layers * 128 * 8,
             );
         }
-        sys::memcpy_async(pctl.as_ptr().cast(), zero_pin.as_ptr().cast(), n_slots * 4, sys::MEMCPY_H2D, h2d.raw())?;
-        sys::memcpy_async(hm.as_ptr().cast(), zero_pin.as_ptr().cast(), 16, sys::MEMCPY_H2D, h2d.raw())?;
-        sys::memcpy_async(fill_bytes.as_ptr().cast(), zero_pin.as_ptr().cast(), 8, sys::MEMCPY_H2D, h2d.raw())?;
-        // SAFETY: the pinned block is exclusively owned here until the
-        // upload drains below.
-        unsafe {
-            sys::memcpy_async(
-                bytes_tab.as_ptr().cast(),
-                zero_pin.as_ptr().add(tab_off).cast(),
-                n_layers * 128 * 8,
-                sys::MEMCPY_H2D,
-                h2d.raw(),
-            )?;
-        }
-        h2d.synchronize()?;
+        let upload = (|| -> Result<()> {
+            sys::memcpy_async(desc_rows.as_ptr().cast(), base.cast(), rows_h.len() * 8, sys::MEMCPY_H2D, h2d.raw())?;
+            // SAFETY: base points at the rows+rates pinned block.
+            let rates_src = unsafe { base.add(rows_h.len() * 8) };
+            sys::memcpy_async(desc_rates.as_ptr().cast(), rates_src.cast(), rates_h.len(), sys::MEMCPY_H2D, h2d.raw())?;
+            sys::memcpy_async(dp.as_ptr().cast(), dp_pin.as_ptr().cast(), dp_seed_len, sys::MEMCPY_H2D, h2d.raw())?;
+            sys::memcpy_async(pctl.as_ptr().cast(), zero_pin.as_ptr().cast(), n_slots * 4, sys::MEMCPY_H2D, h2d.raw())?;
+            sys::memcpy_async(hm.as_ptr().cast(), zero_pin.as_ptr().cast(), 16, sys::MEMCPY_H2D, h2d.raw())?;
+            sys::memcpy_async(fill_bytes.as_ptr().cast(), zero_pin.as_ptr().cast(), 8, sys::MEMCPY_H2D, h2d.raw())?;
+            // SAFETY: zero_pin is exclusively owned and the copy drains below.
+            unsafe {
+                sys::memcpy_async(
+                    bytes_tab.as_ptr().cast(),
+                    zero_pin.as_ptr().add(tab_off).cast(),
+                    n_layers * 128 * 8,
+                    sys::MEMCPY_H2D,
+                    h2d.raw(),
+                )?;
+            }
+            Ok(())
+        })();
+        // Drain the seed uploads before releasing their pinned sources (also
+        // when an earlier queued upload failed), then free them immediately.
+        let sync = h2d.synchronize();
+        drop((pin, dp_pin, zero_pin));
+        upload?;
+        sync?;
         Ok(Self {
             cache,
             slot_stride,
@@ -396,5 +387,17 @@ impl ExpertPool {
 
     pub(super) fn total_host_bytes(&self) -> usize {
         self.host.iter().map(DeviceSlice::len).sum()
+    }
+
+    /// Zero the device pager's LFU counters at a session boundary while
+    /// keeping slotted experts resident, matching `Pager::decay_uses`.
+    pub(super) fn decay_lfu(&self, stream: &CudaStream) -> Result<()> {
+        let offset = self.n_slots * 4;
+        let bytes = self.geom.len() * 128 * 4;
+        // SAFETY: `dp` was allocated with n_slots tags followed by n_keys
+        // LFU counters in `load`.
+        unsafe {
+            sys::memset_async(self.dp.as_ptr().add(offset).cast(), 0, bytes, stream.raw())
+        }
     }
 }

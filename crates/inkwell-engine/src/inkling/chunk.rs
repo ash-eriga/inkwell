@@ -321,6 +321,9 @@ impl InklingEngine {
         let writeback = (|| -> Result<()> {
             self.stream.synchronize()?;
             self.pool.h2d.synchronize()?;
+            // Prefill boundary: demote LFU counters to zero while keeping
+            // the promoted residency, as the serial pager does after prefill.
+            cache.decay();
             let dp_bytes = cache.dp_bytes();
             let dp_dev = self.pool.dp.range(0, dp_bytes.len());
             let mut hm = [0u64; 2];
