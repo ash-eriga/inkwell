@@ -144,8 +144,14 @@ pub struct Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // Drain every stream before VramArena frees VRAM and before the
+        // CudaStreams destroy their handles: queued kernels and copies may
+        // still reference both the arena and the streams.
+        let _ = self.gpu.streams.compute.synchronize();
+        let _ = self.gpu.streams.h2d.synchronize();
+        let _ = self.gpu.streams.aux.synchronize();
         if let Some(work) = &self.plan.kv_ram_work {
-            // The writeback stream reads from the persistent arena.
+            // The writeback copy stream reads from the persistent arena.
             let _ = work.synchronize();
         }
     }
