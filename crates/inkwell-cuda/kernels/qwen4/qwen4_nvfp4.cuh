@@ -31,6 +31,16 @@ __device__ __forceinline__ float scale(unsigned x) {
     return x < 128 ? scales[x] : 0.f;
 }
 
+// E4M3FN decode for the attention staging paths, where lanes hit many distinct
+// scale bytes and a divergent constant-cache lookup serialises per address.
+__device__ __forceinline__ float scale_fast(unsigned b) {
+    if (b == 0u || b >= 127u) return 0.f;
+    const unsigned e = b >> 3;
+    const unsigned m = b & 7u;
+    if (e == 0u) return float(m) * (1.0f / 512.0f);
+    return __uint_as_float(((e + 120u) << 23) | (m << 20));
+}
+
 __device__ __forceinline__ unsigned encode_scale(float x) {
     if (!(x > 0.f)) return 0;
     if (x >= 448.f) return 126;
