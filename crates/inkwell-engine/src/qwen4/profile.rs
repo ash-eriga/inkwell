@@ -21,15 +21,20 @@ thread_local! {
 struct Prof {
     on: bool,
     last: Option<Instant>,
-    /// `(stage, us, calls)`
+    /// `(stage, us, calls)`, kept sorted by stage for lookup
     stages: Vec<(&'static str, u64, u64)>,
-    /// `(event, hits)`
+    /// `(event, hits)`, kept sorted by event for lookup
     counts: Vec<(&'static str, u64)>,
     /// wall clock of the profiled span (set at [`start`])
     span: Option<Instant>,
     /// tokens generated over the span (for per-token columns)
     tokens: u64,
-    events: Option<Vec<(&'static str, CudaEvent)>>,
+    /// whether the active pass records compute-stream timestamps
+    events_on: bool,
+    /// stage label per recorded event; its length is the active cursor into `event_pool`
+    event_labels: Vec<&'static str>,
+    /// timed events reused across marks and passes
+    event_pool: Vec<CudaEvent>,
     prefill: bool,
 }
 
@@ -48,7 +53,12 @@ pub fn start() {
         p.last = Some(Instant::now());
         p.span = Some(Instant::now());
         p.tokens = 0;
-        p.events = None;
+        p.events_on = false;
+        p.event_labels.clear();
+        p.stages.reserve(32);
+        p.counts.reserve(32);
+        p.event_labels.reserve(256);
+        p.event_pool.reserve(256);
     });
 }
 
@@ -60,28 +70,29 @@ pub fn start() {
 pub fn start_events(prefill: bool) -> Result<()> {
     let policy = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().telemetry_policy;
     let enabled = if prefill { policy.prefill_events } else { policy.decode_events };
-    PROF.with_borrow_mut(|p| {
-        p.events = enabled.then(Vec::new);
+    PROF.with_borrow_mut(|p| -> Result<()> {
+        // A previous pass's last event bounds every earlier recorded event.
+        if let Some(index) = p.event_labels.len().checked_sub(1) {
+            p.event_pool[index].synchronize()?;
+        }
+        p.events_on = enabled;
+        p.event_labels.clear();
         p.prefill = prefill;
-    });
-    Ok(())
+        Ok(())
+    })
 }
 
-/// Resolve timestamps after the pass, synchronizing only its final marker.
-///
-/// # Errors
-/// Returns a CUDA error if synchronization or timestamp resolution fails.
-pub fn dump_events() -> Result<()> {
-    let Some(events) = PROF.with_borrow_mut(|p| p.events.take()) else {
-        return Ok(());
-    };
-    let Some((_, last)) = events.last() else { return Ok(()) };
-    last.synchronize()?;
+fn dump_recorded(p: &Prof) -> Result<()> {
+    let count = p.event_labels.len();
+    if count == 0 { return Ok(()); }
+    p.event_pool[count - 1].synchronize()?;
     let mut totals = std::collections::BTreeMap::new();
-    for pair in events.windows(2) {
-        let (_, start) = &pair[0];
-        let (stage, end) = &pair[1];
-        let ms = inkwell_cuda::sys::event_elapsed_ms(start.raw(), end.raw())?;
+    for i in 1..count {
+        let stage = p.event_labels[i];
+        let ms = inkwell_cuda::sys::event_elapsed_ms(
+            p.event_pool[i - 1].raw(),
+            p.event_pool[i].raw(),
+        )?;
         let (total, calls) = totals.entry(stage).or_insert((0.0, 0));
         *total += f64::from(ms);
         *calls += 1;
@@ -90,6 +101,19 @@ pub fn dump_events() -> Result<()> {
         eprintln!("stream_events {stage} ms={ms:.3} calls={calls}");
     }
     Ok(())
+}
+
+/// Resolve timestamps after the pass, synchronizing only its final marker.
+///
+/// # Errors
+/// Returns a CUDA error if synchronization or timestamp resolution fails.
+pub fn dump_events() -> Result<()> {
+    PROF.with_borrow_mut(|p| {
+        p.events_on = false;
+        let outcome = dump_recorded(p);
+        p.event_labels.clear();
+        outcome
+    })
 }
 
 /// Charge the time since the previous mark to `stage` (syncing `s` first
@@ -117,23 +141,26 @@ pub fn mark(stage: &'static str, s: &CudaStream) -> Result<()> {
         let now = Instant::now();
         let last = p.last.replace(now).unwrap_or(now);
         let us = u64::try_from((now - last).as_micros()).unwrap_or(u64::MAX);
-        match p.stages.iter_mut().find(|(n, _, _)| *n == stage) {
-            Some((_, acc, calls)) => {
+        match p.stages.binary_search_by_key(&stage, |&(name, _, _)| name) {
+            Ok(index) => {
+                let (_, acc, calls) = &mut p.stages[index];
                 *acc += us;
                 *calls += 1;
             }
-            None => p.stages.push((stage, us, 1)),
+            Err(index) => p.stages.insert(index, (stage, us, 1)),
         }
         Ok(())
     })
 }
 
 fn record_event(p: &mut Prof, stage: &'static str, s: &CudaStream) -> Result<()> {
-    if let Some(events) = p.events.as_mut() {
-        let event = CudaEvent::timing()?;
-        event.record(s)?;
-        events.push((stage, event));
+    if !p.events_on { return Ok(()); }
+    let index = p.event_labels.len();
+    if index == p.event_pool.len() {
+        p.event_pool.push(CudaEvent::timing()?);
     }
+    p.event_pool[index].record(s)?;
+    p.event_labels.push(stage);
     Ok(())
 }
 
@@ -149,9 +176,9 @@ pub fn count(event: &'static str, hits: u64) {
         if !p.on {
             return;
         }
-        match p.counts.iter_mut().find(|(n, _)| *n == event) {
-            Some((_, c)) => *c += hits,
-            None => p.counts.push((event, hits)),
+        match p.counts.binary_search_by_key(&event, |&(name, _)| name) {
+            Ok(index) => p.counts[index].1 += hits,
+            Err(index) => p.counts.insert(index, (event, hits)),
         }
     });
 }
@@ -195,5 +222,20 @@ pub fn dump() {
         for (name, hits) in &p.counts {
             eprintln!("{name:<24} {hits}");
         }
+    });
+}
+
+#[test]
+fn counter_lookup_sorts_and_accumulates() {
+    PROF.with_borrow_mut(|p| {
+        p.on = true;
+        p.counts.clear();
+    });
+    count("zeta", 1);
+    count("alpha", 2);
+    count("zeta", 3);
+    PROF.with_borrow_mut(|p| {
+        assert_eq!(p.counts, vec![("alpha", 2u64), ("zeta", 4u64)]);
+        p.on = false;
     });
 }

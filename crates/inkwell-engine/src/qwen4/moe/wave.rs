@@ -39,6 +39,7 @@ impl WavePrep {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines, clippy::similar_names, clippy::many_single_char_names)]
 pub(super) fn prepare_wave(
     geom: &ExpertGeom, route: &Route, rows: usize, n_use: usize,
+    policy: inkwell_core::runtime_config::Qwen4MoePolicy,
     scratch: &Scratch, ring: &mut PinnedRing, wave: Option<(&[bool], bool)>,
 ) -> Result<WavePrep> {
     let ids_u32 = &route.ids;
@@ -47,7 +48,6 @@ pub(super) fn prepare_wave(
     // row-major layout of the dn/act/gu planes). An expert drawn by more
     // than NP_MAX rows splits into several <=NP_MAX-pair items (same slot,
     // disjoint pairs) so every launch's NP covers all its rows.
-    let policy = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy;
     let panel_min = policy.panel_min.filter(|_| rows > NP_MAX);
     let gu = scratch.all("moe_gu");
     let xh = scratch.all("moe_xh");
@@ -71,11 +71,16 @@ pub(super) fn prepare_wave(
         && policy.wide_grouped
         && k2_shapes
         && exl3::grouped_supported()).then_some(policy.wide_max);
-    let mut wide = Vec::<(u32, Vec<i32>)>::new();
-    let mut mid = Vec::<(u32, Vec<i32>)>::new();
-    let mut grouped = Vec::<(u32, Vec<i32>)>::new();
-    let mut tiny = Vec::<(u32, Vec<i32>)>::new();
-    let mut panels = Vec::<(u32, Vec<i32>)>::new();
+    let reserve = if panel_min.is_some() || grouped_range.is_some() || wide_max.is_some() {
+        ids_u32.len().min(32)
+    } else {
+        0
+    };
+    let mut wide = Vec::<(u32, Vec<i32>)>::with_capacity(reserve);
+    let mut mid = Vec::<(u32, Vec<i32>)>::with_capacity(reserve);
+    let mut grouped = Vec::<(u32, Vec<i32>)>::with_capacity(reserve);
+    let mut tiny = Vec::<(u32, Vec<i32>)>::with_capacity(reserve);
+    let mut panels = Vec::<(u32, Vec<i32>)>::with_capacity(reserve);
     let mut visits = [0usize; k::N_EXPERT];
     if panel_min.is_some() || grouped_range.is_some() || wide_max.is_some() {
         for &id in ids_u32 {

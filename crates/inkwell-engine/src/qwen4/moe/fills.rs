@@ -24,6 +24,36 @@ impl SlotDst {
 // outside the writing threads' joined scope and the enqueued copies.
 unsafe impl Send for SlotDst {}
 
+/// Split a layer's unique fill slots into chunk plans that preserve fill
+/// order and keep direct-pinned hits in the leading chunks.
+pub(super) fn plan_chunks(fills: &[(u32, u32, u32)], direct_count: usize, count: usize) -> Vec<Vec<(u32, u32)>> {
+    let pairs = |slice: &[(u32, u32, u32)]| -> Vec<(u32, u32)> { slice.iter().map(|&(_, expert, slot)| (expert, slot)).collect() };
+    if count >= 2 && direct_count > 0 && direct_count < fills.len() {
+        // Keep Chunk 0 purely direct-pinned so its H2D + compute wave fires
+        // immediately while CopyPool copies unpinned resident fills in parallel.
+        let rem = fills.len() - direct_count;
+        let direct_chunks = if count == 2 {
+            1
+        } else {
+            ((direct_count * count + fills.len() / 2) / fills.len()).clamp(1, count - 1)
+        };
+        let rest_chunks = (count - direct_chunks).max(1).min(rem);
+        let mut out = Vec::with_capacity(direct_chunks + rest_chunks);
+        let d_size = direct_count.div_ceil(direct_chunks).max(1);
+        for chunk in fills[..direct_count].chunks(d_size) {
+            out.push(pairs(chunk));
+        }
+        let r_size = rem.div_ceil(rest_chunks).max(1);
+        for chunk in fills[direct_count..].chunks(r_size) {
+            out.push(pairs(chunk));
+        }
+        out
+    } else {
+        let chunk_size = fills.len().div_ceil(count).max(1);
+        fills.chunks(chunk_size).map(pairs).collect()
+    }
+}
+
 /// Tracks one event per chunk of a layer's fills. The chunks are fixed
 /// slices of the fill list; `push` is called once per enqueued copy, and the
 /// chunk's completion event is recorded on the H2D stream as soon as its last
@@ -31,56 +61,34 @@ unsafe impl Send for SlotDst {}
 pub struct ChunkSink<'a> {
     events: &'a [CudaEvent],
     h2d: &'a CudaStream,
-    slots: Vec<Vec<u32>>,
+    chunks: Vec<Vec<(u32, u32)>>,
+    slot_chunk: Vec<(u32, usize)>,
     remaining: Vec<usize>,
     recorded: Vec<bool>,
 }
 
 impl<'a> ChunkSink<'a> {
-    pub(super) fn new_tiered(
-        fills: &[(u32, u32, u32)], direct_count: usize,
-        events: &'a [CudaEvent], h2d: &'a CudaStream, target: usize,
-    ) -> Self {
+    pub(super) fn new_tiered(fills: &[(u32, u32, u32)], direct_count: usize, events: &'a [CudaEvent], h2d: &'a CudaStream, target: usize) -> Self {
         let count = target.min(events.len()).max(1).min(fills.len().max(1));
-        let slots: Vec<Vec<u32>> = if count >= 2 && direct_count > 0 && direct_count < fills.len() {
-            // Keep Chunk 0 purely direct-pinned so its H2D + compute wave fires
-            // immediately while CopyPool copies unpinned resident fills in parallel.
-            let rem = fills.len() - direct_count;
-            let direct_chunks = if count == 2 {
-                1
-            } else {
-                ((direct_count * count + fills.len() / 2) / fills.len()).clamp(1, count - 1)
-            };
-            let rest_chunks = (count - direct_chunks).max(1).min(rem);
-            let mut out = Vec::with_capacity(direct_chunks + rest_chunks);
-            let d_size = direct_count.div_ceil(direct_chunks).max(1);
-            for chunk in fills[..direct_count].chunks(d_size) {
-                out.push(chunk.iter().map(|&(_, _, slot)| slot).collect());
-            }
-            let r_size = rem.div_ceil(rest_chunks).max(1);
-            for chunk in fills[direct_count..].chunks(r_size) {
-                out.push(chunk.iter().map(|&(_, _, slot)| slot).collect());
-            }
-            out
-        } else {
-            let chunk_size = fills.len().div_ceil(count).max(1);
-            fills.chunks(chunk_size)
-                .map(|chunk| chunk.iter().map(|&(_, _, slot)| slot).collect())
-                .collect()
-        };
-        let remaining = slots.iter().map(Vec::len).collect();
-        let recorded = vec![false; slots.len()];
-        Self { events, h2d, slots, remaining, recorded }
+        let chunks = plan_chunks(fills, direct_count, count);
+        let mut slot_chunk: Vec<(u32, usize)> = chunks.iter().enumerate()
+            .flat_map(|(ci, chunk)| chunk.iter().map(move |&(_, slot)| (slot, ci)))
+            .collect();
+        slot_chunk.sort_unstable_by_key(|&(slot, _)| slot);
+        let remaining = chunks.iter().map(Vec::len).collect();
+        let recorded = vec![false; chunks.len()];
+        Self { events, h2d, chunks, slot_chunk, remaining, recorded }
     }
 
-    pub(super) fn slots(&self) -> &[Vec<u32>] {
-        &self.slots
+    pub(super) fn chunks(&self) -> &[Vec<(u32, u32)>] {
+        &self.chunks
     }
 
     pub(super) fn push(&mut self, slot: u32) -> Result<Option<usize>> {
-        let Some(ci) = self.slots.iter().position(|chunk| chunk.contains(&slot)) else {
+        let Ok(index) = self.slot_chunk.binary_search_by_key(&slot, |&(s, _)| s) else {
             return Err(Error::Invalid(format!("fill slot {slot} outside its chunk plan")));
         };
+        let ci = self.slot_chunk[index].1;
         self.remaining[ci] = self.remaining[ci]
             .checked_sub(1)
             .ok_or_else(|| Error::Invalid(format!("fill slot {slot} enqueued twice")))?;
@@ -95,14 +103,14 @@ impl<'a> ChunkSink<'a> {
         Ok(None)
     }
 
-    pub(super) fn finish(self) -> Result<Vec<Vec<u32>>> {
+    pub(super) fn finish(self) -> Result<Vec<Vec<(u32, u32)>>> {
         if let Some(i) = self.remaining.iter().position(|&left| left != 0) {
             return Err(Error::Invalid(format!("fill chunk {i} never completed staging")));
         }
         if let Some(i) = self.recorded.iter().position(|&done| !done) {
             return Err(Error::Invalid(format!("fill chunk {i} has no completion event")));
         }
-        Ok(self.slots)
+        Ok(self.chunks)
     }
 }
 
@@ -160,14 +168,10 @@ pub(crate) fn stage_fills_streaming(
         // Stage chunk by chunk in plan order so each chunk's completion event
         // fires before later chunks' copies, even though the cache serves
         // direct leases first inside a chunk.
-        let chunk_slots: Vec<Vec<u32>> = match chunks.as_deref() {
-            Some(sink) => sink.slots().to_vec(),
-            None => vec![fills.iter().map(|&(_, _, slot)| slot).collect()],
+        let chunk_slots: Vec<Vec<(u32, u32)>> = match chunks.as_deref() {
+            Some(sink) => sink.chunks().to_vec(),
+            None => vec![fills.iter().map(|&(_, expert, slot)| (expert, slot)).collect()],
         };
-        let expert_of = |slot: u32| fills.iter()
-            .find(|&&(_, _, s)| s == slot)
-            .map(|&(_, expert, _)| expert)
-            .expect("fill slot present in the fill list");
         let mut stage = || -> Result<()> {
             let mut guard = cache.lock().expect("smart cache poisoned");
             guard.reap_direct()?;
@@ -200,8 +204,7 @@ pub(crate) fn stage_fills_streaming(
             for chunk in &chunk_slots {
                 let mut direct = Vec::new();
                 let mut remaining = Vec::new();
-                for &slot in chunk {
-                    let expert = expert_of(slot);
+                for &(expert, slot) in chunk {
                     if let Some(lease) = guard.lease_direct((layer, expert)) {
                         direct.push((expert, slot, lease));
                     } else {
@@ -230,6 +233,7 @@ pub(crate) fn stage_fills_streaming(
                         if promote_slot.is_none() { promote_slot = p; }
                         let dst = block.as_mut_slice();
                         pool.copy_slice(guard.resident_bytes((layer, expert), dst.len()), dst);
+                        ring.mark_h2d();
                         enqueue(slot, &block)?;
                         if (slot as usize) < sources.exclusive_slots {
                             guard.drop_exclusive((layer, expert));
@@ -245,6 +249,7 @@ pub(crate) fn stage_fills_streaming(
                             }
                             pool.copy_wave(wave.iter().zip(blocks.iter_mut().map(PinnedBlock::as_mut_slice))
                                 .map(|(&(expert, _), dst)| (guard.resident_bytes((layer, expert), dst.len()), dst)));
+                            ring.mark_h2d();
                             for (&(expert, slot), block) in wave.iter().zip(&blocks) {
                                 enqueue(slot, block)?;
                                 if (slot as usize) < sources.exclusive_slots {
@@ -260,6 +265,7 @@ pub(crate) fn stage_fills_streaming(
                         let (hit, p) = guard.copy_hit_deferred((layer, expert), block.as_mut_slice());
                         debug_assert!(hit);
                         if promote_slot.is_none() { promote_slot = p; }
+                        ring.mark_h2d();
                         enqueue(slot, &block)?;
                         if (slot as usize) < sources.exclusive_slots {
                             guard.drop_exclusive((layer, expert));
@@ -301,6 +307,7 @@ pub(crate) fn stage_fills_streaming(
                     }
                     // Queue H2D + compute wave first so the GPU starts immediately,
                     // then admit into SmartMemory and drop page-cache pages while DMA runs.
+                    ring.mark_h2d();
                     for (&(_, slot), block) in wave.iter().zip(&blocks) {
                         enqueue(slot, block)?;
                         notify(slot, &mut chunks, ring)?;
@@ -408,6 +415,7 @@ pub(crate) fn stage_fills_streaming(
         profile::count("ram_lookups", fills.len() as u64);
         profile::count("ram_hits", fills.iter().filter(|&&(_, e, _)| sources.preloaded(layer, e).is_some()).count() as u64);
     }
+    ring.mark_h2d();
     for (&(_, _, slot), block) in fills.iter().zip(&blocks) {
         debug_assert_eq!(slot_bytes, block.len());
         // SAFETY: the bank is a live device buffer with room for every
@@ -486,5 +494,6 @@ pub(super) fn stage_expert(
             h2d.raw(),
         )?;
     }
+    ring.mark_h2d();
     Ok(())
 }

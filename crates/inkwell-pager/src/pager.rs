@@ -56,6 +56,9 @@ pub struct Pager {
     /// `pending_fill[slot]` -> index into `fills`, NONE if the slot has no
     /// pending fill. Guarantees at most one fill entry per slot.
     pending_fill: Vec<u32>,
+    /// scratch for `populate_fixed`: per-expert draw counts and ranked candidates
+    fixed_counts: Vec<u32>,
+    fixed_ranked: Vec<(u32, u32)>,
     /// stats
     pub hits: u64,
     /// demand misses
@@ -101,7 +104,8 @@ impl Pager {
             n_layers,
             "bytes_per_expert must cover every layer"
         );
-        let slot_map = vec![NONE; n_layers * layout.n_expert];
+        let n_expert = layout.n_expert;
+        let slot_map = vec![NONE; n_layers * n_expert];
         let mut slots = vec![FREE_SLOT; n_slots];
         // free list: 0 -> 1 -> ... -> n_slots-1 -> NONE
         for (i, s) in slots.iter_mut().enumerate() {
@@ -122,6 +126,8 @@ impl Pager {
             fills: Vec::new(),
             evictions: Vec::new(),
             pending_fill: vec![NONE; n_slots],
+            fixed_counts: vec![0; n_expert],
+            fixed_ranked: Vec::new(),
             hits: 0,
             misses: 0,
             prefetch_bytes: 0,
