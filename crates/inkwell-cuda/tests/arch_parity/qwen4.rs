@@ -671,6 +671,121 @@ fn deltanet_step_multi_prefix_cases_narrow() {
     });
 }
 
+/// Transition from a 5-row verify with accepted pending updates into a shorter
+/// group (`1..=4` rows): `deltanet_step_multi_folded` must match an explicit
+/// fold of the accepted slots followed by the ordinary step on state, outputs,
+/// and every newly withheld update.
+#[test]
+fn deltanet_step_multi_folded_after_five_row_verify() {
+    let (nk, nv) = (2usize, 4usize);
+    let thin = nv * DK * DK;
+    let stride = q::DELTANET_PENDING;
+    with_ctx(|ctx| {
+        let prev_host = DnHost::new(611, 5, 1.0, nk, nv);
+        let (pq, pk, pv, pg, pb) = dn_upload(ctx, &prev_host);
+        let init = prev_host.state(612);
+        let prev_state = upload(ctx, &init);
+        let prev_outs: Vec<DeviceSlice> = (0..5)
+            .map(|_| ctx.arena.alloc(nv * DK * 4).expect("arena"))
+            .collect();
+        let prev_pending = ctx.arena.alloc(stride * 4 * 4).expect("arena");
+        let prev_rows = DeltaRows {
+            q: &pq, k: &pk, v: &pv, gate: &pg, beta: &pb, out: &prev_outs,
+        };
+        q::deltanet_step_multi(
+            &prev_state, &prev_rows, &prev_pending, stride, nk, nv, L2_EPS,
+            &ctx.gpu.streams.compute,
+        )
+        .expect("5-row verify");
+        let after_prev = ctx.download_f32(prev_state, thin, &ctx.gpu.streams.compute);
+
+        for prev_slots in [1usize, 2, 4] {
+            for m in 1usize..=4 {
+                let next_host = DnHost::new(700 + (prev_slots * 10 + m) as u64, m, 1.0, nk, nv);
+                let (nq, nk_d, nv_d, ng, nb) = dn_upload(ctx, &next_host);
+
+                // Reference: explicit fold of prev_slots, then ordinary step.
+                let ref_state = upload(ctx, &after_prev);
+                for j in 0..prev_slots {
+                    let slot = prev_pending.range(j * stride * 4, stride * 4);
+                    q::deltanet_fold(&ref_state, &slot, nk, nv, &ctx.gpu.streams.compute)
+                        .expect("ref fold");
+                }
+                let ref_outs: Vec<DeviceSlice> = (0..m)
+                    .map(|_| ctx.arena.alloc(nv * DK * 4).expect("arena"))
+                    .collect();
+                let ref_pending = ctx.arena.alloc(stride * 4 * 4).expect("arena");
+                if m == 1 {
+                    q::deltanet_step(
+                        &ref_state, &nq[0], &nk_d[0], &nv_d[0], &ng[0], &nb[0], &ref_outs[0],
+                        nk, nv, L2_EPS, &ctx.gpu.streams.compute,
+                    )
+                    .expect("ref step");
+                } else {
+                    let ref_rows = DeltaRows {
+                        q: &nq, k: &nk_d, v: &nv_d, gate: &ng, beta: &nb, out: &ref_outs,
+                    };
+                    q::deltanet_step_multi(
+                        &ref_state, &ref_rows, &ref_pending, stride, nk, nv, L2_EPS,
+                        &ctx.gpu.streams.compute,
+                    )
+                    .expect("ref multi");
+                }
+                let want_state = ctx.download_f32(ref_state, thin, &ctx.gpu.streams.compute);
+                let want_outs: Vec<Vec<f32>> = ref_outs
+                    .iter()
+                    .map(|&o| ctx.download_f32(o, nv * DK, &ctx.gpu.streams.compute))
+                    .collect();
+
+                // Fused: deltanet_step_multi_folded consumes prev_pending once.
+                let got_state_dev = upload(ctx, &after_prev);
+                let got_outs: Vec<DeviceSlice> = (0..m)
+                    .map(|_| ctx.arena.alloc(nv * DK * 4).expect("arena"))
+                    .collect();
+                let got_pending = ctx.arena.alloc(stride * 4 * 4).expect("arena");
+                let got_rows = DeltaRows {
+                    q: &nq, k: &nk_d, v: &nv_d, gate: &ng, beta: &nb, out: &got_outs,
+                };
+                q::deltanet_step_multi_folded(
+                    &got_state_dev, &got_rows, &got_pending, &prev_pending, prev_slots,
+                    nk, nv, L2_EPS, &ctx.gpu.streams.compute,
+                )
+                .expect("deltanet_step_multi_folded");
+
+                let got_state = ctx.download_f32(got_state_dev, thin, &ctx.gpu.streams.compute);
+                assert_close_bits(
+                    &want_state, &got_state,
+                    &format!("folded(prev={prev_slots}, m={m}) state"),
+                );
+                for r in 0..m {
+                    let got_o = ctx.download_f32(got_outs[r], nv * DK, &ctx.gpu.streams.compute);
+                    assert_close_bits(
+                        &want_outs[r], &got_o,
+                        &format!("folded(prev={prev_slots}, m={m}) out[{r}]"),
+                    );
+                }
+                // Newly withheld updates must fold identically to reference.
+                if m > 1 {
+                    for j in 0..(m - 1) {
+                        let ref_slot = ref_pending.range(j * stride * 4, stride * 4);
+                        let got_slot = got_pending.range(j * stride * 4, stride * 4);
+                        q::deltanet_fold(&ref_state, &ref_slot, nk, nv, &ctx.gpu.streams.compute)
+                            .expect("ref fold new");
+                        q::deltanet_fold(&got_state_dev, &got_slot, nk, nv, &ctx.gpu.streams.compute)
+                            .expect("got fold new");
+                    }
+                    let want_final = ctx.download_f32(ref_state, thin, &ctx.gpu.streams.compute);
+                    let got_final = ctx.download_f32(got_state_dev, thin, &ctx.gpu.streams.compute);
+                    assert_close_bits(
+                        &want_final, &got_final,
+                        &format!("folded(prev={prev_slots}, m={m}) withheld updates"),
+                    );
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn deltanet_batched_fold_matches_sequential_prefixes() {
     let stride = q::DELTANET_PENDING;

@@ -1,9 +1,5 @@
 use super::{Engine, Result, DeviceSlice, Pager, Sess, prefill, check_context, profile, argmax, mtp, state, step, MAX_ROWS, Error, k, bf16_to_f32};
 
-// Borrow idle prefill scratch immediately for decode expert slots; prefill
-// reclaims only the borrowed tail via `pager.resize(permanent)`.
-const DECODE_BORROW_AFTER: usize = 0;
-
 impl Engine {
     pub(super) fn fence_shared_bank(&self) -> Result<()> {
         self.gpu.streams.h2d.synchronize()?;
@@ -220,10 +216,10 @@ impl Engine {
         async_emb: bool,
     ) -> Result<()> {
         let rows = tokens.len();
+        // Borrow idle prefill scratch immediately for decode expert slots;
+        // prefill reclaims only the borrowed tail via `pager.resize(permanent)`.
         if let Some(bank) = self.plan.shared_bank {
-            let decoded = pos0.saturating_sub(self.sess.prefilled_until);
-            let bytes = if decoded < DECODE_BORROW_AFTER { self.plan.bank.len() } else { bank.len() };
-            let slots = bytes / self.plan.slot_bytes;
+            let slots = bank.len() / self.plan.slot_bytes;
             if slots != self.pager.n_slots() {
                 self.fence_shared_bank()?;
                 self.pager.resize(slots);

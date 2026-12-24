@@ -249,41 +249,11 @@ impl Work {
         Ok(true)
     }
 
-    /// Pack post-RoPE `k_raw`/`v` into `self.packed` ahead of selection D2H so
-    /// the pack kernel overlaps QSA scoring on the GPU.
-    pub(super) fn pack_ahead(
-        &self, k_raw: &DeviceSlice, v: &DeviceSlice, rows: usize, stream: &CudaStream,
-    ) -> Result<()> {
-        let packed = self.packed.range(0, rows * B);
-        // The preceding copy can overlap attention, but not overwrite of its source.
-        self.copied.wait(stream)?;
-        k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attend(
         &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, k_raw: &DeviceSlice,
         v: &DeviceSlice, q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
         scratch: &DeviceSlice, selected: &[Vec<i32>], attention: Attention,
-        ring: &mut PinnedRing, stream: &CudaStream,
-    ) -> Result<()> {
-        self.attend_inner(layer, slab, pos, Some((k_raw, v)), q, gate, out, scratch, selected, attention, ring, stream)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn attend_packed(
-        &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, q: &DeviceSlice,
-        gate: &DeviceSlice, out: &DeviceSlice, scratch: &DeviceSlice, selected: &[Vec<i32>],
-        attention: Attention, ring: &mut PinnedRing, stream: &CudaStream,
-    ) -> Result<()> {
-        self.attend_inner(layer, slab, pos, None, q, gate, out, scratch, selected, attention, ring, stream)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn attend_inner(
-        &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize,
-        kv_src: Option<(&DeviceSlice, &DeviceSlice)>, q: &DeviceSlice, gate: &DeviceSlice,
-        out: &DeviceSlice, scratch: &DeviceSlice, selected: &[Vec<i32>], attention: Attention,
         ring: &mut PinnedRing, stream: &CudaStream,
     ) -> Result<()> {
         let rows = selected.len();
@@ -298,11 +268,9 @@ impl Work {
         }
         let packed = self.packed.range(0, rows * B);
         profile::prefill_event("full_attn", stream)?;
-        if let Some((k_raw, v)) = kv_src {
-            // The preceding copy can overlap attention, but not overwrite of its source.
-            self.copied.wait(stream)?;
-            k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)?;
-        }
+        // The preceding copy can overlap attention, but not overwrite of its source.
+        self.copied.wait(stream)?;
+        k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)?;
         if !self.keep { layer.seats.invalidate(0); }
         let first = i32::try_from(pos).map_err(|_| Error::Invalid("KV position exceeds i32".into()))?;
         let limit = i32::try_from(end).map_err(|_| Error::Invalid("KV end exceeds i32".into()))?;
