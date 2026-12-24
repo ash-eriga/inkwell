@@ -150,7 +150,9 @@ sh scripts/verify-cpu.sh
 
 The evaluator tests require the dependencies listed in
 [`eval/README.md`](eval/README.md). Set `SKIP_EVAL_TESTS=1` to skip them, for
-example in a CI job that runs them separately.
+example in a CI job that runs them separately. While iterating, set
+`SKIP_EVAL_TESTS=auto` to skip them only when every change since `origin/master`
+is under `crates/`, `inkwell-cli/` or `opt/`. CI always runs them.
 
 On a CUDA host, verify native tests, the deterministic `SmartMemory` and host KV backing `mincore(2)` leak suites against the real CUDA pinned pool, and greedy CLI parity. The build uses `INKWELL_NVCC_CXX`, then `CXX`, then `g++` on PATH. Set `INKWELL_NVCC_CXX` if the default compiler is incompatible with your CUDA toolkit.
 
