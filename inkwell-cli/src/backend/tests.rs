@@ -106,6 +106,7 @@ fn completion_budget_respects_context() {
         let (text, stats) = collect(&mut backend, &params);
         assert_eq!(text, "Mock reply: 3 ");
         assert_eq!(stats.finish_reason, "stop");
+        assert!(!stats.cancelled, "a stop sequence is not a cancellation");
 
         let cancel = AtomicBool::new(true);
         let stats = backend
@@ -113,6 +114,7 @@ fn completion_budget_respects_context() {
             .expect("cancelled generate is a normal reply");
         assert_eq!(stats.completion_tokens, 0);
         assert_eq!(stats.finish_reason, "stop");
+        assert!(stats.cancelled);
 
         // A consumer that walks away ends the stream without an error.
         let cancel = AtomicBool::new(false);
@@ -120,6 +122,7 @@ fn completion_budget_respects_context() {
             .generate(&[1, 2, 3], &GenParams::default(), &cancel, &mut |_| false)
             .expect("abandoned sink is a normal reply");
         assert_eq!(stats.completion_tokens, 0);
+        assert!(stats.cancelled);
     }
 
     #[test]

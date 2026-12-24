@@ -16,6 +16,9 @@ pub struct MockBackend {
     kind: ModelKind,
     #[cfg(all(unix, test, feature = "server"))]
     pub(crate) before_reply: Option<fn(&AtomicBool)>,
+    /// Pause before each chunk, so a test can act while a reply is streaming.
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) chunk_delay: std::time::Duration,
     #[cfg(all(test, feature = "server"))]
     pub(crate) on_warm: Option<std::sync::Arc<std::sync::mpsc::Sender<()>>>,
     #[cfg(all(test, feature = "server"))]
@@ -41,6 +44,8 @@ impl MockBackend {
             kind: ModelKind::Inkling2Mini,
             #[cfg(all(unix, test, feature = "server"))]
             before_reply: None,
+            #[cfg(all(test, feature = "server"))]
+            chunk_delay: std::time::Duration::ZERO,
             #[cfg(all(test, feature = "server"))]
             on_warm: None,
             #[cfg(all(test, feature = "server"))]
@@ -96,6 +101,11 @@ impl Backend for MockBackend {
             cached_prompt_tokens,
             checkpoint_tokens,
         })
+    }
+
+    #[cfg(all(test, feature = "server"))]
+    fn prefix_checkpoint_len(&self) -> usize {
+        self.warm_checkpoint.len()
     }
 
     fn model_id(&self) -> &'static str {
@@ -177,8 +187,12 @@ impl Backend for MockBackend {
         let decode_start = Instant::now();
         let mut completion_tokens = 0usize;
         let mut finish_reason = "stop";
+        let mut cancelled = false;
         for piece in pieces {
+            #[cfg(all(test, feature = "server"))]
+            std::thread::sleep(self.chunk_delay);
             if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
                 break;
             }
             if completion_tokens >= params.max_tokens {
@@ -188,13 +202,14 @@ impl Backend for MockBackend {
             if let GenChunk::Content(text) = &piece {
                 if let Some(stop) = stop_prefix(text, &params.stop) {
                     if stop > 0 {
-                        let _ = sink(GenChunk::Content(text[..stop].to_owned()));
+                        cancelled = !sink(GenChunk::Content(text[..stop].to_owned()));
                         completion_tokens += 1;
                     }
                     break;
                 }
             }
             if !sink(piece) {
+                cancelled = true;
                 break;
             }
             completion_tokens += 1;
@@ -206,6 +221,7 @@ impl Backend for MockBackend {
             prefill_ms,
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
             finish_reason,
+            cancelled,
         })
     }
 }

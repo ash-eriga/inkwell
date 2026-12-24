@@ -1,6 +1,7 @@
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use inkwell_core::ModelKind;
 use serde_json::json;
@@ -10,6 +11,7 @@ use crate::chat_template::remove_assistant_seed;
 use super::PEER_POLL_INTERVAL;
 use super::admission::{InferJob, JobEvent, PromptInput, ServerInfo, submit_job};
 use super::http::{write_error, write_json};
+use super::metrics::RouteLabel;
 use super::routes::{prepare_chat, respond_error};
 use super::streaming::peer_hung_up;
 
@@ -27,6 +29,8 @@ pub(super) fn handle_warm(stream: &mut TcpStream, body: &[u8], info: &ServerInfo
     let (reply, events) = mpsc::channel();
     if let Err(error) = submit_job(info, InferJob {
         prompt: PromptInput::Warm(parts),
+        route: RouteLabel::PrefixWarm,
+        queued_at: Instant::now(),
         cancel: Arc::clone(&cancel),
         reply,
     }) {

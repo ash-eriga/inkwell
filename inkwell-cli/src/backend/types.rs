@@ -418,6 +418,9 @@ pub struct GenStats {
     pub decode_ms: f64,
     /// `"stop"`, `"length"`, or `"tool_calls"`.
     pub finish_reason: &'static str,
+    /// Whether the consumer ended the reply early; `finish_reason` stays `"stop"`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub cancelled: bool,
 }
 
 impl GenStats {

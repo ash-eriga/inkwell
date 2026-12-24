@@ -49,13 +49,14 @@ impl ReplyFraming {
         }
     }
 
-    pub(super) fn finish(self, sink: &mut dyn FnMut(GenChunk) -> bool) {
+    /// Flush the parser's remaining events; `false` when the sink refused one.
+    pub(super) fn finish(self, sink: &mut dyn FnMut(GenChunk) -> bool) -> bool {
         let events = match self {
-            Self::Raw => return,
+            Self::Raw => return true,
             Self::Inkling(parser) => parser.finish(),
             Self::Qwen(parser) => parser.finish(),
         };
-        let _ = events.into_iter().filter_map(chat_event_chunk).all(sink);
+        events.into_iter().filter_map(chat_event_chunk).all(sink)
     }
 }
 
