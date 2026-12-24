@@ -58,34 +58,19 @@ pub(super) fn upload_emb_async(e: &mut Engine, token: u32) -> Result<()> {
     reason = "`chain` splits the draft chain's wait-free staging from the synced main-ring path, one call site each"
 )]
 pub(super) fn emb_host_block(e: &mut Engine, token: u32, chain: bool) -> Result<PinnedBlock> {
-    let row_b = e.w.config.n_embd as usize * 2;
-    let slot = token as usize % e.mtp_embed_cache.len();
-    let cached = &mut e.mtp_embed_cache[slot];
-    if cached.as_ref().is_none_or(|(key, _)| *key != token) {
-        let data = e.w.dir.data(&e.w.global.embed)?;
-        let at = token as usize * row_b;
-        let raw = data.get(at..at + row_b)
-            .and_then(|row| <&[u8; 4096]>::try_from(row).ok())
-            .ok_or_else(|| Error::Format(format!("token {token} past the embedding table")))?;
-        *cached = Some((token, Box::new(*raw)));
-    }
-    let mut vals = [0.0f32; 2048];
-    if let Some((_, raw)) = cached {
-        for (v, c) in vals.iter_mut().zip(raw.as_chunks::<2>().0) {
-            *v = crate::qwen4::bf16_to_f32(u16::from_le_bytes(*c));
-        }
-    }
     let mut block = if chain {
         e.chain_ring.alloc(8192 * 4)?
     } else {
         e.ring.alloc(8192 * 4)?
     };
+    let raw = e.cached_embed_row(token)?;
     let host = block.as_mut_slice();
-    for s in 0..k::HC_MULT {
-        for (i, v) in vals.iter().enumerate() {
-            let at = (s * 2048 + i) * 4;
-            host[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        }
+    for (dst, c) in host[..2048 * 4].as_chunks_mut::<4>().0.iter_mut().zip(raw.as_chunks::<2>().0) {
+        let v = crate::qwen4::bf16_to_f32(u16::from_le_bytes(*c));
+        *dst = v.to_le_bytes();
+    }
+    for s in 1..k::HC_MULT {
+        host.copy_within(..2048 * 4, s * 2048 * 4);
     }
     Ok(block)
 }

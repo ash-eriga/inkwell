@@ -34,6 +34,18 @@ unsafe extern "C" {
         nky: i32,
         stream: crate::sys::cudaStream_t,
     ) -> i32;
+    fn inkwell_q4c_gemv_had(
+        trel: *const u32,
+        xh: *const f32,
+        svh: *const u16,
+        y: *mut f32,
+        nm: i32,
+        tk: i32,
+        tn: i32,
+        ka: i32,
+        halfk: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn inkwell_q4c_moe_gu(
         bank: *const u8,
@@ -190,6 +202,31 @@ pub unsafe fn gemv_mb(
     // SAFETY: live device buffers sized by the caller's validated shape.
     unsafe {
         inkwell_q4c_gemv_mb(trel, xh, t, nm, tk, tn, ka, halfk, nky, stream.raw()) == 1
+    }
+}
+
+/// Fused decode GEMV + 128-point output Hadamard (`nky == 1`, `nm` in `1..=5`)
+/// through the module.
+///
+/// # Safety
+/// All pointers must be live device buffers sized for the caller-validated
+/// shape (`trel`, `xh`, `svh`, `y`), as [`crate::exl3::gemv_fused_had`] checks.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub unsafe fn gemv_had(
+    trel: *const u32,
+    xh: *const f32,
+    svh: *const u16,
+    y: *mut f32,
+    nm: i32,
+    tk: i32,
+    tn: i32,
+    ka: i32,
+    halfk: i32,
+    stream: &CudaStream,
+) -> bool {
+    // SAFETY: live device buffers sized by the caller's validated shape.
+    unsafe {
+        inkwell_q4c_gemv_had(trel, xh, svh, y, nm, tk, tn, ka, halfk, stream.raw()) == 1
     }
 }
 

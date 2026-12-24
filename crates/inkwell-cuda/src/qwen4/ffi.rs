@@ -97,6 +97,21 @@ unsafe extern "C" {
         l2_eps: f32,
         stream: cudaStream_t,
     );
+    pub(super) fn inkwell_qwen4_deltanet_step_multi_folded(
+        state: *mut f32,
+        ptrs: *const *const c_void,
+        pending: *mut f32,
+        pending_stride: i32,
+        prev_pending: *const f32,
+        prev_slots: i32,
+        rows: i32,
+        n_kh: i32,
+        n_vh: i32,
+        dk: i32,
+        dv: i32,
+        l2_eps: f32,
+        stream: cudaStream_t,
+    );
     pub(super) fn inkwell_qwen4_deltanet_step_multi5_folded(
         state: *mut f32,
         ptrs: *const *const c_void,

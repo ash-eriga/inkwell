@@ -131,6 +131,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let backup = e.scratch.all("m_victims");
     let cell = crate::qwen4::state::MTP_CELL;
     if kd > 0 {
+        crate::qwen4::ple::prefetch_token(&e.w, &e.plan, &e.sess.tokens, &[], t0);
         for j in skip_victims..victims {
             let slot = (original.1 + j) % MTP_KV_POS;
             k::conv_copy(&backup.range(j * cell, cell), &e.plan.mtp_kv.range(slot * cell, cell),
@@ -139,6 +140,8 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         if let Some(s) = sampling.as_mut() {
             let mut recent = penalty_history(s);
             let mut tok = t0;
+            let mut ple_prefix = Vec::with_capacity(kd + 1);
+            ple_prefix.push(t0);
             let draft_n = e.plan.draft_head.as_ref().map_or_else(
                 || draft_vocab_rows(e.w.config.vocab as usize),
                 |h| h.n,
@@ -187,6 +190,8 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                     q
                 };
                 tok = q.sample(s.rng);
+                crate::qwen4::ple::prefetch_token(&e.w, &e.plan, &e.sess.tokens, &ple_prefix, tok);
+                ple_prefix.push(tok);
                 let stop = e.min_draft_prob > 0.0 && q.prob(tok) < e.min_draft_prob;
                 proposals.push(q);
                 drafts.push(tok);
@@ -274,6 +279,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             profile::count(name, 1);
         }
     }
+    e.prefetch_embed(next);
     if a + 1 < rows {
         undo(e, a, &marks)?;
     }

@@ -297,11 +297,12 @@ __device__ __forceinline__ void run_dense(const uint32_t* __restrict__ tb, int t
 // sgemv_dense_smem_bytes rows' worth of shared memory.
 // M=1 keeps the original token-major layout and unrolled row loop; the
 // interleaved chunked layout is used for batched M=2..5.
-template <int NC, int KA, int H>
+template <int NC, int KA, int H, bool FUSE_HAD = false>
 __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                                               const float* __restrict__ xh,
                                               float* __restrict__ t,
-                                              int tk, int tn, int ka, int halfk) {
+                                              int tk, int tn, int ka, int halfk,
+                                              const uint16_t* __restrict__ svh = nullptr) {
     extern __shared__ __align__(16) float xs[];
     __shared__ float red[8 * NC];
     if constexpr (NC == 1) {
@@ -369,7 +370,73 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
             a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 2);
         }
         const int lane = static_cast<int>(threadIdx.x) & 31;
-        if ((lane & 3) == 0) {
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
+        if constexpr (FUSE_HAD) {
+            constexpr float kInvSqrt128 = 0.08838834764831845f;
+            __syncthreads();
+            if ((lane & 3) == 0) {
+                float kinv, koff;
+                affine_consts(kinv, koff);
+                const int col = warp * 16 + (lane >> 2);
+                xs[col] = live ? fmaf(kinv, a0[0], koff * sx[0]) : 0.f;
+                xs[col + 8] = live ? fmaf(kinv, a1[0], koff * sx[0]) : 0.f;
+            }
+            __syncthreads();
+            if (warp == 0) {
+                const int e0 = static_cast<int>(blockIdx.x) * 128 + lane * 4;
+                const float4 xv = *reinterpret_cast<const float4*>(xs + lane * 4);
+                float v[4] = {xv.x, xv.y, xv.z, xv.w};
+    #pragma unroll
+                for (int s = 1; s < 4; s <<= 1) {
+                    float u[4];
+    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        u[i] = (i & s) ? __fsub_rn(v[i ^ s], v[i]) : __fadd_rn(v[i], v[i ^ s]);
+    #pragma unroll
+                    for (int i = 0; i < 4; ++i) v[i] = u[i];
+                }
+    #pragma unroll
+                for (int s = 4; s < 128; s <<= 1) {
+                    const int mask = s >> 2;
+    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float o = __shfl_xor_sync(0xffffffffu, v[i], mask);
+                        v[i] = ((lane * 4 + i) & s) ? __fsub_rn(o, v[i]) : __fadd_rn(v[i], o);
+                    }
+                }
+                if (e0 < n) {
+                    const bool full = e0 + 3 < n;
+                    const bool svh_aligned = full && ((reinterpret_cast<uintptr_t>(svh + e0) & 7u) == 0);
+                    float hs[4];
+                    if (svh_aligned) {
+                        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + e0));
+                        hs[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu)));
+                        hs[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16)));
+                        hs[2] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu)));
+                        hs[3] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16)));
+                    } else {
+    #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            hs[i] = (e0 + i < n) ? __half2float(__ushort_as_half(__ldg(&svh[e0 + i]))) : 0.f;
+                    }
+                    const bool vec4 = full && ((n & 3) == 0)
+                        && ((reinterpret_cast<uintptr_t>(t) & 15u) == 0);
+                    if (vec4) {
+                        *reinterpret_cast<float4*>(t + e0) = make_float4(
+                            __fmul_rn(__fmul_rn(v[0], kInvSqrt128), hs[0]),
+                            __fmul_rn(__fmul_rn(v[1], kInvSqrt128), hs[1]),
+                            __fmul_rn(__fmul_rn(v[2], kInvSqrt128), hs[2]),
+                            __fmul_rn(__fmul_rn(v[3], kInvSqrt128), hs[3]));
+                    } else {
+    #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            if (e0 + i < n)
+                                t[e0 + i] = __fmul_rn(__fmul_rn(v[i], kInvSqrt128), hs[i]);
+                        }
+                    }
+                }
+            }
+        } else if ((lane & 3) == 0) {
             float kinv, koff;
             affine_consts(kinv, koff);
             float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n
@@ -402,7 +469,7 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
             a0[tt] = 0.f;
             a1[tt] = 0.f;
         }
-        constexpr int CH = (KA == 6 ? 32 : 64);
+        constexpr int CH = (KA == 6 || NC >= 3) ? 32 : 64;
         constexpr int NK = CH / 16;
         if (tk_hi > tk_lo) {
             for (int c = tk_lo; c < tk_hi; c += CH) {
@@ -470,7 +537,78 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
             a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 2);
         }
         const int lane = static_cast<int>(threadIdx.x) & 31;
-        if ((lane & 3) == 0) {
+        const int warp = static_cast<int>(threadIdx.x) >> 5;
+        if constexpr (FUSE_HAD) {
+            constexpr float kInvSqrt128 = 0.08838834764831845f;
+            __syncthreads();
+            if ((lane & 3) == 0) {
+                float kinv, koff;
+                affine_consts(kinv, koff);
+                const int col = warp * 16 + (lane >> 2);
+    #pragma unroll
+                for (int tt = 0; tt < NC; ++tt) {
+                    xs[tt * 128 + col] = live ? fmaf(kinv, a0[tt], koff * sx[tt]) : 0.f;
+                    xs[tt * 128 + col + 8] = live ? fmaf(kinv, a1[tt], koff * sx[tt]) : 0.f;
+                }
+            }
+            __syncthreads();
+            if (warp < NC) {
+                const int tt = warp;
+                const int e0 = static_cast<int>(blockIdx.x) * 128 + lane * 4;
+                const float4 xv = *reinterpret_cast<const float4*>(xs + tt * 128 + lane * 4);
+                float v[4] = {xv.x, xv.y, xv.z, xv.w};
+    #pragma unroll
+                for (int s = 1; s < 4; s <<= 1) {
+                    float u[4];
+    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        u[i] = (i & s) ? __fsub_rn(v[i ^ s], v[i]) : __fadd_rn(v[i], v[i ^ s]);
+    #pragma unroll
+                    for (int i = 0; i < 4; ++i) v[i] = u[i];
+                }
+    #pragma unroll
+                for (int s = 4; s < 128; s <<= 1) {
+                    const int mask = s >> 2;
+    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float o = __shfl_xor_sync(0xffffffffu, v[i], mask);
+                        v[i] = ((lane * 4 + i) & s) ? __fsub_rn(o, v[i]) : __fadd_rn(v[i], o);
+                    }
+                }
+                if (e0 < n) {
+                    const bool full = e0 + 3 < n;
+                    const bool svh_aligned = full && ((reinterpret_cast<uintptr_t>(svh + e0) & 7u) == 0);
+                    float hs[4];
+                    if (svh_aligned) {
+                        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + e0));
+                        hs[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu)));
+                        hs[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16)));
+                        hs[2] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu)));
+                        hs[3] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16)));
+                    } else {
+    #pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            hs[i] = (e0 + i < n) ? __half2float(__ushort_as_half(__ldg(&svh[e0 + i]))) : 0.f;
+                    }
+                    float* yrow = t + static_cast<size_t>(tt) * n;
+                    const bool vec4 = full && ((n & 3) == 0)
+                        && ((reinterpret_cast<uintptr_t>(yrow) & 15u) == 0);
+                    if (vec4) {
+                        *reinterpret_cast<float4*>(yrow + e0) = make_float4(
+                            __fmul_rn(__fmul_rn(v[0], kInvSqrt128), hs[0]),
+                            __fmul_rn(__fmul_rn(v[1], kInvSqrt128), hs[1]),
+                            __fmul_rn(__fmul_rn(v[2], kInvSqrt128), hs[2]),
+                            __fmul_rn(__fmul_rn(v[3], kInvSqrt128), hs[3]));
+                    } else {
+    #pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            if (e0 + i < n)
+                                yrow[e0 + i] = __fmul_rn(__fmul_rn(v[i], kInvSqrt128), hs[i]);
+                        }
+                    }
+                }
+            }
+        } else if ((lane & 3) == 0) {
             float kinv, koff;
             affine_consts(kinv, koff);
             float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n
@@ -491,9 +629,15 @@ __global__ void __launch_bounds__(256, NC == 1 ? 5 : 4) gemv_s(const uint32_t* t
 }
 
 template <int NC, int KA, int H>
-__global__ void __launch_bounds__(256, NC == 1 ? 8 : 4) gemv_s_rate(const uint32_t* trel, const float* xh, float* t,
-                                                      int tk, int tn) {
+__global__ void __launch_bounds__(256, NC == 1 ? 8 : 4) gemv_s_rate(
+    const uint32_t* trel, const float* xh, float* t, int tk, int tn) {
     gemv_s_body<NC, KA, H>(trel, xh, t, tk, tn, KA, H);
+}
+
+template <int NC, int KA, int H>
+__global__ void __launch_bounds__(256, NC == 1 ? 8 : 4) gemv_s_rate_had(
+    const uint32_t* trel, const float* xh, const uint16_t* svh, float* y, int tk, int tn) {
+    gemv_s_body<NC, KA, H, true>(trel, xh, y, tk, tn, KA, H, svh);
 }
 
 inline int dense_rate_index(int ka, int halfk) {
@@ -513,9 +657,17 @@ inline int dense_rate_index(int ka, int halfk) {
 inline size_t sgemv_dense_smem_bytes(int nc, int ka, int halfk, int tk, int nky) {
     const int tkc = (tk + nky - 1) / nky;
     if (nc == 1) return static_cast<size_t>(tkc) * 64;
-    const int ch = (ka == 6 && halfk == 0) ? 32 : 64;
+    const int ch = ((ka == 6 && halfk == 0) || nc >= 3) ? 32 : 64;
     const int rows = tkc < ch ? tkc : ch;
     return static_cast<size_t>(rows) * 16 * sgemv_xpad(nc);
+}
+
+// Shared bytes for fused gemv_s_rate_had (nky == 1): reuses xs[] for the
+// NC x 128 Hadamard stage after the GEMV loop.
+inline size_t sgemv_dense_had_smem_bytes(int nc, int ka, int halfk, int tk) {
+    const size_t base = sgemv_dense_smem_bytes(nc, ka, halfk, tk, 1);
+    const size_t had = static_cast<size_t>(nc) * 128 * sizeof(float);
+    return base > had ? base : had;
 }
 
 template <int NC>

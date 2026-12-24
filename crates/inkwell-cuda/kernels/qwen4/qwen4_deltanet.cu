@@ -890,18 +890,20 @@ q4_deltanet_step_multi5_kernel(float* __restrict__ state, Q4DnRows rows,
         betav[r] = beta_s[r];
     }
     // Rows 1..M-1 withhold; slot r-1 holds row r's update.
-    if (blockIdx.y == 0 && threadIdx.x == 0) {
-#pragma unroll
-        for (int r = 1; r < M; ++r) {
-            pending[(long long)(r - 1) * pending_stride + vh] = decay[r];
-        }
-    }
-    if (blockIdx.y == 0 && vh % (n_vh / n_kh) == 0) {
-        for (int i = threadIdx.x; i < DK; i += (int)blockDim.x) {
+    if constexpr (M > 1) {
+        if (blockIdx.y == 0 && threadIdx.x == 0) {
 #pragma unroll
             for (int r = 1; r < M; ++r) {
-                pending[(long long)(r - 1) * pending_stride + n_vh + n_vh * DV +
-                        (long long)kh * DK + i] = ks[r][i];
+                pending[(long long)(r - 1) * pending_stride + vh] = decay[r];
+            }
+        }
+        if (blockIdx.y == 0 && vh % (n_vh / n_kh) == 0) {
+            for (int i = threadIdx.x; i < DK; i += (int)blockDim.x) {
+#pragma unroll
+                for (int r = 1; r < M; ++r) {
+                    pending[(long long)(r - 1) * pending_stride + n_vh + n_vh * DV +
+                            (long long)kh * DK + i] = ks[r][i];
+                }
             }
         }
     }
@@ -1140,19 +1142,20 @@ void inkwell_qwen4_deltanet_step_multi(float* state, const void* const* ptrs, fl
     }
 }
 
-void inkwell_qwen4_deltanet_step_multi5_folded(float* state, const void* const* ptrs,
-                                               float* pending, int pending_stride,
-                                               const float* prev_pending, int prev_slots,
-                                               int n_kh, int n_vh, int dk, int dv,
-                                               float l2_eps, void* stream) {
-    if (state == nullptr || ptrs == nullptr || pending == nullptr || n_kh <= 0 || n_vh <= 0 ||
-        n_vh % n_kh != 0 || dk != 128 || dv != 128 || prev_slots < 0 || prev_slots > 4 ||
+void inkwell_qwen4_deltanet_step_multi_folded(float* state, const void* const* ptrs,
+                                              float* pending, int pending_stride,
+                                              const float* prev_pending, int prev_slots,
+                                              int rows, int n_kh, int n_vh, int dk, int dv,
+                                              float l2_eps, void* stream) {
+    if (state == nullptr || ptrs == nullptr || (rows > 1 && pending == nullptr) ||
+        n_kh <= 0 || n_vh <= 0 || n_vh % n_kh != 0 || dk != 128 || dv != 128 ||
+        rows < 1 || rows > Q4_DN_MAX_ROWS || prev_slots < 0 || prev_slots > 4 ||
         (prev_slots > 0 && prev_pending == nullptr) ||
         pending_stride < n_vh + n_vh * dv + n_kh * dk) {
         return;
     }
-    Q4DnRows r;
-    for (int i = 0; i < Q4_DN_MAX_ROWS; ++i) {
+    Q4DnRows r{};
+    for (int i = 0; i < rows; ++i) {
         r.q[i] = (const float*)ptrs[i];
         r.k[i] = (const float*)ptrs[1 * Q4_DN_MAX_ROWS + i];
         r.v[i] = (const float*)ptrs[2 * Q4_DN_MAX_ROWS + i];
@@ -1160,8 +1163,40 @@ void inkwell_qwen4_deltanet_step_multi5_folded(float* state, const void* const* 
         r.beta[i] = (const float*)ptrs[4 * Q4_DN_MAX_ROWS + i];
         r.out[i] = (float*)ptrs[5 * Q4_DN_MAX_ROWS + i];
     }
-    q4_deltanet_step_multi5_kernel<128, 128, 5, 4><<<dim3((unsigned)n_vh, 2), 128, 0, (cudaStream_t)stream>>>(
-        state, r, pending, pending_stride, prev_pending, prev_slots, n_kh, n_vh, l2_eps);
+    const dim3 grid((unsigned)n_vh, 2);
+    const cudaStream_t s = (cudaStream_t)stream;
+    switch (rows) {
+        case 1:
+            q4_deltanet_step_multi5_kernel<128, 128, 1, 4><<<grid, 128, 0, s>>>(
+                state, r, pending, pending_stride, prev_pending, prev_slots, n_kh, n_vh, l2_eps);
+            break;
+        case 2:
+            q4_deltanet_step_multi5_kernel<128, 128, 2, 4><<<grid, 128, 0, s>>>(
+                state, r, pending, pending_stride, prev_pending, prev_slots, n_kh, n_vh, l2_eps);
+            break;
+        case 3:
+            q4_deltanet_step_multi5_kernel<128, 128, 3, 4><<<grid, 128, 0, s>>>(
+                state, r, pending, pending_stride, prev_pending, prev_slots, n_kh, n_vh, l2_eps);
+            break;
+        case 4:
+            q4_deltanet_step_multi5_kernel<128, 128, 4, 4><<<grid, 128, 0, s>>>(
+                state, r, pending, pending_stride, prev_pending, prev_slots, n_kh, n_vh, l2_eps);
+            break;
+        default:
+            q4_deltanet_step_multi5_kernel<128, 128, 5, 4><<<grid, 128, 0, s>>>(
+                state, r, pending, pending_stride, prev_pending, prev_slots, n_kh, n_vh, l2_eps);
+            break;
+    }
+}
+
+void inkwell_qwen4_deltanet_step_multi5_folded(float* state, const void* const* ptrs,
+                                               float* pending, int pending_stride,
+                                               const float* prev_pending, int prev_slots,
+                                               int n_kh, int n_vh, int dk, int dv,
+                                               float l2_eps, void* stream) {
+    inkwell_qwen4_deltanet_step_multi_folded(
+        state, ptrs, pending, pending_stride, prev_pending, prev_slots, 5, n_kh, n_vh, dk, dv,
+        l2_eps, stream);
 }
 
 void inkwell_qwen4_deltanet_chunk(float* state, const float* qkv, const float* bg,

@@ -19,6 +19,7 @@
 
 #include "qwen4.h"
 #include "qwen4_common.cuh"
+#include <cstdint>
 
 static constexpr int Q4_ROUTE_THREADS = 256;
 
@@ -161,6 +162,46 @@ __global__ void q4_moe_combine_kernel(const float* __restrict__ dn, const float*
     out[c] = acc;
 }
 
+// Vectorized float4 combine: identical slot-order accumulation with 4x fewer
+// memory transactions and shared-memory weight caching.
+__global__ void q4_moe_combine_vec4_kernel(const float4* __restrict__ dn,
+                                           const float* __restrict__ w,
+                                           const float4* __restrict__ shared,
+                                           float4* __restrict__ out, int ncols4, int n_slots) {
+    __shared__ float sw[16];
+    const int r = blockIdx.y;
+    if (threadIdx.x < n_slots) {
+        sw[threadIdx.x] = w[(long long)r * n_slots + threadIdx.x];
+    }
+    __syncthreads();
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= ncols4) {
+        return;
+    }
+    dn += (long long)r * n_slots * ncols4;
+    float ax = 0.0f, ay = 0.0f, az = 0.0f, aw = 0.0f;
+    for (int s = 0; s < n_slots; ++s) {
+        const float ws = sw[s];
+        const float4 d = dn[(long long)s * ncols4 + c];
+        ax += ws * d.x;
+        ay += ws * d.y;
+        az += ws * d.z;
+        aw += ws * d.w;
+    }
+    if (shared != nullptr) {
+        const float4 sh = shared[(long long)r * ncols4 + c];
+        ax += sh.x;
+        ay += sh.y;
+        az += sh.z;
+        aw += sh.w;
+    }
+    out[(long long)r * ncols4 + c] = make_float4(ax, ay, az, aw);
+}
+
+static bool q4_moe_aligned16(const void* ptr) {
+    return (reinterpret_cast<std::uintptr_t>(ptr) & 15) == 0;
+}
+
 extern "C" {
 
 void inkwell_qwen4_moe_scatter(float* dst, const float* src, const int* pairs, int rows,
@@ -193,6 +234,16 @@ void inkwell_qwen4_moe_gather(float* dst, const float* src, const int* ids, int 
 void inkwell_qwen4_moe_combine(const float* dn, const float* w, const float* shared, float* out,
                                int ncols, int n_slots, int rows, void* stream) {
     if (dn == nullptr || w == nullptr || out == nullptr || ncols <= 0 || n_slots <= 0 || rows <= 0) {
+        return;
+    }
+    if ((ncols & 3) == 0 && n_slots <= 16 && q4_moe_aligned16(dn) && q4_moe_aligned16(out) &&
+        (shared == nullptr || q4_moe_aligned16(shared))) {
+        const int ncols4 = ncols >> 2;
+        const dim3 grid((ncols4 + 127) / 128, (unsigned)rows, 1);
+        q4_moe_combine_vec4_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+            reinterpret_cast<const float4*>(dn), w,
+            reinterpret_cast<const float4*>(shared),
+            reinterpret_cast<float4*>(out), ncols4, n_slots);
         return;
     }
     const dim3 grid((ncols + 255) / 256, (unsigned)rows, 1);

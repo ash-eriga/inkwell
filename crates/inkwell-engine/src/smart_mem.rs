@@ -367,8 +367,26 @@ impl SmartMemory {
         hit
     }
 
+    #[cfg(feature = "cuda")]
+    pub(crate) fn direct_cap(&self) -> usize {
+        self.direct.cap()
+    }
+
     pub(crate) fn admit(&mut self, key: Key, src: &[u8]) -> bool {
-        let free_pin = self.direct.has_free();
+        self.admit_inner(key, src, PinPolicy::Allow)
+    }
+
+    /// Admit directly into the anonymous RAM slab without consuming a direct
+    /// pinned slot (used during preload to distribute pinned slots evenly
+    /// across all layers).
+    #[cfg(feature = "cuda")]
+    pub(crate) fn admit_slab_only(&mut self, key: Key, src: &[u8]) -> bool {
+        self.admit_inner(key, src, PinPolicy::SlabOnly)
+    }
+
+    fn admit_inner(&mut self, key: Key, src: &[u8], pin: PinPolicy) -> bool {
+        let allow_pin = matches!(pin, PinPolicy::Allow);
+        let free_pin = allow_pin && self.direct.has_free();
         if (!free_pin && self.target == 0) || self.keys.contains_key(&key) { return false; }
         let full = self.keys.len() >= self.target;
         match self.tier {
@@ -384,7 +402,7 @@ impl SmartMemory {
         } else {
             self.free.pop().expect("free slot")
         };
-        if self.direct.admit(i, src, self.reserve) { self.slab.release(i); }
+        if allow_pin && self.direct.admit(i, src, self.reserve) { self.slab.release(i); }
         else { self.slab.write(i, src); }
         self.slots[i] = Some((key, false));
         self.keys.insert(key, i);
@@ -400,6 +418,9 @@ impl SmartMemory {
         (self.can_preload() || self.direct.has_free()) && self.admit(key, src)
     }
 }
+
+#[derive(Clone, Copy)]
+enum PinPolicy { Allow, #[cfg(feature = "cuda")] SlabOnly }
 
 
 impl SmartMemory {

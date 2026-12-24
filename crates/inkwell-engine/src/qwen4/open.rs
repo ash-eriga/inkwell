@@ -54,6 +54,8 @@ impl Engine {
                 && resources.vram_reserve_mib.unwrap_or(VRAM_RESERVE_MB) == VRAM_RESERVE_MB
             {
                 mib(64)
+            } else if resources.vram_cap_mib.is_none() {
+                mib(160)
             } else {
                 mib(384)
             }
@@ -277,7 +279,7 @@ impl Engine {
             sampler: Sampler::default(),
             penalties: Penalties::default(),
             rng: Rng::new(0x5154_4f4b_454e_3535),
-            mtp_embed_cache: vec![None; 2048],
+            mtp_embed_cache: vec![None; 8192],
             samp_scratch: SamplerScratch::new(64),
             drafts,
             mtp_adaptive: adaptive_mtp.then(|| mtp::Adaptive::new(drafts, fill_draws_per_row)),

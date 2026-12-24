@@ -1,7 +1,8 @@
 use super::{Engine, Result, DeviceSlice, Pager, Sess, prefill, check_context, profile, argmax, mtp, state, step, MAX_ROWS, Error, k, bf16_to_f32};
 
-// Short decodes should not load experts into slots the next prefill will overwrite.
-const DECODE_BORROW_AFTER: usize = 16;
+// Borrow idle prefill scratch immediately for decode expert slots; prefill
+// reclaims only the borrowed tail via `pager.resize(permanent)`.
+const DECODE_BORROW_AFTER: usize = 0;
 
 impl Engine {
     pub(super) fn fence_shared_bank(&self) -> Result<()> {
@@ -296,6 +297,32 @@ impl Engine {
         )
     }
 
+    pub(super) fn cached_embed_row(&mut self, token: u32) -> Result<&[u8; 4096]> {
+        let row_b = self.w.config.n_embd as usize * 2;
+        let slot = token as usize % self.mtp_embed_cache.len();
+        let cached = &mut self.mtp_embed_cache[slot];
+        if cached.as_ref().is_none_or(|(key, _)| *key != token) {
+            let data = self.w.dir.data(&self.w.global.embed)?;
+            let at = token as usize * row_b;
+            let raw = data
+                .get(at..at + row_b)
+                .and_then(|row| <&[u8; 4096]>::try_from(row).ok())
+                .ok_or_else(|| Error::Format(format!("token {token} past the embedding table")))?;
+            *cached = Some((token, Box::new(*raw)));
+        }
+        Ok(cached.as_ref().expect("populated embed cache slot").1.as_ref())
+    }
+
+    pub(super) fn prefetch_embed(&self, token: u32) {
+        let slot = token as usize % self.mtp_embed_cache.len();
+        if self.mtp_embed_cache[slot].as_ref().is_some_and(|(key, _)| *key == token) {
+            return;
+        }
+        let row_b = self.w.config.n_embd as usize * 2;
+        let at = token as usize * row_b;
+        let _ = self.w.dir.advise_willneed_offset(&self.w.global.embed, at, row_b);
+    }
+
     fn place_embeddings_async(&mut self, tokens: &[u32]) -> Result<()> {
         if tokens.len() > MAX_ROWS {
             return Err(Error::Invalid(format!(
@@ -307,18 +334,13 @@ impl Engine {
             return Ok(());
         }
         let res = self.scratch.all("res");
-        let emb = &self.w.global.embed;
-        let data = self.w.dir.data(emb)?;
         let row_b = self.w.config.n_embd as usize * 2;
         let mut block = self.chain_ring.alloc(tokens.len() * 8192 * 4)?;
         let host = block.as_mut_slice();
-        for (r, t) in tokens.iter().enumerate() {
-            let at = *t as usize * row_b;
-            if at + row_b > data.len() {
-                return Err(Error::Format(format!("token {t} past the embedding table")));
-            }
+        for (r, &t) in tokens.iter().enumerate() {
+            let raw = self.cached_embed_row(t)?;
             let row = &mut host[r * 8192 * 4..(r + 1) * 8192 * 4];
-            for (i, c) in data[at..at + row_b].as_chunks::<2>().0.iter().enumerate() {
+            for (i, c) in raw.as_chunks::<2>().0.iter().enumerate() {
                 let v = bf16_to_f32(u16::from_le_bytes(*c));
                 row[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }

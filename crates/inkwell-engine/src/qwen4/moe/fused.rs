@@ -68,8 +68,15 @@ pub(super) fn run_fused(
         }
         let max_chunks = (1 + MAX_FILL_CHUNKS).saturating_sub(slot).max(1);
         let mut fills = route.fills.clone();
-        sources.sort_fills_by_tier(layer, &mut fills);
-        let mut sink = ChunkSink::new(&fills, evs, h2d, max_chunks);
+        let direct_count = sources.sort_fills_by_tier(layer, &mut fills);
+        let target_chunks = if fills.len() <= 3 && (direct_count == 0 || direct_count == fills.len()) {
+            1
+        } else if fills.len() <= 8 {
+            max_chunks.min(2)
+        } else {
+            max_chunks
+        };
+        let mut sink = ChunkSink::new_tiered(&fills, direct_count, evs, h2d, target_chunks);
         let mut waves = Vec::with_capacity(sink.slots().len());
         for chunk_slots in sink.slots() {
             let chunk_mask: Vec<bool> = route.slots.iter()

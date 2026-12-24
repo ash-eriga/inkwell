@@ -22,13 +22,14 @@ const B: usize = k::KV_NVFP4_CELL_BYTES;
 
 #[derive(Debug, Default)]
 struct Wave {
-    seen: Vec<u32>,
-    stamp: u32,
+    seen: Vec<u16>,
+    stamp: u16,
     cells: Vec<i32>,
+    entrants: Vec<(usize, i32)>,
 }
 
 impl Wave {
-    fn select(&mut self, rows: &[Vec<i32>], capacity: usize, end: usize) -> usize {
+    fn select(&mut self, rows: &[Vec<i32>], capacity: usize, end: usize, sort_cells: bool) -> usize {
         self.seen.resize(end, 0);
         self.stamp = self.stamp.wrapping_add(1);
         if self.stamp == 0 {
@@ -47,11 +48,15 @@ impl Wave {
             }
             if self.cells.len() > capacity {
                 self.cells.truncate(before);
-                self.cells.sort_unstable();
+                if sort_cells {
+                    self.cells.sort_unstable();
+                }
                 return r;
             }
         }
-        self.cells.sort_unstable();
+        if sort_cells {
+            self.cells.sort_unstable();
+        }
         rows.len()
     }
 }
@@ -60,7 +65,7 @@ impl Wave {
 fn wave(rows: &[Vec<i32>], capacity: usize) -> (usize, BTreeSet<i32>) {
     let end = rows.iter().flatten().copied().max().map_or(0, |v| usize::try_from(v).unwrap() + 1);
     let mut w = Wave::default();
-    let n = w.select(rows, capacity, end);
+    let n = w.select(rows, capacity, end, true);
     (n, w.cells.into_iter().collect())
 }
 
@@ -244,11 +249,41 @@ impl Work {
         Ok(true)
     }
 
+    /// Pack post-RoPE `k_raw`/`v` into `self.packed` ahead of selection D2H so
+    /// the pack kernel overlaps QSA scoring on the GPU.
+    pub(super) fn pack_ahead(
+        &self, k_raw: &DeviceSlice, v: &DeviceSlice, rows: usize, stream: &CudaStream,
+    ) -> Result<()> {
+        let packed = self.packed.range(0, rows * B);
+        // The preceding copy can overlap attention, but not overwrite of its source.
+        self.copied.wait(stream)?;
+        k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn attend(
         &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, k_raw: &DeviceSlice,
         v: &DeviceSlice, q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
         scratch: &DeviceSlice, selected: &[Vec<i32>], attention: Attention,
+        ring: &mut PinnedRing, stream: &CudaStream,
+    ) -> Result<()> {
+        self.attend_inner(layer, slab, pos, Some((k_raw, v)), q, gate, out, scratch, selected, attention, ring, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attend_packed(
+        &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, q: &DeviceSlice,
+        gate: &DeviceSlice, out: &DeviceSlice, scratch: &DeviceSlice, selected: &[Vec<i32>],
+        attention: Attention, ring: &mut PinnedRing, stream: &CudaStream,
+    ) -> Result<()> {
+        self.attend_inner(layer, slab, pos, None, q, gate, out, scratch, selected, attention, ring, stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_inner(
+        &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize,
+        kv_src: Option<(&DeviceSlice, &DeviceSlice)>, q: &DeviceSlice, gate: &DeviceSlice,
+        out: &DeviceSlice, scratch: &DeviceSlice, selected: &[Vec<i32>], attention: Attention,
         ring: &mut PinnedRing, stream: &CudaStream,
     ) -> Result<()> {
         let rows = selected.len();
@@ -263,9 +298,11 @@ impl Work {
         }
         let packed = self.packed.range(0, rows * B);
         profile::prefill_event("full_attn", stream)?;
-        // The preceding copy can overlap attention, but not overwrite of its source.
-        self.copied.wait(stream)?;
-        k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)?;
+        if let Some((k_raw, v)) = kv_src {
+            // The preceding copy can overlap attention, but not overwrite of its source.
+            self.copied.wait(stream)?;
+            k::kv_pack_nvfp4(k_raw, v, &packed, rows, stream)?;
+        }
         if !self.keep { layer.seats.invalidate(0); }
         let first = i32::try_from(pos).map_err(|_| Error::Invalid("KV position exceeds i32".into()))?;
         let limit = i32::try_from(end).map_err(|_| Error::Invalid("KV end exceeds i32".into()))?;
@@ -281,9 +318,13 @@ impl Work {
         let mut waves = 0;
         while first < rows {
             let mut planner = self.wave.borrow_mut();
-            let n = planner.select(&selected[first..], layer.seats.slot_owner.len(), end);
-            let needed = &planner.cells;
-            let entrants = layer.seats.plan_sorted(needed.len(), needed.iter().copied());
+            let sort_cells = layer.seats.is_identity_prefix();
+            let n = planner.select(&selected[first..], layer.seats.slot_owner.len(), end, sort_cells);
+            let Wave { cells: needed, entrants, .. } = &mut *planner;
+            layer.seats.plan_sorted_into(needed.len(), needed.iter().copied(), entrants);
+            if !sort_cells && entrants.len() > 1 {
+                entrants.sort_unstable_by_key(|&(c, _)| c);
+            }
             profile::prefill_event("kv_ram_wave_cpu", stream)?;
             profile::count("kv_ram_lookups", needed.len() as u64);
             profile::count("kv_ram_hits", (needed.len() - entrants.len()) as u64);

@@ -174,8 +174,8 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("t_wide", rows * 2 * k::SSM_CONV_CHANNELS, f),
         ("t_z", rows * 2 * SSM_D_INNER, f),
         ("t2", rows * 2 * k::N_EMBD, f),
-        ("t1", rows * 2 * 512, f),
-        ("t_idx", rows * 2 * 640, f),
+        ("t1", if rows <= super::MAX_ROWS { rows * 8 * 512 } else { (rows * 2).max(super::MAX_ROWS * 8) * 512 }, f),
+        ("t_idx", if rows <= super::MAX_ROWS { rows * 8 * 640 } else { (rows * 2).max(super::MAX_ROWS * 8) * 640 }, f),
         ("t_head", rows * 2 * vocab, f),
         // head
         ("head_li", rows * k::HC_RANK, f),
@@ -234,8 +234,12 @@ impl Scratch {
             // freeing 15.125 MiB so 4K fits in one 40-layer pass (17 chunks).
             let elems = if compact && name == "moe_xh" {
                 rows * 9216
-            } else if rows >= 10 && matches!(name, "t_wide" | "t_z" | "t2" | "t1" | "t_idx") {
+            } else if rows >= 10 && matches!(name, "t_wide" | "t_z" | "t2") {
                 elems / 2
+            } else if rows >= 10 && name == "t1" {
+                (elems / 2).max(super::MAX_ROWS * 8 * 512)
+            } else if rows >= 10 && name == "t_idx" {
+                (elems / 2).max(super::MAX_ROWS * 8 * 640)
             } else {
                 elems
             };
@@ -329,6 +333,28 @@ impl Scratch {
 #[must_use]
 pub fn nky_of(k: usize) -> usize {
     if k / 16 >= 128 { 2 } else { 1 }
+}
+
+/// Shape-aware `nky` k-slice split for Qwen4 decode projections:
+/// - very wide outputs (`n >= 16384`: `lm_head`, `mtp_head`) already launch
+///   256..1940 CTAs at `nky = 1`, eliminating 2x `xh` reads and enabling the
+///   fused output Hadamard;
+/// - narrow outputs with large `k` (`k >= 2048 && n <= 1024`: `sh_g`/`sh_u`,
+///   `k_proj`/`v_proj`, `idx_qk`) split 8-way to fill 10 SMs (32-40 CTAs);
+/// - `sh_d` (`k == 512 && n == 2048`) splits 2-way (32 CTAs);
+/// - other shapes (including `in_qkv`/`q_proj` at `n = 8192`, where `nky = 2`
+///   balances waves better) fall back to [`nky_of`].
+#[must_use]
+pub fn nky_for_shape(k: usize, n: usize) -> usize {
+    if n >= 16384 {
+        1
+    } else if k >= 2048 && n <= 1024 {
+        8
+    } else if k == 512 && n == 2048 {
+        2
+    } else {
+        nky_of(k)
+    }
 }
 
 /// Attention split scratch bytes for `n_ids` cells.

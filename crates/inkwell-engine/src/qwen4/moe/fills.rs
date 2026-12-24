@@ -37,12 +37,37 @@ pub struct ChunkSink<'a> {
 }
 
 impl<'a> ChunkSink<'a> {
-    pub(super) fn new(fills: &[(u32, u32, u32)], events: &'a [CudaEvent], h2d: &'a CudaStream, target: usize) -> Self {
+    pub(super) fn new_tiered(
+        fills: &[(u32, u32, u32)], direct_count: usize,
+        events: &'a [CudaEvent], h2d: &'a CudaStream, target: usize,
+    ) -> Self {
         let count = target.min(events.len()).max(1).min(fills.len().max(1));
-        let chunk_size = fills.len().div_ceil(count).max(1);
-        let slots: Vec<Vec<u32>> = fills.chunks(chunk_size)
-            .map(|chunk| chunk.iter().map(|&(_, _, slot)| slot).collect())
-            .collect();
+        let slots: Vec<Vec<u32>> = if count >= 2 && direct_count > 0 && direct_count < fills.len() {
+            // Keep Chunk 0 purely direct-pinned so its H2D + compute wave fires
+            // immediately while CopyPool copies unpinned resident fills in parallel.
+            let rem = fills.len() - direct_count;
+            let direct_chunks = if count == 2 {
+                1
+            } else {
+                ((direct_count * count + fills.len() / 2) / fills.len()).clamp(1, count - 1)
+            };
+            let rest_chunks = (count - direct_chunks).max(1).min(rem);
+            let mut out = Vec::with_capacity(direct_chunks + rest_chunks);
+            let d_size = direct_count.div_ceil(direct_chunks).max(1);
+            for chunk in fills[..direct_count].chunks(d_size) {
+                out.push(chunk.iter().map(|&(_, _, slot)| slot).collect());
+            }
+            let r_size = rem.div_ceil(rest_chunks).max(1);
+            for chunk in fills[direct_count..].chunks(r_size) {
+                out.push(chunk.iter().map(|&(_, _, slot)| slot).collect());
+            }
+            out
+        } else {
+            let chunk_size = fills.len().div_ceil(count).max(1);
+            fills.chunks(chunk_size)
+                .map(|chunk| chunk.iter().map(|&(_, _, slot)| slot).collect())
+                .collect()
+        };
         let remaining = slots.iter().map(Vec::len).collect();
         let recorded = vec![false; slots.len()];
         Self { events, h2d, slots, remaining, recorded }
@@ -94,24 +119,12 @@ pub(crate) fn stage_fills(
     stage_fills_streaming(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, scan, chunks, |_, _| Ok(()))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one batch's staging needs the full (weight, source, bank, geometry) bundle"
-)]
+#[expect(clippy::too_many_arguments, reason = "one batch's staging needs the full (weight, source, bank, geometry) bundle")]
 #[expect(clippy::too_many_lines, reason = "Keep the DMA ordering and descriptor publication in a single auditable sequence")]
 pub(crate) fn stage_fills_streaming(
-    w: &Weights,
-    sources: &ExpertSources,
-    bank: &DeviceSlice,
-    slot_bytes: usize,
-    geom: &ExpertGeom,
-    layer: u32,
-    fills: &[(u32, u32, u32)],
-    ring: &mut PinnedRing,
-    h2d: &CudaStream,
-    dp: Option<&Dp>,
-    scan: bool,
-    mut chunks: Option<&mut ChunkSink<'_>>,
+    w: &Weights, sources: &ExpertSources, bank: &DeviceSlice, slot_bytes: usize,
+    geom: &ExpertGeom, layer: u32, fills: &[(u32, u32, u32)], ring: &mut PinnedRing,
+    h2d: &CudaStream, dp: Option<&Dp>, scan: bool, mut chunks: Option<&mut ChunkSink<'_>>,
     mut on_chunk: impl FnMut(usize, &mut PinnedRing) -> Result<()>,
 ) -> Result<()> {
     if fills.is_empty() {
@@ -158,7 +171,9 @@ pub(crate) fn stage_fills_streaming(
         let mut stage = || -> Result<()> {
             let mut guard = cache.lock().expect("smart cache poisoned");
             guard.reap_direct()?;
-            guard.sample(crate::smart_mem::Sample::Throttled);
+            if scan {
+                guard.sample(crate::smart_mem::Sample::Throttled);
+            }
             let enqueue = |slot: u32, block: &PinnedBlock| -> Result<()> {
                 let dst = bank.range(slot as usize * slot_bytes, slot_bytes);
                 sys::memcpy_async(dst.as_ptr().cast(), block.ptr().cast(), slot_bytes,
@@ -174,7 +189,7 @@ pub(crate) fn stage_fills_streaming(
                 Ok(())
             };
             #[cfg(target_os = "linux")]
-            if chunk_slots.len() > 1 {
+            {
                 md.prefetch_tensors(fills.iter()
                     .filter(|&&(l, e, _)| !guard.has_hit((l, e)))
                     .flat_map(|&(_, e, _)| sources.get(layer, e)));
@@ -205,24 +220,38 @@ pub(crate) fn stage_fills_streaming(
                 let (resident, cold): (Vec<_>, Vec<_>) = remaining.into_iter()
                     .partition(|&(expert, _)| guard.has_hit((layer, expert)));
                 resident_hits += resident.len();
-                if sources.fill_threads > 1 && resident.len() >= 2 {
+                if sources.fill_threads > 1 && !resident.is_empty() {
                     let mut pool = sources.fill_pool.as_ref().expect("enabled copy pool")
                         .lock().expect("expert copy pool poisoned");
-                    for wave in resident.chunks(sources.fill_threads) {
-                        let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
-                            .collect::<Result<Vec<_>>>()?;
-                        for &(expert, _) in wave {
-                            let p = guard.touch_hit_deferred((layer, expert));
-                            if promote_slot.is_none() { promote_slot = p; }
+                    if resident.len() == 1 {
+                        let (expert, slot) = resident[0];
+                        let mut block = ring.alloc(slot_bytes)?;
+                        let p = guard.touch_hit_deferred((layer, expert));
+                        if promote_slot.is_none() { promote_slot = p; }
+                        let dst = block.as_mut_slice();
+                        pool.copy_slice(guard.resident_bytes((layer, expert), dst.len()), dst);
+                        enqueue(slot, &block)?;
+                        if (slot as usize) < sources.exclusive_slots {
+                            guard.drop_exclusive((layer, expert));
                         }
-                        pool.copy_wave(wave.iter().zip(blocks.iter_mut().map(PinnedBlock::as_mut_slice))
-                            .map(|(&(expert, _), dst)| (guard.resident_bytes((layer, expert), dst.len()), dst)));
-                        for (&(expert, slot), block) in wave.iter().zip(&blocks) {
-                            enqueue(slot, block)?;
-                            if (slot as usize) < sources.exclusive_slots {
-                                guard.drop_exclusive((layer, expert));
+                        notify(slot, &mut chunks, ring)?;
+                    } else {
+                        for wave in resident.chunks(sources.fill_threads) {
+                            let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
+                                .collect::<Result<Vec<_>>>()?;
+                            for &(expert, _) in wave {
+                                let p = guard.touch_hit_deferred((layer, expert));
+                                if promote_slot.is_none() { promote_slot = p; }
                             }
-                            notify(slot, &mut chunks, ring)?;
+                            pool.copy_wave(wave.iter().zip(blocks.iter_mut().map(PinnedBlock::as_mut_slice))
+                                .map(|(&(expert, _), dst)| (guard.resident_bytes((layer, expert), dst.len()), dst)));
+                            for (&(expert, slot), block) in wave.iter().zip(&blocks) {
+                                enqueue(slot, block)?;
+                                if (slot as usize) < sources.exclusive_slots {
+                                    guard.drop_exclusive((layer, expert));
+                                }
+                                notify(slot, &mut chunks, ring)?;
+                            }
                         }
                     }
                 } else {
@@ -238,11 +267,8 @@ pub(crate) fn stage_fills_streaming(
                         notify(slot, &mut chunks, ring)?;
                     }
                 }
-                for wave in cold.chunks(8) {
-                    #[cfg(target_os = "linux")]
-                    if chunk_slots.len() <= 1 {
-                        md.prefetch_tensors(wave.iter().flat_map(|&(expert, _)| sources.get(layer, expert)));
-                    }
+                let cold_wave = sources.fill_threads.max(2);
+                for wave in cold.chunks(cold_wave) {
                     let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
                         .collect::<Result<Vec<_>>>()?;
                     let mut ssd_flags = vec![false; wave.len()];
@@ -273,6 +299,12 @@ pub(crate) fn stage_fills_streaming(
                             *flag = fill_block(md, sources, geom, layer, expert, block.as_mut_slice())?;
                         }
                     }
+                    // Queue H2D + compute wave first so the GPU starts immediately,
+                    // then admit into SmartMemory and drop page-cache pages while DMA runs.
+                    for (&(_, slot), block) in wave.iter().zip(&blocks) {
+                        enqueue(slot, block)?;
+                        notify(slot, &mut chunks, ring)?;
+                    }
                     for ((&(expert, slot), block), &did_ssd) in wave.iter().zip(&blocks).zip(&ssd_flags) {
                         if did_ssd {
                             sources.ssd_expert_reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -284,13 +316,15 @@ pub(crate) fn stage_fills_streaming(
                         if admitted || (slot as usize) < sources.exclusive_slots {
                             md.advise_dontneed_tensors(sources.get(layer, expert).iter());
                         }
-                        enqueue(slot, block)?;
-                        notify(slot, &mut chunks, ring)?;
                     }
                 }
             }
             if let Some(slot) = promote_slot {
-                guard.promote_if_hot(slot);
+                if scan {
+                    guard.promote_if_hot(slot);
+                } else {
+                    sources.set_deferred_promote(slot);
+                }
             }
             profile::count("ram_lookups", fills.len() as u64);
             profile::count("ram_direct_hits", direct_hits as u64);

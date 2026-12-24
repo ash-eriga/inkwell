@@ -285,6 +285,9 @@ pub(super) fn full_attn_rows(
             debug_assert!(ok);
             return Ok(());
         }
+        // Pack the new KV rows ahead of the synchronous selection D2H so
+        // `kv_pack_nvfp4` overlaps QSA scoring on the GPU.
+        work.pack_ahead(&kk, &vv, rows, ctx.compute)?;
         let mut ram_cells = Vec::with_capacity(rows);
         for r in 0..dense {
             let end = i32::try_from(pos0 + r + 1).map_err(|_| Error::Invalid("attention cell count exceeds i32".into()))?;
@@ -304,8 +307,8 @@ pub(super) fn full_attn_rows(
             }
         }
         let ram = layer.kv_ram.as_mut().expect("checked kv_ram");
-        return work.attend(
-            ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out, &scratch, &ram_cells,
+        return work.attend_packed(
+            ram, &layer.kv, pos0, &q, &gsig, &attn_out, &scratch, &ram_cells,
             crate::qwen4::kv_ram::Attention::Split, ctx.ring, ctx.compute,
         );
     }
