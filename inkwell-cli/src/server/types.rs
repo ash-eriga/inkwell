@@ -1,7 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use crate::backend::{GenParams, GenStats};
+use crate::chat_template::ToolParamTypes;
 use super::validation::parse_stop;
+
+/// Largest accepted top-k cut; the sampler preallocates per candidate.
+pub(super) const MAX_TOP_K: usize = 1_048_576;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct ApiToolCallFunction {
@@ -101,6 +105,11 @@ impl SamplingParams {
                 return Err(format!("min_p must be a finite number in [0.0, 1.0], got {p}"));
             }
         }
+        if let Some(k) = self.top_k {
+            if k > MAX_TOP_K {
+                return Err(format!("top_k must be at most {MAX_TOP_K}, got {k}"));
+            }
+        }
         for (name, value) in [
             ("repeat_penalty", self.repeat_penalty),
             ("presence_penalty", self.presence_penalty),
@@ -136,6 +145,7 @@ impl SamplingParams {
                 | (u8::from(self.top_p.is_some()) << 1)
                 | (u8::from(self.top_k.is_some()) << 2)
                 | (u8::from(self.min_p.is_some()) << 3),
+            tool_param_types: ToolParamTypes::default(),
         })
     }
 }

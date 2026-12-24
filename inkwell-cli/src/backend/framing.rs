@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
-use crate::chat_template::{InklingControl, InklingTextParser, INKLING_CONTROLS, QwenControl, QwenStreamParser, StreamEvent};
+use crate::chat_template::{InklingControl, InklingTextParser, INKLING_CONTROLS, QwenControl, QwenStreamParser, StreamEvent, ToolParamTypes};
 
 #[cfg(feature = "cuda")]
 use super::{chat_event_chunk, GenChunk};
@@ -10,6 +10,44 @@ use super::{chat_event_chunk, GenChunk};
 pub(super) enum Flush {
     Pending,
     Final,
+}
+
+/// Drain `bytes` up to complete UTF-8 sequences, replacing each definitely
+/// invalid byte with U+FFFD and keeping only a genuinely incomplete trailing
+/// character buffered for the next token.
+pub(super) fn utf8_take(bytes: &mut Vec<u8>) -> String {
+    let mut piece = String::new();
+    loop {
+        match str::from_utf8(bytes) {
+            Ok(valid) => {
+                piece.push_str(valid);
+                bytes.clear();
+                break;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if let Ok(text) = str::from_utf8(&bytes[..valid]) {
+                    piece.push_str(text);
+                }
+                if let Some(bad_len) = error.error_len() {
+                    piece.push('\u{FFFD}');
+                    bytes.drain(..valid + bad_len);
+                } else {
+                    bytes.drain(..valid);
+                    break;
+                }
+            }
+        }
+    }
+    piece
+}
+
+/// Flush any remaining buffered bytes lossily into `text`.
+pub(super) fn flush_utf8(bytes: &mut Vec<u8>, text: &mut String) {
+    if !bytes.is_empty() {
+        text.push_str(&String::from_utf8_lossy(bytes));
+        bytes.clear();
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -67,6 +105,7 @@ pub(super) trait TokenGrammar: Sized {
     fn data(&mut self, text: &str) -> Vec<StreamEvent>;
     fn control(&mut self, control: Self::Control) -> Vec<StreamEvent>;
     fn finish(self) -> Vec<StreamEvent>;
+    fn set_tool_types(&mut self, _types: ToolParamTypes) {}
 }
 
 impl TokenGrammar for InklingTextParser {
@@ -115,6 +154,10 @@ impl TokenGrammar for QwenStreamParser {
     fn finish(self) -> Vec<StreamEvent> {
         self.finish()
     }
+
+    fn set_tool_types(&mut self, types: ToolParamTypes) {
+        QwenStreamParser::set_tool_types(self, types);
+    }
 }
 
 pub(super) struct TokenFraming<P: TokenGrammar> {
@@ -134,6 +177,11 @@ impl<P: TokenGrammar> TokenFraming<P> {
         }
     }
 
+    pub(super) fn with_tool_types(mut self, types: ToolParamTypes) -> Self {
+        self.parser.set_tool_types(types);
+        self
+    }
+
     fn control(&self, id: u32) -> Option<(P::Control, &'static str)> {
         self.ids.iter().find(|(token, _, _)| *token == id)
             .map(|&(_, control, marker)| (control, marker))
@@ -145,8 +193,7 @@ impl<P: TokenGrammar> TokenFraming<P> {
 
     pub(super) fn write_control(&mut self, id: u32, text: &mut String, bytes: &mut Vec<u8>) -> bool {
         let Some((control, marker)) = self.control(id) else { return false };
-        text.push_str(&String::from_utf8_lossy(bytes));
-        bytes.clear();
+        flush_utf8(bytes, text);
         let start = text.len();
         text.push_str(marker);
         self.record(start..text.len(), control);
@@ -273,5 +320,46 @@ mod tests {
             _ => None,
         }).collect();
         assert_eq!(visible, text);
+    }
+
+    #[test]
+    fn typed_qwen_framing_keeps_declared_string_tool_parameters() {
+        use crate::chat_template::ToolSpec;
+        let types = ToolParamTypes::from_tools(&[ToolSpec {
+            tool_type: "function".into(),
+            name: "write_tool".into(),
+            description: String::new(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {"content": {"type": "string"}, "count": {"type": "integer"}}
+            }),
+        }]);
+        let lookup = |text: &str| QwenStreamParser::CONTROLS.iter()
+            .position(|(_, marker)| *marker == text)
+            .and_then(|i| u32::try_from(i).ok());
+        let control_id = |wanted: QwenControl| QwenStreamParser::CONTROLS.iter()
+            .position(|(control, _)| *control == wanted)
+            .and_then(|i| u32::try_from(i).ok())
+            .expect("control token id");
+        let mut framing = TokenFraming::<QwenStreamParser>::new(lookup, &[]).with_tool_types(types);
+        let mut text = String::new();
+        let mut bytes = Vec::new();
+        assert!(framing.write_control(control_id(QwenControl::ToolOpen), &mut text, &mut bytes));
+        text.push_str("\n<function=write_tool>\n<parameter=content>\n{\"a\": 1}\n</parameter>\n<parameter=count>\n42\n</parameter>\n</function>\n");
+        assert!(framing.write_control(control_id(QwenControl::ToolClose), &mut text, &mut bytes));
+        let mut cursor = 0;
+        let mut events = Vec::new();
+        assert!(framing.forward(&text, &mut cursor, text.len(), Flush::Final, |event| {
+            events.push(event);
+            true
+        }));
+        events.extend(framing.finish());
+        let call = events.iter().find_map(|event| match event {
+            StreamEvent::ToolCall(call) => Some(call),
+            _ => None,
+        }).expect("tool call");
+        let args: serde_json::Value = serde_json::from_str(&call.arguments).expect("arguments JSON");
+        assert_eq!(args["content"], serde_json::json!("{\"a\": 1}"));
+        assert_eq!(args["count"], serde_json::json!(42));
     }
 }

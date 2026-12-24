@@ -8,7 +8,9 @@ use crate::backend::{
     Backend, BackendProvenance, EngineError, GenParams, ModelSamplingConfig,
     SamplingConfigProvenance, SamplingConfigState,
 };
-use crate::chat_template::{render_parts, ChatMessage, PromptPart, PromptPartKind, ToolSpec};
+use crate::chat_template::{
+    render_parts, ChatMessage, PromptPart, PromptPartKind, ToolParamTypes, ToolSpec,
+};
 
 mod strict;
 pub use strict::validate_strict_context;
@@ -210,7 +212,9 @@ impl PreparedRequest {
         let parts = render_parts(messages, tools, effort, context.kind)
             .map_err(PrepareError::Engine)?;
         let resolution = resolve_sampling(context, requested)?;
-        Ok(Self::finish(parts, resolution, surface, Some(effort), context))
+        let mut prepared = Self::finish(parts, resolution, surface, Some(effort), context);
+        prepared.params.tool_param_types = ToolParamTypes::from_tools(tools);
+        Ok(prepared)
     }
 
     /// Prepare a raw completion prompt without chat templating.

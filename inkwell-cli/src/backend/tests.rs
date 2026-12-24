@@ -43,6 +43,33 @@ fn completion_budget_respects_context() {
     assert_eq!(completion_budget(8, 3, 0), 0);
 }
 
+#[test]
+fn utf8_take_replaces_invalid_bytes_and_flushes_a_trailing_partial() {
+    let mut bytes = b"A\xffB".to_vec();
+    assert_eq!(super::framing::utf8_take(&mut bytes), "A\u{FFFD}B");
+    assert_eq!(bytes, [] as [u8; 0]);
+
+    let mut bytes = b"ok\xff\xfeand".to_vec();
+    assert_eq!(super::framing::utf8_take(&mut bytes), "ok\u{FFFD}\u{FFFD}and");
+    assert_eq!(bytes, [] as [u8; 0]);
+
+    let e = [0xC3, 0xA9];
+    let mut bytes = e[..1].to_vec();
+    assert_eq!(super::framing::utf8_take(&mut bytes), "");
+    assert_eq!(bytes, vec![e[0]]);
+    bytes.extend_from_slice(&e[1..]);
+    assert_eq!(super::framing::utf8_take(&mut bytes), String::from_utf8(e.to_vec()).unwrap());
+    assert_eq!(bytes, [] as [u8; 0]);
+
+    let mut bytes = vec![b'x', 0xF0, 0x9F];
+    assert_eq!(super::framing::utf8_take(&mut bytes), "x");
+    assert_eq!(bytes, vec![0xF0, 0x9F]);
+    let mut text = String::new();
+    super::framing::flush_utf8(&mut bytes, &mut text);
+    assert_eq!(text, "\u{FFFD}");
+    assert_eq!(bytes, [] as [u8; 0]);
+}
+
 
     fn collect(backend: &mut MockBackend, params: &GenParams) -> (String, GenStats) {
         let cancel = AtomicBool::new(false);

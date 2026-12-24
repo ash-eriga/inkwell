@@ -418,3 +418,12 @@ fn thresholds_apply_to_unlimited_top_k() {
         assert_eq!(s.sample_into(&[1., 0., -1.], &mut Rng::new(seed), &mut SamplerScratch::new(3)), 0);
     }
 }
+
+#[test]
+fn scratch_capacity_is_capped_for_an_absurd_top_k() {
+    let capped = SamplerScratch::new(usize::MAX);
+    assert!(capped.heap.capacity() <= 1_048_576);
+    assert!(capped.cand.capacity() <= 1_048_576);
+    let tiny = SamplerScratch::new(1);
+    assert!(tiny.heap.capacity() >= 64);
+}
