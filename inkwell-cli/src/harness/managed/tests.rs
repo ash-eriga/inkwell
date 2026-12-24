@@ -26,6 +26,7 @@ fn managed_server_logs_stay_off_client_stdio() {
             let opts = crate::server::ServeOpts {
                 model: "mock".into(), host: "127.0.0.1".into(), port: 0, ctx: CTX,
                 default_effort: "none".into(), strict_eval: false, announce_port: true,
+                allow_prefix_reuse: false, served_model_name: None,
             };
             crate::server::run_server(&opts, Box::new(crate::backend::MockBackend::new())).unwrap();
         }
@@ -90,6 +91,7 @@ fn managed_server_stops_on_signals_and_parent_death() {
             let opts = crate::server::ServeOpts {
                 model: "mock".into(), host: "127.0.0.1".into(), port: 0, ctx: CTX,
                 default_effort: "none".into(), strict_eval: false, announce_port: true,
+                allow_prefix_reuse: false, served_model_name: None,
             };
             crate::server::run_server(&opts, Box::new(crate::backend::MockBackend::new())).unwrap();
             return;

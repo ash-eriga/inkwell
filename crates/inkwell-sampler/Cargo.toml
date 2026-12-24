@@ -1,6 +1,6 @@
 [package]
 name = "inkwell-sampler"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Inkwell V0.2 sampler: fused penalties -> top-k -> pick chain"
 

@@ -181,10 +181,39 @@ fn bench_summary_ignores_warmup() {
         assert!(parse_ctx("99999999999").is_err());
     }
 
+    #[cfg(feature = "server")]
+    #[test]
+    fn serve_flags_parse_served_model_name_and_prefix_reuse() {
+        let cfg = config::UserConfig::default();
+        let defaults = super::serve::parse_serve_args(&[], &cfg).expect("defaults");
+        assert_eq!(defaults.served_model_name, None);
+        assert!(!defaults.allow_prefix_reuse);
+
+        let parsed = super::serve::parse_serve_args(
+            &args(&["--served-model-name", "local-ai-model", "--allow-prefix-reuse"]),
+            &cfg,
+        )
+        .expect("serve flags");
+        assert_eq!(parsed.served_model_name.as_deref(), Some("local-ai-model"));
+        assert!(parsed.allow_prefix_reuse);
+
+        let missing = super::serve::parse_serve_args(&args(&["--served-model-name"]), &cfg)
+            .expect_err("missing served model name");
+        assert!(missing.to_string().contains("--served-model-name needs a value"), "{missing}");
+        for empty in ["", "   \t"] {
+            let error = super::serve::parse_serve_args(&args(&["--served-model-name", empty]), &cfg)
+                .expect_err("empty served model name");
+            assert!(error.to_string().contains("--served-model-name must not be empty"), "{error}");
+            assert_eq!(error.exit_code(), 2);
+        }
+    }
+
     #[test]
     fn nearest_flag_suggestion_stays_within_two_edits() {
         assert_eq!(nearest("--modle", FLAGS), Some("--model"));
         assert_eq!(nearest("--temprature", FLAGS), Some("--temperature"));
+        assert_eq!(nearest("--served-model-nam", FLAGS), Some("--served-model-name"));
+        assert_eq!(nearest("--allow-prefix-reus", FLAGS), Some("--allow-prefix-reuse"));
         assert_eq!(nearest("--completely-unrelated-flag", FLAGS), None);
         assert_eq!(edit_distance("serve", "serve"), 0);
         assert_eq!(edit_distance("serv", "serve"), 1);

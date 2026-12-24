@@ -1,6 +1,6 @@
 [package]
 name = "inkwell-core"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Inkwell V0.2 core: model config, dtypes, errors, tensor descriptors"
 

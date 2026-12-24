@@ -17,7 +17,7 @@ mod tests;
 #[cfg(all(unix, test))]
 pub(crate) use tests::assert_pi_warm_token_prefix;
 use std::io::ErrorKind;
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self};
 use std::sync::{Arc, Mutex};
@@ -73,6 +73,25 @@ pub struct ServeOpts {
     pub strict_eval: bool,
     /// Report the bound port on stdout for a parent launcher.
     pub announce_port: bool,
+    /// Allow prefix reuse on a non-loopback bind (single-tenant containers).
+    pub allow_prefix_reuse: bool,
+    /// Model id reported and accepted instead of the backend's default label.
+    pub served_model_name: Option<String>,
+}
+
+/// Enable prefix reuse on loopback binds and wherever `--allow-prefix-reuse`
+/// opts in, noting the non-loopback case on stderr. Returns whether it is on.
+fn apply_prefix_reuse(backend: &mut dyn Backend, bound: IpAddr, opts: &ServeOpts) -> bool {
+    let enabled = bound.is_loopback() || opts.allow_prefix_reuse;
+    if enabled {
+        backend.enable_local_prefix_reuse();
+    }
+    if opts.allow_prefix_reuse && !bound.is_loopback() {
+        eprintln!(
+            "inkwell serve: prefix reuse explicitly enabled on non-loopback bind {bound}; intended for single-tenant container port-forwarding (e.g. 127.0.0.1:<port>:8080)"
+        );
+    }
+    enabled
 }
 
 /// Serve until SIGHUP, SIGINT, or SIGTERM, with an already loaded backend.
@@ -83,6 +102,13 @@ pub struct ServeOpts {
 /// [`EngineError::Internal`] when the listener cannot bind.
 pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(), EngineError> {
     let default_effort = parse_effort(Some(&opts.default_effort))?;
+    let served_model_id = match &opts.served_model_name {
+        Some(name) if name.trim().is_empty() => {
+            return Err(EngineError::Unsupported("served model name must not be empty".into()));
+        }
+        Some(name) => name.clone(),
+        None => backend.model_id().to_owned(),
+    };
     let prepare = PrepareContext::from_backend(backend.as_ref(), opts.strict_eval.into());
     if opts.strict_eval {
         validate_strict_context(&prepare).map_err(|error| EngineError::Unsupported(error.to_string()))?;
@@ -101,16 +127,14 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
     let bound = listener
         .local_addr()
         .map_err(|_| EngineError::Internal("server listener has no local address"))?;
-    if bound.ip().is_loopback() {
-        backend.enable_local_prefix_reuse();
-    }
+    apply_prefix_reuse(backend.as_mut(), bound.ip(), opts);
     #[cfg(unix)]
     let _signals = SignalHandlers::install()?;
     eprintln!(
         "\ninkwell server listening on http://{bound}\n  model:     {}\n  max_ctx:   {}\n  served as: {}\n  endpoints: {}\n",
         opts.model,
         opts.ctx,
-        backend.model_id(),
+        served_model_id,
         ROUTES
             .iter()
             .map(|(path, method)| format!("{method} {path}"))
@@ -119,7 +143,7 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
     );
 
     let info = ServerInfo {
-        model_id: backend.model_id().to_owned(),
+        model_id: served_model_id,
         max_ctx: backend.max_ctx(),
         default_effort,
         prepare,

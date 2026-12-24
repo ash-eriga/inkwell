@@ -43,7 +43,7 @@ fn signals_stop_idle_and_active_server() {
         let opts = super::ServeOpts {
             model: "mock".to_owned(), host: "127.0.0.1".to_owned(), port: 0,
             ctx: 4096, default_effort: "none".to_owned(), strict_eval: false,
-            announce_port: false,
+            announce_port: false, allow_prefix_reuse: false, served_model_name: None,
         };
         super::run_server(&opts, Box::new(backend)).unwrap();
         return;
@@ -202,11 +202,15 @@ fn start_family_server(kind: ModelKind, reply: Vec<GenChunk>) -> TestServer {
 }
 
 fn start_mock_server(backend: crate::backend::MockBackend) -> TestServer {
+    start_mock_server_serving(backend, "inkling-2-mini-mock")
+}
+
+fn start_mock_server_serving(backend: crate::backend::MockBackend, model_id: &str) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     listener.set_nonblocking(true).expect("nonblocking listener");
     let info = ServerInfo {
-        model_id: "inkling-2-mini-mock".to_owned(),
+        model_id: model_id.to_owned(),
         max_ctx: 4096,
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
@@ -902,6 +906,77 @@ fn health_models_and_tokenize_answer_their_contracts() {
     let (status, _, body) = exchange(server.addr, "POST", "/tokenize", r#"{"x":1}"#);
     assert_eq!(status, 400);
     assert_eq!(json_body(&body)["error"]["type"], "invalid_request_error");
+}
+
+#[test]
+fn served_model_name_overrides_health_models_and_generation_contracts() {
+    const SERVED: &str = "local-ai-model";
+    let server = start_mock_server_serving(crate::backend::MockBackend::new(), SERVED);
+
+    let (status, _, body) = exchange(server.addr, "GET", "/health", "");
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["model"], SERVED);
+
+    let (status, _, body) = exchange(server.addr, "GET", "/v1/models", "");
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["data"][0]["id"], SERVED);
+
+    let (status, _, body) = exchange(server.addr, "GET", &format!("/v1/models/{SERVED}"), "");
+    assert_eq!(status, 200);
+    assert_eq!(json_body(&body)["id"], SERVED);
+    let (status, _, _) = exchange(server.addr, "GET", "/v1/models/inkling-2-mini-mock", "");
+    assert_eq!(status, 404);
+
+    let body = format!(r#"{{"model":"{SERVED}","messages":[{{"role":"user","content":"hi"}}]}}"#);
+    let (status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(json_body(&reply)["model"], SERVED);
+
+    let body = format!(r#"{{"model":"{SERVED}","stream":true,"messages":[{{"role":"user","content":"hi"}}]}}"#);
+    let (status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &body);
+    assert_eq!(status, 200, "{reply}");
+    let chunks = sse_chunks(&reply);
+    let first = chunks.first().expect("SSE response has events");
+    assert_eq!(first["model"], SERVED, "{reply}");
+    assert!(chunks.iter().all(|chunk| chunk["model"] == SERVED), "{reply}");
+
+    let body = r#"{"model":"inkling-2-mini-mock","messages":[{"role":"user","content":"hi"}]}"#;
+    let (status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", body);
+    assert_eq!(status, 404, "{reply}");
+    let error = &json_body(&reply)["error"];
+    assert_eq!(error["code"], "model_not_found");
+    assert!(
+        error["message"].as_str().is_some_and(|message| message.contains(SERVED)),
+        "{reply}"
+    );
+}
+
+#[test]
+fn prefix_reuse_is_loopback_by_default_and_opt_in_elsewhere() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut opts = super::ServeOpts {
+        model: "mock".into(), host: "0.0.0.0".into(), port: 0, ctx: 4096,
+        default_effort: "none".into(), strict_eval: false, announce_port: false,
+        allow_prefix_reuse: false, served_model_name: None,
+    };
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let wildcard = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+    for bound in [loopback, loopback_v6] {
+        let mut mock = crate::backend::MockBackend::new();
+        assert!(super::apply_prefix_reuse(&mut mock, bound, &opts), "{bound}");
+        assert!(mock.local_prefix_reuse, "{bound}");
+    }
+
+    let mut mock = crate::backend::MockBackend::new();
+    assert!(!super::apply_prefix_reuse(&mut mock, wildcard, &opts));
+    assert!(!mock.local_prefix_reuse);
+
+    opts.allow_prefix_reuse = true;
+    let mut mock = crate::backend::MockBackend::new();
+    assert!(super::apply_prefix_reuse(&mut mock, wildcard, &opts));
+    assert!(mock.local_prefix_reuse);
 }
 
 #[test]

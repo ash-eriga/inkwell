@@ -55,6 +55,8 @@ const FLAGS: &[&str] = &[
     "--stop",
     "--host",
     "--port",
+    "--served-model-name",
+    "--allow-prefix-reuse",
     "--passes",
     "--help",
 ];
@@ -248,8 +250,11 @@ OPTIONS:
     --loopcd-ref <n>   reference pass index
 
 SERVE OPTIONS:
-    --host <addr>      bind address (default 127.0.0.1)
-    --port <n>         bind port (default 8080, 0 picks one)
+    --host <addr>              bind address (default 127.0.0.1)
+    --port <n>                 bind port (default 8080, 0 picks one)
+    --served-model-name <id>   API model id (default: checkpoint label)
+    --allow-prefix-reuse       allow prefix reuse on a non-loopback bind
+                               (single-tenant container port-forwarding)
     --effort also sets the server default when a request omits it
 
 OPEN OPTIONS:

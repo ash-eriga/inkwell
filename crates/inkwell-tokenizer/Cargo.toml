@@ -1,6 +1,6 @@
 [package]
 name = "inkwell-tokenizer"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Inkwell V0.2 tokenizer: HF tokenizer.json + GGUF tables, hand-rolled pre-tokenizer"
 
