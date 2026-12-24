@@ -1,6 +1,6 @@
 [package]
 name = "inkwell-cli"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Inkwell V0.2 CLI: chat REPL, server + SSE (feature `server`), model picker"
 

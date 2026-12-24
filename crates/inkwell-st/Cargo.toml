@@ -1,6 +1,6 @@
 [package]
 name = "inkwell-st"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Inkwell V0.2 safetensors loader: ExLlamaV3 index/shard map + EXL3 tensor classification"
 

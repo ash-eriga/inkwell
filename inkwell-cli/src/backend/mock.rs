@@ -20,6 +20,8 @@ pub struct MockBackend {
     pub(crate) on_warm: Option<std::sync::Arc<std::sync::mpsc::Sender<()>>>,
     #[cfg(all(test, feature = "server"))]
     warm_checkpoint: Vec<u32>,
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) local_prefix_reuse: bool,
 }
 
 impl Default for MockBackend {
@@ -43,6 +45,8 @@ impl MockBackend {
             on_warm: None,
             #[cfg(all(test, feature = "server"))]
             warm_checkpoint: Vec::new(),
+            #[cfg(all(test, feature = "server"))]
+            local_prefix_reuse: false,
         }
     }
 
@@ -67,6 +71,11 @@ impl MockBackend {
 }
 
 impl Backend for MockBackend {
+    #[cfg(all(test, feature = "server"))]
+    fn enable_local_prefix_reuse(&mut self) {
+        self.local_prefix_reuse = true;
+    }
+
     #[cfg(all(test, feature = "server"))]
     fn warm_prefix(&mut self, prompt: &[u32], cancel: &AtomicBool) -> Result<super::WarmStats, EngineError> {
         if let Some(start) = &self.on_warm {

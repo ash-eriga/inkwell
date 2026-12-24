@@ -1,6 +1,6 @@
 [package]
 name = "inkwell-engine"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 description = "Inkwell V0.2 engine: direct EXL3 driver, CUDA graphs, MTP/spec, MoE dispatch, tiering"
 

@@ -168,6 +168,8 @@ fn managed_launch_waits_for_http_syncs_then_stops_server() {
             default_effort: "none".into(),
             strict_eval: false,
             announce_port: true,
+            allow_prefix_reuse: false,
+            served_model_name: None,
         };
         let backend = crate::backend::MockBackend::new().with_context(CTX);
         crate::server::run_server(&opts, Box::new(backend)).unwrap();

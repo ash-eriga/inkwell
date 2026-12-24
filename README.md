@@ -113,8 +113,14 @@ prompt starts with the checkpoint's exact token prefix and adds at least one
 token. The suffix after the checkpoint can differ from the previous prompt.
 This uses one host checkpoint, subject to the host RAM reserve: up to 64 MiB
 for checkpoint state, plus a 16 MiB drafter ring when a long context can wrap
-the ring and its memory has not been reclaimed. Non-loopback listeners do not reuse checkpoints.
+the ring and its memory has not been reclaimed. Non-loopback listeners do not reuse checkpoints
+unless started with `--allow-prefix-reuse`, which is intended for single-tenant
+container port-forwarding (for example `127.0.0.1:<port>:8080`).
 Do not expose a loopback listener through a multi-tenant proxy.
+
+`--served-model-name <id>` overrides the model id reported by the API and
+accepted in requests, so container gateways can address the backend under their
+own model name.
 
 Local Qwen4 clients can send chat messages and tools to `POST /v1/prefix/warm`
 to prefill a prefix without generating a response. Warmup yields to chat,
