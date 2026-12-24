@@ -30,6 +30,9 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if git rev-parse --verify HEAD >/dev/null 2>&1; then git diff --cached --check; fi
 fi
 
+stage "Wait helper fixtures"
+sh scripts/test-wait-for.sh
+
 # CI runs the evaluator tests in its own job with the browser and Pi dependencies.
 if [ "${SKIP_EVAL_TESTS:-0}" = 1 ]; then
     stage "Unified evaluator suite (skipped)"
