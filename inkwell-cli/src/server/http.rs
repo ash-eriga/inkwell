@@ -212,6 +212,22 @@ pub(super) fn read_framing<R: BufRead>(reader: &mut R) -> Result<Framing, ReadEr
     ))
 }
 
+/// Largest initial `Vec` reservation for a body with `Content-Length`.
+///
+/// A client declaring the 16 MiB cap must not reserve 16 MiB before sending a
+/// byte (256 connections would reserve ~4 GiB); the `Vec` grows as bytes arrive
+/// while the read itself stays bounded by [`MAX_BODY_BYTES`].
+const BODY_INITIAL_RESERVATION: usize = 64 * 1024;
+
+/// Initial allocation for a body of the declared length.
+pub(super) const fn initial_body_capacity(content_len: usize) -> usize {
+    if content_len < BODY_INITIAL_RESERVATION {
+        content_len
+    } else {
+        BODY_INITIAL_RESERVATION
+    }
+}
+
 /// Read the body `framing` announced.
 pub(super) fn read_body<R: BufRead>(reader: &mut R, framing: &Framing) -> Result<Vec<u8>, ReadError> {
     if framing.chunked {
@@ -221,8 +237,7 @@ pub(super) fn read_body<R: BufRead>(reader: &mut R, framing: &Framing) -> Result
     if content_len > MAX_BODY_BYTES {
         return Err(ReadError::bad_request("request body exceeds 16 MiB"));
     }
-    // One exact-size allocation: growing a `Vec` copies every byte buffered so far.
-    let mut body = Vec::with_capacity(content_len);
+    let mut body = Vec::with_capacity(initial_body_capacity(content_len));
     if content_len > 0 {
         let got = reader
             .by_ref()

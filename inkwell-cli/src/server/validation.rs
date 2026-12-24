@@ -137,10 +137,18 @@ pub(super) fn parse_chat_tools(
         match choice {
             Value::Null => {}
             Value::String(s) if s == "none" => return Ok(Vec::new()),
-            Value::String(s) if s == "auto" || s == "required" => {}
+            Value::String(s) if s == "auto" => {}
+            // Forced tool calls are not enforced anywhere, so accepting
+            // `"required"` would silently downgrade to `"auto"`.
+            Value::String(s) if s == "required" => {
+                return Err(
+                    "tool_choice \"required\" is not supported: forced tool calls are not enforced; use \"auto\" and inspect tool_calls in the reply"
+                        .to_owned(),
+                )
+            }
             other => {
                 return Err(format!(
-                    "unsupported tool_choice: {other}; supported values are \"auto\", \"none\", or \"required\""
+                    "unsupported tool_choice: {other}; supported values are \"auto\" or \"none\""
                 ))
             }
         }

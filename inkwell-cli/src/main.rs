@@ -15,6 +15,7 @@ mod harness;
 mod models;
 mod onboarding;
 mod prepared;
+mod sha256;
 mod theme;
 mod update;
 mod cmd;
