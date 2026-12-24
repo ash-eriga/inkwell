@@ -1,4 +1,4 @@
-use super::{CudaStream, DELTANET_PENDING, DeviceSlice, Error, NormGate, Result, SSM_CONV_CHANNELS, SSM_D_STATE, SSM_N_K_HEAD, SSM_N_V_HEAD, c_void, check, dim, inkwell_qwen4_deltanet_chunk, inkwell_qwen4_deltanet_fold, inkwell_qwen4_deltanet_fold_layers, inkwell_qwen4_deltanet_gate, inkwell_qwen4_deltanet_step, inkwell_qwen4_deltanet_step_multi, inkwell_qwen4_deltanet_step_multi5_folded, inkwell_qwen4_deltanet_step_pending, inkwell_qwen4_gated_rmsnorm, pitch};
+use super::{CudaStream, DELTANET_PENDING, DeviceSlice, Error, NormGate, Result, SSM_CONV_CHANNELS, SSM_D_STATE, SSM_N_K_HEAD, SSM_N_V_HEAD, c_void, check, dim, inkwell_qwen4_deltanet_chunk, inkwell_qwen4_deltanet_fold, inkwell_qwen4_deltanet_fold_layers, inkwell_qwen4_deltanet_gate, inkwell_qwen4_deltanet_step, inkwell_qwen4_deltanet_step_multi, inkwell_qwen4_deltanet_step_multi_folded, inkwell_qwen4_deltanet_step_multi5_folded, inkwell_qwen4_deltanet_step_pending, inkwell_qwen4_gated_rmsnorm, pitch};
 
 /// The two per-head scalars of the delta rule over `rows` tokens:
 /// `beta = sigmoid(ba[v])`, `gate = softplus(ba[n + v] + dt_bias[v]) * a[v]`.
@@ -10,35 +10,18 @@ use super::{CudaStream, DELTANET_PENDING, DeviceSlice, Error, NormGate, Result, 
 /// [`Error::Invalid`] on a bad shape, [`Error::Cuda`] on launch failure.
 #[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
 pub fn deltanet_gate(
-    ba: &DeviceSlice,
-    dt_bias: &DeviceSlice,
-    a: &DeviceSlice,
-    beta: &DeviceSlice,
-    gate: &DeviceSlice,
-    n: usize,
-    rows: usize,
-    ba_pitch: usize,
-    g_pitch: usize,
+    ba: &DeviceSlice, dt_bias: &DeviceSlice, a: &DeviceSlice, beta: &DeviceSlice,
+    gate: &DeviceSlice, n: usize, rows: usize, ba_pitch: usize, g_pitch: usize,
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "qwen4_deltanet_gate";
-    let n = dim(ctx, "n", n)?;
-    let r = dim(ctx, "rows", rows)?;
-    let bp = pitch(ctx, "ba_pitch", ba_pitch)?;
-    let gp = pitch(ctx, "g_pitch", g_pitch)?;
+    let (n, r) = (dim(ctx, "n", n)?, dim(ctx, "rows", rows)?);
+    let (bp, gp) = (pitch(ctx, "ba_pitch", ba_pitch)?, pitch(ctx, "g_pitch", g_pitch)?);
     // SAFETY: live device buffers; `ba` holds rows planes of 2n from `ba_pitch`.
     unsafe {
         inkwell_qwen4_deltanet_gate(
-            ba.as_f32(),
-            dt_bias.as_f32(),
-            a.as_f32(),
-            beta.as_f32(),
-            gate.as_f32(),
-            n,
-            r,
-            bp,
-            gp,
-            stream.raw(),
+            ba.as_f32(), dt_bias.as_f32(), a.as_f32(), beta.as_f32(), gate.as_f32(),
+            n, r, bp, gp, stream.raw(),
         );
     }
     check(ctx)
@@ -52,44 +35,21 @@ pub fn deltanet_gate(
 /// [`Error::Invalid`] on a bad shape, [`Error::Cuda`] on launch failure.
 #[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
 pub fn gated_rmsnorm(
-    x: &DeviceSlice,
-    z: &DeviceSlice,
-    w: &DeviceSlice,
-    out: &DeviceSlice,
-    n_heads: usize,
-    dh: usize,
-    rows: usize,
-    eps: f32,
-    z_off: usize,
-    gate: NormGate,
-    pitches: [usize; 3],
-    stream: &CudaStream,
+    x: &DeviceSlice, z: &DeviceSlice, w: &DeviceSlice, out: &DeviceSlice,
+    n_heads: usize, dh: usize, rows: usize, eps: f32, z_off: usize,
+    gate: NormGate, pitches: [usize; 3], stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "qwen4_gated_rmsnorm";
-    let nh = dim(ctx, "n_heads", n_heads)?;
-    let d = dim(ctx, "dh", dh)?;
-    let r = dim(ctx, "rows", rows)?;
-    let zo = dim(ctx, "z_off", z_off)?;
+    let (nh, d) = (dim(ctx, "n_heads", n_heads)?, dim(ctx, "dh", dh)?);
+    let (r, zo) = (dim(ctx, "rows", rows)?, dim(ctx, "z_off", z_off)?);
     let xp = pitch(ctx, "x_pitch", pitches[0])?;
     let zp = pitch(ctx, "z_pitch", pitches[1])?;
     let op = pitch(ctx, "o_pitch", pitches[2])?;
     // SAFETY: live device buffers sized by the caller for rows x n_heads blocks.
     unsafe {
         inkwell_qwen4_gated_rmsnorm(
-            x.as_f32(),
-            z.as_f32(),
-            w.as_f32(),
-            out.as_f32(),
-            nh,
-            d,
-            r,
-            eps,
-            zo,
-            gate.flag(),
-            xp,
-            zp,
-            op,
-            stream.raw(),
+            x.as_f32(), z.as_f32(), w.as_f32(), out.as_f32(),
+            nh, d, r, eps, zo, gate.flag(), xp, zp, op, stream.raw(),
         );
     }
     check(ctx)
@@ -285,6 +245,50 @@ pub fn deltanet_step_multi(
             dim(ctx, "dv", SSM_D_STATE)?,
             l2_eps,
             stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// `1..=5` verify rows through one state pass, folding `prev_slots` updates
+/// from `prev_pending` into registers before row 0.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad dimensions/slots, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+pub fn deltanet_step_multi_folded(
+    state: &DeviceSlice, rows: &DeltaRows<'_>, pending: &DeviceSlice,
+    prev_pending: &DeviceSlice, prev_slots: usize, n_kh: usize, n_vh: usize,
+    l2_eps: f32, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_deltanet_step_multi_folded";
+    let m = rows.q.len();
+    if !(1..=5).contains(&m) || rows.k.len() != m || rows.v.len() != m
+        || rows.gate.len() != m || rows.beta.len() != m || rows.out.len() != m
+        || prev_slots > 4
+    {
+        return Err(Error::Invalid(format!("{ctx}: invalid rows {m} or prev_slots {prev_slots}")));
+    }
+    let mut ptrs = [core::ptr::null::<c_void>(); 30];
+    for i in 0..m {
+        ptrs[i] = rows.q[i].as_const_ptr().cast();
+        ptrs[5 + i] = rows.k[i].as_const_ptr().cast();
+        ptrs[10 + i] = rows.v[i].as_const_ptr().cast();
+        ptrs[15 + i] = rows.gate[i].as_const_ptr().cast();
+        ptrs[20 + i] = rows.beta[i].as_const_ptr().cast();
+        ptrs[25 + i] = rows.out[i].as_f32().cast();
+    }
+    // SAFETY: caller provides live device buffers; `prev_pending` is distinct from `pending`.
+    unsafe {
+        inkwell_qwen4_deltanet_step_multi_folded(
+            state.as_f32(), ptrs.as_ptr(), pending.as_f32(),
+            dim(ctx, "pending_stride", DELTANET_PENDING)?,
+            if prev_slots > 0 { prev_pending.as_f32() } else { core::ptr::null() },
+            dim(ctx, "prev_slots", prev_slots)?,
+            dim(ctx, "rows", m)?,
+            dim(ctx, "n_kh", n_kh)?, dim(ctx, "n_vh", n_vh)?,
+            dim(ctx, "dk", SSM_D_STATE)?, dim(ctx, "dv", SSM_D_STATE)?,
+            l2_eps, stream.raw(),
         );
     }
     check(ctx)

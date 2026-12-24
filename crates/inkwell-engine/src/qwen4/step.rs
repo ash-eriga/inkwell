@@ -24,7 +24,7 @@ use super::moe::{self, ExpertSources};
 use super::ple;
 use super::dp::Dp;
 use super::profile;
-use super::state::{nky_of, SSM_D_INNER as SDI, Scratch};
+use super::state::{nky_for_shape, SSM_D_INNER as SDI, Scratch};
 use super::weights::{u32n, Exl3W, F16W, F32W, Weights};
 
 /// Per-layer static segments captured as CUDA graphs (`INKWELL_Q4_GRAPHS=1`).
@@ -42,6 +42,9 @@ pub struct GraphCache {
     on: bool,
     /// `(layer, segment, rows)` -> captured segment
     map: std::collections::HashMap<(u32, u8, usize), Graph>,
+    /// `(layer, segment, rows)` -> seen count before capture (avoids capturing
+    /// one-shot `rows` widths such as a final `rows=1` tail token)
+    seen: std::collections::HashMap<(u32, u8, usize), u8>,
 }
 
 impl GraphCache {
@@ -50,38 +53,34 @@ impl GraphCache {
     #[must_use]
     pub fn from_env() -> Self {
         let on = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().graphs) && !profile::on();
-        Self {
-            on,
-            map: std::collections::HashMap::new(),
-        }
+        Self { on, map: std::collections::HashMap::new(), seen: std::collections::HashMap::new() }
     }
 
     /// Graphs active?
     #[must_use]
-    pub fn on(&self) -> bool {
-        self.on
-    }
+    pub fn on(&self) -> bool { self.on }
 }
 
 /// Run one static segment: replay its graph when one exists, capture +
-/// launch on first use, or run bare when graphs are off (or the batch is a
-/// prefill chunk, whose launch overhead the row count already amortizes).
-#[expect(
-    clippy::fn_params_excessive_bools,
-    reason = "`active` is the prefill-vs-decode arm, one call site per segment"
-)]
+/// launch on second use for trunk segments (first use for drafter segments),
+/// or run bare when graphs are off or during prefill.
+#[expect(clippy::fn_params_excessive_bools, reason = "`active` is the prefill-vs-decode arm, one call site per segment")]
 pub(in crate::qwen4) fn run_seg(
-    cache: &mut GraphCache,
-    key: (u32, u8, usize),
-    stream: &CudaStream,
-    active: bool,
-    seg: impl FnOnce() -> Result<()>,
+    cache: &mut GraphCache, key: (u32, u8, usize), stream: &CudaStream,
+    active: bool, seg: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if !cache.on || !active {
         return seg();
     }
     if let Some(g) = cache.map.get(&key) {
         return g.launch(stream);
+    }
+    if key.0 != u32::MAX {
+        let count = cache.seen.entry(key).or_insert(0);
+        if *count == 0 {
+            *count = 1;
+            return seg();
+        }
     }
     let g = Graph::capture(stream, seg)?;
     g.launch(stream)?;
@@ -164,8 +163,11 @@ pub(crate) fn run_layers(
     // 1..=MAX_ROWS share the persistent scratch, weights and state, so every
     // static segment is pointer-stable and replayable for rows 2..=MAX_ROWS.
     let segs_on = graph_eligible((ctx.scratch.has_head() && plan.graphs.on()).then_some(rows));
-    if rows != super::MAX_ROWS || !with_head {
+    if rows > super::MAX_ROWS || !with_head {
         plan.flush_deltanet_pending(ctx.compute)?;
+    }
+    if plan.ple.is_some() && rows <= super::MAX_ROWS {
+        ple::prefetch_rows(ctx.w, plan, committed, rows_tokens);
     }
     for il in 0..ctx.w.config.n_layer {
         if cancelled() {
@@ -185,6 +187,8 @@ pub(crate) fn run_layers(
         head(ctx, rows, head_mode)?;
         profile::mark("head", ctx.compute)?;
     }
+    sources.flush_deferred_promote();
+    sources.sample_memory(crate::smart_mem::Sample::Throttled);
     Ok(())
 }
 
@@ -258,6 +262,7 @@ pub(super) fn run_layer(
         hc_mix(ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
         if rec { deltanet_proj(ctx, l, rows) } else { attn_proj(ctx, l, rows) }
     })?;
+    sources.flush_deferred_promote();
     profile::mark("hc_mix", ctx.compute)?;
     // ---- the position- and host-dependent middle: never captured ----
     if rec {
@@ -270,7 +275,7 @@ pub(super) fn run_layer(
         run_seg(&mut plan.graphs, (il, segment, rows), ctx.compute, segs_on && commit_chunk, || {
             deltanet_delta(ctx, st, l, rows, commit_chunk.then_some(()))
         })?;
-        if rows == super::MAX_ROWS && !commit_chunk {
+        if rows <= super::MAX_ROWS && !commit_chunk {
             if let Some(st) = plan.rec[il as usize].as_mut() {
                 st.pending_slots = 0;
             }
@@ -300,9 +305,36 @@ pub(super) fn run_layer(
     profile::mark("hc_post", ctx.compute)?;
     // ---- the router's draws: device pager on the decode path (no host
     // sync), else the host pager resolve ----
+    // When running unprofiled on CUDA, launch `ffn_shared` immediately after
+    // segment 2 and D2H `moe_ids` on `ctx.h2d` (waiting only on `pred_ev` after
+    // segment 2). That eliminates the compute-stream sync bubble before
+    // `ffn_shared` and overlaps `pager.resolve_into` + expert H2D fills with
+    // the shared expert's GPU kernels.
     let ids = ctx.scratch.all("moe_ids");
+    let overlap_route = !dp_on && rows <= super::MAX_ROWS && cfg!(not(feature = "host-glue")) && !profile::on();
     let route = if dp_on {
+        run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
+        profile::mark("moe_shared", ctx.compute)?;
         None
+    } else if overlap_route {
+        plan.pred_ev.record(ctx.compute)?;
+        run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
+        ctx.h2d.wait_event(&plan.pred_ev)?;
+        let mut route = moe::route_ids(
+            pager,
+            il,
+            &ids,
+            rows,
+            k::N_EXPERT_USE,
+            ctx.ring,
+            ctx.h2d,
+        )?;
+        if let Some(fills) = ctx.fills {
+            fills.fetch_add(route.fills.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        route.scan = matches!(mode, LayerMode::Prefill { scan: true });
+        route.inflight_slots = pf_slots;
+        Some(route)
     } else {
         let mut route = moe::route_ids(
             pager,
@@ -318,10 +350,10 @@ pub(super) fn run_layer(
         }
         route.scan = matches!(mode, LayerMode::Prefill { scan: true });
         route.inflight_slots = pf_slots;
+        run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
+        profile::mark("moe_shared", ctx.compute)?;
         Some(route)
     };
-    run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
-    profile::mark("moe_shared", ctx.compute)?;
     // ---- the miss fills + the fused routed-expert launches ----
     let dn = ctx.scratch.all("moe_dn");
     if let (Some(d), true) = (dp, dp_on) {
@@ -366,24 +398,12 @@ pub(super) fn run_layer(
     let wts = ctx.scratch.all("moe_w");
     run_seg(&mut plan.graphs, (il, 4, rows), ctx.compute, segs_on && rows == 1, || {
         k::moe_combine(
-            &dn,
-            &wts,
-            Some(&ctx.scratch.all("sh_y")),
-            &ctx.scratch.all("y"),
-            k::N_EMBD,
-            k::N_EXPERT_USE,
-            rows,
-            ctx.compute,
+            &dn, &wts, Some(&ctx.scratch.all("sh_y")), &ctx.scratch.all("y"),
+            k::N_EMBD, k::N_EXPERT_USE, rows, ctx.compute,
         )?;
         k::hc_post(
-            &ctx.scratch.all("res"),
-            &ctx.scratch.all("y"),
-            &ctx.scratch.all("li_inj"),
-            rows,
-            k::N_EMBD,
-            k::HC_MULT,
-            0.25,
-            ctx.compute,
+            &ctx.scratch.all("res"), &ctx.scratch.all("y"), &ctx.scratch.all("li_inj"),
+            rows, k::N_EMBD, k::HC_MULT, 0.25, ctx.compute,
         )
     })?;
     profile::mark("ffn", ctx.compute)?;
@@ -392,34 +412,31 @@ pub(super) fn run_layer(
 
 mod mix;
 pub(super) use mix::hc_mix;
-/// One EXL3 projection for `rows` contiguous rows: `had_in`, `gemv`,
-/// `had_out`.
+/// One EXL3 projection for `rows` contiguous rows: `had_in`, `gemv`, `had_out`.
 ///
-/// `x` is `rows * w.k` f32, `y` `rows * w.n`; `t` must hold
-/// `nky(w.k) * rows * w.n` f32 and `xh` `rows * w.k`. Rows past the batched
-/// GEMV's 4-row arms take the tiled prefill GEMM (`t` then only needs
-/// `rows * w.n`, which every caller's plane covers).
+/// `x` is `rows * w.k` f32, `y` `rows * w.n`; `t` holds `nky * rows * w.n` f32
+/// and `xh` holds `rows * w.k`. Rows past `MAX_ROWS` use the tiled prefill GEMM.
 ///
 /// # Errors
 /// Any kernel failure surfaces as [`Error`].
 #[expect(clippy::too_many_arguments, reason = "Projection parameters mirror the device launch contract")]
 pub fn exl3_proj(
-    w: &Exl3W,
-    x: &DeviceSlice,
-    xh: &DeviceSlice,
-    t: &DeviceSlice,
-    y: &DeviceSlice,
-    rows: usize,
-    w_q8: Option<&DeviceSlice>,
-    stream: &CudaStream,
+    w: &Exl3W, x: &DeviceSlice, xh: &DeviceSlice, t: &DeviceSlice, y: &DeviceSlice,
+    rows: usize, w_q8: Option<&DeviceSlice>, stream: &CudaStream,
 ) -> Result<()> {
-    let nky = nky_of(w.k);
+    let nky = nky_for_shape(w.k, w.n);
     if rows == 1 {
         exl3::had_in(x, &w.suh, xh, w.k, stream)?;
+        if nky == 1 && exl3::gemv_fused_had(&w.trel, xh, &w.svh, y, 1, w.k, w.n, w.rate, stream)? {
+            return Ok(());
+        }
         exl3::gemv_m1(&w.trel, xh, t, w.k, w.n, w.rate, nky, stream)?;
         exl3::had_out(t, &w.svh, y, w.n, nky, w.n, stream)?;
     } else if rows <= super::MAX_ROWS {
         exl3::had_in_b(x, &w.suh, xh, w.k, rows, stream)?;
+        if nky == 1 && exl3::gemv_fused_had(&w.trel, xh, &w.svh, y, rows, w.k, w.n, w.rate, stream)? {
+            return Ok(());
+        }
         exl3::gemv_batched(&w.trel, xh, t, rows, w.k, w.n, w.rate, nky, stream)?;
         exl3::had_out_b(t, &w.svh, y, w.n, nky, rows * w.n, rows, stream)?;
     } else {

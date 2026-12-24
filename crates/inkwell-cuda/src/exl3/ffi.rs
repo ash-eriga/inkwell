@@ -24,6 +24,18 @@ unsafe extern "C" {
         nky: i32,
         stream: crate::sys::cudaStream_t,
     );
+    pub(super) fn inkwell_exl3_gemv_had(
+        trel: *const u32,
+        xh: *const f32,
+        svh: *const u16,
+        y: *mut f32,
+        nm: i32,
+        tk: i32,
+        tn: i32,
+        ka: i32,
+        halfk: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     pub(super) fn inkwell_exl3_had_in_b(
         x: *const f32,
         suh: *const u16,

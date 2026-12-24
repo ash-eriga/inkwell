@@ -84,10 +84,10 @@ fn shape(context: &'static str, k: usize, n: usize, rate: Rate) -> Result<Shape>
 }
 
 mod ffi;
-use ffi::{inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, inkwell_exl3_had_in_b, inkwell_exl3_had_in_gated, inkwell_exl3_had_out_b, inkwell_exl3_moe_stage, inkwell_exl3_cache_resolve, inkwell_exl3_kslot_resolve, inkwell_exl3_moe_ccopy, inkwell_exl3_situ_pair, inkwell_exl3_swiglu_pair, inkwell_exl3_swiglu_split, inkwell_exl3_expert_wsum, inkwell_exl3_had_in_pf, inkwell_exl3_had_out_pf, inkwell_exl3_pf_swiglu, inkwell_exl3_try_pf_fused, inkwell_exl3_try_gemm_pf_dp4a, inkwell_exl3_gemm_pf, inkwell_dense_had_in_n, inkwell_dense_gemv_sf_ch2, inkwell_dense_gemv_sf_ch2_dual_ka4, inkwell_dense_gemv_batchf, inkwell_dense_sgemv_tgt, inkwell_dense_batchf_launch, inkwell_exl3_grouped_supported, inkwell_exl3_grouped};
+use ffi::{inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, inkwell_exl3_gemv_had, inkwell_exl3_had_in_b, inkwell_exl3_had_in_gated, inkwell_exl3_had_out_b, inkwell_exl3_moe_stage, inkwell_exl3_cache_resolve, inkwell_exl3_kslot_resolve, inkwell_exl3_moe_ccopy, inkwell_exl3_situ_pair, inkwell_exl3_swiglu_pair, inkwell_exl3_swiglu_split, inkwell_exl3_expert_wsum, inkwell_exl3_had_in_pf, inkwell_exl3_had_out_pf, inkwell_exl3_pf_swiglu, inkwell_exl3_try_pf_fused, inkwell_exl3_try_gemm_pf_dp4a, inkwell_exl3_gemm_pf, inkwell_dense_had_in_n, inkwell_dense_gemv_sf_ch2, inkwell_dense_gemv_sf_ch2_dual_ka4, inkwell_dense_gemv_batchf, inkwell_dense_sgemv_tgt, inkwell_dense_batchf_launch, inkwell_exl3_grouped_supported, inkwell_exl3_grouped};
 
 mod decode;
-pub use decode::{gemv_m1, gemv_batched, DenseGemvProj, DenseGemvBatchArgs, dense_had_in_n, dense_gemv_sf_ch2, dense_gemv_sf_ch2_dual_ka4, dense_gemv_batchf};
+pub use decode::{gemv_m1, gemv_batched, gemv_fused_had, DenseGemvProj, DenseGemvBatchArgs, dense_had_in_n, dense_gemv_sf_ch2, dense_gemv_sf_ch2_dual_ka4, dense_gemv_batchf};
 
 mod hadamard;
 pub use hadamard::{had_in_b, had_in, had_in_gated, had_out_b, had_out};

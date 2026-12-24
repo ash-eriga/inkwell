@@ -42,13 +42,13 @@ __device__ __forceinline__ void had_in_pairs(const float* x, const int* pairs,
     for (int j = 0; j < np; ++j) {
         const float* xr = x + static_cast<size_t>(pairs[j] / n_use) * k;
         float* orow = out + static_cast<size_t>(j) * k;
-        for (int blk = warp; blk < (k >> 7); blk += 8) {
+        for (int blk = warp; blk < (k >> 7); blk += (static_cast<int>(blockDim.x) >> 5)) {
             const int e = blk * 128 + lane;
             float v[4];
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
                 const int col = e + q * 32;
-                v[q] = xr[col] * __half2float(__ushort_as_half(suh[col]));
+                v[q] = __ldg(&xr[col]) * __half2float(__ushort_as_half(__ldg(&suh[col])));
             }
 #pragma unroll
             for (int s = 1; s < 32; s <<= 1) {

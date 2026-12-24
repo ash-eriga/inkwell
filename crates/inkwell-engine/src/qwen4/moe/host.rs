@@ -5,6 +5,8 @@ use super::{TensorEntry, Weights, Result, fill_block, ModelDir, Error};
 pub struct ExpertSources {
     pub(in crate::qwen4) exclusive_slots: usize,
     pub(super) smart: Option<std::sync::Mutex<crate::smart_mem::SmartMemory>>,
+    pending_promote: std::sync::atomic::AtomicUsize,
+    promote_ticks: std::sync::atomic::AtomicU64,
     pub(super) fill_threads: usize,
     pub(super) fill_pool: Option<std::sync::Mutex<crate::smart_mem::fill::CopyPool>>,
     pub(in crate::qwen4) ssd_expert_reads: std::sync::atomic::AtomicU64,
@@ -90,6 +92,8 @@ mod host_ram_tests {
         let sources = ExpertSources {
             exclusive_slots: 0,
             smart: None,
+            pending_promote: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            promote_ticks: std::sync::atomic::AtomicU64::new(0),
             fill_threads: 1,
             fill_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: true,
@@ -130,10 +134,36 @@ impl ExpertSources {
         self.smart.is_some()
     }
 
-    pub(super) fn sort_fills_by_tier(&self, layer: u32, fills: &mut [(u32, u32, u32)]) {
+    pub(super) fn set_deferred_promote(&self, slot: usize) {
+        // Throttle decode-time pin swaps to at most 1 per 16 layer visits to
+        // prevent memcpy + page-fault + MADV_DONTNEED TLB-shootdown thrashing.
+        if !self.promote_ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(16) {
+            return;
+        }
+        let _ = self.pending_promote.compare_exchange(
+            usize::MAX,
+            slot,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    pub(in crate::qwen4) fn flush_deferred_promote(&self) {
         let Some(cache) = &self.smart else { return; };
+        let slot = self.pending_promote.swap(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        if slot == usize::MAX {
+            return;
+        }
+        cache.lock().expect("smart cache poisoned").promote_if_hot(slot);
+    }
+
+    /// Sort `fills` by SmartMemory tier (0 = direct pinned, 1 = anon RAM, 2 = cold)
+    /// and return how many leading fills are direct-pinned hits.
+    pub(super) fn sort_fills_by_tier(&self, layer: u32, fills: &mut [(u32, u32, u32)]) -> usize {
+        let Some(cache) = &self.smart else { return 0; };
         let guard = cache.lock().expect("smart cache poisoned");
         fills.sort_by_key(|&(_, expert, _)| guard.tier_rank((layer, expert)));
+        fills.iter().take_while(|&&(_, expert, _)| guard.tier_rank((layer, expert)) == 0).count()
     }
 
     pub(in crate::qwen4) fn filter_direct_hits(&self, layer: u32, ids: &[u32]) -> Vec<u32> {
@@ -191,6 +221,10 @@ impl ExpertSources {
             if let Some(mut cache) = crate::smart_mem::SmartMemory::new(&value, self.pieces.len(), slot) {
                 cache.configure_direct(inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.smart_pinned_mib);
                 if inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() == Ok("1") && cache.can_preload() {
+                    let n_layers = (self.pieces.len() / self.n_expert).max(1);
+                    let direct_cap = cache.direct_cap();
+                    let pin_per_layer = direct_cap / n_layers;
+                    let extra_pins = direct_cap % n_layers;
                     let mut image = vec![0; slot];
                     for i in 0..self.pieces.len() {
                         cache.sample(crate::smart_mem::Sample::Throttled);
@@ -202,7 +236,13 @@ impl ExpertSources {
                         let e = u32::try_from(i % self.n_expert).expect("expert index");
                         image.fill(0);
                         fill_block(&w.dir, self, &w.expert_geom[l as usize], l, e, &mut image)?;
-                        if cache.admit((l, e), &image) {
+                        let pin_limit = pin_per_layer + usize::from((l as usize) < extra_pins);
+                        let admitted = if (e as usize) < pin_limit {
+                            cache.admit((l, e), &image)
+                        } else {
+                            cache.admit_slab_only((l, e), &image)
+                        };
+                        if admitted {
                             w.dir.advise_dontneed_tensors(self.get(l, e).iter());
                         }
                     }
@@ -304,6 +344,8 @@ impl ExpertSources {
         Ok(Self {
             exclusive_slots: 0,
             smart: None,
+            pending_promote: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            promote_ticks: std::sync::atomic::AtomicU64::new(0),
             fill_threads: 1,
             fill_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: false,
@@ -327,6 +369,8 @@ impl ExpertSources {
         Ok(Self {
             exclusive_slots: 0,
             smart: None,
+            pending_promote: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            promote_ticks: std::sync::atomic::AtomicU64::new(0),
             fill_threads: 1,
             fill_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: false,

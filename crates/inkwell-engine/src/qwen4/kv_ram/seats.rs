@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 pub(super) struct Seats {
     pub(super) cell_to_slot: Vec<i32>,
     pub(super) slot_owner: Vec<i32>,
-    slot_stamp: Vec<u64>,
+    slot_stamp: Vec<u32>,
     #[cfg(test)]
     pub(super) free_list: Vec<u32>,
     #[cfg(not(test))]
@@ -15,7 +15,8 @@ pub(super) struct Seats {
     lru_head: i32,
     lru_tail: i32,
     identity_len: usize,
-    stamp: u64,
+    stamp: u32,
+    misses: Vec<i32>,
 }
 
 impl Seats {
@@ -31,6 +32,7 @@ impl Seats {
             lru_tail: -1,
             identity_len: 0,
             stamp: 0,
+            misses: Vec::new(),
         }
     }
 
@@ -61,6 +63,10 @@ impl Seats {
             self.lru_next[usize::try_from(self.lru_tail).expect("live lru tail")] = si;
         }
         self.lru_tail = si;
+    }
+
+    pub(super) fn is_identity_prefix(&self) -> bool {
+        self.free_list.len() == self.slot_owner.len() - self.identity_len
     }
 
     pub(super) fn is_identity(&self, pos: usize, rows: usize) -> bool {
@@ -105,14 +111,30 @@ impl Seats {
     }
 
     pub(super) fn plan_sorted(&mut self, count: usize, needed: impl Iterator<Item = i32>) -> Vec<(usize, i32)> {
+        let mut out = Vec::new();
+        self.plan_sorted_into(count, needed, &mut out);
+        out
+    }
+
+    pub(super) fn plan_sorted_into(
+        &mut self,
+        count: usize,
+        needed: impl Iterator<Item = i32>,
+        out: &mut Vec<(usize, i32)>,
+    ) {
         assert!(count <= self.slot_owner.len());
-        self.stamp += 1;
+        out.clear();
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.slot_stamp.fill(0);
+            self.stamp = 1;
+        }
         let stamp = self.stamp;
-        let mut misses = Vec::new();
+        self.misses.clear();
         for c in needed {
             let s = self.cell_to_slot[usize::try_from(c).expect("cell index is nonnegative")];
             if s < 0 {
-                misses.push(c);
+                self.misses.push(c);
             } else {
                 let su = usize::try_from(s).expect("live slot is nonnegative");
                 self.slot_stamp[su] = stamp;
@@ -124,7 +146,9 @@ impl Seats {
         }
         let mut identity = self.free_list.len() == self.slot_owner.len() - self.identity_len;
         let mut cur = self.lru_head;
-        misses.into_iter().map(|c| {
+        out.reserve(self.misses.len());
+        for i in 0..self.misses.len() {
+            let c = self.misses[i];
             let s = if let Some(fs) = self.free_list.pop() {
                 usize::try_from(fs).expect("slot index fits usize")
             } else {
@@ -153,7 +177,7 @@ impl Seats {
             self.slot_stamp[s] = stamp;
             self.cell_to_slot[c_u] = i32::try_from(s).expect("slot index fits i32");
             self.lru_link_tail(s);
-            (c_u, i32::try_from(s).expect("slot index fits i32"))
-        }).collect()
+            out.push((c_u, i32::try_from(s).expect("slot index fits i32")));
+        }
     }
 }

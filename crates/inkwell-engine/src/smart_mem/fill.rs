@@ -93,6 +93,19 @@ impl CopyPool {
         Ok(pool)
     }
 
+    /// Copy a single large slice in parallel across all threads in the pool.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn copy_slice(&mut self, src: &[u8], dst: &mut [u8]) {
+        assert_eq!(src.len(), dst.len());
+        let threads = self.0.len() + 1;
+        if threads <= 1 || src.len() < 128 * 1024 {
+            dst.copy_from_slice(src);
+            return;
+        }
+        let chunk = src.len().div_ceil(threads).next_multiple_of(64);
+        self.copy_wave(src.chunks(chunk).zip(dst.chunks_mut(chunk)));
+    }
+
     pub(crate) fn copy_wave<'a>(&mut self, pairs: impl IntoIterator<Item = (&'a [u8], &'a mut [u8])>) {
         let mut pairs = pairs.into_iter();
         let Some((first_src, first_dst)) = pairs.next() else { return; };

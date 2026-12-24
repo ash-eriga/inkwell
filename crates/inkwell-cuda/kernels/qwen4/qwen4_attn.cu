@@ -209,28 +209,29 @@ __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
                 break;
             }
         }
-        bool live[TILE];
+        unsigned live_mask = 0u;
         int nst = 0;
         if constexpr (NVFP4) {
-            int pos_u[TILE];
+            const int my_u = warp >> 1;
+            const bool is_v = (warp & 1) != 0;
+            int my_pos = -1;
 #pragma unroll
             for (int u = 0; u < TILE; ++u) {
                 const int t = split + (j + u) * n_splits;
                 const int pos = t < n_ids ? (ids ? __ldg(ids + t) : t) : -1;
-                pos_u[u] = pos;
-                live[u] = pos >= 0 && pos < n_kv;
+                const bool ok = pos >= 0 && pos < n_kv;
+                if (ok) live_mask |= (1u << u);
+                if (u == my_u) my_pos = pos;
             }
-            const int u = warp >> 1;
-            const bool is_v = (warp & 1) != 0;
-            if (live[u]) {
+            if (my_pos >= 0 && my_pos < n_kv) {
                 const auto* cell = reinterpret_cast<const unsigned char*>(kv)
-                    + (long long)pos_u[u] * q4_nvfp4::cell_bytes;
+                    + (long long)my_pos * q4_nvfp4::cell_bytes;
                 const unsigned packed = __ldg(
                     reinterpret_cast<const unsigned*>(cell + (is_v ? 256 : 0) + kvh * 128) + lane);
                 const unsigned sc_idx = __ldg(
                     cell + (is_v ? 544 : 512) + kvh * 16 + (lane >> 1));
                 const float sc = q4_nvfp4::scale(sc_idx);
-                float* dst = is_v ? sv[u] : sk[u];
+                float* dst = is_v ? sv[my_u] : sk[my_u];
                 const int row = lane >> 2;
                 const int col0 = (lane & 3) * 8;
 #pragma unroll
@@ -238,11 +239,45 @@ __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
                     dst[row * STR + col0 + b] = q4_nvfp4::decode((packed >> (4 * b)) & 15u, sc);
                 }
             }
+        } else if constexpr (PAGE1 && NB == 8 && TILE == 4) {
+            // Vectorized 128-bit FP16 loads: each warp pair loads one cell's
+            // K or V (256 halfs = 32 threads x uint4) into sk/sv.
+            const int my_u = warp >> 1;
+            const bool is_v = (warp & 1) != 0;
+            int my_pos = -1;
+#pragma unroll
+            for (int u = 0; u < TILE; ++u) {
+                const int t = split + (j + u) * n_splits;
+                const int pos = t < n_ids ? (ids ? __ldg(ids + t) : t) : -1;
+                const bool ok = pos >= 0 && pos < n_kv;
+                if (ok) {
+                    live_mask |= (1u << u);
+                    ++nst;
+                }
+                if (u == my_u) my_pos = pos;
+            }
+            if (my_pos >= 0 && my_pos < n_kv) {
+                const __half* cell = kv + (long long)my_pos * (2 * vec_elems);
+                const uint4 pack = __ldg(
+                    reinterpret_cast<const uint4*>(cell + (is_v ? v_off : k_off)) + lane);
+                const unsigned words[4] = {pack.x, pack.y, pack.z, pack.w};
+                float* dst = (is_v ? sv[my_u] : sk[my_u]) + lane * 8;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const float2 f = __half22float2(__halves2half2(
+                        __ushort_as_half(words[b] & 0xffffu),
+                        __ushort_as_half(words[b] >> 16)));
+                    dst[2 * b] = f.x;
+                    dst[2 * b + 1] = f.y;
+                }
+            }
         } else {
 #pragma unroll
             for (int u = 0; u < TILE; ++u) {
-                live[u] = stage(split + (j + u) * n_splits, u);
-                nst += live[u] ? 1 : 0;
+                if (stage(split + (j + u) * n_splits, u)) {
+                    live_mask |= (1u << u);
+                    ++nst;
+                }
             }
         }
         __syncthreads();  // the tile is published
@@ -251,7 +286,7 @@ __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
         }
 #pragma unroll
         for (int u = 0; u < TILE; ++u) {
-            if (!live[u] || !active) {
+            if (!(live_mask & (1u << u)) || !active) {
                 continue;
             }
             float logit = 0.0f;

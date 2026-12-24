@@ -11,13 +11,11 @@
 
 use super::super::MAX_DRAFTS;
 
-/// Fraction of routed expert draws filled per verify row at which depth
-/// selection can engage.
+/// Fraction of routed expert draws filled per verify row at which depth selection can engage.
 const FILL_ENTER: f64 = 0.35;
 /// Fill fraction below which the policy returns to the configured maximum.
 const FILL_EXIT: f64 = 0.25;
-/// First-draft acceptance above which the maximum depth is retained even
-/// under fill pressure (the extra rows are productive).
+/// First-draft acceptance above which max depth is retained under fill pressure.
 const ACCEPT_GUARD: f64 = 0.65;
 /// Minimum first-draft observations before the acceptance guard applies.
 const ACCEPT_SAMPLES: f64 = 8.0;
@@ -35,6 +33,12 @@ const REPROBE_FILL_DROP: f64 = 0.05;
 const RATE_MARGIN: f64 = 0.05;
 /// Weight for the per-mode throughput EWMA.
 const RATE_EMA: f64 = 0.25;
+/// Minimum fill fraction before per-depth tail pruning can engage.
+const PRUNE_FILL_FLOOR: f64 = 0.15;
+/// Minimum per-position observations before pruning that tail depth.
+const POS_SAMPLES: f64 = 4.0;
+/// Groups stayed at a pruned depth before probing one step wider.
+const PRUNE_REPROBE_GROUPS: u32 = 16;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Acceptance {
@@ -43,34 +47,20 @@ struct Acceptance {
 }
 
 impl Acceptance {
-    fn decay(&mut self) {
-        self.attempts *= ACCEPT_DECAY;
-        self.hits *= ACCEPT_DECAY;
-    }
-
+    fn decay(&mut self) { self.attempts *= ACCEPT_DECAY; self.hits *= ACCEPT_DECAY; }
     fn observe(&mut self, accepted: bool) {
         self.attempts += 1.0;
-        if accepted {
-            self.hits += 1.0;
-        }
+        if accepted { self.hits += 1.0; }
     }
-
-    /// Acceptance rate with a 0.5 prior of one observation.
-    fn rate(&self) -> f64 {
-        (self.hits + 0.25) / (self.attempts + 0.5)
-    }
+    fn rate(&self) -> f64 { (self.hits + 0.25) / (self.attempts + 0.5) }
 }
 
 /// One verify group's observation.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Observation {
-    /// Drafts actually proposed.
     pub drafts: usize,
-    /// Accepted prefix length.
     pub accepted: usize,
-    /// Expert fills performed by this group's verify pass.
     pub fills: u64,
-    /// Group wall time in milliseconds.
     pub core_ms: f64,
 }
 
@@ -92,6 +82,10 @@ pub(crate) struct Adaptive {
     fill_ema: f64,
     /// First-draft acceptance statistics.
     first: Acceptance,
+    /// Per-position cumulative acceptance statistics (`pos_acc[j]` = P(accepted > j)).
+    pos_acc: [Acceptance; MAX_DRAFTS],
+    /// Groups run at a pruned depth below `max_drafts` since the last re-probe.
+    pruned_groups: u32,
     mode: DepthMode,
     /// Throughput EWMA (emitted tokens per millisecond) at full and minimum width.
     max_rate: f64,
@@ -117,6 +111,8 @@ impl Adaptive {
             // A path without host-visible fills treats pressure as high.
             fill_ema: if draws_per_row <= 0.0 { 1.0 } else { -1.0 },
             first: Acceptance::default(),
+            pos_acc: [Acceptance::default(); MAX_DRAFTS],
+            pruned_groups: 0,
             mode: DepthMode::Max,
             max_rate: -1.0,
             min_rate: -1.0,
@@ -146,8 +142,40 @@ impl Adaptive {
     pub(crate) fn choose(&self, cap: usize) -> usize {
         let cap = cap.min(self.max_drafts);
         match self.mode {
-            DepthMode::Max => cap,
+            DepthMode::Max => self.best_depth(cap),
             DepthMode::Min => cap.min(1),
+        }
+    }
+
+    /// Cost-aware per-depth selector under `DepthMode::Max`: picks the depth
+    /// `k in 1..=cap` maximizing expected emitted tokens per unit group cost
+    /// once fill pressure and per-position acceptance statistics are available.
+    fn best_depth(&self, cap: usize) -> usize {
+        if cap <= 1 || self.fill_ema < PRUNE_FILL_FLOOR || self.first.attempts < ACCEPT_SAMPLES {
+            return cap;
+        }
+        let step_cost = 0.06 + 0.90 * self.fill_ema;
+        let mut expected = 1.0_f64;
+        let mut best_k = 1usize;
+        let mut best_score = 0.0_f64;
+        for (j, acc) in self.pos_acc.iter().enumerate().take(cap) {
+            let alpha = if acc.attempts >= POS_SAMPLES {
+                acc.rate()
+            } else {
+                0.5
+            };
+            expected += alpha;
+            let k = j + 1;
+            let score = expected / (1.0 + f64::from(u32::try_from(k).unwrap_or(u32::MAX)) * step_cost);
+            if score > best_score {
+                best_score = score;
+                best_k = k;
+            }
+        }
+        if best_k < cap && self.pruned_groups >= PRUNE_REPROBE_GROUPS {
+            (best_k + 1).min(cap)
+        } else {
+            best_k
         }
     }
 
@@ -158,6 +186,10 @@ impl Adaptive {
         }
         self.first.decay();
         self.first.observe(obs.accepted > 0);
+        for (j, acc) in self.pos_acc.iter_mut().enumerate().take(obs.drafts) {
+            acc.decay();
+            acc.observe(obs.accepted > j);
+        }
         let rows = f64::from(u32::try_from(obs.drafts + 1).unwrap_or(u32::MAX));
         let fills = f64::from(u32::try_from(obs.fills).unwrap_or(u32::MAX));
         let fraction = if self.draws_per_row > 0.0 {
@@ -192,6 +224,10 @@ impl Adaptive {
                 self.mode = DepthMode::Max;
                 self.decided = false;
                 self.decided_groups = 0;
+                self.pruned_groups = 0;
+                for acc in self.pos_acc.iter_mut().skip(1) {
+                    *acc = Acceptance::default();
+                }
             } else if !self.decided && self.trial_groups >= TRIAL_GROUPS {
                 self.decided = true;
                 self.decided_groups = 0;
@@ -222,6 +258,13 @@ impl Adaptive {
             self.min_rate = -1.0;
             self.trial_groups = 0;
             self.decided_groups = 0;
+            self.pruned_groups = 0;
+        } else if self.mode == DepthMode::Max {
+            if self.pruned_groups >= PRUNE_REPROBE_GROUPS || obs.drafts >= self.max_drafts {
+                self.pruned_groups = 0;
+            } else {
+                self.pruned_groups = self.pruned_groups.saturating_add(1);
+            }
         }
     }
 
@@ -411,5 +454,37 @@ mod tests {
         assert!(adaptive.fill_ema >= FILL_EXIT);
         adaptive.reset();
         assert_eq!(adaptive.mode, DepthMode::Min);
+    }
+
+    #[test]
+    fn per_depth_pruning_cuts_unproductive_tail_under_fill_pressure() {
+        let mut adaptive = Adaptive::new(4, 320);
+        // Simulate 64K-like regime: ~34% fill fraction, strong alpha_1 (~75%),
+        // weak alpha_2 (~25%), near-zero alpha_3/4 (0%).
+        for i in 0..12 {
+            let accepted = match i % 4 {
+                0 => 2,
+                1 | 2 => 1,
+                _ => 0,
+            };
+            adaptive.observe(Observation {
+                drafts: 4, accepted, fills: 540, core_ms: 100.0,
+            });
+        }
+        assert_eq!(adaptive.mode, DepthMode::Max);
+        assert!(adaptive.choose(4) <= 2, "expected pruned depth <= 2, got {}", adaptive.choose(4));
+        // High multi-step acceptance (4K-like ~85/79/64/58% at ~25% fills) keeps full depth.
+        let mut high = Adaptive::new(4, 320);
+        for i in 0..12 {
+            let accepted = match i % 5 {
+                0..=2 => 4,
+                3 => 3,
+                _ => 2,
+            };
+            high.observe(Observation {
+                drafts: 4, accepted, fills: 400, core_ms: 80.0,
+            });
+        }
+        assert_eq!(high.choose(4), 4);
     }
 }
