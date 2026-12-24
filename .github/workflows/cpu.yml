@@ -13,8 +13,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.93.1 --profile minimal --component clippy
+      # Only dependencies survive: checkout gives workspace sources new mtimes,
+      # so Cargo rebuilds and retests every workspace crate on each run.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cpu-${{ runner.os }}-1.93.1-${{ hashFiles('Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', 'scripts/verify-cpu.sh') }}
       - run: rustup run 1.93.1 sh scripts/verify-cpu.sh
         env:
+          CARGO_INCREMENTAL: "0"
           SKIP_EVAL_TESTS: "1"
   eval-replays:
     runs-on: ubuntu-22.04
