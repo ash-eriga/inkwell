@@ -24,7 +24,7 @@ const DEFAULT_CUDA_CC: &str = "/usr/bin/clang++";
 
 #[path = "build_support/cache.rs"]
 mod cache;
-use cache::{fingerprint, lock, publish_archive};
+use cache::{fingerprint, key_path, lock, publish_archive, source_fingerprint};
 #[path = "build_support/compile.rs"]
 mod compile;
 use compile::{CLANG_FLAGS, DEFAULT_ARCH, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
@@ -116,13 +116,14 @@ fn main() {
     flags.extend(CLANG_FLAGS);
     let tool_key = fingerprint(&[&cc], &flags, cache::sdk_fingerprint(&cuda_home)).expect("hash CUDA compiler and SDK");
     let cuda_path = cuda_home.to_string_lossy();
-    let include_path = include.to_string_lossy();
+    let include_key = key_path(&manifest, &include).expect("resolve CUDA include directory");
+    let include_path = include_key.to_string_lossy();
     let mut objects = Vec::new();
     let mut jobs = Vec::new();
     for src in &sources {
         let deps = local_deps(src, std::slice::from_ref(&include), &headers);
         let paths = std::iter::once(src.as_path()).chain(deps.iter().map(PathBuf::as_path)).collect::<Vec<_>>();
-        let key = fingerprint(&paths, &[&cuda_path, &include_path], tool_key).expect("hash CUDA inputs");
+        let key = source_fingerprint(&manifest, &paths, &[&cuda_path, &include_path], tool_key).expect("hash CUDA inputs");
         let stem = src.file_stem().expect("source stem").to_string_lossy();
         let artifact_dir = cache.join(format!("{key:016x}"));
         fs::create_dir_all(&artifact_dir).expect("create artifact directory");

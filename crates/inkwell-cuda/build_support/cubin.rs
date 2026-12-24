@@ -1,4 +1,4 @@
-use super::{fingerprint, local_deps, collect_files, Path, PathBuf, fs, Command};
+use super::{fingerprint, key_path, source_fingerprint, local_deps, collect_files, Path, PathBuf, fs, Command};
 use super::cache::{cached, materialize, write_if_changed};
 
 pub(super) const NVCC_FLAGS: &[&str] = &["-O3", "-std=c++17"];
@@ -32,11 +32,12 @@ pub(super) fn nvcc_compile(cache: &Path, nvcc: &Path, gxx: &Path, src: &Path, mo
     let mut flags = NVCC_FLAGS.to_vec();
     flags.extend(gencode.iter().map(String::as_str));
     flags.extend([mode, "-o"]);
-    let include_text = includes.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
+    let include_keys = includes.iter().map(|path| key_path(root, path).expect("resolve CUDA include directory")).collect::<Vec<_>>();
+    let include_text = include_keys.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
     for include in &include_text {
         flags.extend(["-I", include]);
     }
-    let key = fingerprint(&paths, &flags, tools.expect("hash nvcc compiler")).expect("hash nvcc inputs");
+    let key = source_fingerprint(root, &paths, &flags, tools.expect("hash nvcc compiler")).expect("hash nvcc inputs");
     let dir = cache.join(format!("{key:016x}"));
     fs::create_dir_all(&dir).expect("create nvcc artifact directory");
     let artifact = dir.join(out.file_name().expect("CUDA artifact name"));

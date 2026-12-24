@@ -131,3 +131,41 @@ fn optional_artifact_invalidates_on_content_and_tool_path() {
     assert_eq!(fs::read(&other_obj).expect("cached bytes"), bytes);
     fs::remove_dir_all(root).expect("remove fixture");
 }
+
+#[test]
+fn checkouts_share_artifacts_only_for_identical_sources() {
+    let base = env::temp_dir().join(format!("inkwell-shared-cache-test-{}", std::process::id()));
+    let cache = base.join("cache");
+    let count = base.join("compiled");
+    let nvcc = base.join("nvcc");
+    fs::create_dir_all(&cache).expect("create shared cache");
+    fs::write(&nvcc, format!(
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\ncase \"$1\" in\n-o) shift; printf x >> '{}'; printf artifact > \"$1\"; exit;;\nesac\nshift\ndone\nexit 1\n",
+        count.display(),
+    )).expect("compiler fixture");
+    fs::set_permissions(&nvcc, fs::Permissions::from_mode(0o700)).expect("make fixture executable");
+    let tools = fingerprint(&[&nvcc], &[], 0);
+    let arches = parse_arches("sm_61").unwrap();
+    let checkout = |name: &str| {
+        let root = base.join(name);
+        fs::create_dir_all(root.join("cubin")).expect("cubin directory");
+        fs::create_dir_all(root.join("kernels/include")).expect("include directory");
+        fs::write(root.join("kernels/include/shared.h"), "123").expect("header fixture");
+        fs::write(root.join("cubin/unit.cu"), "#include \"shared.h\"").expect("source fixture");
+        root
+    };
+    let build = |root: &Path, src: &str| {
+        let includes = [root.join("kernels/include")];
+        nvcc_compile(&cache, &nvcc, &nvcc, &root.join(src), "-c", &root.join("unit.o"), &includes, tools, &arches);
+        fs::metadata(&count).expect("compilation count").len()
+    };
+    let (a, b) = (checkout("a"), checkout("b"));
+    assert_eq!(build(&a, "cubin/unit.cu"), 1);
+    assert_eq!(build(&b, "cubin/unit.cu"), 1, "identical checkout reuses the artifact");
+    fs::write(b.join("kernels/include/shared.h"), "456").expect("change a header in one checkout");
+    assert_eq!(build(&b, "cubin/unit.cu"), 2, "a changed header recompiles");
+    assert_eq!(build(&a, "cubin/unit.cu"), 2, "the other checkout keeps its artifact");
+    fs::rename(a.join("cubin/unit.cu"), a.join("cubin/moved.cu")).expect("rename source");
+    assert_eq!(build(&a, "cubin/moved.cu"), 3, "a renamed source recompiles");
+    fs::remove_dir_all(base).expect("remove fixture");
+}
