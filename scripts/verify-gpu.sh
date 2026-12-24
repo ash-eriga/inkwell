@@ -150,6 +150,11 @@ sm_rc=0
 cat "$work/smart_mem-stderr"
 cat "$work/smart_mem"
 ((sm_rc == 0)) || finish 6 "SmartMemory leak tests failed"
+kv_rc=0
+{ time "${sm_env[@]}" cargo test --locked --release "-j$jobs" "${target[@]}" -p inkwell-engine --lib qwen4::kv_ram::backing::host_backing_mincore_tracks_commit_release_and_repeated_cycles -- --exact --test-threads=1 >"$work/kv_backing" 2>"$work/kv_backing-stderr"; } 2>"$work/kv_backing-time" || kv_rc=$?
+cat "$work/kv_backing-stderr"
+cat "$work/kv_backing"
+((kv_rc == 0)) || finish 6 "host KV backing leak test failed"
 if ((skip)); then
     parity=skipped
 else
