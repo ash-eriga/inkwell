@@ -91,6 +91,14 @@ impl PoolCache {
             .collect()
     }
 
+    /// Age the LFU counters at a prefill/session boundary, matching the
+    /// serial pager's `decay_uses`: every counter returns to zero while the
+    /// residency map (tags) stays intact, so previously hot experts lose
+    /// their eviction advantage without forcing reloads.
+    pub(super) fn decay(&mut self) {
+        self.cnt.fill(0);
+    }
+
     /// Promote the layer's hottest active experts into its pool slots. Any
     /// expert needing a new slot is copied from its pinned host blob on the
     /// compute stream; the caller launches the visit's kernels afterwards, so

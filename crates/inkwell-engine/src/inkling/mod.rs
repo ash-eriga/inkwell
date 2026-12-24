@@ -33,7 +33,7 @@ use inkwell_tokenizer::Tokenizer;
 use profile::{PROF, T_MIX, T_CTRL, T_ATTN, T_WO, T_FFN, T_ROUTE, T_MOE, T_HEAD, PROF_GPU, G_CTRL, G_ATTN, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, G_FUSED_VISITS, G_CHAIN_VISITS};
 use weights::{Up, Ws};
 use staging::Stage;
-use scratch::Scratch;
+use scratch::{OwnedAllocs, Scratch};
 use residency::ExpertPool;
 use helpers::fused_dev_pager;
 
@@ -128,6 +128,9 @@ pub struct InklingEngine {
     ev_c3: CudaEvent,
     chunk_ev_copy: [CudaEvent; 2],
     chunk_ev_done: [CudaEvent; 2],
+    /// Every one-shot device and pinned-host allocation of the engine,
+    /// freed last on drop (after streams drain) and on load-error unwind.
+    _allocs: OwnedAllocs,
 }
 
 // SAFETY: the engine owns every raw resource it touches (CUDA stream, device
@@ -148,6 +151,11 @@ impl std::fmt::Debug for InklingEngine {
 
 impl Drop for InklingEngine {
     fn drop(&mut self) {
+        // Drain every stream that may still reference owned buffers before
+        // field destructors release them.
+        let _ = self.stream.synchronize();
+        let _ = self.up.stream.synchronize();
+        let _ = self.pool.h2d.synchronize();
         // SAFETY: each exec handle is owned by this engine and dropped once.
         for exec in self.segs.values() {
             unsafe {
@@ -250,6 +258,15 @@ impl InklingEngine {
             prefix.invalidate();
         }
         self.pos = 0;
+        // Session boundary: age the expert LFU state so a previous prompt's
+        // hot set cannot dominate eviction forever (matches the serial
+        // pager's `decay_uses`). Residency itself is preserved.
+        self.pool.pager.decay_uses();
+        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+            self.pool
+                .decay_lfu(&self.stream)
+                .expect("LFU counter decay memset");
+        }
         self.block_slots.clear();
         self.prelude_slots.clear();
         self.bank_slots.clear();
@@ -289,7 +306,10 @@ impl InklingEngine {
         if fused_dev_pager() && self.pool.n_slots <= 2048 {
             let mut hm = [0u8; 16];
             let mut fb = [0u8; 8];
-            // the copies block until the device counters land
+            // The counters are written by pager kernels on the non-blocking
+            // compute stream; sync it so the synchronous D2H copies below
+            // cannot read stale or torn values.
+            let _ = self.stream.synchronize();
             let _ = sys::memcpy(
                 hm.as_mut_ptr().cast(),
                 self.pool.hm.as_ptr().cast(),

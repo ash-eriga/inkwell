@@ -84,7 +84,7 @@ pub(super) fn position_checks_allocated_and_training_context() {
     assert!(!position_fits_context(16384, 8192, 8192));
 }
 
-pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> {
+pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize, mem: &mut OwnedAllocs) -> Result<KvArenas> {
     let mut slots = Vec::new();
     let mut ks = Vec::new();
     let mut vs = Vec::new();
@@ -99,8 +99,8 @@ pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> 
         // the f16 KV data occupies the first half of the f32 arena; the 64
         // f32 of slack keep the h=7 sink row (row nkv) inside the allocation
         let floats = cap * if swa { 4 } else { 8 } * 128 + if swa { 64 } else { 0 };
-        let k = alloc_f32(floats)?;
-        let v = alloc_f32(floats)?;
+        let k = mem.alloc_f32(floats)?;
+        let v = mem.alloc_f32(floats)?;
         // the attention sink reads the row just past n_kv; cudaMalloc memory is
         // uninitialized, so zero the arenas or the sink logit/vec are garbage
         let null_stream: sys::cudaStream_t = std::ptr::null_mut();
@@ -134,65 +134,177 @@ pub(super) fn alloc_i32(n: usize) -> Result<DeviceSlice> {
     alloc_f32(n)
 }
 
+/// Raw page-locked host allocation (uninitialized).
+fn alloc_host(bytes: usize) -> Result<DeviceSlice> {
+    let len = bytes.max(256);
+    let ptr = sys::malloc_host(len)?;
+    Ok(unsafe { DeviceSlice::from_raw(ptr.cast(), len) })
+}
+
+/// Owned set of the engine's one-shot allocations. Every device and pinned
+/// host buffer registered here is freed when the set drops, so engine drop
+/// and load-error unwind both release VRAM and page-locked RAM.
+pub(super) struct OwnedAllocs {
+    device: Vec<DeviceSlice>,
+    pinned: Vec<DeviceSlice>,
+    free_device: unsafe fn(*mut u8),
+    free_pinned: unsafe fn(*mut u8),
+}
+
+unsafe fn free_device_default(ptr: *mut u8) {
+    // SAFETY: the caller registered a whole allocation from `sys::malloc`.
+    unsafe { sys::free(ptr.cast()) };
+}
+
+unsafe fn free_pinned_default(ptr: *mut u8) {
+    // SAFETY: the caller registered a whole allocation from `sys::malloc_host`.
+    unsafe { sys::free_host(ptr.cast()) };
+}
+
+impl OwnedAllocs {
+    pub(super) fn new() -> Self {
+        Self {
+            device: Vec::new(),
+            pinned: Vec::new(),
+            free_device: free_device_default,
+            free_pinned: free_pinned_default,
+        }
+    }
+
+    pub(super) fn alloc_f32(&mut self, n: usize) -> Result<DeviceSlice> {
+        let slice = alloc_f32(n)?;
+        self.device.push(slice);
+        Ok(slice)
+    }
+
+    pub(super) fn alloc_bytes(&mut self, n: usize) -> Result<DeviceSlice> {
+        let slice = alloc_bytes(n)?;
+        self.device.push(slice);
+        Ok(slice)
+    }
+
+    pub(super) fn alloc_i32(&mut self, n: usize) -> Result<DeviceSlice> {
+        let slice = alloc_i32(n)?;
+        self.device.push(slice);
+        Ok(slice)
+    }
+
+    pub(super) fn pin_host(&mut self, bytes: usize) -> Result<DeviceSlice> {
+        let slice = alloc_host(bytes)?;
+        self.pinned.push(slice);
+        Ok(slice)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_frees(free_device: unsafe fn(*mut u8), free_pinned: unsafe fn(*mut u8)) -> Self {
+        Self { device: Vec::new(), pinned: Vec::new(), free_device, free_pinned }
+    }
+
+    #[cfg(test)]
+    pub(super) fn adopt_device(&mut self, slice: DeviceSlice) {
+        self.device.push(slice);
+    }
+
+    #[cfg(test)]
+    pub(super) fn adopt_pinned(&mut self, slice: DeviceSlice) {
+        self.pinned.push(slice);
+    }
+}
+
+impl Drop for OwnedAllocs {
+    fn drop(&mut self) {
+        for slice in self.device.drain(..) {
+            // SAFETY: each slice is one whole allocation registered in this set.
+            unsafe { (self.free_device)(slice.as_ptr()) };
+        }
+        for slice in self.pinned.drain(..) {
+            // SAFETY: each slice is one whole pinned allocation registered here.
+            unsafe { (self.free_pinned)(slice.as_ptr()) };
+        }
+    }
+}
+
+/// One owned pinned host block, freed on drop (temporary seed pins).
+pub(super) struct OwnedPinned {
+    slice: DeviceSlice,
+}
+
+impl OwnedPinned {
+    pub(super) fn new(bytes: usize) -> Result<Self> {
+        Ok(Self { slice: alloc_host(bytes)? })
+    }
+
+    pub(super) fn as_ptr(&self) -> *mut u8 {
+        self.slice.as_ptr()
+    }
+}
+
+impl Drop for OwnedPinned {
+    fn drop(&mut self) {
+        // SAFETY: allocated in `new`; freed once.
+        unsafe { sys::free_host(self.slice.as_ptr().cast()) };
+    }
+}
+
 impl InklingEngine {
-    pub(super) fn alloc_scratch(max_ctx: usize) -> Result<(Scratch, usize)> {
+    pub(super) fn alloc_scratch(max_ctx: usize, mem: &mut OwnedAllocs) -> Result<(Scratch, usize)> {
         // split-attention partials cover the largest slot cap (SWA slots can
         // exceed max_ctx when the window is longer than the runtime context)
         let nchunks = max_ctx.div_ceil(512).max(1);
-        let zeros = alloc_f32(max_ctx + 2)?;
+        let zeros = mem.alloc_f32(max_ctx + 2)?;
         let null_stream: sys::cudaStream_t = std::ptr::null_mut();
         sys::memset_async(zeros.as_ptr().cast(), 0, (max_ctx + 2) * 4, null_stream)?;
         sys::stream_sync(null_stream)?;
         let sc = Scratch {
-            in0: alloc_f32(2304)?,
-            in1: alloc_f32(2304)?,
-            in2: alloc_f32(2304)?,
-            xh: alloc_f32(8192)?,
-            t: alloc_f32(2 * 201_088)?,
-            q_out: alloc_f32(3072)?,
-            k_out: alloc_f32(1024)?,
-            v_out: alloc_f32(1024)?,
-            r_out: alloc_f32(384)?,
-            gate_lin: alloc_f32(3072)?,
-            wo_out: alloc_f32(2304)?,
-            dynkv: alloc_f32(64)?,
-            qkvr_proj: alloc_f32(5 * 3072)?,
-            qkvr_out: alloc_f32(5504 + 24 * (max_ctx + 1))?,
-            tau_dev: alloc_f32(1)?,
-            pos_dev: alloc_i32(1)?,
+            in0: mem.alloc_f32(2304)?,
+            in1: mem.alloc_f32(2304)?,
+            in2: mem.alloc_f32(2304)?,
+            xh: mem.alloc_f32(8192)?,
+            t: mem.alloc_f32(2 * 201_088)?,
+            q_out: mem.alloc_f32(3072)?,
+            k_out: mem.alloc_f32(1024)?,
+            v_out: mem.alloc_f32(1024)?,
+            r_out: mem.alloc_f32(384)?,
+            gate_lin: mem.alloc_f32(3072)?,
+            wo_out: mem.alloc_f32(2304)?,
+            dynkv: mem.alloc_f32(64)?,
+            qkvr_proj: mem.alloc_f32(5 * 3072)?,
+            qkvr_out: mem.alloc_f32(5504 + 24 * (max_ctx + 1))?,
+            tau_dev: mem.alloc_f32(1)?,
+            pos_dev: mem.alloc_i32(1)?,
             zeros,
-            attn_out: alloc_f32(3072)?,
-            fcur_n: alloc_f32(2304)?,
-            rlogits: alloc_f32(128)?,
-            ctrl_pack: alloc_f32(4 * 4608)?,
-            gu: alloc_f32(8 * 2304)?,
-            hid: alloc_f32(8 * 1152)?,
-            dn: alloc_f32(8 * 2304)?,
-            ids8: alloc_i32(8)?,
-            w8: alloc_f32(8)?,
-            moe_out: alloc_f32(2304)?,
-            part: alloc_f32(24 * nchunks * 130)?,
-            cur_h: alloc_f32(2304)?,
-            logits: alloc_f32(201_088)?,
-            gate_all: alloc_f32(256)?,
-            g3: alloc_f32(4 * 4608)?,
-            route_out: alloc_f32(16)?,
-            arg_id: alloc_i32(1)?,
-            arg_val: alloc_f32(1)?,
-            xh_me: alloc_f32(16 * 2304)?,
-            slots_dev: alloc_bytes(576)?,
-            rates_dev: alloc_bytes(48)?,
-            moe_descs: alloc_bytes(3 * 128 * 4 * 8)?,
-            cur: alloc_f32(2304)?,
-            fcur: alloc_f32(2304)?,
-            prelude: alloc_f32(2304)?,
-            bank: alloc_f32(32 * 2304)?,
-            bank_outs: alloc_f32(6 * 2304)?,
-            msgs: alloc_f32(4 * 2304)?,
+            attn_out: mem.alloc_f32(3072)?,
+            fcur_n: mem.alloc_f32(2304)?,
+            rlogits: mem.alloc_f32(128)?,
+            ctrl_pack: mem.alloc_f32(4 * 4608)?,
+            gu: mem.alloc_f32(8 * 2304)?,
+            hid: mem.alloc_f32(8 * 1152)?,
+            dn: mem.alloc_f32(8 * 2304)?,
+            ids8: mem.alloc_i32(8)?,
+            w8: mem.alloc_f32(8)?,
+            moe_out: mem.alloc_f32(2304)?,
+            part: mem.alloc_f32(24 * nchunks * 130)?,
+            cur_h: mem.alloc_f32(2304)?,
+            logits: mem.alloc_f32(201_088)?,
+            gate_all: mem.alloc_f32(256)?,
+            g3: mem.alloc_f32(4 * 4608)?,
+            route_out: mem.alloc_f32(16)?,
+            arg_id: mem.alloc_i32(1)?,
+            arg_val: mem.alloc_f32(1)?,
+            xh_me: mem.alloc_f32(16 * 2304)?,
+            slots_dev: mem.alloc_bytes(576)?,
+            rates_dev: mem.alloc_bytes(48)?,
+            moe_descs: mem.alloc_bytes(3 * 128 * 4 * 8)?,
+            cur: mem.alloc_f32(2304)?,
+            fcur: mem.alloc_f32(2304)?,
+            prelude: mem.alloc_f32(2304)?,
+            bank: mem.alloc_f32(32 * 2304)?,
+            bank_outs: mem.alloc_f32(6 * 2304)?,
+            msgs: mem.alloc_f32(4 * 2304)?,
             // wq|wg (n 3072): 2304+24576+512, wk|wv (1024): 11008,
             // wr (384): 5888, wo (k 3072, n 2304): 22016
-            dense_ws: alloc_f32(2 * 27_392 + 2 * 11_008 + 5_888 + 22_016)?,
-            head_ctr: alloc_i32(4_096)?,
+            dense_ws: mem.alloc_f32(2 * 27_392 + 2 * 11_008 + 5_888 + 22_016)?,
+            head_ctr: mem.alloc_i32(4_096)?,
         };
         let bytes = Self::sc_total(&sc);
         // the fused dense GEMVs' strip counters must start at zero (the
