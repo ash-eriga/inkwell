@@ -132,6 +132,10 @@ nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nouni
 awk -F, 'NF<3 || $(NF-1)!~/^ *[0-9]+ *$/ || $NF!~/^ *[0-9]+ *$/ {bad=1} END {exit (bad || NR!=1)}' \
     "$work/gpu-raw" || finish 3 "expected exactly one GPU with numeric VRAM telemetry"
 mv "$work/gpu-raw" "$work/gpu"
+# Thin-LTO links of the test binaries dominated this gate at -j1. The kernels are
+# device code that Rust LTO never touches, and the CLI parity run below checks the
+# shipped LTO binary. This does not change the profile of any other build.
+export CARGO_PROFILE_RELEASE_LTO=off
 test_args=(-- --test-threads=1)
 [[ -z $op ]] || test_args+=("$op")
 TIMEFORMAT=%3R
