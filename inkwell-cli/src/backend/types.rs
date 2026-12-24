@@ -2,7 +2,7 @@ use std::fmt;
 use std::path::Path;
 use inkwell_core::ModelKind;
 use serde::Serialize;
-use crate::chat_template::{ToolCall, ToolProgress};
+use crate::chat_template::{ToolCall, ToolParamTypes, ToolProgress};
 
 /// Where a checkpoint's sampling defaults came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -351,6 +351,9 @@ pub struct GenParams {
     /// Parse the chat template's thinking/tool framing out of the output.
     pub chat_mode: bool,
     pub sampling_overrides: u8,
+    /// Tool parameters declared as strings, so the Qwen parser keeps them
+    /// verbatim instead of coercing JSON-looking text to typed values.
+    pub tool_param_types: ToolParamTypes,
 }
 
 impl Default for GenParams {
@@ -368,6 +371,7 @@ impl Default for GenParams {
             stop: Vec::new(),
             chat_mode: true,
             sampling_overrides: 0,
+            tool_param_types: ToolParamTypes::default(),
         }
     }
 }

@@ -23,6 +23,7 @@ pub(crate) use render::remove_assistant_seed;
 pub use cache::{TextEncoder, encode_parts, ChatPromptCache};
 #[allow(unused_imports)]
 pub use stream::{StreamChannel, StreamEvent, InklingTextParser, ToolProgress};
+pub use tools::ToolParamTypes;
 #[allow(unused_imports)]
 pub use qwen_stream::{QwenStreamParser, ChatStreamParser};
 #[cfg(any(feature = "cuda", test))]

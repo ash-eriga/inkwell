@@ -1,7 +1,7 @@
 use inkwell_core::{Result, runtime_config::RuntimeConfig};
 use inkwell_cuda::{arena::DeviceSlice, sys};
 
-use super::{Engine, MAX_ROWS, MTP_CELL, MTP_KV_POS, moe, prefill, state::QsaMark};
+use super::{Engine, MAX_ROWS, MTP_CELL, MTP_KV_POS, moe, prefill, state::{QsaMark, RecState}};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MTP_RING_BYTES: usize = MTP_KV_POS * MTP_CELL;
@@ -34,6 +34,19 @@ fn copy_draft_ring(ctx: usize, reclaim_mtp: bool) -> bool {
     ctx > MTP_KV_POS && !reclaim_mtp
 }
 
+/// Clear withheld DeltaNet updates on every recurrent layer: a restored
+/// snapshot already holds their folded effect.
+fn clear_pending_slots(rec: &mut [Option<RecState>]) {
+    for st in rec.iter_mut().flatten() {
+        st.pending_slots = 0;
+        st.pending_bank = 0;
+    }
+}
+
+fn capture_choice(boundary: usize, capture_at: usize, capture_fits: bool) -> Option<usize> {
+    (capture_fits && capture_at != boundary).then_some(capture_at)
+}
+
 impl Checkpoint {
     fn planes(&self, e: &Engine) -> Vec<DeviceSlice> {
         let mut planes = Vec::new();
@@ -62,6 +75,9 @@ impl Checkpoint {
     }
 
     pub(super) fn begin_capture(&mut self) {
+        // A capture in progress overwrites these bytes, so the previous
+        // snapshot is no longer restorable if this run fails.
+        self.boundary = 0;
         self.qsa.clear();
         self.ple_live = None;
         self.captured = 0;
@@ -137,6 +153,7 @@ impl Checkpoint {
             offset += len;
         }
         debug_assert_eq!(offset, self.captured);
+        clear_pending_slots(&mut e.plan.rec);
         for (at, &(mark, on_device)) in e.plan.attn.iter_mut().flatten().zip(&self.qsa) {
             // Backing cells and completed QSA pools are append-only; discard
             // later seats and pending writeback without copying the prefix.
@@ -165,6 +182,9 @@ impl Engine {
             return Err(inkwell_core::Error::Invalid("empty prompt".into()));
         }
         super::check_context(self.plan.ctx_cap, 0, tokens.len())?;
+        if cancelled() {
+            return Err(inkwell_core::Error::Cancelled);
+        }
         let rows = self.prefill_rows;
         let capture_at = tokens.len() / rows * rows;
         if rows <= MAX_ROWS || capture_at == 0 {
@@ -189,36 +209,47 @@ impl Engine {
             slot.bytes.capacity() + slot.tokens.capacity() * size_of::<u32>()
                 + slot.qsa.capacity() * size_of::<(QsaMark, bool)>() + size_of::<Checkpoint>()
         );
-        if !fits(required, allocated, moe::mem_available(), reserve, ring_bytes) {
-            self.reset_sequence();
-            return prefill::run_interruptible(self, tokens, cancelled).map(|logits| (logits, tokens.len()));
-        }
+        // RAM only gates allocating a new snapshot: restoring an existing
+        // matching checkpoint copies existing bytes to existing planes.
+        let capture_fits = fits(required, allocated, moe::mem_available(), reserve, ring_bytes);
         let mut slot = self.prefix.take().unwrap_or_default();
         let boundary = reusable_boundary(&slot.tokens, tokens);
         if boundary == 0 {
             self.reset_sequence();
-        } else {
-            slot.restore(self)?;
+            slot.boundary = 0;
+        } else if let Err(error) = slot.restore(self) {
+            self.prefix = Some(slot);
+            return Err(error);
         }
-        let capture = if capture_at == boundary {
-            None
-        } else if slot.bytes.try_reserve_exact(device_bytes.saturating_sub(slot.bytes.len())).is_ok()
+        let capture = if capture_choice(boundary, capture_at, capture_fits).is_some()
+            && slot.bytes.try_reserve_exact(device_bytes.saturating_sub(slot.bytes.len())).is_ok()
             && slot.tokens.try_reserve_exact(capture_at.saturating_sub(slot.tokens.len())).is_ok()
             && slot.qsa.try_reserve_exact(attention_layers.saturating_sub(slot.qsa.len())).is_ok()
         {
             slot.bytes.resize(device_bytes, 0);
             Some((&mut slot, capture_at))
         } else {
-            slot.boundary = 0;
             None
         };
-        let logits = prefill::run_with_checkpoint(self, &tokens[boundary..], capture, cancelled)?;
-        if slot.boundary != 0 {
-            slot.tokens.clear();
-            slot.tokens.extend_from_slice(&tokens[..slot.boundary]);
-            self.prefix = Some(slot);
+        let result = prefill::run_with_checkpoint(self, &tokens[boundary..], capture, cancelled);
+        match result {
+            Ok(logits) => {
+                if slot.boundary != 0 {
+                    slot.tokens.clear();
+                    slot.tokens.extend_from_slice(&tokens[..slot.boundary]);
+                    self.prefix = Some(slot);
+                }
+                Ok((logits, tokens.len() - boundary))
+            }
+            Err(error) => {
+                // Put an untouched checkpoint back unless a capture started
+                // overwriting its bytes (begin_capture clears the boundary).
+                if slot.boundary != 0 {
+                    self.prefix = Some(slot);
+                }
+                Err(error)
+            }
         }
-        Ok((logits, tokens.len() - boundary))
     }
 }
 
@@ -236,6 +267,41 @@ fn checkpoint_accepts_divergent_and_shorter_suffixes() {
     assert_eq!(reusable_boundary(&[], &incoming), 0);
     assert_eq!(reusable_boundary(checkpoint, &incoming[..768]), 0);
     assert_eq!(reusable_boundary(checkpoint, &incoming[..767]), 0);
+}
+
+#[test]
+fn tight_ram_still_reuses_a_matching_checkpoint_and_only_skips_capture() {
+    let checkpoint: Vec<u32> = (0..1024).collect();
+    let incoming: Vec<u32> = (0..1536).collect();
+    for capture_fits in [true, false] {
+        let boundary = reusable_boundary(&checkpoint, &incoming);
+        assert_eq!(boundary, 1024);
+        assert_eq!(capture_choice(boundary, 1280, capture_fits), capture_fits.then_some(1280));
+    }
+    assert_eq!(capture_choice(0, 1280, true), Some(1280));
+    assert_eq!(capture_choice(0, 1280, false), None);
+}
+
+#[test]
+fn restore_clears_withheld_deltanet_updates() {
+    let empty = || {
+        // SAFETY: tests inspect these zero-length slices as fields only.
+        unsafe { DeviceSlice::from_raw(std::ptr::null_mut(), 0) }
+    };
+    let mut rec = vec![
+        None,
+        Some(RecState {
+            state: empty(),
+            conv: empty(),
+            pending: empty(),
+            pending_bank: 1,
+            pending_slots: 3,
+            snaps: Vec::new(),
+        }),
+    ];
+    clear_pending_slots(&mut rec);
+    let st = rec[1].as_ref().expect("recurrent layer");
+    assert_eq!((st.pending_slots, st.pending_bank), (0, 0));
 }
 
 #[test]

@@ -20,6 +20,8 @@ pub mod step;
 pub mod weights;
 
 mod dp;
+#[cfg(test)]
+mod tests;
 
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{mib, DeviceSlice, PinnedRing, VramArena};

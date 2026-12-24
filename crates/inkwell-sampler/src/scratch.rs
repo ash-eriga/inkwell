@@ -9,13 +9,18 @@ pub struct SamplerScratch {
     pub(super) cand: Vec<(u32, f32)>,
 }
 
+/// Upper bound on preallocated scratch capacity for an untrusted `top_k`.
+const MAX_SCRATCH_CAPACITY: usize = 1_048_576;
+
 impl SamplerScratch {
-    /// Scratch sized for a `top_k` cut (at least 64 slots).
+    /// Scratch sized for a `top_k` cut (at least 64 slots, capped so an
+    /// absurd request cannot abort on a huge preallocation).
     #[must_use]
     pub fn new(top_k: usize) -> Self {
+        let capacity = top_k.clamp(64, MAX_SCRATCH_CAPACITY);
         Self {
-            heap: Vec::with_capacity(top_k.max(64)),
-            cand: Vec::with_capacity(top_k.max(64)),
+            heap: Vec::with_capacity(capacity),
+            cand: Vec::with_capacity(capacity),
         }
     }
 
