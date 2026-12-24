@@ -42,5 +42,5 @@ jobs:
       - name: Run evaluator and browser replays
         run: |
           export PLAYWRIGHT_MODULE="$RUNNER_TEMP/inkwell-browser/node_modules/playwright"
-          python3 -B -m unittest discover -s eval/tests -v
+          python3 -B eval/tests/run_parallel.py
           python3 -B eval/evaluator.py replay --fixtures-dir eval/tests/replays

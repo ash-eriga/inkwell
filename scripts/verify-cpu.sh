@@ -35,7 +35,7 @@ if [ "${SKIP_EVAL_TESTS:-0}" = 1 ]; then
     stage "Unified evaluator suite (skipped)"
 else
     stage "Unified evaluator suite"
-    python3 -B -m unittest discover -s eval/tests -q
+    python3 -B eval/tests/run_parallel.py
 fi
 
 set -- inkwell-core inkwell-st inkwell-tokenizer inkwell-sampler inkwell-pager

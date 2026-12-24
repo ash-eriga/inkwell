@@ -254,7 +254,7 @@ Official receipts embed an explicit `certification.not_certified` list:
 ## Tests
 
 ```sh
-python3 -B -m unittest discover -s eval/tests -v
+python3 -B eval/tests/run_parallel.py   # same tests as: python3 -B -m unittest discover -s eval/tests -v
 python3 eval/evaluator.py replay --fixtures-dir eval/tests/replays
 python3 eval/evaluator.py qualify --suite-seed 1 --task-count 3
 ```
