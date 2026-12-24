@@ -30,14 +30,6 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     if git rev-parse --verify HEAD >/dev/null 2>&1; then git diff --cached --check; fi
 fi
 
-# CI runs the evaluator tests in its own job with the browser and Pi dependencies.
-if [ "${SKIP_EVAL_TESTS:-0}" = 1 ]; then
-    stage "Unified evaluator suite (skipped)"
-else
-    stage "Unified evaluator suite"
-    python3 -B -m unittest discover -s eval/tests -q
-fi
-
 set -- inkwell-core inkwell-st inkwell-tokenizer inkwell-sampler inkwell-pager
 stage "Locked CPU tests"
 # Several crates ship an example named bench.
@@ -58,4 +50,15 @@ trap 'rm -f "$artifacts"' EXIT HUP INT TERM
 cargo test --locked -p inkwell-sampler --lib --no-run --message-format=json > "$artifacts"
 sampler=$(python3 -c 'import json,sys; print(next(m["executable"] for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable")))' < "$artifacts")
 sh scripts/check-baseline-isa.sh "$sampler"
+
+# Last because it is the slowest stage: a compile, test or lint error above
+# should not cost a full evaluator run first.
+# CI runs the evaluator tests in its own job with the browser and Pi dependencies.
+if [ "${SKIP_EVAL_TESTS:-0}" = 1 ]; then
+    stage "Unified evaluator suite (skipped)"
+else
+    stage "Unified evaluator suite"
+    python3 -B -m unittest discover -s eval/tests -q
+fi
+
 stage "CPU gate passed"
