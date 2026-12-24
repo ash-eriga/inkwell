@@ -1212,6 +1212,15 @@ fn tools_and_tool_calls_translate_from_the_api_shape() {
         0
     );
     assert!(parse_chat_tools(None, Some(&json!("bogus"))).is_err());
+    let required = parse_chat_tools(
+        Some(&json!([{"type":"function","function":{"name":"get_weather"}}])),
+        Some(&json!("required")),
+    )
+    .expect_err("tool_choice required must be rejected instead of downgraded to auto");
+    assert!(
+        required.contains("required") && required.contains("not supported"),
+        "unexpected error: {required}"
+    );
 
     let calls = parse_api_tool_calls(Some(&[ApiToolCall {
         id: "call_1".to_owned(),
@@ -1274,4 +1283,27 @@ fn a_chunked_body_is_accepted_and_a_huge_one_is_refused() {
     );
     let (status, _, _) = exchange(server.addr, "POST", "/tokenize", &oversized);
     assert_eq!(status, 413);
+}
+
+#[test]
+fn read_body_caps_initial_reservation_and_still_limits_actual_bytes() {
+    use super::http::{initial_body_capacity, read_body, Framing};
+    use super::MAX_BODY_BYTES;
+    assert_eq!(initial_body_capacity(0), 0);
+    assert_eq!(initial_body_capacity(1024), 1024);
+    assert_eq!(initial_body_capacity(MAX_BODY_BYTES), 64 * 1024);
+
+    let mut reader = std::io::Cursor::new(b"hello".to_vec());
+    let framing = Framing { content_len: Some(5), ..Framing::default() };
+    let body = read_body(&mut reader, &framing).expect("body");
+    assert_eq!(body, b"hello");
+
+    let mut empty = std::io::Cursor::new(Vec::new());
+    let short = Framing { content_len: Some(MAX_BODY_BYTES), ..Framing::default() };
+    let err = read_body(&mut empty, &short).expect_err("short body must be rejected");
+    assert_eq!(err.status, 400);
+
+    let over = Framing { content_len: Some(MAX_BODY_BYTES + 1), ..Framing::default() };
+    let err = read_body(&mut empty, &over).expect_err("oversized declared body must be rejected");
+    assert_eq!(err.status, 400);
 }

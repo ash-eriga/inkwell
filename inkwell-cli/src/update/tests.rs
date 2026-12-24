@@ -206,3 +206,159 @@ use super::install::{wrapper_script, refresh_wrapper_to};
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn tool_path_prefers_system_binaries() {
+        let tar = super::verify::tool_path("tar");
+        if std::path::Path::new("/usr/bin/tar").exists() {
+            assert_eq!(tar, PathBuf::from("/usr/bin/tar"));
+        } else if std::path::Path::new("/bin/tar").exists() {
+            assert_eq!(tar, PathBuf::from("/bin/tar"));
+        } else {
+            assert_eq!(tar, PathBuf::from("tar"));
+        }
+        assert_eq!(
+            super::verify::tool_path("inkwell-no-such-tool"),
+            PathBuf::from("inkwell-no-such-tool")
+        );
+    }
+
+    #[test]
+    fn staging_guard_removes_directory_on_drop_unless_disarmed() {
+        let base = std::env::temp_dir().join(format!("inkwell-guard-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create base");
+        let armed = base.join("armed");
+        fs::create_dir(&armed).expect("create armed dir");
+        {
+            let _guard = super::DirCleanup::new(armed.clone());
+            assert!(armed.is_dir());
+        }
+        assert!(!armed.exists(), "armed guard must remove its directory on drop");
+
+        let kept = base.join("kept");
+        fs::create_dir(&kept).expect("create kept dir");
+        {
+            let mut guard = super::DirCleanup::new(kept.clone());
+            guard.disarm();
+            assert!(kept.is_dir());
+        }
+        assert!(kept.exists(), "disarmed guard must leave its directory");
+        fs::remove_dir_all(&base).expect("clean fixture");
+    }
+
+    fn tar_fixture_root(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("inkwell-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("create fixture root");
+        base
+    }
+
+    fn run_tar(args: &[&str]) {
+        let status = Command::new(super::verify::tool_path("tar"))
+            .args(args)
+            .status()
+            .expect("run tar");
+        assert!(status.success(), "tar {args:?} failed");
+    }
+
+    fn write_release_stage(stage: &std::path::Path) {
+        fs::create_dir_all(stage.join("lib")).expect("create lib dir");
+        fs::write(stage.join("inkwell"), b"binary").expect("write binary");
+        fs::write(stage.join("lib/libcudart.so.12"), b"cuda").expect("write libcudart");
+        fs::write(stage.join("lib/CUDA_EULA_NOTICE.txt"), b"notice").expect("write notice");
+    }
+
+    fn pack_stage(stage: &std::path::Path, archive: &std::path::Path) {
+        run_tar(&[
+            "-C",
+            stage.to_str().expect("stage path"),
+            "-czf",
+            archive.to_str().expect("archive path"),
+            ".",
+        ]);
+    }
+
+    #[test]
+    fn tar_manifest_accepts_release_bundle_layout() {
+        let base = tar_fixture_root("manifest-ok");
+        let stage = base.join("stage");
+        write_release_stage(&stage);
+        let archive = base.join("release.tar.gz");
+        pack_stage(&stage, &archive);
+        assert_eq!(super::verify::validate_tar_manifest(&archive), Ok(()));
+        fs::remove_dir_all(&base).expect("clean fixture");
+    }
+
+    #[test]
+    fn tar_manifest_rejects_unexpected_entries_and_missing_binary() {
+        let base = tar_fixture_root("manifest-extra");
+        let stage = base.join("stage");
+        write_release_stage(&stage);
+        fs::write(stage.join("extra.txt"), b"extra").expect("write extra");
+        let archive = base.join("release.tar.gz");
+        pack_stage(&stage, &archive);
+        let err = super::verify::validate_tar_manifest(&archive).unwrap_err();
+        assert!(err.contains("unexpected entry"), "{err}");
+
+        let stage2 = base.join("stage2");
+        fs::create_dir_all(stage2.join("lib")).expect("create lib dir");
+        fs::write(stage2.join("lib/libcudart.so.12"), b"cuda").expect("write libcudart");
+        let archive2 = base.join("release2.tar.gz");
+        pack_stage(&stage2, &archive2);
+        let err = super::verify::validate_tar_manifest(&archive2).unwrap_err();
+        assert!(err.contains("missing inkwell binary"), "{err}");
+        fs::remove_dir_all(&base).expect("clean fixture");
+    }
+
+    #[test]
+    fn tar_manifest_rejects_traversal_and_absolute_paths() {
+        let base = tar_fixture_root("manifest-traversal");
+        let stage = base.join("stage");
+        write_release_stage(&stage);
+        fs::write(stage.join("evil"), b"evil").expect("write evil");
+        let archive = base.join("traversal.tar.gz");
+        run_tar(&[
+            "-C",
+            stage.to_str().expect("stage path"),
+            "-czf",
+            archive.to_str().expect("archive path"),
+            "--transform",
+            "s|^|../|",
+            ".",
+        ]);
+        let err = super::verify::validate_tar_manifest(&archive).unwrap_err();
+        assert!(
+            err.contains("outside the bundle layout") || err.contains("unexpected entry"),
+            "{err}"
+        );
+
+        let outside = base.join("outside");
+        fs::write(&outside, b"outside").expect("write outside");
+        let absolute = base.join("absolute.tar.gz");
+        run_tar(&[
+            "-P",
+            "-czf",
+            absolute.to_str().expect("archive path"),
+            outside.to_str().expect("outside path"),
+        ]);
+        let err = super::verify::validate_tar_manifest(&absolute).unwrap_err();
+        assert!(err.contains("outside the bundle layout"), "{err}");
+        fs::remove_dir_all(&base).expect("clean fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_manifest_rejects_symlinks_and_fifos() {
+        use std::os::unix::fs::symlink;
+        let base = tar_fixture_root("manifest-links");
+        let stage = base.join("stage");
+        write_release_stage(&stage);
+        fs::remove_file(stage.join("inkwell")).expect("remove binary");
+        symlink("/etc/passwd", stage.join("inkwell")).expect("create symlink");
+        let archive = base.join("symlink.tar.gz");
+        pack_stage(&stage, &archive);
+        let err = super::verify::validate_tar_manifest(&archive).unwrap_err();
+        assert!(err.contains("unsupported type 'l'"), "{err}");
+        fs::remove_dir_all(&base).expect("clean fixture");
+    }
