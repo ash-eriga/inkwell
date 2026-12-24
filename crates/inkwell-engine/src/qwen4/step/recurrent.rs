@@ -166,24 +166,13 @@ pub(super) fn deltanet_delta(
         // 4-row groups and folds each group's withheld updates right after it,
         // in ascending order, so every row commits exactly as a serial pass
         // would.
-        if rows == crate::qwen4::MAX_ROWS {
-            k::deltanet_step_multi5_folded(
+        if rows <= crate::qwen4::MAX_ROWS {
+            k::deltanet_step_multi_folded(
                 &st.state,
                 &rows_abi,
                 &st.pending_cur(),
                 &st.pending_prev(),
                 st.pending_slots,
-                k::SSM_N_K_HEAD,
-                k::SSM_N_V_HEAD,
-                ctx.w.config.rms_eps,
-                ctx.compute,
-            )?;
-        } else if rows <= crate::qwen4::MAX_ROWS {
-            k::deltanet_step_multi(
-                &st.state,
-                &rows_abi,
-                &st.pending_cur(),
-                k::DELTANET_PENDING,
                 k::SSM_N_K_HEAD,
                 k::SSM_N_V_HEAD,
                 ctx.w.config.rms_eps,

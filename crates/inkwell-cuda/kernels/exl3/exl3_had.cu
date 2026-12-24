@@ -52,18 +52,36 @@ __global__ void had_in_b_kernel(const float* __restrict__ x, const uint16_t* __r
     if (row >= m || base >= k) return;
     const int e0 = base + lane * 4;
     float v[4];
+    const bool vec4 = (e0 + 3 < k) && ((k & 3) == 0)
+        && ((reinterpret_cast<uintptr_t>(x) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(xh) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(suh) & 7u) == 0);
+    if (vec4) {
+        const float4 xv = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * k + e0));
+        const uint2 su = __ldg(reinterpret_cast<const uint2*>(suh + e0));
+        v[0] = xv.x * __half2float(__ushort_as_half(static_cast<uint16_t>(su.x & 0xffffu)));
+        v[1] = xv.y * __half2float(__ushort_as_half(static_cast<uint16_t>(su.x >> 16)));
+        v[2] = xv.z * __half2float(__ushort_as_half(static_cast<uint16_t>(su.y & 0xffffu)));
+        v[3] = xv.w * __half2float(__ushort_as_half(static_cast<uint16_t>(su.y >> 16)));
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int e = e0 + i;
-        v[i] = (e < k) ? x[static_cast<size_t>(row) * k + e]
-                            * __half2float(__ushort_as_half(suh[e]))
-                       : 0.f;
+        for (int i = 0; i < 4; ++i) {
+            const int e = e0 + i;
+            v[i] = (e < k) ? x[static_cast<size_t>(row) * k + e]
+                                * __half2float(__ushort_as_half(suh[e]))
+                           : 0.f;
+        }
     }
     had128_warp(v, lane * 4);
+    if (vec4) {
+        *reinterpret_cast<float4*>(xh + static_cast<size_t>(row) * k + e0) = make_float4(
+            v[0] * INV_SQRT128, v[1] * INV_SQRT128, v[2] * INV_SQRT128, v[3] * INV_SQRT128);
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int e = e0 + i;
-        if (e < k) xh[static_cast<size_t>(row) * k + e] = v[i] * INV_SQRT128;
+        for (int i = 0; i < 4; ++i) {
+            const int e = e0 + i;
+            if (e < k) xh[static_cast<size_t>(row) * k + e] = v[i] * INV_SQRT128;
+        }
     }
 }
 
@@ -109,33 +127,60 @@ __global__ void had_out_b_kernel(const float* __restrict__ t, const uint16_t* __
     if (row >= m || base >= n) return;
     const int e0 = base + lane * 4;
     float v[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int e = e0 + i;
-        float a = 0.f;
-        if (e < n) {
-            const float* tz = t + static_cast<size_t>(row) * n + e;
-            for (int z = 0; z < nky; ++z) a += tz[static_cast<size_t>(z) * tstride];
+    const bool full = e0 + 3 < n;
+    const bool vec4 = full && ((n & 3) == 0) && ((tstride & 3) == 0)
+        && ((reinterpret_cast<uintptr_t>(t) & 15u) == 0)
+        && ((reinterpret_cast<uintptr_t>(y) & 15u) == 0);
+    if (vec4) {
+        float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+        const float* tz = t + static_cast<size_t>(row) * n + e0;
+        for (int z = 0; z < nky; ++z) {
+            const float4 tv = __ldg(reinterpret_cast<const float4*>(tz + static_cast<size_t>(z) * tstride));
+            acc.x += tv.x;
+            acc.y += tv.y;
+            acc.z += tv.z;
+            acc.w += tv.w;
         }
-        v[i] = a;
+        v[0] = acc.x;
+        v[1] = acc.y;
+        v[2] = acc.z;
+        v[3] = acc.w;
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int e = e0 + i;
+            float a = 0.f;
+            if (e < n) {
+                const float* tz = t + static_cast<size_t>(row) * n + e;
+                for (int z = 0; z < nky; ++z) a += tz[static_cast<size_t>(z) * tstride];
+            }
+            v[i] = a;
+        }
     }
     had128_warp(v, lane * 4);
     if (e0 >= n) return;
-    const bool full = e0 + 3 < n;
-    const uint2 sv = full ? *reinterpret_cast<const uint2*>(svh + e0) : make_uint2(0, 0);
+    const uint2 sv = full ? __ldg(reinterpret_cast<const uint2*>(svh + e0)) : make_uint2(0, 0);
     const float hs[4] = {
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu))),
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16))),
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu))),
         __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16))),
     };
+    if (vec4) {
+        *reinterpret_cast<float4*>(y + static_cast<size_t>(row) * n + e0) = make_float4(
+            __fmul_rn(__fmul_rn(v[0], INV_SQRT128), hs[0]),
+            __fmul_rn(__fmul_rn(v[1], INV_SQRT128), hs[1]),
+            __fmul_rn(__fmul_rn(v[2], INV_SQRT128), hs[2]),
+            __fmul_rn(__fmul_rn(v[3], INV_SQRT128), hs[3]));
+    } else {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const int e = e0 + i;
-        if (e < n)
-            y[static_cast<size_t>(row) * n + e] =
-                __fmul_rn(__fmul_rn(v[i], INV_SQRT128),
-                    full ? hs[i] : __half2float(__ushort_as_half(svh[e])));
+        for (int i = 0; i < 4; ++i) {
+            const int e = e0 + i;
+            if (e < n)
+                y[static_cast<size_t>(row) * n + e] =
+                    __fmul_rn(__fmul_rn(v[i], INV_SQRT128),
+                        full ? hs[i] : __half2float(__ushort_as_half(svh[e])));
+        }
     }
 }
 

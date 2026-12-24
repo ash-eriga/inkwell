@@ -18,6 +18,12 @@ REQUIRED_CUDA_PARITY = frozenset({
     "qkvr_prep_matches_f64_refops",
 })
 ALLOWED_IGNORED_CUDA_TESTS = frozenset({"gemv_kernel_throughput_table"})
+REQUIRED_SMART_MEM_TESTS = frozenset({
+    "smart_mem::tests::cuda_mincore_pin_swaps_drop_evict_and_pressure_leave_no_slab_pages",
+    "smart_mem::direct::cuda::paid_pinned_slots_stay_usable_under_pressure_and_hot_slab_promotes",
+})
+KV_BACKING_FILTER = "qwen4::kv_ram::backing::host_backing_mincore_tracks_commit_release_and_repeated_cycles"
+REQUIRED_KV_BACKING_TESTS = frozenset({KV_BACKING_FILTER})
 
 
 def unique(pattern, source):
@@ -105,16 +111,58 @@ def gpu_receipt(a):
         or any(int(row[4]) for row in statuses)
         or len(passed_ids) != counts["passed"]
     )
+    sm_log = read("smart_mem")
+    sm_statuses = re.findall(
+        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;(?: \d+ measured;)? (\d+) filtered out;", sm_log, re.M
+    )
+    sm_counts = {k: sum(int(row[i]) for row in sm_statuses)
+                 for i, k in enumerate(("passed", "failed", "ignored"), 1)}
+    sm_ok = sm_counts["passed"] > 0 and sm_counts["failed"] == 0 and all(row[0] == "ok" for row in sm_statuses)
+    sm_passed_ids = re.findall(r"^test ([\w:]+) \.\.\. ok$", sm_log, re.M)
+    sm_ignored_ids = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", sm_log, re.M)
+    sm_missing = sorted(REQUIRED_SMART_MEM_TESTS.difference(sm_passed_ids))
+    sm_unexpected_ignored = sorted(sm_ignored_ids)
+    sm_foreign = sorted(name for name in [*sm_passed_ids, *sm_ignored_ids] if not name.startswith("smart_mem::"))
+    sm_incomplete = (
+        not sm_ok
+        or bool(sm_missing)
+        or bool(sm_unexpected_ignored)
+        or bool(sm_foreign)
+        or len(sm_passed_ids) != sm_counts["passed"]
+        or len(sm_ignored_ids) != sm_counts["ignored"]
+    )
+    kv_log = read("kv_backing")
+    kv_statuses = re.findall(
+        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;(?: \d+ measured;)? (\d+) filtered out;", kv_log, re.M
+    )
+    kv_counts = {k: sum(int(row[i]) for row in kv_statuses)
+                 for i, k in enumerate(("passed", "failed", "ignored"), 1)}
+    kv_ok = kv_counts["passed"] > 0 and kv_counts["failed"] == 0 and all(row[0] == "ok" for row in kv_statuses)
+    kv_passed_ids = re.findall(r"^test ([\w:]+) \.\.\. ok$", kv_log, re.M)
+    kv_ignored_ids = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", kv_log, re.M)
+    kv_missing = sorted(REQUIRED_KV_BACKING_TESTS.difference(kv_passed_ids))
+    kv_unexpected_ignored = sorted(kv_ignored_ids)
+    kv_foreign = sorted(name for name in [*kv_passed_ids, *kv_ignored_ids] if name not in REQUIRED_KV_BACKING_TESTS)
+    kv_incomplete = (
+        not kv_ok
+        or bool(kv_missing)
+        or bool(kv_unexpected_ignored)
+        or bool(kv_foreign)
+        or len(kv_passed_ids) != kv_counts["passed"]
+        or len(kv_ignored_ids) != kv_counts["ignored"]
+    )
     devices = []
     for line in read("gpu").splitlines():
         name, total, free = line.rsplit(",", 2)
         devices.append(dict(name=name.strip(), total_mib=int(total), free_mib=int(free)))
     memory = re.search(r"^MemAvailable:\s+(\d+)", read("mem"), re.M)
-    status = "pass" if a.reason == "ok" and cuda_ok and not incomplete and devices and memory else "fail"
+    status = "pass" if a.reason == "ok" and cuda_ok and not incomplete and not sm_incomplete and not kv_incomplete and devices and memory else "fail"
     result = dict(schema_version=1, commit=a.commit, dirty=a.dirty == "true",
                   git_status=read("git-status"), timestamp_utc=timestamp(), gpu=devices,
                   nvcc=read("nvcc").strip(), mem_available_kib=int(memory[1]) if memory else None,
                   cuda_tests=dict(**counts, wall_s=float(a.wall), filter=a.op or None),
+                  smart_mem_tests=dict(**sm_counts, wall_s=float(read("smart_mem-time").strip() or 0), filter="smart_mem::"),
+                  kv_backing_tests=dict(**kv_counts, wall_s=float(read("kv_backing-time").strip() or 0), filter=KV_BACKING_FILTER),
                   cli_parity=a.parity, parity_stdout_sha256=read("hash").strip() or None,
                   peak_vram_mib=int(a.peak) if a.peak else None, status=status, reason=a.reason,
                   binary_path=read("binary-path").strip() or None,
@@ -122,17 +170,47 @@ def gpu_receipt(a):
                   binary_version=read("binary-version").strip() or None,
                   binary_provenance=read("binary-provenance").strip() or None)
     if status == "fail" and a.reason == "ok":
+        reasons = []
         if incomplete:
-            reasons = [f"missing required IDs: {', '.join(missing) or 'none'}"]
+            cuda_reasons = [f"missing required IDs: {', '.join(missing) or 'none'}"]
             if len(ignored_ids) != counts["ignored"]:
-                reasons.append(f"ignored inventory mismatch: {len(ignored_ids)} listed vs {counts['ignored']} reported")
+                cuda_reasons.append(f"ignored inventory mismatch: {len(ignored_ids)} listed vs {counts['ignored']} reported")
             if len(passed_ids) != counts["passed"]:
-                reasons.append(f"passed inventory mismatch: {len(passed_ids)} listed vs {counts['passed']} reported")
+                cuda_reasons.append(f"passed inventory mismatch: {len(passed_ids)} listed vs {counts['passed']} reported")
             if unexpected_ignored:
-                reasons.append(f"unexpected ignored tests: {', '.join(unexpected_ignored)}")
-            result["reason"] = "incomplete native CUDA test inventory; " + "; ".join(reasons)
-        else:
-            result["reason"] = "missing GPU metadata or no passing native CUDA tests"
+                cuda_reasons.append(f"unexpected ignored tests: {', '.join(unexpected_ignored)}")
+            reasons.append("incomplete native CUDA test inventory; " + "; ".join(cuda_reasons))
+        if sm_incomplete:
+            sm_reasons = []
+            if not sm_ok:
+                sm_reasons.append(f"SmartMemory tests did not pass ({sm_counts['passed']} passed, {sm_counts['failed']} failed)")
+            if sm_missing:
+                sm_reasons.append(f"missing required SmartMemory IDs: {', '.join(sm_missing)}")
+            if len(sm_passed_ids) != sm_counts["passed"]:
+                sm_reasons.append(f"SmartMemory passed inventory mismatch: {len(sm_passed_ids)} listed vs {sm_counts['passed']} reported")
+            if len(sm_ignored_ids) != sm_counts["ignored"]:
+                sm_reasons.append(f"SmartMemory ignored inventory mismatch: {len(sm_ignored_ids)} listed vs {sm_counts['ignored']} reported")
+            if sm_unexpected_ignored:
+                sm_reasons.append(f"unexpected ignored SmartMemory tests: {', '.join(sm_unexpected_ignored)}")
+            if sm_foreign:
+                sm_reasons.append(f"non-SmartMemory tests in inventory: {', '.join(sm_foreign)}")
+            reasons.append("incomplete SmartMemory leak test inventory; " + "; ".join(sm_reasons))
+        if kv_incomplete:
+            kv_reasons = []
+            if not kv_ok:
+                kv_reasons.append(f"host KV backing leak test did not pass ({kv_counts['passed']} passed, {kv_counts['failed']} failed)")
+            if kv_missing:
+                kv_reasons.append(f"missing required host KV backing ID: {', '.join(kv_missing)}")
+            if len(kv_passed_ids) != kv_counts["passed"]:
+                kv_reasons.append(f"host KV backing passed inventory mismatch: {len(kv_passed_ids)} listed vs {kv_counts['passed']} reported")
+            if len(kv_ignored_ids) != kv_counts["ignored"]:
+                kv_reasons.append(f"host KV backing ignored inventory mismatch: {len(kv_ignored_ids)} listed vs {kv_counts['ignored']} reported")
+            if kv_unexpected_ignored:
+                kv_reasons.append(f"unexpected ignored host KV backing tests: {', '.join(kv_unexpected_ignored)}")
+            if kv_foreign:
+                kv_reasons.append(f"unexpected tests in host KV backing inventory: {', '.join(kv_foreign)}")
+            reasons.append("incomplete host KV backing leak test inventory; " + "; ".join(kv_reasons))
+        result["reason"] = "; ".join(reasons) if reasons else "missing GPU metadata or no passing native CUDA tests"
     write(a.out, result)
     return 0 if status == "pass" else 1
 

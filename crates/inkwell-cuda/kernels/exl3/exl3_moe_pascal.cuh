@@ -19,7 +19,7 @@ __device__ __forceinline__ void had_out_warp(float* dst, const float* src, const
         const float hi = (q & 1) ? v[2] - v[3] : v[2] + v[3];
         const int e = q * 32 + lane;
         dst[e] = ((q & 2) ? lo - hi : lo + hi) * kInvSqrt128
-            * __half2float(__ushort_as_half(scales[e]));
+            * __half2float(__ushort_as_half(__ldg(&scales[e])));
     }
 }
 
@@ -51,7 +51,7 @@ __global__ void __launch_bounds__(BLOCK, 1024 / BLOCK) gate_split(
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     // Gate and up carry distinct input scales, so their Hadamards cannot share results.
-    if (threadIdx.x < 256) had_in_pairs(x, pairs, n_use, suh, xs, K, NP);
+    had_in_pairs(x, pairs, n_use, suh, xs, K, NP);
     __syncthreads();
 
     for (int idx = threadIdx.x; idx < 512; idx += BLOCK) {

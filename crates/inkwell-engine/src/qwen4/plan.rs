@@ -11,7 +11,15 @@ pub(super) fn build_plan(
     nvfp4: bool,
     prefill_rows: usize,
 ) -> Result<Plan> {
-    let seats = cap.min(inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().kv_seats.max(kv_ram::MIN_SEATS));
+    let cfg_seats = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().kv_seats.max(kv_ram::MIN_SEATS);
+    // Keep <=18K contexts 100% identity-mapped in VRAM; when context overflows
+    // into wave mode (e.g. 64K) without an explicit seat override, cap seats at
+    // 12,288 (6x sparse window) to reclaim ~37 MiB (~48 MoE VRAM bank slots).
+    let seats = if cap > cfg_seats && inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_KV_SEATS").is_none() {
+        cfg_seats.min(12_288)
+    } else {
+        cap.min(cfg_seats)
+    };
     let cfg = &w.config;
     let mut rec = Vec::with_capacity(cfg.n_layer as usize);
     let mut attn = Vec::with_capacity(cfg.n_layer as usize);

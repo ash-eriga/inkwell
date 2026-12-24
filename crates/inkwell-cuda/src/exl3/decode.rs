@@ -1,4 +1,4 @@
-use super::{CudaStream, DeviceSlice, Error, Rate, Result, Shape, dim, inkwell_dense_batchf_launch, inkwell_dense_gemv_batchf, inkwell_dense_gemv_sf_ch2, inkwell_dense_gemv_sf_ch2_dual_ka4, inkwell_dense_had_in_n, inkwell_dense_sgemv_tgt, inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, shape};
+use super::{CudaStream, DeviceSlice, Error, Rate, Result, Shape, dim, inkwell_dense_batchf_launch, inkwell_dense_gemv_batchf, inkwell_dense_gemv_sf_ch2, inkwell_dense_gemv_sf_ch2_dual_ka4, inkwell_dense_had_in_n, inkwell_dense_sgemv_tgt, inkwell_exl3_gemv_had, inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, shape};
 
 /// Dense GEMV kernels stage one input row in a fixed 3,072-float shared
 /// array; must match `SGEMV_DENSE_MAXK` in `exl3_dense_fuse.cu`.
@@ -43,14 +43,8 @@ fn validate_dense_batch(args: &DenseGemvBatchArgs) -> Result<usize> {
 /// [`Error::Invalid`] on unsupported shapes, [`Error::Cuda`] on launch failure.
 #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
 pub fn gemv_m1(
-    trel: &DeviceSlice,
-    xh: &DeviceSlice,
-    t: &DeviceSlice,
-    k: usize,
-    n: usize,
-    rate: Rate,
-    nky: usize,
-    stream: &CudaStream,
+    trel: &DeviceSlice, xh: &DeviceSlice, t: &DeviceSlice,
+    k: usize, n: usize, rate: Rate, nky: usize, stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "exl3_gemv_m1";
     let s = shape(ctx, k, n, rate)?;
@@ -59,28 +53,14 @@ pub fn gemv_m1(
     // validated shape. The nvcc module copy is tried first (fail-closed).
     unsafe {
         if super::q4cubin::gemv_m1(
-            trel.as_const_ptr().cast(),
-            xh.as_f32(),
-            t.as_f32(),
-            s.tk,
-            s.tn,
-            i32::from(rate.ka),
-            i32::from(rate.halfk),
-            nky,
-            stream,
+            trel.as_const_ptr().cast(), xh.as_f32(), t.as_f32(),
+            s.tk, s.tn, i32::from(rate.ka), i32::from(rate.halfk), nky, stream,
         ) {
             return Ok(());
         }
         inkwell_exl3_gemv_m1(
-            trel.as_const_ptr().cast(),
-            xh.as_f32(),
-            t.as_f32(),
-            s.tk,
-            s.tn,
-            i32::from(rate.ka),
-            i32::from(rate.halfk),
-            nky,
-            stream.raw(),
+            trel.as_const_ptr().cast(), xh.as_f32(), t.as_f32(),
+            s.tk, s.tn, i32::from(rate.ka), i32::from(rate.halfk), nky, stream.raw(),
         );
     }
     crate::sys::check_launch(ctx)
@@ -92,15 +72,8 @@ pub fn gemv_m1(
 /// [`Error::Invalid`] on unsupported shapes, [`Error::Cuda`] on launch failure.
 #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
 pub fn gemv_batched(
-    trel: &DeviceSlice,
-    xh: &DeviceSlice,
-    t: &DeviceSlice,
-    nm: usize,
-    k: usize,
-    n: usize,
-    rate: Rate,
-    nky: usize,
-    stream: &CudaStream,
+    trel: &DeviceSlice, xh: &DeviceSlice, t: &DeviceSlice,
+    nm: usize, k: usize, n: usize, rate: Rate, nky: usize, stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "exl3_gemv_mb";
     if !(2..=5).contains(&nm) {
@@ -112,33 +85,55 @@ pub fn gemv_batched(
     // validated shape. The nvcc module copy is tried first (fail-closed).
     unsafe {
         if super::q4cubin::gemv_mb(
-            trel.as_const_ptr().cast(),
-            xh.as_f32(),
-            t.as_f32(),
-            nm,
-            s.tk,
-            s.tn,
-            i32::from(rate.ka),
-            i32::from(rate.halfk),
-            nky,
-            stream,
+            trel.as_const_ptr().cast(), xh.as_f32(), t.as_f32(),
+            nm, s.tk, s.tn, i32::from(rate.ka), i32::from(rate.halfk), nky, stream,
         ) {
             return Ok(());
         }
         inkwell_exl3_gemv_mb(
-            trel.as_const_ptr().cast(),
-            xh.as_f32(),
-            t.as_f32(),
-            nm,
-            s.tk,
-            s.tn,
-            i32::from(rate.ka),
-            i32::from(rate.halfk),
-            nky,
-            stream.raw(),
+            trel.as_const_ptr().cast(), xh.as_f32(), t.as_f32(),
+            nm, s.tk, s.tn, i32::from(rate.ka), i32::from(rate.halfk), nky, stream.raw(),
         );
     }
     crate::sys::check_launch(ctx)
+}
+
+/// Fused decode GEMV + 128-point output Hadamard + `svh` scale for `nky == 1`
+/// and `nm` in `1..=5`. Returns `Ok(true)` if launched or `Ok(false)` when the
+/// rate/shape is unsupported (caller falls back to `gemv` + `had_out`).
+///
+/// # Errors
+/// [`Error::Invalid`] on unsupported shapes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn gemv_fused_had(
+    trel: &DeviceSlice, xh: &DeviceSlice, svh: &DeviceSlice, y: &DeviceSlice,
+    nm: usize, k: usize, n: usize, rate: Rate, stream: &CudaStream,
+) -> Result<bool> {
+    let ctx = "exl3_gemv_had";
+    if !(1..=5).contains(&nm) || rate.halfk || !(4..=6).contains(&rate.ka) {
+        return Ok(false);
+    }
+    let s = shape(ctx, k, n, rate)?;
+    if s.tn < 32 {
+        return Ok(false);
+    }
+    let nm = dim(ctx, "nm", nm)?;
+    // SAFETY: slices are live device buffers sized by the caller for the
+    // validated shape. The nvcc module copy is tried first (fail-closed).
+    let launched = unsafe {
+        super::q4cubin::gemv_had(
+            trel.as_const_ptr().cast(), xh.as_f32(), svh.as_const_ptr().cast(), y.as_f32(),
+            nm, s.tk, s.tn, i32::from(rate.ka), i32::from(rate.halfk), stream,
+        ) || inkwell_exl3_gemv_had(
+            trel.as_const_ptr().cast(), xh.as_f32(), svh.as_const_ptr().cast(), y.as_f32(),
+            nm, s.tk, s.tn, i32::from(rate.ka), i32::from(rate.halfk), stream.raw(),
+        ) == 1
+    };
+    if !launched {
+        return Ok(false);
+    }
+    crate::sys::check_launch(ctx)?;
+    Ok(true)
 }
 
 /// One member projection of a fused dense GEMV batch (mirrors master's

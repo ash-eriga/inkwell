@@ -91,13 +91,22 @@ finish() {
     fi
     exit "$rc"
 }
+cuda_lib=
 if ! command -v nvcc >/dev/null; then
     for d in "${INKWELL_CUDA_HOME:-}" "${CUDA_HOME:-}" /opt/cuda /usr/local/cuda; do
         if [[ -n $d && -x $d/bin/nvcc ]]; then
             PATH="$d/bin:$PATH"
+            cuda_lib="$d/targets/x86_64-linux/lib"
             break
         fi
     done
+fi
+if [[ -z $cuda_lib ]]; then
+    nvcc_path=$(command -v nvcc || true)
+    if [[ -n $nvcc_path ]]; then
+        candidate="$(dirname "$(dirname "$nvcc_path")")/targets/x86_64-linux/lib"
+        if [[ -d $candidate ]]; then cuda_lib=$candidate; fi
+    fi
 fi
 printf '%s\n' "$bin" > "$work/binary-path"
 [[ -f $bin && -x $bin ]] || finish 5 "binary missing or not executable: $bin"
@@ -132,6 +141,20 @@ wall=$(<"$work/time")
 cat "$work/cuda-stderr"
 cat "$work/cuda"
 ((rc == 0)) || finish 6 "native CUDA tests failed"
+sm_env=()
+if [[ -n $cuda_lib ]]; then
+    sm_env=(env "LD_LIBRARY_PATH=$cuda_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}")
+fi
+sm_rc=0
+{ time "${sm_env[@]}" cargo test --locked --release "-j$jobs" "${target[@]}" -p inkwell-engine --lib smart_mem:: -- --test-threads=1 >"$work/smart_mem" 2>"$work/smart_mem-stderr"; } 2>"$work/smart_mem-time" || sm_rc=$?
+cat "$work/smart_mem-stderr"
+cat "$work/smart_mem"
+((sm_rc == 0)) || finish 6 "SmartMemory leak tests failed"
+kv_rc=0
+{ time "${sm_env[@]}" cargo test --locked --release "-j$jobs" "${target[@]}" -p inkwell-engine --lib qwen4::kv_ram::backing::host_backing_mincore_tracks_commit_release_and_repeated_cycles -- --exact --test-threads=1 >"$work/kv_backing" 2>"$work/kv_backing-stderr"; } 2>"$work/kv_backing-time" || kv_rc=$?
+cat "$work/kv_backing-stderr"
+cat "$work/kv_backing"
+((kv_rc == 0)) || finish 6 "host KV backing leak test failed"
 if ((skip)); then
     parity=skipped
 else

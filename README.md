@@ -4,6 +4,8 @@
 
 ## Verified Benchmarks
 
+### Historical Reference (`4438580`)
+
 Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, SATA SSD, Qwen 4 35B-A3B EXL3 `v2-12GB`, `nvfp4_ram`, MTP-4, and exact FP64 norms. All runs met the reserves used for these measurements (3,072 MiB RAM and 1,120 MiB VRAM) with 0 MiB process swap. Cold Q1 is the first measured request after evaluator warmup.
 
 | Benchmark | Workload and checks | Result |
@@ -12,13 +14,36 @@ Measured on `4438580` at `ctx=4096`: GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB 
 | `prefill-turn-v1` | 1,484 non-cyclic real tokens; 0 cached prefix tokens; 6/6 ID extractions | **252.29 tok/s warm** (Q2–Q4 median, 0 B SSD reads); **122.69 tok/s cold Q1** |
 | `pi-html-v1` | Pi 1.10.0 three-turn HTML bug fix; 79/79 Chromium desktop/mobile checks | **20.47 s end to end**; **1.02 s final visible TTFT** |
 
+### What's New in v0.2.5 (GTX 1060 6 GB Diagnostics)
+
+Local paired `eval/evaluator.py diagnostic` and `inkwell bench` runs on GTX 1060 6 GB (`sm_61`, CUDA 12.6), 16 GiB RAM, active desktop session. These are diagnostic comparisons, not official reward runs (see [the benchmark policy](docs/BENCHMARK_POLICY.md)). Sampling for `inkwell bench`: `--effort none --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.05 --seed 42`.
+
+**Earlier paired A/B vs v0.2.0 (`4abacdee2f6e`)** on master `8f375b5a435e` (a pre-#35 ancestor of v0.2.5), measured on the same machine and session:
+
+- **Qwen4-35B-A3B EXL3 at 4K (`ctx=4096`):** warm `inkwell bench` improved **+28.1% decode** (`40.6` vs `31.7 tok/s`) and **+19.2% prefill** (`232.9` vs `195.4 tok/s`) on `v2-12GB`. A dedicated RAM-resident 4K bench (`--profile dedicated --require-ram`, 512-token prompt, 2 passes) measured **44.6 tok/s median decode** / **293.2 tok/s prefill** with **0 SSD reads**. On `v3-12GB`, warm decode improved **+30.0%** (`43.8` vs `33.7 tok/s`) and prefill **+18.9%** (`261.2` vs `219.6 tok/s`).
+- **Inkling-2-Mini at 4K:** chunked prefill measured **4.89×** faster (`84.1` vs `17.2 tok/s`) and decode **+6.3%** (`15.2` vs `14.3 tok/s`), cutting total benchmark time from `190.5 s` to `97.1 s`. PR #35 does not modify Inkling kernels.
+- **`pi-html-v1` (diagnostic):** end-to-end time fell **-16.9%** (`33.0 s` vs `39.8 s`) with an identical passing HTML artifact.
+
+**Final v0.2.5 measurements** (4K/64K dedicated rows measured on the code-identical PR #36 binary `6046499444e7`; desktop and v3 rows measured on the earlier `3efdd433c527` run; 512-token code prompt for 4K, 60,000-token code prompt for 64K, `--max-tokens 256`, 1 warmup + 4 passes for 4K, 2 passes for 64K):
+
+- **Qwen4-35B-A3B `v2-12GB` 4K:** `--profile dedicated` on PR #36 measured **46.0 tok/s median decode** (`42.6–46.3` across four passes) and **324.6 tok/s mean prefill** (peak **334.1**), `ram=10240/10240 (all)`, `ssd_reads=0`, peak process swap `1745.5 MiB` (transient; `193 MiB` at end). Earlier `3efdd433c527` desktop: `--profile desktop --kv-mode nvfp4_ram` measured **42.0 tok/s median decode** (`41.5–42.2`) and **305.3 tok/s mean prefill** (peak **312.1**), `ssd_reads=0`, `2.8 MiB` process swap.
+- **Qwen4-35B-A3B `v2-12GB` 64K (`ctx=65536`):** `--profile dedicated` on PR #36 pass 0 `31.4 tok/s decode / 260.3 tok/s prefill`, pass 1 `33.4 / 262.9`; **33.4 tok/s median decode** / **261.6 tok/s mean prefill**, `ram=10240/10240 (all)`, `ssd_reads=0`, peak process swap `267.3 MiB` (transient; `29.3 MiB` at end). Earlier `3efdd433c527` desktop: `--profile desktop --kv-mode nvfp4_ram` pass 0 `16.1 / 192.6`, pass 1 `20.4 / 227.0`; **20.4 tok/s median decode** / **209.8 tok/s mean prefill**, `ssd_reads=51574`, `0 MiB` swap. The fixed binary completes the 60K desktop run that previously thrashed.
+- **Qwen4-35B-A3B `v3-12GB` 4K (earlier `3efdd433c527`):** `--profile dedicated` median **43.4 tok/s decode** / mean **296.6 tok/s prefill** (peak **303.4**) with `15.6 MiB` swap and `ssd_reads=0`; `--profile desktop --kv-mode nvfp4_ram` median **43.4 tok/s decode** / mean **309.7 tok/s prefill** (peak **322.6**), `ssd_reads=3`, `0 MiB` swap.
+- **`SmartMemory` pin-swap leak fix:** `promote_if_hot` now always discards the promoted slot's anonymous slab pages. On `v2-12GB` 64K dedicated the old binary swapped `2.57 GiB`, read experts from the SSD `17,832` times, and measured `19.6` median decode / `197.6` mean prefill; the fixed run is the 64K dedicated row above. A deterministic `mincore(2)` slab-residency suite in `smart_mem/tests.rs` now enforces that every free and pinned slot holds zero resident slab pages and live unpinned slots hold exactly their page count across admit/evict/drop/reclaim/pressure cycles and `RamActive`/`RamConstrained` pin swaps. It runs GPU-free in `scripts/verify-cpu.sh` (pre-fix code fails immediately: `pinned slot 2 retains 16 slab pages`) and natively in `scripts/verify-gpu.sh` with the CUDA pinned pool.
+- **PR #35 Pascal kernel and long-context staging gains:** lossless `sm_61` EXL3/MoE/attention/DeltaNet kernel and paging work (zero fast-math, byte-exact greedy parity) reported paired A/B **+5.3% to +10.5%** 4K dedicated decode (`45.2–47.8` vs `39.2–45.4 tok/s`) and up to **+25.8%** 16K prefill (`267.5` vs `212.7 tok/s`).
+- **Multi-GPU forward compatibility:** release binaries now bundle native `sm_61` SASS plus embedded PTX (verified with `CUDA_FORCE_PTX_JIT=1`), and both the Clang and nvcc paths honor single or comma-separated `INKWELL_CUDA_ARCH` values. This fixes the `sm_61`-only release binary failure reported in [#29](https://github.com/ash-eriga/inkwell/issues/29).
+
+### Community Field Reports
+
+- [RTX 2060 6 GB (`sm_75`) Qwen4-35B-A3B EXL3 `v3-12GB` field report](docs/field-report-2026-12-21-rtx2060-qwen4.md) by `@CtrlStackOnX`: a diagnostic v0.2.0 source-build run on an RTX 2060 6 GB (`sm_75`) and Pentium G3258 (no AVX2), covering 512→64K context (`428.0 tok/s` prefill / `20.1 tok/s` decode at 64K, `ssd_reads=0`), 128K needle-at-depth retrieval (15/60/75%), and tool calling (10/12).
+
 ## Quick Install (Linux x86_64 · CUDA 12)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ash-eriga/inkwell/master/install.sh | sh
 ```
 
-Release packages bundle the CUDA 12 runtime and require a compatible NVIDIA driver. Updates and rollbacks are built in:
+Release packages bundle the CUDA 12 runtime plus native `sm_61` SASS and embedded PTX for newer NVIDIA GPUs (`sm_75+`), and require a compatible NVIDIA driver. Updates and rollbacks are built in:
 
 ```bash
 inkwell update              # download latest release, verify SHA-256, swap atomically
@@ -111,7 +136,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 
 ## Verification and Benchmarks
 
-Run the CPU tests, evaluator unit tests, strict Clippy, and baseline ISA checks without CUDA:
+Run the CPU tests, deterministic `SmartMemory` `mincore(2)` leak suite, evaluator unit tests, strict Clippy, and baseline ISA checks without CUDA:
 
 ```sh
 sh scripts/verify-cpu.sh
@@ -121,7 +146,7 @@ The evaluator tests require the dependencies listed in
 [`eval/README.md`](eval/README.md). Set `SKIP_EVAL_TESTS=1` to skip them, for
 example in a CI job that runs them separately.
 
-On a CUDA host, verify native tests and greedy CLI parity. The build uses `INKWELL_NVCC_CXX`, then `CXX`, then `g++` on PATH. Set `INKWELL_NVCC_CXX` if the default compiler is incompatible with your CUDA toolkit.
+On a CUDA host, verify native tests, the deterministic `SmartMemory` and host KV backing `mincore(2)` leak suites against the real CUDA pinned pool, and greedy CLI parity. The build uses `INKWELL_NVCC_CXX`, then `CXX`, then `g++` on PATH. Set `INKWELL_NVCC_CXX` if the default compiler is incompatible with your CUDA toolkit.
 
 ```sh
 scripts/verify-gpu.sh --model /path/to/checkpoint --inkwell-bin ./target/release/inkwell

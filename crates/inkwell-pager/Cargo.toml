@@ -1,6 +1,6 @@
 [package]
 name = "inkwell-pager"
-version = "0.2.0"
+version = "0.2.5"
 edition = "2021"
 description = "Inkwell V0.2 expert pager: LFU pool, O(1) class buckets, speculative prefetch"
 

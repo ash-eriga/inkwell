@@ -48,7 +48,7 @@ impl PleDev {
         Ok(Self {
             hist: [a, b],
             live: 0,
-            cache: vec![None; 65_536],
+            cache: vec![None; 131_072],
             stage: PinnedRing::new(STAGE_BYTES, STAGE_BYTES)?.alloc(STAGE_BYTES)?,
             copied: CudaEvent::dependency()?,
             pending: false,
@@ -143,6 +143,48 @@ fn tail(committed: &[u32], prefix: &[u32]) -> ([u32; 2], usize) {
         out[start] = token;
     }
     (out, start)
+}
+
+/// Issue asynchronous OS readahead (`MADV_WILLNEED`) for any uncached n-gram
+/// rows needed by `token` (preceded by `committed` then `prefix`).
+pub fn prefetch_token(
+    w: &Weights,
+    plan: &super::Plan,
+    committed: &[u32],
+    prefix: &[u32],
+    token: u32,
+) {
+    let (Some(ple), Some(ng), Some(dev)) = (&w.global.ple, &w.dir.ngram, &plan.ple) else {
+        return;
+    };
+    let (prev, start) = tail(committed, prefix);
+    let ctx = window(token, &prev[start..], ple.eos);
+    let ids = indices(&ctx, &ple.layer_multipliers, &ple.head_vocab_sizes, &ple.head_offsets);
+    let shard_rows = u64::from(ng.shard_rows);
+    for id in ids {
+        let global = u64::from(id);
+        let slot = id as usize % dev.cache.len();
+        if cached_row(&dev.cache[slot], global).is_some() {
+            continue;
+        }
+        let shard = usize::try_from(global / shard_rows).unwrap_or(0);
+        let tre = &w.dir.tensors()[ng.shards[shard.min(ng.shards.len() - 1)] as usize];
+        let at = nlen(global % shard_rows) * ROW_WORDS * 2;
+        let _ = w.dir.advise_willneed_offset(tre, at, 66);
+    }
+}
+
+/// Issue asynchronous OS readahead (`MADV_WILLNEED`) for any uncached n-gram
+/// rows across `rows_tokens` so SSD reads overlap Layer 0 on the GPU.
+pub fn prefetch_rows(
+    w: &Weights,
+    plan: &super::Plan,
+    committed: &[u32],
+    rows_tokens: &[u32],
+) {
+    for (r, &token) in rows_tokens.iter().enumerate() {
+        prefetch_token(w, plan, committed, &rows_tokens[..r], token);
+    }
 }
 
 fn fill(

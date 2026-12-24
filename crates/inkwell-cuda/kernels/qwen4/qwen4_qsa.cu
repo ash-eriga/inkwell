@@ -83,6 +83,87 @@ __global__ void q4_qsa_score_q8_kernel(const unsigned char* __restrict__ idx,
     }
 }
 
+// Specialized 2-row QSA scorer: unpacks each Q8_0 pool key once for both rows,
+// preserving exact per-lane/per-head __fadd_rn/__fmul_rn rounding order.
+__global__ void q4_qsa_score_q8_m2_kernel(const unsigned char* __restrict__ idx,
+                                          const float* __restrict__ q,
+                                          float* __restrict__ score, int n_pool, float scale,
+                                          const int* pools) {
+    constexpr int DH = 128, ROW = 136, LANES = 8, POOLS = 16;
+    __align__(16) __shared__ unsigned char srow[POOLS * ROW];
+    __shared__ float sq0[4 * DH];
+    __shared__ float sq1[4 * DH];
+    const int base = blockIdx.x * POOLS;
+    const int v0 = pools[0], v1 = pools[1];
+    const int vmax = max(v0, v1);
+    if (base >= vmax) return;
+    const int bytes = min(POOLS, n_pool - base) * ROW;
+    const unsigned char* src = idx + (long long)base * ROW;
+    const int t = threadIdx.x, lane = t & (LANES - 1), slot = t / LANES;
+    const int p = base + slot;
+    for (int i = t * 4; i < bytes; i += POOLS * LANES * 4) {
+        *reinterpret_cast<unsigned int*>(&srow[i]) =
+            __ldg(reinterpret_cast<const unsigned int*>(&src[i]));
+    }
+    for (int i = t; i < 4 * DH; i += POOLS * LANES) {
+        sq0[i] = q[i];
+        sq1[i] = q[4 * DH + i];
+    }
+    __syncthreads();
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    float b0 = 0.f, b1 = 0.f, b2 = 0.f, b3 = 0.f;
+    if (p < vmax) {
+        const unsigned char* row = &srow[slot * ROW];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const unsigned char* blk = row + b * 34;
+            const float d = __half2float(*reinterpret_cast<const __half*>(blk));
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                const int i = b * 32 + g * 8 + lane;
+                const float kv = __fmul_rn((float)*(const signed char*)(blk + 2 + g * 8 + lane), d);
+                a0 = __fadd_rn(a0, __fmul_rn(sq0[0 * DH + i], kv));
+                a1 = __fadd_rn(a1, __fmul_rn(sq0[1 * DH + i], kv));
+                a2 = __fadd_rn(a2, __fmul_rn(sq0[2 * DH + i], kv));
+                a3 = __fadd_rn(a3, __fmul_rn(sq0[3 * DH + i], kv));
+                b0 = __fadd_rn(b0, __fmul_rn(sq1[0 * DH + i], kv));
+                b1 = __fadd_rn(b1, __fmul_rn(sq1[1 * DH + i], kv));
+                b2 = __fadd_rn(b2, __fmul_rn(sq1[2 * DH + i], kv));
+                b3 = __fadd_rn(b3, __fmul_rn(sq1[3 * DH + i], kv));
+            }
+        }
+    }
+    float h0 = 0.f, h1 = 0.f, h2 = 0.f, h3 = 0.f;
+    float g0 = 0.f, g1 = 0.f, g2 = 0.f, g3 = 0.f;
+#pragma unroll
+    for (int i = 0; i < LANES; ++i) {
+        h0 = __fadd_rn(h0, __shfl_sync(0xffffffffu, a0, i, LANES));
+        h1 = __fadd_rn(h1, __shfl_sync(0xffffffffu, a1, i, LANES));
+        h2 = __fadd_rn(h2, __shfl_sync(0xffffffffu, a2, i, LANES));
+        h3 = __fadd_rn(h3, __shfl_sync(0xffffffffu, a3, i, LANES));
+        g0 = __fadd_rn(g0, __shfl_sync(0xffffffffu, b0, i, LANES));
+        g1 = __fadd_rn(g1, __shfl_sync(0xffffffffu, b1, i, LANES));
+        g2 = __fadd_rn(g2, __shfl_sync(0xffffffffu, b2, i, LANES));
+        g3 = __fadd_rn(g3, __shfl_sync(0xffffffffu, b3, i, LANES));
+    }
+    if (lane == 0) {
+        if (p < v0) {
+            float sum = __fadd_rn(0.f, fmaxf(h0, 0.f));
+            sum = __fadd_rn(sum, fmaxf(h1, 0.f));
+            sum = __fadd_rn(sum, fmaxf(h2, 0.f));
+            sum = __fadd_rn(sum, fmaxf(h3, 0.f));
+            score[p] = __fmul_rn(sum, scale);
+        }
+        if (p < v1) {
+            float sum = __fadd_rn(0.f, fmaxf(g0, 0.f));
+            sum = __fadd_rn(sum, fmaxf(g1, 0.f));
+            sum = __fadd_rn(sum, fmaxf(g2, 0.f));
+            sum = __fadd_rn(sum, fmaxf(g3, 0.f));
+            score[(long long)n_pool + p] = __fmul_rn(sum, scale);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic top-k over `n_pool` scores.
 //
@@ -108,36 +189,46 @@ __global__ void q4_qsa_topk_kernel(const float* __restrict__ scores, int n, int 
         out += (long long)blockIdx.x * n_top;
         n = pools[blockIdx.x];
     }
+    constexpr int MAX_CAND = 2048;
     __shared__ int hist[256];
+    __shared__ int warp_sum[8];
     __shared__ int warp_gt[32], warp_eq[32];
     __shared__ int total_gt, total_eq;
     __shared__ unsigned int prefix;
     __shared__ int remaining;
+    __shared__ int cand_total;
+    __shared__ int cand_n;
+    __shared__ unsigned int s_cand[MAX_CAND];
 
     if (threadIdx.x == 0) {
         prefix = 0u;
         remaining = n_top;
         total_gt = total_eq = 0;
+        cand_total = 0;
+        cand_n = 0;
     }
     __syncthreads();
 
     const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
     const int limit = (n + 1023) & ~1023;
+    bool use_shared = false;
+
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int b = threadIdx.x; b < 256; b += blockDim.x) {
-            hist[b] = 0;
+        if (threadIdx.x < 256) {
+            hist[threadIdx.x] = 0;
         }
         __syncthreads();
         const unsigned int mask = shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
         const unsigned int want = prefix;
-        if (shift >= 16) {
+        if (shift == 24) {
             // Warp-aggregate top-byte histogram updates: exponent clustering on
             // Pascal sm_61 serializes 32-lane shared atomics onto 1-2 bins.
             for (int i = threadIdx.x; i < limit; i += blockDim.x) {
                 const bool valid = i < n;
                 const unsigned int key = valid ? q4_order_key(__ldg(&scores[i])) : 0u;
-                const unsigned int bin = (key >> shift) & 0xFFu;
-                unsigned int m = __ballot_sync(0xffffffffu, valid && (key & mask) == want);
+                const unsigned int bin = (key >> 24) & 0xFFu;
+                unsigned int m = __ballot_sync(0xffffffffu, valid);
                 while (m) {
                     const int leader = __ffs(m) - 1;
                     const unsigned int leader_bin = __shfl_sync(0xffffffffu, bin, leader);
@@ -149,6 +240,26 @@ __global__ void q4_qsa_topk_kernel(const float* __restrict__ scores, int n, int 
                     m &= ~same;
                 }
             }
+        } else if (shift == 8 && cand_total <= MAX_CAND) {
+            // Fuse pass-3 histogram with compacting surviving keys into shared
+            // memory so pass 4 (shift == 0) performs zero global reads.
+            for (int i = threadIdx.x; i < n; i += blockDim.x) {
+                const unsigned int key = q4_order_key(__ldg(&scores[i]));
+                if ((key & mask) == want) {
+                    const int pos = atomicAdd(&cand_n, 1);
+                    if (pos < MAX_CAND) s_cand[pos] = key;
+                    atomicAdd(&hist[(key >> 8) & 0xFFu], 1);
+                }
+            }
+            use_shared = true;
+        } else if (shift == 0 && use_shared) {
+            const int cn = cand_n;
+            for (int i = threadIdx.x; i < cn; i += blockDim.x) {
+                const unsigned int key = s_cand[i];
+                if ((key & mask) == want) {
+                    atomicAdd(&hist[key & 0xFFu], 1);
+                }
+            }
         } else {
             for (int i = threadIdx.x; i < n; i += blockDim.x) {
                 const unsigned int key = q4_order_key(__ldg(&scores[i]));
@@ -158,26 +269,47 @@ __global__ void q4_qsa_topk_kernel(const float* __restrict__ scores, int n, int 
             }
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            int cum = 0;
-            int chosen = 0;
-            for (int b = 255; b >= 0; --b) {
-                const int c = hist[b];
-                if (cum + c >= remaining) {
-                    chosen = b;
-                    break;
-                }
-                cum += c;
+
+        // Parallel 256-bin descending prefix scan (t = 0 is bin 255).
+        const int rem = remaining;
+        int b = 0, c = 0, s = 0;
+        if (threadIdx.x < 256) {
+            b = 255 - threadIdx.x;
+            c = hist[b];
+            s = c;
+#pragma unroll
+            for (int delta = 1; delta < 32; delta <<= 1) {
+                const int p = __shfl_up_sync(0xffffffffu, s, delta);
+                if (lane >= delta) s += p;
             }
-            prefix |= (unsigned int)chosen << shift;
-            remaining -= cum;
+            if (lane == 31) warp_sum[warp] = s;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            int ws = lane < 8 ? warp_sum[lane] : 0;
+#pragma unroll
+            for (int delta = 1; delta < 8; delta <<= 1) {
+                const int p = __shfl_up_sync(0xffffffffu, ws, delta);
+                if (lane >= delta) ws += p;
+            }
+            if (lane < 8) warp_sum[lane] = ws;
+        }
+        __syncthreads();
+        if (threadIdx.x < 256) {
+            const int base_w = warp > 0 ? warp_sum[warp - 1] : 0;
+            const int incl = base_w + s;
+            const int excl = incl - c;
+            if (excl < rem && incl >= rem) {
+                prefix |= (unsigned int)b << shift;
+                remaining = rem - excl;
+                cand_total = c;
+            }
         }
         __syncthreads();
     }
 
     // Radix leaves the tie allowance in remaining. Scan both predicates in
     // index order, clipping only the equal-key prefix at that allowance.
-    const int warp = threadIdx.x >> 5;
     const unsigned lower = (1u << lane) - 1;
     const int quota = remaining;
     for (int chunk = 0; chunk < n; chunk += 1024) {
@@ -437,8 +569,13 @@ void inkwell_qwen4_qsa_rows(const void* idx, const float* q, const int* pools,
                              float* scores, int* top, int rows, int stride, float scale,
                              void* stream) {
     const auto s = (cudaStream_t)stream;
-    q4_qsa_score_q8_kernel<<<q4_blocks(stride, 16), 128, 0, s>>>(
-        (const unsigned char*)idx, q, scores, stride, scale, pools, rows);
+    if (rows == 2) {
+        q4_qsa_score_q8_m2_kernel<<<q4_blocks(stride, 16), 128, 0, s>>>(
+            (const unsigned char*)idx, q, scores, stride, scale, pools);
+    } else {
+        q4_qsa_score_q8_kernel<<<q4_blocks(stride, 16), 128, 0, s>>>(
+            (const unsigned char*)idx, q, scores, stride, scale, pools, rows);
+    }
     q4_qsa_topk_kernel<<<rows, 1024, 0, s>>>(scores, stride, 512, top, pools);
 }
 

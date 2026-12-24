@@ -242,6 +242,26 @@ template __global__ void exl3::sgemv::gemv_s_rate<5, 4, 0>(const uint32_t*, cons
 template __global__ void exl3::sgemv::gemv_s_rate<5, 5, 0>(const uint32_t*, const float*, float*, int, int);
 template __global__ void exl3::sgemv::gemv_s_rate<5, 6, 0>(const uint32_t*, const float*, float*, int, int);
 
+#define Q4C_GEMV_HAD_WRAPPERS(NC) \
+    extern "C" __global__ void __launch_bounds__(256, (NC) == 1 ? 8 : 4) q4c_gemv_had_m##NC##_k4( \
+        const uint32_t* trel, const float* xh, const uint16_t* svh, float* y, int tk, int tn) { \
+        exl3::sgemv::gemv_s_body<NC, 4, 0, true>(trel, xh, y, tk, tn, 4, 0, svh); \
+    } \
+    extern "C" __global__ void __launch_bounds__(256, (NC) == 1 ? 8 : 4) q4c_gemv_had_m##NC##_k5( \
+        const uint32_t* trel, const float* xh, const uint16_t* svh, float* y, int tk, int tn) { \
+        exl3::sgemv::gemv_s_body<NC, 5, 0, true>(trel, xh, y, tk, tn, 5, 0, svh); \
+    } \
+    extern "C" __global__ void __launch_bounds__(256, (NC) == 1 ? 8 : 4) q4c_gemv_had_m##NC##_k6( \
+        const uint32_t* trel, const float* xh, const uint16_t* svh, float* y, int tk, int tn) { \
+        exl3::sgemv::gemv_s_body<NC, 6, 0, true>(trel, xh, y, tk, tn, 6, 0, svh); \
+    }
+Q4C_GEMV_HAD_WRAPPERS(1)
+Q4C_GEMV_HAD_WRAPPERS(2)
+Q4C_GEMV_HAD_WRAPPERS(3)
+Q4C_GEMV_HAD_WRAPPERS(4)
+Q4C_GEMV_HAD_WRAPPERS(5)
+#undef Q4C_GEMV_HAD_WRAPPERS
+
 template __global__ void exl3::q4_moe_gate_up_rate<1, 2>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
 template __global__ void exl3::q4_moe_gate_up_rate<1, 3>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
 template __global__ void exl3::q4_moe_gate_up_rate<1, 4>(const uint8_t*, long long, const int*, const int*, const int*, const int*, const float*, float*, float*, int, int, int, int, int, int, long long, long long, long long, long long, long long, long long);
@@ -278,6 +298,7 @@ struct Q4cState {
     CUfunction moe_gu[5] = {};       // NP 1..5
     CUfunction moe_dn[5] = {};
     CUfunction gemv_rate[5][5] = {};
+    CUfunction gemv_had[5][3] = {};
     CUfunction moe_gu_rate[5][3] = {};
     CUfunction moe_gu_split[5][2] = {};
     CUfunction moe_dn_fast[5][2] = {};
@@ -391,6 +412,16 @@ extern "C" int inkwell_q4c_init() {
     for (int row = 0; row < 5; ++row)
         for (int rate = 0; rate < 5; ++rate)
             ok &= (g_q4c.gemv_rate[row][rate] = find(g_q4c.mod, dense_rate_names[row][rate])) != nullptr;
+    static const char* gemv_had_names[5][3] = {
+        {"q4c_gemv_had_m1_k4", "q4c_gemv_had_m1_k5", "q4c_gemv_had_m1_k6"},
+        {"q4c_gemv_had_m2_k4", "q4c_gemv_had_m2_k5", "q4c_gemv_had_m2_k6"},
+        {"q4c_gemv_had_m3_k4", "q4c_gemv_had_m3_k5", "q4c_gemv_had_m3_k6"},
+        {"q4c_gemv_had_m4_k4", "q4c_gemv_had_m4_k5", "q4c_gemv_had_m4_k6"},
+        {"q4c_gemv_had_m5_k4", "q4c_gemv_had_m5_k5", "q4c_gemv_had_m5_k6"},
+    };
+    for (int row = 0; row < 5; ++row)
+        for (int idx = 0; idx < 3; ++idx)
+            ok &= (g_q4c.gemv_had[row][idx] = find(g_q4c.mod, gemv_had_names[row][idx])) != nullptr;
     for (int row = 0; row < 5; ++row)
         for (int rate = 0; rate < 3; ++rate)
             ok &= (g_q4c.moe_gu_rate[row][rate] = find(g_q4c.mod, gate_rate_names[row][rate])) != nullptr;
@@ -509,6 +540,23 @@ extern "C" int inkwell_q4c_gemv_mb(const void* trel, const void* xh, void* t, in
                == CUDA_SUCCESS ? 1 : 0;
 }
 
+// Fused EXL3 decode GEMV + 128-point output Hadamard + svh scale (nky == 1,
+// M = 1..5, KA = 4..6, H = 0).
+extern "C" int inkwell_q4c_gemv_had(const void* trel, const void* xh, const void* svh, void* y,
+                                    int nm, int tk, int tn, int ka, int halfk, void* stream) {
+    if (!Q4C_READY || nm < 1 || nm > 5 || halfk != 0 || ka < 4 || ka > 6 || tn < 32) return 0;
+    if (exl3::sgemv::decode_dp4a_enabled()) return 0;
+    const size_t smem = exl3::sgemv::sgemv_dense_had_smem_bytes(nm, ka, halfk, tk);
+    if (smem + static_cast<size_t>(nm) * 32 > 48 * 1024) return 0;
+    const CUfunction f = g_q4c.gemv_had[nm - 1][ka - 4];
+    if (!f) return 0;
+    void* kp[6] = {&trel, &xh, &svh, &y, &tk, &tn};
+    const unsigned gx = static_cast<unsigned>((tn + 7) / 8);
+    return cuLaunchKernel(f, gx, 1, 1, 256, 1, 1, static_cast<unsigned>(smem),
+                          static_cast<CUstream>(stream), kp, nullptr)
+               == CUDA_SUCCESS ? 1 : 0;
+}
+
 // Fused routed-expert MoE gate/up (mirrors exl3_moe_fused.cu's launch_gu).
 extern "C" int inkwell_q4c_moe_gu(const void* bank, long long slot_bytes,
                                   const int* item_slot, const int* item_pairs,
@@ -526,7 +574,7 @@ extern "C" int inkwell_q4c_moe_gu(const void* bank, long long slot_bytes,
     const int rate = exl3::gate_rate_index(ka, halfk);
     if (k == 2048 && n == 512 && halfk == 0 && (ka == 2 || ka == 4)) {
         const CUfunction split = g_q4c.moe_gu_split[np - 1][ka / 2 - 1];
-        const int cpb = (n_items >= 10) ? 4 : (n_items >= 5 ? 2 : 1);
+        const int cpb = (n_items >= 6) ? 4 : (n_items >= 3 ? 2 : 1);
         const unsigned gz = grid.z / static_cast<unsigned>(cpb);
         if (split && cuLaunchKernel(split, grid.x, grid.y, gz, 512, 1, 1,
                                     static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)
@@ -553,7 +601,7 @@ extern "C" int inkwell_q4c_moe_dn(const void* bank, long long slot_bytes,
                     &act, &dn, &rows, &n_use, &k, &n, &ka, &halfk, &ot, &os, &ov};
     if (k == 512 && n == 2048 && halfk == 0 && (ka == 2 || ka == 4)) {
         const CUfunction fast = g_q4c.moe_dn_fast[np - 1][ka / 2 - 1];
-        const int cpb = (n_items >= 20) ? 8 : (n_items >= 10 ? 4 : (n_items >= 5 ? 2 : 1));
+        const int cpb = (n_items >= 21) ? 16 : (n_items >= 11 ? 8 : (n_items >= 6 ? 4 : (n_items >= 3 ? 2 : 1)));
         const unsigned gy = grid.y / static_cast<unsigned>(cpb);
         if (fast && cuLaunchKernel(fast, grid.x, gy, 1, 256, 1, 1,
                                    static_cast<size_t>(np) * k * 4, (CUstream)stream, kp, nullptr)

@@ -239,7 +239,7 @@ void inkwell_qwen4_hc_pre(const float* xn, const float* gate, float* mixed, int 
         return;
     }
     const int total = rows * n;
-    if (rows > 4 && rows <= 65535 && hc == 4 && n % 4 == 0 &&
+    if (rows >= 1 && rows <= 65535 && hc == 4 && n % 4 == 0 &&
         q4_aligned16(xn) && q4_aligned16(gate) && q4_aligned16(mixed)) {
         q4_hc_wide_kernel<false><<<dim3(q4_blocks(n / 4, 128), rows), 128, 0, (cudaStream_t)stream>>>(
             reinterpret_cast<const float4*>(xn), gate, reinterpret_cast<float4*>(mixed), n / 4, inv_hc);
@@ -264,7 +264,7 @@ void inkwell_qwen4_hc_post(float* res, const float* block, const float* inject, 
         return;
     }
     const int total = rows * n;
-    if (rows > 4 && rows <= 65535 && hc == 4 && n % 4 == 0 &&
+    if (rows >= 1 && rows <= 65535 && hc == 4 && n % 4 == 0 &&
         q4_aligned16(res) && q4_aligned16(block)) {
         q4_hc_wide_kernel<true><<<dim3(q4_blocks(n / 4, 128), rows), 128, 0, (cudaStream_t)stream>>>(
             reinterpret_cast<const float4*>(block), inject, reinterpret_cast<float4*>(res), n / 4, inv_hc);
