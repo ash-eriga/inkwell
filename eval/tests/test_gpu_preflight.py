@@ -1,0 +1,79 @@
+"""Tests for scripts/gpu_preflight.py with a fake binary and fake memory readings."""
+
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+PATH = Path(__file__).resolve().parents[2] / "scripts" / "gpu_preflight.py"
+spec = importlib.util.spec_from_file_location("inkwell_gpu_preflight", PATH)
+preflight = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(preflight)
+
+GOOD = {"ram": 8000, "vram": 2000, "swapped": 0, "pswpout": 5}
+
+
+def readings(*later):
+    """First reading is healthy; the later ones repeat from the last."""
+    values = [GOOD, *({**GOOD, **change} for change in later)]
+    return lambda _pid: values.pop(0) if len(values) > 1 else values[0]
+
+
+def trial(code, sampler, timeout=5):
+    return preflight.run_trial([sys.executable, "-c", code], 3072, 1120, timeout, sampler, interval=0.01)
+
+
+class GpuPreflightTests(unittest.TestCase):
+    def test_trial_changes_only_the_length_flags(self):
+        command = ["inkwell", "bench", "--model", "m", "--ctx", "65536", "--prompt-file", "p", "--warmup", "2",
+                   "--passes", "5", "--max-tokens", "256", "--seed", "42", "--kv-mode", "nvfp4_ram"]
+        self.assertEqual(preflight.trial_command(command, 1024), [
+            "inkwell", "bench", "--model", "m", "--ctx", "65536", "--seed", "42", "--kv-mode", "nvfp4_ram",
+            "--prompt-len", "1024", "--warmup", "0", "--passes", "1", "--max-tokens", "8"])
+        for bad in ([], ["inkwell"], ["inkwell", "serve"]):
+            with self.assertRaises(ValueError):
+                preflight.trial_command(bad, 1024)
+
+    def test_replaced_flags_exist_in_the_cli(self):
+        cli = PATH.parents[1] / "inkwell-cli" / "src" / "cmd"
+        source = (cli / "bench.rs").read_text(encoding="utf-8") + (cli / "args.rs").read_text(encoding="utf-8")
+        for flag in preflight.REPLACED:
+            self.assertIn(f'"{flag}"', source)
+        self.assertIn('"--prompt-len" => prompt_len = Some(parse_count(', source)
+
+    def test_healthy_trial_passes(self):
+        self.assertEqual(trial("pass", readings()), (0, "ok"))
+
+    def test_each_breach_stops_the_trial_early(self):
+        for change in ({"ram": 3071}, {"vram": 1119}, {"swapped": 4}, {"pswpout": 6}):
+            with self.subTest(change):
+                code, _ = trial("import time; time.sleep(60)", readings(change))
+                self.assertEqual(code, 70)
+
+    def test_unsafe_host_never_starts_the_trial(self):
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / "started"
+            code, reason = trial(f"open({str(marker)!r}, 'w')", lambda _pid: {**GOOD, "ram": 100})
+            self.assertEqual((code, marker.exists()), (70, False))
+            self.assertIn("before the trial", reason)
+
+    def test_failed_or_hung_trial_is_refused(self):
+        code, reason = trial("import sys; print('cudaMalloc: out of memory'); sys.exit(3)", readings())
+        self.assertEqual(code, 1)
+        self.assertIn("out of memory", reason)
+        self.assertEqual(trial("import time; time.sleep(60)", readings(), timeout=0.1)[0], 1)
+
+    def test_lost_telemetry_is_an_error_not_a_pass(self):
+        def broken(_pid):
+            raise OSError("nvidia-smi is gone")
+        with self.assertRaises(OSError):
+            trial("pass", broken)
+
+    def test_unreadable_inputs_are_found_without_a_trial(self):
+        self.assertEqual(preflight.missing_inputs(["inkwell", "bench", "--model", "/no", "--prompt-file", "/nope"]),
+                         ["/no/config.json", "/nope"])
+
+
+if __name__ == "__main__":
+    unittest.main()
