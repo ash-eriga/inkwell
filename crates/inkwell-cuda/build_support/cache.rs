@@ -39,6 +39,28 @@ pub(super) fn fingerprint(paths: &[&Path], flags: &[&str], seed: u64) -> Option<
     Some(h.finish())
 }
 
+/// Path as the cache key records it: relative to the crate root, so that two
+/// checkouts with the same sources share artifacts.
+pub(super) fn key_path(root: &Path, path: &Path) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    let root = root.canonicalize().ok()?;
+    Some(path.strip_prefix(&root).map(Path::to_path_buf).unwrap_or(path))
+}
+
+/// Fingerprint of kernel sources by crate-relative path and full contents.
+/// Tools keep their absolute paths: see [`fingerprint`].
+pub(super) fn source_fingerprint(root: &Path, paths: &[&Path], flags: &[&str], seed: u64) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut h);
+    flags.hash(&mut h);
+    for path in paths {
+        key_path(root, path)?.hash(&mut h);
+        fs::read(path).ok()?.hash(&mut h);
+    }
+    Some(h.finish())
+}
+
 pub(super) fn sdk_fingerprint(root: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -94,6 +116,18 @@ pub(super) fn materialize(src: &Path, dst: &Path) -> bool {
     }
     fs::rename(tmp, dst).expect("publish CUDA artifact");
     true
+}
+
+/// Publish `contents` under a new inode. `path` may be a hard link into the
+/// shared cache, so writing through it would corrupt every other checkout.
+pub(super) fn replace(path: &Path, contents: &[u8]) {
+    let tmp = path.with_extension("replace-tmp");
+    // A leftover from an interrupted build is removed, never written through.
+    if let Err(error) = fs::remove_file(&tmp) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "remove {}: {error}", tmp.display());
+    }
+    fs::write(&tmp, contents).expect("stage CUDA payload");
+    fs::rename(tmp, path).expect("publish CUDA payload");
 }
 
 pub(super) fn write_if_changed(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
