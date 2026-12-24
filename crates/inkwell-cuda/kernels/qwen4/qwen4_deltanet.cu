@@ -829,6 +829,8 @@ q4_deltanet_step_multi5_kernel(float* __restrict__ state, Q4DnRows rows,
     __shared__ float kappa_s[M];
     __shared__ float decay_s[M];
     __shared__ float beta_s[M];
+    __shared__ float prev_ks[4][DK];
+    __shared__ float prev_decay[4];
 
     // Raw q/k in shared plus the four per-chunk square sums, same tree as the
     // baseline warp partials (chunks 4..7 were zero there and stay implicit).
@@ -908,6 +910,18 @@ q4_deltanet_step_multi5_kernel(float* __restrict__ state, Q4DnRows rows,
         }
     }
 
+    if (prev_slots > 0) {
+        for (int slot = 0; slot < prev_slots; ++slot) {
+            const float* pp = prev_pending + (long long)slot * pending_stride;
+            if (threadIdx.x == 0) prev_decay[slot] = __ldg(&pp[vh]);
+            const float* pks = pp + n_vh + n_vh * DV + (long long)kh * DK;
+            for (int i = (int)threadIdx.x; i < DK; i += (int)blockDim.x) {
+                prev_ks[slot][i] = __ldg(&pks[i]);
+            }
+        }
+        __syncthreads();
+    }
+
     const int j0 = blockIdx.y * (WARPS * ROWS_PER_WARP) + warp * ROWS_PER_WARP;
     for (int rr = 0; rr < ROWS_PER_WARP; ++rr) {
         const int j = j0 + rr;
@@ -921,13 +935,13 @@ q4_deltanet_step_multi5_kernel(float* __restrict__ state, Q4DnRows rows,
 #pragma unroll 1
             for (int s = 0; s < prev_slots; ++s) {
                 const float* pp = prev_pending + (long long)s * pending_stride;
-                const float pd = __ldg(&pp[vh]);
+                const float pd = prev_decay[s];
                 const float pdj = __ldg(&pp[n_vh + (long long)vh * DV + j]);
-                const float* pks = pp + n_vh + n_vh * DV + (long long)kh * DK;
-                s0 = fmaf(s0, pd, __ldg(&pks[lane]) * pdj);
-                s1 = fmaf(s1, pd, __ldg(&pks[lane + 32]) * pdj);
-                s2 = fmaf(s2, pd, __ldg(&pks[lane + 64]) * pdj);
-                s3 = fmaf(s3, pd, __ldg(&pks[lane + 96]) * pdj);
+                const float* pks = prev_ks[s];
+                s0 = fmaf(s0, pd, pks[lane] * pdj);
+                s1 = fmaf(s1, pd, pks[lane + 32] * pdj);
+                s2 = fmaf(s2, pd, pks[lane + 64] * pdj);
+                s3 = fmaf(s3, pd, pks[lane + 96] * pdj);
             }
         }
 
