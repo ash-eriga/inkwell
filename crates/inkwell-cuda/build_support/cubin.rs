@@ -3,10 +3,31 @@ use super::cache::{cached, materialize, write_if_changed};
 
 pub(super) const NVCC_FLAGS: &[&str] = &["-O3", "-std=c++17"];
 
+/// Variables that change nvcc output. `PATH` is not one: nvcc finds its own
+/// tools next to itself, and [`host_compiler_identity`] covers the host ones.
 pub(super) const NVCC_ENV: &[&str] = &[
-    "PATH", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CPATH", "CPLUS_INCLUDE_PATH",
+    "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CPATH", "CPLUS_INCLUDE_PATH",
     "COMPILER_PATH", "GCC_EXEC_PREFIX",
 ];
+
+/// The compiler and assembler that `gxx` really runs. A wrapper such as ccache
+/// picks them from `PATH`, so its own path and contents do not identify them.
+pub(super) fn host_compiler_identity(gxx: &Path) -> String {
+    let ask = |arg: &str| {
+        let output = Command::new(gxx).arg(arg).output().expect("query nvcc host compiler");
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    let mut identity = ask("--version");
+    for program in ["cc1plus", "as"] {
+        let name = ask(&format!("-print-prog-name={program}"));
+        // A bare name means that the driver searches PATH for it.
+        let path = super::resolve_host_cxx(name.as_ref(), super::env::var_os("PATH").as_deref());
+        let file = path.and_then(|path| path.canonicalize().ok());
+        let stat = file.as_ref().and_then(|path| fs::metadata(path).ok()).map(|m| (m.len(), m.modified().ok()));
+        identity.push_str(&format!("\n{program}={name} {file:?} {stat:?}"));
+    }
+    identity
+}
 
 /// Build nvcc `-gencode` flags for each requested architecture: native SASS
 /// (`code=sm_XX`) plus PTX (`code=compute_XX`) so newer GPUs can JIT.

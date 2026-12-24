@@ -169,3 +169,68 @@ fn checkouts_share_artifacts_only_for_identical_sources() {
     assert_eq!(build(&a, "cubin/moved.cu"), 3, "a renamed source recompiles");
     fs::remove_dir_all(base).expect("remove fixture");
 }
+
+#[test]
+fn host_compiler_identity_follows_the_wrapped_compiler_not_path_order() {
+    let root = env::temp_dir().join(format!("inkwell-host-cxx-test-{}", std::process::id()));
+    fs::create_dir_all(&root).expect("create fixture");
+    let backend = root.join("cc1plus");
+    let gxx = root.join("g++");
+    let executable = |path: &Path, text: &str| {
+        fs::write(path, text).expect("write fixture");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("make fixture executable");
+    };
+    executable(&backend, "one");
+    executable(&gxx, &format!("#!/bin/sh\ncase \"$1\" in\n--version) echo 'g++ 13';;\n*) echo '{}';;\nesac\n", backend.display()));
+    let before = super::host_compiler_identity(&gxx);
+    assert_eq!(before, super::host_compiler_identity(&gxx));
+    assert!(!super::NVCC_ENV.contains(&"PATH"), "a PATH edit alone must not change the nvcc key");
+    executable(&backend, "another compiler behind the same wrapper");
+    assert_ne!(before, super::host_compiler_identity(&gxx));
+    fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn nopless_reruns_for_every_generator_input_and_never_caches_failure() {
+    let root = env::temp_dir().join(format!("inkwell-nopless-test-{}", std::process::id()));
+    let (cache, ch2, cuasm) = (root.join("cache"), root.join("ch2"), root.join("cuasm"));
+    for dir in [&cache, &ch2, &cuasm] {
+        fs::create_dir_all(dir).expect("create fixture");
+    }
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git").arg("-C").arg(&cuasm)
+            .args(["-c", "user.name=t", "-c", "user.email=t@localhost", "-c", "commit.gpgsign=false"]).args(args).output().expect("run git");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    };
+    fs::write(cuasm.join("parser.py"), "pinned").expect("assembler fixture");
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "pin"]);
+    fs::write(ch2.join("build_nopless.py"), "main").expect("generator fixture");
+    fs::write(ch2.join("helper.py"), "helper").expect("helper fixture");
+    let obj = root.join("kernels.o");
+    fs::write(&obj, "object").expect("object fixture");
+    let (count, fail, python) = (root.join("runs"), root.join("fail"), root.join("python"));
+    fs::write(&python, format!(
+        "#!/bin/sh\nprintf x >> '{}'\nif [ -e '{}' ]; then echo broken; exit 2; fi\nprintf cubin > \"$3\"\n",
+        count.display(), fail.display(),
+    )).expect("interpreter fixture");
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o700)).expect("make fixture executable");
+    let run = |payload: &str| {
+        let key = super::nopless::key(&ch2, &obj, &cuasm, &python, 0);
+        assert!(key.is_some());
+        let result = super::nopless::generate(&cache, key, &python, &ch2, &obj, "cuda".as_ref(), &root.join(payload));
+        (fs::read(&count).expect("run count").len(), result)
+    };
+    fs::write(&fail, "").expect("make the generator fail");
+    assert_eq!(run("a"), (1, Err("broken".to_owned())));
+    fs::remove_file(&fail).expect("repair the generator");
+    assert_eq!(run("a"), (2, Ok(())), "a failure is retried");
+    assert_eq!(run("b"), (2, Ok(())), "another checkout reuses the payload");
+    assert_eq!(fs::read(root.join("b")).expect("payload"), b"cubin");
+    for (runs, changed) in [ch2.join("helper.py"), obj.clone(), cuasm.join("parser.py")].iter().enumerate() {
+        fs::write(changed, "changed").expect("change one input");
+        assert_eq!(run("a"), (runs + 3, Ok(())), "{} must rerun the generator", changed.display());
+    }
+    fs::remove_dir_all(root).expect("remove fixture");
+}
