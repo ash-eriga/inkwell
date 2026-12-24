@@ -112,7 +112,7 @@ extern "C" int inkwell_exl3_try_pf_fused(const uint32_t* trel, const float* x,
         const int n = tn * 16, k = tk * 16;
         const auto* x8 = reinterpret_cast<const int8_t*>(q);
         const auto* dx = reinterpret_cast<const float2*>(scales);
-        const bool paired = pf_dp4a_capability() == 61 && hk == 0 && ka >= 2 && ka <= 5;
+        const bool paired = pf_dp4a_capability() >= 61 && hk == 0 && ka >= 2 && ka <= 5;
         bool fused = false;
         if (m > 64 && paired) {
             if (inkwell_q4c_pf_fused(trel, x8, dx, t, m, n, k, tn, ka, stream)) {
@@ -176,10 +176,13 @@ extern "C" void inkwell_exl3_grouped(const float* x, const char* bank,
     const int* desc, char* xh, float* gu, float* raw, float* dn,
     const GroupedGeom* geom, int tiles, int n_use, int rows, void* stream) {
     const auto st = static_cast<cudaStream_t>(stream);
-    const bool pascal = pf_dp4a_capability() == 61;
-    const bool gu_k2 = pascal && geom->p[0].ka == 2 && geom->p[0].hk == 0
+    const bool dp4a = pf_dp4a_capability() >= 61;
+    const bool gu_k2 = dp4a && geom->p[0].ka == 2 && geom->p[0].hk == 0
                               && geom->p[1].ka == 2 && geom->p[1].hk == 0;
-    const bool down_k2 = pascal && geom->p[2].ka == 2 && geom->p[2].hk == 0;
+    const bool down_k2 = dp4a && geom->p[2].ka == 2 && geom->p[2].hk == 0;
+    // rows 8/32 only have the K=2 fast kernels; fail closed rather than
+    // launching them with a non-K=2 descriptor.
+    if ((rows == 32 || rows == 8) && (!gu_k2 || !down_k2)) return;
     if (rows == 64) {
         grouped_had_in_q8<64><<<dim3(4,16,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
         if (gu_k2) {

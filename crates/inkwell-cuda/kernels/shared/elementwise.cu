@@ -176,6 +176,7 @@ __global__ void argmax_f32_kernel(const float* __restrict__ x,
         // ticket atomic (the canonical threadFenceReduction pattern).
         __threadfence();
         s_ticket = atomicAdd(&ink_argmax_ticket[row], 1u);
+        __threadfence();
     }
     __syncthreads();
     if (s_ticket != (unsigned int)g - 1) {
@@ -188,8 +189,8 @@ __global__ void argmax_f32_kernel(const float* __restrict__ x,
     unsigned int fi = 0xffffffffu;
     const int rbase = row * ARGMAX_MAX_BLOCKS;
     for (int j = threadIdx.x; j < g; j += blockDim.x) {
-        argmax_merge(fv, fi, ink_argmax_part_val[rbase + j],
-                     ink_argmax_part_idx[rbase + j]);
+        argmax_merge(fv, fi, __ldcg(&ink_argmax_part_val[rbase + j]),
+                     __ldcg(&ink_argmax_part_idx[rbase + j]));
     }
     for (int m = 16; m > 0; m >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, fv, m);

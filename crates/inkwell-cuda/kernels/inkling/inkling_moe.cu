@@ -292,7 +292,7 @@ __global__ void __launch_bounds__(256) moe_gemv_s_kernel(
     a0[0] += __shfl_xor_sync(0xffffffffu, a0[0], 2);
     a1[0] += __shfl_xor_sync(0xffffffffu, a1[0], 2);
     const int lane = static_cast<int>(threadIdx.x) & 31;
-    if ((lane & 3) == 0) {
+    if (live && (lane & 3) == 0) {
         float kinv, koff;
         exl3::affine_consts(kinv, koff);
         float* dst = &t[(static_cast<size_t>(blockIdx.y) * gridDim.z + row) * n
@@ -467,7 +467,7 @@ extern "C" void inkwell_inkling_moe_gemv(const void* trel_rows, const void* xh, 
             static_cast<const float*>(xh), static_cast<float*>(t), tk, tn,
             static_cast<const unsigned char*>(rates));
     } else {
-        moe_gemv_kernel<true><<<grid, 256, 0, st>>>(static_cast<const uint64_t*>(trel_rows),
+        moe_gemv_kernel<false><<<grid, 256, 0, st>>>(static_cast<const uint64_t*>(trel_rows),
             static_cast<const float*>(xh), static_cast<float*>(t), tk, tn,
             static_cast<const unsigned char*>(rates));
     }
@@ -511,8 +511,13 @@ __global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
         }
         if (lane == 0) cnt[e] += 1;
         if (v >= 0) {
-            if (lane == 0) { s_map[s] = slot_base + v; s_miss[s] = 0; nhits += 1; }
-            atomicOr(&s_claim[v >> 5], 1u << (v & 31));
+            if (lane == 0) {
+                s_map[s] = slot_base + v;
+                s_miss[s] = 0;
+                nhits += 1;
+                s_claim[v >> 5] |= 1u << (v & 31);
+            }
+            __syncwarp();
         } else if (lane == 0) {
             s_map[s] = -1;
             s_miss[s] = 1;
@@ -567,7 +572,11 @@ __global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
                 }
                 if (jj >= 0 && jc < bestc) { bestc = jc; best = jj; }
             }
-            if (best >= 0) { s_tag[best] = -1; v = best; }
+            if (best >= 0) {
+                if (lane == 0) s_tag[best] = -1;
+                v = best;
+                __syncwarp();
+            }
         }
         if (v < 0) {
             // pool exhausted: read the blob zero-copy (pointer stays as-is)
@@ -576,10 +585,13 @@ __global__ void __launch_bounds__(32) ink_exl3_dp_resolve(
         }
         // pending: the in-stream fill kernel flips this to `e` once its
         // copy parts complete
-        s_tag[v] = -e - 2;
-        pctl[slot_base + v] = 0;
-        if (lane == 0) { s_map[s] = slot_base + v; s_miss[s] = 1; }
-        s_claim[v >> 5] |= 1u << (v & 31);
+        if (lane == 0) {
+            s_tag[v] = -e - 2;
+            pctl[slot_base + v] = 0;
+            s_map[s] = slot_base + v;
+            s_miss[s] = 1;
+            s_claim[v >> 5] |= 1u << (v & 31);
+        }
         __syncwarp();
     }
     __syncthreads();

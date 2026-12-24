@@ -25,17 +25,18 @@
 __global__ void q4_hc_pre_kernel(const float* __restrict__ xn, const float* __restrict__ gate,
                                  float* __restrict__ mixed, int rows, int n, int hc,
                                  float inv_hc) {
-    const int total = rows * n;
-    for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < total; t += blockDim.x * gridDim.x) {
-        const int r = t / n;
-        const int i = t - r * n;
-        const float* xb = xn + (long long)r * hc * n;
-        const float* gb = gate + (long long)r * hc * n;
+    const long long total = static_cast<long long>(rows) * n;
+    for (long long t = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         t < total; t += static_cast<long long>(blockDim.x) * gridDim.x) {
+        const long long r = t / n;
+        const long long i = t - r * n;
+        const float* xb = xn + r * hc * n;
+        const float* gb = gate + r * hc * n;
         float acc = 0.0f;
         for (int s = 0; s < hc; ++s) {
-            acc += xb[s * n + i] * q4_sigmoid(gb[s * n + i]);
+            acc += xb[static_cast<long long>(s) * n + i] * q4_sigmoid(gb[static_cast<long long>(s) * n + i]);
         }
-        mixed[(long long)r * n + i] = acc * inv_hc;
+        mixed[r * n + i] = acc * inv_hc;
     }
 }
 
@@ -43,11 +44,12 @@ __global__ void q4_hc_pre_kernel(const float* __restrict__ xn, const float* __re
 // `hc` inject rows of the same GEMV output stay raw, since `hc_post` scales them.
 __global__ void q4_hc_pre_act_kernel(float* __restrict__ x, int rows, int stride, int n,
                                     float inv_hc) {
-    const int total = rows * n;
-    for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < total; t += blockDim.x * gridDim.x) {
-        const int r = t / n;
-        const int i = t - r * n;
-        float* p = &x[(long long)r * stride + i];
+    const long long total = static_cast<long long>(rows) * n;
+    for (long long t = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         t < total; t += static_cast<long long>(blockDim.x) * gridDim.x) {
+        const long long r = t / n;
+        const long long i = t - r * n;
+        float* p = &x[r * stride + i];
         const float v = *p * inv_hc;
         *p = v / (1.0f + expf(-v));
     }
@@ -57,13 +59,14 @@ __global__ void q4_hc_pre_act_kernel(float* __restrict__ x, int rows, int stride
 __global__ void q4_hc_post_kernel(float* __restrict__ res, const float* __restrict__ block,
                                  const float* __restrict__ inject, int rows, int n, int hc,
                                  float inv_hc) {
-    const int total = rows * n;
-    for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < total; t += blockDim.x * gridDim.x) {
-        const int r = t / n;
-        const int i = t - r * n;
-        const float b = block[(long long)r * n + i];
-        float* rb = res + (long long)r * hc * n + i;
-        const float* inj = inject + (long long)r * hc;
+    const long long total = static_cast<long long>(rows) * n;
+    for (long long t = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         t < total; t += static_cast<long long>(blockDim.x) * gridDim.x) {
+        const long long r = t / n;
+        const long long i = t - r * n;
+        const float b = block[r * n + i];
+        float* rb = res + r * hc * n + i;
+        const float* inj = inject + r * hc;
         for (int s = 0; s < hc; ++s) {
             const float w = 2.0f * q4_sigmoid(inj[s] * inv_hc);
             // `-ffp-contract=fast` would fuse this into an fma; the host's
@@ -78,13 +81,14 @@ __global__ void q4_hc_post_kernel(float* __restrict__ res, const float* __restri
 // `2*sigmoid(inject/hc)` host-side should.
 __global__ void q4_hc_post_w_kernel(float* __restrict__ res, const float* __restrict__ block,
                                    const float* __restrict__ w, int rows, int n, int hc) {
-    const int total = rows * n;
-    for (int t = blockIdx.x * blockDim.x + threadIdx.x; t < total; t += blockDim.x * gridDim.x) {
-        const int r = t / n;
-        const int i = t - r * n;
-        const float b = block[(long long)r * n + i];
-        float* rb = res + (long long)r * hc * n + i;
-        const float* wr = w + (long long)r * hc;
+    const long long total = static_cast<long long>(rows) * n;
+    for (long long t = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+         t < total; t += static_cast<long long>(blockDim.x) * gridDim.x) {
+        const long long r = t / n;
+        const long long i = t - r * n;
+        const float b = block[r * n + i];
+        float* rb = res + r * hc * n + i;
+        const float* wr = w + r * hc;
         for (int s = 0; s < hc; ++s) {
             rb[(long long)s * n] = __fadd_rn(rb[(long long)s * n], __fmul_rn(b, wr[s]));
         }
@@ -238,14 +242,14 @@ void inkwell_qwen4_hc_pre(const float* xn, const float* gate, float* mixed, int 
     if (xn == nullptr || gate == nullptr || mixed == nullptr || rows <= 0 || n <= 0 || hc <= 0) {
         return;
     }
-    const int total = rows * n;
+    const long long total = static_cast<long long>(rows) * n;
     if (rows >= 1 && rows <= 65535 && hc == 4 && n % 4 == 0 &&
         q4_aligned16(xn) && q4_aligned16(gate) && q4_aligned16(mixed)) {
         q4_hc_wide_kernel<false><<<dim3(q4_blocks(n / 4, 128), rows), 128, 0, (cudaStream_t)stream>>>(
             reinterpret_cast<const float4*>(xn), gate, reinterpret_cast<float4*>(mixed), n / 4, inv_hc);
         return;
     }
-    q4_hc_pre_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(xn, gate, mixed, rows,
+    q4_hc_pre_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(xn, gate, mixed, rows,
                                                                           n, hc, inv_hc);
 }
 
@@ -253,8 +257,8 @@ void inkwell_qwen4_hc_pre_act(float* x, int rows, int stride, int n, float inv_h
     if (x == nullptr || rows <= 0 || n <= 0 || stride < n) {
         return;
     }
-    const int total = rows * n;
-    q4_hc_pre_act_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(x, rows, stride, n,
+    const long long total = static_cast<long long>(rows) * n;
+    q4_hc_pre_act_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(x, rows, stride, n,
                                                                               inv_hc);
 }
 
@@ -263,14 +267,14 @@ void inkwell_qwen4_hc_post(float* res, const float* block, const float* inject, 
     if (res == nullptr || block == nullptr || inject == nullptr || rows <= 0 || n <= 0 || hc <= 0) {
         return;
     }
-    const int total = rows * n;
+    const long long total = static_cast<long long>(rows) * n;
     if (rows >= 1 && rows <= 65535 && hc == 4 && n % 4 == 0 &&
         q4_aligned16(res) && q4_aligned16(block)) {
         q4_hc_wide_kernel<true><<<dim3(q4_blocks(n / 4, 128), rows), 128, 0, (cudaStream_t)stream>>>(
             reinterpret_cast<const float4*>(block), inject, reinterpret_cast<float4*>(res), n / 4, inv_hc);
         return;
     }
-    q4_hc_post_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(res, block, inject,
+    q4_hc_post_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(res, block, inject,
                                                                            rows, n, hc, inv_hc);
 }
 
@@ -279,8 +283,8 @@ void inkwell_qwen4_hc_post_w(float* res, const float* block, const float* w, int
     if (res == nullptr || block == nullptr || w == nullptr || rows <= 0 || n <= 0 || hc <= 0) {
         return;
     }
-    const int total = rows * n;
-    q4_hc_post_w_kernel<<<(total + 255) / 256, 256, 0, (cudaStream_t)stream>>>(res, block, w, rows,
+    const long long total = static_cast<long long>(rows) * n;
+    q4_hc_post_w_kernel<<<static_cast<unsigned>((total + 255) / 256), 256, 0, (cudaStream_t)stream>>>(res, block, w, rows,
                                                                              n, hc);
 }
 

@@ -850,7 +850,7 @@ __global__ void __launch_bounds__(256) pf_router_logits_kernel(
         for (int r = 0; r < R; ++r) buf[r][tid] = 0.0f;
     }
     __syncthreads();
-    const float2* y2 = (const float2*)(x + (size_t)t * 2304);
+    const float2* y2 = (const float2*)(x + (size_t)t * (size_t)ncols2 * 2);
     float sum[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) sum[r] = 0.0f;
@@ -860,9 +860,11 @@ __global__ void __launch_bounds__(256) pf_router_logits_kernel(
         const float2 tmpy = __ldg(&y2[col2]);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const unsigned int tw = base[(size_t)r * stride2 + col2];
-            sum[r] += pf_bf16_lo(tw) * tmpy.x;
-            sum[r] += pf_bf16_hi(tw) * tmpy.y;
+            if (r0 + r < nrows) {
+                const unsigned int tw = base[(size_t)r * stride2 + col2];
+                sum[r] += pf_bf16_lo(tw) * tmpy.x;
+                sum[r] += pf_bf16_hi(tw) * tmpy.y;
+            }
         }
     }
 #pragma unroll
@@ -892,12 +894,16 @@ __global__ void __launch_bounds__(256) pf_router_topk_kernel(
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int wid = tid >> 5, lane = tid & 31;
+    if (nrows <= 0 || nrows > 128 || k <= 0 || k > 8) return;
     float sel = -INFINITY;
     if (tid < 128) {
-        const float l = logits[(size_t)t * nrows + tid];
-        const float p = 1.0f / (1.0f + expf(-l));
+        float p = 0.0f;
+        if (tid < nrows) {
+            const float l = logits[(size_t)t * nrows + tid];
+            p = 1.0f / (1.0f + expf(-l));
+            sel = p + bias[tid];
+        }
         s_prb[tid] = p;
-        sel = p + bias[tid];
     }
     __syncthreads();
     for (int j = 0; j < k; ++j) {
@@ -1345,7 +1351,9 @@ template <int NC, int CH>
 static void launch_group_rate(const PFGemvGroup* g, int n_groups, int tk, int tn,
                               int kk, cudaStream_t st) {
     const dim3 grid((unsigned)((tn + 7) / 8), 1u, (unsigned)n_groups);
-    constexpr int smem = CH * 16 * exl3::sgemv::sgemv_xpad(NC);
+    // gemv_s_body chunks NC >= 3 at 32 k-rows regardless of the CH label.
+    constexpr int eff_ch = (NC >= 3) ? 32 : CH;
+    constexpr int smem = eff_ch * 16 * exl3::sgemv::sgemv_xpad(NC);
     switch (kk) {
         case 3: pf_group_gemv_rate<NC, CH, 1, 1><<<grid, 256, smem, st>>>(g, tk, tn); break;
         case 4: pf_group_gemv_rate<NC, CH, 2, 0><<<grid, 256, smem, st>>>(g, tk, tn); break;
@@ -1518,7 +1526,7 @@ void inkwell_prefill_ctrl_gf(const void* wga, const void* wfa, const float* ya,
 
 void inkwell_prefill_router_logits(const void* w, const float* x, float* logits,
                                    int C, int nrows, int ncols2, void* stream) {
-    pf_router_logits_kernel<<<dim3((unsigned)(nrows / 4), (unsigned)C), 256, 0,
+    pf_router_logits_kernel<<<dim3((unsigned)((nrows + 3) / 4), (unsigned)C), 256, 0,
                               (cudaStream_t)stream>>>(
         (const unsigned short*)w, x, logits, nrows, ncols2);
 }

@@ -436,7 +436,7 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                     }
                 }
             }
-        } else if ((lane & 3) == 0) {
+        } else if (live && (lane & 3) == 0) {
             float kinv, koff;
             affine_consts(kinv, koff);
             float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n
@@ -608,7 +608,7 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                     }
                 }
             }
-        } else if ((lane & 3) == 0) {
+        } else if (live && (lane & 3) == 0) {
             float kinv, koff;
             affine_consts(kinv, koff);
             float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n

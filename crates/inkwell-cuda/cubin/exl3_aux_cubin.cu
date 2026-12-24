@@ -197,7 +197,8 @@ extern "C" int inkwell_aux_init() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return 0;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.major != 6) return 0;
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess
+        || prop.major < 6 || (prop.major == 6 && prop.minor < 1)) return 0;
     cudaFree(0);
     cuInit(0);
     CUresult r = cuModuleLoadData(&g_aux.mod, (const void*)ink_ch2aux_cubin_start);
