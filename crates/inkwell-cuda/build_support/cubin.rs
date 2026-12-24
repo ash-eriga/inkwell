@@ -102,3 +102,36 @@ pub(super) fn embed(gxx: &Path, cache: &Path, name: &str, payload: &Path, tools:
     });
     obj
 }
+
+/// One nvcc invocation: source under `cubin/`, output mode, output name and
+/// whether it includes the shared kernel headers.
+pub(super) type NvccJob = (&'static str, &'static str, &'static str, bool);
+
+pub(super) const NVCC_JOBS: &[NvccJob] = &[
+    ("exl3_q4_cubin.cu", "-fatbin", "exl3_q4.fatbin", true),
+    ("exl3_q4_cubin.cu", "-c", "exl3_q4_cubin.o", true),
+    ("exl3_moe_cubin.cu", "-c", "exl3_moe_cubin.o", false),
+    ("exl3_aux_cubin.cu", "-fatbin", "exl3_aux.fatbin", false),
+    ("exl3_aux_cubin.cu", "-c", "exl3_aux_host.o", false),
+];
+
+/// Call `run` once per item on at most `workers` threads. A panic in any call
+/// fails the build after the running calls finish.
+pub(super) fn parallel<T: Sync>(items: &[T], workers: usize, run: impl Fn(&T) + Sync) {
+    let next = super::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.clamp(1, items.len().max(1)) {
+            scope.spawn(|| {
+                while let Some(item) = items.get(next.fetch_add(1, super::Ordering::SeqCst)) {
+                    run(item);
+                }
+            });
+        }
+    });
+}
+
+/// Cargo's `-j` limit, or one worker when Cargo does not pass it.
+pub(super) fn build_jobs() -> usize {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    super::env::var("NUM_JOBS").ok().and_then(|jobs| jobs.parse().ok()).unwrap_or(1).min(cores)
+}

@@ -30,7 +30,7 @@ mod compile;
 use compile::{CLANG_FLAGS, DEFAULT_ARCH, SEARCH_ENV, env_identity, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
 #[path = "build_support/cubin.rs"]
 mod cubin;
-use cubin::{NVCC_ENV, embed, host_compiler_identity, nvcc_compile};
+use cubin::{NVCC_ENV, NVCC_JOBS, build_jobs, embed, host_compiler_identity, nvcc_compile, parallel};
 #[path = "build_support/nopless.rs"]
 mod nopless;
 
@@ -194,10 +194,17 @@ fn main() {
         // binaries out of the new archive even when source mtimes are unchanged.
         let modules = out_dir.join("nvcc-strict");
         fs::create_dir_all(&modules).expect("create cubin cache");
+        let shared_includes = [manifest.join("kernels/include"), manifest.join("kernels")];
+        parallel(NVCC_JOBS, build_jobs(), |&(src, mode, out, shared)| {
+            let src = cubin.join(src);
+            if src.is_file() {
+                let includes = if shared { shared_includes.as_slice() } else { &[] };
+                nvcc_compile(&cache, &nvcc, &gxx, &src, mode, &modules.join(out), includes, tools, &arches);
+            }
+        });
         let moe_src = cubin.join("exl3_moe_cubin.cu");
         if moe_src.is_file() {
             let obj = modules.join("exl3_moe_cubin.o");
-            nvcc_compile(&cache, &nvcc, &gxx, &moe_src, "-c", &obj, &[], tools, &arches);
             let cuasm = Path::new("/home/ash/.cache/inkwell-sass-reasm/CuAssembler/bin/cuasm.py");
             let python = Path::new("/home/ash/.cache/inkwell-sass-reasm/cuasm-venv/bin/python");
             let payload = modules.join("ch2nopless.payload");
@@ -224,9 +231,6 @@ fn main() {
         if aux_src.is_file() {
             let payload = modules.join("exl3_aux.fatbin");
             let host = modules.join("exl3_aux_host.o");
-            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
-                nvcc_compile(&cache, &nvcc, &gxx, &aux_src, mode, out, &[], tools, &arches);
-            }
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "ch2aux", &payload, tools));
         }
@@ -235,10 +239,6 @@ fn main() {
         if q4_src.is_file() {
             let payload = modules.join("exl3_q4.fatbin");
             let host = modules.join("exl3_q4_cubin.o");
-            let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
-            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
-                nvcc_compile(&cache, &nvcc, &gxx, &q4_src, mode, out, &includes, tools, &arches);
-            }
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "q4c", &payload, tools));
         }

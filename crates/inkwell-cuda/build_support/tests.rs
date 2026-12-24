@@ -265,3 +265,26 @@ fn every_search_variable_changes_the_compiler_key() {
         }
     }
 }
+
+#[test]
+fn parallel_runs_each_job_once_within_the_limit() {
+    use super::{AtomicUsize, Ordering};
+    let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let runs = [const { AtomicUsize::new(0) }; 12];
+    super::parallel(&runs, 3, |run| {
+        peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        run.fetch_add(1, Ordering::SeqCst);
+        running.fetch_sub(1, Ordering::SeqCst);
+    });
+    assert!(runs.iter().all(|run| run.load(Ordering::SeqCst) == 1));
+    assert!((2..=3).contains(&peak.load(Ordering::SeqCst)));
+    let failed = std::panic::catch_unwind(|| super::parallel(&[1, 2, 3], 2, |&job| assert_ne!(job, 2)));
+    assert!(failed.is_err(), "a failed compile must fail the build");
+}
+
+#[test]
+fn nvcc_jobs_never_share_an_output() {
+    let outputs = super::NVCC_JOBS.iter().map(|job| job.2).collect::<std::collections::HashSet<_>>();
+    assert_eq!(outputs.len(), super::NVCC_JOBS.len());
+}
