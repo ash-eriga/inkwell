@@ -92,19 +92,21 @@ finish() {
     exit "$rc"
 }
 cuda_lib=
-if ! command -v nvcc >/dev/null; then
+# Do not put this nvcc on PATH. The kernel build script reruns when PATH changes,
+# so that rebuilt every CUDA crate here and again in the next normal build.
+nvcc=$(command -v nvcc || true)
+if [[ -z $nvcc ]]; then
     for d in "${INKWELL_CUDA_HOME:-}" "${CUDA_HOME:-}" /opt/cuda /usr/local/cuda; do
         if [[ -n $d && -x $d/bin/nvcc ]]; then
-            PATH="$d/bin:$PATH"
+            nvcc=$d/bin/nvcc
             cuda_lib="$d/targets/x86_64-linux/lib"
             break
         fi
     done
 fi
 if [[ -z $cuda_lib ]]; then
-    nvcc_path=$(command -v nvcc || true)
-    if [[ -n $nvcc_path ]]; then
-        candidate="$(dirname "$(dirname "$nvcc_path")")/targets/x86_64-linux/lib"
+    if [[ -n $nvcc ]]; then
+        candidate="$(dirname "$(dirname "$nvcc")")/targets/x86_64-linux/lib"
         if [[ -d $candidate ]]; then cuda_lib=$candidate; fi
     fi
 fi
@@ -121,12 +123,13 @@ else
         finish 5 "CLI binary commit does not match checkout HEAD"
     echo head_matched > "$work/binary-provenance"
 fi
-for tool in nvcc nvidia-smi cargo; do
+[[ -n $nvcc ]] || finish 3 "missing nvcc"
+for tool in nvidia-smi cargo; do
     command -v "$tool" >/dev/null || finish 3 "missing $tool"
 done
 [[ -d $model && -r $model/config.json ]] || finish 4 "checkpoint missing or unreadable: $model"
 cp /proc/meminfo "$work/mem"
-nvcc --version > "$work/nvcc" || finish 3 "nvcc --version failed"
+"$nvcc" --version > "$work/nvcc" || finish 3 "nvcc --version failed"
 nvidia-smi --query-gpu=name,memory.total,memory.free --format=csv,noheader,nounits > "$work/gpu-raw" ||
     finish 3 "nvidia-smi GPU query failed"
 awk -F, 'NF<3 || $(NF-1)!~/^ *[0-9]+ *$/ || $NF!~/^ *[0-9]+ *$/ {bad=1} END {exit (bad || NR!=1)}' \
