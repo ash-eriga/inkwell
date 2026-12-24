@@ -5,6 +5,9 @@ export RUSTFLAGS="${RUSTFLAGS:--C link-arg=-fuse-ld=bfd} -D warnings"
 start=$(date +%s)
 stage() { printf '[%ss] %s\n' "$(( $(date +%s) - start ))" "$*"; }
 
+stage "Wait helper fixtures"
+sh scripts/test-wait-for.sh
+
 stage "Static CUDA invariants"
 python3 scripts/check_no_fast_math.py
 python3 scripts/check-module-budget.py
