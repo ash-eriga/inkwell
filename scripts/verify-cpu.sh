@@ -54,7 +54,23 @@ sh scripts/check-baseline-isa.sh "$sampler"
 # Last because it is the slowest stage: a compile, test or lint error above
 # should not cost a full evaluator run first.
 # CI runs the evaluator tests in its own job with the browser and Pi dependencies.
-if [ "${SKIP_EVAL_TESTS:-0}" = 1 ]; then
+# SKIP_EVAL_TESTS=auto is for local iteration: it skips the suite only when every
+# change since origin/master is under crates/ or opt/. The suite never reads
+# those. inkwell-cli/ is left out on purpose: it owns the wire format that the
+# suite's fake binary copies. Any other path, or any Git error, runs the suite.
+eval_unaffected() {
+    base=$(git merge-base HEAD origin/master 2>/dev/null) || return 1
+    changed=$(git diff --name-only --no-renames "$base" --) || return 1
+    untracked=$(git ls-files --others --exclude-standard) || return 1
+    printf '%s\n' "$changed" "$untracked" | grep -Evq '^(crates/.*|opt/.*)?$'
+    [ $? -eq 1 ] # 1 means no other path; a grep error also runs the suite
+}
+skip_eval=${SKIP_EVAL_TESTS:-0}
+if [ "$skip_eval" = auto ]; then
+    skip_eval=0
+    if eval_unaffected; then skip_eval=1; fi
+fi
+if [ "$skip_eval" = 1 ]; then
     stage "Unified evaluator suite (skipped)"
 else
     stage "Unified evaluator suite"
