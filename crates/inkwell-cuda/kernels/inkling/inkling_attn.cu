@@ -110,9 +110,12 @@ __global__ void ink_attn_gqa3_exact(const void* __restrict__ K,
     float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f;
     for (int j = tid; j < n_kv; j += 256) {
         const float mk = mask[j];
-        const float s0 = scores[j] * scale + bias[j + h0 * b_s2] + mk;
-        const float s1 = scores[n_kv + j] * scale + bias[j + (h0 + 1) * b_s2] + mk;
-        const float s2 = scores[2 * n_kv + j] * scale + bias[j + (h0 + 2) * b_s2] + mk;
+        const float s0 = scores[j] * scale
+            + bias[static_cast<size_t>(j) + static_cast<size_t>(h0) * b_s2] + mk;
+        const float s1 = scores[n_kv + j] * scale
+            + bias[static_cast<size_t>(j) + static_cast<size_t>(h0 + 1) * b_s2] + mk;
+        const float s2 = scores[2 * n_kv + j] * scale
+            + bias[static_cast<size_t>(j) + static_cast<size_t>(h0 + 2) * b_s2] + mk;
         scores[j] = s0;
         scores[n_kv + j] = s1;
         scores[2 * n_kv + j] = s2;
@@ -332,7 +335,8 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
 #pragma unroll
         for (int g = 0; g < kMaxQg; ++g) {
             if (g >= gc) continue;
-            const float sc = a[g] * scale + bias[j + (qbase + g) * b_s2] + mk;
+            const float sc = a[g] * scale
+                + bias[static_cast<size_t>(j) + (static_cast<size_t>(qbase) + g) * b_s2] + mk;
             // A masked row contributes p = 0 instead of seeding the running
             // max with the mask sentinel (which would count as p = 1).
             if (!(sc > -1e29f)) continue;

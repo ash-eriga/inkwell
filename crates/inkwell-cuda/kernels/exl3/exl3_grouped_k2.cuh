@@ -25,12 +25,14 @@ __device__ __forceinline__ void grouped_moe_dp4a_narrow_k2_body(
     constexpr int TN = N / 16;
     constexpr int WORDS = 16;
     const int tile = blockIdx.z, p = Down ? 2 : blockIdx.y;
-    const int* desc = descs + tile * (R + 2);
+    const int* desc = descs + static_cast<size_t>(tile) * (R + 2);
     const GroupedProj proj = Down ? geom.p[2] : (blockIdx.y ? geom.p[1] : geom.p[0]);
     const auto* trel = reinterpret_cast<const uint32_t*>(grouped_bank(bank, desc, geom) + proj.trel);
-    const int* q = reinterpret_cast<const int*>(xh + tile * (R * 5120) + (Down ? 0 : p * (R * 2560)));
+    const int* q = reinterpret_cast<const int*>(xh + static_cast<size_t>(tile) * (R * 5120)
+        + static_cast<size_t>(Down ? 0 : p) * (R * 2560));
     const auto* scales = reinterpret_cast<const float2*>(q + R * K / 4);
-    out += Down ? tile * R * N : (tile * 2 + p) * R * N;
+    out += Down ? static_cast<size_t>(tile) * R * N
+                 : (static_cast<size_t>(tile) * 2 + static_cast<size_t>(p)) * R * N;
     const int tid = threadIdx.x, c = tid;
     const int col = blockIdx.x * 64 + c;
     const int rm = (tid >> 4) * RM, rn = (tid & 15) * 4;
@@ -160,12 +162,14 @@ __device__ __forceinline__ void grouped_moe_dp4a_r32_k2_body(
     constexpr int K = Down ? 512 : 2048, N = Down ? 2048 : 512;
     constexpr int BM = 32;
     const int tile = blockIdx.z, p = Down ? 2 : blockIdx.y;
-    const int* desc = descs + tile * (BM + 2);
+    const int* desc = descs + static_cast<size_t>(tile) * (BM + 2);
     const GroupedProj proj = Down ? geom.p[2] : (blockIdx.y ? geom.p[1] : geom.p[0]);
     const auto* trel = reinterpret_cast<const uint32_t*>(grouped_bank(bank, desc, geom) + proj.trel);
-    const int* xq = reinterpret_cast<const int*>(xh + tile * (BM * 5120) + (Down ? 0 : p * (BM * 2560)));
+    const int* xq = reinterpret_cast<const int*>(xh + static_cast<size_t>(tile) * (BM * 5120)
+        + static_cast<size_t>(Down ? 0 : p) * (BM * 2560));
     const auto* xs = reinterpret_cast<const float2*>(xq + BM * K / 4);
-    out += Down ? tile * BM * N : (tile * 2 + p) * BM * N;
+    out += Down ? static_cast<size_t>(tile) * BM * N
+                 : (static_cast<size_t>(tile) * 2 + static_cast<size_t>(p)) * BM * N;
     const int m = desc[1], tk = K / 16, tn = N / 16;
     __shared__ __align__(16) int wx[2][8][68], xx[2][8][BM + 4];
     __shared__ float2 sx[2][BM];
@@ -275,12 +279,14 @@ __device__ __forceinline__ void grouped_moe_dp4a_wide_k2_body(
 #if __CUDA_ARCH__ >= 610
     constexpr int K = Down ? 512 : 2048, N = Down ? 2048 : 512;
     const int tile = blockIdx.z, p = Down ? 2 : blockIdx.y;
-    const int* desc = descs + tile * 66;
+    const int* desc = descs + static_cast<size_t>(tile) * 66;
     const GroupedProj proj = Down ? geom.p[2] : (blockIdx.y ? geom.p[1] : geom.p[0]);
     const auto* trel = reinterpret_cast<const uint32_t*>(grouped_bank(bank, desc, geom) + proj.trel);
-    const int* xq = reinterpret_cast<const int*>(xh + tile * 327680 + (Down ? 0 : p * 163840));
+    const int* xq = reinterpret_cast<const int*>(xh + static_cast<size_t>(tile) * 327680
+        + static_cast<size_t>(Down ? 0 : p) * 163840);
     const auto* xs = reinterpret_cast<const float2*>(xq + 64*K/4);
-    out += Down ? tile * 64 * N : (tile * 2 + p) * 64 * N;
+    out += Down ? static_cast<size_t>(tile) * 64 * N
+                 : (static_cast<size_t>(tile) * 2 + static_cast<size_t>(p)) * 64 * N;
     const int m = desc[1], tk = K/16, tn = N/16;
     constexpr int BM = 64;
     __shared__ __align__(16) int wx[2][8][68], xx[2][8][BM + 4];

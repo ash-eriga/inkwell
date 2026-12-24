@@ -338,7 +338,8 @@ extern "C" int inkwell_q4c_init() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return 0;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess || prop.major != 6) return 0;
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess
+        || prop.major < 6 || (prop.major == 6 && prop.minor < 1)) return 0;
     cudaFree(0);
     cuInit(0);
     CUresult r = cuModuleLoadData(&g_q4c.mod, (const void*)ink_q4c_cubin_start);
@@ -449,7 +450,7 @@ extern "C" int inkwell_q4c_init() {
         {"_Z16down_specializedILi5ELi2EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx",
          "_Z16down_specializedILi5ELi4EEvPKhxPKiS3_S3_S3_PKfPfiiiiiixxx"},
     };
-    if (prop.minor == 1) {
+    if (prop.major * 10 + prop.minor >= 61) {
         static const char* pf_fused_names[4] = {
             "q4c_pf_fused_k2", "q4c_pf_fused_k3", "q4c_pf_fused_k4", "q4c_pf_fused_k5"};
         for (int i = 0; i < 4; ++i) {

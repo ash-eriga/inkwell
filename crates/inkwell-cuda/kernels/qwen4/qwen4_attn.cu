@@ -204,10 +204,8 @@ __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
     };
 
     for (int j = 0;; j += TILE) {
-        if constexpr (NVFP4) {
-            if (split + j * n_splits >= n_ids) {
-                break;
-            }
+        if (split + j * n_splits >= n_ids) {
+            break;
         }
         unsigned live_mask = 0u;
         int nst = 0;
@@ -282,7 +280,7 @@ __global__ void q4_attn_fp16_kernel(const __half* __restrict__ kv,
         }
         __syncthreads();  // the tile is published
         if (!NVFP4 && nst == 0) {
-            break;  // past the end of this split, and block-uniform
+            continue;  // sparse ids can leave holes before later valid tiles
         }
 #pragma unroll
         for (int u = 0; u < TILE; ++u) {
@@ -404,6 +402,9 @@ __global__ void q4_attn_paged_q8_kernel(const q4_kv_q8_block* __restrict__ kv,
     };
 
     for (int j = 0;; j += TILE) {
+        if (split + j * n_splits >= n_ids) {
+            break;
+        }
         bool live[TILE];
         int nst = 0;
 #pragma unroll
@@ -413,7 +414,7 @@ __global__ void q4_attn_paged_q8_kernel(const q4_kv_q8_block* __restrict__ kv,
         }
         __syncthreads();
         if (nst == 0) {
-            break;
+            continue;
         }
 #pragma unroll
         for (int u = 0; u < TILE; ++u) {
@@ -574,9 +575,11 @@ __global__ void q4_attn_online_rows_kernel(const float* __restrict__ q,
                                                                (long long)kh * DH);
             float4* sk4 = reinterpret_cast<float4*>(sk[buf]);
             float4* sv4 = reinterpret_cast<float4*>(sv[buf]);
-            const int q4 = warp * 8 + (lane >> 2);
-            sk4[q4] = __ldg(kb + q4);
-            sv4[q4] = __ldg(vb + q4);
+            if (lane < 8) {
+                const int q4 = warp * 8 + lane;
+                sk4[q4] = __ldg(kb + q4);
+                sv4[q4] = __ldg(vb + q4);
+            }
         }
         return true;
     };
@@ -591,7 +594,7 @@ __global__ void q4_attn_online_rows_kernel(const float* __restrict__ q,
         }
         __syncthreads();
         if (nst == 0) {
-            break;
+            continue;
         }
 #pragma unroll
         for (int u = 0; u < TILE; ++u) {
@@ -725,7 +728,7 @@ __global__ void q4_attn_online_fp16_rows_kernel(
         }
         __syncthreads();
         if (nst == 0) {
-            break;
+            continue;
         }
 #pragma unroll
         for (int u = 0; u < TILE; ++u) {
@@ -833,7 +836,7 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
             return j >= T ? -1 : (dense ? j : __ldg(ids_row + j));
         };
         const auto load_cell = [&](int t, unsigned& packed, unsigned& scale_byte) {
-            const unsigned char* cell = kv_u8 + static_cast<unsigned>(t) * q4_nvfp4::cell_bytes;
+            const unsigned char* cell = kv_u8 + static_cast<size_t>(t) * q4_nvfp4::cell_bytes;
             packed = __ldg(reinterpret_cast<const unsigned*>(cell + codes_off));
             scale_byte = __ldg(cell + scale_off);
         };
@@ -1003,9 +1006,6 @@ __global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
         }
         for (int j0 = 0; j0 < T; j0 += TILE) {
             const int bank = (j0 / TILE) & 1;
-            if (!(valid[bank][0] | valid[bank][1] | valid[bank][2] | valid[bank][3])) {
-                break;
-            }
             if (j0 + TILE < T) {
                 stage(j0 + TILE, bank ^ 1);
             }
@@ -1144,7 +1144,7 @@ void inkwell_qwen4_attn_nvfp4_rows(
 __device__ __forceinline__ void q4_bm2_load_cell(
     const unsigned char* __restrict__ kv_u8, int t, int codes_off, int scale_off,
     unsigned& packed, unsigned& scale_byte) {
-    const unsigned char* cell = kv_u8 + static_cast<unsigned>(t) * q4_nvfp4::cell_bytes;
+    const unsigned char* cell = kv_u8 + static_cast<size_t>(t) * q4_nvfp4::cell_bytes;
     packed = __ldg(reinterpret_cast<const unsigned*>(cell + codes_off));
     scale_byte = __ldg(cell + scale_off);
 }

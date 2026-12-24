@@ -5,14 +5,15 @@ template<int R>
 __global__ void grouped_had_in_q8(const float* __restrict__ x, const char* __restrict__ bank,
     const int* __restrict__ descs, char* __restrict__ xh, GroupedGeom geom, int n_use) {
     const int p = blockIdx.z & 1, tile = blockIdx.z >> 1, k = 2048;
-    const int* desc = descs + tile * (R + 2);
+    const int* desc = descs + static_cast<size_t>(tile) * (R + 2);
     const int m = __ldg(desc + 1);
     const int row0 = blockIdx.y * 4;
     const int lane = threadIdx.x & 31;
     const int seg = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row0 >= m || seg >= k / 128) return;
     const auto* suh = reinterpret_cast<const uint16_t*>(grouped_bank(bank, desc, geom) + geom.p[p].suh);
-    auto* q = reinterpret_cast<int*>(xh + tile * (R * 5120) + p * (R * 2560));
+    auto* q = reinterpret_cast<int*>(xh + static_cast<size_t>(tile) * (R * 5120)
+                                            + static_cast<size_t>(p) * (R * 2560));
     auto* scales = reinterpret_cast<float2*>(q + R * 512);
     const int e = seg * 128 + lane * 4;
     const uint2 w = __ldg(reinterpret_cast<const uint2*>(suh + e));
@@ -36,16 +37,16 @@ template<int R>
 __global__ void grouped_swiglu_q8(const float* __restrict__ gu, const char* __restrict__ bank,
     const int* __restrict__ descs, char* __restrict__ xh, GroupedGeom geom) {
     const int tile = blockIdx.y, row0 = blockIdx.x * 4;
-    const int* desc = descs + tile * (R + 2);
+    const int* desc = descs + static_cast<size_t>(tile) * (R + 2);
     const int m = __ldg(desc + 1);
     if (row0 >= m) return;
     const char* base = grouped_bank(bank, desc, geom);
     const auto* gs = reinterpret_cast<const uint16_t*>(base + geom.p[0].svh);
     const auto* us = reinterpret_cast<const uint16_t*>(base + geom.p[1].svh);
     const auto* ds = reinterpret_cast<const uint16_t*>(base + geom.p[2].suh);
-    const float* gt = gu + tile * R * 1024;
+    const float* gt = gu + static_cast<size_t>(tile) * R * 1024;
     const float* ut = gt + R * 512;
-    auto* q = reinterpret_cast<int*>(xh + tile * (R * 5120));
+    auto* q = reinterpret_cast<int*>(xh + static_cast<size_t>(tile) * (R * 5120));
     auto* scales = reinterpret_cast<float2*>(q + R * 128);
     const int lane = threadIdx.x & 31;
     const int col = (threadIdx.x >> 5) * 128 + lane * 4;
@@ -93,7 +94,7 @@ template<int R>
 __global__ void grouped_had_out_scatter(const float* __restrict__ raw, float* __restrict__ y,
     const char* __restrict__ bank, const int* __restrict__ descs, GroupedGeom geom) {
     const int tile = blockIdx.z, n = 2048;
-    const int* desc = descs + tile * (R + 2);
+    const int* desc = descs + static_cast<size_t>(tile) * (R + 2);
     const int m = __ldg(desc + 1);
     const int row0 = blockIdx.y * 4;
     const int lane = threadIdx.x & 31;
@@ -101,7 +102,7 @@ __global__ void grouped_had_out_scatter(const float* __restrict__ raw, float* __
     const int seg = blockIdx.x * (blockDim.x >> 5) + wid;
     const int base = seg * 128;
     if (row0 >= m || seg >= n / 128) return;
-    const float* tmat = raw + tile * R * n;
+    const float* tmat = raw + static_cast<size_t>(tile) * R * n;
     const auto* svh = reinterpret_cast<const uint16_t*>(grouped_bank(bank, desc, geom) + geom.p[2].svh);
     const int e0 = base + lane * 4;
     const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + e0));
@@ -129,12 +130,14 @@ __global__ void __launch_bounds__(128) grouped_moe_dp4a(const char* bank, const 
 #if __CUDA_ARCH__ >= 610
     constexpr int K = Down ? 512 : 2048, N = Down ? 2048 : 512;
     const int tile = blockIdx.z, p = Down ? 2 : blockIdx.y;
-    const int* desc = descs + tile * 18;
+    const int* desc = descs + static_cast<size_t>(tile) * 18;
     const auto proj = geom.p[p];
     const auto* trel = reinterpret_cast<const uint32_t*>(grouped_bank(bank, desc, geom) + proj.trel);
-    const int* q = reinterpret_cast<const int*>(xh + tile * GX + (Down ? 0 : p * 40960));
+    const int* q = reinterpret_cast<const int*>(xh + static_cast<size_t>(tile) * GX
+        + static_cast<size_t>(Down ? 0 : p) * 40960);
     const auto* scales = reinterpret_cast<const float2*>(q + GR*K/4);
-    out += Down ? tile * GR * N : (tile * 2 + p) * GR * N;
+    out += Down ? static_cast<size_t>(tile) * GR * N
+                 : (static_cast<size_t>(tile) * 2 + static_cast<size_t>(p)) * GR * N;
     const int tid = threadIdx.x, col = blockIdx.x * 128 + tid;
     const int rm = (tid >> 5)*4, rn = (tid & 31)*4;
     const int words = exl3::words_of(proj.ka, proj.hk);
@@ -229,12 +232,14 @@ __global__ void __launch_bounds__(256, 2) grouped_moe_dp4a_wide(
 #if __CUDA_ARCH__ >= 610
     constexpr int K = Down ? 512 : 2048, N = Down ? 2048 : 512;
     const int tile = blockIdx.z, p = Down ? 2 : blockIdx.y;
-    const int* desc = descs + tile * 66;
+    const int* desc = descs + static_cast<size_t>(tile) * 66;
     const auto proj = geom.p[p];
     const auto* trel = reinterpret_cast<const uint32_t*>(grouped_bank(bank, desc, geom) + proj.trel);
-    const int* xq = reinterpret_cast<const int*>(xh + tile * 327680 + (Down ? 0 : p * 163840));
+    const int* xq = reinterpret_cast<const int*>(xh + static_cast<size_t>(tile) * 327680
+        + static_cast<size_t>(Down ? 0 : p) * 163840);
     const auto* xs = reinterpret_cast<const float2*>(xq + 64*K/4);
-    out += Down ? tile * 64 * N : (tile * 2 + p) * 64 * N;
+    out += Down ? static_cast<size_t>(tile) * 64 * N
+                 : (static_cast<size_t>(tile) * 2 + static_cast<size_t>(p)) * 64 * N;
     const int m = desc[1], tk = K/16, tn = N/16, ka = proj.ka, hk = proj.hk;
     constexpr int BM = 64;
     __shared__ __align__(16) int wx[2][8][68], xx[2][8][BM + 4];

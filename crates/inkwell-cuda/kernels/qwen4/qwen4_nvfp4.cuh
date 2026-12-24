@@ -32,6 +32,7 @@ __device__ __forceinline__ float scale(unsigned x) {
 }
 
 __device__ __forceinline__ unsigned encode_scale(float x) {
+    if (!(x > 0.f)) return 0;
     if (x >= 448.f) return 126;
     unsigned lo = 0, hi = 126;
     while (lo + 1 < hi) {

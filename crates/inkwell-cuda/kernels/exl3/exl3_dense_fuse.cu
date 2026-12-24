@@ -105,7 +105,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2(
     for (int e = e_lo + static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
         const float v = xh[e];
         sxl += v;
-        if (kk >= 6 && kk != 10) {
+        if (kk >= 6 && kk <= 8) {
             const int r = e & 15;
             xs[(e & ~15) + ((r & 7) >> 1) * 4 + (r & 1) + ((r & 8) ? 2 : 0)] = v;
         } else {
@@ -131,6 +131,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2(
             case 7:  ch2_run_impl<3, 1, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 8:  ch2_run_impl<4, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 10: sgemv_run<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            case 12: sgemv_run<6, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             default: __trap();
         }
     }
@@ -221,7 +222,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_batchf(const GemvSfBatc
     for (int e = e_lo + static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
         const float v = xh[e];
         sxl += v;
-        if (kk >= 6 && kk != 10) {
+        if (kk >= 6 && kk <= 8) {
             const int r = e & 15;
             xs[(e & ~15) + ((r & 7) >> 1) * 4 + (r & 1) + ((r & 8) ? 2 : 0)] = v;
         } else {
@@ -247,6 +248,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_batchf(const GemvSfBatc
             case 7:  ch2_run_impl<3, 1, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 8:  ch2_run_impl<4, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 10: sgemv_run<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            case 12: sgemv_run<6, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             default: __trap();
         }
     }

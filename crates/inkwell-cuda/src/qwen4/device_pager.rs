@@ -27,12 +27,18 @@ pub fn dp_route(
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "q4_dp_route";
+    if d == 0 || d > 64 {
+        return Err(Error::Invalid(format!("{ctx}: d {d} outside 1..=64")));
+    }
+    if nslots == 0 || nslots > 2048 {
+        return Err(Error::Invalid(format!("{ctx}: nslots {nslots} outside 1..=2048")));
+    }
     let i = |v: usize, name: &str| -> Result<i32> {
         i32::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: {name} {v}")))
     };
     // SAFETY: the ids plane holds `d` live draws and every pager/scratch
-    // plane is a live device buffer sized for the pass (the launcher checks
-    // `d <= rows * n_use <= 32`).
+    // plane is a live device buffer sized for the pass (validated above:
+    // `d <= 64`, matching the kernel's shared draw/item arrays).
     unsafe {
         inkwell_q4_dp_route(
             ids.as_const_ptr().cast(),

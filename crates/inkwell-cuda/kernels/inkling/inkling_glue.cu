@@ -48,6 +48,10 @@ __global__ void loopcd_margin(const float* z, int n, float omega, float* weight)
         __syncthreads();
     }
     if (t == 0) {
+        if (!isfinite(a[0]) || !isfinite(sum[0]) || sum[0] <= 0.0f) {
+            *weight = 0.0f;
+            return;
+        }
         const float gap = (1.0f - expf(b[0] - a[0])) / sum[0];
         *weight = omega * (1.0f - fminf(1.0f, fmaxf(0.0f, gap)));
     }

@@ -1,4 +1,4 @@
-use super::{CudaStream, DeviceSlice, Result, dim, inkwell_exl3_grouped, inkwell_exl3_grouped_supported};
+use super::{CudaStream, DeviceSlice, Error, Result, dim, inkwell_exl3_grouped, inkwell_exl3_grouped_supported};
 
 /// Slot-relative geometry for the grouped `MoE` projections.
 #[repr(C)]
@@ -50,6 +50,14 @@ pub unsafe fn grouped(
     tiles: usize, n_use: usize, rows: usize, stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "exl3_grouped";
+    if rows == 8 || rows == 32 {
+        let all_k2 = geom.proj.iter().all(|p| p.ka == 2 && p.hk == 0);
+        if !all_k2 {
+            return Err(Error::Invalid(format!(
+                "{ctx}: rows={rows} requires ka=2 hk=0 for all three projections"
+            )));
+        }
+    }
     // SAFETY: the caller guarantees descriptor and scratch validity.
     unsafe {
         inkwell_exl3_grouped(x.as_f32(), bank.as_const_ptr().cast(), desc.as_const_ptr().cast(),

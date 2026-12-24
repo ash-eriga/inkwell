@@ -459,7 +459,8 @@ __global__ void q4_qsa_pool_flush_rows_kernel(const float* idx, float* acc,
         if (lane == 0) {
             float peak = 0.0f;
             for (int i = 0; i < 32; ++i) {
-                const float v = mean[group * 32 + i];
+                const float raw = mean[group * 32 + i];
+                const float v = isfinite(raw) ? raw : 0.0f;
                 if (fabsf(v) > fabsf(peak)) peak = v;
             }
             const float d = __fdiv_rn(peak, 127.0f);
@@ -469,7 +470,8 @@ __global__ void q4_qsa_pool_flush_rows_kernel(const float* idx, float* acc,
             inv[group] = d == 0.0f ? 0.0f : __fdiv_rn(1.0f, d);
         }
         __syncthreads();
-        const float v = __fmul_rn(mean[t], inv[group]);
+        const float raw_v = mean[t];
+        const float v = isfinite(raw_v) ? __fmul_rn(raw_v, inv[group]) : 0.0f;
         const float rounded = __fadd_rn(v, v >= 0.0f ? 0.5f : -0.5f);
         const int z = isnan(rounded) ? 0 : __float2int_rz(fminf(127.0f, fmaxf(-127.0f, rounded)));
         dst[2 + lane] = static_cast<unsigned char>(z);
