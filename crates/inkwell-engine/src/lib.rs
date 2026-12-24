@@ -31,6 +31,12 @@ use inkwell_tokenizer::Tokenizer;
 #[cfg(feature = "cuda")]
 const QWEN4_EOS: &str = "<|im_end|>";
 
+/// The error for a constraint state whose mask allows no token.
+#[cfg(feature = "cuda")]
+fn constraint_dead_end() -> Error {
+    Error::Invalid("the token constraint allows no token".to_owned())
+}
+
 /// Which checkpoint the engine was built for, with its typed config.
 #[cfg(feature = "cuda")]
 #[derive(Debug)]
@@ -299,7 +305,7 @@ impl Engine {
         if let Self::Qwen4(q) = self {
             if q.engine.drafts > 0 {
                 let sampling = qwen4::mtp::Sampling { sampler, penalties, rng, scratch, recent };
-                let mut group = qwen4::mtp::group_impl(&mut q.engine, seed, max_emit - 1, Some(sampling))?;
+                let mut group = qwen4::mtp::group_impl(&mut q.engine, seed, max_emit - 1, Some(sampling), None)?;
                 group.emitted.remove(0);
                 group.emitted.push(group.next);
                 return Ok(group.emitted);
@@ -308,6 +314,68 @@ impl Engine {
         let mut logits = self.step(seed)?;
         inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
         Ok(vec![sampler.sample_into(&logits, rng, scratch)])
+    }
+
+    /// [`Self::step_speculative_greedy`] restricted to tokens `constraint`
+    /// allows. The constraint must already have consumed `seed`; on success
+    /// it has consumed every returned token.
+    ///
+    /// # Errors
+    /// Any forward error, or [`Error::Invalid`] when the constraint allows no
+    /// token. The model may have consumed `seed` by then, so reset it.
+    pub fn step_speculative_greedy_constrained(
+        &mut self, seed: u32, max_emit: usize,
+        constraint: &mut dyn inkwell_sampler::TokenConstraint,
+    ) -> Result<Vec<u32>> {
+        if max_emit == 0 { return Ok(Vec::new()); }
+        match self {
+            Self::Inkling(e) => {
+                let mut logits = e.step_logits(seed)?;
+                let mut mask = inkwell_sampler::TokenBitmask::new(logits.len());
+                if !constraint.fill_mask(&mut mask) { mask.allow_all(); }
+                let token = mask.argmax(&mut logits).ok_or_else(constraint_dead_end)?;
+                constraint.advance(token);
+                Ok(vec![token])
+            }
+            Self::Qwen4(q) => q.engine.step_speculative_greedy_constrained(seed, max_emit, constraint),
+        }
+    }
+
+    /// [`Self::step_speculative_sampled`] restricted to tokens `constraint`
+    /// allows, under the same contract as
+    /// [`Self::step_speculative_greedy_constrained`].
+    ///
+    /// # Errors
+    /// Any forward error, or [`Error::Invalid`] when the constraint allows no
+    /// token. The model may have consumed `seed` by then, so reset it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_speculative_sampled_constrained(
+        &mut self, seed: u32, max_emit: usize, sampler: &inkwell_sampler::Sampler,
+        penalties: &inkwell_sampler::Penalties, rng: &mut inkwell_sampler::Rng,
+        scratch: &mut inkwell_sampler::SamplerScratch, recent: &[u32],
+        constraint: &mut dyn inkwell_sampler::TokenConstraint,
+    ) -> Result<Vec<u32>> {
+        if max_emit == 0 { return Ok(Vec::new()); }
+        match self {
+            Self::Inkling(e) => {
+                let mut logits = e.step_logits(seed)?;
+                inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
+                let mut mask = inkwell_sampler::TokenBitmask::new(logits.len());
+                let token = if constraint.fill_mask(&mut mask) {
+                    sampler.distribution_masked(&mut logits, &mask, scratch)
+                        .ok_or_else(constraint_dead_end)?
+                        .sample(rng)
+                } else {
+                    sampler.sample_into(&logits, rng, scratch)
+                };
+                constraint.advance(token);
+                Ok(vec![token])
+            }
+            Self::Qwen4(q) => {
+                let sampling = qwen4::mtp::Sampling { sampler, penalties, rng, scratch, recent };
+                q.engine.step_speculative_sampled_constrained(seed, max_emit, sampling, constraint)
+            }
+        }
     }
 
     /// Greedy generation of `n_gen` tokens from an encoded prompt (the

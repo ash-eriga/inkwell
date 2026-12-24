@@ -108,7 +108,7 @@ mod adaptive;
 pub(crate) use adaptive::Adaptive;
 mod draft;
 pub use draft::{draft_chain, push_cell, rollback, reset, fold};
-use draft::{CellInput, draft_node, undo, defer_fold, push_cell_impl};
+use draft::{CellInput, draft_next, draft_node, undo, defer_fold, push_cell_impl};
 mod verify;
 pub use verify::{group, group_sampled};
 pub(crate) use verify::{group_bounded, Sampling, group_impl};
