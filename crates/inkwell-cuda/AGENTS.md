@@ -5,7 +5,9 @@ Own CUDA translation units, Rust launch bindings, and their build pipeline.
 ## Build paths
 
 - `build.rs` owns compiler selection and per-TU hash caching.
-- `INKWELL_CUDA_CACHE_DIR` selects the shared artifact cache.
+- Artifacts live in `~/.cache/inkwell-cuda` (or `$XDG_CACHE_HOME/inkwell-cuda`),
+  shared by all checkouts. `INKWELL_CUDA_CACHE_DIR` overrides it. Nothing evicts
+  old artifacts; delete the directory when no build is running to reclaim space.
 - A translation unit's identity includes its transitive headers, compiler
   identity, flags, architecture, and compilation mode.
 - Keep clang and nvcc paths explicit. Do not assume a cubin artifact can

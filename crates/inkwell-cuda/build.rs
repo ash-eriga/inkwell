@@ -24,7 +24,7 @@ const DEFAULT_CUDA_CC: &str = "/usr/bin/clang++";
 
 #[path = "build_support/cache.rs"]
 mod cache;
-use cache::{fingerprint, lock, publish_archive};
+use cache::{fingerprint, lock, publish_archive, source_fingerprint, writable_dir};
 #[path = "build_support/compile.rs"]
 mod compile;
 use compile::{CLANG_FLAGS, DEFAULT_ARCH, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
@@ -64,7 +64,7 @@ fn main() {
         panic!("nvcc host C++ compiler {host_cxx:?} not found; set INKWELL_NVCC_CXX to a compiler supported by your CUDA toolkit")
     });
 
-    for name in ["CUDA_HOME", "INKWELL_CUDA_HOME", "INKWELL_CUDA_CC", "INKWELL_CUDA_ARCH", "INKWELL_CUDA_CACHE_DIR", "NVCC", "INKWELL_NVCC_CXX", "CXX", "PATH"] {
+    for name in ["CUDA_HOME", "INKWELL_CUDA_HOME", "INKWELL_CUDA_CC", "INKWELL_CUDA_ARCH", "INKWELL_CUDA_CACHE_DIR", "NVCC", "INKWELL_NVCC_CXX", "CXX", "PATH", "HOME", "XDG_CACHE_HOME"] {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed={}", manifest.join("build.rs").display());
@@ -89,10 +89,16 @@ fn main() {
 
     let kernels = manifest.join("kernels");
     let include = kernels.join("include");
-    let cache_root = env::var_os("INKWELL_CUDA_CACHE_DIR").map_or_else(|| target_dir.join("inkwell-cuda-cache"), PathBuf::from);
-    let cache = cache_root.join("artifacts-v1");
-    fs::create_dir_all(&cache).expect("create CUDA cache dir");
-    let _cache_guard = lock(&cache.join(".lock"));
+    // Shared by every checkout of this user, so a new worktree starts warm.
+    let cache = env::var_os("INKWELL_CUDA_CACHE_DIR").map_or_else(|| {
+        let user_cache = env::var_os("XDG_CACHE_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|home| Path::new(&home).join(".cache")));
+        let mut roots = user_cache.map(|dir| dir.join("inkwell-cuda")).into_iter().collect::<Vec<_>>();
+        roots.push(target_dir.join("inkwell-cuda-cache"));
+        roots
+    }, |dir| vec![PathBuf::from(dir)]);
+    let cache = cache.into_iter().map(|root| root.join("artifacts-v2")).collect::<Vec<_>>();
+    let cache = writable_dir(&cache).expect("no writable CUDA cache directory; set INKWELL_CUDA_CACHE_DIR");
 
     let cubin = manifest.join("cubin");
     // Cargo must also notice translation units added after the last scan.
@@ -116,13 +122,12 @@ fn main() {
     flags.extend(CLANG_FLAGS);
     let tool_key = fingerprint(&[&cc], &flags, cache::sdk_fingerprint(&cuda_home)).expect("hash CUDA compiler and SDK");
     let cuda_path = cuda_home.to_string_lossy();
-    let include_path = include.to_string_lossy();
     let mut objects = Vec::new();
     let mut jobs = Vec::new();
     for src in &sources {
         let deps = local_deps(src, std::slice::from_ref(&include), &headers);
         let paths = std::iter::once(src.as_path()).chain(deps.iter().map(PathBuf::as_path)).collect::<Vec<_>>();
-        let key = fingerprint(&paths, &[&cuda_path, &include_path], tool_key).expect("hash CUDA inputs");
+        let key = source_fingerprint(&manifest, &paths, &[&cuda_path, "kernels/include"], tool_key).expect("hash CUDA inputs");
         let stem = src.file_stem().expect("source stem").to_string_lossy();
         let artifact_dir = cache.join(format!("{key:016x}"));
         fs::create_dir_all(&artifact_dir).expect("create artifact directory");

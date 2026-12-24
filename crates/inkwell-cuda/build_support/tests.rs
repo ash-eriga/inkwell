@@ -131,3 +131,54 @@ fn optional_artifact_invalidates_on_content_and_tool_path() {
     assert_eq!(fs::read(&other_obj).expect("cached bytes"), bytes);
     fs::remove_dir_all(root).expect("remove fixture");
 }
+
+#[test]
+fn identical_sources_in_two_checkouts_share_one_artifact() {
+    let root = env::temp_dir().join(format!("inkwell-shared-cache-{}", std::process::id()));
+    let count = root.join("compiled");
+    let nvcc = root.join("nvcc");
+    let cache = root.join("cache");
+    fs::create_dir_all(&cache).expect("cache fixture");
+    fs::write(&nvcc, format!(
+        "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\nif [ \"$1\" = -o ]; then shift; printf x >> '{}'; printf artifact > \"$1\"; exit; fi\nshift\ndone\nexit 1\n",
+        count.display(),
+    )).expect("compiler fixture");
+    fs::set_permissions(&nvcc, fs::Permissions::from_mode(0o700)).expect("make fixture executable");
+    let checkout = |name: &str| {
+        let dir = root.join(name);
+        fs::create_dir_all(dir.join("cubin")).expect("source fixture directory");
+        fs::create_dir_all(dir.join("kernels/include")).expect("header fixture directory");
+        fs::write(dir.join("kernels/include/shared.h"), "1").expect("header fixture");
+        for unit in ["unit.cu", "twin.cu"] {
+            fs::write(dir.join("cubin").join(unit), "#include \"shared.h\"").expect("source fixture");
+        }
+        dir
+    };
+    let (a, b) = (checkout("a"), checkout("b"));
+    let arches = parse_arches("sm_61").unwrap();
+    let build = |dir: &Path, unit: &str| {
+        let out = dir.join("unit.o");
+        nvcc_compile(&cache, &nvcc, "g++".as_ref(), &dir.join("cubin").join(unit), "-c", &out, &[dir.join("kernels/include")], Some(0), &arches);
+        assert_eq!(fs::read(&out).expect("staged artifact"), b"artifact");
+        fs::metadata(&count).expect("compilation count").len()
+    };
+    assert_eq!(build(&a, "unit.cu"), 1);
+    assert_eq!(build(&b, "unit.cu"), 1, "a second checkout must reuse the artifact");
+    assert_eq!(build(&b, "twin.cu"), 2, "equal text at another path is another translation unit");
+    fs::write(b.join("kernels/include/shared.h"), "2").expect("edit header in one checkout");
+    assert_eq!(build(&b, "unit.cu"), 3, "a header edit must recompile");
+    assert_eq!(build(&a, "unit.cu"), 3, "the other checkout keeps its artifact");
+    fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn an_unwritable_cache_directory_falls_back() {
+    let root = env::temp_dir().join(format!("inkwell-cache-dir-{}", std::process::id()));
+    fs::create_dir_all(&root).expect("fixture directory");
+    let file = root.join("file");
+    fs::write(&file, "").expect("blocking file");
+    let good = root.join("target/cache");
+    assert_eq!(super::writable_dir(&[file.join("cache"), good.clone()]), Some(good));
+    assert_eq!(super::writable_dir(&[file.join("cache")]), None);
+    fs::remove_dir_all(root).expect("remove fixture");
+}

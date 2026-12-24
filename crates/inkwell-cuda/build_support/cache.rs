@@ -39,6 +39,33 @@ pub(super) fn fingerprint(paths: &[&Path], flags: &[&str], seed: u64) -> Option<
     Some(h.finish())
 }
 
+/// Hash translation-unit inputs by content and by their path below `root`, so
+/// that identical sources in two checkouts share one artifact. An input outside
+/// `root` keeps its absolute path.
+pub(super) fn source_fingerprint(root: &Path, paths: &[&Path], flags: &[&str], seed: u64) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let root = root.canonicalize().ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    seed.hash(&mut h);
+    flags.hash(&mut h);
+    for path in paths {
+        let path = path.canonicalize().ok()?;
+        path.strip_prefix(&root).unwrap_or(&path).hash(&mut h);
+        fs::read(&path).ok()?.hash(&mut h);
+    }
+    Some(h.finish())
+}
+
+/// The first candidate directory this build can write to.
+pub(super) fn writable_dir(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|dir| {
+        let probe = dir.join(format!(".probe-{}", std::process::id()));
+        let ok = fs::create_dir_all(dir).is_ok() && fs::write(&probe, []).is_ok();
+        let _ = fs::remove_file(&probe);
+        ok
+    }).cloned()
+}
+
 pub(super) fn sdk_fingerprint(root: &Path) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hash = std::collections::hash_map::DefaultHasher::new();

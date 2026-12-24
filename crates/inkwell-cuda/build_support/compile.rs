@@ -128,8 +128,14 @@ pub(super) struct Job {
 
 }
 
+/// Compile unless another build published the same artifact first. The lock
+/// covers one artifact, so builds with different inputs do not wait for each other.
 pub(super) fn compile_one(job: &Job, cc: &Path, arches: &[String], cuda_home: &Path, include: &Path) -> bool {
     let arch_list = arches.join(",");
+    let _guard = super::lock(&job.obj.with_file_name(".lock"));
+    if job.obj.is_file() {
+        return true;
+    }
     eprintln!("[inkwell build] clang CUDA {arch_list} {}", job.src.display());
     let mut cmd = Command::new(cc);
     cmd.args(["-x", "cuda"])

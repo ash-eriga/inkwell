@@ -39,6 +39,12 @@ else
 fi
 
 set -- inkwell-core inkwell-st inkwell-tokenizer inkwell-sampler inkwell-pager
+stage "CUDA build cache tests"
+# The build script is plain std Rust, so its fixtures run without a CUDA toolkit.
+build_tests=$(mktemp -d)
+trap 'rm -rf "$build_tests"' EXIT HUP INT TERM
+rustc --edition 2021 --test crates/inkwell-cuda/tests/build_support.rs -o "$build_tests/build_support"
+"$build_tests/build_support"
 stage "Locked CPU tests"
 # Several crates ship an example named bench.
 for package do cargo test --locked -p "$package"; done
@@ -54,7 +60,7 @@ stage "Baseline x86-64 ISA"
 cargo build --locked -p inkwell-cli --no-default-features --features server
 sh scripts/check-baseline-isa.sh "${CARGO_TARGET_DIR:-target}/debug/inkwell"
 artifacts=$(mktemp)
-trap 'rm -f "$artifacts"' EXIT HUP INT TERM
+trap 'rm -rf "$artifacts" "$build_tests"' EXIT HUP INT TERM
 cargo test --locked -p inkwell-sampler --lib --no-run --message-format=json > "$artifacts"
 sampler=$(python3 -c 'import json,sys; print(next(m["executable"] for m in map(json.loads, sys.stdin) if m.get("reason") == "compiler-artifact" and m.get("profile", {}).get("test") and m.get("executable")))' < "$artifacts")
 sh scripts/check-baseline-isa.sh "$sampler"
