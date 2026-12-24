@@ -1,11 +1,21 @@
 name: CPU checks
 
+# A branch with an open PR used to run every job twice, once per event.
 on:
   push:
+    branches: [master]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+# A new push to a PR replaces its running checks. Master, tag and manual runs
+# get their own group, so they always finish.
+concurrency:
+  group: cpu-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   cpu-server:
