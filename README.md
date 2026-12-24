@@ -127,6 +127,11 @@ to prefill a prefix without generating a response. Warmup yields to chat,
 completion, and tokenization requests, and does not emit strict-eval generation
 provenance. Chat usage reports reused tokens in `prompt_tokens_details.cached_tokens`.
 
+`GET /metrics` reports request, token, latency, and engine metrics in the
+Prometheus text format. Scrapes never wait for the inference worker; engine
+gauges are updated after each job. Replies whose client disconnected count as
+`finish_reason="cancelled"`.
+
 Test with `curl`:
 
 ```bash

@@ -2,12 +2,14 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self};
 use std::sync::Arc;
+use std::time::Instant;
 use serde_json::{json, Value};
 use crate::chat_template::ChatMessage;
 use crate::prepared::{PrepareError, PreparedRequest, RequestSurface};
 use super::{MAX_TOKENIZE_BYTES, TOKENIZE_TIMEOUT, DEFAULT_MAX_TOKENS};
 use super::admission::{ServerInfo, PromptInput, InferJob, submit_job, await_tokens};
-use super::http::{HttpRequest, read_request, write_json, write_error_with_headers, write_error, write_no_content};
+use super::http::{HttpRequest, read_request, write_json, write_text, write_error_with_headers, write_error, write_no_content};
+use super::metrics::{self, RouteLabel};
 use super::sse::ReplyContext;
 use super::types::{PromptKind, ChatRequest, CompletionRequest, TokenizeRequest};
 use super::validation::{json_type_name, parse_effort_value, extract_content_text, validate_model, parse_chat_tools, parse_api_tool_calls};
@@ -17,6 +19,7 @@ use super::streaming::{unix_secs, next_id, stream_chat, finish_chat, stream_comp
 pub(super) const ROUTES: &[(&str, &str)] = &[
     ("/", "GET"),
     ("/health", "GET"),
+    ("/metrics", "GET"),
     ("/v1/models", "GET"),
     ("/v1/chat/completions", "POST"),
     ("/v1/prefix/warm", "POST"),
@@ -27,7 +30,7 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
 /// Methods a known route accepts, or `None` when the path is unknown.
 pub(super) fn allowed_methods(path: &str) -> Option<&'static str> {
     match path {
-        "/" | "/health" | "/v1/models" | "/v1/models/" => Some("GET"),
+        "/" | "/health" | "/metrics" | "/v1/models" | "/v1/models/" => Some("GET"),
         "/v1/chat/completions" | "/v1/prefix/warm" | "/v1/completions" | "/tokenize" | "/v1/tokenize" => Some("POST"),
         other if model_id_from_path(other).is_some() => Some("GET"),
         _ => None,
@@ -107,6 +110,16 @@ pub(super) fn handle_request(
                 "active_conns": info.active_conns.load(Ordering::Relaxed),
                 "endpoints": route_paths(),
             }),
+        ),
+        ("GET", "/metrics") => write_text(
+            stream,
+            200,
+            metrics::CONTENT_TYPE,
+            &info.metrics.render_prometheus(
+                &info.model_id,
+                info.max_ctx,
+                info.active_conns.load(Ordering::Relaxed),
+            ),
         ),
         ("GET", "/v1/models" | "/v1/models/") => write_json(
             stream,
@@ -270,6 +283,8 @@ pub(super) fn handle_chat(stream: &mut TcpStream, body: &[u8], info: &ServerInfo
             params: prepared.request.params,
             strict_eval: info.prepare.strict_eval,
         },
+        route: RouteLabel::ChatCompletions,
+        queued_at: Instant::now(),
         cancel: Arc::clone(&cancel),
         reply: tx,
     };
@@ -367,6 +382,8 @@ pub(super) fn handle_completions(stream: &mut TcpStream, body: &[u8], info: &Ser
             params: prepared.request.params,
             strict_eval: info.prepare.strict_eval,
         },
+        route: RouteLabel::Completions,
+        queued_at: Instant::now(),
         cancel: Arc::clone(&cancel),
         reply: tx,
     };
@@ -430,6 +447,8 @@ pub(super) fn handle_tokenize(stream: &mut TcpStream, body: &[u8], info: &Server
             text,
             special: request.add_special_tokens,
         },
+        route: RouteLabel::Tokenize,
+        queued_at: Instant::now(),
         cancel: Arc::clone(&cancel),
         reply: tx,
     };

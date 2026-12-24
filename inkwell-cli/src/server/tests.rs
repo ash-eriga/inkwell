@@ -11,6 +11,7 @@ use crate::chat_template::{ChatStreamParser, QwenStreamParser, ToolCall};
 use super::{MAX_PENDING_JOBS, MAX_TOKENIZE_BYTES, try_admit_connection, serve_with};
 use super::admission::{ServerInfo, PromptInput, JobEvent, InferJob, submit_job};
 use super::http::{read_request, reason_phrase, error_type};
+use super::metrics::{RouteLabel, ServerMetrics};
 use super::sse::ReplyContext;
 use super::routes::handle_conn;
 use super::types::{ApiToolCallFunction, ApiToolCall, SamplingParams};
@@ -19,6 +20,8 @@ use super::streaming::{finish_chat, stream_chat};
 
 use std::net::{Shutdown, SocketAddr};
 use std::thread::JoinHandle;
+
+mod metrics;
 
 #[cfg(unix)]
 #[test]
@@ -157,18 +160,21 @@ fn full_inference_queue_returns_retry_after() {
             default_effort: 0.0,
             prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
             created: 1, jobs: Some(tx), active_conns: AtomicU64::new(0),
-            local: true, priority: std::sync::Mutex::default(),
+            local: true, priority: std::sync::Mutex::default(), metrics: ServerMetrics::new(),
         };
         for _ in 0..64 {
             let (reply, _) = mpsc::channel();
             submit_job(&info, InferJob {
                 prompt: PromptInput::Tokenize { text: "test".into(), special: false },
+                route: RouteLabel::Tokenize, queued_at: std::time::Instant::now(),
                 cancel: Arc::new(AtomicBool::new(false)), reply,
             }).unwrap();
         }
         let (stream, _) = listener.accept().unwrap();
         handle_conn(stream, &info).unwrap();
         assert_eq!(rx.try_iter().count(), 64);
+        assert_eq!(info.metrics.queue_rejections_full.load(Ordering::Relaxed), 1);
+        assert_eq!(info.metrics.requests_queued.load(Ordering::Relaxed), 64);
     });
     let (status, head, body) = exchange(addr, "POST", "/v1/chat/completions", &chat_body(""));
     worker.join().unwrap();
@@ -219,6 +225,7 @@ fn start_mock_server_serving(backend: crate::backend::MockBackend, model_id: &st
         active_conns: AtomicU64::new(0),
         local: true,
         priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -255,6 +262,7 @@ pub(crate) fn assert_pi_warm_token_prefix(warm: &str, chat: &str, path: &std::pa
         active_conns: AtomicU64::new(0),
         local: true,
         priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(path, Some("<|im_end|>")).unwrap();
     let encode = |body: &str, prefill_only: bool| {
@@ -674,7 +682,7 @@ fn qwen_write_sse_arrives_before_tool_close_and_keeps_typed_arguments_and_indexe
     send("</tool_call><tool_call>\n<function=edit>\n</function>\n</tool_call>");
     tx.send(JobEvent::Done(crate::backend::GenStats {
         prompt_tokens: 0, prefilled_tokens: 0, completion_tokens: 0,
-        prefill_ms: 0.0, decode_ms: 0.0, finish_reason: "stop",
+        prefill_ms: 0.0, decode_ms: 0.0, finish_reason: "stop", cancelled: false,
     })).unwrap();
     loop {
         let frame = read_frame();

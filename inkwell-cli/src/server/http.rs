@@ -314,6 +314,23 @@ pub(super) fn write_json(stream: &mut TcpStream, status: u16, val: &Value) -> Re
     write_json_with_headers(stream, status, val, "")
 }
 
+/// Write one plain-text response.
+pub(super) fn write_text(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+) -> Result<(), String> {
+    write_head(
+        stream,
+        status,
+        reason_phrase(status),
+        &format!("Content-Type: {content_type}\r\nContent-Length: {}\r\n", body.len()),
+    )?;
+    stream.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+    stream.flush().map_err(|e| e.to_string())
+}
+
 /// HTTP reason phrase for the statuses this server emits.
 pub(super) fn reason_phrase(status: u16) -> &'static str {
     match status {

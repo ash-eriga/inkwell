@@ -58,7 +58,7 @@ pub use engine::{EngineBackend};
 /// `generate`'s `sink` returning `false` means the consumer is gone (client
 /// disconnected, Ctrl+D): generation winds down and returns a normal, truncated
 /// [`GenStats`] instead of an error, so a dropped reader is not reported as a
-/// crash.
+/// crash. [`GenStats::cancelled`] records that it happened.
 #[allow(dead_code)]
 pub trait Backend: Send {
     /// Permit reuse only on a server bound to a local listener.
@@ -142,6 +142,11 @@ pub trait Backend: Send {
     /// for a backend without a real engine.
     fn memory_bytes(&self) -> Option<(usize, usize)> {
         None
+    }
+
+    /// Tokens in the reusable prefix checkpoint, or zero when there is none.
+    fn prefix_checkpoint_len(&self) -> usize {
+        0
     }
 }
 
