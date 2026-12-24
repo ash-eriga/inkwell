@@ -6,8 +6,7 @@ pub(super) const NVCC_FLAGS: &[&str] = &["-O3", "-std=c++17"];
 /// Variables that change nvcc output. `PATH` is not one: nvcc finds its own
 /// tools next to itself, and [`host_compiler_identity`] covers the host ones.
 pub(super) const NVCC_ENV: &[&str] = &[
-    "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "CPATH", "CPLUS_INCLUDE_PATH",
-    "COMPILER_PATH", "GCC_EXEC_PREFIX",
+    "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS",
 ];
 
 /// The compiler and assembler that `gxx` really runs. A wrapper such as ccache

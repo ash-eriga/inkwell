@@ -234,3 +234,34 @@ fn nopless_reruns_for_every_generator_input_and_never_caches_failure() {
     }
     fs::remove_dir_all(root).expect("remove fixture");
 }
+
+#[test]
+fn replacing_a_payload_never_changes_the_linked_cache_entry() {
+    let root = env::temp_dir().join(format!("inkwell-replace-test-{}", std::process::id()));
+    fs::create_dir_all(&root).expect("create fixture");
+    let (artifact, payload) = (root.join("artifact"), root.join("ch2nopless.payload"));
+    fs::write(&artifact, "cubin").expect("cache entry");
+    assert!(super::cache::materialize(&artifact, &payload));
+    // An interrupted build can leave a staged link behind too.
+    fs::hard_link(&artifact, payload.with_extension("replace-tmp")).expect("leftover link");
+    super::cache::replace(&payload, b"");
+    assert_eq!(fs::read(&payload).expect("payload"), b"");
+    assert_eq!(fs::read(&artifact).expect("cache entry"), b"cubin");
+    fs::remove_dir_all(root).expect("remove fixture");
+}
+
+#[test]
+fn every_search_variable_changes_the_compiler_key() {
+    use super::compile::{SEARCH_ENV, env_identity};
+    let key = |set: Option<(&str, &str)>| {
+        let identity = env_identity(SEARCH_ENV, |name| set.filter(|(n, _)| *n == name).map(|(_, value)| value.into()));
+        fingerprint(&[], &[&identity], 0).expect("hash environment")
+    };
+    let mut keys = std::collections::HashSet::from([key(None)]);
+    assert!(SEARCH_ENV.contains(&"CPATH"));
+    for name in SEARCH_ENV {
+        for value in ["", "/a", "/b"] {
+            assert!(keys.insert(key(Some((name, value)))), "{name}={value:?} must change the key");
+        }
+    }
+}

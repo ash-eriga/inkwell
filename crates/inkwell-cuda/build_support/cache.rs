@@ -118,6 +118,18 @@ pub(super) fn materialize(src: &Path, dst: &Path) -> bool {
     true
 }
 
+/// Publish `contents` under a new inode. `path` may be a hard link into the
+/// shared cache, so writing through it would corrupt every other checkout.
+pub(super) fn replace(path: &Path, contents: &[u8]) {
+    let tmp = path.with_extension("replace-tmp");
+    // A leftover from an interrupted build is removed, never written through.
+    if let Err(error) = fs::remove_file(&tmp) {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "remove {}: {error}", tmp.display());
+    }
+    fs::write(&tmp, contents).expect("stage CUDA payload");
+    fs::rename(tmp, path).expect("publish CUDA payload");
+}
+
 pub(super) fn write_if_changed(path: &Path, contents: impl AsRef<[u8]>) -> std::io::Result<()> {
     let contents = contents.as_ref();
     if fs::read(path).as_deref().ok() == Some(contents) {

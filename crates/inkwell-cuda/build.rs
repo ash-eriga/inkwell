@@ -27,7 +27,7 @@ mod cache;
 use cache::{fingerprint, key_path, lock, publish_archive, source_fingerprint};
 #[path = "build_support/compile.rs"]
 mod compile;
-use compile::{CLANG_FLAGS, DEFAULT_ARCH, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
+use compile::{CLANG_FLAGS, DEFAULT_ARCH, SEARCH_ENV, env_identity, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
 #[path = "build_support/cubin.rs"]
 mod cubin;
 use cubin::{NVCC_ENV, embed, host_compiler_identity, nvcc_compile};
@@ -115,6 +115,8 @@ fn main() {
     let mut flags = vec!["-x", "cuda", "--cuda-include-ptx=all", "-I", "-c", "-o"];
     flags.extend(arch_flags.iter().map(String::as_str));
     flags.push(cc_version.as_ref());
+    let search_env = env_identity(SEARCH_ENV, |name| env::var_os(name));
+    flags.push(&search_env);
     flags.extend(CLANG_FLAGS);
     let sdk_key = cache::sdk_fingerprint(&cuda_home);
     let tool_key = fingerprint(&[&cc], &flags, sdk_key).expect("hash CUDA compiler and SDK");
@@ -178,20 +180,16 @@ fn main() {
     for input in [nvcc.clone(), gxx.clone()].into_iter().chain(nopless::scripts(&ch2)) {
         println!("cargo:rerun-if-changed={}", input.display());
     }
-    for name in NVCC_ENV.iter().chain(nopless::ENV) {
+    for name in NVCC_ENV.iter().chain(SEARCH_ENV).chain(nopless::ENV) {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let mut extra_objects = Vec::new();
     {
-        let env = NVCC_ENV.iter().map(|name| format!("{:?}", env::var_os(name))).collect::<Vec<_>>();
-        let env = env.iter().map(String::as_str).collect::<Vec<_>>();
+        let nvcc_env = env_identity(NVCC_ENV, |name| env::var_os(name));
         let version = compiler_version(&nvcc);
         let version = String::from_utf8_lossy(&version);
-        let mut env = env;
-        env.push(&version);
         let host = host_compiler_identity(&gxx);
-        env.push(&host);
-        let tools = fingerprint(&[&nvcc, &gxx], &env, 0);
+        let tools = fingerprint(&[&nvcc, &gxx], &[&nvcc_env, &search_env, &version, &host], 0);
         // The previous cache compiled CH2 and aux with fast math. Keep those
         // binaries out of the new archive even when source mtimes are unchanged.
         let modules = out_dir.join("nvcc-strict");
@@ -214,10 +212,8 @@ fn main() {
             };
             if let Some(note) = note {
                 println!("cargo:warning=ch2nopless: {note}");
-                // The payload may be a hard link into the cache: replace it, never truncate it.
                 if !fs::metadata(&payload).is_ok_and(|m| m.len() == 0) {
-                    let _ = fs::remove_file(&payload);
-                    fs::write(&payload, []).expect("write empty ch2nopless payload");
+                    cache::replace(&payload, &[]);
                 }
             }
             extra_objects.push(obj);
