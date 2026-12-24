@@ -137,6 +137,9 @@ fn main() {
         let workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
+            // Cargo passes its -j limit here. Each clang holds its own RAM, so
+            // ignoring the limit starts one per core under `cargo build -j1`.
+            .min(env::var("NUM_JOBS").ok().and_then(|n| n.parse().ok()).unwrap_or(usize::MAX))
             .min(jobs.len())
             .max(1);
         let next = AtomicUsize::new(0);
