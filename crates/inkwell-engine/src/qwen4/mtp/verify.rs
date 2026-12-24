@@ -1,5 +1,12 @@
 use std::time::Instant;
 
+use inkwell_sampler::{SampleDist, TokenConstraint};
+
+mod constrained;
+#[cfg(test)]
+mod tests;
+
+use constrained::{draft_constrained, verify_constrained, Drafted, Guided};
 use super::adaptive::Observation;
 use super::{Engine, Result, GroupOut, Error, victim_count, k, MTP_KV_POS, draft_node, HeadOut, draft_chain, draft_vocab_rows, RowMarks, sys, profile, ALPHA, undo, defer_fold, set_res_in, push_cell_impl, CellInput};
 
@@ -13,7 +20,7 @@ pub fn group(e: &mut Engine, t0: u32) -> Result<GroupOut> {
 }
 
 pub(crate) fn group_bounded(e: &mut Engine, t0: u32, max_drafts: usize) -> Result<GroupOut> {
-    group_impl(e, t0, max_drafts, None)
+    group_impl(e, t0, max_drafts, None, None)
 }
 
 pub(crate) struct Sampling<'a> {
@@ -41,12 +48,16 @@ fn sample_row(
             return s.sampler.distribution(row, s.scratch);
         }
     }
-    scratch.clear();
-    scratch.extend(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
+    decode_row(bytes, scratch);
     if let Some(recent) = history {
         inkwell_sampler::apply_penalties(scratch, recent, s.penalties);
     }
     s.sampler.distribution(scratch, s.scratch)
+}
+
+fn decode_row(bytes: &[u8], row: &mut Vec<f32>) {
+    row.clear();
+    row.extend(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
 }
 
 fn after_anchor(
@@ -108,8 +119,59 @@ fn read_topk_candidates(
     Ok((ids, vals, per_row))
 }
 
+/// Run one draft node and return its unmasked proposal distribution.
+fn draft_distribution(
+    e: &mut Engine, s: &mut Sampling<'_>, tok: u32, pos: usize, draft_n: usize,
+    recent: Option<&[u32]>,
+) -> Result<SampleDist> {
+    let use_topk = recent.is_none() && can_gpu_topk(s.sampler, draft_n);
+    let out_mode = if use_topk {
+        HeadOut::TopK(s.sampler.top_k)
+    } else {
+        HeadOut::Logits
+    };
+    let (plane, n) = draft_node(e, tok, pos, out_mode)?;
+    if !use_topk {
+        let q = e.with_host_logits(&plane, n * 4, |bytes, scratch| {
+            sample_row(s, bytes, scratch, recent)
+        })?;
+        e.chain_ring.reset();
+        return Ok(q);
+    }
+    let per_row = crate::qwen4::glue::topk_blocks(n) * s.sampler.top_k;
+    let half = per_row * 4;
+    let t_head = e.scratch.all("t_head");
+    let block = e.chain_ring.alloc(half * 2)?;
+    sys::memcpy_async(
+        block.ptr().cast(),
+        t_head.as_const_ptr().cast(),
+        half * 2,
+        sys::MEMCPY_D2H,
+        e.gpu.streams.compute.raw(),
+    )?;
+    e.gpu.streams.compute.synchronize()?;
+    let raw = &block.as_slice()[..half * 2];
+    let ids: Vec<u32> = raw[..half]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    let vals: Vec<f32> = raw[half..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect();
+    e.chain_ring.reset();
+    Ok(s.sampler.distribution_from_candidates(&ids, &vals, s.scratch))
+}
+
 #[allow(clippy::too_many_lines)]
-pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut sampling: Option<Sampling<'_>>) -> Result<GroupOut> {
+pub(crate) fn group_impl(
+    e: &mut Engine, t0: u32, max_drafts: usize, mut sampling: Option<Sampling<'_>>,
+    constraint: Option<&mut dyn TokenConstraint>,
+) -> Result<GroupOut> {
     let started = Instant::now();
     let pos = e.sess.tokens.len();
     crate::qwen4::check_context(e.plan.ctx_cap, pos, 1)?;
@@ -125,6 +187,10 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     }
     let mut proposals = Vec::new();
     let mut drafts: Vec<u32> = Vec::with_capacity(kd);
+    // Draft nodes that wrote the drafter ring; forced tokens never do.
+    let mut nodes_run = 0;
+    let mut any_forced = false;
+    let mut guided = constraint.map(|c| Guided::new(c, e.scratch.width("logits")));
     let original = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
     let victims = victim_count(original.2, kd);
     let (anchored, skip_victims) = after_anchor(original, pos, MTP_KV_POS);
@@ -137,7 +203,11 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             k::conv_copy(&backup.range(j * cell, cell), &e.plan.mtp_kv.range(slot * cell, cell),
                 cell / 4, &e.gpu.streams.compute)?;
         }
-        if let Some(s) = sampling.as_mut() {
+        if let Some(guided) = guided.as_mut() {
+            let drafted = draft_constrained(e, t0, pos, kd, sampling.as_mut(), guided);
+            guided.rewind();
+            Drafted { tokens: drafts, proposals, nodes_run, any_forced } = drafted?;
+        } else if let Some(s) = sampling.as_mut() {
             let mut recent = penalty_history(s);
             let mut tok = t0;
             let mut ple_prefix = Vec::with_capacity(kd + 1);
@@ -147,48 +217,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                 |h| h.n,
             );
             for j in 0..kd {
-                let use_topk = recent.is_none() && can_gpu_topk(s.sampler, draft_n);
-                let out_mode = if use_topk {
-                    HeadOut::TopK(s.sampler.top_k)
-                } else {
-                    HeadOut::Logits
-                };
-                let (plane, n) = draft_node(e, tok, pos + j, out_mode)?;
-                let q = if use_topk {
-                    let per_row = crate::qwen4::glue::topk_blocks(n) * s.sampler.top_k;
-                    let half = per_row * 4;
-                    let t_head = e.scratch.all("t_head");
-                    let block = e.chain_ring.alloc(half * 2)?;
-                    sys::memcpy_async(
-                        block.ptr().cast(),
-                        t_head.as_const_ptr().cast(),
-                        half * 2,
-                        sys::MEMCPY_D2H,
-                        e.gpu.streams.compute.raw(),
-                    )?;
-                    e.gpu.streams.compute.synchronize()?;
-                    let raw = &block.as_slice()[..half * 2];
-                    let ids: Vec<u32> = raw[..half]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| u32::from_le_bytes(*c))
-                        .collect();
-                    let vals: Vec<f32> = raw[half..]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_le_bytes(*c))
-                        .collect();
-                    e.chain_ring.reset();
-                    s.sampler.distribution_from_candidates(&ids, &vals, s.scratch)
-                } else {
-                    let q = e.with_host_logits(&plane, n * 4, |bytes, scratch| {
-                        sample_row(s, bytes, scratch, recent.as_deref())
-                    })?;
-                    e.chain_ring.reset();
-                    q
-                };
+                let q = draft_distribution(e, s, tok, pos + j, draft_n, recent.as_deref())?;
                 tok = q.sample(s.rng);
                 crate::qwen4::ple::prefetch_token(&e.w, &e.plan, &e.sess.tokens, &ple_prefix, tok);
                 ple_prefix.push(tok);
@@ -199,8 +228,10 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                 if stop { break; }
                 if let Some(recent) = &mut recent { recent.push(tok); }
             }
+            nodes_run = drafts.len();
         } else {
             draft_chain(e, t0, pos, kd, &mut drafts)?;
+            nodes_run = drafts.len();
         }
     }
     let mut rows_tokens = vec![t0];
@@ -208,10 +239,15 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let actual_kd = drafts.len();
     let rows = rows_tokens.len();
     let mut marks = RowMarks::new(rows);
-    let head_mode = if sampling.is_some() { crate::qwen4::step::HeadMode::Logits }
+    let head_mode = if sampling.is_some() || guided.is_some() { crate::qwen4::step::HeadMode::Logits }
         else { crate::qwen4::step::HeadMode::Argmax };
     e.pass_marked_async(&rows_tokens, pos, &mut marks, head_mode)?;
-    let (hits, a, next) = if let Some(mut s) = sampling {
+    let (hits, a, next) = if let Some(guided) = guided.as_mut() {
+        let verdict = verify_constrained(e, sampling.as_mut(), guided, &proposals, &drafts);
+        if verdict.is_err() { guided.rewind(); }
+        let (accepted, next) = verdict?;
+        (accepted, accepted, next)
+    } else if let Some(mut s) = sampling {
         let n = e.scratch.width("logits");
         let plane = e.scratch.all("logits");
         let mut recent = penalty_history(&s);
@@ -285,26 +321,32 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     }
     defer_fold(e, a);
     e.sess.tokens.extend_from_slice(&rows_tokens[..=a]);
-    if actual_kd > 0 {
+    if nodes_run > 0 {
         // Link zero already used the trunk residual. Later links write
         // distinct cells, so rewind around it rather than rebuilding it.
-        for j in skip_victims..victim_count(original.2, actual_kd) {
+        for j in skip_victims..victim_count(original.2, nodes_run) {
             let slot = (original.1 + j) % MTP_KV_POS;
             k::conv_copy(&e.plan.mtp_kv.range(slot * cell, cell), &backup.range(j * cell, cell),
                 cell / 4, &e.gpu.streams.compute)?;
         }
         (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = anchored;
-        for (j, d) in drafts[..a].iter().enumerate() {
-            let res = e.scratch.row("res", j);
-            set_res_in(e, &res)?;
-            push_cell_impl(e, *d, pos + 1 + j, CellInput::Chain)?;
-        }
+    } else if e.drafts > 0 && !e.reclaim_mtp {
+        // No node ran, so `m_res_in` still holds the residual before `t0` and
+        // the ring lacks the anchor's cell. An engine that never drafts never
+        // reads the ring and skips the work.
+        push_cell_impl(e, t0, pos, CellInput::Chain)?;
+    }
+    for (j, d) in drafts[..a].iter().enumerate() {
+        let res = e.scratch.row("res", j);
+        set_res_in(e, &res)?;
+        push_cell_impl(e, *d, pos + 1 + j, CellInput::Chain)?;
     }
     let res = e.scratch.row("res", a);
     set_res_in(e, &res)?;
     let mut emitted = vec![t0];
     emitted.extend_from_slice(&drafts[..a]);
-    if kd > 0 {
+    // Forced tokens say nothing about the drafter's acceptance rate.
+    if nodes_run > 0 && !any_forced {
         if let Some(policy) = e.mtp_adaptive.as_mut() {
             policy.observe(Observation {
                 drafts: actual_kd,
@@ -394,57 +436,6 @@ fn readback_matches_owned_distributions_and_verdicts() {
     }
 }
 
-#[test]
-fn retained_anchor_matches_replay() {
-    use std::collections::VecDeque;
-    const CAP: usize = 8;
-    const POS: usize = 100;
-    for head in 0..CAP {
-        for len in 0..=CAP {
-            for kd in 1..=4 {
-                for actual_kd in 1..=kd {
-                    for accepted in 0..=actual_kd {
-                        let original = (POS - len, head, len);
-                        let mut cells = [0; CAP];
-                        for j in 0..len {
-                            cells[(head + j) % CAP] = j + 1;
-                        }
-                        let mut backup = [0; 4];
-                        let ((mut base, mut first, mut live), skip) = after_anchor(original, POS, CAP);
-                        for (j, entry) in backup.iter_mut().enumerate().take((len + kd).saturating_sub(CAP)).skip(skip) {
-                            *entry = cells[(head + j) % CAP];
-                        }
-                        let mut index = (head + len) % CAP;
-                        for j in 0..actual_kd {
-                            cells[index] = if j == 0 { 100 } else { 200 + j };
-                            index = (index + 1) % CAP;
-                        }
-                        for (j, entry) in backup.iter().enumerate().take((len + actual_kd).saturating_sub(CAP)).skip(skip) {
-                            let slot = (head + j) % CAP;
-                            cells[slot] = *entry;
-                        }
-                        for j in 0..accepted {
-                            if live == CAP {
-                                first = (first + 1) % CAP;
-                                base += 1;
-                                live -= 1;
-                            }
-                            cells[(first + live) % CAP] = 101 + j;
-                            live += 1;
-                        }
-                        let mut expected: VecDeque<_> = (1..=len).collect();
-                        expected.extend(100..=100 + accepted);
-                        while expected.len() > CAP { expected.pop_front(); }
-                        assert_eq!(base + live, POS + accepted + 1);
-                        assert_eq!(live, expected.len());
-                        assert!((0..live).map(|j| cells[(first + j) % CAP]).eq(expected));
-                    }
-                }
-            }
-        }
-    }
-}
-
 /// Run a sampled group with a bounded emitted prefix.
 ///
 /// # Errors
@@ -454,5 +445,5 @@ pub fn group_sampled(
     rng: &mut inkwell_sampler::Rng, scratch: &mut inkwell_sampler::SamplerScratch, recent: &[u32],
 ) -> Result<GroupOut> {
     let penalties = inkwell_sampler::Penalties { repeat: 1.0, frequency: 0.0, presence: 0.0, last_n: 0 };
-    group_impl(engine, seed, max_emit.saturating_sub(1), Some(Sampling { sampler, penalties: &penalties, rng, scratch, recent }))
+    group_impl(engine, seed, max_emit.saturating_sub(1), Some(Sampling { sampler, penalties: &penalties, rng, scratch, recent }), None)
 }

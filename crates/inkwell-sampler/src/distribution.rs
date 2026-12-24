@@ -6,6 +6,13 @@ use super::simd::exp_fast;
 pub struct SampleDist(pub(super) Vec<(u32, f64)>);
 
 impl SampleDist {
+    /// All mass on one token: verification accepts exactly that token and
+    /// replaces any other proposal with it.
+    #[must_use]
+    pub fn deterministic(token: u32) -> Self {
+        Self(vec![(token, 1.0)])
+    }
+
     /// Probability of a token, or zero outside the support.
     #[must_use]
     pub fn prob(&self, token: u32) -> f64 {
