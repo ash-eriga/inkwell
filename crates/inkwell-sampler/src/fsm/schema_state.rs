@@ -3,7 +3,7 @@
 use super::json::{is_json_ws, is_simple_escape, JsonStepper, Utf8State};
 use super::schema_compile::{AdditionalProps, CompiledSchema, SchemaId, SchemaNode};
 use super::schema_key::KeyState;
-use super::vocab::{ByteStepper, StepStatus};
+use super::vocab::StepStatus;
 
 /// Compact bitset tracking which declared object properties have been seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +99,13 @@ impl PartialEq for SchemaBranch {
 
 impl Eq for SchemaBranch {}
 
+fn clone_live_frames(frames: &[Frame]) -> Vec<Frame> {
+    frames.iter().map(|f| match f {
+        Frame::Any(js) => Frame::Any(js.scratch_clone()),
+        other => other.clone(),
+    }).collect()
+}
+
 fn push_u32(out: &mut Vec<u8>, value: usize) {
     out.extend_from_slice(&u32::try_from(value).unwrap_or(u32::MAX).to_le_bytes());
 }
@@ -109,11 +116,20 @@ impl SchemaBranch {
     }
 
     pub(crate) fn scratch_clone(&self) -> Self {
-        let frames = self.frames.iter().map(|f| match f {
-            Frame::Any(js) => Frame::Any(js.scratch_clone()),
-            other => other.clone(),
-        }).collect();
-        Self { frames, done: self.done, undo: Vec::new() }
+        Self { frames: clone_live_frames(&self.frames), done: self.done, undo: Vec::new() }
+    }
+
+    pub(crate) fn live_frames(&self) -> Vec<Frame> {
+        clone_live_frames(&self.frames)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_json_history_entries(&self) -> usize {
+        let count = |frames: &[Frame]| frames.iter().map(|f| match f {
+            Frame::Any(js) => js.retained_history_len(),
+            _ => 0,
+        }).sum::<usize>();
+        count(&self.frames) + self.undo.iter().map(|(frames, _)| count(frames)).sum::<usize>()
     }
 
     pub(crate) fn is_accepting(&self, schema: &CompiledSchema) -> bool {
@@ -147,7 +163,7 @@ impl SchemaBranch {
         if self.needs_union_expand(schema).is_some() {
             return StepOutcome::NeedExpand;
         }
-        let saved = (self.frames.clone(), self.done);
+        let saved = (clone_live_frames(&self.frames), self.done);
         let outcome = self.step_inner(schema, byte);
         match outcome {
             StepOutcome::Accepted => {
@@ -176,7 +192,7 @@ impl SchemaBranch {
         match frame {
             Frame::Pending(id) => self.step_pending(schema, id, byte),
             Frame::Any(ref mut js) => {
-                if js.step_byte(byte) == StepStatus::Accepted {
+                if js.step_live_byte(byte) == StepStatus::Accepted {
                     if js.is_done() { self.finish_parent_value(); } else { self.frames.push(frame); }
                     StepOutcome::Accepted
                 } else if js.can_finish_number() {

@@ -959,6 +959,44 @@ fn inkling_tool_choice_forces_header_schema_payload_and_unconstrains() {
 }
 
 #[test]
+fn schema_long_string_rollback_and_retained_history_grows_linearly() {
+    let vocab = build_vocab(&[]);
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &json!({}), ReasoningPreamble::Inactive)
+        .expect("empty schema compiles");
+    let quote = tok_id(&vocab, b"\"");
+    let x = tok_id(&vocab, b"x");
+    c.advance(quote);
+    let inside_mask = mask_for(&c, &vocab);
+    let start = c.checkpoint();
+
+    for _ in 0..1024 {
+        c.advance(x);
+    }
+    let small = c.retained_json_history_entries();
+    for _ in 0..3072 {
+        c.advance(x);
+    }
+    let large = c.retained_json_history_entries();
+    assert!(
+        large <= small * 4 + 256,
+        "retained JSON history must grow linearly: {small} at 1K -> {large} at 4K"
+    );
+
+    let before_close = c.checkpoint();
+    let before_mask = mask_for(&c, &vocab);
+    c.advance(quote);
+    assert!(c.is_complete(), "closed root string accepts EOS");
+    c.rollback(before_close);
+    assert!(!c.is_complete(), "rollback reopens the string");
+    assert_eq!(mask_for(&c, &vocab), before_mask, "mask restored after long rollback");
+
+    c.advance(quote);
+    assert!(c.is_complete());
+    c.rollback(start);
+    assert_eq!(mask_for(&c, &vocab), inside_mask, "rollback to start restores open string");
+}
+
+#[test]
 fn mtp4_speculative_rollback_matches_fresh_fsm_bit_for_bit() {
     let vocab = build_vocab(&[]);
     let schema = json!({

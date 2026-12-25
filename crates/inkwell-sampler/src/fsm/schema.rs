@@ -51,6 +51,18 @@ impl MultiStepper {
         self.branches.iter().any(|b| b.is_accepting(&self.schema))
     }
 
+    #[cfg(test)]
+    pub(crate) fn retained_json_history_entries(&self) -> usize {
+        let live = self.branches.iter().map(SchemaBranch::retained_json_history_entries).sum::<usize>();
+        let snapshots = self.undo.iter().map(|undo| match undo {
+            MultiUndo::Single(_) => 0,
+            MultiUndo::Snapshot(prev) => {
+                prev.iter().map(SchemaBranch::retained_json_history_entries).sum::<usize>()
+            }
+        }).sum::<usize>();
+        live + snapshots
+    }
+
     pub(crate) fn encode_state(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&u32::try_from(self.branches.len()).unwrap_or(u32::MAX).to_le_bytes());
         for branch in &self.branches {
@@ -138,7 +150,7 @@ impl ByteStepper for MultiStepper {
     fn step_byte(&mut self, byte: u8) -> StepStatus {
         if self.branches.len() == 1 {
             let b_cp = self.branches[0].undo.len();
-            let before_frames = self.branches[0].frames.clone();
+            let before_frames = self.branches[0].live_frames();
             let before_done = self.branches[0].done;
             match self.branches[0].step_byte(&self.schema, byte) {
                 StepOutcome::Accepted => {
@@ -242,6 +254,11 @@ impl JsonSchemaConstraint {
         let mut bytes = vec![b'S', u8::from(self.stepper.is_accepting())];
         self.stepper.encode_state(&mut bytes);
         (bytes.len() <= MAX_CACHE_KEY_LEN).then(|| FsmStateKey::from_bytes(bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_json_history_entries(&self) -> usize {
+        self.stepper.retained_json_history_entries()
     }
 }
 

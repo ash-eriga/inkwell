@@ -150,6 +150,18 @@ impl JsonStepper {
         Self { mode: self.mode, stack: self.stack.clone(), history: Vec::new() }
     }
 
+    /// Step without retaining undo history for callers that snapshot live state.
+    pub(crate) fn step_live_byte(&mut self, byte: u8) -> StepStatus {
+        let status = <Self as ByteStepper>::step_byte(self, byte);
+        self.history.clear();
+        status
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_history_len(&self) -> usize {
+        self.history.len()
+    }
+
     /// Whether the root JSON value has fully closed.
     pub(crate) fn is_done(&self) -> bool {
         self.mode == JsonMode::Done
