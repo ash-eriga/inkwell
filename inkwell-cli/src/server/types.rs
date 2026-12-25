@@ -132,6 +132,8 @@ impl SamplingParams {
             seed: self.seed,
             stop: parse_stop(self.stop.as_ref())?,
             chat_mode: kind == PromptKind::Chat,
+            constraint: None,
+            in_thinking: false,
             sampling_overrides: u8::from(self.temperature.is_some())
                 | (u8::from(self.top_p.is_some()) << 1)
                 | (u8::from(self.top_k.is_some()) << 2)
@@ -149,6 +151,8 @@ pub(super) struct ChatRequest {
     pub(super) tools: Option<Value>,
     #[serde(default)]
     pub(super) tool_choice: Option<Value>,
+    #[serde(default)]
+    pub(super) response_format: Option<Value>,
     #[serde(default)]
     pub(super) max_completion_tokens: Option<usize>,
     #[serde(default)]

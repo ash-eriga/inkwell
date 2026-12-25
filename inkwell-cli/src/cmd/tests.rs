@@ -1,4 +1,6 @@
-use crate::{config, FLAGS, SUBCOMMANDS, CliError, GenParams, run, unknown_runtime_env};
+#[cfg(feature = "server")]
+use crate::config;
+use crate::{FLAGS, SUBCOMMANDS, CliError, GenParams, run, unknown_runtime_env};
 use crate::backend::{
     BackendProvenance, DeclaredSampling, ModelSamplingConfig, SamplingConfigProvenance,
     SamplingConfigState,
@@ -310,6 +312,7 @@ fn bench_summary_ignores_warmup() {
             backend,
             model_sampling,
             kind: inkwell_core::ModelKind::Qwen4_35BA3B,
+            special_tokens: inkwell_sampler::fsm::SpecialTokens::default(),
             strict_eval: false,
         }
     }

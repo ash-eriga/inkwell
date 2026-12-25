@@ -1275,3 +1275,280 @@ fn a_chunked_body_is_accepted_and_a_huge_one_is_refused() {
     let (status, _, _) = exchange(server.addr, "POST", "/tokenize", &oversized);
     assert_eq!(status, 413);
 }
+
+fn weather_tool_json() -> Value {
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "parameters": {
+                "type": "object",
+                "properties": { "city": { "type": "string" } },
+                "required": ["city"],
+                "additionalProperties": false
+            }
+        }
+    }])
+}
+
+#[test]
+fn response_format_wires_constraints_and_reasoning_flag() {
+    use crate::backend::ConstraintSpec;
+
+    let backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
+    let recorded = Arc::clone(&backend.last_constraint);
+    let server = start_mock_server(backend);
+    let send = |body: Value| {
+        exchange(server.addr, "POST", "/v1/chat/completions", &body.to_string())
+    };
+    let take_last = || recorded.lock().expect("mock constraint lock").take();
+
+    // {"type": "text"} stays unconstrained.
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "text"},
+        "reasoning_effort": "none"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    let seen = take_last().expect("mock recorded");
+    assert_eq!(seen.constraint, None);
+    assert!(!seen.in_thinking);
+
+    // {"type": "json_object"} wires JsonObject; literal user <think> must not set in_thinking.
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi <think>"}],
+        "response_format": {"type": "json_object"},
+        "reasoning_effort": "none"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    let seen = take_last().expect("mock recorded");
+    assert_eq!(seen.constraint, Some(ConstraintSpec::JsonObject));
+    assert!(!seen.in_thinking);
+
+    // Qwen4 with reasoning_effort="low" opens <think>, so in_thinking=true.
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"},
+        "reasoning_effort": "low"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    let seen = take_last().expect("mock recorded");
+    assert_eq!(seen.constraint, Some(ConstraintSpec::JsonObject));
+    assert!(seen.in_thinking);
+
+    // Valid json_schema (strict=true and omitted strict/name) wires JsonSchema.
+    let schema = json!({
+        "type": "object",
+        "properties": { "answer": { "type": "integer" } },
+        "required": ["answer"],
+        "additionalProperties": false
+    });
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": { "name": "reply_schema", "schema": schema, "strict": true }
+        },
+        "reasoning_effort": "none"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        take_last().expect("mock recorded").constraint,
+        Some(ConstraintSpec::JsonSchema {
+            name: Some("reply_schema".to_owned()),
+            schema: schema.clone(),
+            strict: true,
+        })
+    );
+
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": { "type": "json_schema", "json_schema": { "schema": schema } },
+        "reasoning_effort": "none"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        take_last().expect("mock recorded").constraint,
+        Some(ConstraintSpec::JsonSchema { name: None, schema, strict: false })
+    );
+}
+
+#[test]
+fn tool_choice_wires_constraints_and_respects_reasoning_flag() {
+    use crate::backend::ConstraintSpec;
+
+    let backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
+    let recorded = Arc::clone(&backend.last_constraint);
+    let server = start_mock_server(backend);
+    let send = |body: Value| {
+        exchange(server.addr, "POST", "/v1/chat/completions", &body.to_string())
+    };
+    let take_last = || recorded.lock().expect("mock constraint lock").take();
+
+    // tool_choice "auto" and "none" remain unconstrained.
+    for choice in ["auto", "none"] {
+        let (status, _, reply) = send(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": weather_tool_json(),
+            "tool_choice": choice,
+            "reasoning_effort": "none"
+        }));
+        assert_eq!(status, 200, "{choice}: {reply}");
+        assert_eq!(take_last().expect("mock recorded").constraint, None);
+    }
+
+    // tool_choice "auto" may coexist with response_format json_object.
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": weather_tool_json(),
+        "tool_choice": "auto",
+        "response_format": {"type": "json_object"},
+        "reasoning_effort": "none"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(take_last().expect("mock recorded").constraint, Some(ConstraintSpec::JsonObject));
+
+    // tool_choice "required" with tools wires ToolCall { forced_name: None } (even with text format).
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": weather_tool_json(),
+        "tool_choice": "required",
+        "response_format": {"type": "text"},
+        "reasoning_effort": "low"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    let seen = take_last().expect("mock recorded");
+    assert!(matches!(seen.constraint, Some(ConstraintSpec::ToolCall { ref forced_name, .. }) if forced_name.is_none()));
+    assert!(seen.in_thinking);
+
+    // Named tool_choice wires ToolCall { forced_name: Some("get_weather") }.
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": weather_tool_json(),
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+        "reasoning_effort": "none"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    let seen = take_last().expect("mock recorded");
+    assert!(matches!(
+        seen.constraint,
+        Some(ConstraintSpec::ToolCall { ref forced_name, ref tools })
+            if forced_name.as_deref() == Some("get_weather") && tools.len() == 1
+    ));
+}
+
+#[test]
+fn invalid_constraints_return_400_before_touching_backend() {
+    let backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
+    let recorded = Arc::clone(&backend.last_constraint);
+    let server = start_mock_server(backend);
+
+    let cases = vec![
+        ("unsupported response_format type", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "xml"}
+        })),
+        ("non-object response_format", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": "json_object"
+        })),
+        ("missing json_schema.schema", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "x"}}
+        })),
+        ("non-boolean strict", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object"}, "strict": "yes"}}
+        })),
+        ("unsupported schema keyword", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "string", "pattern": "^a+$"}}}
+        })),
+        ("external $ref", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"$ref": "https://example.com/s.json"}}}
+        })),
+        ("cyclic $ref", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"$defs": {"n": {"$ref": "#/$defs/n"}}, "$ref": "#/$defs/n"}}}
+        })),
+        ("tool_choice required without tools", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": "required"
+        })),
+        ("tool_choice named unknown tool", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": weather_tool_json(),
+            "tool_choice": {"type": "function", "function": {"name": "missing"}}
+        })),
+        ("tool_choice named with unsupported param keyword", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "bad_tool",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "integer", "minimum": 0}}}
+                }
+            }],
+            "tool_choice": {"type": "function", "function": {"name": "bad_tool"}}
+        })),
+        ("required tool_choice plus json_object conflict", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": weather_tool_json(),
+            "tool_choice": "required",
+            "response_format": {"type": "json_object"}
+        })),
+        ("named tool_choice plus json_schema conflict", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": weather_tool_json(),
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+        })),
+    ];
+
+    for (label, body) in cases {
+        let (status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &body.to_string());
+        assert_eq!(status, 400, "{label}: {reply}");
+        assert_eq!(json_body(&reply)["error"]["code"], "invalid_request", "{label}: {reply}");
+        assert!(
+            recorded.lock().expect("mock constraint lock").is_none(),
+            "{label}: invalid request must fail before enqueueing backend work"
+        );
+    }
+}
+
+#[test]
+fn validation_helpers_parse_response_format_tool_choice_and_conflicts() {
+    use super::validation::{
+        parse_response_format, parse_tool_choice, resolve_request_constraint, ParsedToolChoice,
+    };
+    use crate::backend::ConstraintSpec;
+
+    assert_eq!(parse_tool_choice(None).unwrap(), ParsedToolChoice::Auto);
+    assert_eq!(parse_tool_choice(Some(&json!("auto"))).unwrap(), ParsedToolChoice::Auto);
+    assert_eq!(parse_tool_choice(Some(&json!("none"))).unwrap(), ParsedToolChoice::None);
+    assert_eq!(parse_tool_choice(Some(&json!("required"))).unwrap(), ParsedToolChoice::Required);
+    assert_eq!(
+        parse_tool_choice(Some(&json!({"type": "function", "function": {"name": "read"}}))).unwrap(),
+        ParsedToolChoice::Named("read".to_owned())
+    );
+    assert!(parse_tool_choice(Some(&json!({"type": "other", "function": {"name": "read"}}))).is_err());
+    assert!(parse_tool_choice(Some(&json!({"type": "function", "function": {"name": "  "}}))).is_err());
+
+    assert_eq!(parse_response_format(None).unwrap(), None);
+    assert_eq!(parse_response_format(Some(&json!({"type": "text"}))).unwrap(), None);
+    assert_eq!(
+        parse_response_format(Some(&json!({"type": "json_object"}))).unwrap(),
+        Some(ConstraintSpec::JsonObject)
+    );
+    assert!(parse_response_format(Some(&json!({"type": "json_schema", "json_schema": {"name": " ", "schema": {}}}))).is_err());
+
+    assert!(resolve_request_constraint(&[], &ParsedToolChoice::Required, None).is_err());
+    assert!(resolve_request_constraint(
+        &[],
+        &ParsedToolChoice::Required,
+        Some(ConstraintSpec::JsonObject),
+    )
+    .is_err());
+}

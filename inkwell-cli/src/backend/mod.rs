@@ -8,6 +8,7 @@
 //! [`EngineError::http_status`] and [`EngineError::error_code`], and no error
 //! text can move a status again.
 
+mod constraint;
 mod types;
 mod mock;
 #[cfg(feature = "cuda")]
@@ -39,6 +40,11 @@ pub(crate) fn chat_event_chunk(event: crate::chat_template::StreamEvent) -> Opti
 
 use std::sync::atomic::AtomicBool;
 use inkwell_core::ModelKind;
+pub use constraint::{ConstraintSpec, prompt_opens_in_thinking, resolve_special_tokens};
+#[cfg(any(feature = "server", test))]
+pub use constraint::validate_constraint;
+#[cfg(any(feature = "cuda", test))]
+pub use constraint::{build_constraint, build_vocab_table};
 pub use types::{
     model_kind_name, BackendProvenance, EngineError, GenChunk, GenParams,
     GenStats, ModelSamplingConfig, SamplingConfigProvenance,

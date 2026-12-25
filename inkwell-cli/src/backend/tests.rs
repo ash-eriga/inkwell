@@ -213,3 +213,298 @@ fn checkpoint_sampling_config_records_loaded_and_fallback_origins() {
 
     std::fs::remove_dir_all(&base).unwrap();
 }
+
+fn test_byte_tokenizer(extra: &[&str], eos: u32) -> inkwell_tokenizer::Tokenizer {
+    let mut owned: Vec<String> = Vec::with_capacity(256 + extra.len());
+    let mut n = 0_u32;
+    for b in 0_u32..256 {
+        let ch = if matches!(b, 0x21..=0x7e | 0xa1..=0xac | 0xae..=0xff) {
+            char::from_u32(b).expect("printable byte is a valid char")
+        } else {
+            let mapped = char::from_u32(0x100 + n).expect("byte-map char is valid");
+            n += 1;
+            mapped
+        };
+        owned.push(ch.to_string());
+    }
+    owned.extend(extra.iter().map(|&tok| tok.to_owned()));
+    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+    inkwell_tokenizer::Tokenizer::from_tables(&refs, &[], inkwell_tokenizer::PreTok::Qwen, Some(eos))
+        .expect("synthetic byte tokenizer builds")
+}
+
+fn feed_checked(
+    constraint: &mut dyn inkwell_sampler::TokenConstraint,
+    vocab: &inkwell_sampler::fsm::VocabTable,
+    tokens: &[u32],
+) {
+    let mut mask = inkwell_sampler::TokenBitmask::new(vocab.vocab_size());
+    for &id in tokens {
+        mask.clear();
+        if constraint.fill_mask(&mut mask) {
+            assert!(
+                mask.allows(id),
+                "token {id} ({:?}) rejected by constraint mask",
+                vocab.token_bytes(id).map(String::from_utf8_lossy)
+            );
+        }
+        constraint.advance(id);
+    }
+}
+
+fn sample_read_tool() -> crate::chat_template::ToolSpec {
+    crate::chat_template::ToolSpec {
+        tool_type: "function".to_owned(),
+        name: "read".to_owned(),
+        description: "Read a file".to_owned(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "path": { "type": "string" } },
+            "required": ["path"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+#[test]
+fn tokenizer_builds_qwen4_constraints_end_to_end() {
+    use std::sync::Arc;
+    use inkwell_sampler::fsm::ReasoningPreamble;
+    use super::{build_constraint, build_vocab_table, resolve_special_tokens, ConstraintSpec};
+
+    let qwen_tok = test_byte_tokenizer(
+        &["<|im_end|>", "<|endoftext|>", "</think>", "<tool_call>", "</tool_call>"],
+        256,
+    );
+    let qwen_special = resolve_special_tokens(
+        ModelKind::Qwen4_35BA3B,
+        qwen_tok.eos_id().expect("eos"),
+        |name| qwen_tok.token_id(name),
+        qwen_tok.special_token_ids().iter().copied(),
+    );
+    let qwen_vocab = Arc::new(
+        build_vocab_table(qwen_tok.decoded_bytes(), qwen_tok.decoded_offsets(), qwen_special)
+            .expect("qwen vocab table"),
+    );
+
+    // JsonObject with active reasoning preamble: EOS forbidden until </think>, then JSON enforced.
+    let mut json_obj = build_constraint(
+        Arc::clone(&qwen_vocab),
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::JsonObject,
+        ReasoningPreamble::Active,
+    )
+    .expect("qwen json_object");
+    let mut mask = inkwell_sampler::TokenBitmask::new(qwen_vocab.vocab_size());
+    assert!(json_obj.fill_mask(&mut mask));
+    assert!(!mask.allows(256), "EOS must be blocked inside <think>");
+    assert!(mask.allows(258), "</think> must be allowed inside <think>");
+    json_obj.advance(258);
+    feed_checked(json_obj.as_mut(), &qwen_vocab, &qwen_tok.encode(r#"{"ok":true}"#));
+    assert!(json_obj.is_complete());
+
+    // JsonSchema constraint.
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": { "count": { "type": "integer" } },
+        "required": ["count"],
+        "additionalProperties": false
+    });
+    let mut json_schema = build_constraint(
+        Arc::clone(&qwen_vocab),
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::JsonSchema {
+            name: Some("counter".to_owned()),
+            schema,
+            strict: true,
+        },
+        ReasoningPreamble::Inactive,
+    )
+    .expect("qwen json_schema");
+    feed_checked(json_schema.as_mut(), &qwen_vocab, &qwen_tok.encode(r#"{"count":42}"#));
+    assert!(json_schema.is_complete());
+
+    // Qwen4 forced named tool call.
+    let mut qwen_tool = build_constraint(
+        Arc::clone(&qwen_vocab),
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::ToolCall {
+            tools: vec![sample_read_tool()],
+            forced_name: Some("read".to_owned()),
+        },
+        ReasoningPreamble::Inactive,
+    )
+    .expect("qwen tool_call");
+    let mut seq = vec![259_u32]; // <tool_call>
+    seq.extend(qwen_tok.encode("\n<function=read>\n<parameter=path>\nnote.txt\n</parameter>\n</function>\n"));
+    seq.push(260); // </tool_call>
+    feed_checked(qwen_tool.as_mut(), &qwen_vocab, &seq);
+    assert!(qwen_tool.is_complete());
+}
+
+#[test]
+fn tokenizer_builds_inkling_tool_constraint_end_to_end() {
+    use std::sync::Arc;
+    use inkwell_sampler::fsm::ReasoningPreamble;
+    use super::{build_constraint, build_vocab_table, resolve_special_tokens, ConstraintSpec};
+
+    let ink_tok = test_byte_tokenizer(
+        &["<|endoftext|>", "<|message_model|>", "<|content_invoke_tool_json|>", "<|end_message|>"],
+        256,
+    );
+    let ink_special = resolve_special_tokens(
+        ModelKind::Inkling2Mini,
+        ink_tok.eos_id().expect("eos"),
+        |name| ink_tok.token_id(name),
+        ink_tok.special_token_ids().iter().copied(),
+    );
+    let ink_vocab = Arc::new(
+        build_vocab_table(ink_tok.decoded_bytes(), ink_tok.decoded_offsets(), ink_special)
+            .expect("inkling vocab table"),
+    );
+
+    let mut ink_tool = build_constraint(
+        Arc::clone(&ink_vocab),
+        ModelKind::Inkling2Mini,
+        &ConstraintSpec::ToolCall {
+            tools: vec![sample_read_tool()],
+            forced_name: None,
+        },
+        ReasoningPreamble::Inactive,
+    )
+    .expect("inkling tool_call");
+    let mut ink_seq = vec![257_u32]; // <|message_model|>
+    ink_seq.extend(ink_tok.encode("read"));
+    ink_seq.push(258); // <|content_invoke_tool_json|>
+    ink_seq.extend(ink_tok.encode(r#"{"name":"read","args":{"path":"note.txt"}}"#));
+    ink_seq.push(259); // <|end_message|>
+    feed_checked(ink_tool.as_mut(), &ink_vocab, &ink_seq);
+    assert!(ink_tool.is_complete());
+}
+
+#[test]
+fn prompt_opens_in_thinking_only_for_template_suffix() {
+    use crate::chat_template::{PromptPart, PromptPartKind};
+    use super::prompt_opens_in_thinking;
+
+    assert!(prompt_opens_in_thinking(&[PromptPart {
+        kind: PromptPartKind::Template,
+        text: "<|im_start|>assistant\n<think>".to_owned(),
+    }]));
+    assert!(!prompt_opens_in_thinking(&[PromptPart {
+        kind: PromptPartKind::Template,
+        text: "<|im_start|>assistant\n<think></think>".to_owned(),
+    }]));
+    assert!(!prompt_opens_in_thinking(&[PromptPart {
+        kind: PromptPartKind::Content,
+        text: "literal <think>".to_owned(),
+    }]));
+    assert!(prompt_opens_in_thinking(&[
+        PromptPart {
+            kind: PromptPartKind::Template,
+            text: "<think>".to_owned(),
+        },
+        PromptPart {
+            kind: PromptPartKind::Content,
+            text: String::new(),
+        },
+    ]));
+}
+
+#[test]
+fn validate_constraint_rejects_invalid_schemas_tools_and_missing_tokens() {
+    use inkwell_sampler::fsm::ReasoningPreamble;
+    use crate::chat_template::ToolSpec;
+    use super::{resolve_special_tokens, validate_constraint, ConstraintSpec};
+
+    let qwen_special = resolve_special_tokens(
+        ModelKind::Qwen4_35BA3B,
+        0,
+        |name| match name {
+            "</think>" => Some(1),
+            "<tool_call>" => Some(2),
+            "</tool_call>" => Some(3),
+            _ => None,
+        },
+        [],
+    );
+    let no_think_special = resolve_special_tokens(ModelKind::Inkling2Mini, 0, |_| None, []);
+
+    assert!(validate_constraint(
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::JsonObject,
+        &qwen_special,
+        ReasoningPreamble::Active,
+    )
+    .is_ok());
+    assert!(validate_constraint(
+        ModelKind::Inkling2Mini,
+        &ConstraintSpec::JsonObject,
+        &no_think_special,
+        ReasoningPreamble::Active,
+    )
+    .is_err());
+
+    assert!(validate_constraint(
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::JsonSchema {
+            name: None,
+            schema: serde_json::json!({ "type": "string", "pattern": "^[a-z]+$" }),
+            strict: true,
+        },
+        &qwen_special,
+        ReasoningPreamble::Inactive,
+    )
+    .is_err());
+
+    assert!(validate_constraint(
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::JsonSchema {
+            name: None,
+            schema: serde_json::json!({ "$defs": { "a": { "$ref": "#/$defs/a" } }, "$ref": "#/$defs/a" }),
+            strict: true,
+        },
+        &qwen_special,
+        ReasoningPreamble::Inactive,
+    )
+    .is_err());
+
+    assert!(validate_constraint(
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::ToolCall { tools: Vec::new(), forced_name: None },
+        &qwen_special,
+        ReasoningPreamble::Inactive,
+    )
+    .is_err());
+
+    let bad_tool = ToolSpec {
+        tool_type: "function".to_owned(),
+        name: "bad>name".to_owned(),
+        description: String::new(),
+        parameters: serde_json::json!({"type": "object"}),
+    };
+    assert!(validate_constraint(
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::ToolCall { tools: vec![bad_tool], forced_name: None },
+        &qwen_special,
+        ReasoningPreamble::Inactive,
+    )
+    .is_err());
+
+    let good_tool = ToolSpec {
+        tool_type: "function".to_owned(),
+        name: "ping".to_owned(),
+        description: String::new(),
+        parameters: serde_json::json!({"type": "object"}),
+    };
+    assert!(validate_constraint(
+        ModelKind::Qwen4_35BA3B,
+        &ConstraintSpec::ToolCall {
+            tools: vec![good_tool],
+            forced_name: Some("missing".to_owned()),
+        },
+        &qwen_special,
+        ReasoningPreamble::Inactive,
+    )
+    .is_err());
+}

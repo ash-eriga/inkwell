@@ -97,6 +97,24 @@ impl Tokenizer {
     pub fn token_id(&self, token: &str) -> Option<u32> {
         self.vocab.find(token)
     }
+
+    /// Flat decoded byte buffer for all vocabulary tokens.
+    #[must_use]
+    pub fn decoded_bytes(&self) -> &[u8] {
+        &self.decoded_bytes
+    }
+
+    /// Byte offsets into [`Self::decoded_bytes`], of length `vocab_size() + 1`.
+    #[must_use]
+    pub fn decoded_offsets(&self) -> &[usize] {
+        &self.decoded_idx
+    }
+
+    /// Token ids marked as special or added tokens.
+    #[must_use]
+    pub fn special_token_ids(&self) -> &[u32] {
+        &self.specials
+    }
 }
 
 #[cfg(test)]

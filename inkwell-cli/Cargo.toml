@@ -13,14 +13,14 @@ path = "src/main.rs"
 # `MockBackend` with no engine and no GPU.
 [features]
 default = ["cuda"]
-cuda = ["dep:inkwell-cuda", "dep:inkwell-engine", "dep:inkwell-sampler"]
+cuda = ["dep:inkwell-cuda", "dep:inkwell-engine"]
 server = []
 
 [dependencies]
 inkwell-cuda = { workspace = true, optional = true }
 inkwell-core = { workspace = true }
 inkwell-engine = { workspace = true, optional = true }
-inkwell-sampler = { workspace = true, optional = true }
+inkwell-sampler = { workspace = true }
 # serde_json is unconditional: `chat_template` validates tool-call argument JSON
 # on every render, which the REPL needs too. `serde` also encodes setup settings.
 serde_json = { workspace = true }

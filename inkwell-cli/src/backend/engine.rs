@@ -40,6 +40,7 @@ pub struct EngineBackend {
     pub(super) model_path: String,
     pub(super) kind: ModelKind,
     pub(super) ctx: usize,
+    vocab_table: Result<std::sync::Arc<inkwell_sampler::fsm::VocabTable>, String>,
     local_prefix_reuse: bool,
 }
 
@@ -74,6 +75,19 @@ impl EngineBackend {
                     other => EngineError::Unsupported(format!("engine load failed: {other}")),
                 }
             })?;
+        let vocab_table = {
+            let tok = engine.tokenizer();
+            let eos = engine.eos_id();
+            let special = super::resolve_special_tokens(
+                kind,
+                eos,
+                |name| engine.token_id(name),
+                tok.special_token_ids().iter().copied(),
+            );
+            super::build_vocab_table(tok.decoded_bytes(), tok.decoded_offsets(), special)
+                .map(std::sync::Arc::new)
+                .map_err(|err| err.to_string())
+        };
         Ok(Self {
             engine,
             sampling: ModelSamplingConfig::from_checkpoint(model_path),
@@ -81,6 +95,7 @@ impl EngineBackend {
             model_path: model_path.display().to_string(),
             kind,
             ctx: max_ctx,
+            vocab_table,
             local_prefix_reuse: false,
         })
     }
@@ -98,6 +113,40 @@ pub(super) fn sample_token(
 ) -> u32 {
     inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
     sampler.sample_into(&logits, rng, scratch)
+}
+
+/// Sample the first token after prefill while enforcing `constraint`.
+#[cfg(feature = "cuda")]
+fn sample_token_constrained(
+    mut logits: Vec<f32>,
+    recent: &[u32],
+    sampler: &inkwell_sampler::Sampler,
+    penalties: &inkwell_sampler::Penalties,
+    rng: &mut inkwell_sampler::Rng,
+    scratch: &mut inkwell_sampler::SamplerScratch,
+    constraint: &mut dyn inkwell_sampler::TokenConstraint,
+) -> Result<u32, EngineError> {
+    let greedy = sampler.temperature <= 0.0
+        && penalties.repeat.to_bits() == 1.0f32.to_bits()
+        && penalties.frequency == 0.0
+        && penalties.presence == 0.0;
+    inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
+    let mut mask = inkwell_sampler::TokenBitmask::new(logits.len());
+    let token = if constraint.fill_mask(&mut mask) {
+        if greedy {
+            mask.argmax(&mut logits)
+                .ok_or_else(|| EngineError::Decode("token constraint allows no token".to_owned()))?
+        } else {
+            sampler
+                .distribution_masked(&mut logits, &mask, scratch)
+                .ok_or_else(|| EngineError::Decode("token constraint allows no token".to_owned()))?
+                .sample(rng)
+        }
+    } else {
+        sampler.sample_into(&logits, rng, scratch)
+    };
+    constraint.advance(token);
+    Ok(token)
 }
 
 /// Drain `bytes` up to the last UTF-8 boundary into a fresh `String`, keeping
@@ -273,16 +322,39 @@ impl Backend for EngineBackend {
                 |marker| self.engine.token_id(marker), prompt,
             )),
         };
+        let mut active_constraint = match params.constraint.as_ref() {
+            None => None,
+            Some(spec) => {
+                let vocab = self.vocab_table.as_ref().map_err(|msg| {
+                    EngineError::Decode(format!("constraint vocabulary unavailable: {msg}"))
+                })?;
+                let preamble = if params.in_thinking {
+                    inkwell_sampler::fsm::ReasoningPreamble::Active
+                } else {
+                    inkwell_sampler::fsm::ReasoningPreamble::Inactive
+                };
+                Some(
+                    super::build_constraint(std::sync::Arc::clone(vocab), self.kind, spec, preamble)
+                        .map_err(|err| EngineError::Decode(format!("constraint compile failed: {err}")))?,
+                )
+            }
+        };
         let mut recent: Vec<u32> = prompt.to_vec();
         let mut bytes: Vec<u8> = Vec::new();
         let mut text = String::new();
         let mut streamed = 0usize;
         let mut completion_tokens = 0usize;
         let mut finish_reason = "stop";
-        let mut next = sample_token(logits, &recent, &sampler, &penalties, &mut rng, &mut scratch);
-        let mut disconnected = false;
         let greedy = params.temperature <= 0.0 && penalties.repeat.to_bits() == 1.0f32.to_bits()
             && penalties.frequency == 0.0 && penalties.presence == 0.0;
+        let mut next = if let Some(constraint) = active_constraint.as_deref_mut() {
+            sample_token_constrained(
+                logits, &recent, &sampler, &penalties, &mut rng, &mut scratch, constraint,
+            )?
+        } else {
+            sample_token(logits, &recent, &sampler, &penalties, &mut rng, &mut scratch)
+        };
+        let mut disconnected = false;
         let mut pending = Vec::new().into_iter();
         loop {
             if next == eos || eot == Some(next) {
@@ -328,6 +400,19 @@ impl Backend for EngineBackend {
             }
             next = if let Some(id) = pending.next() {
                 id
+            } else if let Some(constraint) = active_constraint.as_deref_mut() {
+                let emitted = if greedy {
+                    self.engine.step_speculative_greedy_constrained(
+                        next, max_completion - completion_tokens, constraint,
+                    )
+                } else {
+                    self.engine.step_speculative_sampled_constrained(
+                        next, max_completion - completion_tokens,
+                        &sampler, &penalties, &mut rng, &mut scratch, &recent, constraint,
+                    )
+                };
+                pending = emitted.map_err(|ref e| engine_error(e))?.into_iter();
+                pending.next().ok_or(EngineError::Internal("missing constrained successor"))?
             } else if greedy {
                 pending = self.engine.step_speculative_greedy(next, max_completion - completion_tokens)
                     .map_err(|ref e| engine_error(e))?.into_iter();

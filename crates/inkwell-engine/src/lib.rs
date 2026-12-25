@@ -202,6 +202,15 @@ impl Engine {
         }
     }
 
+    /// The checkpoint's tokenizer.
+    #[must_use]
+    pub fn tokenizer(&self) -> &Tokenizer {
+        match self {
+            Self::Inkling(e) => e.tokenizer(),
+            Self::Qwen4(q) => &q.tokenizer,
+        }
+    }
+
     /// Prefill a prompt; returns the last token's logits (the distribution
     /// of the first generated token).
     ///
