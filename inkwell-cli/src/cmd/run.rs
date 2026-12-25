@@ -1,4 +1,4 @@
-use crate::{chat_template, cli_ui, config, models, onboarding, theme, CliError, EngineError, Backend};
+use crate::{chat_template, cli_ui, config, hardware, models, onboarding, theme, CliError, EngineError, Backend};
 use crate::cli_ui::{CliRunOpts};
 use super::args::{next_val, parse_run_opts};
 
@@ -26,8 +26,12 @@ pub(crate) fn profile(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-pub(crate) fn configured_args(args: &[String], mut cfg: config::UserConfig) -> Result<(Vec<String>, config::UserConfig), CliError> {
+pub(crate) fn configured_args(
+    args: &[String],
+    mut cfg: config::UserConfig,
+) -> Result<(Vec<String>, config::UserConfig, hardware::ProfileSelection), CliError> {
     let mut filtered = Vec::new();
+    let mut selection = hardware::ProfileSelection::Auto;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -36,6 +40,7 @@ pub(crate) fn configured_args(args: &[String], mut cfg: config::UserConfig) -> R
                 cfg.machine_profile = config::MachineProfile::parse(&value)
                     .ok_or_else(|| CliError::Usage("--profile expects desktop or dedicated".into()))?;
                 cfg.resources = cfg.machine_profile.resources();
+                selection = hardware::ProfileSelection::Explicit;
             }
             "--kv-mode" => {
                 let value = next_val(args, &mut index, "--kv-mode")?;
@@ -49,11 +54,15 @@ pub(crate) fn configured_args(args: &[String], mut cfg: config::UserConfig) -> R
         index += 1;
     }
     cfg.apply_env_defaults();
-    Ok((filtered, cfg))
+    Ok((filtered, cfg, selection))
 }
 
-fn configured_opts(args: &[String], prompt: &mut Option<String>, cfg: config::UserConfig) -> Result<CliRunOpts, CliError> {
-    let (filtered, cfg) = configured_args(args, cfg)?;
+fn configured_opts(
+    args: &[String],
+    prompt: &mut Option<String>,
+    cfg: config::UserConfig,
+) -> Result<(CliRunOpts, config::MachineProfile, hardware::ProfileSelection), CliError> {
+    let (filtered, cfg, selection) = configured_args(args, cfg)?;
     let mut opts = parse_run_opts(&filtered, prompt)?;
     if opts.model.is_none() {
         opts.model = cfg.defaults.model_path.as_ref().map(|p| p.to_string_lossy().into_owned());
@@ -65,7 +74,7 @@ fn configured_opts(args: &[String], prompt: &mut Option<String>, cfg: config::Us
         opts.effort = chat_template::parse_effort(Some(&cfg.defaults.effort))
             .map_err(|e| CliError::Usage(e.to_string()))?;
     }
-    Ok(opts)
+    Ok((opts, cfg.machine_profile, selection))
 }
 
 /// Load the GPU backend, or explain why this build cannot.
@@ -118,8 +127,9 @@ pub(super) fn resolve_prompt(opts: &CliRunOpts, prompt: Option<String>) -> Resul
 /// `inkwell run`: answer one prompt.
 pub(crate) fn run_prompt(args: &[String]) -> Result<(), CliError> {
     let mut prompt = None;
-    let opts = configured_opts(args, &mut prompt, load_config()?)?;
+    let (opts, profile, selection) = configured_opts(args, &mut prompt, load_config()?)?;
     let prompt = resolve_prompt(&opts, prompt)?;
+    hardware::print_dedicated_profile_hint(profile, selection);
     let mut backend = load_backend(opts.model.as_deref(), opts.ctx)?;
     cli_ui::run_oneshot(&opts, backend.as_mut(), &prompt)?;
     Ok(())
@@ -139,7 +149,7 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
     {
         return Ok(());
     }
-    let opts = configured_opts(args, &mut prompt, cfg)?;
+    let (opts, profile, selection) = configured_opts(args, &mut prompt, cfg)?;
     if opts.prompt_file.is_some() || opts.read_stdin {
         return Err(CliError::Usage(
             "chat does not accept --prompt-file or --stdin; use `inkwell run` for one-shot input"
@@ -168,6 +178,7 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
             let _ = std::io::stderr().flush();
         }
     }
+    hardware::print_dedicated_profile_hint(profile, selection);
     let mut backend = load_backend(opts.model.as_deref(), opts.ctx)?;
     cli_ui::run_chat(&opts, backend.as_mut())?;
     Ok(())

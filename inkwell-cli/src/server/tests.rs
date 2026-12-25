@@ -991,7 +991,7 @@ fn served_model_name_overrides_health_models_and_generation_contracts() {
 #[test]
 fn prefix_reuse_is_loopback_by_default_and_opt_in_elsewhere() {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    let mut opts = super::ServeOpts {
+    let base_opts = super::ServeOpts {
         model: "mock".into(), host: "0.0.0.0".into(), port: 0, ctx: 4096,
         default_effort: "none".into(), strict_eval: false, announce_port: false,
         allow_prefix_reuse: false, accept_any_model: false, served_model_name: None,
@@ -999,21 +999,53 @@ fn prefix_reuse_is_loopback_by_default_and_opt_in_elsewhere() {
     let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
     let wildcard = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
 
-    for bound in [loopback, loopback_v6] {
-        let mut mock = crate::backend::MockBackend::new();
-        assert!(super::apply_prefix_reuse(&mut mock, bound, &opts), "{bound}");
-        assert!(mock.local_prefix_reuse, "{bound}");
+    for bound in [loopback, loopback_v6, wildcard, lan] {
+        for allow in [false, true] {
+            let mut opts = base_opts.clone();
+            opts.allow_prefix_reuse = allow;
+            let expected_on = bound.is_loopback() || allow;
+            let (mode, notice) = super::resolve_prefix_reuse(bound, &opts);
+            let expected_mode = if expected_on {
+                super::PrefixReuse::On
+            } else {
+                super::PrefixReuse::Off
+            };
+            assert_eq!(mode, expected_mode, "{bound} allow={allow}");
+
+            let addr = SocketAddr::new(bound, 8080);
+            let banner = super::startup_banner(addr, &opts, "mock", mode);
+            assert!(
+                banner.starts_with(&format!("\ninkwell server listening on http://{addr}\n")),
+                "{banner}"
+            );
+            let expected_line = if expected_on {
+                "  prefix_reuse: on\n"
+            } else {
+                "  prefix_reuse: off\n"
+            };
+            assert!(banner.contains(expected_line), "{bound} allow={allow}: {banner}");
+
+            if bound.is_loopback() {
+                assert!(notice.is_none(), "{bound} allow={allow}: {notice:?}");
+            } else if allow {
+                let msg = notice.expect("non-loopback allow notice");
+                assert!(msg.contains("explicitly enabled"), "{msg}");
+                assert!(msg.contains(&bound.to_string()), "{msg}");
+            } else {
+                let msg = notice.expect("non-loopback disabled warning");
+                assert!(msg.contains("prefix reuse is off"), "{msg}");
+                assert!(msg.contains("re-prefill"), "{msg}");
+                assert!(msg.contains("--allow-prefix-reuse"), "{msg}");
+                assert!(msg.contains(&bound.to_string()), "{msg}");
+            }
+
+            let mut mock = crate::backend::MockBackend::new();
+            assert_eq!(super::apply_prefix_reuse(&mut mock, bound, &opts), expected_mode, "{bound} allow={allow}");
+            assert_eq!(mock.local_prefix_reuse, expected_on, "{bound} allow={allow}");
+        }
     }
-
-    let mut mock = crate::backend::MockBackend::new();
-    assert!(!super::apply_prefix_reuse(&mut mock, wildcard, &opts));
-    assert!(!mock.local_prefix_reuse);
-
-    opts.allow_prefix_reuse = true;
-    let mut mock = crate::backend::MockBackend::new();
-    assert!(super::apply_prefix_reuse(&mut mock, wildcard, &opts));
-    assert!(mock.local_prefix_reuse);
 }
 
 #[test]

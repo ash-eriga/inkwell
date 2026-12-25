@@ -21,7 +21,7 @@ mod tests;
 #[cfg(all(unix, test))]
 pub(crate) use tests::assert_pi_warm_token_prefix;
 use std::io::ErrorKind;
-use std::net::{IpAddr, TcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self};
 use std::sync::{Arc, Mutex};
@@ -87,19 +87,77 @@ pub struct ServeOpts {
     pub served_model_name: Option<String>,
 }
 
+/// Effective prefix reuse state for the bound listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefixReuse {
+    On,
+    Off,
+}
+
+impl PrefixReuse {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+/// Resolve whether prefix reuse is active for `bound` and `opts`, returning
+/// any non-loopback notice or warning to emit on stderr.
+fn resolve_prefix_reuse(bound: IpAddr, opts: &ServeOpts) -> (PrefixReuse, Option<String>) {
+    if bound.is_loopback() {
+        return (PrefixReuse::On, None);
+    }
+    if opts.allow_prefix_reuse {
+        (
+            PrefixReuse::On,
+            Some(format!(
+                "inkwell serve: prefix reuse explicitly enabled on non-loopback bind {bound}; intended for single-tenant container port-forwarding (e.g. 127.0.0.1:<port>:8080)"
+            )),
+        )
+    } else {
+        (
+            PrefixReuse::Off,
+            Some(format!(
+                "inkwell serve: warning: prefix reuse is off on non-loopback bind {bound}; every turn will re-prefill the full prompt. Pass --allow-prefix-reuse for trusted single-tenant or container deployments"
+            )),
+        )
+    }
+}
+
 /// Enable prefix reuse on loopback binds and wherever `--allow-prefix-reuse`
-/// opts in, noting the non-loopback case on stderr. Returns whether it is on.
-fn apply_prefix_reuse(backend: &mut dyn Backend, bound: IpAddr, opts: &ServeOpts) -> bool {
-    let enabled = bound.is_loopback() || opts.allow_prefix_reuse;
-    if enabled {
+/// opts in, noting the non-loopback case on stderr. Returns the active mode.
+fn apply_prefix_reuse(backend: &mut dyn Backend, bound: IpAddr, opts: &ServeOpts) -> PrefixReuse {
+    let (mode, notice) = resolve_prefix_reuse(bound, opts);
+    if mode == PrefixReuse::On {
         backend.enable_local_prefix_reuse();
     }
-    if opts.allow_prefix_reuse && !bound.is_loopback() {
-        eprintln!(
-            "inkwell serve: prefix reuse explicitly enabled on non-loopback bind {bound}; intended for single-tenant container port-forwarding (e.g. 127.0.0.1:<port>:8080)"
-        );
+    if let Some(message) = notice {
+        eprintln!("{message}");
     }
-    enabled
+    mode
+}
+
+/// Format the startup banner printed to stderr once the listener is bound.
+fn startup_banner(
+    bound: SocketAddr,
+    opts: &ServeOpts,
+    served_model_id: &str,
+    prefix_reuse: PrefixReuse,
+) -> String {
+    format!(
+        "\ninkwell server listening on http://{bound}\n  model:        {}\n  max_ctx:      {}\n  served as:    {}\n  prefix_reuse: {}\n  endpoints:    {}\n",
+        opts.model,
+        opts.ctx,
+        served_model_id,
+        prefix_reuse.label(),
+        ROUTES
+            .iter()
+            .map(|(path, method)| format!("{method} {path}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 /// Serve until SIGHUP, SIGINT, or SIGTERM, with an already loaded backend.
@@ -135,20 +193,10 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
     let bound = listener
         .local_addr()
         .map_err(|_| EngineError::Internal("server listener has no local address"))?;
-    apply_prefix_reuse(backend.as_mut(), bound.ip(), opts);
+    let prefix_reuse = apply_prefix_reuse(backend.as_mut(), bound.ip(), opts);
     #[cfg(unix)]
     let _signals = SignalHandlers::install()?;
-    eprintln!(
-        "\ninkwell server listening on http://{bound}\n  model:     {}\n  max_ctx:   {}\n  served as: {}\n  endpoints: {}\n",
-        opts.model,
-        opts.ctx,
-        served_model_id,
-        ROUTES
-            .iter()
-            .map(|(path, method)| format!("{method} {path}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    eprintln!("{}", startup_banner(bound, opts, &served_model_id, prefix_reuse));
 
     let info = ServerInfo {
         model_id: served_model_id,

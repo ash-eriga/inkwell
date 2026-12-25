@@ -217,6 +217,9 @@ impl Backend for EngineBackend {
                 max_ctx: self.ctx,
             });
         }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
         let max_completion = completion_budget(self.ctx, prompt.len(), params.max_tokens);
         let sampler = Sampler {
             top_k: params.top_k,

@@ -45,6 +45,11 @@ impl ServerInfo {
             ..self
         }
     }
+
+    #[cfg(all(unix, test))]
+    pub(super) fn foreground_count(&self) -> usize {
+        self.priority.lock().expect("job priority lock").foreground
+    }
 }
 
 /// A queued job, already validated and rendered.
@@ -173,8 +178,20 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
     } = job;
     let (ids, params, strict_eval) = match prompt {
         PromptInput::Prepared { parts, params, strict_eval } => {
+            if cancel.load(Ordering::Relaxed) {
+                finish_job(info, JobKind::Foreground);
+                let _ = reply.send(job_error(&EngineError::Cancelled));
+                return;
+            }
             match encode_parts(&|text, special| backend.encode(text, special), &parts) {
-                Ok(ids) => (ids, params, strict_eval),
+                Ok(ids) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        finish_job(info, JobKind::Foreground);
+                        let _ = reply.send(job_error(&EngineError::Cancelled));
+                        return;
+                    }
+                    (ids, params, strict_eval)
+                }
                 Err(error) => {
                     finish_job(info, JobKind::Foreground);
                     let _ = reply.send(job_error(&error));
