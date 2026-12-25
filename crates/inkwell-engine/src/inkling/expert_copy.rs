@@ -1,57 +1,27 @@
-use inkwell_core::{Error, Result};
+use inkwell_core::Result;
 use inkwell_st::ModelDir;
+use super::weights::ExpertGeom;
+use crate::expert_fill::{copy_projection, ExpertIndex};
 
-/// The classified base name of expert `(l, x)`'s projection `p`
-/// (0 gate, 1 up, 2 down).
-pub(super) fn geom_proj_base(
-    experts: &[inkwell_st::ExpertDesc],
-    l: usize,
-    x: usize,
-    p: usize,
-) -> Result<String> {
-    let e = experts
-        .iter()
-        .find(|e| e.layer as usize == l && e.expert as usize == x)
-        .ok_or_else(|| Error::Format(format!("expert {l}.{x} not classified")))?;
-    Ok(match p {
-        0 => e.gate.base.to_string(),
-        1 => e.up.base.to_string(),
-        _ => e.down.base.to_string(),
-    })
-}
-
-/// Copy one expert projection's trellis+suh+svh into the pinned layer blob at
-/// absolute offset `off`: trellis first, then suh, svh.
-pub(super) fn copy_expert(
+/// Copy every expert of layer `l` into its pinned blob `dst`, each projection
+/// at the offsets of the expert's entry in `geom`.
+pub(super) fn fill_layer(
     md: &ModelDir,
-    proj_base: &str,
-    dst: *mut u8,
-    off: usize,
-    trel_b: usize,
+    experts: &ExpertIndex<'_>,
+    l: usize,
+    geom: &[ExpertGeom],
+    dst: &mut [u8],
 ) -> Result<()> {
-    let trel = md
-        .tensor(&format!("{proj_base}.trellis"))
-        .ok_or_else(|| Error::Format(format!("missing tensor {proj_base}.trellis")))?;
-    let suh = md
-        .tensor(&format!("{proj_base}.suh"))
-        .ok_or_else(|| Error::Format(format!("missing tensor {proj_base}.suh")))?;
-    let svh = md
-        .tensor(&format!("{proj_base}.svh"))
-        .ok_or_else(|| Error::Format(format!("missing tensor {proj_base}.svh")))?;
-    let tb = md.data(trel)?;
-    if tb.len() != trel_b {
-        return Err(Error::Format(format!("{proj_base}.trellis: {} bytes", tb.len())));
-    }
-    let sb = md.data(suh)?;
-    let vb = md.data(svh)?;
-    // SAFETY: dst is the pinned layer blob, sized to the layer's summed
-    // expert bytes; the offsets come from the geometry pass and never
-    // overlap.
-    unsafe {
-        let base = dst.add(off);
-        std::ptr::copy_nonoverlapping(tb.as_ptr(), base, tb.len());
-        std::ptr::copy_nonoverlapping(sb.as_ptr(), base.add(trel_b), sb.len());
-        std::ptr::copy_nonoverlapping(vb.as_ptr(), base.add(trel_b + sb.len()), vb.len());
+    for (x, g) in geom.iter().enumerate() {
+        let e = experts.get(l, x)?;
+        for (tensor, p, off) in [
+            (&e.gate, &g.gate, g.off[0]),
+            (&e.up, &g.up, g.off[3]),
+            (&e.down, &g.down, g.off[6]),
+        ] {
+            let lens = [p.trel_bytes(), ExpertGeom::suh_bytes(p), ExpertGeom::svh_bytes(p)];
+            copy_projection(md, tensor, dst, g.host_off + off, lens)?;
+        }
     }
     Ok(())
 }

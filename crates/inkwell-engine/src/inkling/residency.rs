@@ -4,8 +4,9 @@ use inkwell_pager::{ExpertLayout, Pager};
 use inkwell_st::ModelDir;
 use super::weights::{rate_of, nky_of, ProjGeom, ExpertGeom};
 use super::scratch::{OwnedAllocs, OwnedPinned};
-use super::expert_copy::{geom_proj_base, copy_expert};
+use super::expert_copy::fill_layer;
 use super::helpers::fused_dev_pager;
+use crate::expert_fill::{fill_layers, ExpertIndex};
 
 /// VRAM left beside an explicitly sized pool for the pager tables.
 const POOL_TABLE_HEADROOM: usize = 64 << 20;
@@ -255,17 +256,15 @@ impl ExpertPool {
             )));
         }
         // Pin the host copies, then fill them in place from the mmaps.
-        let mut host = Vec::with_capacity(n_layers);
-        for (l, lgeom) in geom.iter().enumerate() {
-            let buf = mem.pin_host(layer_used[l])?;
-            let ptr = buf.as_ptr();
-            for (x, g) in lgeom.iter().enumerate() {
-                copy_expert(md, &geom_proj_base(&md.experts, l, x, 0)?, ptr, g.host_off + g.off[0], g.gate.trel_bytes())?;
-                copy_expert(md, &geom_proj_base(&md.experts, l, x, 1)?, ptr, g.host_off + g.off[3], g.up.trel_bytes())?;
-                copy_expert(md, &geom_proj_base(&md.experts, l, x, 2)?, ptr, g.host_off + g.off[6], g.down.trel_bytes())?;
-            }
-            host.push(buf);
-        }
+        let experts = ExpertIndex::new(&md.experts, n_layers, 128)?;
+        let host = layer_used.iter().map(|&bytes| mem.pin_host(bytes)).collect::<Result<Vec<_>>>()?;
+        let mut blobs: Vec<&mut [u8]> = host
+            .iter()
+            // SAFETY: each buffer is its own live pinned allocation of `len`
+            // bytes, owned by `mem`; nothing else touches it during the fill.
+            .map(|buf| unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len()) })
+            .collect();
+        fill_layers(&mut blobs, |l, dst| fill_layer(md, &experts, l, &geom[l], dst))?;
         let h2d = CudaStream::with_priority(-1)?;
         let ev_gu = CudaEvent::dependency()?;
         let ev_dn = CudaEvent::dependency()?;
