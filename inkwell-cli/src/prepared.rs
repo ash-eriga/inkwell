@@ -26,6 +26,10 @@ pub enum RequestSurface {
     ServeChat,
     /// `/v1/completions`.
     ServeCompletion,
+    /// `/v1/responses`.
+    ServeResponses,
+    /// `/v1/messages`.
+    ServeMessages,
 }
 
 /// Why request preparation failed.

@@ -57,6 +57,7 @@ const FLAGS: &[&str] = &[
     "--port",
     "--served-model-name",
     "--allow-prefix-reuse",
+    "--accept-any-model",
     "--passes",
     "--help",
 ];
@@ -255,6 +256,8 @@ SERVE OPTIONS:
     --served-model-name <id>   API model id (default: checkpoint label)
     --allow-prefix-reuse       allow prefix reuse on a non-loopback bind
                                (single-tenant container port-forwarding)
+    --accept-any-model         serve requests for any model name with this model
+                               (Claude Code and Codex sub-agent aliases)
     --effort also sets the server default when a request omits it
 
 OPEN OPTIONS:

@@ -401,10 +401,17 @@ pub enum GenChunk {
     ToolCall(ToolCall),
     /// Progress on a tool invocation before its closing fence.
     ToolProgress(ToolProgress),
+    /// Prefill finished; always sent once, before any other piece.
+    Prefilled {
+        /// Tokens the prompt encoded to.
+        prompt_tokens: usize,
+        /// Prompt tokens served from a cached prefix.
+        cached_tokens: usize,
+    },
 }
 
 /// What one generation cost, in the units the CLI and the API report.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct GenStats {
     /// Tokens the prompt encoded to.
     pub prompt_tokens: usize,
@@ -418,6 +425,9 @@ pub struct GenStats {
     pub decode_ms: f64,
     /// `"stop"`, `"length"`, or `"tool_calls"`.
     pub finish_reason: &'static str,
+    /// The requested stop sequence that ended the reply, if one did.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub stop_sequence: Option<String>,
 }
 
 impl GenStats {

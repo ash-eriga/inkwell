@@ -122,6 +122,23 @@ Do not expose a loopback listener through a multi-tenant proxy.
 accepted in requests, so container gateways can address the backend under their
 own model name.
 
+#### Coding agents
+
+The server also speaks the OpenAI Responses API (`POST /v1/responses`, used by
+Codex CLI) and the Anthropic Messages API (`POST /v1/messages` and
+`POST /v1/messages/count_tokens`, used by Claude Code). Start it with
+`--accept-any-model` so the model aliases these agents send, including those of
+their sub-agents, are served by the loaded model instead of rejected:
+
+```bash
+inkwell serve --ctx 65536 --accept-any-model
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_AUTH_TOKEN=local claude
+```
+
+Requests must carry the full conversation (`previous_response_id` is refused).
+Hosted tools such as web search, forced tool choice, and image input are
+rejected with a `400`.
+
 Local Qwen4 clients can send chat messages and tools to `POST /v1/prefix/warm`
 to prefill a prefix without generating a response. Warmup yields to chat,
 completion, and tokenization requests, and does not emit strict-eval generation

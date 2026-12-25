@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats, WarmStats};
 use crate::chat_template::{encode_parts, PromptPart};
-use crate::prepared::PrepareContext;
+use crate::prepared::{PrepareContext, PreparedRequest};
 use super::STOP_SERVER;
 use super::routes::HttpError;
 
@@ -12,6 +12,8 @@ use super::routes::HttpError;
 #[derive(Debug)]
 pub(super) struct ServerInfo {
     pub(super) model_id: String,
+    /// Serve requests naming any model (`--accept-any-model`).
+    pub(super) accept_any_model: bool,
     pub(super) max_ctx: usize,
     pub(super) default_effort: f32,
     pub(super) prepare: PrepareContext,
@@ -64,6 +66,8 @@ pub(super) enum PromptInput {
         /// Whether special tokens in the text are matched.
         special: bool,
     },
+    /// Rendered prompt to tokenize, without generation.
+    TokenizeParts(Vec<PromptPart>),
 }
 
 /// One event the worker reports back to the connection that queued the job.
@@ -107,7 +111,9 @@ enum JobKind {
 impl InferJob {
     fn kind(&self) -> JobKind {
         match self.prompt {
-            PromptInput::Prepared { .. } | PromptInput::Tokenize { .. } => JobKind::Foreground,
+            PromptInput::Prepared { .. }
+            | PromptInput::Tokenize { .. }
+            | PromptInput::TokenizeParts(_) => JobKind::Foreground,
             PromptInput::Warm(_) => JobKind::Warm,
         }
     }
@@ -137,6 +143,23 @@ pub(super) fn job_error(error: &EngineError) -> JobEvent {
         code: error.error_code(),
         message: error.to_string(),
     }
+}
+
+/// Finish a tokenize job, skipping the work when its client already left.
+fn answer_tokenize(
+    info: &ServerInfo,
+    cancel: &AtomicBool,
+    reply: &Sender<JobEvent>,
+    encode: impl FnOnce() -> Result<Vec<u32>, EngineError>,
+) {
+    let answer = if cancel.load(Ordering::Relaxed) {
+        let (status, code, message) = busy("tokenize request was cancelled");
+        JobEvent::Err { status, code, message }
+    } else {
+        encode().map_or_else(|error| job_error(&error), JobEvent::Tokens)
+    };
+    finish_job(info, JobKind::Foreground);
+    let _ = reply.send(answer);
 }
 
 /// Run one queued job: encode, then generate, reporting every step on the reply
@@ -181,19 +204,13 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
             return;
         }
         PromptInput::Tokenize { text, special } => {
-            let answer = if cancel.load(Ordering::Relaxed) {
-                Err(JobEvent::Err {
-                    status: 503,
-                    code: "service_unavailable",
-                    message: "tokenize request was cancelled".to_owned(),
-                })
-            } else {
-                backend
-                    .encode(&text, special)
-                    .map_or_else(|error| Err(job_error(&error)), |ids| Ok(JobEvent::Tokens(ids)))
-            };
-            finish_job(info, JobKind::Foreground);
-            let _ = reply.send(answer.unwrap_or_else(std::convert::identity));
+            answer_tokenize(info, &cancel, &reply, || backend.encode(&text, special));
+            return;
+        }
+        PromptInput::TokenizeParts(parts) => {
+            answer_tokenize(info, &cancel, &reply, || {
+                encode_parts(&|text, special| backend.encode(text, special), &parts)
+            });
             return;
         }
     };
@@ -252,6 +269,25 @@ pub(super) fn submit_job(info: &ServerInfo, job: InferJob) -> Result<(), HttpErr
             "inference worker unavailable".to_owned(),
         )),
     }
+}
+
+/// Queue a prepared generation, returning its cancel flag and event channel.
+pub(super) fn submit_prepared(
+    info: &ServerInfo,
+    request: PreparedRequest,
+) -> Result<(Arc<AtomicBool>, mpsc::Receiver<JobEvent>), HttpError> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (reply, events) = mpsc::channel();
+    submit_job(info, InferJob {
+        prompt: PromptInput::Prepared {
+            parts: request.parts,
+            params: request.params,
+            strict_eval: info.prepare.strict_eval,
+        },
+        cancel: Arc::clone(&cancel),
+        reply,
+    })?;
+    Ok((cancel, events))
 }
 
 /// `503` when it stopped without answering.

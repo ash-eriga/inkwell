@@ -20,12 +20,15 @@ fn set_within(flag: &AtomicBool, timeout: Duration) -> bool {
 }
 
 #[test]
-fn a_dropped_sse_client_cancels_a_blocked_prefill() {
+fn a_dropped_sse_client_cancels_a_blocked_prefill_on_every_route() {
     static PREFILLING: AtomicBool = AtomicBool::new(false);
     static CANCELLED: AtomicBool = AtomicBool::new(false);
     for (path, body) in [
         ("/v1/chat/completions", r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#),
         ("/v1/completions", r#"{"stream":true,"prompt":"hi"}"#),
+        ("/v1/responses", r#"{"stream":true,"input":"hi"}"#),
+        ("/v1/messages",
+         r#"{"stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#),
     ] {
         PREFILLING.store(false, Ordering::Relaxed);
         CANCELLED.store(false, Ordering::Relaxed);

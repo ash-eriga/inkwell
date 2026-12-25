@@ -126,6 +126,9 @@ pub trait Backend: Send {
 
     /// Generate from an encoded prompt, streaming chunks into `sink`.
     ///
+    /// The first chunk is always [`GenChunk::Prefilled`], sent as soon as
+    /// prefill completes.
+    ///
     /// # Errors
     ///
     /// [`EngineError::EmptyPrompt`], [`EngineError::PromptTooLong`] or a decode

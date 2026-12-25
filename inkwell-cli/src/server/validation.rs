@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use crate::chat_template::{parse_effort, ToolCall, ToolSpec};
 use super::MAX_STOP_SEQUENCES;
+use super::admission::ServerInfo;
 use super::types::ApiToolCall;
 
 /// JSON type name for a validation message.
@@ -43,7 +44,7 @@ pub(super) fn parse_effort_value(raw: Option<&Value>, default_effort: f32) -> Re
     }
 }
 
-/// Validate `stop` (a string or up to four strings).
+/// Validate `stop` (a string or up to [`MAX_STOP_SEQUENCES`] strings).
 ///
 /// A non-string entry used to be dropped silently, so the answer ran past a stop
 /// sequence the client thought it had set. An empty entry is rejected too: it is
@@ -118,10 +119,12 @@ pub(super) fn extract_content_text(value: &Value) -> Result<String, String> {
     }
 }
 
-/// Reject an unknown `model` field instead of silently serving another model.
-pub(super) fn validate_model(requested: Option<&str>, available: &str) -> Result<(), String> {
+/// Reject an unknown `model` field instead of silently serving another model,
+/// unless `--accept-any-model` opted into exactly that.
+pub(super) fn validate_model(requested: Option<&str>, info: &ServerInfo) -> Result<(), String> {
+    let available = &info.model_id;
     match requested {
-        Some(model) if model != available => {
+        Some(model) if model != available && !info.accept_any_model => {
             Err(format!("model '{model}' not found; this server serves '{available}'"))
         }
         _ => Ok(()),

@@ -22,6 +22,8 @@ use std::thread::JoinHandle;
 
 #[cfg(unix)]
 mod disconnect;
+mod messages;
+mod responses;
 
 #[cfg(unix)]
 #[test]
@@ -46,7 +48,8 @@ fn signals_stop_idle_and_active_server() {
         let opts = super::ServeOpts {
             model: "mock".to_owned(), host: "127.0.0.1".to_owned(), port: 0,
             ctx: 4096, default_effort: "none".to_owned(), strict_eval: false,
-            announce_port: false, allow_prefix_reuse: false, served_model_name: None,
+            announce_port: false, allow_prefix_reuse: false, accept_any_model: false,
+            served_model_name: None,
         };
         super::run_server(&opts, Box::new(backend)).unwrap();
         return;
@@ -156,7 +159,7 @@ fn full_inference_queue_returns_retry_after() {
         let (tx, rx) = mpsc::sync_channel(MAX_PENDING_JOBS);
         let mock = crate::backend::MockBackend::new();
         let info = ServerInfo {
-            model_id: "inkling-2-mini-mock".into(), max_ctx: 4096,
+            model_id: "inkling-2-mini-mock".into(), accept_any_model: false, max_ctx: 4096,
             default_effort: 0.0,
             prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
             created: 1, jobs: Some(tx), active_conns: AtomicU64::new(0),
@@ -209,11 +212,20 @@ fn start_mock_server(backend: crate::backend::MockBackend) -> TestServer {
 }
 
 fn start_mock_server_serving(backend: crate::backend::MockBackend, model_id: &str) -> TestServer {
+    start_configured_server(backend, |info| model_id.clone_into(&mut info.model_id))
+}
+
+/// Start a server after `configure` adjusted its default test settings.
+fn start_configured_server(
+    backend: crate::backend::MockBackend,
+    configure: impl FnOnce(&mut ServerInfo),
+) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
     listener.set_nonblocking(true).expect("nonblocking listener");
-    let info = ServerInfo {
-        model_id: model_id.to_owned(),
+    let mut info = ServerInfo {
+        model_id: "inkling-2-mini-mock".to_owned(),
+        accept_any_model: false,
         max_ctx: 4096,
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
@@ -223,6 +235,7 @@ fn start_mock_server_serving(backend: crate::backend::MockBackend, model_id: &st
         local: true,
         priority: std::sync::Mutex::default(),
     };
+    configure(&mut info);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
     let backend: Box<dyn Backend> = Box::new(backend);
@@ -250,6 +263,7 @@ pub(crate) fn assert_pi_warm_token_prefix(warm: &str, chat: &str, path: &std::pa
     let backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
     let info = ServerInfo {
         model_id: "inkwell-warm-test".into(),
+        accept_any_model: false,
         max_ctx: 8192,
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
@@ -434,6 +448,26 @@ fn sse_chunks(response: &str) -> Vec<Value> {
     let (last, events) = data.split_last().expect("SSE response has events");
     assert_eq!(*last, "[DONE]", "{response}");
     events.iter().map(|data| json_body(data)).collect()
+}
+
+/// `(event name, payload)` of every named SSE event, checking that each payload
+/// repeats its event name as `type`.
+fn named_events(response: &str) -> Vec<(String, Value)> {
+    response
+        .split("\n\n")
+        .filter(|frame| !frame.is_empty())
+        .map(|frame| {
+            let (name, data) = frame.split_once('\n').expect("event and data lines");
+            let name = name.strip_prefix("event: ").expect("event line");
+            let data = json_body(data.strip_prefix("data: ").expect("data line"));
+            assert_eq!(data["type"], name, "{frame}");
+            (name.to_owned(), data)
+        })
+        .collect()
+}
+
+fn event_names(events: &[(String, Value)]) -> Vec<&str> {
+    events.iter().map(|(name, _)| name.as_str()).collect()
 }
 
 fn streamed_content(chunks: &[Value]) -> String {
@@ -677,7 +711,7 @@ fn qwen_write_sse_arrives_before_tool_close_and_keeps_typed_arguments_and_indexe
     send("</tool_call><tool_call>\n<function=edit>\n</function>\n</tool_call>");
     tx.send(JobEvent::Done(crate::backend::GenStats {
         prompt_tokens: 0, prefilled_tokens: 0, completion_tokens: 0,
-        prefill_ms: 0.0, decode_ms: 0.0, finish_reason: "stop",
+        prefill_ms: 0.0, decode_ms: 0.0, finish_reason: "stop", stop_sequence: None,
     })).unwrap();
     loop {
         let frame = read_frame();
@@ -960,7 +994,7 @@ fn prefix_reuse_is_loopback_by_default_and_opt_in_elsewhere() {
     let mut opts = super::ServeOpts {
         model: "mock".into(), host: "0.0.0.0".into(), port: 0, ctx: 4096,
         default_effort: "none".into(), strict_eval: false, announce_port: false,
-        allow_prefix_reuse: false, served_model_name: None,
+        allow_prefix_reuse: false, accept_any_model: false, served_model_name: None,
     };
     let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let loopback_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -1154,7 +1188,9 @@ fn sampling_validation_and_stop_parsing_reject_bad_input() {
     assert_eq!(parse_stop(Some(&json!(["a", "b", "c", "d"]))).unwrap(), ["a", "b", "c", "d"]);
     assert!(parse_stop(Some(&json!(["a", ""]))).is_err());
     assert!(parse_stop(Some(&json!(""))).is_err());
-    assert!(parse_stop(Some(&json!(["a", "b", "c", "d", "e"]))).is_err());
+    let stops = ["a"; 9];
+    assert_eq!(parse_stop(Some(&json!(stops[..8]))).unwrap().len(), 8);
+    assert!(parse_stop(Some(&json!(stops))).is_err());
     assert!(parse_stop(Some(&json!([1]))).is_err());
     assert!(parse_stop(Some(&json!(7))).is_err());
 }
