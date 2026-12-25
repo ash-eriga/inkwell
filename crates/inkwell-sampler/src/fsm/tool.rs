@@ -72,6 +72,11 @@ impl NameStepper {
         out.extend_from_slice(&u32::try_from(self.buf.len()).unwrap_or(u32::MAX).to_le_bytes());
         out.extend_from_slice(&self.buf);
     }
+
+    #[cfg(test)]
+    fn retained_undo_entries(&self) -> usize {
+        self.undo.len()
+    }
 }
 
 impl ByteStepper for NameStepper {
@@ -109,6 +114,35 @@ enum ToolPhase {
     InklingHeaderName(NameStepper),
     InklingPayload { tool_idx: usize, stepper: MultiStepper },
     Unconstrained,
+}
+
+impl ToolPhase {
+    fn live_snapshot(&self) -> Self {
+        match self {
+            Self::QwenBody(stepper) => Self::QwenBody(stepper.scratch_clone()),
+            Self::InklingHeaderName(stepper) => Self::InklingHeaderName(stepper.scratch_clone()),
+            Self::InklingPayload { tool_idx, stepper } => Self::InklingPayload {
+                tool_idx: *tool_idx,
+                stepper: stepper.scratch_clone(),
+            },
+            Self::InReasoning => Self::InReasoning,
+            Self::QwenForceOpen => Self::QwenForceOpen,
+            Self::InklingForceModel => Self::InklingForceModel,
+            Self::Unconstrained => Self::Unconstrained,
+        }
+    }
+
+    #[cfg(test)]
+    fn retained_undo_entries(&self) -> usize {
+        match self {
+            Self::QwenBody(stepper) => stepper.retained_undo_entries(),
+            Self::InklingHeaderName(stepper) => stepper.retained_undo_entries(),
+            Self::InklingPayload { stepper, .. } => {
+                stepper.retained_branch_undo_entries() + stepper.retained_json_history_entries()
+            }
+            _ => 0,
+        }
+    }
 }
 
 /// [`TokenConstraint`] forcing a single valid tool call in the configured
@@ -360,7 +394,7 @@ impl TokenConstraint for ToolChoiceConstraint {
     }
 
     fn advance(&mut self, token: u32) {
-        self.undo.push((self.phase.clone(), self.invalid));
+        self.undo.push((self.phase.live_snapshot(), self.invalid));
         let special = self.vocab.special_tokens();
         let done_tok = self.reasoning_done_token();
         match &mut self.phase {
@@ -426,5 +460,13 @@ impl TokenConstraint for ToolChoiceConstraint {
 
     fn is_complete(&self) -> bool {
         matches!(self.phase, ToolPhase::Unconstrained)
+    }
+}
+
+#[cfg(test)]
+impl ToolChoiceConstraint {
+    pub(crate) fn retained_undo_entries(&self) -> usize {
+        self.phase.retained_undo_entries()
+            + self.undo.iter().map(|(phase, _)| phase.retained_undo_entries()).sum::<usize>()
     }
 }

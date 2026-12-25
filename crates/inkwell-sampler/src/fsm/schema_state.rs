@@ -123,14 +123,6 @@ impl SchemaBranch {
         clone_live_frames(&self.frames)
     }
 
-    #[cfg(test)]
-    pub(crate) fn retained_json_history_entries(&self) -> usize {
-        let count = |frames: &[Frame]| frames.iter().map(|f| match f {
-            Frame::Any(js) => js.retained_history_len(),
-            _ => 0,
-        }).sum::<usize>();
-        count(&self.frames) + self.undo.iter().map(|(frames, _)| count(frames)).sum::<usize>()
-    }
 
     pub(crate) fn is_accepting(&self, schema: &CompiledSchema) -> bool {
         if self.done {
@@ -177,6 +169,16 @@ impl SchemaBranch {
                 StepOutcome::Rejected
             }
         }
+    }
+
+    pub(crate) fn step_byte_live(&mut self, schema: &CompiledSchema, byte: u8) -> StepOutcome {
+        if self.done {
+            return if is_json_ws(byte) { StepOutcome::Accepted } else { StepOutcome::Rejected };
+        }
+        if self.needs_union_expand(schema).is_some() {
+            return StepOutcome::NeedExpand;
+        }
+        self.step_inner(schema, byte)
     }
 
     fn step_inner(&mut self, schema: &CompiledSchema, byte: u8) -> StepOutcome {

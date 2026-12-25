@@ -63,6 +63,20 @@ impl MultiStepper {
         live + snapshots
     }
 
+    #[cfg(test)]
+    pub(crate) fn retained_branch_undo_entries(&self) -> usize {
+        let live = self.branches.iter().map(SchemaBranch::retained_undo_entries).sum::<usize>();
+        let snapshots = self.undo.iter().map(|undo| match undo {
+            MultiUndo::Single(_) => 0,
+            MultiUndo::Snapshot(prev) => prev.iter().map(SchemaBranch::retained_undo_entries).sum::<usize>(),
+        }).sum::<usize>();
+        live + snapshots
+    }
+
+    fn live_snapshot(&self) -> Vec<SchemaBranch> {
+        self.branches.iter().map(SchemaBranch::scratch_clone).collect()
+    }
+
     pub(crate) fn encode_state(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&u32::try_from(self.branches.len()).unwrap_or(u32::MAX).to_le_bytes());
         for branch in &self.branches {
@@ -100,7 +114,7 @@ impl MultiStepper {
     fn step_branch_list(&self, mut work: VecDeque<SchemaBranch>, byte: u8) -> Vec<SchemaBranch> {
         let mut survivors = Vec::new();
         while let Some(mut branch) = work.pop_front() {
-            match branch.step_byte(&self.schema, byte) {
+            match branch.step_byte_live(&self.schema, byte) {
                 StepOutcome::Accepted => {
                     if !survivors.contains(&branch) {
                         survivors.push(branch);
@@ -187,7 +201,7 @@ impl ByteStepper for MultiStepper {
             }
         }
 
-        let snapshot = self.branches.clone();
+        let snapshot = self.live_snapshot();
         self.expand_unions();
         let work = self.branches.drain(..).collect();
         let survivors = self.step_branch_list(work, byte);
@@ -259,6 +273,11 @@ impl JsonSchemaConstraint {
     #[cfg(test)]
     pub(crate) fn retained_json_history_entries(&self) -> usize {
         self.stepper.retained_json_history_entries()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_branch_undo_entries(&self) -> usize {
+        self.stepper.retained_branch_undo_entries()
     }
 }
 

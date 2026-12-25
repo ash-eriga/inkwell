@@ -5,11 +5,26 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use super::schema_state::{Frame, SchemaBranch};
 use super::{
     FsmError, FsmStateKey, JsonObjectConstraint, JsonSchemaConstraint, MaskCache,
     ReasoningPreamble, SpecialTokens, ToolChoiceConstraint, ToolChoiceMode, ToolDialect, ToolSpec,
     VocabTable,
 };
+
+impl SchemaBranch {
+    pub(crate) fn retained_json_history_entries(&self) -> usize {
+        let count = |frames: &[Frame]| frames.iter().map(|f| match f {
+            Frame::Any(js) => js.retained_history_len(),
+            _ => 0,
+        }).sum::<usize>();
+        count(&self.frames) + self.undo.iter().map(|(frames, _)| count(frames)).sum::<usize>()
+    }
+
+    pub(crate) fn retained_undo_entries(&self) -> usize {
+        self.undo.len()
+    }
+}
 use crate::{Sampler, SamplerScratch, TokenBitmask, TokenConstraint};
 
 const EOS_ID: u32 = 0;
@@ -956,6 +971,172 @@ fn inkling_tool_choice_forces_header_schema_payload_and_unconstrains() {
     assert_eq!(mask_for(&named, &vocab).1.single_allowed(), Some(INK_END_ID));
     named.advance(INK_END_ID);
     assert!(!mask_for(&named, &vocab).0);
+}
+
+#[test]
+fn schema_multi_branch_retained_undo_grows_linearly_and_rolls_back_across_quote() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({ "anyOf": [{}, { "type": "string" }] });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("branching schema compiles");
+    let quote = tok_id(&vocab, b"\"");
+    let x = tok_id(&vocab, b"x");
+    c.advance(quote);
+    let start = c.checkpoint();
+    let start_mask = mask_for(&c, &vocab);
+
+    for _ in 0..1024 {
+        c.advance(x);
+    }
+    let small = c.retained_branch_undo_entries();
+    for _ in 0..3072 {
+        c.advance(x);
+    }
+    let large = c.retained_branch_undo_entries();
+    assert!(
+        large <= small * 4 + 256,
+        "retained branch undo must grow linearly: {small} at 1K -> {large} at 4K"
+    );
+
+    let before_close = c.checkpoint();
+    let before_mask = mask_for(&c, &vocab);
+    c.advance(quote);
+    assert!(c.is_complete(), "closed string satisfies both branches");
+    c.rollback(before_close);
+    assert!(!c.is_complete(), "rollback reopens the string");
+    assert_eq!(mask_for(&c, &vocab), before_mask, "multi-branch rollback restores mask");
+
+    c.advance(quote);
+    assert!(c.is_complete());
+    c.rollback(start);
+    assert_eq!(mask_for(&c, &vocab), start_mask, "rollback crosses expansion boundary");
+
+    let nested = json!({
+        "type": "object",
+        "properties": { "v": { "anyOf": [{ "type": "integer" }, { "type": "string" }] } },
+        "required": ["v"],
+        "additionalProperties": false
+    });
+    let mut n = JsonSchemaConstraint::new(Arc::clone(&vocab), &nested, ReasoningPreamble::Inactive)
+        .expect("nested union schema compiles");
+    let prefix = n.checkpoint();
+    feed_and_assert_allowed(&mut n, &vocab, "{\"v\":1}");
+    n.rollback(prefix);
+    feed_and_assert_allowed(&mut n, &vocab, "{\"v\":\"ok\"}");
+    assert!(n.is_complete(), "nested union rollback restores pre-expansion single-branch state");
+}
+
+#[test]
+fn qwen4_rejects_duplicate_undeclared_parameters_and_rolls_back_extras() {
+    let vocab = build_vocab(&[]);
+    let tools = vec![ToolSpec { name: "log".to_owned(), parameters: json!({}) }];
+    let mut c = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Qwen4,
+        &tools,
+        &ToolChoiceMode::Named("log".to_owned()),
+        ReasoningPreamble::Inactive,
+    )
+    .expect("qwen constraint");
+    c.advance(TOOL_OPEN_ID);
+    feed_and_assert_allowed(&mut c, &vocab, "\n<function=log>\n");
+    let before_first = c.checkpoint();
+    feed_and_assert_allowed(&mut c, &vocab, "<parameter=x>\n1\n</parameter>\n");
+
+    feed_and_assert_allowed(&mut c, &vocab, "<parameter=x");
+    let (_, dup_mask) = mask_for(&c, &vocab);
+    assert!(!dup_mask.allows(tok_id(&vocab, b">")), "duplicate extra parameter x rejected");
+
+    c.rollback(before_first);
+    feed_and_assert_allowed(&mut c, &vocab, "<parameter=x>\n1\n</parameter>\n");
+    feed_and_assert_allowed(&mut c, &vocab, "<parameter=y>\n2\n</parameter>\n");
+    feed_and_assert_allowed(&mut c, &vocab, "</function>\n");
+    assert_eq!(mask_for(&c, &vocab).1.single_allowed(), Some(TOOL_CLOSE_ID));
+    c.advance(TOOL_CLOSE_ID);
+    assert!(c.is_complete());
+}
+
+#[test]
+fn tool_choice_long_arguments_retain_linear_state_and_rollback() {
+    let vocab = build_vocab(&[]);
+    let tools = vec![ToolSpec {
+        name: "echo".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+            "additionalProperties": false
+        }),
+    }];
+    let x = tok_id(&vocab, b"x");
+
+    let mut qwen = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Qwen4,
+        &tools,
+        &ToolChoiceMode::Named("echo".to_owned()),
+        ReasoningPreamble::Inactive,
+    )
+    .expect("qwen constraint");
+    qwen.advance(TOOL_OPEN_ID);
+    feed_and_assert_allowed(&mut qwen, &vocab, "\n<function=echo>\n<parameter=text>\n");
+    for _ in 0..1024 {
+        qwen.advance(x);
+    }
+    let qwen_small = qwen.retained_undo_entries();
+    for _ in 0..3072 {
+        qwen.advance(x);
+    }
+    let qwen_large = qwen.retained_undo_entries();
+    assert!(
+        qwen_large <= qwen_small * 4 + 256,
+        "Qwen retained state must grow linearly: {qwen_small} at 1K -> {qwen_large} at 4K"
+    );
+    let qwen_close = qwen.checkpoint();
+    let qwen_mask = mask_for(&qwen, &vocab);
+    feed_and_assert_allowed(&mut qwen, &vocab, "\n</parameter>\n");
+    assert!(!qwen.is_complete());
+    qwen.rollback(qwen_close);
+    assert_eq!(mask_for(&qwen, &vocab), qwen_mask, "Qwen rollback restores raw argument state");
+    feed_and_assert_allowed(&mut qwen, &vocab, "\n</parameter>\n</function>\n");
+    assert_eq!(mask_for(&qwen, &vocab).1.single_allowed(), Some(TOOL_CLOSE_ID));
+    qwen.advance(TOOL_CLOSE_ID);
+    assert!(qwen.is_complete());
+
+    let mut inkling = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Inkling,
+        &tools,
+        &ToolChoiceMode::Named("echo".to_owned()),
+        ReasoningPreamble::Inactive,
+    )
+    .expect("inkling constraint");
+    inkling.advance(INK_MODEL_ID);
+    feed_and_assert_allowed(&mut inkling, &vocab, "echo");
+    inkling.advance(INK_INVOKE_ID);
+    feed_and_assert_allowed(&mut inkling, &vocab, r#"{"name":"echo","args":{"text":""#);
+    for _ in 0..1024 {
+        inkling.advance(x);
+    }
+    let ink_small = inkling.retained_undo_entries();
+    for _ in 0..3072 {
+        inkling.advance(x);
+    }
+    let ink_large = inkling.retained_undo_entries();
+    assert!(
+        ink_large <= ink_small * 4 + 256,
+        "Inkling retained state must grow linearly: {ink_small} at 1K -> {ink_large} at 4K"
+    );
+    let ink_close = inkling.checkpoint();
+    let ink_mask = mask_for(&inkling, &vocab);
+    feed_and_assert_allowed(&mut inkling, &vocab, "\"}}");
+    assert_eq!(mask_for(&inkling, &vocab).1.single_allowed(), Some(INK_END_ID));
+    inkling.rollback(ink_close);
+    assert_eq!(mask_for(&inkling, &vocab), ink_mask, "Inkling rollback restores payload state");
+    feed_and_assert_allowed(&mut inkling, &vocab, "\"}}");
+    assert_eq!(mask_for(&inkling, &vocab).1.single_allowed(), Some(INK_END_ID));
+    inkling.advance(INK_END_ID);
+    assert!(inkling.is_complete());
 }
 
 #[test]

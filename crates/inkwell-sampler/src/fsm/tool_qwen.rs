@@ -20,6 +20,42 @@ pub(crate) struct QwenToolDef {
 }
 
 #[derive(Debug, Clone)]
+struct SeenParams {
+    props: PropBits,
+    extras: Vec<Vec<u8>>,
+}
+
+impl SeenParams {
+    fn new(len: usize) -> Self {
+        Self { props: PropBits::new(len), extras: Vec::new() }
+    }
+
+    fn get(&self, idx: usize) -> bool {
+        self.props.get(idx)
+    }
+
+    fn set(&mut self, idx: usize) {
+        self.props.set(idx);
+    }
+
+    fn has_extra(&self, key: &[u8]) -> bool {
+        self.extras.iter().any(|extra| extra.as_slice() == key)
+    }
+
+    fn add_extra(&mut self, key: &[u8]) {
+        self.extras.push(key.to_vec());
+    }
+
+    fn encode(&self, out: &mut Vec<u8>) {
+        self.props.encode(out);
+        push_u32(out, self.extras.len());
+        for extra in &self.extras {
+            push_bytes(out, extra);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum ParamValKind {
     Raw,
     Json(Box<MultiStepper>),
@@ -30,16 +66,16 @@ enum QwenState {
     HeaderPrefix(usize),
     HeaderName(Vec<u8>),
     HeaderAfterGt(usize),
-    SeekParam { tool_idx: usize, seen: PropBits },
-    TagAfterLt { tool_idx: usize, seen: PropBits },
-    ParamOpen { tool_idx: usize, seen: PropBits, idx: usize },
-    FuncClose { tool_idx: usize, seen: PropBits, idx: usize },
-    ParamKey { tool_idx: usize, seen: PropBits, key: Vec<u8> },
-    ParamKeyAfterGt { tool_idx: usize, seen: PropBits, mode: ParamValKind },
-    ParamRaw { tool_idx: usize, seen: PropBits },
-    ParamRawMaybeClose { tool_idx: usize, seen: PropBits, idx: usize },
-    ParamJson { tool_idx: usize, seen: PropBits, stepper: Box<MultiStepper> },
-    ParamClose { tool_idx: usize, seen: PropBits, idx: usize },
+    SeekParam { tool_idx: usize, seen: SeenParams },
+    TagAfterLt { tool_idx: usize, seen: SeenParams },
+    ParamOpen { tool_idx: usize, seen: SeenParams, idx: usize },
+    FuncClose { tool_idx: usize, seen: SeenParams, idx: usize },
+    ParamKey { tool_idx: usize, seen: SeenParams, key: Vec<u8> },
+    ParamKeyAfterGt { tool_idx: usize, seen: SeenParams, mode: ParamValKind },
+    ParamRaw { tool_idx: usize, seen: SeenParams },
+    ParamRawMaybeClose { tool_idx: usize, seen: SeenParams, idx: usize },
+    ParamJson { tool_idx: usize, seen: SeenParams, stepper: Box<MultiStepper> },
+    ParamClose { tool_idx: usize, seen: SeenParams, idx: usize },
     AwaitToolClose,
 }
 
@@ -77,6 +113,11 @@ impl QwenBodyStepper {
             state,
             undo: Vec::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_undo_entries(&self) -> usize {
+        self.undo.len()
     }
 
     pub(crate) fn is_awaiting_close(&self) -> bool {
@@ -120,12 +161,12 @@ impl QwenBodyStepper {
         }
     }
 
-    fn can_open_param(&self, tool_idx: usize, seen: &PropBits) -> bool {
+    fn can_open_param(&self, tool_idx: usize, seen: &SeenParams) -> bool {
         let p = &self.tools[tool_idx].params;
         p.additional != AdditionalProps::Deny || (0..p.properties.len()).any(|i| !seen.get(i))
     }
 
-    fn can_close_func(&self, tool_idx: usize, seen: &PropBits) -> bool {
+    fn can_close_func(&self, tool_idx: usize, seen: &SeenParams) -> bool {
         self.tools[tool_idx].params.required.iter().all(|&i| seen.get(i))
     }
 
@@ -166,7 +207,7 @@ impl QwenBodyStepper {
             QwenState::HeaderName(buf) => self.transition_header_name(buf, byte),
             QwenState::HeaderAfterGt(tool_idx) => (byte == b'\n').then(|| QwenState::SeekParam {
                 tool_idx: *tool_idx,
-                seen: PropBits::new(self.tools[*tool_idx].params.properties.len()),
+                seen: SeenParams::new(self.tools[*tool_idx].params.properties.len()),
             }),
             QwenState::SeekParam { tool_idx, seen } => (byte == b'<').then(|| QwenState::TagAfterLt {
                 tool_idx: *tool_idx,
@@ -228,7 +269,7 @@ impl QwenBodyStepper {
             .then_some(QwenState::HeaderName(next))
     }
 
-    fn transition_tag(&self, tool_idx: usize, seen: &PropBits, byte: u8) -> Option<QwenState> {
+    fn transition_tag(&self, tool_idx: usize, seen: &SeenParams, byte: u8) -> Option<QwenState> {
         if byte == b'p' && self.can_open_param(tool_idx, seen) {
             Some(QwenState::ParamOpen { tool_idx, seen: seen.clone(), idx: 1 })
         } else if byte == b'/' && self.can_close_func(tool_idx, seen) {
@@ -238,7 +279,7 @@ impl QwenBodyStepper {
         }
     }
 
-    fn transition_param_key(&self, tool_idx: usize, seen: &PropBits, key: &[u8], byte: u8) -> Option<QwenState> {
+    fn transition_param_key(&self, tool_idx: usize, seen: &SeenParams, key: &[u8], byte: u8) -> Option<QwenState> {
         let params = &self.tools[tool_idx].params;
         if byte == b'>' {
             if key.is_empty() {
@@ -250,7 +291,8 @@ impl QwenBodyStepper {
                 Some(i) if seen.get(i) => return None,
                 Some(i) => next_seen.set(i),
                 None if params.additional == AdditionalProps::Deny => return None,
-                None => {}
+                None if seen.has_extra(key) => return None,
+                None => next_seen.add_extra(key),
             }
             let mode = self.param_val_kind(tool_idx, matched);
             return Some(QwenState::ParamKeyAfterGt { tool_idx, seen: next_seen, mode });
@@ -299,7 +341,7 @@ fn step_literal(expected: &[u8], idx: usize, byte: u8) -> Option<LitStep> {
     Some(if idx + 1 < expected.len() { LitStep::Continue(idx + 1) } else { LitStep::Done })
 }
 
-fn step_raw_maybe_close(tool_idx: usize, seen: &PropBits, idx: usize, byte: u8) -> QwenState {
+fn step_raw_maybe_close(tool_idx: usize, seen: &SeenParams, idx: usize, byte: u8) -> QwenState {
     if PARAM_CLOSE_AFTER_NL.get(idx) == Some(&byte) {
         if idx + 1 == PARAM_CLOSE_AFTER_NL.len() {
             QwenState::SeekParam { tool_idx, seen: seen.clone() }
@@ -313,7 +355,7 @@ fn step_raw_maybe_close(tool_idx: usize, seen: &PropBits, idx: usize, byte: u8) 
     }
 }
 
-fn step_param_json(tool_idx: usize, seen: &PropBits, stepper: &MultiStepper, byte: u8) -> Option<QwenState> {
+fn step_param_json(tool_idx: usize, seen: &SeenParams, stepper: &MultiStepper, byte: u8) -> Option<QwenState> {
     if byte == b'\n' && stepper.is_accepting() {
         return Some(QwenState::ParamClose { tool_idx, seen: seen.clone(), idx: 0 });
     }
@@ -341,7 +383,7 @@ fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-fn push_tool_seen(out: &mut Vec<u8>, tool_idx: usize, seen: &PropBits) {
+fn push_tool_seen(out: &mut Vec<u8>, tool_idx: usize, seen: &SeenParams) {
     push_u32(out, tool_idx);
     seen.encode(out);
 }
