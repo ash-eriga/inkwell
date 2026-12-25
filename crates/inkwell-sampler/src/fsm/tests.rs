@@ -678,6 +678,109 @@ fn schema_enforces_union_expansion_budget_at_64_and_rejects_65() {
         "deep nested union expansion steps must be rejected up front"
     );
 }
+#[test]
+fn schema_object_keys_match_after_decoding_json_escapes() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({
+        "type": "object",
+        "properties": { "x": { "type": "integer" } },
+        "additionalProperties": true
+    });
+    let mut plain = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("schema compiles");
+    feed_and_assert_allowed(&mut plain, &vocab, "{\"x\":");
+    let (_, plain_mask) = mask_for(&plain, &vocab);
+
+    let mut escaped = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("schema compiles");
+    feed_and_assert_allowed(&mut escaped, &vocab, "{\"\\u0078\":");
+    let (_, escaped_mask) = mask_for(&escaped, &vocab);
+    let quote = tok_id(&vocab, b"\"");
+    assert_eq!(escaped_mask, plain_mask, "escaped key must select the x property schema");
+    assert!(!escaped_mask.allows(quote), "string value must be rejected for integer property x");
+    assert!(escaped_mask.allows(tok_id(&vocab, b"1")));
+    feed_and_assert_allowed(&mut escaped, &vocab, "1}");
+    assert!(escaped.is_complete());
+
+    let mut dup_plain = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("schema compiles");
+    feed_and_assert_allowed(&mut dup_plain, &vocab, "{\"x\":1,\"x");
+    let (_, dup_plain_mask) = mask_for(&dup_plain, &vocab);
+    let mut dup_escaped = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("schema compiles");
+    feed_and_assert_allowed(&mut dup_escaped, &vocab, "{\"x\":1,\"\\u0078");
+    let (_, dup_escaped_mask) = mask_for(&dup_escaped, &vocab);
+    assert_eq!(dup_escaped_mask, dup_plain_mask, "escaped duplicate must match plain duplicate");
+    assert!(!dup_escaped_mask.allows(quote), "duplicate decoded key x must be rejected");
+
+    let unicode_schema = json!({
+        "type": "object",
+        "properties": { "\u{e9}": { "type": "boolean" } },
+        "additionalProperties": true
+    });
+    let mut unicode = JsonSchemaConstraint::new(Arc::clone(&vocab), &unicode_schema, ReasoningPreamble::Inactive)
+        .expect("unicode schema compiles");
+    feed_and_assert_allowed(&mut unicode, &vocab, "{\"\\u00e9\":");
+    let (_, unicode_mask) = mask_for(&unicode, &vocab);
+    assert!(!unicode_mask.allows(quote), "string value must be rejected for boolean property");
+    assert!(unicode_mask.allows(tok_id(&vocab, b"t")));
+    feed_and_assert_allowed(&mut unicode, &vocab, "true}");
+    assert!(unicode.is_complete());
+}
+
+#[test]
+fn schema_const_and_enum_membership_uses_numeric_equality() {
+    let vocab = build_vocab(&[]);
+    let scalar = json!({ "const": 1, "enum": [1.0] });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &scalar, ReasoningPreamble::Inactive)
+        .expect("const 1 matches enum [1.0] numerically");
+    feed_and_assert_allowed(&mut c, &vocab, "1");
+    assert!(c.is_complete());
+
+    let nested = json!({ "const": [1], "enum": [[1.0]] });
+    let mut n = JsonSchemaConstraint::new(Arc::clone(&vocab), &nested, ReasoningPreamble::Inactive)
+        .expect("recursive numeric equality applies inside arrays");
+    feed_and_assert_allowed(&mut n, &vocab, "[1]");
+    assert!(n.is_complete());
+
+    let mismatch = json!({ "const": 1, "enum": [2.0] });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &mismatch, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::InvalidSchema(_))),
+        "const outside enum must still be rejected"
+    );
+}
+
+#[test]
+fn inkling_parameter_local_refs_are_preserved() {
+    let vocab = build_vocab(&[]);
+    let tools = vec![ToolSpec {
+        name: "set_flag".to_owned(),
+        parameters: json!({
+            "type": "object",
+            "$defs": { "label": { "type": "string" } },
+            "properties": { "x": { "$ref": "#/$defs/label" } },
+            "required": ["x"],
+            "additionalProperties": false
+        }),
+    }];
+    let mut c = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Inkling,
+        &tools,
+        &ToolChoiceMode::Named("set_flag".to_owned()),
+        ReasoningPreamble::Inactive,
+    )
+    .expect("inkling args keep their local $defs");
+
+    c.advance(INK_MODEL_ID);
+    feed_and_assert_allowed(&mut c, &vocab, "set_flag");
+    feed_token_assert_allowed(&mut c, &vocab, INK_INVOKE_ID);
+    feed_and_assert_allowed(&mut c, &vocab, r#"{"name":"set_flag","args":{"x":"ok"}}"#);
+    assert_eq!(mask_for(&c, &vocab).1.single_allowed(), Some(INK_END_ID));
+    c.advance(INK_END_ID);
+    assert!(c.is_complete());
+}
 fn sample_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec {

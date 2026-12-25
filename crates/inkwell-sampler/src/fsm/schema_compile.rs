@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
 use super::schema_budget::check_expansion_budget;
-use super::schema_validate::{nodes_disjoint, validate_literal};
+use super::schema_validate::{nodes_disjoint, validate_literal, values_equal};
 use super::FsmError;
 
 /// Index into [`CompiledSchema::nodes`].
@@ -18,7 +18,6 @@ const METADATA_KEYWORDS: &[&str] = &[
 #[derive(Debug, Clone)]
 pub(crate) struct SchemaProp {
     pub(crate) name: String,
-    pub(crate) encoded_key: Vec<u8>,
     pub(crate) schema: SchemaId,
 }
 
@@ -99,12 +98,19 @@ pub(crate) fn compile_tool_params(params: &Value) -> Result<ToolParamSchema, Fsm
 pub(crate) fn compile_inkling_payload(tool_name: &str, params: &Value) -> Result<CompiledSchema, FsmError> {
     let args_schema = normalize_object_schema(params);
     let _ = compile_tool_params(&args_schema)?;
-    let wrapper = serde_json::json!({
+    let mut wrapper = serde_json::json!({
         "type": "object",
-        "properties": { "name": { "const": tool_name }, "args": args_schema },
+        "properties": { "name": { "const": tool_name }, "args": args_schema.clone() },
         "required": ["name", "args"],
         "additionalProperties": false
     });
+    if let Some(object) = wrapper.as_object_mut() {
+        for key in ["$defs", "definitions"] {
+            if let Some(defs) = args_schema.get(key) {
+                object.insert(key.to_owned(), defs.clone());
+            }
+        }
+    }
     compile_schema(&wrapper)
 }
 
@@ -186,7 +192,7 @@ impl<'a> Compiler<'a> {
                 return Err(FsmError::InvalidSchema("enum must not be empty".to_owned()));
             }
             if let Some(const_val) = map.get("const") {
-                if !items.iter().any(|item| item == const_val) {
+                if !items.iter().any(|item| values_equal(item, const_val)) {
                     return Err(FsmError::InvalidSchema("const value is not a member of enum".to_owned()));
                 }
             } else {
@@ -300,7 +306,7 @@ impl<'a> Compiler<'a> {
             for (name, prop_schema) in props_map {
                 let schema = self.compile_node(prop_schema)?;
                 prop_index.insert(name.clone(), properties.len());
-                properties.push(SchemaProp { name: name.clone(), encoded_key: encode_key_inner(name)?, schema });
+                properties.push(SchemaProp { name: name.clone(), schema });
             }
         }
         let mut required = Vec::new();
@@ -320,7 +326,7 @@ impl<'a> Compiler<'a> {
                     };
                     let idx = properties.len();
                     prop_index.insert(name.to_owned(), idx);
-                    properties.push(SchemaProp { name: name.to_owned(), encoded_key: encode_key_inner(name)?, schema: fallback });
+                    properties.push(SchemaProp { name: name.to_owned(), schema: fallback });
                     idx
                 };
                 if !required.contains(&idx) { required.push(idx); }
@@ -394,9 +400,4 @@ fn parse_usize_keyword(val: &Value, name: &str) -> Result<usize, FsmError> {
 
 fn encode_json(value: &Value) -> Result<Vec<u8>, FsmError> {
     serde_json::to_vec(value).map_err(|err| FsmError::InvalidSchema(format!("failed to serialize schema literal: {err}")))
-}
-
-fn encode_key_inner(key: &str) -> Result<Vec<u8>, FsmError> {
-    let quoted = serde_json::to_string(key).map_err(|err| FsmError::InvalidSchema(format!("failed to serialize property key: {err}")))?;
-    Ok(quoted.as_bytes()[1..quoted.len() - 1].to_vec())
 }

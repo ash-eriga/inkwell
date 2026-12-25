@@ -1,7 +1,8 @@
 //! Single-branch byte-level state machine for compiled JSON Schemas.
 
 use super::json::{is_json_ws, is_simple_escape, JsonStepper, Utf8State};
-use super::schema_compile::{AdditionalProps, CompiledSchema, SchemaId, SchemaNode, SchemaProp};
+use super::schema_compile::{AdditionalProps, CompiledSchema, SchemaId, SchemaNode};
+use super::schema_key::KeyState;
 use super::vocab::{ByteStepper, StepStatus};
 
 /// Compact bitset tracking which declared object properties have been seen.
@@ -59,7 +60,7 @@ pub(crate) enum StrState { Normal(Utf8State), Escape, Unicode(u8) }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObjStage {
-    Start, NeedKey, InKey(Utf8State), InKeyEscape, InKeyUnicode(u8),
+    Start, NeedKey, InKey(KeyState),
     ExpectColon(SchemaId), ExpectValue(SchemaId), AfterValue,
 }
 
@@ -381,15 +382,15 @@ impl SchemaBranch {
             }
             ObjStage::Start | ObjStage::NeedKey if byte == b'"' && can_open => {
                 key_buf.clear();
-                self.frames.push(Frame::Object { schema: sid, seen, key_buf, stage: ObjStage::InKey(Utf8State::GROUND) });
+                self.frames.push(Frame::Object { schema: sid, seen, key_buf, stage: ObjStage::InKey(KeyState::START) });
                 StepOutcome::Accepted
             }
             ObjStage::AfterValue if byte == b',' && can_open => {
                 self.frames.push(Frame::Object { schema: sid, seen, key_buf, stage: ObjStage::NeedKey });
                 StepOutcome::Accepted
             }
-            ObjStage::InKey(utf8) if utf8.is_ground() && byte == b'"' => {
-                let matched = properties.iter().position(|p| p.encoded_key.as_slice() == key_buf.as_slice());
+            ObjStage::InKey(key_state) if key_state.is_closing_quote(byte) => {
+                let matched = properties.iter().position(|p| p.name.as_bytes() == key_buf.as_slice());
                 let next_schema = match matched {
                     Some(idx) if seen.get(idx) => return StepOutcome::Rejected,
                     Some(idx) => { seen.set(idx); properties[idx].schema }
@@ -403,20 +404,15 @@ impl SchemaBranch {
                 self.frames.push(Frame::Object { schema: sid, seen, key_buf, stage: ObjStage::ExpectColon(next_schema) });
                 StepOutcome::Accepted
             }
-            ObjStage::InKey(utf8) if utf8.is_ground() && byte == b'\\' => self.push_key_byte(properties, sid, seen, key_buf, byte, *additional, ObjStage::InKeyEscape),
-            ObjStage::InKey(utf8) if byte >= 0x20 => {
-                let Some(next) = utf8.step(byte) else { return StepOutcome::Rejected; };
-                self.push_key_byte(properties, sid, seen, key_buf, byte, *additional, ObjStage::InKey(next))
-            }
-            ObjStage::InKeyEscape if is_simple_escape(byte) => self.push_key_byte(properties, sid, seen, key_buf, byte, *additional, ObjStage::InKey(Utf8State::GROUND)),
-            ObjStage::InKeyEscape if byte == b'u' => self.push_key_byte(properties, sid, seen, key_buf, byte, *additional, ObjStage::InKeyUnicode(4)),
-            ObjStage::InKeyUnicode(rem) if byte.is_ascii_hexdigit() => {
-                let next = if rem <= 1 {
-                    ObjStage::InKey(Utf8State::GROUND)
-                } else {
-                    ObjStage::InKeyUnicode(rem - 1)
-                };
-                self.push_key_byte(properties, sid, seen, key_buf, byte, *additional, next)
+            ObjStage::InKey(key_state) => {
+                let Some(next) = key_state.step(byte, &mut key_buf) else { return StepOutcome::Rejected; };
+                let ok = *additional != AdditionalProps::Deny
+                    || properties.iter().enumerate().any(|(i, p)| !seen.get(i) && p.name.as_bytes().starts_with(&key_buf));
+                if !ok {
+                    return StepOutcome::Rejected;
+                }
+                self.frames.push(Frame::Object { schema: sid, seen, key_buf, stage: ObjStage::InKey(next) });
+                StepOutcome::Accepted
             }
             ObjStage::ExpectColon(vs) if byte == b':' => {
                 self.frames.push(Frame::Object { schema: sid, seen, key_buf, stage: ObjStage::ExpectValue(vs) });
@@ -430,27 +426,6 @@ impl SchemaBranch {
             }
             _ => StepOutcome::Rejected,
         }
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "internal state transition avoids temporary bundle")]
-    fn push_key_byte(
-        &mut self,
-        properties: &[SchemaProp],
-        sid: SchemaId,
-        seen: PropBits,
-        mut key_buf: Vec<u8>,
-        byte: u8,
-        additional: AdditionalProps,
-        next_stage: ObjStage,
-    ) -> StepOutcome {
-        key_buf.push(byte);
-        let ok = additional != AdditionalProps::Deny
-            || properties.iter().enumerate().any(|(i, p)| !seen.get(i) && p.encoded_key.starts_with(&key_buf));
-        if !ok {
-            return StepOutcome::Rejected;
-        }
-        self.frames.push(Frame::Object { schema: sid, seen, key_buf, stage: next_stage });
-        StepOutcome::Accepted
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
@@ -482,9 +457,7 @@ impl SchemaBranch {
                     match stage {
                         ObjStage::Start => out.push(0),
                         ObjStage::NeedKey => out.push(1),
-                        ObjStage::InKey(utf8) => { out.push(2); out.push(utf8.to_byte()); }
-                        ObjStage::InKeyEscape => out.push(3),
-                        ObjStage::InKeyUnicode(r) => { out.push(4); out.push(*r); }
+                        ObjStage::InKey(key_state) => { out.push(2); key_state.encode(out); }
                         ObjStage::ExpectColon(id) => { out.push(5); push_u32(out, *id); }
                         ObjStage::ExpectValue(id) => { out.push(6); push_u32(out, *id); }
                         ObjStage::AfterValue => out.push(7),

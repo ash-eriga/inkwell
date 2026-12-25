@@ -157,7 +157,7 @@ fn numbers_equal(left: &Number, right: &Number) -> bool {
         .is_some_and(|(a, b)| a.partial_cmp(&b) == Some(Ordering::Equal))
 }
 
-fn values_equal(left: &Value, right: &Value) -> bool {
+pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {
     match (left, right) {
         (Value::Number(a), Value::Number(b)) => numbers_equal(a, b),
         (Value::Array(a), Value::Array(b)) => {
