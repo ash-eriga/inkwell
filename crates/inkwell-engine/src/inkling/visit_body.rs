@@ -6,7 +6,7 @@ use super::ffi::inkwell_conv_post;
 use super::profile::{T_MIX, T_CTRL, T_ATTN, T_FFN, T_ROUTE, T_MOE, PROF_GPU, G_CTRL, G_ATTN, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, ms_us, acc};
 use super::weights::erng;
 use super::scratch::swa_window_start;
-use super::helpers::{fused_dev_pager, FUSED_MOE, shared_swa_input};
+use super::helpers::{FUSED_MOE, shared_swa_input};
 
 impl InklingEngine {
 
@@ -216,7 +216,9 @@ impl InklingEngine {
             self.ev_r0.record(&self.stream)?;
         }
         let ring_ix = kv_slot % 128;
-        let need_route_d2h = !(fused_dev_pager() && self.pool.n_slots <= 3072);
+        let fused = FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed);
+        let paged = self.pool.is_paged();
+        let need_route_d2h = !self.pool.uses_dev_pager();
         self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 3, |s| {
             s.seg_route_build(
                 layer_ix,
@@ -229,17 +231,20 @@ impl InklingEngine {
         if gpu {
             self.ev_r1.record(&self.stream)?;
         }
-        // legacy path: synchronize so the ids can be read on the host; the
-        // descriptor path drains the pump from the caller instead
-        if !FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+        // Paged mode waits only for the 64 B router D2H before resolving
+        // experts on the host; legacy non-fused mode synchronizes the stream.
+        if paged {
+            self.route_ev[ring_ix].record(&self.stream)?;
+            self.route_ev[ring_ix].synchronize()?;
+        } else if !fused {
             self.stream.synchronize()?;
         }
 
-        let ids: Option<Vec<i32>> = if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+        let ids: Option<Vec<i32>> = if fused && !paged {
             None
         } else {
-            // the route readback landed in this visit's ring slot (the
-            // legacy path synchronizes just above, so it is complete)
+            // The route readback landed in this visit's ring slot (guaranteed
+            // complete by `route_ev[ring_ix]` or the stream sync above).
             let mut rb = [0f32; 16];
             // SAFETY: the ring slot holds this visit's 64 B readback.
             unsafe {
@@ -257,7 +262,10 @@ impl InklingEngine {
         if gpu {
             self.ev_t0.record(&self.stream)?;
         }
-        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+        if fused && paged {
+            let ids = ids.unwrap_or_default();
+            Self::moe_forward_paged(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &ids, &erng(&self.sc.route_out, 0, 8), &self.stream, &self.ev_t2, &self.ev_t3)?;
+        } else if fused {
             Self::moe_forward_desc(&mut self.pool, &self.sc, layer_ix, self.cfg.situ_beta, self.cfg.situ_linear_beta, &erng(&self.sc.route_out, 8, 8), &erng(&self.sc.route_out, 0, 8), ring_ix, &self.stream, &self.ev_t2, &self.ev_t3, !self.capturing_visit)?;
         } else {
             let ids = ids.unwrap_or_default();

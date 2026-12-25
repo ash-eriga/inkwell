@@ -1,0 +1,234 @@
+//! Adaptive `SmartMemory` (or pure SSD) host backing plus a small pinned H2D
+//! staging ring for desktop / memory-constrained Inkling runs.
+
+use inkwell_core::runtime_config::HostRam;
+use inkwell_core::{Error, Result};
+use inkwell_cuda::{sys, CudaEvent, DeviceSlice};
+use inkwell_st::{ModelDir, TensorEntry};
+
+use super::scratch::OwnedAllocs;
+use super::weights::ExpertGeom;
+use crate::expert_fill::{copy_expert_from_entries, expert_tensor_entries};
+use crate::inkling_host_pager::HostTierPager;
+use crate::smart_mem::{Sample, SmartMemory};
+
+/// Cap on the pinned H2D staging ring used in `HostBacking::Paged` mode.
+const PAGED_STAGE_CAP_BYTES: usize = 48 << 20;
+/// Minimum staging slots so all 8 routed experts of one visit fit at once
+/// (even in the all-overflow edge case).
+const MIN_PAGED_STAGE_SLOTS: usize = 8;
+/// Maximum staging slots in the pinned H2D ring.
+const MAX_PAGED_STAGE_SLOTS: usize = 16;
+
+/// Whether a cold expert read uses normal admission or scan-resistant
+/// admission (so streaming prefill waves cannot evict hot decode experts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdmitPolicy {
+    Decode,
+    Scan,
+}
+
+/// Adaptive `SmartMemory` (or pure SSD) host backing plus a small pinned H2D
+/// staging ring for desktop / memory-constrained Inkling runs.
+pub(super) struct PagedHost {
+    pub(super) md: ModelDir,
+    /// Flat `(layer * 128 + expert) -> [TensorEntry; 9]` lookup table.
+    pub(super) entries: Vec<Option<[TensorEntry; 9]>>,
+    pub(super) smart: Option<SmartMemory>,
+    pub(super) pager: HostTierPager,
+    /// Small pinned H2D staging ring (`stage_slots * stage_stride` bytes).
+    pub(super) stage: DeviceSlice,
+    pub(super) stage_stride: usize,
+    pub(super) stage_slots: usize,
+    pub(super) stage_next: usize,
+    pub(super) stage_ev: Vec<CudaEvent>,
+    pub(super) stage_armed: Vec<bool>,
+}
+
+impl PagedHost {
+    /// Build a paged host backing over `md` with zero direct pinned slots and
+    /// one small pinned H2D staging ring.
+    pub(super) fn new(
+        md: ModelDir,
+        mem: &mut OwnedAllocs,
+        host_ram_mb: HostRam,
+        n_layers: usize,
+        slot_stride: usize,
+        pager: HostTierPager,
+    ) -> Result<Box<Self>> {
+        let mut entries: Vec<Option<[TensorEntry; 9]>> = vec![None; n_layers * 128];
+        for e in &md.experts {
+            let l = usize::try_from(e.layer).map_err(|_| Error::Format("expert layer".into()))?;
+            let x = usize::try_from(e.expert).map_err(|_| Error::Format("expert index".into()))?;
+            entries[l * 128 + x] = Some(expert_tensor_entries(&md, e)?);
+        }
+        #[cfg(target_os = "linux")]
+        for s in 0..md.shard_count() {
+            let _ = md.advise_shard(s, memmap2::Advice::Random);
+        }
+        let host_ram_str = match host_ram_mb {
+            HostRam::Auto => "auto".to_owned(),
+            HostRam::All => "all".to_owned(),
+            HostRam::Off => "off".to_owned(),
+            HostRam::Megabytes(mib) => mib.to_string(),
+        };
+        // 0 direct pinned slots: never call `configure_direct`, so 100% of
+        // host-cached experts live in evictable anonymous `SmartRamSlab` and
+        // shrink immediately under desktop RAM/PSI pressure.
+        let smart = SmartMemory::new(&host_ram_str, n_layers * 128, slot_stride);
+        let stage_slots = (PAGED_STAGE_CAP_BYTES / slot_stride)
+            .clamp(MIN_PAGED_STAGE_SLOTS, MAX_PAGED_STAGE_SLOTS);
+        let stage = mem.pin_host(stage_slots * slot_stride)?;
+        let stage_ev = (0..stage_slots)
+            .map(|_| CudaEvent::dependency())
+            .collect::<Result<Vec<_>>>()?;
+        let stage_armed = vec![false; stage_slots];
+        Ok(Box::new(Self {
+            md,
+            entries,
+            smart,
+            pager,
+            stage,
+            stage_stride: slot_stride,
+            stage_slots,
+            stage_next: 0,
+            stage_ev,
+            stage_armed,
+        }))
+    }
+
+    /// Reserve the next staging ring slot, wait for its prior GPU read if
+    /// armed, and fill it with `(layer, expert)` from `SmartMemory` or disk.
+    pub(super) fn fetch_into_staging(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        g: &ExpertGeom,
+        admit: AdmitPolicy,
+    ) -> Result<usize> {
+        let slot = self.stage_next;
+        self.stage_next = (slot + 1) % self.stage_slots;
+        if self.stage_armed[slot] {
+            self.stage_ev[slot].synchronize()?;
+            self.stage_armed[slot] = false;
+        }
+        let off = slot * self.stage_stride;
+        // SAFETY: `stage` is a live pinned allocation covering
+        // `stage_slots * stage_stride` bytes, `g.bytes <= stage_stride`, and
+        // the prior GPU reader (if any) was synchronized above.
+        let dst = unsafe { std::slice::from_raw_parts_mut(self.stage.as_ptr().add(off), g.bytes) };
+        let key = (
+            u32::try_from(layer).unwrap_or(0),
+            u32::try_from(expert).unwrap_or(0),
+        );
+        if let Some(smart) = self.smart.as_mut() {
+            smart.sample(Sample::Throttled);
+            let (hit, _) = smart.copy_hit_deferred(key, dst);
+            if hit {
+                return Ok(slot);
+            }
+        }
+        let entries = self
+            .entries
+            .get(layer * 128 + expert)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::Format(format!("expert {layer}.{expert} entries missing")))?;
+        #[cfg(target_os = "linux")]
+        self.md.prefetch_tensors(entries.iter());
+        copy_expert_from_entries(&self.md, entries, &g.off, dst)?;
+        self.pager.ssd_reads = self.pager.ssd_reads.saturating_add(1);
+        if let Some(smart) = self.smart.as_mut() {
+            let _ = match admit {
+                AdmitPolicy::Decode => smart.admit(key, dst),
+                AdmitPolicy::Scan => smart.admit_scan(key, dst),
+            };
+        }
+        self.md.advise_dontneed_tensors(entries.iter());
+        Ok(slot)
+    }
+
+    /// Raw pointer to the start of staging ring slot `slot`.
+    pub(super) fn stage_ptr(&self, slot: usize) -> *mut u8 {
+        // SAFETY: callers pass indices returned by `fetch_into_staging`
+        // (`< stage_slots`).
+        unsafe { self.stage.as_ptr().add(slot * self.stage_stride) }
+    }
+
+    /// Mark staging ring slot `slot` as in flight on `stream`.
+    pub(super) fn record_staging_event(&mut self, slot: usize, stream: sys::cudaStream_t) -> Result<()> {
+        sys::event_record(self.stage_ev[slot].raw(), stream)?;
+        self.stage_armed[slot] = true;
+        Ok(())
+    }
+
+    /// Issue one coalesced `MADV_WILLNEED` batch across every expert in
+    /// `experts` that is not currently resident in `SmartMemory`.
+    pub(super) fn prefetch_experts(&self, layer: usize, experts: &[usize]) {
+        #[cfg(target_os = "linux")]
+        {
+            let l = u32::try_from(layer).unwrap_or(0);
+            let refs = experts.iter().filter_map(|&e| {
+                let eu = u32::try_from(e).unwrap_or(u32::MAX);
+                if self.smart.as_ref().is_some_and(|s| s.has_hit((l, eu))) {
+                    return None;
+                }
+                self.entries.get(layer * 128 + e)?.as_ref()
+            }).flatten();
+            self.md.prefetch_tensors(refs);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (layer, experts);
+    }
+
+    /// Copy expert `(layer, expert)` into device address `dst_vram` on `stream`.
+    pub(super) fn copy_expert_h2d(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        g: &ExpertGeom,
+        dst_vram: *mut u8,
+        stream: sys::cudaStream_t,
+        admit: AdmitPolicy,
+    ) -> Result<()> {
+        let slot = self.fetch_into_staging(layer, expert, g, admit)?;
+        let src = self.stage_ptr(slot);
+        sys::memcpy_async(dst_vram.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, stream)?;
+        self.record_staging_event(slot, stream)
+    }
+
+    /// Return `(mode_label, resident_experts, ssd_reads)` for telemetry.
+    pub(super) fn telemetry(&self) -> (&'static str, usize, u64) {
+        let (mode, resident) = self
+            .smart
+            .as_ref()
+            .map_or(("ssd", 0), |s| ("smart", s.resident()));
+        (mode, resident, self.pager.ssd_reads)
+    }
+
+    /// Build the full `desc_rows` host image from the current `HostTierPager`
+    /// VRAM residency (used after chunked prefill writeback).
+    pub(super) fn desc_rows_bytes(&self, geom: &[Box<[ExpertGeom]>], cache_base: usize) -> Vec<u8> {
+        let mut rows_h = vec![0u64; geom.len() * 128 * 9];
+        for (l, lgeom) in geom.iter().enumerate() {
+            for (x, g) in lgeom.iter().enumerate() {
+                if let Some(local) = self.pager.map[l][x] {
+                    let eb = cache_base + self.pager.slot_off(l, local);
+                    let row = &mut rows_h[(l * 128 + x) * 9..(l * 128 + x) * 9 + 9];
+                    for (k, slot) in row.iter_mut().enumerate() {
+                        *slot = (eb + g.off[k]) as u64;
+                    }
+                }
+            }
+        }
+        rows_h.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+}
+
+/// Total expert host bytes needed to pin the full Inkling expert set.
+pub(super) fn required_host_bytes(md: &ModelDir) -> Result<usize> {
+    let mut total = 0usize;
+    for e in &md.experts {
+        total = total.saturating_add(super::residency::expert_geom(e, 0)?.bytes);
+    }
+    Ok(total)
+}

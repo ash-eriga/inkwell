@@ -4,7 +4,7 @@ use super::InklingEngine;
 use super::weights::erng;
 use super::staging::{ST_TAU, ST_NKV, ST_ARG, ST_KVOFF, ST_MIX, ST_MIX_SLICE};
 use super::scratch::swa_window_start;
-use super::helpers::{fused_dev_pager, FUSED_MOE};
+use super::helpers::FUSED_MOE;
 use super::profile::PROF_GPU;
 
 impl InklingEngine {
@@ -184,6 +184,7 @@ impl InklingEngine {
             )?;
         }
         if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && self.pool.uses_dev_pager()
             && !PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
@@ -212,7 +213,7 @@ impl InklingEngine {
             // into a graph cannot be waited on or queried (cudaError 1)
             // until the graph has executed, and the pump drains on both.
             // Skip under the device pager, which never reads route_pin or ev_cd.
-            if !(fused_dev_pager() && self.pool.n_slots <= 3072) {
+            if !self.pool.uses_dev_pager() && !self.pool.is_paged() {
                 self.route_ev[ring_ix].record(&self.stream)?;
                 self.pool.ev_cd.record(&self.stream)?;
                 if self.route_q.len() >= 128 {
@@ -224,10 +225,11 @@ impl InklingEngine {
         }
         self.visit_body(layer, kv_slot, conv_slot, msgs, push_slot)?;
         // no capture here, so the expert pipeline may record its own
-        // completion event; the device pager never reads route_pin or waits
-        // on ev_cd, so skip those dead copies/events under it.
+        // completion event; the device pager and paged mode never use route_q
+        // or the async route pump.
         if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
-            && !(fused_dev_pager() && self.pool.n_slots <= 3072)
+            && !self.pool.uses_dev_pager()
+            && !self.pool.is_paged()
         {
             self.pool.ev_cd.record(&self.stream)?;
             self.route_ev[ring_ix].record(&self.stream)?;
