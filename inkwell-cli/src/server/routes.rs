@@ -213,7 +213,7 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
         return Err(invalid_request("max_completion_tokens must be at least 1"));
     }
     let tool_choice = parse_tool_choice(request.tool_choice.as_ref()).map_err(invalid_request)?;
-    let tools = parse_chat_tools(request.tools.as_ref(), request.tool_choice.as_ref())
+    let tools = parse_chat_tools(request.tools.as_ref(), &tool_choice)
         .map_err(invalid_request)?;
     let response_format = parse_response_format(request.response_format.as_ref())
         .map_err(invalid_request)?;

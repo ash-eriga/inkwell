@@ -14,7 +14,7 @@ use super::http::{read_request, reason_phrase, error_type};
 use super::sse::ReplyContext;
 use super::routes::handle_conn;
 use super::types::{ApiToolCallFunction, ApiToolCall, SamplingParams};
-use super::validation::{parse_effort_value, parse_stop, extract_content_text, parse_chat_tools, parse_api_tool_calls, format_tool_call_json};
+use super::validation::{parse_effort_value, parse_stop, extract_content_text, parse_chat_tools, parse_api_tool_calls, format_tool_call_json, ParsedToolChoice};
 use super::streaming::{finish_chat, stream_chat};
 
 use std::net::{Shutdown, SocketAddr};
@@ -1198,20 +1198,19 @@ fn tools_and_tool_calls_translate_from_the_api_shape() {
                 "parameters":{"type":"object"}
             }
         }])),
-        None,
+        &ParsedToolChoice::Auto,
     )
     .expect("tools");
     assert_eq!(tools.len(), 1);
     assert_eq!(tools[0].name, "get_weather");
     assert_eq!(tools[0].parameters, json!({"type":"object"}));
-    assert!(parse_chat_tools(Some(&json!([{"type":"weird"}])), None).is_err());
+    assert!(parse_chat_tools(Some(&json!([{"type":"weird"}])), &ParsedToolChoice::Auto).is_err());
     assert_eq!(
-        parse_chat_tools(Some(&json!([])), Some(&json!("none")))
+        parse_chat_tools(Some(&json!([])), &ParsedToolChoice::None)
             .expect("tool_choice none")
             .len(),
         0
     );
-    assert!(parse_chat_tools(None, Some(&json!("bogus"))).is_err());
 
     let calls = parse_api_tool_calls(Some(&[ApiToolCall {
         id: "call_1".to_owned(),

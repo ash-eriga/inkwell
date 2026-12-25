@@ -308,11 +308,14 @@ pub(super) fn resolve_request_constraint(
 }
 
 /// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
+///
+/// `tool_choice` is the already-parsed directive; `"none"` suppresses the
+/// declared tools.
 pub(super) fn parse_chat_tools(
     tools: Option<&Value>,
-    tool_choice: Option<&Value>,
+    tool_choice: &ParsedToolChoice,
 ) -> Result<Vec<ToolSpec>, String> {
-    if parse_tool_choice(tool_choice)? == ParsedToolChoice::None {
+    if matches!(tool_choice, ParsedToolChoice::None) {
         return Ok(Vec::new());
     }
     let defs = match tools {
