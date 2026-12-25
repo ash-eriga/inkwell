@@ -1,4 +1,4 @@
-use super::{Pager, DeviceSlice, PinnedRing, CudaStream, Result, d2h_i32, profile, Error, ExpertSources, Weights, ExpertGeom, CudaEvent, Scratch, Dp, run_fused, k, expert_chain, stage_fills};
+use super::{Pager, DeviceSlice, PinnedRing, CudaStream, Result, d2h_i32, profile, Error, ExpertSources, Weights, ExpertGeom, CudaEvent, Scratch, run_fused, k, expert_chain, stage_fills};
 
 /// The host-resolved router draws one `experts_forward` runs against.
 #[derive(Debug)]
@@ -135,7 +135,6 @@ pub fn experts_forward(
     ev: &CudaEvent,
     evs: &[CudaEvent],
     scratch: &Scratch,
-    dp: Option<&Dp>,
 ) -> Result<()> {
     let slots = &route.slots;
     let fills = &route.fills;
@@ -145,7 +144,7 @@ pub fn experts_forward(
     if fused {
         run_fused(
             w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev, evs,
-            scratch, dp,
+            scratch,
         )?;
         profile::mark("moe_chain", compute)?;
         return Ok(());
@@ -197,7 +196,7 @@ pub fn experts_forward(
     // 3. stage + copy the misses (pinned -> bank, async on the h2d stream,
     // host copies in parallel).
     if !route.staged {
-        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, route.scan, None)?;
+        stage_fills(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, route.scan, None)?;
     }
     // The bank writes land on the h2d stream; the event the compute stream
     // waits on orders them (and any still-in-flight prefetched slots) before

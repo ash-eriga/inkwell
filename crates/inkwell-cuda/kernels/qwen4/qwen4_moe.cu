@@ -202,7 +202,35 @@ static bool q4_moe_aligned16(const void* ptr) {
     return (reinterpret_cast<std::uintptr_t>(ptr) & 15) == 0;
 }
 
+// Single-row MTP drafter router descriptor builder: every expert is resident
+// at slot == expert, so all n_use draws become NP=1 items directly on GPU.
+__global__ void __launch_bounds__(32) q4_mtp_route_kernel(
+        const int* __restrict__ ids, int* __restrict__ islot,
+        int* __restrict__ ipairs, int* __restrict__ inp,
+        int* __restrict__ seg, int n_use, int pair_stride) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (lane < n_use) {
+        islot[lane] = ids[lane];
+        inp[lane] = 1;
+        for (int j = 0; j < pair_stride; ++j) {
+            ipairs[lane * pair_stride + j] = (j == 0) ? lane : -1;
+        }
+    }
+    if (lane < 2 * pair_stride) {
+        seg[lane] = (lane == 1) ? n_use : 0;
+    }
+}
+
 extern "C" {
+
+void inkwell_q4_mtp_route(const void* ids, void* islot, void* ipairs,
+                          void* inp, void* seg, int n_use, int pair_stride,
+                          void* stream) {
+    q4_mtp_route_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const int*>(ids), static_cast<int*>(islot),
+        static_cast<int*>(ipairs), static_cast<int*>(inp),
+        static_cast<int*>(seg), n_use, pair_stride);
+}
 
 void inkwell_qwen4_moe_scatter(float* dst, const float* src, const int* pairs, int rows,
                                 int ncols, void* stream) {

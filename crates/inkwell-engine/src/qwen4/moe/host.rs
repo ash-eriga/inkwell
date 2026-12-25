@@ -406,4 +406,20 @@ impl ExpertSources {
         let at = layer as usize * self.n_expert + expert as usize;
         &self.pieces[at]
     }
+
+    pub(in crate::qwen4) fn residency(&self) -> (usize, usize) {
+        let count = self.smart.as_ref().map_or(0, |s| s.lock().expect("smart cache poisoned").resident());
+        (count.saturating_add(self.preloaded.len()).min(self.pieces.len()), self.pieces.len())
+    }
+
+    pub(in crate::qwen4) fn log_residency(&self, pager: &inkwell_pager::Pager) {
+        if let Some(cache) = &self.smart {
+            let (gpu, shared, host, target, pool, pinned) =
+                cache.lock().expect("smart cache poisoned").audit(pager.resident_keys());
+            let unique = gpu + host - shared;
+            let exclusive = pager.fixed_resident();
+            eprintln!("moe_residency: union={unique}/{} gpu={gpu} exclusive={exclusive}/{} host={host} shared={shared} target={target} pool={pool} pinned={pinned} gpu_hits={} gpu_misses={}",
+                self.pieces.len(), self.exclusive_slots, pager.hits, pager.misses);
+        }
+    }
 }

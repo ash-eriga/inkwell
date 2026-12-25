@@ -1,4 +1,4 @@
-use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, PinnedRing, CudaStream, CudaEvent, Dp, Error, Result, sys, PinnedBlock, profile, fill_block};
+use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, PinnedRing, CudaStream, CudaEvent, Error, Result, sys, PinnedBlock, profile, fill_block};
 
 /// A raw destination pointer into a pinned ring block.
 ///
@@ -114,9 +114,9 @@ impl<'a> ChunkSink<'a> {
 pub(crate) fn stage_fills(
     w: &Weights, sources: &ExpertSources, bank: &DeviceSlice, slot_bytes: usize,
     geom: &ExpertGeom, layer: u32, fills: &[(u32, u32, u32)], ring: &mut PinnedRing,
-    h2d: &CudaStream, dp: Option<&Dp>, scan: bool, chunks: Option<&mut ChunkSink<'_>>,
+    h2d: &CudaStream, scan: bool, chunks: Option<&mut ChunkSink<'_>>,
 ) -> Result<()> {
-    stage_fills_streaming(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, dp, scan, chunks, |_, _| Ok(()))
+    stage_fills_streaming(w, sources, bank, slot_bytes, geom, layer, fills, ring, h2d, scan, chunks, |_, _| Ok(()))
 }
 
 #[expect(clippy::too_many_arguments, reason = "one batch's staging needs the full (weight, source, bank, geometry) bundle")]
@@ -124,35 +124,10 @@ pub(crate) fn stage_fills(
 pub(crate) fn stage_fills_streaming(
     w: &Weights, sources: &ExpertSources, bank: &DeviceSlice, slot_bytes: usize,
     geom: &ExpertGeom, layer: u32, fills: &[(u32, u32, u32)], ring: &mut PinnedRing,
-    h2d: &CudaStream, dp: Option<&Dp>, scan: bool, mut chunks: Option<&mut ChunkSink<'_>>,
+    h2d: &CudaStream, scan: bool, mut chunks: Option<&mut ChunkSink<'_>>,
     mut on_chunk: impl FnMut(usize, &mut PinnedRing) -> Result<()>,
 ) -> Result<()> {
     if fills.is_empty() {
-        return Ok(());
-    }
-    // With the device pager's pinned pool resident, a miss is one DMA from
-    // the pool (pinned, slot-laid-out) into its bank slot: no staging
-    // threads, no page-cache dependence.
-    if let Some(d) = dp {
-        for &(_, fe, slot) in fills {
-            let src = d.pool_region(layer, fe)?;
-            // SAFETY: the bank is a live device buffer with room for every
-            // slot; the pool region outlives the copy (engine-owned).
-            unsafe {
-                sys::memcpy_async(
-                    bank.as_ptr().add(slot as usize * slot_bytes).cast(),
-                    src.as_const_ptr().cast(),
-                    slot_bytes,
-                    sys::MEMCPY_H2D,
-                    h2d.raw(),
-                )?;
-                if let Some(sink) = chunks.as_deref_mut() {
-                    if let Some(ci) = sink.push(slot)? {
-                        on_chunk(ci, ring)?;
-                    }
-                }
-            }
-        }
         return Ok(());
     }
     let md = &w.dir;

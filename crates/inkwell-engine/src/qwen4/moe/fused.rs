@@ -1,4 +1,4 @@
-use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, Route, PinnedRing, CudaStream, CudaEvent, Scratch, Dp, Result, NP_MAX, MAX_FILL_CHUNKS, ChunkSink, stage_fills, stage_fills_streaming, k};
+use super::{Weights, ExpertSources, DeviceSlice, ExpertGeom, Route, PinnedRing, CudaStream, CudaEvent, Scratch, Result, NP_MAX, MAX_FILL_CHUNKS, ChunkSink, stage_fills, stage_fills_streaming, k};
 use super::wave::{launch_wave, prepare_wave};
 
 /// Descriptor slot stride for one fused wave: the maximum encoded size of a
@@ -28,7 +28,6 @@ pub(super) fn run_fused(
     ev: &CudaEvent,
     evs: &[CudaEvent],
     scratch: &Scratch,
-    dp: Option<&Dp>,
 ) -> Result<()> {
     let descriptors = scratch.all("moe_host_desc");
     let stride = desc_stride(rows);
@@ -90,7 +89,7 @@ pub(super) fn run_fused(
             waves.push((prep, slice));
             slot += 1;
         }
-        stage_fills_streaming(w, sources, bank, geom.total, geom, layer, &fills, ring, h2d, dp,
+        stage_fills_streaming(w, sources, bank, geom.total, geom, layer, &fills, ring, h2d,
             route.scan, Some(&mut sink), |ci, ring| {
                 compute.wait_event(&evs[ci])?;
                 let (prep, slice) = &waves[ci];
@@ -107,7 +106,7 @@ pub(super) fn run_fused(
     } else {
         prep.upload(&slice, h2d)?;
         if !route.staged && !route.fills.is_empty() {
-            stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d, dp,
+            stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d,
                 route.scan, None)?;
         }
         ev.record(h2d)?;

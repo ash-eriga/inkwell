@@ -13,7 +13,6 @@
 use inkwell_core::Result;
 use inkwell_cuda::arena::{DeviceSlice, VramArena};
 use inkwell_cuda::qwen4 as k;
-use inkwell_pager::Pager;
 
 use super::mtp;
 use super::prefix::Checkpoint;
@@ -85,9 +84,6 @@ fn check_cancelled(e: &Engine, cancelled: &dyn Fn() -> bool) -> Result<()> {
 }
 
 fn fence_cancelled_prefill(e: &Engine) -> Result<()> {
-    if let Some(d) = &e.dp {
-        d.invalidate(&e.gpu.streams.compute)?;
-    }
     e.fence_shared_bank()
 }
 
@@ -158,17 +154,6 @@ fn run_tiled(
     mut capture: Option<(&mut Checkpoint, usize)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Vec<f32>> {
-    // The trunk slots are device-pager-managed between prefills (its tags
-    // and the host pager's slot map have drifted apart): reset the host
-    // pager so this pass re-fills what it routes, and drop the device tags
-    // afterwards so the next decode re-fills too.
-    if e.dp.is_some() {
-        e.pager = Pager::new(
-            e.w.pager_layout(),
-            e.w.config.n_layer as usize,
-            e.plan.bank.len(),
-        );
-    }
     let mut pf_arena;
     let alignment = inkwell_cuda::arena::ARENA_ALIGN;
     let storage = if let Some(bank) = e.plan.shared_bank {
@@ -188,7 +173,7 @@ fn run_tiled(
     let start = used.next_multiple_of(alignment);
     let first_res = scratch.all("res");
     let extra_chunks = if tokens.len() / rows >= 2
-        && e.dp.is_none() && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT
+        && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT
     {
         let spare = storage.len().saturating_sub(start);
         (spare / first_res.len()).min(tokens.len().div_ceil(rows) - 1)
@@ -209,18 +194,13 @@ fn run_tiled(
         run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
         i = end;
     }
-    if e.dp.is_none() {
-        e.pager.decay_uses();
-    }
+    e.pager.decay_uses();
     // the head runs on the decode scratch: bring the final row's residual
     // into its row 0
     let last_at = (tokens.len() - 1) % rows;
     let last = scratch.row("res", last_at);
     let res0 = e.scratch.row("res", 0);
     k::conv_copy(&res0, &last, 8192, &e.gpu.streams.compute)?;
-    if let Some(d) = &e.dp {
-        d.invalidate(&e.gpu.streams.compute)?;
-    }
     finish_head(e, tokens)
 }
 
@@ -247,10 +227,8 @@ fn run_tiled_block(
     {
         slot.begin_capture();
     }
-    let device_pager = e.dp.is_some();
     let scan = block.len() > rows;
-    let layers = if device_pager { 1 } else { e.w.config.n_layer };
-    for layer in 0..layers {
+    for layer in 0..e.w.config.n_layer {
         for (tile, i) in chunks.clone() {
             check_cancelled(e, cancelled)?;
             scratch.set_res(residuals[tile]);
@@ -266,33 +244,15 @@ fn run_tiled_block(
                 h2d_evs: &e.h2d_evs,
                 fills: None,
             };
-            if device_pager {
-                let result = super::step::run_layers(
-                    &mut ctx, &mut e.plan, &mut e.pager, &e.sources, e.dp.as_ref(),
-                    chunk.len(), pos0 + i, &history[start..], chunk, None, None, super::step::HeadMode::Skip,
-                    cancelled,
-                );
-                if matches!(result, Err(inkwell_core::Error::Cancelled)) {
-                    fence_cancelled_prefill(e)?;
-                }
-                result?;
-            } else {
-                super::step::run_layer(
-                    &mut ctx, &mut e.plan, &mut e.pager, &e.sources, None,
-                    super::step::LayerBatch { layer, rows: chunk.len(), pos0: pos0 + i,
-                        committed: &history[start..], tokens: chunk },
-                    None, None, super::step::LayerMode::Prefill { scan },
-                )?;
-            }
+            super::step::run_layer(
+                &mut ctx, &mut e.plan, &mut e.pager, &e.sources,
+                super::step::LayerBatch { layer, rows: chunk.len(), pos0: pos0 + i,
+                    committed: &history[start..], tokens: chunk },
+                None, None, super::step::LayerMode::Prefill { scan },
+            )?;
             if let Some((slot, _)) = capture.as_mut().filter(|(_, at)| pos0 + i + chunk.len() == *at) {
                 // Snapshot before the next tile advances this layer's recurrent state.
-                if device_pager {
-                    for il in 0..e.w.config.n_layer {
-                        slot.capture_layer(e, il as usize)?;
-                    }
-                } else {
-                    slot.capture_layer(e, layer as usize)?;
-                }
+                slot.capture_layer(e, layer as usize)?;
             }
         }
     }

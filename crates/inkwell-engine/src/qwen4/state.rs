@@ -160,9 +160,6 @@ pub fn plane_specs(rows: usize) -> Vec<(&'static str, usize, usize)> {
         ("moe_ipairs", rows * k::N_EXPERT_USE * super::moe::NP_MAX, 4),
         ("moe_inp", rows * k::N_EXPERT_USE, 4),
         ("moe_host_desc", (rows * k::N_EXPERT_USE * (2 + super::moe::NP_MAX) + 2 * super::moe::NP_MAX) * (1 + super::moe::MAX_FILL_CHUNKS), 4),
-        // device-pager route outputs: per-item expert id, fill flag
-        ("moe_iexp", rows * k::N_EXPERT_USE, 4),
-        ("moe_imiss", rows * k::N_EXPERT_USE, 4),
         // per-np-class [base, count] pairs the fused launches read (NP_MAX pairs)
         ("moe_seg", super::moe::NP_MAX * 2, 4),
         // routed-expert chain scratch (distinct from the shared expert's)
