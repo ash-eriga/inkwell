@@ -24,6 +24,8 @@ use super::weights::{ExpertGeom, Weights};
 mod host;
 pub use host::{ExpertSources};
 pub(super) use host::{host_reserve, mem_available};
+mod preload;
+pub(super) use preload::drops_page_cache;
 mod dispatch;
 pub use dispatch::{Route, route_ids, experts_forward};
 pub(super) const NP_MAX: usize = 5;
