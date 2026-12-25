@@ -9,6 +9,7 @@ mod distribution;
 mod scratch;
 mod penalties;
 mod simd;
+mod topk0;
 #[cfg(test)]
 mod tests;
 
@@ -19,6 +20,7 @@ use distribution::{apply_thresholds, draw, softmax_weights};
 pub use scratch::{SamplerScratch};
 pub use penalties::{apply_penalties};
 use simd::{argmax, argmax_finite, finite_max, exp_fast};
+use topk0::weights_top_k_zero;
 
 /// Repetition/frequency/presence penalties.
 #[derive(Debug, Clone, Copy, Default)]
@@ -191,11 +193,15 @@ impl Sampler {
             return;
         }
         let inv_t = (1.0 / t).min(f32::MAX);
-        if (self.top_k != 0 && self.top_k < logits.len()) || self.top_p_eff() < 1.0 || self.min_p_eff() > 0.0 {
+        let top_p = self.top_p_eff();
+        let min_p = self.min_p_eff();
+        if self.top_k == 0 && (top_p < 1.0 || min_p > 0.0) {
+            weights_top_k_zero(logits, inv_t, top_p, min_p, scratch);
+        } else if (self.top_k != 0 && self.top_k < logits.len()) || top_p < 1.0 || min_p > 0.0 {
             let k = if self.top_k == 0 { logits.len() } else { self.top_k.min(logits.len()) };
             let max = scratch.top_k_pass(logits, k);
             let sum = softmax_weights(&mut scratch.cand, max, inv_t);
-            apply_thresholds(&mut scratch.cand, sum, self.top_p_eff(), self.min_p_eff());
+            apply_thresholds(&mut scratch.cand, sum, top_p, min_p);
         } else {
             scratch.cand.clear();
             if let Some(max) = finite_max(logits) {
