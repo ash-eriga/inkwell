@@ -38,7 +38,7 @@ fn sdk_updates_at_the_same_path_change_the_clang_key() {
     fs::remove_dir_all(sdk).expect("remove SDK fixture");
 }
 use super::cache::mtime;
-use super::compile::parse_arches;
+use super::compile::{parse_arches, parse_nvcc_version, validate_arches_for_cuda};
 use super::cubin::gencode_flags;
 use std::os::unix::fs::PermissionsExt;
 
@@ -53,17 +53,59 @@ fn cuda_arch_parses_single_and_comma_lists() {
 }
 
 #[test]
-fn nvcc_gencode_emits_sass_and_ptx_for_each_arch() {
-    let arches = parse_arches("sm_61,sm_75").unwrap();
+fn nvcc_gencode_emits_sass_for_each_arch_and_single_highest_ptx() {
+    let single = parse_arches("sm_61").unwrap();
     assert_eq!(
-        gencode_flags(&arches),
+        gencode_flags(&single),
         [
             "-gencode", "arch=compute_61,code=sm_61",
             "-gencode", "arch=compute_61,code=compute_61",
-            "-gencode", "arch=compute_75,code=sm_75",
-            "-gencode", "arch=compute_75,code=compute_75",
         ]
     );
+    let multi = parse_arches("sm_61,sm_75,sm_86,sm_89").unwrap();
+    assert_eq!(
+        gencode_flags(&multi),
+        [
+            "-gencode", "arch=compute_61,code=sm_61",
+            "-gencode", "arch=compute_75,code=sm_75",
+            "-gencode", "arch=compute_86,code=sm_86",
+            "-gencode", "arch=compute_89,code=sm_89",
+            "-gencode", "arch=compute_89,code=compute_89",
+        ]
+    );
+    let unsorted = parse_arches("sm_120,sm_89,sm_61").unwrap();
+    assert_eq!(
+        gencode_flags(&unsorted),
+        [
+            "-gencode", "arch=compute_120,code=sm_120",
+            "-gencode", "arch=compute_89,code=sm_89",
+            "-gencode", "arch=compute_61,code=sm_61",
+            "-gencode", "arch=compute_120,code=compute_120",
+        ]
+    );
+}
+
+#[test]
+fn nvcc_version_parser_and_arch_gate_work() {
+    assert_eq!(
+        parse_nvcc_version("Cuda compilation tools, release 12.6, V12.6.77\n"),
+        Some((12, 6))
+    );
+    assert_eq!(
+        parse_nvcc_version("Cuda compilation tools, release 12.8.1, V12.8.1\n"),
+        Some((12, 8))
+    );
+    assert_eq!(parse_nvcc_version("no version here"), None);
+    assert!(validate_arches_for_cuda(&parse_arches("sm_61,sm_75,sm_80,sm_86,sm_89,sm_90").unwrap(), (12, 6)).is_ok());
+    let err = validate_arches_for_cuda(&parse_arches("sm_61,sm_120").unwrap(), (12, 6)).unwrap_err();
+    assert!(err.contains("sm_120") && err.contains("12.8") && err.contains("12.6"), "{err}");
+    assert!(validate_arches_for_cuda(&parse_arches("sm_120").unwrap(), (12, 8)).is_ok());
+    assert!(validate_arches_for_cuda(&parse_arches("sm_90").unwrap(), (11, 8)).is_err());
+    assert!(validate_arches_for_cuda(&parse_arches("sm_89").unwrap(), (11, 7)).is_err());
+    assert!(validate_arches_for_cuda(&parse_arches("sm_86").unwrap(), (11, 0)).is_err());
+    assert!(validate_arches_for_cuda(&parse_arches("sm_80").unwrap(), (10, 2)).is_err());
+    assert!(validate_arches_for_cuda(&parse_arches("sm_75").unwrap(), (9, 2)).is_err());
+    assert!(validate_arches_for_cuda(&parse_arches("sm_61").unwrap(), (9, 0)).is_ok());
 }
 
 #[test]

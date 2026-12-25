@@ -81,6 +81,7 @@ pub(super) fn entry_body(
     w: &crate::qwen4::Weights,
     scratch: &crate::qwen4::Scratch,
     one: &DeviceSlice,
+    sm_count: usize,
     s: &inkwell_cuda::stream::CudaStream,
 ) -> Result<()> {
     let m = &w.mtp;
@@ -114,7 +115,7 @@ pub(super) fn entry_body(
     )?;
     let t2 = scratch.row("t2", 0);
     let xh = scratch.row("xh", 0);
-    step::exl3_proj(&m.fc_embedding, &cat, &xh, &t2, &mvec, 1, None, s)?;
+    step::exl3_proj(&m.fc_embedding, &cat, &xh, &t2, &mvec, 1, None, sm_count, s)?;
     step::exl3_proj(
         &m.fc_hidden,
         &xn,
@@ -123,6 +124,7 @@ pub(super) fn entry_body(
         &res_a0,
         k::HC_MULT,
         None,
+        sm_count,
         s,
     )?;
     // Single-launch broadcast add: res_a0[s] += mvec * 1.0 across all 4 streams.
@@ -181,6 +183,7 @@ pub(super) fn hc_mix_one_body(
 pub(super) fn qkv_proj_body(
     w: &crate::qwen4::Weights,
     scratch: &crate::qwen4::Scratch,
+    sm_count: usize,
     s: &inkwell_cuda::stream::CudaStream,
 ) -> Result<()> {
     let l = &w.mtp.layer;
@@ -194,9 +197,9 @@ pub(super) fn qkv_proj_body(
     let xh = scratch.row("xh", 0);
     let t_wide = scratch.row("t_wide", 0);
     let t1 = scratch.row("t1", 0);
-    step::exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, 1, None, s)?;
-    step::exl3_proj(k_proj, &mixed, &xh, &t1, &kk, 1, None, s)?;
-    step::exl3_proj(v_proj, &mixed, &xh, &t1, &vv, 1, None, s)
+    step::exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, 1, None, sm_count, s)?;
+    step::exl3_proj(k_proj, &mixed, &xh, &t1, &kk, 1, None, sm_count, s)?;
+    step::exl3_proj(v_proj, &mixed, &xh, &t1, &vv, 1, None, sm_count, s)
 }
 
 /// Static drafter prefix graph D0: entry + hc_mix(0) + q/k/v projections.
@@ -204,15 +207,16 @@ pub(super) fn run_d0(e: &mut Engine) -> Result<DeviceSlice> {
     let graphs_on = cfg!(not(feature = "host-glue")) && e.plan.graphs.on();
     let res_a = e.scratch.all("m_res_a");
     let inj = e.scratch.row("li_inj", 0);
+    let sm_count = usize::try_from(e.gpu.info.sm_count).unwrap_or(10);
     step::run_seg(
         &mut e.plan.graphs,
         (u32::MAX, 0, 0),
         &e.gpu.streams.compute,
         graphs_on,
         || {
-            entry_body(&e.w, &e.scratch, &e.plan.one, &e.gpu.streams.compute)?;
+            entry_body(&e.w, &e.scratch, &e.plan.one, sm_count, &e.gpu.streams.compute)?;
             let _ = hc_mix_one_body(&e.w, &e.scratch, &mut e.ring, 0, &res_a, &e.gpu.streams.compute)?;
-            qkv_proj_body(&e.w, &e.scratch, &e.gpu.streams.compute)
+            qkv_proj_body(&e.w, &e.scratch, sm_count, &e.gpu.streams.compute)
         },
     )?;
     Ok(inj)
@@ -349,6 +353,7 @@ pub(super) fn attend_post_body(
     w: &crate::qwen4::Weights,
     scratch: &crate::qwen4::Scratch,
     inj: &DeviceSlice,
+    sm_count: usize,
     s: &inkwell_cuda::stream::CudaStream,
 ) -> Result<()> {
     let o_proj = w
@@ -362,6 +367,6 @@ pub(super) fn attend_post_body(
     let xh = scratch.row("xh", 0);
     let t2 = scratch.row("t2", 0);
     let res_a = scratch.all("m_res_a");
-    step::exl3_proj(o_proj, &attn_out, &xh, &t2, &y, 1, None, s)?;
+    step::exl3_proj(o_proj, &attn_out, &xh, &t2, &y, 1, None, sm_count, s)?;
     k::hc_post(&res_a, &y, inj, 1, k::N_EMBD, k::HC_MULT, 0.25, s)
 }
