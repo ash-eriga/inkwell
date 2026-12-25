@@ -168,8 +168,8 @@ impl Uploader<'_> {
         }
         let w = self.arena.alloc(expect)?;
         let md = self.md;
-        let bytes = md.data(&e)?.to_vec();
-        self.upload(&bytes, &w)?;
+        // The mapped bytes go straight to pinned staging: one host copy.
+        self.upload(md.data(&e)?, &w)?;
         Ok(F16W {
             w,
             n,
@@ -284,14 +284,30 @@ impl Uploader<'_> {
     }
 
     fn exl3_by_name(&self, base: &str) -> Result<Exl3Tensor> {
-        self.md
-            .exl3
-            .iter()
-            .find(|t| t.base.as_ref() == base)
+        exl3_group(self.md, base)
             .cloned()
             .ok_or_else(|| Error::Format(format!("missing EXL3 group {base}")))
     }
 
 }
 
+/// The EXL3 group named `base`, without scanning the ~31.5K groups.
+///
+/// `ModelDir::exl3` ascends by trellis tensor id, so the directory's hashed
+/// name index leads straight to the group. Duplicate shard copies of one name
+/// are adjacent; the first classified copy wins, as in a front-to-back scan.
+fn exl3_group<'m>(md: &'m ModelDir, base: &str) -> Option<&'m Exl3Tensor> {
+    let last = std::ptr::from_ref(md.tensor(&format!("{base}.trellis"))?);
+    let end = md
+        .exl3
+        .partition_point(|t| std::ptr::from_ref(&md.tensors()[t.trellis as usize]) <= last);
+    md.exl3[..end]
+        .iter()
+        .rev()
+        .take_while(|t| t.base.as_ref() == base)
+        .last()
+}
+
 mod model;
+#[cfg(test)]
+mod tests;
