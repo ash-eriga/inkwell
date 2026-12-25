@@ -18,6 +18,9 @@ pub struct MockBackend {
     pub(crate) before_reply: Option<fn(&AtomicBool)>,
     #[cfg(all(test, feature = "server"))]
     pub(crate) on_warm: Option<std::sync::Arc<std::sync::mpsc::Sender<()>>>,
+    /// Ends a warm-up held open by `on_warm` normally, as if prefill finished.
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) warm_release: Option<std::sync::Arc<AtomicBool>>,
     #[cfg(all(test, feature = "server"))]
     warm_checkpoint: Vec<u32>,
     #[cfg(all(test, feature = "server"))]
@@ -43,6 +46,8 @@ impl MockBackend {
             before_reply: None,
             #[cfg(all(test, feature = "server"))]
             on_warm: None,
+            #[cfg(all(test, feature = "server"))]
+            warm_release: None,
             #[cfg(all(test, feature = "server"))]
             warm_checkpoint: Vec::new(),
             #[cfg(all(test, feature = "server"))]
@@ -81,7 +86,9 @@ impl Backend for MockBackend {
         if let Some(start) = &self.on_warm {
             start.send(()).map_err(|_| EngineError::Internal("test warmup observer dropped"))?;
             let deadline = Instant::now() + std::time::Duration::from_secs(3);
-            while !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            let released =
+                || self.warm_release.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed));
+            while !cancel.load(Ordering::Relaxed) && !released() && Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             if cancel.load(Ordering::Relaxed) {
@@ -125,6 +132,13 @@ impl Backend for MockBackend {
     fn encode(&self, text: &str, special: bool) -> Result<Vec<u32>, EngineError> {
         let base: u32 = if special { 1 << 20 } else { 1 << 21 };
         Ok(text.bytes().map(|b| u32::from(b) + base).collect())
+    }
+
+    #[cfg(feature = "server")]
+    fn shared_encoder(&self) -> super::SharedEncoder {
+        // The toy encoding depends on no backend state, so any mock matches.
+        let mock = Self::new();
+        super::SharedEncoder::new(move |text, special| mock.encode(text, special))
     }
 
     fn eos_id(&self) -> u32 {

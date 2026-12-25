@@ -223,7 +223,7 @@ pub(super) fn stream_responses(
                     return;
                 }
             }
-            JobEvent::Tokens(_) | JobEvent::Warmed(_) => {}
+            JobEvent::Warmed(_) => {}
             JobEvent::Done(stats) => {
                 response.finish(&stats);
                 return;

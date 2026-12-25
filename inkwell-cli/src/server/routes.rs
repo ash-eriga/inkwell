@@ -1,12 +1,10 @@
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self};
-use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use serde_json::{json, Value};
-use crate::chat_template::ChatMessage;
+use crate::chat_template::{ChatMessage, PromptPart, PromptPartKind};
 use crate::prepared::{PrepareError, PreparedRequest, RequestSurface};
-use super::{MAX_TOKENIZE_BYTES, TOKENIZE_TIMEOUT, DEFAULT_MAX_TOKENS};
-use super::admission::{ServerInfo, PromptInput, InferJob, submit_job, submit_prepared, await_tokens};
+use super::{MAX_TOKENIZE_BYTES, DEFAULT_MAX_TOKENS};
+use super::admission::{ServerInfo, submit_prepared};
 use super::http::{HttpRequest, read_request, write_json, write_error_with_headers, write_error, write_no_content};
 use super::sse::ReplyContext;
 use super::types::{PromptKind, ChatRequest, CompletionRequest, TokenizeRequest};
@@ -373,8 +371,8 @@ pub(super) fn handle_completions(stream: &mut TcpStream, body: &[u8], info: &Ser
 
 /// Answer `/tokenize`.
 pub(super) fn handle_tokenize(stream: &mut TcpStream, body: &[u8], info: &ServerInfo) -> Result<(), String> {
-    // Reject before parsing: a multi-megabyte body would otherwise sit in the
-    // single worker's queue and block real requests.
+    // Reject before parsing: encoding a multi-megabyte body would take host CPU
+    // from the running generation.
     if body.len() > MAX_TOKENIZE_BYTES {
         return write_error(
             stream,
@@ -413,27 +411,16 @@ pub(super) fn handle_tokenize(stream: &mut TcpStream, body: &[u8], info: &Server
             )
         }
     };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let job = InferJob {
-        prompt: PromptInput::Tokenize {
-            text,
-            special: request.add_special_tokens,
-        },
-        cancel: Arc::clone(&cancel),
-        reply: tx,
+    let kind = if request.add_special_tokens {
+        PromptPartKind::Template
+    } else {
+        PromptPartKind::Content
     };
-    if let Err(error) = submit_job(info, job) {
-        return respond_error(stream, &error);
-    }
-    match await_tokens(&rx, TOKENIZE_TIMEOUT) {
+    match info.tokenize(&[PromptPart { kind, text }]) {
         Ok(ids) => {
             let count = ids.len();
             write_json(stream, 200, &json!({ "ids": ids, "tokens": count, "length": count }))
         }
-        Err(error) => {
-            cancel.store(true, Ordering::Relaxed);
-            respond_error(stream, &error)
-        }
+        Err(error) => respond_error(stream, &error),
     }
 }
