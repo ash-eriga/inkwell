@@ -119,6 +119,10 @@ pub struct Engine {
     /// session state
     pub sess: Sess,
     prefix: Option<prefix::Checkpoint>,
+    /// host copy of a long session displaced by an unrelated request
+    stash: Option<stash::SessionStash>,
+    /// shortest checkpoint worth stashing; `None` disables the stash
+    stash_min_tokens: Option<usize>,
     /// the token sampler
     pub sampler: Sampler,
     /// repetition and presence penalties applied before sampling
@@ -234,6 +238,7 @@ pub struct Sess {
 mod open;
 mod prefix;
 mod session;
+mod stash;
 
 /// Greedy argmax (first index on ties), matching the sampler's greedy arm.
 #[must_use]

@@ -1,4 +1,4 @@
-use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, mtp, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
+use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, mtp, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent, stash};
 
 impl Engine {
     /// Open the Qwen4 checkpoint named by `INKWELL_MODEL` (a directory).
@@ -276,6 +276,8 @@ impl Engine {
             mtp_sources,
             sess: Sess::default(),
             prefix: None,
+            stash: None,
+            stash_min_tokens: stash::min_tokens(runtime),
             sampler: Sampler::default(),
             penalties: Penalties::default(),
             rng: Rng::new(0x5154_4f4b_454e_3535),

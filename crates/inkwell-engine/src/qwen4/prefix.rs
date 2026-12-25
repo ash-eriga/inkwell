@@ -1,11 +1,13 @@
-use inkwell_core::{Result, runtime_config::RuntimeConfig};
-use inkwell_cuda::{arena::DeviceSlice, sys};
+use inkwell_core::Result;
+use inkwell_cuda::arena::DeviceSlice;
 
-use super::{Engine, MAX_ROWS, MTP_CELL, MTP_KV_POS, moe, prefill, state::{QsaMark, RecState}};
+use super::{Engine, MAX_ROWS, MTP_CELL, MTP_KV_POS, prefill, state::{QsaMark, RecState}};
 
-const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MTP_RING_BYTES: usize = MTP_KV_POS * MTP_CELL;
 
+/// Recurrent state at a prefill boundary. Outside a run, `boundary` equals
+/// `tokens.len()`, and both are zero when there is nothing to restore.
 #[derive(Default)]
 pub(super) struct Checkpoint {
     tokens: Vec<u32>,
@@ -17,7 +19,7 @@ pub(super) struct Checkpoint {
     mtp: (usize, usize, usize),
 }
 
-fn reusable_boundary(checkpoint_tokens: &[u32], incoming: &[u32]) -> usize {
+pub(super) fn reusable_boundary(checkpoint_tokens: &[u32], incoming: &[u32]) -> usize {
     if incoming.len() > checkpoint_tokens.len() && incoming.starts_with(checkpoint_tokens) {
         checkpoint_tokens.len()
     } else {
@@ -25,9 +27,33 @@ fn reusable_boundary(checkpoint_tokens: &[u32], incoming: &[u32]) -> usize {
     }
 }
 
-fn fits(bytes: usize, allocated: usize, available: usize, reserve: usize, ring_bytes: usize) -> bool {
-    bytes <= MAX_BYTES + ring_bytes
-        && available >= reserve.saturating_add(bytes.saturating_sub(allocated))
+/// Where a prompt's reusable state comes from, and how many tokens it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Source {
+    Active(usize),
+    Stash(usize),
+    Fresh,
+}
+
+/// Pick the longest reusable prefix, preferring the live session on a tie.
+pub(super) fn reuse_source(active: &[u32], stashed: &[u32], incoming: &[u32]) -> Source {
+    let live = reusable_boundary(active, incoming);
+    let parked = reusable_boundary(stashed, incoming);
+    if parked > live {
+        Source::Stash(parked)
+    } else if live != 0 {
+        Source::Active(live)
+    } else {
+        Source::Fresh
+    }
+}
+
+/// Whether a capture of `required` bytes may run. The slot is bounded, and
+/// only `growth` (bytes it has yet to allocate) needs host RAM.
+pub(super) fn admit_capture(
+    required: usize, growth: usize, ring_bytes: usize, make_room: impl FnOnce(usize) -> bool,
+) -> bool {
+    required <= MAX_BYTES + ring_bytes && (growth == 0 || make_room(growth))
 }
 
 fn copy_draft_ring(ctx: usize, reclaim_mtp: bool) -> bool {
@@ -43,11 +69,77 @@ fn clear_pending_slots(rec: &mut [Option<RecState>]) {
     }
 }
 
-fn capture_choice(boundary: usize, capture_at: usize, capture_fits: bool) -> Option<usize> {
-    (capture_fits && capture_at != boundary).then_some(capture_at)
-}
-
 impl Checkpoint {
+    #[cfg(test)]
+    pub(super) fn synthetic(tokens: Vec<u32>, boundary: usize) -> Self {
+        Self { tokens, boundary, ..Self::default() }
+    }
+
+    /// The tokens this checkpoint covers.
+    pub(super) fn tokens(&self) -> &[u32] {
+        &self.tokens
+    }
+
+    /// Host bytes the checkpoint's buffers hold.
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.bytes.capacity()
+            + self.tokens.capacity() * size_of::<u32>()
+            + self.qsa.capacity() * size_of::<(QsaMark, bool)>()
+    }
+
+    /// Bytes still to allocate before the buffers hold these element counts.
+    pub(super) fn growth(&self, bytes: usize, tokens: usize, layers: usize) -> usize {
+        bytes.saturating_sub(self.bytes.capacity())
+            + tokens.saturating_sub(self.tokens.capacity()) * size_of::<u32>()
+            + layers.saturating_sub(self.qsa.capacity()) * size_of::<(QsaMark, bool)>()
+    }
+
+    /// Allocate the buffers for a capture, leaving the current snapshot
+    /// intact. Returns whether the allocation succeeded.
+    pub(super) fn reserve(&mut self, bytes: usize, tokens: usize, layers: usize) -> bool {
+        let reserved = self.bytes.try_reserve_exact(bytes.saturating_sub(self.bytes.len())).is_ok()
+            && self.tokens.try_reserve_exact(tokens.saturating_sub(self.tokens.len())).is_ok()
+            && self.qsa.try_reserve_exact(layers.saturating_sub(self.qsa.len())).is_ok();
+        if reserved {
+            self.bytes.resize(bytes, 0);
+        }
+        reserved
+    }
+
+    /// Forget the snapshot but keep its buffers.
+    fn clear(&mut self) {
+        self.boundary = 0;
+        self.tokens.clear();
+    }
+
+    /// The checkpoint to keep after `tokens` ran to completion: the new
+    /// capture, or the one the run started from.
+    pub(super) fn committed(mut self, tokens: &[u32]) -> Option<Self> {
+        if self.boundary == 0 {
+            return None;
+        }
+        self.tokens.clear();
+        self.tokens.extend_from_slice(&tokens[..self.boundary]);
+        Some(self)
+    }
+
+    /// The checkpoint to keep after a failed run: the one it started from,
+    /// unless a capture began overwriting it. A finished capture is dropped
+    /// too, because the session never committed the tokens it covers.
+    pub(super) fn surviving(self) -> Option<Self> {
+        (self.boundary != 0 && self.boundary == self.tokens.len()).then_some(self)
+    }
+
+    /// Drafter ring bytes this checkpoint leaves on the device: a ring that
+    /// cannot wrap is append-only, so `bytes` holds no copy of it.
+    pub(super) fn device_drafter_bytes(&self, e: &Engine) -> usize {
+        if e.reclaim_mtp || copy_draft_ring(e.plan.ctx_cap, e.reclaim_mtp) {
+            return 0;
+        }
+        let (_, head, len) = self.mtp;
+        (head + len).min(MTP_KV_POS) * MTP_CELL
+    }
+
     fn planes(&self, e: &Engine) -> Vec<DeviceSlice> {
         let mut planes = Vec::new();
         let mut qsa = self.qsa.iter();
@@ -84,16 +176,9 @@ impl Checkpoint {
     }
 
     fn capture_plane(&mut self, e: &mut Engine, plane: DeviceSlice) -> Result<()> {
-        let stream = &e.gpu.streams.compute;
-        let len = plane.len();
-        let stage = e.ring.alloc(len)?;
-        sys::memcpy_async(stage.ptr().cast(), plane.as_const_ptr().cast(), len,
-            sys::MEMCPY_D2H, stream.raw())?;
-        stream.synchronize()?;
-        let end = self.captured + len;
-        self.bytes[self.captured..end].copy_from_slice(&stage.as_slice()[..len]);
+        let end = self.captured + plane.len();
+        e.download_plane(plane, &mut self.bytes[self.captured..end])?;
         self.captured = end;
-        e.ring.reset();
         Ok(())
     }
 
@@ -137,20 +222,14 @@ impl Checkpoint {
         Ok(())
     }
 
-    fn restore(&mut self, e: &mut Engine) -> Result<()> {
-        let stream = &e.gpu.streams.compute;
-        stream.synchronize()?;
+    pub(super) fn restore(&self, e: &mut Engine) -> Result<()> {
+        e.gpu.streams.compute.synchronize()?;
         e.ring.reset();
         let mut offset = 0;
         for plane in self.planes(e) {
-            let len = plane.len();
-            let mut stage = e.ring.alloc(len)?;
-            stage.as_mut_slice()[..len].copy_from_slice(&self.bytes[offset..offset + len]);
-            sys::memcpy_async(plane.as_ptr().cast(), stage.ptr().cast(), len,
-                sys::MEMCPY_H2D, stream.raw())?;
-            stream.synchronize()?;
-            e.ring.reset();
-            offset += len;
+            let end = offset + plane.len();
+            e.upload_plane(plane, &self.bytes[offset..end])?;
+            offset = end;
         }
         debug_assert_eq!(offset, self.captured);
         clear_pending_slots(&mut e.plan.rec);
@@ -188,10 +267,64 @@ impl Engine {
         let rows = self.prefill_rows;
         let capture_at = tokens.len() / rows * rows;
         if rows <= MAX_ROWS || capture_at == 0 {
+            // Too short to match any checkpoint, but it still displaces one.
+            let slot = self.prefix.take().unwrap_or_default();
+            drop(self.stash_session(slot));
             self.reset_sequence();
             return self.prefill_interruptible(tokens, cancelled).map(|logits| (logits, tokens.len()));
         }
         self.sources.sample_memory(crate::smart_mem::Sample::Immediate);
+        let (mut slot, boundary) = self.resume_prefix(tokens)?;
+        let capture = if capture_at != boundary && self.prepare_capture(&mut slot, capture_at) {
+            Some((&mut slot, capture_at))
+        } else {
+            None
+        };
+        match prefill::run_with_checkpoint(self, &tokens[boundary..], capture, cancelled) {
+            Ok(logits) => {
+                self.prefix = slot.committed(tokens);
+                Ok((logits, tokens.len() - boundary))
+            }
+            Err(error) => {
+                self.prefix = slot.surviving();
+                Err(error)
+            }
+        }
+    }
+
+    /// Bring the session to the longest reusable prefix of `tokens`. Returns
+    /// its checkpoint and length, or an empty checkpoint and zero after a
+    /// reset. Restoring reuses existing bytes, so RAM never gates it.
+    fn resume_prefix(&mut self, tokens: &[u32]) -> Result<(Checkpoint, usize)> {
+        let slot = self.prefix.take().unwrap_or_default();
+        let stashed = self.stash.as_ref().map_or(&[][..], |stash| stash.tokens());
+        match reuse_source(&slot.tokens, stashed, tokens) {
+            Source::Active(boundary) => {
+                if let Err(error) = slot.restore(self) {
+                    self.prefix = Some(slot);
+                    return Err(error);
+                }
+                Ok((slot, boundary))
+            }
+            Source::Stash(boundary) => {
+                // A live session this prompt also extends is a shorter copy
+                // of the stashed one, so only an unrelated session is kept.
+                let unrelated = reusable_boundary(&slot.tokens, tokens) == 0;
+                let resumed = self.swap_stash(unrelated.then_some(slot))?;
+                Ok(resumed.map_or_else(|| (Checkpoint::default(), 0), |slot| (slot, boundary)))
+            }
+            Source::Fresh => {
+                let mut slot = self.stash_session(slot);
+                self.reset_sequence();
+                slot.clear();
+                Ok((slot, 0))
+            }
+        }
+    }
+
+    /// Size `slot` for a capture at `capture_at`, reclaiming host RAM only if
+    /// its buffers must grow. On `false` the slot's snapshot is untouched.
+    fn prepare_capture(&mut self, slot: &mut Checkpoint, capture_at: usize) -> bool {
         // A context that can wrap the drafter ring needs its cells backed up,
         // not just its coordinates. Trunk KV stays append-only at every context.
         let ring_bytes = if copy_draft_ring(self.plan.ctx_cap, self.reclaim_mtp) { MTP_RING_BYTES } else { 0 };
@@ -200,56 +333,18 @@ impl Engine {
             + self.plan.attn.iter().flatten().map(|at| at.acc_dev.len()).sum::<usize>()
             + self.plan.ple.as_ref().map_or(0, |ple| ple.hist[0].len())
             + if self.reclaim_mtp { 0 } else { self.scratch.row("m_res_in", 0).len() };
-        let attention_layers = self.plan.attn.iter().flatten().count();
+        let layers = self.plan.attn.iter().flatten().count();
         let required = device_bytes + capture_at * size_of::<u32>()
-            + attention_layers * size_of::<(QsaMark, bool)>()
+            + layers * size_of::<(QsaMark, bool)>()
             + size_of::<Checkpoint>();
-        let reserve = RuntimeConfig::global()?.resources().host_ram_reserve_mib.saturating_mul(1024 * 1024);
-        let allocated = self.prefix.as_ref().map_or(0, |slot|
-            slot.bytes.capacity() + slot.tokens.capacity() * size_of::<u32>()
-                + slot.qsa.capacity() * size_of::<(QsaMark, bool)>() + size_of::<Checkpoint>()
-        );
-        // RAM only gates allocating a new snapshot: restoring an existing
-        // matching checkpoint copies existing bytes to existing planes.
-        let capture_fits = fits(required, allocated, moe::mem_available(), reserve, ring_bytes);
-        let mut slot = self.prefix.take().unwrap_or_default();
-        let boundary = reusable_boundary(&slot.tokens, tokens);
-        if boundary == 0 {
-            self.reset_sequence();
-            slot.boundary = 0;
-        } else if let Err(error) = slot.restore(self) {
-            self.prefix = Some(slot);
-            return Err(error);
-        }
-        let capture = if capture_choice(boundary, capture_at, capture_fits).is_some()
-            && slot.bytes.try_reserve_exact(device_bytes.saturating_sub(slot.bytes.len())).is_ok()
-            && slot.tokens.try_reserve_exact(capture_at.saturating_sub(slot.tokens.len())).is_ok()
-            && slot.qsa.try_reserve_exact(attention_layers.saturating_sub(slot.qsa.len())).is_ok()
-        {
-            slot.bytes.resize(device_bytes, 0);
-            Some((&mut slot, capture_at))
-        } else {
-            None
-        };
-        let result = prefill::run_with_checkpoint(self, &tokens[boundary..], capture, cancelled);
-        match result {
-            Ok(logits) => {
-                if slot.boundary != 0 {
-                    slot.tokens.clear();
-                    slot.tokens.extend_from_slice(&tokens[..slot.boundary]);
-                    self.prefix = Some(slot);
-                }
-                Ok((logits, tokens.len() - boundary))
-            }
-            Err(error) => {
-                // Put an untouched checkpoint back unless a capture started
-                // overwriting its bytes (begin_capture clears the boundary).
-                if slot.boundary != 0 {
-                    self.prefix = Some(slot);
-                }
-                Err(error)
-            }
-        }
+        // Tokens for the whole context are reserved up front: a growing
+        // conversation then recaptures without allocating anything.
+        let ctx = self.plan.ctx_cap;
+        let growth = slot.growth(device_bytes, ctx, layers);
+        let admitted = admit_capture(required, growth, ring_bytes, |bytes| {
+            self.sources.make_room(bytes, &mut self.stash).unwrap_or(false)
+        });
+        admitted && slot.reserve(device_bytes, ctx, layers)
     }
 }
 
@@ -267,19 +362,6 @@ fn checkpoint_accepts_divergent_and_shorter_suffixes() {
     assert_eq!(reusable_boundary(&[], &incoming), 0);
     assert_eq!(reusable_boundary(checkpoint, &incoming[..768]), 0);
     assert_eq!(reusable_boundary(checkpoint, &incoming[..767]), 0);
-}
-
-#[test]
-fn tight_ram_still_reuses_a_matching_checkpoint_and_only_skips_capture() {
-    let checkpoint: Vec<u32> = (0..1024).collect();
-    let incoming: Vec<u32> = (0..1536).collect();
-    for capture_fits in [true, false] {
-        let boundary = reusable_boundary(&checkpoint, &incoming);
-        assert_eq!(boundary, 1024);
-        assert_eq!(capture_choice(boundary, 1280, capture_fits), capture_fits.then_some(1280));
-    }
-    assert_eq!(capture_choice(0, 1280, true), Some(1280));
-    assert_eq!(capture_choice(0, 1280, false), None);
 }
 
 #[test]
@@ -302,19 +384,6 @@ fn restore_clears_withheld_deltanet_updates() {
     clear_pending_slots(&mut rec);
     let st = rec[1].as_ref().expect("recurrent layer");
     assert_eq!((st.pending_slots, st.pending_bank), (0, 0));
-}
-
-#[test]
-fn snapshot_requires_both_a_bounded_slot_and_spare_ram() {
-    let reserve = 3072 * 1024 * 1024;
-    for ring in [0, MTP_RING_BYTES] {
-        let limit = MAX_BYTES + ring;
-        assert!(fits(limit, 0, reserve + limit, reserve, ring));
-        assert!(!fits(limit, 0, reserve + limit - 1, reserve, ring));
-        assert!(!fits(limit + 1, 0, usize::MAX, reserve, ring));
-        assert!(fits(limit, limit, reserve, reserve, ring));
-        assert!(!fits(limit, limit, reserve - 1, reserve, ring));
-    }
 }
 
 #[test]

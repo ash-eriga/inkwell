@@ -353,7 +353,7 @@ impl Engine {
     pub fn reset(&mut self) {
         match self {
             Self::Inkling(e) => e.reset(),
-            Self::Qwen4(q) => q.engine.reset_sequence(),
+            Self::Qwen4(q) => q.engine.reset(),
         }
     }
 

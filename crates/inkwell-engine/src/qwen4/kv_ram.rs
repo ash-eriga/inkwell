@@ -132,6 +132,16 @@ impl Layer {
             truncate_live(&mut slot.live, end);
         }
     }
+
+    /// Land every pending writeback, so `bytes` holds all appended rows.
+    pub(super) fn retire_all(&mut self) -> Result<()> {
+        for slot in self.pending.iter_mut().flatten() {
+            if !slot.live.is_empty() {
+                slot.retire(&mut self.bytes)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
