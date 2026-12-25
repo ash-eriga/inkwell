@@ -40,7 +40,9 @@ pub struct EngineBackend {
     pub(super) model_path: String,
     pub(super) kind: ModelKind,
     pub(super) ctx: usize,
-    vocab_table: Result<std::sync::Arc<inkwell_sampler::fsm::VocabTable>, String>,
+    vocab_table: std::sync::OnceLock<
+        Result<std::sync::Arc<inkwell_sampler::fsm::VocabTable>, String>,
+    >,
     local_prefix_reuse: bool,
 }
 
@@ -75,19 +77,6 @@ impl EngineBackend {
                     other => EngineError::Unsupported(format!("engine load failed: {other}")),
                 }
             })?;
-        let vocab_table = {
-            let tok = engine.tokenizer();
-            let eos = engine.eos_id();
-            let special = super::resolve_special_tokens(
-                kind,
-                eos,
-                |name| engine.token_id(name),
-                tok.special_token_ids().iter().copied(),
-            );
-            super::build_vocab_table(tok.decoded_bytes(), tok.decoded_offsets(), special)
-                .map(std::sync::Arc::new)
-                .map_err(|err| err.to_string())
-        };
         Ok(Self {
             engine,
             sampling: ModelSamplingConfig::from_checkpoint(model_path),
@@ -95,9 +84,34 @@ impl EngineBackend {
             model_path: model_path.display().to_string(),
             kind,
             ctx: max_ctx,
-            vocab_table,
+            vocab_table: std::sync::OnceLock::new(),
             local_prefix_reuse: false,
         })
+    }
+
+    /// Build the constraint vocabulary table on first constrained request, so
+    /// unconstrained sessions do not pay its startup cost.
+    fn constraint_vocab(
+        &self,
+    ) -> Result<&std::sync::Arc<inkwell_sampler::fsm::VocabTable>, String> {
+        let engine = &self.engine;
+        let kind = self.kind;
+        self.vocab_table
+            .get_or_init(|| {
+                let tok = engine.tokenizer();
+                let eos = engine.eos_id();
+                let special = super::resolve_special_tokens(
+                    kind,
+                    eos,
+                    |name| engine.token_id(name),
+                    tok.special_token_ids().iter().copied(),
+                );
+                super::build_vocab_table(tok.decoded_bytes(), tok.decoded_offsets(), special)
+                    .map(std::sync::Arc::new)
+                    .map_err(|err| err.to_string())
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 }
 
@@ -325,7 +339,7 @@ impl Backend for EngineBackend {
         let mut active_constraint = match params.constraint.as_ref() {
             None => None,
             Some(spec) => {
-                let vocab = self.vocab_table.as_ref().map_err(|msg| {
+                let vocab = self.constraint_vocab().map_err(|msg| {
                     EngineError::Decode(format!("constraint vocabulary unavailable: {msg}"))
                 })?;
                 let preamble = if params.in_thinking {
