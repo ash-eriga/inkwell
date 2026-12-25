@@ -1,5 +1,6 @@
 use std::{collections::HashMap, time::{Duration, Instant}};
 pub(crate) mod fill;
+mod budget;
 mod direct;
 
 fn count_metric(name: &'static str, delta: u64) {
@@ -134,6 +135,7 @@ pub(crate) struct SmartMemory {
     pin_hand: usize,
     slot_bytes: usize,
     reserve: usize,
+    pending_kv: usize,
     target: usize,
     tier: Option<MemoryTier>,
     last: Instant,
@@ -152,7 +154,7 @@ impl SmartMemory {
         if max == 0 { return None; }
         let mut cache = Self { direct: direct::Direct::default(), slab: SmartRamSlab::new(max, bytes)?, keys: HashMap::new(),
             slots: vec![None; max], free: (0..max).rev().collect(), hand: 0, pin_hand: 0, slot_bytes: bytes, reserve,
-            target: 0, tier: None, last: Instant::now(), last_warning: None };
+            pending_kv: 0, target: 0, tier: None, last: Instant::now(), last_warning: None };
         cache.sample(Sample::Immediate);
         Some(cache)
     }
@@ -181,7 +183,8 @@ impl SmartMemory {
             target = 0;
             MemoryTier::SsdOffload
         } else if severe {
-            let base_deficit = if avail < self.reserve { (self.reserve - avail).saturating_add(256 * MIB) } else { 0 };
+            let slab_slots = resident.saturating_sub(self.direct.resident_slots());
+            let reserve_trim = budget::reserve_trim(self.reserve.saturating_sub(avail), slab_slots, self.slab.stride);
             // Cap single-tick PSI shrink to 512 MiB so brief reclaim bursts
             // do not flush gigabytes and trigger SSD read storms.
             let psi_deficit = if psi >= 20.0 {
@@ -189,10 +192,9 @@ impl SmartMemory {
             } else {
                 0
             };
-            let deficit = base_deficit.max(psi_deficit);
+            let trim = reserve_trim.max(psi_deficit.div_ceil(self.slab.stride));
             // Pre-allocated pinned slots are already deducted from MemAvailable.
-            target = resident.saturating_sub(deficit.div_ceil(self.slab.stride))
-                .max(direct_cap);
+            target = resident.saturating_sub(trim).max(direct_cap);
             if target == 0 { MemoryTier::SsdOffload } else { MemoryTier::RamConstrained }
         } else {
             match old_tier {
@@ -209,8 +211,10 @@ impl SmartMemory {
                     MemoryTier::RamConstrained
                 }
                 _ => {
-                    let grow = spare.saturating_sub(512 * MIB).saturating_mul(3) / 4 / self.slab.stride;
-                    target = resident.saturating_add(grow).saturating_add(self.direct.free_slots()).max(direct_cap).min(self.slots.len());
+                    // Resident and free pinned slots already left MemAvailable.
+                    let held = resident.saturating_add(self.direct.free_slots());
+                    let grow = budget::growth_slots(spare, self.pending_kv, held.saturating_mul(self.slab.stride), self.slab.stride);
+                    target = held.saturating_add(grow).max(direct_cap).min(self.slots.len());
                     MemoryTier::RamActive
                 }
             }

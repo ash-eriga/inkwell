@@ -3,7 +3,9 @@ use std::{collections::HashMap, sync::Arc};
 use inkwell_core::Result;
 use inkwell_cuda::{CudaEvent, CudaStream, DeviceSlice, PinnedBlock, sys};
 
-use crate::smart_mem::{Key, MIB, SmartMemory};
+#[cfg(test)]
+use crate::smart_mem::MIB;
+use crate::smart_mem::{Key, SmartMemory};
 
 #[derive(Debug)]
 pub(super) struct Resident {
@@ -84,7 +86,7 @@ impl SmartMemory {
 
     pub(crate) fn configure_direct(&mut self, cap_mib: Option<usize>) {
         let stride = self.slab.stride;
-        let slots = pinned_slots(cap_mib, self.slots.len(), stride, crate::smart_mem::available_bytes(), self.reserve);
+        let slots = self.pin_budget(cap_mib, crate::smart_mem::available_bytes());
         self.direct.configure(slots, stride);
         self.sample(crate::smart_mem::Sample::Immediate);
     }
@@ -117,20 +119,6 @@ impl SmartMemory {
     pub(crate) fn retain_direct(&mut self, transfer: Transfer) {
         self.direct.pending.push(transfer);
     }
-}
-
-fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: usize, reserve: usize) -> usize {
-    let cap = cap_mib.unwrap_or(5120).saturating_mul(MIB);
-    let headroom = if cap_mib.is_some() { 512 * MIB } else { 1024 * MIB };
-    let spare = available.saturating_sub(reserve).saturating_sub(headroom);
-    total.min(cap.min(spare) / stride)
-}
-
-#[test]
-fn pool_budget_preserves_reserve_and_cache_cap() {
-    assert_eq!(pinned_slots(Some(1800), 300, MIB, 4096 * MIB, 3072 * MIB), 300);
-    assert_eq!(pinned_slots(Some(1800), 900, MIB, 4096 * MIB, 3072 * MIB), 512);
-    assert_eq!(pinned_slots(Some(0), 900, MIB, 4096 * MIB, 3072 * MIB), 0);
 }
 
 #[test]

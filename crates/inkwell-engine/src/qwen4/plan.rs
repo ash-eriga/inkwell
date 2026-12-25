@@ -147,6 +147,13 @@ impl Plan {
         Ok(())
     }
 
+    /// Host KV bytes the context can still commit; zero for KV held in VRAM.
+    pub(super) fn pending_host_kv(&self) -> usize {
+        if self.kv_ram_work.is_none() { return 0; }
+        let layers = self.attn.iter().flatten().count();
+        self.ctx_cap.saturating_sub(self.kv_ram_rows) * layers * k::KV_NVFP4_CELL_BYTES
+    }
+
     pub(super) fn ensure_host_kv(&mut self, end: usize, sources: &super::ExpertSources) -> Result<()> {
         if self.kv_ram_work.is_none() || end <= self.kv_ram_rows { return Ok(()); }
         let end = kv_ram::host_tile_end(end, self.ctx_cap);
@@ -157,6 +164,8 @@ impl Plan {
             ram.bytes.commit(self.kv_ram_rows, end);
         }
         self.kv_ram_rows = end;
+        // The committed tile now shows in MemAvailable; stop holding it back.
+        sources.set_pending_kv_bytes(self.pending_host_kv());
         sources.sample_memory(crate::smart_mem::Sample::Immediate);
         if inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().telemetry_policy.memdbg {
             let bytes = end * layers * k::KV_NVFP4_CELL_BYTES;
