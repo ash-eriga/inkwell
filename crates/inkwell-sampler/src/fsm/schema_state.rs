@@ -3,7 +3,7 @@
 use super::json::{is_json_ws, is_simple_escape, JsonStepper, Utf8State};
 use super::schema_compile::{AdditionalProps, CompiledSchema, SchemaId, SchemaNode};
 use super::schema_key::{KeyBuf, KeyState};
-use super::vocab::StepStatus;
+use super::vocab::{StepStatus, MAX_CACHE_KEY_LEN};
 
 /// Compact bitset tracking which declared object properties have been seen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -424,10 +424,11 @@ impl SchemaBranch {
             }
             ObjStage::InKey(key_state) => {
                 let Some(next) = key_state.step(byte, &mut key_buf) else { return StepOutcome::Rejected; };
-                let ok = *additional != AdditionalProps::Deny
-                    || properties.iter().enumerate().any(|(i, p)| {
-                        !seen.get(i) && next.can_extend_to(&key_buf, p.name.as_bytes())
-                    });
+                let ok = next.can_complete()
+                    && (*additional != AdditionalProps::Deny
+                        || properties.iter().enumerate().any(|(i, p)| {
+                            !seen.get(i) && next.can_extend_to(&key_buf, p.name.as_bytes())
+                        }));
                 if !ok {
                     return StepOutcome::Rejected;
                 }
@@ -473,7 +474,15 @@ impl SchemaBranch {
                 }
                 Frame::Object { schema, seen, key_buf, stage } => {
                     out.push(8); push_u32(out, *schema); seen.encode(out);
-                    push_u32(out, key_buf.len()); key_buf.encode_bytes(out);
+                    let key_len = key_buf.len();
+                    push_u32(out, key_len);
+                    if key_len > MAX_CACHE_KEY_LEN {
+                        if out.len() <= MAX_CACHE_KEY_LEN {
+                            out.resize(MAX_CACHE_KEY_LEN + 1, 0);
+                        }
+                    } else {
+                        key_buf.encode_bytes(out);
+                    }
                     match stage {
                         ObjStage::Start => out.push(0),
                         ObjStage::NeedKey => out.push(1),

@@ -8,11 +8,9 @@ use serde_json::Value;
 use super::json::ReasoningPreamble;
 use super::schema_compile::{compile_schema, CompiledSchema};
 use super::schema_state::{Frame, SchemaBranch, StepOutcome};
-use super::vocab::{ByteStepper, FsmStateKey, MaskCache, StepStatus, VocabTable};
+use super::vocab::{ByteStepper, FsmStateKey, MaskCache, StepStatus, VocabTable, MAX_CACHE_KEY_LEN};
 use super::FsmError;
 use crate::{TokenBitmask, TokenConstraint};
-
-const MAX_CACHE_KEY_LEN: usize = 4096;
 
 #[derive(Debug, Clone)]
 enum MultiUndo {

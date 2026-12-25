@@ -11,6 +11,9 @@ use crate::TokenBitmask;
 /// Maximum number of cached state bitmasks per constraint.
 pub(crate) const MASK_CACHE_CAPACITY: usize = 512;
 
+/// Maximum encoded state key length accepted by mask caches.
+pub(crate) const MAX_CACHE_KEY_LEN: usize = 4096;
+
 /// Outcome of feeding one byte into a [`ByteStepper`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StepStatus {

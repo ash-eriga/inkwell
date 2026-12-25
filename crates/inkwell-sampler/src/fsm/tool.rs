@@ -8,11 +8,9 @@ use super::json::ReasoningPreamble;
 use super::schema::MultiStepper;
 use super::schema_compile::{compile_inkling_payload, compile_tool_params, CompiledSchema};
 use super::tool_qwen::{validate_qwen_param_names, QwenBodyStepper, QwenToolDef};
-use super::vocab::{ByteStepper, FsmStateKey, MaskCache, StepStatus, VocabTable};
+use super::vocab::{ByteStepper, FsmStateKey, MaskCache, StepStatus, VocabTable, MAX_CACHE_KEY_LEN};
 use super::FsmError;
 use crate::{TokenBitmask, TokenConstraint};
-
-const MAX_CACHE_KEY_LEN: usize = 4096;
 
 /// Tool declaration supplied to [`ToolChoiceConstraint`].
 #[derive(Debug, Clone, PartialEq, Eq)]

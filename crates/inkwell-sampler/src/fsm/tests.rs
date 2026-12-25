@@ -1175,6 +1175,40 @@ fn schema_surrogate_key_escape_prunes_impossible_high_nibbles() {
 }
 
 #[test]
+fn schema_key_escapes_reject_isolated_low_surrogate_prefixes() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({ "type": "object" });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("object schema compiles");
+    feed_and_assert_allowed(&mut c, &vocab, "{\"\\uD");
+    let (_, mask) = mask_for(&c, &vocab);
+    assert!(!mask.allows(tok_id(&vocab, b"C")), "C would force low-surrogate range DC00..DCFF");
+    assert!(mask.allows(tok_id(&vocab, b"8")), "8 keeps valid high-surrogate range D800..D8FF");
+
+    feed_and_assert_allowed(&mut c, &vocab, "83D\\uDE00\":1}");
+    assert!(c.is_complete(), "valid surrogate pair key still works with open properties");
+}
+
+#[test]
+fn schema_long_key_drop_without_rollback_is_iterative() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({ "type": "object" });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("object schema compiles");
+    feed_and_assert_allowed(&mut c, &vocab, "{\"");
+    let x = tok_id(&vocab, b"x");
+    for _ in 0..65_536 {
+        c.advance(x);
+    }
+    let (constrained, mask) = mask_for(&c, &vocab);
+    assert!(constrained);
+    assert!(mask.allows(x), "long key remains inside string state");
+    feed_and_assert_allowed(&mut c, &vocab, "\":1}");
+    assert!(c.is_complete());
+    drop(c);
+}
+
+#[test]
 fn schema_long_extra_key_retained_bytes_grow_linearly_and_roll_back() {
     let vocab = build_vocab(&[]);
     let schema = json!({ "type": "object" });

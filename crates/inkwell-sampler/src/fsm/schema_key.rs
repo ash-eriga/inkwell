@@ -18,9 +18,24 @@ pub(crate) struct KeyBuf {
     head: Option<Arc<KeyNode>>,
 }
 
+fn unlink(mut node: Option<Arc<KeyNode>>) {
+    while let Some(arc) = node {
+        let Ok(mut owned) = Arc::try_unwrap(arc) else {
+            break;
+        };
+        node = owned.prev.take();
+    }
+}
+
+impl Drop for KeyBuf {
+    fn drop(&mut self) {
+        unlink(self.head.take());
+    }
+}
+
 impl KeyBuf {
     pub(crate) fn clear(&mut self) {
-        self.head = None;
+        unlink(self.head.take());
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -216,6 +231,27 @@ impl KeyState {
                 let low = u32::from(value) << shift;
                 let high = low | ((1_u32 << shift) - 1);
                 required_low(scalar).is_some_and(|needed| (low..=high).contains(&needed))
+            }
+        }
+    }
+
+    pub(crate) fn can_complete(self) -> bool {
+        match self {
+            Self::Normal(_)
+            | Self::Escape
+            | Self::HighBackslash(_)
+            | Self::HighU(_) => true,
+            Self::Unicode { rem, value } => {
+                let span = u32::from(rem) * 4;
+                let low = u32::from(value) << span;
+                let high = low | ((1_u32 << span) - 1);
+                low < 0xDC00 || high > 0xDFFF
+            }
+            Self::LowUnicode { rem, value, .. } => {
+                let span = u32::from(rem) * 4;
+                let low = u32::from(value) << span;
+                let high = low | ((1_u32 << span) - 1);
+                low <= 0xDFFF && high >= 0xDC00
             }
         }
     }
