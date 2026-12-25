@@ -557,6 +557,44 @@ fn schema_enforces_oneof_exclusivity_policy_and_rejects_sibling_combinations() {
     );
     assert!(matches!(err, Err(FsmError::UnsupportedCombination(_))));
 }
+#[test]
+fn schema_oneof_treats_equivalent_json_numbers_as_overlapping() {
+    let vocab = build_vocab(&[]);
+    let integer_vs_decimal = json!({ "oneOf": [{ "type": "integer" }, { "const": 1.0 }] });
+    let err = JsonSchemaConstraint::new(
+        Arc::clone(&vocab),
+        &integer_vs_decimal,
+        ReasoningPreamble::Inactive,
+    );
+    assert!(
+        matches!(err, Err(FsmError::UnsupportedCombination(_))),
+        "const 1.0 and integer overlap because 1 and 1.0 are equal integers"
+    );
+
+    let const_pair = json!({ "oneOf": [{ "const": 1 }, { "const": 1.0 }] });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &const_pair, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::UnsupportedCombination(_))),
+        "const 1 and const 1.0 are numerically equal"
+    );
+
+    let enum_pair = json!({ "oneOf": [{ "enum": [1, 2] }, { "enum": [2.0, 3] }] });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &enum_pair, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::UnsupportedCombination(_))),
+        "enum values 2 and 2.0 are numerically equal"
+    );
+
+    let distinct = json!({ "oneOf": [{ "const": 1 }, { "const": 1.5 }] });
+    let mut int_c = JsonSchemaConstraint::new(Arc::clone(&vocab), &distinct, ReasoningPreamble::Inactive)
+        .expect("distinct numeric constants are disjoint");
+    feed_and_assert_allowed(&mut int_c, &vocab, "1");
+    assert!(int_c.is_complete());
+    let mut float_c = JsonSchemaConstraint::new(Arc::clone(&vocab), &distinct, ReasoningPreamble::Inactive)
+        .expect("distinct numeric constants are disjoint");
+    feed_and_assert_allowed(&mut float_c, &vocab, "1.5");
+    assert!(float_c.is_complete());
+}
 fn sample_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec {

@@ -1,6 +1,8 @@
 //! Concrete-value validation and disjointness proofs for compiled schemas.
 
-use serde_json::Value;
+use std::cmp::Ordering;
+
+use serde_json::{Number, Value};
 
 use super::schema_compile::{AdditionalProps, SchemaId, SchemaNode};
 
@@ -22,12 +24,13 @@ pub(crate) fn validate_literal(nodes: &[SchemaNode], id: SchemaId, value: &Value
         SchemaNode::Any => true,
         SchemaNode::Null => value.is_null(),
         SchemaNode::Bool => value.is_boolean(),
-        SchemaNode::Integer => value.is_i64() || value.is_u64(),
+        SchemaNode::Integer => is_integral_value(value),
         SchemaNode::Number => value.is_number(),
         SchemaNode::String => value.is_string(),
-        SchemaNode::Enum(variants) => serde_json::to_vec(value)
-            .ok()
-            .is_some_and(|bytes| variants.iter().any(|v| v.as_slice() == bytes.as_slice())),
+        SchemaNode::Enum(variants) => variants.iter().any(|bytes| {
+            serde_json::from_slice::<Value>(bytes)
+                .is_ok_and(|variant| values_equal(&variant, value))
+        }),
         SchemaNode::Array { items, min_items, max_items } => {
             let Some(arr) = value.as_array() else {
                 return false;
@@ -124,8 +127,48 @@ fn value_categories(value: &Value) -> u8 {
         Value::Array(_) => CAT_ARR,
         Value::Object(_) => CAT_OBJ,
         Value::Number(num) => {
-            if num.is_i64() || num.is_u64() { CAT_INT | CAT_NUM } else { CAT_NUM }
+            if number_is_integral(num) { CAT_INT | CAT_NUM } else { CAT_NUM }
         }
+    }
+}
+
+fn number_is_integral(num: &Number) -> bool {
+    num.is_i64()
+        || num.is_u64()
+        || num.as_f64().is_some_and(|f| f.fract().abs().to_bits() == 0)
+}
+
+fn is_integral_value(value: &Value) -> bool {
+    let Value::Number(num) = value else {
+        return false;
+    };
+    number_is_integral(num)
+}
+
+fn numbers_equal(left: &Number, right: &Number) -> bool {
+    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.as_u64(), right.as_u64()) {
+        return a == b;
+    }
+    left.as_f64()
+        .zip(right.as_f64())
+        .is_some_and(|(a, b)| a.partial_cmp(&b) == Some(Ordering::Equal))
+}
+
+fn values_equal(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => numbers_equal(a, b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| values_equal(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(key, val)| b.get(key).is_some_and(|other| values_equal(val, other)))
+        }
+        _ => left == right,
     }
 }
 
