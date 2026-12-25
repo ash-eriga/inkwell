@@ -78,6 +78,47 @@ impl KeyState {
         }
     }
 
+    /// Whether some valid continuation can keep the decoded key a prefix of
+    /// `candidate`; `key_buf` is the decoded prefix and `key_buf` bytes are
+    /// already complete characters whenever an escape is pending.
+    pub(crate) fn can_extend_to(self, key_buf: &[u8], candidate: &[u8]) -> bool {
+        let Some(rest) = candidate.strip_prefix(key_buf) else {
+            return false;
+        };
+        match self {
+            Self::Normal(_) => true,
+            Self::Escape => !rest.is_empty(),
+            Self::Unicode { rem, value } => {
+                let Some(scalar) = next_scalar(rest) else {
+                    return false;
+                };
+                let shift = u32::from(rem) * 4;
+                let low = u32::from(value) << shift;
+                let high = low | ((1_u32 << shift) - 1);
+                if scalar <= 0xFFFF {
+                    (low..=high).contains(&scalar)
+                } else {
+                    required_high(scalar).is_some_and(|high| (low..=high).contains(&high))
+                }
+            }
+            Self::HighBackslash(high) | Self::HighU(high) => next_scalar(rest)
+                .and_then(required_high)
+                .is_some_and(|needed| needed == u32::from(high)),
+            Self::LowUnicode { high, rem, value } => {
+                let Some(scalar) = next_scalar(rest) else {
+                    return false;
+                };
+                if required_high(scalar) != Some(u32::from(high)) {
+                    return false;
+                }
+                let shift = u32::from(rem) * 4;
+                let low = u32::from(value) << shift;
+                let high = low | ((1_u32 << shift) - 1);
+                required_low(scalar).is_some_and(|needed| (low..=high).contains(&needed))
+            }
+        }
+    }
+
     pub(crate) fn encode(self, out: &mut Vec<u8>) {
         match self {
             Self::Normal(utf8) => out.extend_from_slice(&[0, utf8.to_byte()]),
@@ -102,6 +143,22 @@ impl KeyState {
             }
         }
     }
+}
+
+fn next_scalar(rest: &[u8]) -> Option<u32> {
+    std::str::from_utf8(rest).ok()?.chars().next().map(u32::from)
+}
+
+fn required_high(scalar: u32) -> Option<u32> {
+    (0x1_0000..=0x0010_FFFF)
+        .contains(&scalar)
+        .then(|| 0xD800 + ((scalar - 0x1_0000) >> 10))
+}
+
+fn required_low(scalar: u32) -> Option<u32> {
+    (0x1_0000..=0x0010_FFFF)
+        .contains(&scalar)
+        .then(|| 0xDC00 + ((scalar - 0x1_0000) & 0x3FF))
 }
 
 fn hex_value(byte: u8) -> Option<u8> {

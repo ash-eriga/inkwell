@@ -145,16 +145,41 @@ fn is_integral_value(value: &Value) -> bool {
     number_is_integral(num)
 }
 
+fn integer_value(num: &Number) -> Option<i128> {
+    num.as_i64()
+        .map(i128::from)
+        .or_else(|| num.as_u64().map(i128::from))
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    reason = "range-checked integral f64 in [-2^63, 2^64) converts exactly to i128"
+)]
+fn exact_float_integer(float: f64) -> Option<i128> {
+    const MIN_INTEGER_F64: f64 = -9_223_372_036_854_775_808.0;
+    const EXCLUSIVE_MAX_INTEGER_F64: f64 = 18_446_744_073_709_551_616.0;
+    if !float.is_finite()
+        || float.fract() != 0.0
+        || !(MIN_INTEGER_F64..EXCLUSIVE_MAX_INTEGER_F64).contains(&float)
+    {
+        return None;
+    }
+    Some(float as i128)
+}
+
 fn numbers_equal(left: &Number, right: &Number) -> bool {
-    if let (Some(a), Some(b)) = (left.as_i64(), right.as_i64()) {
+    if let (Some(a), Some(b)) = (integer_value(left), integer_value(right)) {
         return a == b;
     }
-    if let (Some(a), Some(b)) = (left.as_u64(), right.as_u64()) {
-        return a == b;
+    let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) else {
+        return false;
+    };
+    match (integer_value(left), integer_value(right)) {
+        (Some(integer), None) => exact_float_integer(b) == Some(integer),
+        (None, Some(integer)) => exact_float_integer(a) == Some(integer),
+        _ => a.partial_cmp(&b) == Some(Ordering::Equal),
     }
-    left.as_f64()
-        .zip(right.as_f64())
-        .is_some_and(|(a, b)| a.partial_cmp(&b) == Some(Ordering::Equal))
 }
 
 pub(crate) fn values_equal(left: &Value, right: &Value) -> bool {

@@ -407,7 +407,9 @@ impl SchemaBranch {
             ObjStage::InKey(key_state) => {
                 let Some(next) = key_state.step(byte, &mut key_buf) else { return StepOutcome::Rejected; };
                 let ok = *additional != AdditionalProps::Deny
-                    || properties.iter().enumerate().any(|(i, p)| !seen.get(i) && p.name.as_bytes().starts_with(&key_buf));
+                    || properties.iter().enumerate().any(|(i, p)| {
+                        !seen.get(i) && next.can_extend_to(&key_buf, p.name.as_bytes())
+                    });
                 if !ok {
                     return StepOutcome::Rejected;
                 }

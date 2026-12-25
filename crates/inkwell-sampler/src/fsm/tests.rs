@@ -749,6 +749,55 @@ fn schema_const_and_enum_membership_uses_numeric_equality() {
         matches!(err, Err(FsmError::InvalidSchema(_))),
         "const outside enum must still be rejected"
     );
+
+    let large_mismatch = json!({ "const": 9_007_199_254_740_993_i64, "enum": [9_007_199_254_740_992.0] });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &large_mismatch, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::InvalidSchema(_))),
+        "large integer must not be rounded into an adjacent float enum value"
+    );
+
+    let large_match = json!({ "const": 9_007_199_254_740_992_i64, "enum": [9_007_199_254_740_992.0] });
+    let mut m = JsonSchemaConstraint::new(Arc::clone(&vocab), &large_match, ReasoningPreamble::Inactive)
+        .expect("exact integer and integral float beyond 2^53 match");
+    feed_and_assert_allowed(&mut m, &vocab, "9007199254740992");
+    assert!(m.is_complete());
+
+    let disjoint = json!({
+        "oneOf": [
+            { "const": 9_007_199_254_740_993_i64 },
+            { "const": 9_007_199_254_740_992.0 },
+        ]
+    });
+    JsonSchemaConstraint::new(Arc::clone(&vocab), &disjoint, ReasoningPreamble::Inactive)
+        .expect("distinct large integer and adjacent float constants are disjoint");
+}
+
+#[test]
+fn schema_partial_key_escape_rejects_impossible_hex_digits() {
+    let vocab = build_vocab(&[b"0078"]);
+    let schema = json!({
+        "type": "object",
+        "properties": { "x": { "type": "integer" } },
+        "additionalProperties": false
+    });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("valid schema");
+    feed_and_assert_allowed(&mut c, &vocab, "{\"\\u");
+
+    let (_, mask) = mask_for(&c, &vocab);
+    assert!(!mask.allows(tok_id(&vocab, b"F")), "F forces a codepoint above U+00FF");
+    assert!(!mask.allows(tok_id(&vocab, b"a")), "hex letters outside x's high nibble are impossible");
+    assert!(mask.allows(tok_id(&vocab, b"0")), "zero can still lead to U+0078");
+    assert!(mask.allows(tok_id(&vocab, b"0078")), "complete escape for x remains possible");
+
+    feed_token_assert_allowed(&mut c, &vocab, tok_id(&vocab, b"0"));
+    let (_, next) = mask_for(&c, &vocab);
+    assert!(!next.allows(tok_id(&vocab, b"F")), "F in the second nibble forces >= U+0F00");
+    assert!(next.allows(tok_id(&vocab, b"0")), "second zero keeps U+0078 reachable");
+
+    feed_and_assert_allowed(&mut c, &vocab, "078");
+    feed_and_assert_allowed(&mut c, &vocab, "\":1}");
 }
 
 #[test]
