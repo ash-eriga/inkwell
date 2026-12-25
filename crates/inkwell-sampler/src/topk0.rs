@@ -1,4 +1,10 @@
-//! Linear-time candidate selection for `top_k == 0` when `min_p > 0` or `top_p < 1`.
+//! Candidate selection for `top_k == 0` when `min_p > 0` or `top_p < 1`.
+//!
+//! Concentrated distributions take a linear fast path: `min_p > 0` collects
+//! survivors in one SIMD pass and sorts only those, and `top_p < 1` grows
+//! bounded top-k blocks until the nucleus mass is covered. The worst case
+//! stays `O(V log V)`: near-flat logits either keep most of the vocabulary in
+//! the nucleus or fall back to a full collect and sort.
 
 use super::distribution::{apply_thresholds, softmax_weights};
 use super::full::exp_sum;
@@ -76,6 +82,11 @@ pub(super) fn weights_top_k_zero(
 /// Select top candidates in growing blocks (`256`, `1024`, `4096`, ...) until
 /// their cumulative softmax mass reaches `target` (or all finite tokens are kept).
 /// On exit, `scratch.cand` holds `(id, weight)` in descending-logit, ascending-id order.
+///
+/// Each block is an `O(V)` scan plus a sort of the kept `k`, so a flat
+/// distribution whose nucleus spans most of the vocabulary costs
+/// `O(V log V)` via the full collect-and-sort fallback.
+#[expect(clippy::cast_precision_loss, reason = "performance estimate only")]
 fn select_nucleus_blocks(
     logits: &[f32],
     max: f32,
@@ -103,7 +114,16 @@ fn select_nucleus_blocks(
         if exhausted || acc >= target {
             return;
         }
-        block = block.saturating_mul(BLOCK_GROWTH);
+        // Extrapolate how many top candidates the remaining mass takes at the
+        // current average weight. Once that is a large share of the vocabulary
+        // the nucleus is flat, so skip the intermediate blocks and take the
+        // single full collect-and-sort fallback instead.
+        let estimated = (k as f64) * f64::from(target) / f64::from(acc);
+        block = if estimated >= 0.5 * (n as f64) {
+            n
+        } else {
+            block.saturating_mul(BLOCK_GROWTH)
+        };
     }
 }
 

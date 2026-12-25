@@ -489,7 +489,8 @@ fn assert_dist_matches(got: &SampleDist, want: &SampleDist, label: &str) {
 fn assert_dist_close(got: &SampleDist, want: &SampleDist, label: &str) {
     assert!(!got.0.is_empty(), "{label}: empty distribution");
     let total: f64 = got.0.iter().map(|c| c.1).sum();
-    assert!((total - 1.0).abs() < 1e-12, "{label}: probabilities sum to {total}");
+    // f64 summation over a full-vocabulary support accumulates a few 1e-12.
+    assert!((total - 1.0).abs() < 1e-9, "{label}: probabilities sum to {total}");
     assert!(
         got.0.iter().all(|&(_, p)| p.is_finite() && p > 0.0),
         "{label}: non-finite or non-positive probability"
@@ -570,8 +571,11 @@ fn top_k_zero_matches_oracle_at_full_vocab_248k() {
     let mut scratch = SamplerScratch::new(64);
     let peaked = test_logits(248_320);
     let broad = broad_logits(248_320, 99, 6.0);
+    let equal = vec![0.0_f32; 248_320];
     let cases = [
         ("peaked", &peaked, 0.05_f32, 0.95_f32, 0.7_f32),
+        ("equal_topp", &equal, 0.0, 0.95, 1.0),
+        ("equal_minp", &equal, 0.05, 0.95, 1.0),
         ("peaked_no_minp", &peaked, 0.0, 0.95, 0.7),
         ("broad_minp", &broad, 0.05, 0.95, 1.0),
         ("broad_minp_only", &broad, 0.05, 1.0, 0.8),
