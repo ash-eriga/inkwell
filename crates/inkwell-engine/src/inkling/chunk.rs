@@ -13,7 +13,8 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::{exl3, sys, DeviceSlice};
 
 use super::ffi::inkwell_prefill_mix;
-use super::helpers::{fused_dev_pager, FUSED_MOE};
+use super::helpers::FUSED_MOE;
+use super::residency::HostBacking;
 pub(super) use super::chunk_pool::PoolCache;
 use super::scratch::{alloc_bytes, alloc_f32};
 use super::weights::{erng, Exl3W};
@@ -285,8 +286,8 @@ impl InklingEngine {
     /// policy.
     pub(super) fn chunk_active(&self) -> bool {
         self.chunk.as_ref().is_some_and(|c| c.stage.is_some())
-            && fused_dev_pager()
             && FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && (self.pool.uses_dev_pager() || self.pool.is_paged())
             && self.pool.n_slots > 0
             && self.pool.n_slots <= 3072
     }
@@ -323,6 +324,25 @@ impl InklingEngine {
             // Prefill boundary: demote LFU counters to zero while keeping
             // the promoted residency, as the serial pager does after prefill.
             cache.decay();
+            if self.pool.is_paged() {
+                if let HostBacking::Paged(ph) = &mut self.pool.host {
+                    ph.pager.sync_from_pool(
+                        cache.cnt,
+                        cache.map,
+                        cache.slot_expert,
+                        cache.hits,
+                        cache.misses,
+                        cache.fill_bytes,
+                    );
+                }
+                if let Some(rows_bytes) = self.pool.paged_desc_rows_bytes() {
+                    Self::h2d(&mut self.up, &self.stream, &[(self.pool.desc_rows, rows_bytes)])?;
+                    self.stream.synchronize()?;
+                }
+                self.up.ring.reset();
+                self.down.reset();
+                return Ok(());
+            }
             let dp_bytes = cache.dp_bytes();
             let dp_dev = self.pool.dp.range(0, dp_bytes.len());
             let mut hm = [0u64; 2];

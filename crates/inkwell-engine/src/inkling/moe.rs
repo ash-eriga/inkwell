@@ -12,7 +12,8 @@ use super::ffi::{
 use super::profile::PROF_GPU;
 use super::weights::ExpertGeom;
 use super::scratch::Scratch;
-use super::helpers::{fused_dev_pager, CH2_MOE};
+use super::residency::HostBacking;
+use super::helpers::CH2_MOE;
 
 impl InklingEngine {
 
@@ -219,9 +220,12 @@ impl InklingEngine {
     /// points at its zero-copy host blob.
     fn pump_experts(&mut self, layer: u32, ids: &[u32], _ring_ix: usize) -> Result<()> {
         let layer_ix = usize::try_from(layer).unwrap_or(0);
-        if fused_dev_pager() && self.pool.n_slots <= 3072 {
+        if self.pool.uses_dev_pager() || self.pool.is_paged() {
             return Ok(());
         }
+        let HostBacking::Pinned(host_blobs) = &self.pool.host else {
+            return Ok(());
+        };
         // resolve also refreshes the LFU state for the next visit
         let _slots = self.pool.pager.resolve(layer, ids);
         let fills = self.pool.pager.take_fills();
@@ -238,7 +242,7 @@ impl InklingEngine {
             for &(_, e, s) in &fills {
                 let eix = usize::try_from(e).unwrap_or(0);
                 let g = &self.pool.geom[layer_ix][eix];
-                let src = self.pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[0]);
+                let src = host_blobs[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[0]);
                 let dst = (cache_ptr + usize::try_from(s).unwrap_or(0) * stride + g.off[0]) as *mut u8;
                 sys::memcpy_async(dst.cast(), src.cast(), g.down_off, sys::MEMCPY_H2D, h2d)?;
             }
@@ -246,7 +250,7 @@ impl InklingEngine {
             for &(_, e, s) in &fills {
                 let eix = usize::try_from(e).unwrap_or(0);
                 let g = &self.pool.geom[layer_ix][eix];
-                let src = self.pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[6]);
+                let src = host_blobs[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[6]);
                 let dst = (cache_ptr + usize::try_from(s).unwrap_or(0) * stride + g.off[6]) as *mut u8;
                 sys::memcpy_async(dst.cast(), src.cast(), g.bytes - g.down_off, sys::MEMCPY_H2D, h2d)?;
                 self.pool.staged_bytes += u64::try_from(g.bytes).unwrap_or(0);
@@ -283,7 +287,7 @@ impl InklingEngine {
                 let eix = usize::try_from(ee).unwrap_or(0);
                 let lix = usize::try_from(el).unwrap_or(0);
                 let g = &self.pool.geom[lix][eix];
-                let eb = self.pool.host[lix].as_ptr() as usize + g.host_off;
+                let eb = host_blobs[lix].as_ptr() as usize + g.host_off;
                 let mut row = [0u64; 9];
                 for (k, slot) in row.iter_mut().enumerate() {
                     *slot = (eb + g.off[k]) as u64;

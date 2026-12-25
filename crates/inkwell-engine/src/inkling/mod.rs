@@ -9,6 +9,7 @@ mod scratch;
 mod load;
 mod residency;
 mod residency_tiers;
+mod paged_host;
 mod expert_copy;
 mod graphs;
 mod attention;
@@ -16,6 +17,7 @@ mod visit;
 mod visit_body;
 mod moe;
 mod moe_forward;
+mod moe_paged;
 mod chunk;
 mod chunk_pool;
 mod chunk_reserve;
@@ -37,8 +39,7 @@ use profile::{PROF, T_MIX, T_CTRL, T_ATTN, T_WO, T_FFN, T_ROUTE, T_MOE, T_HEAD, 
 use weights::{Up, Ws};
 use staging::Stage;
 use scratch::{OwnedAllocs, Scratch};
-use residency::ExpertPool;
-use helpers::fused_dev_pager;
+use residency::{ExpertPool, HostBacking};
 
 /// The Inkling-2-Mini engine: one session, host-resident residual state,
 /// device-resident weights, zero ggml.
@@ -271,10 +272,12 @@ impl InklingEngine {
         // hot set cannot dominate eviction forever (matches the serial
         // pager's `decay_uses`). Residency itself is preserved.
         self.pool.pager.decay_uses();
-        if fused_dev_pager() && self.pool.n_slots <= 3072 {
+        if self.pool.uses_dev_pager() {
             self.pool
                 .decay_lfu(&self.stream)
                 .expect("LFU counter decay memset");
+        } else if let HostBacking::Paged(ph) = &mut self.pool.host {
+            ph.pager.decay();
         }
         self.block_slots.clear();
         self.prelude_slots.clear();
@@ -312,7 +315,7 @@ impl InklingEngine {
     /// fill bytes in device counters, read synchronously here.
     #[must_use]
     pub fn pool_stats(&self) -> (usize, usize, u64, u64, u64) {
-        if fused_dev_pager() && self.pool.n_slots <= 3072 {
+        if self.pool.uses_dev_pager() {
             let mut hm = [0u8; 16];
             let mut fb = [0u8; 8];
             // The counters are written by pager kernels on the non-blocking
@@ -338,6 +341,15 @@ impl InklingEngine {
                 rd(&hm[..8]),
                 rd(&hm[8..]),
                 rd(&fb),
+            );
+        }
+        if let HostBacking::Paged(ph) = &self.pool.host {
+            return (
+                self.pool.n_slots,
+                self.pool.slot_stride,
+                ph.pager.hits,
+                ph.pager.misses,
+                ph.pager.fill_bytes,
             );
         }
         (
@@ -378,13 +390,27 @@ impl InklingEngine {
 
 impl InklingEngine {
     pub(crate) fn runtime_summary(&self) -> crate::RuntimeSummary {
+        let (host_ram_mode, experts_resident, ssd_expert_reads) = match &self.pool.host {
+            HostBacking::Pinned(blobs) => (
+                "pinned",
+                blobs
+                    .iter()
+                    .zip(&self.pool.geom)
+                    .filter(|(host, _)| !host.is_empty())
+                    .map(|(_, geom)| geom.len())
+                    .sum(),
+                0,
+            ),
+            HostBacking::Paged(ph) => ph.telemetry(),
+        };
         crate::RuntimeSummary {
-            mtp_drafts: 0, graphs_enabled: self.token_graph_ok(), kv_mode: "swa_ring",
-            experts_resident: self.pool.host.iter().zip(&self.pool.geom)
-                .filter(|(host, _)| !host.is_empty()).map(|(_, geom)| geom.len()).sum(),
-            ssd_expert_reads: 0,
+            mtp_drafts: 0,
+            graphs_enabled: self.token_graph_ok(),
+            kv_mode: "swa_ring",
+            experts_resident,
+            ssd_expert_reads,
             experts_total: self.pool.geom.iter().map(|geom| geom.len()).sum(),
-            host_ram_mode: "pinned".into(),
+            host_ram_mode: host_ram_mode.into(),
         }
     }
 }

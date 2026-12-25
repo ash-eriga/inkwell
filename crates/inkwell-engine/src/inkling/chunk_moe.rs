@@ -1,6 +1,5 @@
 use std::time::Instant;
 use inkwell_core::{Error, Result};
-use inkwell_cuda::sys;
 
 use super::chunk::{
     cp_add, i32_of, moe_nc, ChunkScratch, PoolCache, CS, MOE_STAGE_SLOTS,
@@ -10,6 +9,7 @@ use super::ffi::{
     inkwell_prefill_had_in_rows, inkwell_prefill_had_out_scatter_rows, inkwell_prefill_wsum,
 };
 use super::helpers::f32s;
+use super::paged_host::AdmitPolicy;
 use super::InklingEngine;
 
 impl InklingEngine {
@@ -53,7 +53,7 @@ impl InklingEngine {
         }
         // Promote hot experts on self.stream so the single `hot` wave below
         // runs without fragmenting pf_group_ch2_kernel into extra launches.
-        let _ = cache.plan_layer(&self.pool, self.stream.raw(), layer_ix, &pair_counts)?;
+        let _ = cache.plan_layer(&mut self.pool, self.stream.raw(), layer_ix, &pair_counts)?;
         let total_slots = MOE_STAGE_SLOTS.min(ch.stage_slots);
         let per_buf = (total_slots / 2).max(1);
         let stride_l = self.pool.strides[layer_ix];
@@ -132,7 +132,7 @@ impl InklingEngine {
     }
 
     fn prefetch_wave(
-        &self,
+        &mut self,
         ch: &ChunkScratch,
         layer_ix: usize,
         wave: &[usize],
@@ -141,18 +141,16 @@ impl InklingEngine {
         cache: &mut PoolCache,
     ) -> Result<()> {
         let stage = ch.stage.ok_or_else(|| Error::Invalid("stage missing".into()))?;
+        self.pool.prefetch_experts(layer_ix, wave);
+        let h2d = self.pool.h2d.raw();
         for (j, &e) in wave.iter().enumerate() {
             let g = self.pool.geom[layer_ix][e];
             // SAFETY: buffer index and slot stay inside the staging arena.
             let dst = unsafe { stage.as_ptr().add(buf_idx * ch.stage_buf_bytes + j * stride_l) };
-            let src = unsafe { self.pool.host[layer_ix].as_const_ptr().add(g.host_off) };
+            self.pool.copy_expert_h2d(layer_ix, e, dst, h2d, AdmitPolicy::Scan)?;
             CS[0].fetch_add(g.bytes as u64, std::sync::atomic::Ordering::Relaxed);
             CS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             cache.fill_bytes = cache.fill_bytes.saturating_add(g.bytes as u64);
-            // SAFETY: pinned host blob covers g.bytes.
-            sys::memcpy_async(
-                dst.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, self.pool.h2d.raw(),
-            )?;
         }
         Ok(())
     }

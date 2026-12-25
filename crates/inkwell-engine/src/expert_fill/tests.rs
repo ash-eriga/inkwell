@@ -135,6 +135,115 @@ fn shard_cache_is_kept_only_with_ample_ram() {
 }
 
 #[test]
+fn select_host_mode_requires_all_preload_dev_pager_and_budget() {
+    use inkwell_core::runtime_config::{HostRam, RuntimeConfig};
+    let required = 6277 * MIB;
+    let req = |preload, dev_pager| HostModeRequest { preload, dev_pager };
+    let desktop = *RuntimeConfig::from_pairs([("INKWELL_Q4_HOST_RAM_RESERVE_MB", "3072")])
+        .expect("desktop config")
+        .resources();
+    assert_eq!(desktop.host_ram_mb, HostRam::Auto);
+    assert_eq!(select_host_mode(required, 32 * GIB, &desktop, req(true, true)), InklingHostMode::Paged);
+    assert_eq!(select_host_mode(required, 32 * GIB, &desktop, req(false, true)), InklingHostMode::Paged);
+
+    let dedicated = *RuntimeConfig::from_pairs([
+        ("INKWELL_Q4_HOST_RAM_MB", "all"),
+        ("INKWELL_Q4_HOST_RAM_RESERVE_MB", "3072"),
+    ])
+    .expect("dedicated config")
+    .resources();
+    assert_eq!(dedicated.host_ram_mb, HostRam::All);
+    // All conditions met with spare RAM -> Pinned.
+    assert_eq!(
+        select_host_mode(required, 12 * GIB, &dedicated, req(true, true)),
+        InklingHostMode::Pinned
+    );
+    // Missing preload or dev pager -> Paged.
+    assert_eq!(
+        select_host_mode(required, 12 * GIB, &dedicated, req(false, true)),
+        InklingHostMode::Paged
+    );
+    assert_eq!(
+        select_host_mode(required, 12 * GIB, &dedicated, req(true, false)),
+        InklingHostMode::Paged
+    );
+    // Tight host RAM falls back to Paged instead of aborting startup.
+    assert_eq!(
+        select_host_mode(required, 8 * GIB, &dedicated, req(true, true)),
+        InklingHostMode::Paged
+    );
+    // Exact boundary fits.
+    assert_eq!(
+        select_host_mode(required, required + 3 * GIB, &dedicated, req(true, true)),
+        InklingHostMode::Pinned
+    );
+    assert_eq!(
+        select_host_mode(required, required + 3 * GIB - 1, &dedicated, req(true, true)),
+        InklingHostMode::Paged
+    );
+
+    // Off and explicit MiB caps always page.
+    let off = *RuntimeConfig::from_pairs([("INKWELL_Q4_HOST_RAM_MB", "off")])
+        .expect("off config")
+        .resources();
+    assert_eq!(select_host_mode(required, 64 * GIB, &off, req(true, true)), InklingHostMode::Paged);
+
+    let capped = *RuntimeConfig::from_pairs([("INKWELL_Q4_HOST_RAM_MB", "8192")])
+        .expect("capped config")
+        .resources();
+    assert_eq!(select_host_mode(required, 64 * GIB, &capped, req(true, true)), InklingHostMode::Paged);
+}
+
+#[test]
+fn stream_drop_triggers_unless_spare_exceeds_headroom() {
+    let required = 6277 * MIB;
+    let shards = 6738 * MIB;
+    let reserve = 3 * GIB;
+    let exact = required + shards + reserve + SHARD_CACHE_HEADROOM;
+    // 16 GiB desktop always streams drops.
+    assert!(should_stream_drop_shard_cache(10 * GIB, required, shards, reserve));
+    assert!(should_stream_drop_shard_cache(15 * GIB, required, shards, reserve));
+    // Exact boundary still drops; strictly above keeps.
+    assert!(should_stream_drop_shard_cache(exact, required, shards, reserve));
+    assert!(!should_stream_drop_shard_cache(exact + 1, required, shards, reserve));
+    // 32 GiB machine with ample free RAM keeps page cache.
+    assert!(!should_stream_drop_shard_cache(26 * GIB, required, shards, reserve));
+    // Overflow and unknown availability stream drops.
+    assert!(should_stream_drop_shard_cache(0, required, shards, reserve));
+    assert!(should_stream_drop_shard_cache(usize::MAX, usize::MAX, 1, 0));
+    assert!(should_stream_drop_shard_cache(usize::MAX, required, shards, usize::MAX));
+}
+
+#[test]
+fn expert_tensor_entries_copy_matches_projection_copy() {
+    let ck = Checkpoint::new("entries", None);
+    let desc = ck.index().get(5, 2).expect("classified");
+    let entries = expert_tensor_entries(&ck.md, desc).expect("all 9 entries");
+    let mut offs = [0usize; 9];
+    let mut cur = 0usize;
+    for (i, entry) in entries.iter().enumerate() {
+        offs[i] = cur;
+        cur += usize::try_from(entry.len).expect("small test tensor");
+    }
+    let mut via_entries = vec![0u8; cur];
+    copy_expert_from_entries(&ck.md, &entries, &offs, &mut via_entries).expect("copy");
+    let mut via_proj = vec![0u8; cur];
+    let mut at = 0usize;
+    for (proj, (_, rows, cols)) in [&desc.gate, &desc.up, &desc.down].into_iter().zip(ROLES) {
+        let lens = piece_lens(rows, cols);
+        copy_projection(&ck.md, proj, &mut via_proj, at, lens).expect("proj copy");
+        at += lens.iter().sum::<usize>();
+    }
+    assert_eq!(via_entries, via_proj);
+    // Out-of-bounds destination fails cleanly.
+    assert!(copy_expert_from_entries(&ck.md, &entries, &offs, &mut vec![0u8; cur - 1]).is_err());
+    // Missing piece fails cleanly.
+    let mut bad = desc.clone();
+    bad.down.suh = None;
+    assert!(expert_tensor_entries(&ck.md, &bad).is_err());
+}
+
+#[test]
 fn parallel_fill_matches_the_serial_fill() {
     let ck = Checkpoint::new("parallel", None);
     let index = ck.index();

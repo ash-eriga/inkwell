@@ -16,6 +16,8 @@ mod loopcd;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod expert_fill;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod inkling_host_pager;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod smart_mem;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod swa_window;

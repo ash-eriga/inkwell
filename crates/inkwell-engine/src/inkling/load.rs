@@ -10,9 +10,14 @@ use super::tokenizer::load_tokenizer;
 use super::staging::{ST_TOTSIZE, Stage};
 use super::scratch::{build_kv, OwnedAllocs};
 use super::residency::ExpertPool;
+use super::paged_host::required_host_bytes;
+use super::expert_copy::CacheDrop;
 use super::chunk::ChunkScratch;
-use super::helpers::{FUSED_MOE, CH2_MOE};
-use crate::expert_fill::should_drop_shard_cache;
+use super::helpers::{fused_dev_pager, FUSED_MOE, CH2_MOE};
+use crate::expert_fill::{
+    select_host_mode, should_drop_shard_cache, should_stream_drop_shard_cache, HostModeRequest,
+    InklingHostMode,
+};
 
 impl InklingEngine {
     /// Load the checkpoint at `dir` (rexl3 safetensors + sidecar GGUF
@@ -359,17 +364,49 @@ impl InklingEngine {
         } else {
             None
         };
-        let pool = ExpertPool::load(&md, &mut mem)?;
+        let required_host = required_host_bytes(&md)?;
+        let shard_bytes = md.shard_bytes();
+        let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
+        let resources = runtime.resources();
+        let host_ram_preload = matches!(
+            runtime.setting("INKWELL_Q4_HOST_RAM_PRELOAD"),
+            Some(inkwell_core::runtime_config::RuntimeSetting::Switch(true))
+        );
+        let available = crate::smart_mem::available_bytes();
+        let host_reserve = resources.host_ram_reserve_mib.saturating_mul(1 << 20);
+        let host_mode = select_host_mode(
+            required_host,
+            available,
+            resources,
+            HostModeRequest {
+                preload: host_ram_preload,
+                dev_pager: fused_dev_pager(),
+            },
+        );
+        let stream_drop_cache = should_stream_drop_shard_cache(
+            available,
+            required_host,
+            shard_bytes,
+            host_reserve,
+        );
+        // Drop dense weight shard pages before loading experts so the 1.65 GiB
+        // dense page cache never stacks on top of expert buffers.
+        if host_mode == InklingHostMode::Paged || stream_drop_cache {
+            for i in 0..md.shard_count() {
+                let _ = md.drop_shard_pages(i);
+            }
+            drop_shard_cache(dir);
+        }
+        let cache_drop = if stream_drop_cache { CacheDrop::Stream } else { CacheDrop::Keep };
+        let pool = ExpertPool::load(md, &mut mem, host_mode, cache_drop)?;
         let chunk_bytes = chunk.as_ref().map_or(0, ChunkScratch::bytes);
-        // Close the shard mappings first: POSIX_FADV_DONTNEED cannot drop
-        // pages a live mapping still pins, so advice while `md` is alive is a
-        // no-op on the pages the load just touched.
-        drop(md);
-        // The last expert is pinned: drop the shard page cache unless there is
-        // ample RAM left to keep it for the next start.
-        let host_reserve = inkwell_core::runtime_config::RuntimeConfig::global()?
-            .resources().host_ram_reserve_mib.saturating_mul(1 << 20);
-        if should_drop_shard_cache(crate::smart_mem::available_bytes(), host_reserve) {
+        // `ExpertPool::load` closes `md` in Pinned mode before returning, and
+        // retains it with `Advice::Random` in Paged mode. Release any leftover
+        // clean shard page-cache pages unless ample spare RAM remains.
+        if host_mode == InklingHostMode::Paged
+            || stream_drop_cache
+            || should_drop_shard_cache(crate::smart_mem::available_bytes(), host_reserve)
+        {
             drop_shard_cache(dir);
         }
         let pool_cache_bytes = pool.cache.len();

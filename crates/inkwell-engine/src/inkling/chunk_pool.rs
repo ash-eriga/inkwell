@@ -4,7 +4,8 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::sys;
 
 use super::chunk::CS;
-use super::residency::ExpertPool;
+use super::paged_host::AdmitPolicy;
+use super::residency::{ExpertPool, HostBacking};
 
 /// Host-side mirror of the device expert pool's residency during a chunked
 /// prefill call. The prefill path promotes the hottest active experts of each
@@ -34,6 +35,23 @@ impl PoolCache {
         let nslots = pool.n_slots;
         if nslots == 0 || nslots > 3072 {
             return Err(Error::Invalid("expert pool outside chunk pager range".into()));
+        }
+        if let HostBacking::Paged(ph) = &pool.host {
+            return Ok(Self {
+                nsl: ph.pager.nsl.clone(),
+                nsl_s: ph.pager.nsl_s.clone(),
+                base: ph.pager.base.clone(),
+                strides: ph.pager.strides.clone(),
+                small_strides: ph.pager.small_strides.clone(),
+                reg_off: ph.pager.reg_off.clone(),
+                tags: ph.pager.tags(),
+                cnt: ph.pager.cnt.clone(),
+                map: ph.pager.map.clone(),
+                slot_expert: ph.pager.slot_expert.clone(),
+                hits: 0,
+                misses: 0,
+                fill_bytes: 0,
+            });
         }
         let n_layers = pool.geom.len();
         let n_keys = n_layers * 128;
@@ -122,7 +140,7 @@ impl PoolCache {
     /// the serial pager's semantics over the chunk's routed pairs.
     pub(super) fn plan_layer(
         &mut self,
-        pool: &ExpertPool,
+        pool: &mut ExpertPool,
         stream: sys::cudaStream_t,
         layer: usize,
         pair_counts: &[usize; 128],
@@ -194,22 +212,19 @@ impl PoolCache {
                 if missing.len() > victims.len() {
                     return Err(Error::Invalid("expert pool promotion has too few slots".into()));
                 }
+                pool.prefetch_experts(layer, &missing);
                 for (e, (_, _, slot)) in missing.drain(..).zip(victims.into_iter()) {
                     if let Some(old) = self.slot_expert[layer][slot] {
                         self.map[layer][old] = None;
                     }
-                    let g = &pool.geom[layer][e];
+                    let bytes = pool.geom[layer][e].bytes;
                     let off = self.slot_off(layer, slot);
-                    // SAFETY: slot is inside the pool cache allocation and the
-                    // pinned host blob covers g.bytes.
-                    unsafe {
-                        let dst = pool.cache.as_ptr().add(off);
-                        let src = pool.host[layer].as_const_ptr().add(g.host_off);
-                        sys::memcpy_async(dst.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, stream)?;
-                    }
-                    CS[1].fetch_add(g.bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                    // SAFETY: slot lies inside the pool cache allocation.
+                    let dst = unsafe { pool.cache.as_ptr().add(off) };
+                    pool.copy_expert_h2d(layer, e, dst, stream, AdmitPolicy::Decode)?;
+                    CS[1].fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
                     CS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.fill_bytes = self.fill_bytes.saturating_add(g.bytes as u64);
+                    self.fill_bytes = self.fill_bytes.saturating_add(bytes as u64);
                     self.slot_expert[layer][slot] = Some(e);
                     self.map[layer][e] = Some(slot);
                     self.tags[self.base[layer] as usize + slot] = i32::try_from(layer * 128 + e)

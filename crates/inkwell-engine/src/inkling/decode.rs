@@ -6,7 +6,7 @@ use super::profile::{T_HEAD, PROF_GPU, acc};
 use super::weights::{bf16_to_f32, erng, f32_bytes};
 use super::staging::{ST_ARG, ST_MIX, ST_MIX_SLICE, ST_VSCALAR, ST_VSLICE};
 use super::scratch::{position_fits_context, swa_window_start};
-use super::helpers::{fused_dev_pager, FUSED_MOE, f32s, rms_ng};
+use super::helpers::{FUSED_MOE, f32s, rms_ng};
 
 impl InklingEngine {
 
@@ -68,7 +68,7 @@ impl InklingEngine {
         // head paths synchronized the stream, so every pending readback has
         // fired; stateless feeds synchronize here instead (prefill is a few
         // tokens, so the syncs are noise)
-        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) && !self.pool.is_paged() {
             if head == Head::No {
                 self.stream.synchronize()?;
             }
@@ -314,8 +314,7 @@ impl InklingEngine {
         // the GPU-timeline profiler records events around each segment, which
         // a captured graph cannot carry
         !PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
-            && fused_dev_pager()
-            && self.pool.n_slots <= 3072
+            && self.pool.uses_dev_pager()
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.token_graph)
