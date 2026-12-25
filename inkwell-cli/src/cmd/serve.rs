@@ -78,8 +78,9 @@ pub(crate) fn parse_serve_args(args: &[String], cfg: &config::UserConfig) -> Res
 /// `inkwell serve`: the OpenAI-compatible HTTP + SSE server.
 #[cfg(feature = "server")]
 pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
-    let (args, cfg) = configured_args(args, load_config()?)?;
+    let (args, cfg, selection) = configured_args(args, load_config()?)?;
     let parsed = parse_serve_args(args.as_slice(), &cfg)?;
+    crate::hardware::print_dedicated_profile_hint(cfg.machine_profile, selection);
     let backend = load_backend(parsed.model.as_deref(), parsed.ctx)?;
     let opts = server::ServeOpts {
         model: parsed.model.unwrap_or_else(|| backend.model_id().to_owned()),

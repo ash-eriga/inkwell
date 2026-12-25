@@ -18,7 +18,7 @@ mod supported {
     use crate::{cmd, harness, CliError};
 
     pub(super) fn open(args: &[String]) -> Result<(), CliError> {
-        let (args, cfg) = cmd::run::configured_args(args, cmd::run::load_config()?)?;
+        let (args, cfg, _) = cmd::run::configured_args(args, cmd::run::load_config()?)?;
         let mut model = None;
         let mut kind = harness::Kind::Pi;
         let mut ctx = cfg.defaults.ctx;

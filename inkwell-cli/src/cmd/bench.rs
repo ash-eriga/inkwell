@@ -154,7 +154,7 @@ fn check_bench_ram(backend: &dyn Backend, require: bool) -> Result<(), CliError>
 
 /// \`inkwell bench\`: repeated generation passes with min/median/max throughput.
 pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
-    let (args, cfg) = configured_args(args, load_config()?)?;
+    let (args, cfg, selection) = configured_args(args, load_config()?)?;
     let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params } = parse_bench(&args)?;
     let effort = match effort {
         Some(v) => v,
@@ -162,6 +162,7 @@ pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     };
     let model = model.or_else(|| cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned()));
     let ctx = if args.iter().any(|v| v == "--ctx") { ctx } else { cfg.defaults.ctx };
+    crate::hardware::print_dedicated_profile_hint(cfg.machine_profile, selection);
     let mut backend = load_backend(model.as_deref(), ctx)?;
     check_bench_ram(backend.as_ref(), require_ram)?;
     let mut params = params.with_model_defaults(&backend.sampling_defaults());
