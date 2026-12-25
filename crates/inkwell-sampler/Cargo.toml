@@ -6,6 +6,8 @@ description = "Inkwell V0.2 sampler: fused penalties -> top-k -> pick chain"
 
 [dependencies]
 inkwell-core = { workspace = true }
+rustc-hash = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

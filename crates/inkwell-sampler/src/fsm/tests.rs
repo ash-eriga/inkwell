@@ -1,0 +1,584 @@
+//! Deterministic CPU unit and integration tests for grammar/tool-call FSMs.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use serde_json::json;
+
+use super::{
+    FsmError, FsmStateKey, JsonObjectConstraint, JsonSchemaConstraint, MaskCache,
+    ReasoningPreamble, SpecialTokens, ToolChoiceConstraint, ToolChoiceMode, ToolDialect, ToolSpec,
+    VocabTable,
+};
+use crate::{Sampler, SamplerScratch, TokenBitmask, TokenConstraint};
+
+const EOS_ID: u32 = 0;
+const THINK_CLOSE_ID: u32 = 1;
+const TOOL_OPEN_ID: u32 = 2;
+const TOOL_CLOSE_ID: u32 = 3;
+const INK_MODEL_ID: u32 = 4;
+const INK_INVOKE_ID: u32 = 5;
+const INK_END_ID: u32 = 6;
+const EXTRA_CTRL_ID: u32 = 7;
+
+fn build_vocab(extra_tokens: &[&[u8]]) -> Arc<VocabTable> {
+    let mut slices: Vec<&[u8]> = vec![
+        b"<|eos|>",
+        b"</think>",
+        b"<tool_call>",
+        b"</tool_call>",
+        b"<|message_model|>",
+        b"<|content_invoke_tool_json|>",
+        b"<|end_message|>",
+        b"<|ctrl|>",
+    ];
+    // Single-byte tokens for printable ASCII + whitespace + JSON control tests.
+    let singles: Vec<&[u8]> = (0x00_u8..=0x7F)
+        .map(|b| std::slice::from_ref(&ASCII_BYTES[usize::from(b)]))
+        .collect();
+    slices.extend(singles);
+    slices.extend_from_slice(extra_tokens);
+
+    let mut special = SpecialTokens {
+        eos: vec![EOS_ID],
+        think_close: Some(THINK_CLOSE_ID),
+        tool_call_open: Some(TOOL_OPEN_ID),
+        tool_call_close: Some(TOOL_CLOSE_ID),
+        inkling_message_model: Some(INK_MODEL_ID),
+        inkling_invoke_tool_json: Some(INK_INVOKE_ID),
+        inkling_end_message: Some(INK_END_ID),
+        control_ids: HashSet::default(),
+    };
+    special.control_ids.insert(EXTRA_CTRL_ID);
+    Arc::new(VocabTable::from_slices(&slices, special).expect("test vocab builds"))
+}
+
+#[expect(clippy::cast_possible_truncation, reason = "loop index is strictly below 128")]
+const ASCII_BYTES: [u8; 128] = {
+    let mut arr = [0_u8; 128];
+    let mut i = 0;
+    while i < 128 {
+        arr[i] = i as u8;
+        i += 1;
+    }
+    arr
+};
+
+fn tok_id(vocab: &VocabTable, bytes: &[u8]) -> u32 {
+    (0..vocab.vocab_size())
+        .map(|i| u32::try_from(i).expect("fits u32"))
+        .find(|&id| !vocab.special_tokens().is_control(id) && vocab.token_bytes(id) == Some(bytes))
+        .unwrap_or_else(|| panic!("token not found: {:?}", String::from_utf8_lossy(bytes)))
+}
+
+fn mask_for(constraint: &dyn TokenConstraint, vocab: &VocabTable) -> (bool, TokenBitmask) {
+    let mut mask = TokenBitmask::new(vocab.vocab_size());
+    let constrained = constraint.fill_mask(&mut mask);
+    (constrained, mask)
+}
+
+fn feed_and_assert_allowed(constraint: &mut dyn TokenConstraint, vocab: &VocabTable, text: &str) {
+    for byte in text.bytes() {
+        let id = tok_id(vocab, std::slice::from_ref(&byte));
+        let (constrained, mask) = mask_for(constraint, vocab);
+        assert!(
+            !constrained || mask.allows(id),
+            "expected byte {:?} to be allowed in text {:?}",
+            byte as char,
+            text
+        );
+        constraint.advance(id);
+    }
+}
+
+fn feed_token_assert_allowed(constraint: &mut dyn TokenConstraint, vocab: &VocabTable, id: u32) {
+    let (constrained, mask) = mask_for(constraint, vocab);
+    assert!(!constrained || mask.allows(id), "expected token {id} to be allowed");
+    constraint.advance(id);
+}
+
+#[test]
+fn vocab_trie_matches_brute_force_with_multibyte_tokens() {
+    let vocab = build_vocab(&[
+        b"{\"",
+        b"\":",
+        b"true",
+        b"false",
+        b"null",
+        b"\"hello\"",
+        b"} ",
+        b"}x",
+        b"123",
+        b"01",
+    ]);
+    let constraint = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Inactive)
+        .expect("json constraint");
+    let (constrained, trie_mask) = mask_for(&constraint, &vocab);
+    assert!(constrained);
+
+    // Brute-force check over every token in vocab.
+    for id in 0..u32::try_from(vocab.vocab_size()).expect("fits u32") {
+        let expected = if vocab.special_tokens().is_control(id) {
+            false
+        } else {
+            let bytes = vocab.token_bytes(id).expect("in range");
+            // Only whitespace followed by `{` can start a JSON object.
+            let mut started = false;
+            let mut ok = !bytes.is_empty();
+            for &b in bytes {
+                if !started {
+                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                        continue;
+                    }
+                    if b == b'{' {
+                        started = true;
+                        continue;
+                    }
+                    ok = false;
+                    break;
+                }
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'}') {
+                    // Valid right after `{`.
+                    if b == b'"' || b == b'}' {
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        };
+        assert_eq!(
+            trie_mask.allows(id),
+            expected,
+            "mismatch on token {id} {:?}",
+            vocab.token_bytes(id).map(String::from_utf8_lossy)
+        );
+    }
+    assert!(trie_mask.allows(tok_id(&vocab, b"{\"")));
+    assert!(!trie_mask.allows(tok_id(&vocab, b"true")));
+    assert!(!trie_mask.allows(EOS_ID));
+    assert!(!trie_mask.allows(EXTRA_CTRL_ID));
+}
+
+#[test]
+fn mask_cache_is_bounded() {
+    let mut cache = MaskCache::new(3);
+    for i in 0_u8..5 {
+        cache.insert(FsmStateKey::from_bytes(vec![i]), Arc::new(TokenBitmask::new(8)));
+    }
+    assert_eq!(cache.len(), 3);
+    assert!(cache.get(&FsmStateKey::from_bytes(vec![0])).is_none());
+    assert!(cache.get(&FsmStateKey::from_bytes(vec![1])).is_none());
+    assert!(cache.get(&FsmStateKey::from_bytes(vec![4])).is_some());
+}
+
+#[test]
+fn vocab_rejects_malformed_offsets() {
+    let err = VocabTable::from_flat(vec![1, 2], vec![1, 2], SpecialTokens::default());
+    assert!(matches!(err, Err(FsmError::InvalidVocab(_))));
+    let err = VocabTable::from_flat(vec![1], vec![0, 2], SpecialTokens::default());
+    assert!(matches!(err, Err(FsmError::InvalidVocab(_))));
+    let err = VocabTable::from_flat(
+        vec![b'a'],
+        vec![0, 1],
+        SpecialTokens { eos: vec![5], ..SpecialTokens::default() },
+    );
+    assert!(matches!(err, Err(FsmError::InvalidVocab(_))));
+}
+
+#[test]
+fn json_object_accepts_nested_valid_and_rejects_invalid_and_premature_eos() {
+    let vocab = build_vocab(&[b"} ", b"}x", b"\\n"]);
+    let mut c = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Inactive)
+        .expect("json constraint");
+    let sample = r#" {"a":"hi\n\"\\/\u0041","b":-0.5e+2,"c":[true,false,null,{"d":123}],"e":{}} "#;
+    for byte in sample.bytes() {
+        let (_, mask) = mask_for(&c, &vocab);
+        if !c.is_complete() {
+            assert!(!mask.allows(EOS_ID), "EOS must be forbidden before root }}");
+        }
+        let id = tok_id(&vocab, std::slice::from_ref(&byte));
+        assert!(mask.allows(id), "byte {:?} should be allowed", byte as char);
+        c.advance(id);
+    }
+    assert!(c.is_complete());
+    let (_, done_mask) = mask_for(&c, &vocab);
+    assert!(done_mask.allows(EOS_ID));
+    assert!(!done_mask.allows(tok_id(&vocab, b"x")));
+    c.advance(EOS_ID);
+    let (constrained, _) = mask_for(&c, &vocab);
+    assert!(!constrained);
+
+    // Reject unescaped control byte inside string and leading zero in number.
+    let mut s = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Inactive).expect("ok");
+    feed_and_assert_allowed(&mut s, &vocab, "{\"k\":\"");
+    let (_, str_mask) = mask_for(&s, &vocab);
+    assert!(!str_mask.allows(tok_id(&vocab, b"\n")));
+    assert!(!str_mask.allows(tok_id(&vocab, b"\x00")));
+
+    let mut n = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Inactive).expect("ok");
+    feed_and_assert_allowed(&mut n, &vocab, "{\"n\":0");
+    let (_, num_mask) = mask_for(&n, &vocab);
+    assert!(!num_mask.allows(tok_id(&vocab, b"1")));
+    assert!(num_mask.allows(tok_id(&vocab, b".")));
+    assert!(num_mask.allows(tok_id(&vocab, b"}")));
+}
+
+#[test]
+fn json_object_reasoning_preamble_transitions_on_think_close() {
+    let vocab = build_vocab(&[]);
+    let mut c = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Active).expect("ok");
+    let (constrained, m) = mask_for(&c, &vocab);
+    assert!(constrained);
+    assert!(!m.allows(EOS_ID));
+    assert!(m.allows(tok_id(&vocab, b"a")));
+    assert!(m.allows(THINK_CLOSE_ID));
+    c.advance(tok_id(&vocab, b"a"));
+    c.advance(THINK_CLOSE_ID);
+    let (_, body_mask) = mask_for(&c, &vocab);
+    assert!(body_mask.allows(tok_id(&vocab, b"{")));
+    assert!(!body_mask.allows(tok_id(&vocab, b"a")));
+    feed_and_assert_allowed(&mut c, &vocab, "{}");
+    assert!(c.is_complete());
+}
+
+#[test]
+fn schema_enforces_required_additional_false_duplicate_keys_and_types() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Weather",
+        "description": "Weather lookup",
+        "type": "object",
+        "properties": {
+            "city": { "type": "string" },
+            "unit": { "enum": ["c", "f"] },
+            "days": { "type": "integer" },
+            "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 2 }
+        },
+        "required": ["city", "unit"],
+        "additionalProperties": false
+    });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("schema compiles");
+
+    // Cannot close empty object when required keys are missing.
+    feed_and_assert_allowed(&mut c, &vocab, "{");
+    let (_, m) = mask_for(&c, &vocab);
+    assert!(!m.allows(tok_id(&vocab, b"}")));
+    assert!(!m.allows(EOS_ID));
+
+    // Undeclared property rejected on first byte.
+    feed_and_assert_allowed(&mut c, &vocab, "\"");
+    let (_, km) = mask_for(&c, &vocab);
+    assert!(km.allows(tok_id(&vocab, b"c")));
+    assert!(km.allows(tok_id(&vocab, b"u")));
+    assert!(km.allows(tok_id(&vocab, b"d")));
+    assert!(km.allows(tok_id(&vocab, b"t")));
+    assert!(!km.allows(tok_id(&vocab, b"z")));
+
+    feed_and_assert_allowed(&mut c, &vocab, "city\":\"Paris\"");
+    // Still missing required `unit`, so `}` forbidden.
+    let (_, m2) = mask_for(&c, &vocab);
+    assert!(!m2.allows(tok_id(&vocab, b"}")));
+    assert!(m2.allows(tok_id(&vocab, b",")));
+
+    // Duplicate `city` forbidden.
+    feed_and_assert_allowed(&mut c, &vocab, ",\"");
+    let (_, dup_m) = mask_for(&c, &vocab);
+    assert!(!dup_m.allows(tok_id(&vocab, b"c")));
+    assert!(dup_m.allows(tok_id(&vocab, b"u")));
+
+    feed_and_assert_allowed(&mut c, &vocab, "unit\":\"c\"");
+    let (_, ok_close) = mask_for(&c, &vocab);
+    assert!(ok_close.allows(tok_id(&vocab, b"}")));
+
+    // Integer forbids decimal point.
+    feed_and_assert_allowed(&mut c, &vocab, ",\"days\":3");
+    let (_, int_m) = mask_for(&c, &vocab);
+    assert!(!int_m.allows(tok_id(&vocab, b".")));
+    assert!(!int_m.allows(tok_id(&vocab, b"e")));
+
+    // Array minItems=1 forbids immediate `]`; maxItems=2 forbids 3rd item.
+    feed_and_assert_allowed(&mut c, &vocab, ",\"tags\":[");
+    let (_, arr0) = mask_for(&c, &vocab);
+    assert!(!arr0.allows(tok_id(&vocab, b"]")));
+    feed_and_assert_allowed(&mut c, &vocab, "\"a\",\"b\"");
+    let (_, arr2) = mask_for(&c, &vocab);
+    assert!(arr2.allows(tok_id(&vocab, b"]")));
+    assert!(!arr2.allows(tok_id(&vocab, b",")));
+    feed_and_assert_allowed(&mut c, &vocab, "]}");
+    assert!(c.is_complete());
+    assert!(mask_for(&c, &vocab).1.allows(EOS_ID));
+}
+
+#[test]
+fn schema_supports_const_anyof_oneof_defs_and_ref() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({
+        "$defs": {
+            "kind": { "const": "ok" },
+            "payload": {
+                "anyOf": [
+                    { "type": "null" },
+                    { "type": "object", "properties": { "v": { "oneOf": [{"type": "integer"}, {"type": "boolean"}] } }, "required": ["v"], "additionalProperties": false }
+                ]
+            }
+        },
+        "type": "object",
+        "properties": {
+            "kind": { "$ref": "#/$defs/kind" },
+            "data": { "$ref": "#/$defs/payload" }
+        },
+        "required": ["kind", "data"],
+        "additionalProperties": false
+    });
+    let mut c1 = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive).expect("ok");
+    feed_and_assert_allowed(&mut c1, &vocab, r#"{"kind":"ok","data":null}"#);
+    assert!(c1.is_complete());
+
+    let mut c2 = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive).expect("ok");
+    feed_and_assert_allowed(&mut c2, &vocab, r#"{"kind":"ok","data":{"v":true}}"#);
+    assert!(c2.is_complete());
+}
+
+#[test]
+fn schema_honestly_rejects_unsupported_keywords_and_cyclic_refs() {
+    let vocab = build_vocab(&[]);
+    for bad in [
+        json!({ "type": "string", "pattern": "^a+$" }),
+        json!({ "allOf": [{ "type": "object" }] }),
+        json!({ "not": { "type": "null" } }),
+        json!({ "type": "integer", "minimum": 0 }),
+    ] {
+        let res = JsonSchemaConstraint::new(Arc::clone(&vocab), &bad, ReasoningPreamble::Inactive);
+        assert!(matches!(res, Err(FsmError::UnsupportedKeyword(_))), "expected UnsupportedKeyword for {bad}");
+    }
+    let cyclic = json!({
+        "$defs": {
+            "a": { "$ref": "#/$defs/b" },
+            "b": { "$ref": "#/$defs/a" }
+        },
+        "$ref": "#/$defs/a"
+    });
+    let res = JsonSchemaConstraint::new(Arc::clone(&vocab), &cyclic, ReasoningPreamble::Inactive);
+    assert!(matches!(res, Err(FsmError::CyclicRef(_))));
+
+    let external = json!({ "$ref": "https://example.com/schema.json" });
+    let res = JsonSchemaConstraint::new(Arc::clone(&vocab), &external, ReasoningPreamble::Inactive);
+    assert!(matches!(res, Err(FsmError::InvalidRef(_))));
+}
+
+fn sample_tools() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "get_weather".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "city": { "type": "string" },
+                    "days": { "type": "integer" }
+                },
+                "required": ["city"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "ping".to_owned(),
+            parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
+        },
+    ]
+}
+
+#[test]
+fn qwen4_tool_choice_forces_tags_enforces_required_and_unconstrains() {
+    let vocab = build_vocab(&[]);
+    let tools = sample_tools();
+    let mut c = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Qwen4,
+        &tools,
+        &ToolChoiceMode::Named("get_weather".to_owned()),
+        ReasoningPreamble::Active,
+    )
+    .expect("qwen constraint");
+
+    // Reasoning forbids EOS until </think>.
+    let (constrained, m_think) = mask_for(&c, &vocab);
+    assert!(constrained);
+    assert!(!m_think.allows(EOS_ID));
+    assert!(m_think.allows(THINK_CLOSE_ID));
+    c.advance(THINK_CLOSE_ID);
+
+    // Singleton forced <tool_call>.
+    let (_, m_open) = mask_for(&c, &vocab);
+    assert_eq!(m_open.single_allowed(), Some(TOOL_OPEN_ID));
+    c.advance(TOOL_OPEN_ID);
+
+    feed_and_assert_allowed(&mut c, &vocab, "\n<function=get_weather>\n");
+    // Missing required `city`, so `</function>` is forbidden after `<`.
+    feed_and_assert_allowed(&mut c, &vocab, "<");
+    let (_, tag_m) = mask_for(&c, &vocab);
+    assert!(tag_m.allows(tok_id(&vocab, b"p")));
+    assert!(!tag_m.allows(tok_id(&vocab, b"/")));
+
+    feed_and_assert_allowed(&mut c, &vocab, "parameter=city>\nParis\n</parameter>\n");
+    feed_and_assert_allowed(&mut c, &vocab, "<parameter=days>\n3\n</parameter>\n");
+    feed_and_assert_allowed(&mut c, &vocab, "</function>\n");
+
+    // Singleton forced </tool_call>.
+    let (_, m_close) = mask_for(&c, &vocab);
+    assert_eq!(m_close.single_allowed(), Some(TOOL_CLOSE_ID));
+    c.advance(TOOL_CLOSE_ID);
+
+    assert!(c.is_complete());
+    let (still_constrained, _) = mask_for(&c, &vocab);
+    assert!(!still_constrained);
+
+    // Required mode allows either tool.
+    let mut req = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Qwen4,
+        &tools,
+        &ToolChoiceMode::Required,
+        ReasoningPreamble::Inactive,
+    )
+    .expect("required qwen constraint");
+    assert_eq!(mask_for(&req, &vocab).1.single_allowed(), Some(TOOL_OPEN_ID));
+    req.advance(TOOL_OPEN_ID);
+    feed_and_assert_allowed(&mut req, &vocab, "\n<function=ping>\n</function>\n");
+    assert_eq!(mask_for(&req, &vocab).1.single_allowed(), Some(TOOL_CLOSE_ID));
+    req.advance(TOOL_CLOSE_ID);
+    assert!(!mask_for(&req, &vocab).0);
+}
+
+#[test]
+fn inkling_tool_choice_forces_header_schema_payload_and_unconstrains() {
+    let vocab = build_vocab(&[]);
+    let tools = sample_tools();
+    let mut c = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Inkling,
+        &tools,
+        &ToolChoiceMode::Required,
+        ReasoningPreamble::Inactive,
+    )
+    .expect("inkling constraint");
+
+    assert_eq!(mask_for(&c, &vocab).1.single_allowed(), Some(INK_MODEL_ID));
+    c.advance(INK_MODEL_ID);
+    feed_and_assert_allowed(&mut c, &vocab, "get_weather");
+    feed_token_assert_allowed(&mut c, &vocab, INK_INVOKE_ID);
+
+    feed_and_assert_allowed(&mut c, &vocab, r#"{"name":"get_weather","args":{"city":"Tokyo"}}"#);
+    assert_eq!(mask_for(&c, &vocab).1.single_allowed(), Some(INK_END_ID));
+    c.advance(INK_END_ID);
+    assert!(c.is_complete());
+    assert!(!mask_for(&c, &vocab).0);
+
+    // Named mode rejects the other tool's first byte.
+    let mut named = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Inkling,
+        &tools,
+        &ToolChoiceMode::Named("ping".to_owned()),
+        ReasoningPreamble::Inactive,
+    )
+    .expect("named inkling constraint");
+    named.advance(INK_MODEL_ID);
+    let (_, name_mask) = mask_for(&named, &vocab);
+    assert!(name_mask.allows(tok_id(&vocab, b"p")));
+    assert!(!name_mask.allows(tok_id(&vocab, b"g")));
+    feed_and_assert_allowed(&mut named, &vocab, "ping");
+    feed_token_assert_allowed(&mut named, &vocab, INK_INVOKE_ID);
+    feed_and_assert_allowed(&mut named, &vocab, r#"{"name":"ping","args":{}}"#);
+    assert_eq!(mask_for(&named, &vocab).1.single_allowed(), Some(INK_END_ID));
+    named.advance(INK_END_ID);
+    assert!(!mask_for(&named, &vocab).0);
+}
+
+#[test]
+fn mtp4_speculative_rollback_matches_fresh_fsm_bit_for_bit() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({
+        "type": "object",
+        "properties": { "a": { "type": "integer" }, "b": { "type": "string" } },
+        "required": ["a"],
+        "additionalProperties": false
+    });
+    let mut spec = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("schema ok");
+    feed_and_assert_allowed(&mut spec, &vocab, "{\"");
+    let cp = spec.checkpoint();
+
+    // Advance 4 speculative tokens, then roll back.
+    for byte in b"a\":1" {
+        spec.advance(tok_id(&vocab, std::slice::from_ref(byte)));
+    }
+    spec.rollback(cp);
+
+    // Replay a different valid path and compare bit-for-bit against a fresh FSM.
+    let mut fresh = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("schema ok");
+    feed_and_assert_allowed(&mut fresh, &vocab, "{\"");
+
+    for byte in b"b\":\"hi\",\"a\":42}" {
+        let (_, m_spec) = mask_for(&spec, &vocab);
+        let (_, m_fresh) = mask_for(&fresh, &vocab);
+        assert_eq!(m_spec, m_fresh);
+        let id = tok_id(&vocab, std::slice::from_ref(byte));
+        spec.advance(id);
+        fresh.advance(id);
+    }
+    assert_eq!(mask_for(&spec, &vocab), mask_for(&fresh, &vocab));
+}
+
+#[test]
+fn sampler_distribution_masked_integrates_with_fsm_constraints() {
+    let vocab = build_vocab(&[]);
+    let sampler = Sampler::default();
+    let mut scratch = SamplerScratch::new(64);
+    let json_c = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Inactive).expect("ok");
+    let (_, json_mask) = mask_for(&json_c, &vocab);
+    let mut logits = vec![1.0_f32; vocab.vocab_size()];
+    let dist = sampler
+        .distribution_masked(&mut logits, &json_mask, &mut scratch)
+        .expect("non-empty allowed distribution");
+    assert!(dist.prob(tok_id(&vocab, b"{")) > 0.0);
+    assert_eq!(dist.prob(tok_id(&vocab, b"a")).to_bits(), 0.0_f64.to_bits());
+    assert_eq!(dist.prob(EOS_ID).to_bits(), 0.0_f64.to_bits());
+
+    let tool_c = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Qwen4,
+        &sample_tools(),
+        &ToolChoiceMode::Named("ping".to_owned()),
+        ReasoningPreamble::Inactive,
+    )
+    .expect("ok");
+    let (_, tool_mask) = mask_for(&tool_c, &vocab);
+    let mut logits = vec![0.0_f32; vocab.vocab_size()];
+    let dist = sampler
+        .distribution_masked(&mut logits, &tool_mask, &mut scratch)
+        .expect("singleton tool_open");
+    assert_eq!(dist.prob(TOOL_OPEN_ID).to_bits(), 1.0_f64.to_bits());
+
+    let err = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Qwen4,
+        &sample_tools(),
+        &ToolChoiceMode::Named("missing".to_owned()),
+        ReasoningPreamble::Inactive,
+    );
+    assert!(matches!(err, Err(FsmError::UnknownTool(_))));
+    let err = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Qwen4,
+        &[],
+        &ToolChoiceMode::Required,
+        ReasoningPreamble::Inactive,
+    );
+    assert!(matches!(err, Err(FsmError::EmptyToolList)));
+}

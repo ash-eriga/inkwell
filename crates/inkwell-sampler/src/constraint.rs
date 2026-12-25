@@ -46,6 +46,21 @@ impl TokenBitmask {
         self.words.fill(0);
     }
 
+    /// Copy mask bits from `other`, truncating or zero-padding if sizes differ.
+    pub(crate) fn copy_from(&mut self, other: &Self) {
+        let shared = self.words.len().min(other.words.len());
+        self.words[..shared].copy_from_slice(&other.words[..shared]);
+        if self.words.len() > shared {
+            self.words[shared..].fill(0);
+        }
+        let tail = self.vocab_size % WORD_BITS;
+        if tail != 0 {
+            if let Some(last) = self.words.last_mut() {
+                *last &= (1 << tail) - 1;
+            }
+        }
+    }
+
     /// Allow `id`; ids past the vocabulary are ignored.
     pub fn set(&mut self, id: u32) {
         if (id as usize) < self.vocab_size {
