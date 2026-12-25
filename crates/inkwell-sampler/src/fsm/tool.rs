@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::json::ReasoningPreamble;
 use super::schema::MultiStepper;
 use super::schema_compile::{compile_inkling_payload, compile_tool_params, CompiledSchema};
-use super::tool_qwen::{QwenBodyStepper, QwenToolDef};
+use super::tool_qwen::{validate_qwen_param_names, QwenBodyStepper, QwenToolDef};
 use super::vocab::{ByteStepper, FsmStateKey, MaskCache, StepStatus, VocabTable};
 use super::FsmError;
 use crate::{TokenBitmask, TokenConstraint};
@@ -201,7 +201,11 @@ impl ToolChoiceConstraint {
         }
         let compiled = tools
             .iter()
-            .map(|t| Ok(QwenToolDef { name: t.name.as_bytes().to_vec(), params: compile_tool_params(&t.parameters)? }))
+            .map(|t| {
+                let params = compile_tool_params(&t.parameters)?;
+                validate_qwen_param_names(&params)?;
+                Ok(QwenToolDef { name: t.name.as_bytes().to_vec(), params })
+            })
             .collect::<Result<Vec<_>, FsmError>>()?;
         let phase = match preamble {
             ReasoningPreamble::Active => ToolPhase::InReasoning,

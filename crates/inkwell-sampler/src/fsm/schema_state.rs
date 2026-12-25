@@ -2,7 +2,7 @@
 
 use super::json::{is_json_ws, is_simple_escape, JsonStepper, Utf8State};
 use super::schema_compile::{AdditionalProps, CompiledSchema, SchemaId, SchemaNode};
-use super::schema_key::KeyState;
+use super::schema_key::{KeyBuf, KeyState};
 use super::vocab::StepStatus;
 
 /// Compact bitset tracking which declared object properties have been seen.
@@ -77,7 +77,7 @@ pub(crate) enum Frame {
     Num { kind: NumKind, state: NumState },
     Enum { schema: SchemaId, buf: Vec<u8> },
     Array { schema: SchemaId, count: usize, stage: ArrStage },
-    Object { schema: SchemaId, seen: PropBits, key_buf: Vec<u8>, stage: ObjStage },
+    Object { schema: SchemaId, seen: PropBits, key_buf: KeyBuf, stage: ObjStage },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +268,7 @@ impl SchemaBranch {
             SchemaNode::Object { properties, .. } if byte == b'{' => {
                 self.frames.push(Frame::Object {
                     schema: id, seen: PropBits::new(properties.len()),
-                    key_buf: Vec::new(), stage: ObjStage::Start,
+                    key_buf: KeyBuf::default(), stage: ObjStage::Start,
                 });
                 StepOutcome::Accepted
             }
@@ -378,7 +378,7 @@ impl SchemaBranch {
         schema: &CompiledSchema,
         sid: SchemaId,
         mut seen: PropBits,
-        mut key_buf: Vec<u8>,
+        mut key_buf: KeyBuf,
         stage: ObjStage,
         byte: u8,
     ) -> StepOutcome {
@@ -408,7 +408,7 @@ impl SchemaBranch {
                 StepOutcome::Accepted
             }
             ObjStage::InKey(key_state) if key_state.is_closing_quote(byte) => {
-                let matched = properties.iter().position(|p| p.name.as_bytes() == key_buf.as_slice());
+                let matched = properties.iter().position(|p| key_buf.equals(p.name.as_bytes()));
                 let next_schema = match matched {
                     Some(idx) if seen.get(idx) => return StepOutcome::Rejected,
                     Some(idx) => { seen.set(idx); properties[idx].schema }
@@ -473,7 +473,7 @@ impl SchemaBranch {
                 }
                 Frame::Object { schema, seen, key_buf, stage } => {
                     out.push(8); push_u32(out, *schema); seen.encode(out);
-                    push_u32(out, key_buf.len()); out.extend_from_slice(key_buf);
+                    push_u32(out, key_buf.len()); key_buf.encode_bytes(out);
                     match stage {
                         ObjStage::Start => out.push(0),
                         ObjStage::NeedKey => out.push(1),

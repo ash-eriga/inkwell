@@ -1,5 +1,7 @@
 //! JSON Schema validator and IR compiler for [`super::JsonSchemaConstraint`].
 
+use std::sync::Arc;
+
 use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
@@ -43,7 +45,7 @@ pub(crate) enum SchemaNode {
 /// Compiled schema graph ready for byte-level execution.
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledSchema {
-    pub(crate) nodes: Vec<SchemaNode>,
+    pub(crate) nodes: Arc<[SchemaNode]>,
     pub(crate) root: SchemaId,
     pub(crate) any_id: SchemaId,
 }
@@ -61,7 +63,7 @@ pub(crate) struct ToolParamSchema {
 pub(crate) fn compile_schema(root_doc: &Value) -> Result<CompiledSchema, FsmError> {
     let mut compiler = Compiler::new(root_doc);
     let root = compiler.compile_node(root_doc)?;
-    let schema = CompiledSchema { nodes: compiler.nodes, root, any_id: compiler.any_id };
+    let schema = CompiledSchema { nodes: Arc::from(compiler.nodes), root, any_id: compiler.any_id };
     check_expansion_budget(&schema)?;
     Ok(schema)
 }

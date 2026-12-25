@@ -73,6 +73,24 @@ impl MultiStepper {
         live + snapshots
     }
 
+    #[cfg(test)]
+    pub(crate) fn retained_key_bytes(&self) -> usize {
+        let mut ptrs = Vec::new();
+        for branch in &self.branches {
+            branch.collect_key_node_ptrs(&mut ptrs);
+        }
+        for undo in &self.undo {
+            if let MultiUndo::Snapshot(prev) = undo {
+                for branch in prev {
+                    branch.collect_key_node_ptrs(&mut ptrs);
+                }
+            }
+        }
+        ptrs.sort_unstable();
+        ptrs.dedup();
+        ptrs.len() * super::schema_key::KeyBuf::node_bytes()
+    }
+
     fn live_snapshot(&self) -> Vec<SchemaBranch> {
         self.branches.iter().map(SchemaBranch::scratch_clone).collect()
     }
@@ -278,6 +296,11 @@ impl JsonSchemaConstraint {
     #[cfg(test)]
     pub(crate) fn retained_branch_undo_entries(&self) -> usize {
         self.stepper.retained_branch_undo_entries()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_key_bytes(&self) -> usize {
+        self.stepper.retained_key_bytes()
     }
 }
 

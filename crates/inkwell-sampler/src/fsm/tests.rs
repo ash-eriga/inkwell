@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{json, Map, Value};
 
 use super::schema_state::{Frame, SchemaBranch};
 use super::{
@@ -23,6 +23,20 @@ impl SchemaBranch {
 
     pub(crate) fn retained_undo_entries(&self) -> usize {
         self.undo.len()
+    }
+
+    pub(crate) fn collect_key_node_ptrs(&self, out: &mut Vec<usize>) {
+        let collect = |frames: &[Frame], out: &mut Vec<usize>| {
+            for frame in frames {
+                if let Frame::Object { key_buf, .. } = frame {
+                    key_buf.collect_node_ptrs(out);
+                }
+            }
+        };
+        collect(&self.frames, out);
+        for (frames, _) in &self.undo {
+            collect(frames, out);
+        }
     }
 }
 use crate::{Sampler, SamplerScratch, TokenBitmask, TokenConstraint};
@@ -1137,6 +1151,116 @@ fn tool_choice_long_arguments_retain_linear_state_and_rollback() {
     assert_eq!(mask_for(&inkling, &vocab).1.single_allowed(), Some(INK_END_ID));
     inkling.advance(INK_END_ID);
     assert!(inkling.is_complete());
+}
+
+#[test]
+fn schema_surrogate_key_escape_prunes_impossible_high_nibbles() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({
+        "type": "object",
+        "properties": { "\u{1F600}": { "type": "integer" } },
+        "required": ["\u{1F600}"],
+        "additionalProperties": false
+    });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("emoji key schema compiles");
+    feed_and_assert_allowed(&mut c, &vocab, "{\"\\u");
+    let (_, mask) = mask_for(&c, &vocab);
+    assert!(mask.allows(tok_id(&vocab, b"D")), "high surrogate D83D starts with D");
+    assert!(!mask.allows(tok_id(&vocab, b"0")), "0 cannot reach high surrogate D83D");
+
+    feed_and_assert_allowed(&mut c, &vocab, "D83D\\uDE00");
+    feed_and_assert_allowed(&mut c, &vocab, "\":1}");
+    assert!(c.is_complete());
+}
+
+#[test]
+fn schema_long_extra_key_retained_bytes_grow_linearly_and_roll_back() {
+    let vocab = build_vocab(&[]);
+    let schema = json!({ "type": "object" });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("object schema compiles");
+    feed_and_assert_allowed(&mut c, &vocab, "{\"");
+    let start = c.checkpoint();
+    let x = tok_id(&vocab, b"x");
+    for _ in 0..1024 {
+        c.advance(x);
+    }
+    let small = c.retained_key_bytes();
+    for _ in 0..3072 {
+        c.advance(x);
+    }
+    let large = c.retained_key_bytes();
+    assert!(
+        large <= small * 4 + 256,
+        "retained key bytes must grow linearly: {small} at 1K -> {large} at 4K"
+    );
+
+    let before_close = c.checkpoint();
+    let before_mask = mask_for(&c, &vocab);
+    feed_and_assert_allowed(&mut c, &vocab, "\":1}");
+    assert!(c.is_complete());
+    c.rollback(before_close);
+    assert!(!c.is_complete());
+    assert_eq!(mask_for(&c, &vocab), before_mask, "rollback restores long key state");
+    feed_and_assert_allowed(&mut c, &vocab, "\":2}");
+    assert!(c.is_complete());
+    c.rollback(start);
+    feed_and_assert_allowed(&mut c, &vocab, "k\":3}");
+    assert!(c.is_complete(), "rollback to start restores empty key state");
+}
+
+#[test]
+fn qwen4_rejects_unrepresentable_parameter_names_but_inkling_accepts_them() {
+    let vocab = build_vocab(&[]);
+    let params = |names: &[&str]| -> Value {
+        let mut props = Map::new();
+        for &name in names {
+            props.insert(name.to_owned(), json!({ "type": "string" }));
+        }
+        let mut root = Map::new();
+        root.insert("type".to_owned(), json!("object"));
+        root.insert("properties".to_owned(), Value::Object(props));
+        root.insert("required".to_owned(), json!(names));
+        root.insert("additionalProperties".to_owned(), json!(false));
+        Value::Object(root)
+    };
+    for name in ["", "a>b", "a\nb", "a\rb"] {
+        let tools = vec![ToolSpec { name: "t".to_owned(), parameters: params(&[name]) }];
+        let err = ToolChoiceConstraint::new(
+            Arc::clone(&vocab),
+            ToolDialect::Qwen4,
+            &tools,
+            &ToolChoiceMode::Named("t".to_owned()),
+            ReasoningPreamble::Inactive,
+        );
+        assert!(
+            matches!(err, Err(FsmError::InvalidSchema(_))),
+            "Qwen4 must reject unrepresentable parameter name {name:?}"
+        );
+    }
+
+    let names = ["a>b", "", "a\nb", "a\rb"];
+    let tools = vec![ToolSpec { name: "t".to_owned(), parameters: params(&names) }];
+    let mut c = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Inkling,
+        &tools,
+        &ToolChoiceMode::Named("t".to_owned()),
+        ReasoningPreamble::Inactive,
+    )
+    .expect("Inkling represents these parameter names in JSON");
+    c.advance(INK_MODEL_ID);
+    feed_and_assert_allowed(&mut c, &vocab, "t");
+    c.advance(INK_INVOKE_ID);
+    feed_and_assert_allowed(
+        &mut c,
+        &vocab,
+        r#"{"name":"t","args":{"a>b":"x","":"y","a\nb":"z","a\rb":"w"}}"#,
+    );
+    assert_eq!(mask_for(&c, &vocab).1.single_allowed(), Some(INK_END_ID));
+    c.advance(INK_END_ID);
+    assert!(c.is_complete());
 }
 
 #[test]

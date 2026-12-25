@@ -5,6 +5,7 @@ use std::sync::Arc;
 use super::schema::MultiStepper;
 use super::schema_compile::{AdditionalProps, CompiledSchema, SchemaNode, ToolParamSchema};
 use super::schema_state::PropBits;
+use super::FsmError;
 use super::vocab::{ByteStepper, StepStatus};
 
 const FUNC_PREFIX: &[u8] = b"\n<function=";
@@ -184,7 +185,7 @@ impl QwenBodyStepper {
             ParamValKind::Raw
         } else {
             let sub = Arc::new(CompiledSchema {
-                nodes: params.compiled.nodes.clone(),
+                nodes: Arc::clone(&params.compiled.nodes),
                 root: sid,
                 any_id: params.compiled.any_id,
             });
@@ -368,6 +369,19 @@ fn step_param_json(tool_idx: usize, seen: &SeenParams, stepper: &MultiStepper, b
     } else {
         Some(QwenState::ParamJson { tool_idx, seen: seen.clone(), stepper: Box::new(next) })
     }
+}
+
+/// Qwen4 XML parameter keys cannot contain empty text, CR/LF, or `>`.
+pub(crate) fn validate_qwen_param_names(params: &ToolParamSchema) -> Result<(), FsmError> {
+    for prop in &params.properties {
+        if prop.name.is_empty() || prop.name.contains(['\n', '\r', '>']) {
+            return Err(FsmError::InvalidSchema(format!(
+                "Qwen4 cannot represent tool parameter name {:?}",
+                prop.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn is_raw_string_schema(compiled: &CompiledSchema, sid: usize) -> bool {
