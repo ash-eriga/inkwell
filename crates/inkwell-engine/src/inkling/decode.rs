@@ -18,10 +18,10 @@ impl InklingEngine {
     /// # Errors
     /// CUDA failures or context exhaustion.
     pub(super) fn feed(&mut self, id: u32, head: Head) -> Result<Option<Vec<f32>>> {
-        let cap = self.kv_cap.iter().copied().fold(self.max_ctx, usize::min);
-        if !position_fits_context(cap, self.cfg.ctx_train as usize, self.pos as usize) {
+        if !position_fits_context(self.max_ctx, self.cfg.ctx_train as usize, self.pos as usize) {
             return Err(Error::Invalid("context exhausted".into()));
         }
+        let swa_row = self.reserve_swa_rows(1)?;
         // embedding row -> f32 -> rms x tok_norm (host, once per token)
         let off = self.ws.embed_off + id as usize * 4608;
         let row = self
@@ -42,8 +42,9 @@ impl InklingEngine {
         self.bank_next = 0;
         self.bank_out_ix = 0;
 
-        // position scalar for the KV appends
-        let ipos = self.pos.to_le_bytes().to_vec();
+        // position scalars for the KV appends: full attention | SWA arena row
+        let mut ipos = self.pos.to_le_bytes().to_vec();
+        ipos.extend_from_slice(&u32::try_from(swa_row).unwrap_or(u32::MAX).to_le_bytes());
         Self::h2d(&mut self.up, &self.stream, &[(self.sc.pos_dev, ipos)])?;
 
         // whole-token graph: all 48 visits and the head replay with one host
@@ -281,10 +282,12 @@ impl InklingEngine {
     }
 
     /// Write the whole-token graph's per-visit scalar slices (tau | nkv |
-    /// kvoff) for the current position: the graph's queued scalar nodes
-    /// read pinned staging at execution, one 16 B slice per visit index.
+    /// kvoff | SWA append row) for the current position: the graph's queued
+    /// scalar nodes read pinned staging at execution, one 16 B slice per
+    /// visit index.
     fn stage_visit_scalars(&mut self) {
         let pos = self.pos;
+        let swa_row = self.swa_row();
         for (v, &(layer, _)) in self.visits.iter().enumerate() {
             let is_swa = !self.cfg.is_full_attn(layer);
             let n_kv: usize = if is_swa {
@@ -301,8 +304,9 @@ impl InklingEngine {
             }
             self.stage.write_u32(vs + 4, u32::try_from(n_kv).unwrap_or(u32::MAX));
             if is_swa {
-                let kv_off = swa_window_start(pos as usize, n_kv) * 256;
-                self.stage.write_u32(vs + 8, u32::try_from(kv_off / 256).unwrap_or(u32::MAX));
+                let first_row = swa_window_start(swa_row, n_kv);
+                self.stage.write_u32(vs + 8, u32::try_from(first_row).unwrap_or(u32::MAX));
+                self.stage.write_u32(vs + 12, u32::try_from(swa_row).unwrap_or(u32::MAX));
             }
         }
     }

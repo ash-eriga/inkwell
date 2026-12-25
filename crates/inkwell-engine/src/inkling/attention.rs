@@ -48,6 +48,13 @@ impl InklingEngine {
         let tau_ref = if self.token_mode { &tok_tau } else { &self.sc.tau_dev };
         let nkv_ref = if self.token_mode { &tok_nkv } else { &self.nkv_dev };
         let kvoff_ref = if self.token_mode { &tok_kvoff } else { &self.kvoff_dev };
+        // KV append row: SWA arenas are addressed relative to `swa_base`,
+        // which moves after a capture, so the row stays a device scalar
+        let kvpos = match (is_swa, self.token_mode) {
+            (false, _) => erng(&self.sc.pos_dev, 0, 1),
+            (true, true) => erng(&self.tok_dev, v * 4 + 3, 1),
+            (true, false) => erng(&self.sc.pos_dev, 1, 1),
+        };
         if !self.token_mode {
             if !is_swa {
                 sys::memcpy_async(
@@ -184,7 +191,7 @@ impl InklingEngine {
             0,
             1024,
             &self.sc.qkvr_out,
-            &self.sc.pos_dev,
+            &kvpos,
             Some(&self.kv_k[v]),
             Some(&self.kv_v[v]),
             cap,

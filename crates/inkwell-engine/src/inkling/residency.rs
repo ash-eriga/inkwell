@@ -7,18 +7,25 @@ use super::scratch::{OwnedAllocs, OwnedPinned};
 use super::expert_copy::{geom_proj_base, copy_expert};
 use super::helpers::fused_dev_pager;
 
+/// VRAM left beside an explicitly sized pool for the pager tables.
+const POOL_TABLE_HEADROOM: usize = 64 << 20;
+
 /// How many pool slots to allocate. Env override `INKWELL_POOL_MB` (absolute)
 /// else free VRAM after the fixed allocations minus `INKWELL_POOL_RESERVE_MB`
-/// (desktop margin), capped at one slot per expert.
+/// (desktop margin), capped at one slot per expert. Chunked prefill is already
+/// allocated here, so free VRAM excludes it; an override that no longer fits
+/// beside it shrinks instead of failing the load.
 pub(super) fn pool_bytes(slot_stride: usize) -> usize {
     let n_experts: usize = 24 * 128;
     let cap = n_experts.saturating_mul(slot_stride);
     let resources = inkwell_core::runtime_config::RuntimeConfig::global().ok().map(inkwell_core::runtime_config::RuntimeConfig::resources);
+    let info = sys::device_info(0).ok();
     if let Some(mib) = resources.and_then(|cfg| cfg.pool_mb) {
-        return (mib << 20).min(cap);
+        let room = info.map_or(usize::MAX, |i| i.free_mem.saturating_sub(POOL_TABLE_HEADROOM));
+        return (mib << 20).min(cap).min(room);
     }
     let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1504) << 20;
-    let free = sys::device_info(0).map_or(0, |i| i.free_mem);
+    let free = info.map_or(0, |i| i.free_mem);
     // 90% cap: free_mem drifts (desktop spikes, internal driver pools) and a
     // failed pool alloc aborts the load
     free.saturating_sub(reserve).min(free / 10 * 9).min(cap).max(slot_stride)
@@ -62,6 +69,16 @@ pub(super) fn expert_geom(e: &inkwell_st::ExpertDesc, host_off: usize) -> Result
     }
     let down_off = off[6];
     Ok(ExpertGeom { gate, up, down, off, down_off, host_off, bytes: cur })
+}
+
+/// Largest slot stride of any layer region, from the checkpoint geometry
+/// alone: what one chunked-prefill staging slot must hold.
+pub(super) fn max_slot_stride(md: &ModelDir) -> Result<usize> {
+    let mut bytes = 1;
+    for e in &md.experts {
+        bytes = expert_geom(e, 0)?.bytes.max(bytes);
+    }
+    Ok(bytes.next_multiple_of(256))
 }
 
 /// The VRAM expert pool: one device arena split into per-layer regions of

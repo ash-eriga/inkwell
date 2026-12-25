@@ -27,6 +27,7 @@ impl InklingEngine {
             return Err(Error::Invalid("chunk prefill slice size".into()));
         }
         let pos0 = self.pos;
+        let swa_row0_i = i32_of(self.reserve_swa_rows(c)?)?;
         // Embedding rows -> f32 -> rms x tok_norm on the host (same as feed).
         let mut emb = Vec::with_capacity(c * EMB);
         for &id in ids {
@@ -294,6 +295,9 @@ impl InklingEngine {
             } else {
                 (1.0 / 3.0, 0)
             };
+            // Arena row of the chunk's first token; causality, the window and
+            // the relative bias only use row differences.
+            let row0_i = if is_swa { swa_row0_i } else { pos0_i };
             // SAFETY: k/v projections hold C*1024 f32; conv state has 6*1024
             // f32; kdst/vdst are the visit's F16 arenas sized cap*8*128 halves.
             unsafe {
@@ -301,7 +305,7 @@ impl InklingEngine {
                     ch.k_proj.as_f32(), ch.v_proj.as_f32(), dynkv_ptr,
                     g.k_conv_dev.as_f32(), g.v_conv_dev.as_f32(),
                     self.kv_conv[v].as_f32(), self.kv_k[v].as_ptr(), self.kv_v[v].as_ptr(),
-                    i32_of(self.kv_cap[v])?, pos0_i, c_i, conv_scale, self.cfg.qk_clip,
+                    i32_of(self.kv_cap[v])?, row0_i, c_i, conv_scale, self.cfg.qk_clip,
                     128, 8, self.stream.raw(),
                 );
             }
@@ -324,7 +328,7 @@ impl InklingEngine {
                 inkwell_prefill_attn(
                     self.kv_k[v].as_const_ptr(), self.kv_v[v].as_const_ptr(),
                     ch.q_proj.as_f32(), ch.bias.as_f32(), ch.attn_out.as_f32(),
-                    c_i, pos0_i, 24, 8, i32_of(self.kv_cap[v])?, swa_win, ATTN_SCALE,
+                    c_i, row0_i, 24, 8, i32_of(self.kv_cap[v])?, swa_win, ATTN_SCALE,
                     self.stream.raw(),
                 );
                 inkwell_prefill_gate_mul(

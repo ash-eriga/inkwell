@@ -130,9 +130,9 @@ impl InklingEngine {
                 self.stage.write_f32(ST_TAU, &[tau]);
             }
             self.stage.write_u32(ST_NKV, u32::try_from(n_kv).unwrap_or(u32::MAX));
-            let kv_off = if is_swa { swa_window_start(pos as usize, n_kv) * 256 } else { 0 };
             if is_swa {
-                self.stage.write_u32(ST_KVOFF, u32::try_from(kv_off / 256).unwrap_or(u32::MAX));
+                let first_row = swa_window_start(self.swa_row(), n_kv);
+                self.stage.write_u32(ST_KVOFF, u32::try_from(first_row).unwrap_or(u32::MAX));
             }
         }
         // boundary layers push the pre-attention residual onto the block
