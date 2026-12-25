@@ -27,6 +27,8 @@ mod helpers;
 
 pub use weights::bf16_to_f32;
 
+use std::sync::Arc;
+
 use inkwell_core::{Error, InklingConfig, Result};
 use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
 use inkwell_tokenizer::Tokenizer;
@@ -73,7 +75,7 @@ pub struct InklingEngine {
     /// per-slot device conv triplets for the attn-post / ffn-post regions
     conv_a: Vec<DeviceSlice>,
     conv_f: Vec<DeviceSlice>,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     eos: u32,
     pos: u32,
     prefix: Option<prefix::Checkpoint>,
@@ -265,7 +267,7 @@ impl InklingEngine {
 
     /// The tokenizer (GGUF tables, no BOS for this model).
     #[must_use]
-    pub fn tokenizer(&self) -> &Tokenizer {
+    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
         &self.tokenizer
     }
 

@@ -388,7 +388,7 @@ impl InklingEngine {
             chunk,
             conv_a,
             conv_f,
-            tokenizer,
+            tokenizer: std::sync::Arc::new(tokenizer),
             eos,
             pos: 0,
             prefix: Some(prefix),

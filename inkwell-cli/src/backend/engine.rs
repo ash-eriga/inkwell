@@ -1,4 +1,4 @@
-use super::boundary::stream_boundary;
+use super::boundary::StopScanner;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use inkwell_core::ModelKind;
@@ -185,6 +185,14 @@ impl Backend for EngineBackend {
         Ok(self.engine.tokenize(text, special))
     }
 
+    #[cfg(feature = "server")]
+    fn shared_encoder(&self) -> super::SharedEncoder {
+        let tokenizer = self.engine.shared_tokenizer();
+        super::SharedEncoder::new(move |text, special| {
+            Ok(if special { tokenizer.encode_with_special(text) } else { tokenizer.encode(text) })
+        })
+    }
+
     fn eos_id(&self) -> u32 {
         self.engine.eos_id()
     }
@@ -265,13 +273,7 @@ impl Backend for EngineBackend {
         self.engine.profile_start();
         let eos = self.engine.eos_id();
         let eot = params.chat_mode.then(|| self.engine.token_id("<|endoftext|>")).flatten();
-        let holdback = params
-            .stop
-            .iter()
-            .map(String::len)
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1);
+        let mut stops = StopScanner::new(&params.stop);
         let mut framing = match (params.chat_mode, self.kind) {
             (false, _) => ReplyFraming::Raw,
             (true, ModelKind::Inkling2Mini) => ReplyFraming::Inkling(TokenFraming::new(
@@ -314,7 +316,7 @@ impl Backend for EngineBackend {
                 text.push_str(&utf8_take(&mut bytes));
             }
             if text.len() > before {
-                let (safe, stopped) = stream_boundary(&mut text, &params.stop, holdback);
+                let (safe, stopped) = stops.advance(&mut text);
                 let flush = if stopped.is_some() { Flush::Final } else { Flush::Pending };
                 if safe > streamed
                     && !framing.forward(&text, &mut streamed, safe, flush, sink)

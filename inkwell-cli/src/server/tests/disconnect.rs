@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use inkwell_core::ModelKind;
-use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats};
+use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats, SharedEncoder};
 use crate::chat_template::{PromptPart, PromptPartKind};
 use super::super::admission::{
     dispatch_job, submit_job, InferJob, JobEvent, PromptInput, ServerInfo,
@@ -65,6 +65,10 @@ impl Backend for CountingBackend {
         Ok(text.bytes().map(u32::from).collect())
     }
 
+    fn shared_encoder(&self) -> SharedEncoder {
+        SharedEncoder::new(|text, _special| Ok(text.bytes().map(u32::from).collect()))
+    }
+
     fn eos_id(&self) -> u32 {
         0
     }
@@ -112,6 +116,7 @@ fn test_server_info(backend: &dyn Backend, jobs: mpsc::SyncSender<InferJob>) -> 
             crate::prepared::EvalMode::Normal,
         ),
         created: 1,
+        encoder: backend.shared_encoder(),
         jobs: Some(jobs),
         active_conns: AtomicU64::new(0),
         local: true,

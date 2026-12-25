@@ -3,8 +3,8 @@
 //! (`/v1/messages`).
 //!
 //! One inference worker thread owns the backend; connection threads only parse
-//! requests and write responses. SSE bytes are therefore never written while the
-//! generation lock is held.
+//! requests, count tokens, and write responses. SSE bytes are therefore never
+//! written while the generation lock is held.
 
 mod admission;
 mod http;
@@ -49,12 +49,10 @@ const MAX_ACTIVE_CONNS: u64 = 256;
 const MAX_HEADERS: usize = 128;
 /// Largest body any endpoint accepts.
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
-/// Largest body `/tokenize` accepts: bigger text only monopolizes the worker.
+/// Largest body `/tokenize` accepts: bigger text only burns host CPU.
 const MAX_TOKENIZE_BYTES: usize = 1024 * 1024;
 /// How often a waiting reply checks whether its client is still there.
 const PEER_POLL_INTERVAL: Duration = Duration::from_millis(50);
-/// `/tokenize`'s wait for the shared worker.
-const TOKENIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `max_tokens` a request gets when it names none.
 const DEFAULT_MAX_TOKENS: usize = 2048;
 /// Stop sequences one request may carry. `OpenAI` caps `stop` at four, but
@@ -205,6 +203,7 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
         default_effort,
         prepare,
         created: unix_secs(),
+        encoder: backend.shared_encoder(),
         jobs: None,
         active_conns: AtomicU64::new(0),
         local: bound.ip().is_loopback(),

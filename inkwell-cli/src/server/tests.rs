@@ -24,6 +24,7 @@ use std::thread::JoinHandle;
 mod disconnect;
 mod messages;
 mod responses;
+mod tokenize;
 
 #[cfg(unix)]
 #[test]
@@ -162,13 +163,15 @@ fn full_inference_queue_returns_retry_after() {
             model_id: "inkling-2-mini-mock".into(), accept_any_model: false, max_ctx: 4096,
             default_effort: 0.0,
             prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
-            created: 1, jobs: Some(tx), active_conns: AtomicU64::new(0),
+            created: 1, encoder: mock.shared_encoder(), jobs: Some(tx), active_conns: AtomicU64::new(0),
             local: true, priority: std::sync::Mutex::default(),
         };
         for _ in 0..64 {
             let (reply, _) = mpsc::channel();
             submit_job(&info, InferJob {
-                prompt: PromptInput::Tokenize { text: "test".into(), special: false },
+                prompt: PromptInput::Prepared {
+                    parts: Vec::new(), params: crate::backend::GenParams::default(), strict_eval: false,
+                },
                 cancel: Arc::new(AtomicBool::new(false)), reply,
             }).unwrap();
         }
@@ -230,6 +233,7 @@ fn start_configured_server(
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
         created: 1,
+        encoder: backend.shared_encoder(),
         jobs: None,
         active_conns: AtomicU64::new(0),
         local: true,
@@ -268,6 +272,7 @@ pub(crate) fn assert_pi_warm_token_prefix(warm: &str, chat: &str, path: &std::pa
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
         created: 1,
+        encoder: backend.shared_encoder(),
         jobs: None,
         active_conns: AtomicU64::new(0),
         local: true,
@@ -328,7 +333,9 @@ fn prefix_warm_prefills_template_and_reports_cached_chat_tokens_in_both_modes() 
 fn foreground_requests_preempt_an_active_prefix_warmup() {
     for (path, body) in [
         ("/v1/chat/completions", chat_body("")),
-        ("/tokenize", r#"{"text":"hello"}"#.to_owned()),
+        ("/v1/completions", r#"{"prompt":"hi"}"#.to_owned()),
+        ("/v1/responses", r#"{"input":"hi"}"#.to_owned()),
+        ("/v1/messages", r#"{"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#.to_owned()),
     ] {
         assert_foreground_preempts_warmup(path, &body);
     }

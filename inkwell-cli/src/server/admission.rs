@@ -1,8 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
-use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats, WarmStats};
+use crate::backend::{Backend, EngineError, GenChunk, GenParams, GenStats, SharedEncoder, WarmStats};
 use crate::chat_template::{encode_parts, PromptPart};
 use crate::prepared::{PrepareContext, PreparedRequest};
 use super::STOP_SERVER;
@@ -18,6 +17,8 @@ pub(super) struct ServerInfo {
     pub(super) default_effort: f32,
     pub(super) prepare: PrepareContext,
     pub(super) created: u64,
+    /// Token counting without the inference worker.
+    pub(super) encoder: SharedEncoder,
     pub(super) jobs: Option<SyncSender<InferJob>>,
     pub(super) active_conns: AtomicU64,
     pub(super) local: bool,
@@ -46,7 +47,17 @@ impl ServerInfo {
         }
     }
 
-    #[cfg(all(unix, test))]
+    /// Token ids of a rendered prompt, encoded on the calling thread.
+    ///
+    /// This never enters the job queue, so it answers during a long prefill
+    /// and does not preempt a prefix warm-up the way a generation does.
+    pub(super) fn tokenize(&self, parts: &[PromptPart]) -> Result<Vec<u32>, HttpError> {
+        self.encoder
+            .encode_parts(parts)
+            .map_err(|error| (error.http_status(), error.error_code(), error.to_string()))
+    }
+
+    #[cfg(test)]
     pub(super) fn foreground_count(&self) -> usize {
         self.priority.lock().expect("job priority lock").foreground
     }
@@ -64,15 +75,6 @@ pub(super) enum PromptInput {
         strict_eval: bool,
     },
     Warm(Vec<PromptPart>),
-    /// Text to tokenize, without generation.
-    Tokenize {
-        /// Text to encode.
-        text: String,
-        /// Whether special tokens in the text are matched.
-        special: bool,
-    },
-    /// Rendered prompt to tokenize, without generation.
-    TokenizeParts(Vec<PromptPart>),
 }
 
 /// One event the worker reports back to the connection that queued the job.
@@ -80,8 +82,6 @@ pub(super) enum PromptInput {
 pub(super) enum JobEvent {
     /// A streamed piece of the reply.
     Chunk(GenChunk),
-    /// Token ids answering a tokenize job.
-    Tokens(Vec<u32>),
     Warmed(WarmStats),
     /// The reply finished.
     Done(GenStats),
@@ -116,9 +116,7 @@ enum JobKind {
 impl InferJob {
     fn kind(&self) -> JobKind {
         match self.prompt {
-            PromptInput::Prepared { .. }
-            | PromptInput::Tokenize { .. }
-            | PromptInput::TokenizeParts(_) => JobKind::Foreground,
+            PromptInput::Prepared { .. } => JobKind::Foreground,
             PromptInput::Warm(_) => JobKind::Warm,
         }
     }
@@ -148,23 +146,6 @@ pub(super) fn job_error(error: &EngineError) -> JobEvent {
         code: error.error_code(),
         message: error.to_string(),
     }
-}
-
-/// Finish a tokenize job, skipping the work when its client already left.
-fn answer_tokenize(
-    info: &ServerInfo,
-    cancel: &AtomicBool,
-    reply: &Sender<JobEvent>,
-    encode: impl FnOnce() -> Result<Vec<u32>, EngineError>,
-) {
-    let answer = if cancel.load(Ordering::Relaxed) {
-        let (status, code, message) = busy("tokenize request was cancelled");
-        JobEvent::Err { status, code, message }
-    } else {
-        encode().map_or_else(|error| job_error(&error), JobEvent::Tokens)
-    };
-    finish_job(info, JobKind::Foreground);
-    let _ = reply.send(answer);
 }
 
 /// Run one queued job: encode, then generate, reporting every step on the reply
@@ -218,16 +199,6 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
             };
             finish_job(info, JobKind::Warm);
             let _ = reply.send(result);
-            return;
-        }
-        PromptInput::Tokenize { text, special } => {
-            answer_tokenize(info, &cancel, &reply, || backend.encode(&text, special));
-            return;
-        }
-        PromptInput::TokenizeParts(parts) => {
-            answer_tokenize(info, &cancel, &reply, || {
-                encode_parts(&|text, special| backend.encode(text, special), &parts)
-            });
             return;
         }
     };
@@ -305,32 +276,4 @@ pub(super) fn submit_prepared(
         reply,
     })?;
     Ok((cancel, events))
-}
-
-/// `503` when it stopped without answering.
-pub(super) fn await_tokens(rx: &mpsc::Receiver<JobEvent>, timeout: Duration) -> Result<Vec<u32>, HttpError> {
-    match rx.recv_timeout(timeout) {
-        Ok(JobEvent::Tokens(ids)) => Ok(ids),
-        Ok(JobEvent::Err { status, code, message }) => Err((status, code, message)),
-        // Generation events are not answers to a tokenize job: treat a mismatch
-        // as an engine fault instead of hanging on for the real reply.
-        Ok(JobEvent::Chunk(_) | JobEvent::Done(_) | JobEvent::Warmed(_)) => Err((
-            500,
-            "internal_error",
-            "engine sent a generation event to a tokenize request".to_owned(),
-        )),
-        Err(mpsc::RecvTimeoutError::Timeout) => Err((
-            504,
-            "gateway_timeout",
-            format!(
-                "engine did not tokenize the prompt within {}s; retry",
-                timeout.as_secs()
-            ),
-        )),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err((
-            503,
-            "service_unavailable",
-            "engine stopped before tokenize completed".to_owned(),
-        )),
-    }
 }

@@ -118,6 +118,11 @@ pub trait Backend: Send {
     )]
     fn encode(&self, text: &str, special: bool) -> Result<Vec<u32>, EngineError>;
 
+    /// [`Self::encode`] as a handle other threads can call while this backend
+    /// is busy generating or warming a prefix. Both must return the same ids.
+    #[cfg(feature = "server")]
+    fn shared_encoder(&self) -> SharedEncoder;
+
     /// End-of-sequence token id.
     fn eos_id(&self) -> u32;
 
@@ -145,6 +150,39 @@ pub trait Backend: Send {
     /// for a backend without a real engine.
     fn memory_bytes(&self) -> Option<(usize, usize)> {
         None
+    }
+}
+
+#[cfg(feature = "server")]
+type EncodeFn = dyn Fn(&str, bool) -> Result<Vec<u32>, EngineError> + Send + Sync;
+
+/// A backend's text encoder, detached from the backend itself: it reads only
+/// immutable vocabulary, so using it never waits for the inference worker.
+#[cfg(feature = "server")]
+pub(crate) struct SharedEncoder(Box<EncodeFn>);
+
+#[cfg(feature = "server")]
+impl SharedEncoder {
+    /// Wrap `encode`, whose flag allows special tokens as in [`Backend::encode`].
+    pub(crate) fn new(
+        encode: impl Fn(&str, bool) -> Result<Vec<u32>, EngineError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Box::new(encode))
+    }
+
+    /// Encode rendered prompt parts on the calling thread.
+    pub(crate) fn encode_parts(
+        &self,
+        parts: &[crate::chat_template::PromptPart],
+    ) -> Result<Vec<u32>, EngineError> {
+        crate::chat_template::encode_parts(&*self.0, parts)
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::fmt::Debug for SharedEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedEncoder").finish_non_exhaustive()
     }
 }
 
