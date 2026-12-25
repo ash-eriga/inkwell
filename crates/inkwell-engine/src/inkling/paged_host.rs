@@ -6,7 +6,7 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::{sys, CudaEvent, DeviceSlice};
 use inkwell_st::{ModelDir, TensorEntry};
 
-use super::scratch::OwnedAllocs;
+use super::scratch::{OwnedAllocs, OwnedPinned};
 use super::weights::ExpertGeom;
 use crate::expert_fill::{copy_expert_from_entries, expert_tensor_entries};
 use crate::inkling_host_pager::HostTierPager;
@@ -28,6 +28,15 @@ pub(super) enum AdmitPolicy {
     Scan,
 }
 
+/// Where an `Overflow` expert's staging bytes live for the current visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OverflowSlot {
+    /// Entry in the fixed pinned H2D staging ring.
+    Ring(usize),
+    /// Entry in the lazily grown extra overflow slab (`0 bytes` when unused).
+    Extra(usize),
+}
+
 /// Adaptive `SmartMemory` (or pure SSD) host backing plus a small pinned H2D
 /// staging ring for desktop / memory-constrained Inkling runs.
 pub(super) struct PagedHost {
@@ -43,6 +52,9 @@ pub(super) struct PagedHost {
     pub(super) stage_next: usize,
     pub(super) stage_ev: Vec<CudaEvent>,
     pub(super) stage_armed: Vec<bool>,
+    /// Lazily allocated overflow buffers for batched verify visits with more
+    /// than `stage_slots` simultaneous overflow experts (`0 bytes` for `B=1`).
+    overflow_extra: Vec<(OwnedPinned, CudaEvent, bool)>,
 }
 
 impl PagedHost {
@@ -94,6 +106,7 @@ impl PagedHost {
             stage_next: 0,
             stage_ev,
             stage_armed,
+            overflow_extra: Vec::new(),
         }))
     }
 
@@ -117,34 +130,61 @@ impl PagedHost {
         // `stage_slots * stage_stride` bytes, `g.bytes <= stage_stride`, and
         // the prior GPU reader (if any) was synchronized above.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.stage.as_ptr().add(off), g.bytes) };
-        let key = (
-            u32::try_from(layer).unwrap_or(0),
-            u32::try_from(expert).unwrap_or(0),
-        );
-        if let Some(smart) = self.smart.as_mut() {
-            smart.sample(Sample::Throttled);
-            let (hit, _) = smart.copy_hit_deferred(key, dst);
-            if hit {
-                return Ok(slot);
-            }
-        }
-        let entries = self
-            .entries
-            .get(layer * 128 + expert)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| Error::Format(format!("expert {layer}.{expert} entries missing")))?;
-        #[cfg(target_os = "linux")]
-        self.md.prefetch_tensors(entries.iter());
-        copy_expert_from_entries(&self.md, entries, &g.off, dst)?;
-        self.pager.ssd_reads = self.pager.ssd_reads.saturating_add(1);
-        if let Some(smart) = self.smart.as_mut() {
-            let _ = match admit {
-                AdmitPolicy::Decode => smart.admit(key, dst),
-                AdmitPolicy::Scan => smart.admit_scan(key, dst),
-            };
-        }
-        self.md.advise_dontneed_tensors(entries.iter());
+        fill_expert_dst(
+            &self.md,
+            &self.entries,
+            &mut self.smart,
+            &mut self.pager,
+            layer,
+            expert,
+            g,
+            admit,
+            dst,
+        )?;
         Ok(slot)
+    }
+
+    /// Stage an `Overflow` expert, using the fixed staging ring for the first
+    /// `stage_slots` overflows and lazily growing `overflow_extra` beyond that.
+    pub(super) fn fetch_into_overflow_slot(
+        &mut self,
+        overflow_ix: usize,
+        layer: usize,
+        expert: usize,
+        g: &ExpertGeom,
+        admit: AdmitPolicy,
+    ) -> Result<(*mut u8, OverflowSlot)> {
+        if overflow_ix < self.stage_slots {
+            let slot = self.fetch_into_staging(layer, expert, g, admit)?;
+            return Ok((self.stage_ptr(slot), OverflowSlot::Ring(slot)));
+        }
+        let extra_ix = overflow_ix - self.stage_slots;
+        while self.overflow_extra.len() <= extra_ix {
+            let buf = OwnedPinned::new(self.stage_stride)?;
+            let ev = CudaEvent::dependency()?;
+            self.overflow_extra.push((buf, ev, false));
+        }
+        let (buf, ev, armed) = &mut self.overflow_extra[extra_ix];
+        if *armed {
+            ev.synchronize()?;
+            *armed = false;
+        }
+        let ptr = buf.as_ptr();
+        // SAFETY: `buf` is a live pinned allocation of `stage_stride` bytes,
+        // `g.bytes <= stage_stride`, and any prior GPU read was synced above.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, g.bytes) };
+        fill_expert_dst(
+            &self.md,
+            &self.entries,
+            &mut self.smart,
+            &mut self.pager,
+            layer,
+            expert,
+            g,
+            admit,
+            dst,
+        )?;
+        Ok((ptr, OverflowSlot::Extra(extra_ix)))
     }
 
     /// Raw pointer to the start of staging ring slot `slot`.
@@ -159,6 +199,28 @@ impl PagedHost {
         sys::event_record(self.stage_ev[slot].raw(), stream)?;
         self.stage_armed[slot] = true;
         Ok(())
+    }
+
+    /// Mark an overflow slot (ring or lazy extra buffer) as in flight on `stream`.
+    pub(super) fn record_overflow_event(
+        &mut self,
+        slot: OverflowSlot,
+        stream: sys::cudaStream_t,
+    ) -> Result<()> {
+        match slot {
+            OverflowSlot::Ring(s) => self.record_staging_event(s, stream),
+            OverflowSlot::Extra(i) => {
+                let (_, ev, armed) = &mut self.overflow_extra[i];
+                sys::event_record(ev.raw(), stream)?;
+                *armed = true;
+                Ok(())
+            }
+        }
+    }
+
+    /// Bytes currently allocated in lazily grown overflow staging buffers.
+    pub(super) fn overflow_extra_bytes(&self) -> usize {
+        self.overflow_extra.len().saturating_mul(self.stage_stride)
     }
 
     /// Issue one coalesced `MADV_WILLNEED` batch across every expert in
@@ -222,6 +284,47 @@ impl PagedHost {
         }
         rows_h.iter().flat_map(|v| v.to_le_bytes()).collect()
     }
+}
+
+#[expect(clippy::too_many_arguments, reason = "shared disjoint-borrow helper for ring and extra slots")]
+fn fill_expert_dst(
+    md: &ModelDir,
+    entries_tab: &[Option<[TensorEntry; 9]>],
+    smart: &mut Option<SmartMemory>,
+    pager: &mut HostTierPager,
+    layer: usize,
+    expert: usize,
+    g: &ExpertGeom,
+    admit: AdmitPolicy,
+    dst: &mut [u8],
+) -> Result<()> {
+    let key = (
+        u32::try_from(layer).unwrap_or(0),
+        u32::try_from(expert).unwrap_or(0),
+    );
+    if let Some(sm) = smart.as_mut() {
+        sm.sample(Sample::Throttled);
+        let (hit, _) = sm.copy_hit_deferred(key, dst);
+        if hit {
+            return Ok(());
+        }
+    }
+    let entries = entries_tab
+        .get(layer * 128 + expert)
+        .and_then(Option::as_ref)
+        .ok_or_else(|| Error::Format(format!("expert {layer}.{expert} entries missing")))?;
+    #[cfg(target_os = "linux")]
+    md.prefetch_tensors(entries.iter());
+    copy_expert_from_entries(md, entries, &g.off, dst)?;
+    pager.ssd_reads = pager.ssd_reads.saturating_add(1);
+    if let Some(sm) = smart.as_mut() {
+        let _ = match admit {
+            AdmitPolicy::Decode => sm.admit(key, dst),
+            AdmitPolicy::Scan => sm.admit_scan(key, dst),
+        };
+    }
+    md.advise_dontneed_tensors(entries.iter());
+    Ok(())
 }
 
 /// Total expert host bytes needed to pin the full Inkling expert set.

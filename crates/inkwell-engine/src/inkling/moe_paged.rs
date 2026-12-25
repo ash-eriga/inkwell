@@ -13,7 +13,7 @@ use crate::inkling_host_pager::SlotPlacement;
 
 /// Append `desc_updates` into `desc_pin` and queue their H2D writes into
 /// `desc_rows` on `stream`.
-fn upload_desc_updates(
+pub(super) fn upload_desc_updates(
     pool: &mut ExpertPool,
     desc_updates: &[(usize, [u64; 9])],
     stream: &CudaStream,

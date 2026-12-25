@@ -433,7 +433,7 @@ impl ExpertPool {
     pub(super) fn total_host_bytes(&self) -> usize {
         match &self.host {
             HostBacking::Pinned(blobs) => blobs.iter().map(DeviceSlice::len).sum(),
-            HostBacking::Paged(ph) => ph.stage.len(),
+            HostBacking::Paged(ph) => ph.stage.len().saturating_add(ph.overflow_extra_bytes()),
         }
     }
 

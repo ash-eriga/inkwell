@@ -272,6 +272,18 @@ fn main() {
             extra_objects.push(embed(&gxx, &modules, "ch2aux", &payload, tools));
         }
 
+        let spec_src = cubin.join("exl3_spec_cubin.cu");
+        if spec_src.is_file() {
+            let payload = modules.join("exl3_spec.fatbin");
+            let host = modules.join("exl3_spec_host.o");
+            let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
+            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
+                nvcc_compile_extra(&cache, &nvcc, &gxx, &spec_src, mode, out, &includes, &["-DCH2_UNPATCHED_NVCC"], tools, &arches);
+            }
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "exl3spec", &payload, tools));
+        }
+
         let q4_src = cubin.join("exl3_q4_cubin.cu");
         if q4_src.is_file() {
             let payload = modules.join("exl3_q4.fatbin");

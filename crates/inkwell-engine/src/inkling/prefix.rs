@@ -133,7 +133,9 @@ impl InklingEngine {
         &mut self, ids: &[u32], prefix: &mut Checkpoint, cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<f32>, usize)> {
         let (last, head) = split_prompt(ids)?;
-        let boundary = reusable_len(&prefix.prompt, ids);
+        // When MTP is active, skip checkpoint reuse so its FP16 KV cache and
+        // `tap_last` stay strictly aligned with the prompt.
+        let boundary = if self.mtp.is_some() { 0 } else { reusable_len(&prefix.prompt, ids) };
         if boundary == 0 {
             // The new prompt overwrites the KV rows the checkpoint relies on.
             prefix.invalidate();

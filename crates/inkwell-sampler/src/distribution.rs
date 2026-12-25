@@ -6,6 +6,15 @@ use super::simd::exp_fast;
 pub struct SampleDist(pub(super) Vec<(u32, f64)>);
 
 impl SampleDist {
+    /// Deterministic one-hot proposal distribution placing mass `1.0` on `token`.
+    /// Passing this to [`Self::verify`] yields exact lossless rejection sampling
+    /// for greedy/n-gram drafts (accept with `p(token)`, else resample from
+    /// normalized `max(0, p - 1_token)`).
+    #[must_use]
+    pub fn one_hot(token: u32) -> Self {
+        Self(vec![(token, 1.0)])
+    }
+
     /// Probability of a token, or zero outside the support.
     #[must_use]
     pub fn prob(&self, token: u32) -> f64 {

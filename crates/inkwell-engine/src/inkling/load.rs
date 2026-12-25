@@ -57,13 +57,11 @@ impl InklingEngine {
         sys::init(0)?;
         let mut mem = OwnedAllocs::new();
         let stream = CudaStream::new()?;
-        // eager CH2 module init: the selftest allocates and synchronizes,
-        // which is illegal inside the per-visit graph captures later
+        // Eagerly load CH2, aux, and speculative verify NVCC modules before
+        // expert pool sizing and CUDA graph capture.
         CH2_MOE.store(unsafe { inkwell_moe_ch2_init() } == 1, std::sync::atomic::Ordering::Relaxed);
-        // eager aux module init (decode mix, rmsnorm_mul3, prefill pf_ch2 nvcc
-        // kernels; leave q4cubin uninitialized because clang's gemm_wide/narrow
-        // beat exl3_q4.fatbin by 25% on sm_61)
         unsafe { inkwell_aux_init() };
+        let _ = inkwell_cuda::inkling::spec::spec_cubin_init();
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;
         if md.experts.is_empty() {
@@ -359,36 +357,22 @@ impl InklingEngine {
         };
         // Reserved before the pool is sized. ChunkScratch frees its buffers in
         // its own Drop, so they are deliberately not tracked in `mem`.
-        let chunk = if prefill_chunk > 0 {
-            super::chunk_reserve::reserve(&md, prefill_chunk, hidden_loopcd)?
-        } else {
-            None
-        };
+        let spec_cfg = super::mtp::InkSpecConfig::from_env();
+        let mtp = if matches!(spec_cfg.mode, super::mtp::SpecMode::Mtp | super::mtp::SpecMode::Hybrid) {
+            let m = super::mtp::MtpDrafter::load(dir, max_ctx, inkwell_cuda::inkling::spec::SPEC_MAX_B, spec_cfg.mtp_nb, &mut up)?;
+            Some(Box::new(m))
+        } else { None };
+        let mtp_bytes = mtp.as_ref().map_or(0, |m| m.vram_bytes);
+        let chunk = if prefill_chunk > 0 { super::chunk_reserve::reserve(&md, prefill_chunk, hidden_loopcd)? } else { None };
         let required_host = required_host_bytes(&md)?;
         let shard_bytes = md.shard_bytes();
         let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
         let resources = runtime.resources();
-        let host_ram_preload = matches!(
-            runtime.setting("INKWELL_Q4_HOST_RAM_PRELOAD"),
-            Some(inkwell_core::runtime_config::RuntimeSetting::Switch(true))
-        );
+        let host_ram_preload = matches!(runtime.setting("INKWELL_Q4_HOST_RAM_PRELOAD"), Some(inkwell_core::runtime_config::RuntimeSetting::Switch(true)));
         let available = crate::smart_mem::available_bytes();
         let host_reserve = resources.host_ram_reserve_mib.saturating_mul(1 << 20);
-        let host_mode = select_host_mode(
-            required_host,
-            available,
-            resources,
-            HostModeRequest {
-                preload: host_ram_preload,
-                dev_pager: fused_dev_pager(),
-            },
-        );
-        let stream_drop_cache = should_stream_drop_shard_cache(
-            available,
-            required_host,
-            shard_bytes,
-            host_reserve,
-        );
+        let host_mode = select_host_mode(required_host, available, resources, HostModeRequest { preload: host_ram_preload, dev_pager: fused_dev_pager() });
+        let stream_drop_cache = should_stream_drop_shard_cache(available, required_host, shard_bytes, host_reserve);
         // Drop dense weight shard pages before loading experts so the 1.65 GiB
         // dense page cache never stacks on top of expert buffers.
         if host_mode == InklingHostMode::Paged || stream_drop_cache {
@@ -436,6 +420,11 @@ impl InklingEngine {
             kv_conv,
             sc,
             chunk,
+            spec: None,
+            spec_cfg,
+            ngram: super::ngram::NgramDrafter::new(),
+            mtp,
+            model_dir: dir.to_path_buf(),
             conv_a,
             conv_f,
             tokenizer,
@@ -457,7 +446,7 @@ impl InklingEngine {
             bank_out_active: None,
             bank_next: 0,
             visits: visits_vec,
-            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes + chunk_bytes,
+            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes + chunk_bytes + mtp_bytes,
             pinned_bytes: pool_host_bytes,
             ev_t0: CudaEvent::timing()?,
             ev_t1: CudaEvent::timing()?,

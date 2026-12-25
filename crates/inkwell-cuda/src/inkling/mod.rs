@@ -262,6 +262,7 @@ fn ptr_mut<T>(d: &DeviceSlice) -> *mut T {
 }
 
 mod ffi;
+mod spec_ffi;
 use ffi::{inkwell_attn_qkvr_prep, inkwell_ctrl_triad, inkwell_ctrl_one, inkwell_attn_decode_gqa3_exact, inkwell_attn_decode_splitw, inkwell_attn_decode_reduce, inkwell_flash_prefill_gqa3, inkwell_kv_append_f16, inkwell_kv_append_e4m3, inkwell_kv_write_batch_f16, inkwell_kv_write_batch_e4m3, inkwell_kv_quant_e4m3, inkwell_softcap, inkwell_clip, inkwell_clip_l2, inkwell_kv_sconv, inkwell_mix_ptrs, inkwell_mix_ptrs_dev, inkwell_mix_launch, inkwell_mix_dev_launch, inkwell_ctrl_apply, inkwell_gf_apply, inkwell_rmsnorm_mul3, inkwell_rmsnorm_mul3_launch, inkwell_gate_router_fused, inkwell_loopcd};
 
 mod attention;
@@ -278,3 +279,5 @@ pub use attention_prep::{attn_qkvr_prep, SinkGather};
 
 mod control;
 pub use control::{ctrl_apply, gf_apply, CtrlTriadIo, ctrl_triad, ctrl_one, rmsnorm_mul3, rmsnorm_mul1, gate_router_fused};
+
+pub mod spec;

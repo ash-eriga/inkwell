@@ -71,6 +71,12 @@ impl InklingEngine {
         let loopcd = self.loopcd.as_ref().map(|s| (s.cfg.mode, s.cfg.reference, s.cfg.omega));
         let pos0_i = i32_of(pos0 as usize)?;
         let c_i = i32_of(c)?;
+        let mut tap_alloc = super::scratch::OwnedAllocs::new();
+        let tap_chunk = if self.mtp.is_some() {
+            Some(tap_alloc.alloc_f32(4 * c * EMB)?)
+        } else {
+            None
+        };
 
         for (v, &(layer, pass)) in visits.iter().enumerate() {
             let layer_ix = layer as usize;
@@ -121,6 +127,13 @@ impl InklingEngine {
                 self.mix_chunk_rows(ch, &slots, 1, bouts, qoff, 4, out_ptrs, 4 * 2304, c)?;
             }
 
+            if let Some(tc) = tap_chunk.as_ref() {
+                if let Some(tap) = match v { 5 => Some(0usize), 23 => Some(1), 41 => Some(2), _ => None } {
+                    let dst = slab(tc, tap * c * EMB, c * EMB);
+                    let src = ch.cur;
+                    self.d2d(&dst, &src, c * EMB)?;
+                }
+            }
             // visit body
             let boundary = layer_ix.is_multiple_of(self.cfg.attn_res_block_size as usize);
             let attn_slots = self.block_slots.clone();
@@ -427,6 +440,24 @@ impl InklingEngine {
                 }
             }
         }
+        if let Some(tc) = tap_chunk {
+            // Capture tap 3: norm(mix(blocks, cur, output_query), out_norm).
+            let (out_query_off, _) = self.ws.g_output_query();
+            let (out_norm_off, _) = self.ws.g_out_norm();
+            let slots = self.block_slots.clone();
+            let fcur = ch.fcur;
+            self.mix_chunk_rows(ch, &slots, 0, 0, out_query_off, 1, [Some(fcur), None, None, None], EMB, c)?;
+            let out_norm = erng(&self.ws.glue_dev, out_norm_off, EMB);
+            let tap3 = slab(&tc, 3 * c * EMB, c * EMB);
+            kernels::rmsnorm_f32(&ch.fcur, &out_norm, &tap3, c, EMB, 1e-6, &self.stream)?;
+            if let Some(mut mtp) = self.mtp.take() {
+                let res = mtp.ctx_append(&tc, c * EMB, c, &self.stream);
+                self.mtp = Some(mtp);
+                let _ = self.stream.synchronize();
+                res?;
+            }
+        }
+        drop(tap_alloc);
         self.pos = pos0 + c as u32;
         let ts = Instant::now();
         self.stream.synchronize()?;

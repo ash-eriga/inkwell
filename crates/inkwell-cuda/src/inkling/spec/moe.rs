@@ -1,0 +1,262 @@
+//! Ragged deduplicated MoE union launchers (`B = 2..=4`).
+
+use super::super::{check, dim, invalid, opt_f32, spec_ffi as ffi, CudaStream, DeviceSlice, Result};
+use super::check_b;
+
+/// Device buffers for ragged MoE union dispatch (`MAX_U = MAX_C = 8 * max_b`).
+#[derive(Debug, Clone, Copy)]
+pub struct MoeRaggedMeta<'a> {
+    /// `[1]` i32: live unique expert count.
+    pub d_n_union: &'a DeviceSlice,
+    /// `[max_u]` i32: deduplicated expert ids.
+    pub u_ids: &'a DeviceSlice,
+    /// `[max_u + 1]` i32: CSR consumer offsets.
+    pub u_off: &'a DeviceSlice,
+    /// `[8 * b]` i32: token index for each consumer.
+    pub u_tok: &'a DeviceSlice,
+    /// `[8 * b]` i32: router slot `0..7` for each consumer.
+    pub u_slot: &'a DeviceSlice,
+    /// `[8 * b]` i32: union index for each consumer.
+    pub u_of_c: &'a DeviceSlice,
+    /// `[8 * b]` i32: consumer index for `(b, s)`.
+    pub bs_to_c: &'a DeviceSlice,
+    /// `[8 * b]` i32: union index for `(b, s)`.
+    pub bs_to_u: &'a DeviceSlice,
+    /// `[max_u * 9]` u64: resolved row pointers (pool slot or host blob).
+    pub u_rows: &'a DeviceSlice,
+    /// `[max_u * 6]` u8: `(ka, halfk)` rate pairs for gate/up/down.
+    pub u_rates: &'a DeviceSlice,
+}
+
+/// Optional device-pager state passed to [`moe_ragged_build`].
+#[derive(Debug, Clone, Copy)]
+pub struct MoeRaggedPager<'a> {
+    /// Layer tag slice.
+    pub tag: &'a DeviceSlice,
+    /// Global LFU counters.
+    pub cnt: &'a DeviceSlice,
+    /// Ring map/miss buffer `[128][2 * max_u]`.
+    pub mm_u: &'a DeviceSlice,
+    /// Pool cache arena base.
+    pub cache: &'a DeviceSlice,
+    /// Layer region byte offset inside `cache`.
+    pub region_off: u64,
+    /// Small-tier slot stride.
+    pub small_stride: u64,
+    /// Large-tier slot stride.
+    pub slot_stride: u64,
+    /// Small-tier slot count.
+    pub n_small: usize,
+    /// Total layer slots.
+    pub nslots: usize,
+    /// Global slot base of layer.
+    pub slot_base: usize,
+    /// `layer_ix * 128`.
+    pub key_base: usize,
+    /// Ring index (`kv_slot % 128`).
+    pub ring: usize,
+    /// Pending-fill part counters.
+    pub pctl: &'a DeviceSlice,
+    /// Hit/miss u64[2] counters.
+    pub hm: &'a DeviceSlice,
+    /// Per-(layer, expert) byte sizes.
+    pub bytes_tab: &'a DeviceSlice,
+}
+
+/// Build the deduplicated MoE expert union (and optionally resolve device pager
+/// slots and issue single-copy fills for unique missing experts).
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ragged_build(
+    ids: &DeviceSlice,
+    bsz: usize,
+    max_u: usize,
+    rtab: &DeviceSlice,
+    ttab: &DeviceSlice,
+    meta: MoeRaggedMeta<'_>,
+    pager: Option<MoeRaggedPager<'_>>,
+    fill_bytes: Option<&DeviceSlice>,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_moe_ragged_build";
+    let b_i = check_b(ctx, bsz)?;
+    let max_u_i = dim(ctx, "max_u", max_u)?;
+    // SAFETY: caller sizes every meta buffer for `max_u >= 8 * bsz`.
+    unsafe {
+        if let Some(p) = pager {
+            let n_small_i = dim(ctx, "n_small", p.n_small)?;
+            let nslots_i = dim(ctx, "nslots", p.nslots)?;
+            let slot_base_i = dim(ctx, "slot_base", p.slot_base)?;
+            let key_base_i = dim(ctx, "key_base", p.key_base)?;
+            let ring_i = dim(ctx, "ring", p.ring)?;
+            ffi::inkwell_spec_moe_ragged_build(
+                ids.as_const_ptr().cast(), b_i, rtab.as_const_ptr().cast(), ttab.as_const_ptr(),
+                meta.d_n_union.as_ptr().cast(), meta.u_ids.as_ptr().cast(), meta.u_off.as_ptr().cast(),
+                meta.u_tok.as_ptr().cast(), meta.u_slot.as_ptr().cast(), meta.u_of_c.as_ptr().cast(),
+                meta.bs_to_c.as_ptr().cast(), meta.bs_to_u.as_ptr().cast(), meta.u_rows.as_ptr().cast(),
+                meta.u_rates.as_ptr(), p.tag.as_ptr().cast(), p.cnt.as_ptr().cast(), p.mm_u.as_ptr().cast(),
+                p.cache.as_ptr(), p.region_off, p.small_stride, p.slot_stride, n_small_i, nslots_i,
+                slot_base_i, key_base_i, ring_i, max_u_i, p.pctl.as_ptr().cast(), p.hm.as_ptr().cast(),
+                p.bytes_tab.as_const_ptr().cast(), stream.raw(),
+            );
+            check(ctx)?;
+            if let Some(fb) = fill_bytes {
+                ffi::inkwell_spec_moe_ragged_dp_fill(
+                    rtab.as_const_ptr().cast(), meta.d_n_union.as_const_ptr().cast(), meta.u_ids.as_const_ptr().cast(),
+                    p.mm_u.as_const_ptr().cast(), p.tag.as_ptr().cast(), p.pctl.as_ptr().cast(), p.cache.as_ptr(),
+                    p.region_off, p.small_stride, p.slot_stride, n_small_i, p.bytes_tab.as_const_ptr().cast(),
+                    fb.as_ptr().cast(), key_base_i, slot_base_i, 4, ring_i, max_u_i, stream.raw(),
+                );
+                check("spec_moe_ragged_dp_fill")?;
+            }
+        } else {
+            ffi::inkwell_spec_moe_ragged_build(
+                ids.as_const_ptr().cast(), b_i, rtab.as_const_ptr().cast(), ttab.as_const_ptr(),
+                meta.d_n_union.as_ptr().cast(), meta.u_ids.as_ptr().cast(), meta.u_off.as_ptr().cast(),
+                meta.u_tok.as_ptr().cast(), meta.u_slot.as_ptr().cast(), meta.u_of_c.as_ptr().cast(),
+                meta.bs_to_c.as_ptr().cast(), meta.bs_to_u.as_ptr().cast(), meta.u_rows.as_ptr().cast(),
+                meta.u_rates.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 0, 0, max_u_i,
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), stream.raw(),
+            );
+            check(ctx)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ragged MoE gate/up `had_in` over all `bsz * 8` consumers.
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ragged_had_in(
+    fcur_n: &DeviceSlice,
+    meta: MoeRaggedMeta<'_>,
+    xh_g: &DeviceSlice,
+    xh_u: &DeviceSlice,
+    k: usize,
+    bsz: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_moe_ragged_had_in";
+    let b_i = check_b(ctx, bsz)?;
+    // SAFETY: caller sizes consumer buffers for `bsz * 8` rows of `k` f32.
+    unsafe {
+        ffi::inkwell_spec_moe_ragged_had_in(
+            fcur_n.as_f32(), meta.u_tok.as_const_ptr().cast(), meta.u_of_c.as_const_ptr().cast(),
+            meta.u_rows.as_const_ptr().cast(), xh_g.as_f32(), xh_u.as_f32(), dim(ctx, "k", k)?,
+            b_i, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Ragged MoE EXL3 GEMV (`is_gu`: gate+up `tk=144, tn=72`; else down `tk=72, tn=144`).
+/// `max_m` bounds the expert multiplicity launched by the NVCC split-by-M
+/// cubin kernels (`1..=4`, normally the verify batch size `bsz`).
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn moe_ragged_gemv_s(
+    meta: MoeRaggedMeta<'_>,
+    xh_a: &DeviceSlice,
+    xh_b: Option<&DeviceSlice>,
+    t_a: &DeviceSlice,
+    t_b: Option<&DeviceSlice>,
+    tk: usize,
+    tn: usize,
+    is_gu: bool,
+    max_u: usize,
+    max_m: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_moe_ragged_gemv_s";
+    if tn != 72 && tn != 144 {
+        return Err(invalid(ctx, "tn must be 72 (gate/up) or 144 (down)"));
+    }
+    let max_m_i = check_b(ctx, max_m)?;
+    let tk_i = dim(ctx, "tk", tk)?;
+    let tn_i = dim(ctx, "tn", tn)?;
+    let is_gu_i = i32::from(is_gu);
+    let max_u_i = dim(ctx, "max_u", max_u)?;
+    // SAFETY: caller sizes `xh`/`t` for `max_u` consumer rows.
+    unsafe {
+        let ok = ffi::inkwell_spec_cubin_moe_ragged_gemv_s(
+            meta.d_n_union.as_const_ptr().cast(), meta.u_off.as_const_ptr().cast(),
+            meta.u_rows.as_const_ptr().cast(), meta.u_rates.as_const_ptr(),
+            xh_a.as_f32(), opt_f32(xh_b), t_a.as_f32(),
+            t_b.map_or(std::ptr::null_mut(), DeviceSlice::as_f32),
+            tk_i, tn_i, is_gu_i, max_u_i, max_m_i, stream.raw(),
+        );
+        if ok == 0 {
+            ffi::inkwell_spec_moe_ragged_gemv_s(
+                meta.d_n_union.as_const_ptr().cast(), meta.u_off.as_const_ptr().cast(),
+                meta.u_rows.as_const_ptr().cast(), meta.u_rates.as_const_ptr(),
+                xh_a.as_f32(), opt_f32(xh_b), t_a.as_f32(),
+                t_b.map_or(std::ptr::null_mut(), DeviceSlice::as_f32),
+                tk_i, tn_i, is_gu_i, max_u_i, stream.raw(),
+            );
+        }
+    }
+    check(ctx)
+}
+
+/// Fused ragged MoE gate/up `had_out` + SiTU + down `had_in`.
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ragged_epilogue_gu_had_in(
+    t_g: &DeviceSlice,
+    t_u: &DeviceSlice,
+    meta: MoeRaggedMeta<'_>,
+    xh_d: &DeviceSlice,
+    n: usize,
+    bsz: usize,
+    beta: f32,
+    lin_beta: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_moe_ragged_epilogue";
+    let b_i = check_b(ctx, bsz)?;
+    // SAFETY: caller sizes buffers for `bsz * 8` consumer rows of `n` f32.
+    unsafe {
+        ffi::inkwell_spec_moe_ragged_epilogue_gu_had_in(
+            t_g.as_f32(), t_u.as_f32(), meta.u_of_c.as_const_ptr().cast(),
+            meta.u_rows.as_const_ptr().cast(), xh_d.as_f32(), dim(ctx, "n", n)?,
+            b_i, beta, lin_beta, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Fused ragged MoE down `had_out` + exact slot-ordered `0..7` weighted sum.
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ragged_had_out_wsum(
+    t_d: &DeviceSlice,
+    meta: MoeRaggedMeta<'_>,
+    route_out: &DeviceSlice,
+    out: &DeviceSlice,
+    n: usize,
+    bsz: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_moe_ragged_wsum";
+    let b_i = check_b(ctx, bsz)?;
+    // SAFETY: caller sizes `t_d` for `bsz * 8` rows and `out` for `bsz * n`.
+    unsafe {
+        ffi::inkwell_spec_moe_ragged_had_out_wsum(
+            t_d.as_f32(), meta.bs_to_c.as_const_ptr().cast(), meta.bs_to_u.as_const_ptr().cast(),
+            meta.u_rows.as_const_ptr().cast(), route_out.as_f32(), out.as_f32(),
+            dim(ctx, "n", n)?, b_i, stream.raw(),
+        );
+    }
+    check(ctx)
+}
