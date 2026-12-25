@@ -276,6 +276,7 @@ impl Engine {
             mtp_sources,
             sess: Sess::default(),
             prefix: None,
+            prefix_slots: runtime.qwen4().residency_policy.prefix_slots,
             stash: None,
             stash_min_tokens: stash::min_tokens(runtime),
             sampler: Sampler::default(),

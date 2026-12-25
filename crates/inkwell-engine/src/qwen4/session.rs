@@ -1,4 +1,5 @@
 use super::{Engine, Result, DeviceSlice, Pager, Sess, prefill, check_context, profile, argmax, mtp, state, step, MAX_ROWS, Error, k, bf16_to_f32};
+use super::ladder::PrefixLadder;
 
 impl Engine {
     pub(super) fn fence_shared_bank(&self) -> Result<()> {
@@ -25,9 +26,14 @@ impl Engine {
     }
 
     /// Commit the host KV rows below `end`, dropping the stashed session
-    /// first when RAM is short.
+    /// first when RAM is short, and all but the newest prefix checkpoint
+    /// before giving up.
     pub(super) fn ensure_host_kv(&mut self, end: usize) -> Result<()> {
         check_context(self.plan.ctx_cap, 0, end)?;
+        let grown = self.plan.ensure_host_kv(end, &self.sources, &mut self.stash);
+        if grown.is_ok() || !self.prefix.as_mut().is_some_and(PrefixLadder::shrink) {
+            return grown;
+        }
         self.plan.ensure_host_kv(end, &self.sources, &mut self.stash)
     }
 
