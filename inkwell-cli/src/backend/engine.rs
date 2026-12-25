@@ -242,14 +242,19 @@ impl Backend for EngineBackend {
             prompt, reuse, &|| cancel.load(Ordering::Relaxed),
         ).map_err(|ref e| engine_error(e))?;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-        if max_completion == 0 {
+        let connected = sink(GenChunk::Prefilled {
+            prompt_tokens: prompt.len(),
+            cached_tokens: prompt.len() - prefilled_tokens,
+        });
+        if max_completion == 0 || !connected {
             return Ok(GenStats {
                 prompt_tokens: prompt.len(),
                 prefilled_tokens,
                 completion_tokens: 0,
                 prefill_ms,
                 decode_ms: 0.0,
-                finish_reason: "length",
+                finish_reason: if max_completion == 0 { "length" } else { "stop" },
+                stop_sequence: None,
             });
         }
         let decode_start = Instant::now();
@@ -279,6 +284,7 @@ impl Backend for EngineBackend {
         let mut streamed = 0usize;
         let mut completion_tokens = 0usize;
         let mut finish_reason = "stop";
+        let mut stop_sequence = None;
         let mut next = sample_token(logits, &recent, &sampler, &penalties, &mut rng, &mut scratch);
         let mut disconnected = false;
         let greedy = params.temperature <= 0.0 && penalties.repeat.to_bits() == 1.0f32.to_bits()
@@ -306,13 +312,14 @@ impl Backend for EngineBackend {
             }
             if text.len() > before {
                 let (safe, stopped) = stream_boundary(&mut text, &params.stop, holdback);
-                let flush = if stopped { Flush::Final } else { Flush::Pending };
+                let flush = if stopped.is_some() { Flush::Final } else { Flush::Pending };
                 if safe > streamed
                     && !framing.forward(&text, &mut streamed, safe, flush, sink)
                 {
                     disconnected = true;
                 }
-                if stopped {
+                if stopped.is_some() {
+                    stop_sequence = stopped;
                     break;
                 }
             }
@@ -350,6 +357,7 @@ impl Backend for EngineBackend {
             prefill_ms,
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
             finish_reason,
+            stop_sequence,
         })
     }
 }

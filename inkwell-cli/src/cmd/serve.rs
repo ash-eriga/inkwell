@@ -9,6 +9,7 @@ use super::run::{load_config, configured_args, load_backend};
 /// Parsed `inkwell serve` options, before the backend loads.
 #[cfg(feature = "server")]
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools, reason = "each bool is one independent CLI switch")]
 pub(crate) struct ServeArgs {
     pub(crate) model: Option<String>,
     pub(crate) host: String,
@@ -18,6 +19,7 @@ pub(crate) struct ServeArgs {
     pub(crate) strict_eval: bool,
     pub(crate) announce_port: bool,
     pub(crate) allow_prefix_reuse: bool,
+    pub(crate) accept_any_model: bool,
     pub(crate) served_model_name: Option<String>,
 }
 
@@ -33,6 +35,7 @@ pub(crate) fn parse_serve_args(args: &[String], cfg: &config::UserConfig) -> Res
         strict_eval: false,
         announce_port: false,
         allow_prefix_reuse: false,
+        accept_any_model: false,
         served_model_name: None,
     };
     let mut index = 0usize;
@@ -47,6 +50,7 @@ pub(crate) fn parse_serve_args(args: &[String], cfg: &config::UserConfig) -> Res
             "--strict-eval" => parsed.strict_eval = true,
             "--announce-port" => parsed.announce_port = true,
             "--allow-prefix-reuse" => parsed.allow_prefix_reuse = true,
+            "--accept-any-model" => parsed.accept_any_model = true,
             "--served-model-name" => {
                 let value = next_val(args, &mut index, arg)?;
                 if value.trim().is_empty() {
@@ -86,6 +90,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
         strict_eval: parsed.strict_eval,
         announce_port: parsed.announce_port,
         allow_prefix_reuse: parsed.allow_prefix_reuse,
+        accept_any_model: parsed.accept_any_model,
         served_model_name: parsed.served_model_name,
     };
     server::run_server(&opts, backend)?;

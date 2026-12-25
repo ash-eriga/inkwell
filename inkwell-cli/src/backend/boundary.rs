@@ -1,9 +1,9 @@
-/// Earliest byte offset where any stop sequence starts in `text`.
-pub(super) fn find_stop(text: &str, stop: &[String]) -> Option<usize> {
+/// Earliest byte offset where any stop sequence starts in `text`, and which one.
+pub(super) fn find_stop<'a>(text: &str, stop: &'a [String]) -> Option<(usize, &'a str)> {
     stop.iter()
         .filter(|s| !s.is_empty())
-        .filter_map(|s| text.find(s.as_str()))
-        .min()
+        .filter_map(|s| text.find(s.as_str()).map(|pos| (pos, s.as_str())))
+        .min_by_key(|(pos, _)| *pos)
 }
 
 /// Byte offset it is safe to stream up to: every stop sequence that could
@@ -16,12 +16,17 @@ pub(super) fn safe_flush_len(text: &str, holdback: usize) -> usize {
     end
 }
 
-
-pub(super) fn stream_boundary(text: &mut String, stop: &[String], holdback: usize) -> (usize, bool) {
-    if let Some(end) = find_stop(text, stop) {
+/// Streamable length of `text`, plus the stop sequence that ended it. A match
+/// truncates `text` to what precedes the sequence.
+pub(super) fn stream_boundary(
+    text: &mut String,
+    stop: &[String],
+    holdback: usize,
+) -> (usize, Option<String>) {
+    if let Some((end, sequence)) = find_stop(text, stop) {
         text.truncate(end);
-        (end, true)
+        (end, Some(sequence.to_owned()))
     } else {
-        (safe_flush_len(text, holdback), false)
+        (safe_flush_len(text, holdback), None)
     }
 }

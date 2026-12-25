@@ -116,6 +116,7 @@ pub(super) fn stream_chat(
             JobEvent::Chunk(chunk) => {
                 // Match by reference so the delta can borrow the chunk's text.
                 let delta = match &chunk {
+                    GenChunk::Prefilled { .. } => continue,
                     GenChunk::Content(text) => ChatDelta::content(text),
                     GenChunk::Reasoning(text) => ChatDelta::reasoning(text),
                     GenChunk::ToolProgress(ToolProgress::Begin(name)) => {
@@ -213,6 +214,8 @@ pub(super) fn stream_chat(
 pub(super) struct CollectedReply {
     pub(super) content: String,
     pub(super) reasoning: String,
+    /// Reasoning pieces received, roughly one per reasoning token.
+    pub(super) reasoning_chunks: usize,
     pub(super) tool_calls: Vec<ToolCall>,
     pub(super) stats: GenStats,
 }
@@ -250,6 +253,7 @@ pub(super) fn collect_reply(
 ) -> Result<CollectedReply, HttpError> {
     let mut content = String::new();
     let mut reasoning = String::new();
+    let mut reasoning_chunks = 0usize;
     let mut tool_calls = Vec::new();
     let mut checked = false;
     let mut last_check = Instant::now();
@@ -265,14 +269,21 @@ pub(super) fn collect_reply(
         }
         match rx.recv_timeout(PEER_POLL_INTERVAL) {
             Ok(JobEvent::Chunk(GenChunk::Content(text))) => content.push_str(&text),
-            Ok(JobEvent::Chunk(GenChunk::Reasoning(text))) => reasoning.push_str(&text),
+            Ok(JobEvent::Chunk(GenChunk::Reasoning(text))) => {
+                reasoning.push_str(&text);
+                reasoning_chunks += 1;
+            }
             Ok(JobEvent::Chunk(GenChunk::ToolCall(call))) => tool_calls.push(call),
-            Ok(JobEvent::Chunk(GenChunk::ToolProgress(_)) | JobEvent::Tokens(_) | JobEvent::Warmed(_))
+            Ok(
+                JobEvent::Chunk(GenChunk::ToolProgress(_) | GenChunk::Prefilled { .. })
+                | JobEvent::Tokens(_) | JobEvent::Warmed(_),
+            )
             | Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(JobEvent::Done(stats)) => {
                 return Ok(CollectedReply {
                     content,
                     reasoning,
+                    reasoning_chunks,
                     tool_calls,
                     stats,
                 })
@@ -362,7 +373,10 @@ pub(super) fn stream_completion(
                     return;
                 }
             }
-            JobEvent::Chunk(GenChunk::Reasoning(_) | GenChunk::ToolCall(_) | GenChunk::ToolProgress(_))
+            JobEvent::Chunk(
+                GenChunk::Reasoning(_) | GenChunk::ToolCall(_) | GenChunk::ToolProgress(_)
+                | GenChunk::Prefilled { .. },
+            )
             | JobEvent::Tokens(_) | JobEvent::Warmed(_) => {}
             JobEvent::Done(stats) => {
                 let _ = sse.event(stream, &context.completion_chunk("", Some(stats.finish_reason)));

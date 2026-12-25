@@ -44,6 +44,32 @@ impl SseStream {
         true
     }
 
+    /// Write one `event: <name>\ndata: <json>\n\n` event; `false` on a dead socket.
+    pub(super) fn named_event<T: Serialize>(
+        &mut self,
+        stream: &mut TcpStream,
+        event_name: &str,
+        val: &T,
+    ) -> bool {
+        self.buf.clear();
+        self.buf.extend_from_slice(b"event: ");
+        self.buf.extend_from_slice(event_name.as_bytes());
+        self.buf.extend_from_slice(b"\ndata: ");
+        if serde_json::to_writer(&mut self.buf, val).is_err() {
+            return self.fail();
+        }
+        self.buf.extend_from_slice(b"\n\n");
+        if stream.write_all(&self.buf).is_err() {
+            return self.fail();
+        }
+        true
+    }
+
+    /// Write one Anthropic `ping` keepalive.
+    pub(super) fn ping(&mut self, stream: &mut TcpStream) -> bool {
+        self.named_event(stream, "ping", &serde_json::json!({ "type": "ping" }))
+    }
+
     /// Write the terminal `data: [DONE]` sentinel.
     pub(super) fn done(&mut self, stream: &mut TcpStream) -> bool {
         self.buf.clear();

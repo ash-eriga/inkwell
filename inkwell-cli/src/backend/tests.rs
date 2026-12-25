@@ -25,7 +25,8 @@ fn stream_stop_and_final_flush() {
                 stream_boundary(&mut text, &[marker.to_owned()], marker.len() - 1);
             actual.push_str(&text[streamed..safe]);
             streamed = safe;
-            if stopped {
+            if let Some(sequence) = stopped {
+                assert_eq!(sequence, marker);
                 break;
             }
         }
@@ -106,6 +107,7 @@ fn completion_budget_respects_context() {
         let (text, stats) = collect(&mut backend, &params);
         assert_eq!(text, "Mock reply: 3 ");
         assert_eq!(stats.finish_reason, "stop");
+        assert_eq!(stats.stop_sequence.as_deref(), Some("prompt"));
 
         let cancel = AtomicBool::new(true);
         let stats = backend

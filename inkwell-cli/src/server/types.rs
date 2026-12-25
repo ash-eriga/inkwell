@@ -47,7 +47,7 @@ pub(super) enum PromptKind {
 
 /// Sampling knobs shared by both completion endpoints: one definition keeps the
 /// two request types from drifting apart.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct SamplingParams {
     #[serde(default)]
     pub(super) temperature: Option<f32>,
