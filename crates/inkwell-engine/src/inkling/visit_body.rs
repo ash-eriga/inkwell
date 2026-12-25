@@ -168,7 +168,7 @@ impl InklingEngine {
             let kv_off = if use_dnk {
                 0
             } else {
-                swa_window_start(pos as usize, n_kv) * 256
+                swa_window_start(self.swa_row(), n_kv) * 256
             };
             self.seg_attn_build(kv_slot, layer_ix, true, shared_swa, cap, bstride, n_kv, use_dnk, kv_off)?;
         } else {

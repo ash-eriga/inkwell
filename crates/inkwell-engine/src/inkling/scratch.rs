@@ -20,7 +20,7 @@ pub(super) struct Scratch {
     pub(super) qkvr_proj: DeviceSlice, // [5*3072]: Q | pad | R | K | V raw gemv outputs
     pub(super) qkvr_out: DeviceSlice,  // [5504 + 24*nkv]: clipped q/k/v/r + score bias
     pub(super) tau_dev: DeviceSlice,   // [1] f32
-    pub(super) pos_dev: DeviceSlice,
+    pub(super) pos_dev: DeviceSlice, // [2] i32: absolute position | SWA arena row
     pub(super) zeros: DeviceSlice, // max_ctx+1 f32, all zero (mask)
     pub(super) attn_out: DeviceSlice,
     pub(super) fcur_n: DeviceSlice,
@@ -84,7 +84,22 @@ pub(super) fn position_checks_allocated_and_training_context() {
     assert!(!position_fits_context(16384, 8192, 8192));
 }
 
-pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize, mem: &mut OwnedAllocs) -> Result<KvArenas> {
+/// f32 elements of one K or V arena: F16 `[8][cap][128]` fills `4 * 128` f32
+/// per row, plus one slack F16 row for the sink read just past the last row.
+pub(super) fn kv_arena_floats(cap: usize) -> usize {
+    cap * 4 * 128 + 64
+}
+
+#[test]
+pub(super) fn kv_arena_holds_f16_rows_plus_one_slack_row() {
+    for cap in [2304, 16_384, 65_536] {
+        assert_eq!(kv_arena_floats(cap) * 4, 8 * cap * 128 * 2 + 128 * 2);
+    }
+}
+
+/// Allocate the per-visit KV arenas: `max_ctx` rows for full attention,
+/// `swa_cap` rows for the sliding window.
+pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize, swa_cap: usize, mem: &mut OwnedAllocs) -> Result<KvArenas> {
     let mut slots = Vec::new();
     let mut ks = Vec::new();
     let mut vs = Vec::new();
@@ -92,13 +107,11 @@ pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize, mem: &mut OwnedAlloc
     let mut total = 0usize;
     for (layer, _pass) in cfg.visits() {
         let swa = !cfg.is_full_attn(layer);
-        // SWA windows are stored compactly at absolute rows (the fused prep
-        // appends at row = pos), so SWA slots need full-context rows too and
-        // the attention reads the live window through a row-offset view.
-        let cap = max_ctx;
-        // the f16 KV data occupies the first half of the f32 arena; the 64
-        // f32 of slack keep the h=7 sink row (row nkv) inside the allocation
-        let floats = cap * if swa { 4 } else { 8 } * 128 + if swa { 64 } else { 0 };
+        // SWA windows are stored compactly at row = pos - swa_base and the
+        // attention reads the live window through a row offset. The default
+        // SWA capacity covers the whole context, so the base stays 0.
+        let cap = if swa { swa_cap } else { max_ctx };
+        let floats = kv_arena_floats(cap);
         let k = mem.alloc_f32(floats)?;
         let v = mem.alloc_f32(floats)?;
         // the attention sink reads the row just past n_kv; cudaMalloc memory is
@@ -111,7 +124,7 @@ pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize, mem: &mut OwnedAlloc
         ks.push(k);
         vs.push(v);
         caps.push(cap);
-        total += 2 * floats * 2;
+        total += 2 * floats * 4;
     }
     let null_stream: sys::cudaStream_t = std::ptr::null_mut();
     sys::stream_sync(null_stream)?;
@@ -271,7 +284,7 @@ impl InklingEngine {
             qkvr_proj: mem.alloc_f32(5 * 3072)?,
             qkvr_out: mem.alloc_f32(5504 + 24 * (max_ctx + 1))?,
             tau_dev: mem.alloc_f32(1)?,
-            pos_dev: mem.alloc_i32(1)?,
+            pos_dev: mem.alloc_i32(2)?,
             zeros,
             attn_out: mem.alloc_f32(3072)?,
             fcur_n: mem.alloc_f32(2304)?,

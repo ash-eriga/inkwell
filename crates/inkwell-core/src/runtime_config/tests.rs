@@ -106,3 +106,17 @@ fn inkling_prefill_chunk_is_bounded() {
     let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "129")]).expect_err("over max");
     assert!(err.to_string().contains("INKWELL_INK_PREFILL_CHUNK"));
 }
+
+#[test]
+fn inkling_bounded_swa_is_opt_in() {
+    let key = "INKWELL_INK_SWA_BOUNDED";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(!defaults.inkling().attention_policy.swa_bounded);
+    for (value, enabled) in [("0", false), ("1", true)] {
+        let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+        assert_eq!(cfg.inkling().attention_policy.swa_bounded, enabled);
+    }
+    let err = RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch value");
+    assert!(err.to_string().contains(key));
+    assert!(unknown_env_warnings_from([key]).is_empty());
+}

@@ -92,7 +92,7 @@ pub(super) trait ChunkDevice {
     fn free(&mut self, slice: DeviceSlice);
 }
 
-struct CudaDevice;
+pub(super) struct CudaDevice;
 
 impl ChunkDevice for CudaDevice {
     fn alloc_f32(&mut self, n: usize) -> Result<DeviceSlice> {
@@ -147,12 +147,8 @@ impl<D: ChunkDevice> Drop for AllocTx<'_, D> {
 }
 
 impl ChunkScratch {
-    /// Chunk scratch for the configured size, or `None` when the device
-    /// cannot fit it so the engine can fall back to serial prefill.
-    pub(super) fn try_alloc(c: usize, hidden_loopcd: bool) -> Option<Self> {
-        Self::try_alloc_with(c, hidden_loopcd, &mut CudaDevice)
-    }
-
+    /// Chunk scratch for `c` tokens, or `None` when the device cannot fit it.
+    /// The expert staging arena is attached separately (`chunk_reserve`).
     pub(super) fn try_alloc_with<D: ChunkDevice>(
         c: usize,
         hidden_loopcd: bool,
@@ -245,10 +241,6 @@ impl ChunkScratch {
 
     pub(super) fn bytes(&self) -> usize {
         self.bytes
-    }
-
-    pub(super) fn has_stage(&self) -> bool {
-        self.stage.is_some()
     }
 }
 
@@ -378,8 +370,7 @@ impl InklingEngine {
         cache: &mut PoolCache,
     ) -> Result<()> {
         let chunk_size = ch.c;
-        let cap = self.kv_cap.iter().copied().fold(self.max_ctx, usize::min);
-        let limit = cap.min(self.cfg.ctx_train as usize);
+        let limit = self.max_ctx.min(self.cfg.ctx_train as usize);
         for part in ids.chunks(chunk_size) {
             let room = limit.saturating_sub(self.pos as usize);
             if room == 0 {

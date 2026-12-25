@@ -1,4 +1,4 @@
-use super::chunk::{ChunkDevice, ChunkScratch};
+use super::chunk::{ChunkDevice, ChunkScratch, MOE_STAGE_SLOTS};
 use super::chunk_pool::PoolCache;
 use super::staging::{ST_MIX, ST_MIX_SLICE, ST_VSCALAR, ST_VSLICE, ST_TOTSIZE};
 use super::helpers::shared_swa_input;
@@ -152,6 +152,48 @@ fn pool_cache_decay_clears_lfu_counters_but_keeps_residency() {
     assert_eq!(cache.hits, 5);
     assert_eq!(cache.misses, 2);
     assert_eq!(cache.fill_bytes, 1024);
+}
+
+#[test]
+fn chunk_reservation_retries_smaller_chunks_without_leaking() {
+    const STRIDE: usize = 4096;
+    let need = |c| ChunkScratch::required_bytes(c, true, STRIDE);
+    assert!(need(32) < need(64) && need(64) < need(128));
+    let stage = MOE_STAGE_SLOTS * STRIDE;
+
+    // (configured size, VRAM budget, size that ends up reserved)
+    for (first, budget, expected) in [
+        (128, need(128), Some(128)),
+        (128, need(128) - 1, Some(64)),
+        (128, need(64) - 1, Some(32)),
+        (128, need(32) - 1, None),
+        (128, stage, None),
+        (128, stage - 1, None),
+        (48, need(48) - 1, Some(32)),
+        (16, need(16), Some(16)),
+        (16, need(16) - 1, None),
+    ] {
+        let mut dev = BudgetDevice::new(budget);
+        let chunk = ChunkScratch::reserve_with(first, true, STRIDE, &mut dev);
+        assert_eq!(chunk.as_ref().map(|ch| ch.c), expected, "first {first} budget {budget}");
+        if let Some(ch) = chunk {
+            // Only the returned scratch and its stage are live: failed
+            // attempts gave everything back.
+            assert_eq!(dev.used, ch.bytes());
+            assert_eq!(dev.used, need(ch.c));
+            assert_eq!((ch.stage_slots, ch.stage_buf_bytes), (MOE_STAGE_SLOTS, stage / 2));
+            // Synthetic pointers are not CUDA allocations; skip Drop.
+            std::mem::forget(ch);
+        } else {
+            assert_eq!(dev.used, 0, "first {first} budget {budget}");
+            assert!(dev.live.is_empty(), "first {first} budget {budget}");
+        }
+    }
+
+    // A direct attempt that fails leaves the budget to the next size.
+    let mut dev = BudgetDevice::new(need(32));
+    assert!(ChunkScratch::try_alloc_with(128, true, &mut dev).is_none());
+    assert_eq!((dev.used, dev.live.len()), (0, 0));
 }
 
 #[test]

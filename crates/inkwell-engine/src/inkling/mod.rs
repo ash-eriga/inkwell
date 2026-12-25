@@ -17,10 +17,12 @@ mod moe;
 mod moe_forward;
 mod chunk;
 mod chunk_pool;
+mod chunk_reserve;
 mod chunk_moe;
 mod chunk_visit;
 mod decode;
 mod prefix;
+mod swa;
 #[cfg(test)]
 mod tests;
 mod helpers;
@@ -60,6 +62,11 @@ pub struct InklingEngine {
     /// pointers + counts), refreshed per visit outside any graph capture
     mix_dev: DeviceSlice,
     max_ctx: usize,
+    /// rows per sliding-window arena: `max_ctx`, or fewer when bounded
+    swa_cap: usize,
+    /// absolute position of sliding-window row 0, always a multiple of 32;
+    /// stays 0 unless a bounded arena has been compacted
+    swa_base: usize,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
@@ -79,8 +86,8 @@ pub struct InklingEngine {
     prefix: Option<prefix::Checkpoint>,
     /// device argmax of the last greedy step
     greedy_id: u32,
-    /// token-mode scalar array: per visit tau | nkv | kvoff, uploaded once
-    /// per token; the graph's kernels dereference their visit's slice
+    /// token-mode scalar array: per visit tau | nkv | kvoff | SWA append row,
+    /// uploaded once per token; the graph's kernels dereference their visit's slice
     tok_dev: DeviceSlice,
     /// route-id readback ring: 128 pinned 64 B slots + events, indexed by
     /// a global visit counter so a slot is never reused while its readback
@@ -258,6 +265,7 @@ impl InklingEngine {
             prefix.invalidate();
         }
         self.pos = 0;
+        self.swa_base = 0;
         // Session boundary: age the expert LFU state so a previous prompt's
         // hot set cannot dominate eviction forever (matches the serial
         // pager's `decay_uses`). Residency itself is preserved.

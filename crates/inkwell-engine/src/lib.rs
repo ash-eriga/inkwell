@@ -15,6 +15,8 @@ pub mod qwen4;
 mod loopcd;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod smart_mem;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod swa_window;
 #[cfg(all(test, feature = "cuda"))]
 mod test_device;
 

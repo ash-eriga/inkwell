@@ -8,7 +8,7 @@ use super::profile::{PROF, PROF_GPU};
 use super::weights::{bf16_to_f32, f32_bytes, Exl3W, drop_shard_cache, Up, LayerGlue, Ws, GLUE_TAIL, rd_bf16, rd_f32, rd_packed, transpose_taps};
 use super::tokenizer::load_tokenizer;
 use super::staging::{ST_TOTSIZE, Stage};
-use super::scratch::{build_kv, alloc_bytes, OwnedAllocs};
+use super::scratch::{build_kv, OwnedAllocs};
 use super::residency::ExpertPool;
 use super::chunk::ChunkScratch;
 use super::helpers::{FUSED_MOE, CH2_MOE};
@@ -249,7 +249,12 @@ impl InklingEngine {
             + usize::try_from(emb_t.offset).map_err(|_| Error::Format("embed tensor offset".into()))?;
 
         // ---- KV caches (F16): one slot per visit
-        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx, &mut mem)?;
+        let swa_cap = if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.swa_bounded) {
+            crate::swa_window::bounded_capacity(max_ctx)
+        } else {
+            max_ctx
+        };
+        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx, swa_cap, &mut mem)?;
         let kv_conv = (0..kv_k.len())
             .map(|_| mem.alloc_f32(6 * 1024))
             .collect::<Result<Vec<_>>>()?;
@@ -344,23 +349,14 @@ impl InklingEngine {
             Ok(cfg) => cfg.inkling().prefill_chunk,
             Err(_) => 0,
         };
-        let mut chunk = if prefill_chunk > 0 {
-            ChunkScratch::try_alloc(prefill_chunk, hidden_loopcd)
+        // Reserved before the pool is sized. ChunkScratch frees its buffers in
+        // its own Drop, so they are deliberately not tracked in `mem`.
+        let chunk = if prefill_chunk > 0 {
+            super::chunk_reserve::reserve(&md, prefill_chunk, hidden_loopcd)?
         } else {
             None
         };
         let pool = ExpertPool::load(&md, &mut mem)?;
-        if let Some(ch) = chunk.as_mut() {
-            let max_stride = pool.strides.iter().copied().max().unwrap_or(256).max(256);
-            let stage_slots = super::chunk::MOE_STAGE_SLOTS;
-            let per_buf = stage_slots / 2;
-            // ChunkScratch owns and frees this buffer in its Drop, so it is
-            // deliberately not tracked in `mem`.
-            if let Ok(stage) = alloc_bytes(stage_slots * max_stride) {
-                ch.set_stage(stage, stage_slots, per_buf * max_stride);
-            }
-        }
-        let chunk = chunk.filter(ChunkScratch::has_stage);
         let chunk_bytes = chunk.as_ref().map_or(0, ChunkScratch::bytes);
         // Drop the shard page cache after the last expert is pinned.
         drop_shard_cache(dir);
@@ -383,6 +379,8 @@ impl InklingEngine {
             mix_dev: mem.alloc_bytes(48 * 168)?,
             tok_dev: mem.alloc_f32(48 * 4)?,
             max_ctx,
+            swa_cap,
+            swa_base: 0,
             kv_cap,
             kv_k,
             kv_v,
