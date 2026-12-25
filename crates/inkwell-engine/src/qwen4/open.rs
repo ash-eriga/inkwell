@@ -231,8 +231,10 @@ impl Engine {
             mtp_pager.drain_fills(&mut Vec::new());
             gpu.streams.h2d.synchronize()?;
             ring.reset();
-            w.dir.advise_dontneed_tensors(w.dir.tensors().iter()
-                .filter(|t| t.name.starts_with("mtp.layers.") && t.name.contains(".mlp.experts.")));
+            if moe::drops_page_cache(sources.unloaded_bytes(plan.slot_bytes))? {
+                w.dir.advise_dontneed_tensors(w.dir.tensors().iter()
+                    .filter(|t| t.name.starts_with("mtp.layers.") && t.name.contains(".mlp.experts.")));
+            }
         }
         #[cfg(target_os = "linux")]
         sources.configure_demand_reads(&w);
