@@ -595,6 +595,89 @@ fn schema_oneof_treats_equivalent_json_numbers_as_overlapping() {
     feed_and_assert_allowed(&mut float_c, &vocab, "1.5");
     assert!(float_c.is_complete());
 }
+#[derive(Clone, Copy, Debug)]
+enum BoolPlacement {
+    First,
+    Last,
+}
+
+fn anyof_bool_boundary_schema(total_alts: usize, placement: BoolPlacement) -> serde_json::Value {
+    let mut alts: Vec<serde_json::Value> =
+        (0..total_alts - 1).map(|i| json!({ "const": i })).collect();
+    match placement {
+        BoolPlacement::First => alts.insert(0, json!({ "const": true })),
+        BoolPlacement::Last => alts.push(json!({ "const": true })),
+    }
+    json!({ "anyOf": alts })
+}
+
+#[test]
+fn schema_enforces_union_expansion_budget_at_64_and_rejects_65() {
+    let vocab = build_vocab(&[]);
+    for placement in [BoolPlacement::First, BoolPlacement::Last] {
+        let schema = anyof_bool_boundary_schema(64, placement);
+        let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+            .unwrap_or_else(|err| panic!("64-way anyOf must compile ({placement:?}): {err}"));
+        let (_, mask) = mask_for(&c, &vocab);
+        assert!(
+            mask.allows(tok_id(&vocab, b"t")),
+            "boolean alternative must be reachable at the 64-way boundary ({placement:?})"
+        );
+        feed_and_assert_allowed(&mut c, &vocab, "true");
+        assert!(c.is_complete(), "boolean alternative must complete ({placement:?})");
+    }
+
+    for placement in [BoolPlacement::First, BoolPlacement::Last] {
+        let schema = anyof_bool_boundary_schema(65, placement);
+        let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive);
+        assert!(
+            matches!(err, Err(FsmError::ExpansionBudget(_))),
+            "65-way anyOf must be rejected instead of dropping an alternative ({placement:?})"
+        );
+    }
+
+    let nested = json!({
+        "type": "object",
+        "properties": {
+            "v": { "anyOf": (0..65).map(|i| json!({ "const": i })).collect::<Vec<_>>() }
+        },
+        "required": ["v"],
+        "additionalProperties": false
+    });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &nested, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::ExpansionBudget(_))),
+        "nested 65-way expansion must be rejected up front"
+    );
+
+    let nested_combined = json!({
+        "anyOf": [
+            {
+                "type": "object",
+                "properties": { "v": { "anyOf": (0..33).map(|i| json!({ "const": i })).collect::<Vec<_>>() } }
+            },
+            {
+                "type": "object",
+                "properties": { "w": { "anyOf": (100..133).map(|i| json!({ "const": i })).collect::<Vec<_>>() } }
+            }
+        ]
+    });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &nested_combined, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::ExpansionBudget(_))),
+        "combined nested expansions must be rejected up front"
+    );
+
+    let mut deep = json!({ "const": 1 });
+    for _ in 0..300 {
+        deep = json!({ "anyOf": [deep] });
+    }
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &deep, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::ExpansionBudget(_))),
+        "deep nested union expansion steps must be rejected up front"
+    );
+}
 fn sample_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec {

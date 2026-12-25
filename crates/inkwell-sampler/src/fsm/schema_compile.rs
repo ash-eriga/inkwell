@@ -3,6 +3,7 @@
 use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
+use super::schema_budget::check_expansion_budget;
 use super::schema_validate::{nodes_disjoint, validate_literal};
 use super::FsmError;
 
@@ -61,7 +62,9 @@ pub(crate) struct ToolParamSchema {
 pub(crate) fn compile_schema(root_doc: &Value) -> Result<CompiledSchema, FsmError> {
     let mut compiler = Compiler::new(root_doc);
     let root = compiler.compile_node(root_doc)?;
-    Ok(CompiledSchema { nodes: compiler.nodes, root, any_id: compiler.any_id })
+    let schema = CompiledSchema { nodes: compiler.nodes, root, any_id: compiler.any_id };
+    check_expansion_budget(&schema)?;
+    Ok(schema)
 }
 
 fn normalize_object_schema(params: &Value) -> Value {

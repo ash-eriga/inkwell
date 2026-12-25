@@ -12,7 +12,6 @@ use super::vocab::{ByteStepper, FsmStateKey, MaskCache, StepStatus, VocabTable};
 use super::FsmError;
 use crate::{TokenBitmask, TokenConstraint};
 
-const MAX_BRANCHES: usize = 64;
 const MAX_CACHE_KEY_LEN: usize = 4096;
 
 #[derive(Debug, Clone)]
@@ -71,9 +70,6 @@ impl MultiStepper {
                 if let Some(alts) = branch.needs_union_expand(&self.schema) {
                     changed = true;
                     for alt in alts {
-                        if next.len() >= MAX_BRANCHES {
-                            break;
-                        }
                         let mut child = branch.scratch_clone();
                         child.frames.pop();
                         child.frames.push(Frame::Pending(alt));
@@ -81,7 +77,7 @@ impl MultiStepper {
                             next.push(child);
                         }
                     }
-                } else if next.len() < MAX_BRANCHES && !next.contains(&branch) {
+                } else if !next.contains(&branch) {
                     next.push(branch);
                 }
             }
@@ -91,15 +87,10 @@ impl MultiStepper {
 
     fn step_branch_list(&self, mut work: VecDeque<SchemaBranch>, byte: u8) -> Vec<SchemaBranch> {
         let mut survivors = Vec::new();
-        let mut steps = 0_usize;
         while let Some(mut branch) = work.pop_front() {
-            if steps >= MAX_BRANCHES * 4 {
-                break;
-            }
-            steps += 1;
             match branch.step_byte(&self.schema, byte) {
                 StepOutcome::Accepted => {
-                    if survivors.len() < MAX_BRANCHES && !survivors.contains(&branch) {
+                    if !survivors.contains(&branch) {
                         survivors.push(branch);
                     }
                 }
@@ -107,9 +98,6 @@ impl MultiStepper {
                 StepOutcome::NeedExpand => {
                     if let Some(alts) = branch.needs_union_expand(&self.schema) {
                         for alt in alts {
-                            if work.len() >= MAX_BRANCHES * 2 {
-                                break;
-                            }
                             let mut child = branch.scratch_clone();
                             child.frames.pop();
                             child.frames.push(Frame::Pending(alt));
