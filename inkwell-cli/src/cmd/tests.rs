@@ -310,6 +310,7 @@ fn bench_summary_ignores_warmup() {
             backend,
             model_sampling,
             kind: inkwell_core::ModelKind::Qwen4_35BA3B,
+            special_tokens: inkwell_sampler::fsm::SpecialTokens::default(),
             strict_eval: false,
         }
     }

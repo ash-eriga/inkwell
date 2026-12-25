@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self};
 use std::sync::Arc;
 use serde_json::{json, Value};
+use crate::backend::validate_constraint;
 use crate::chat_template::ChatMessage;
 use crate::prepared::{PrepareError, PreparedRequest, RequestSurface};
 use super::{MAX_TOKENIZE_BYTES, TOKENIZE_TIMEOUT, DEFAULT_MAX_TOKENS};
@@ -10,7 +11,11 @@ use super::admission::{ServerInfo, PromptInput, InferJob, submit_job, await_toke
 use super::http::{HttpRequest, read_request, write_json, write_error_with_headers, write_error, write_no_content};
 use super::sse::ReplyContext;
 use super::types::{PromptKind, ChatRequest, CompletionRequest, TokenizeRequest};
-use super::validation::{json_type_name, parse_effort_value, extract_content_text, validate_model, parse_chat_tools, parse_api_tool_calls};
+use super::validation::{
+    extract_content_text, json_type_name, parse_api_tool_calls, parse_chat_tools,
+    parse_effort_value, parse_response_format, parse_tool_choice, resolve_request_constraint,
+    validate_constrained_stop, validate_model,
+};
 use super::streaming::{unix_secs, next_id, stream_chat, finish_chat, stream_completion, finish_completion};
 
 /// Routes with their method, in documentation order.
@@ -207,7 +212,12 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
     if request.max_completion_tokens == Some(0) {
         return Err(invalid_request("max_completion_tokens must be at least 1"));
     }
-    let tools = parse_chat_tools(request.tools.as_ref(), request.tool_choice.as_ref())
+    let tool_choice = parse_tool_choice(request.tool_choice.as_ref()).map_err(invalid_request)?;
+    let tools = parse_chat_tools(request.tools.as_ref(), &tool_choice)
+        .map_err(invalid_request)?;
+    let response_format = parse_response_format(request.response_format.as_ref())
+        .map_err(invalid_request)?;
+    let constraint = resolve_request_constraint(&tools, &tool_choice, response_format)
         .map_err(invalid_request)?;
     let mut messages = Vec::with_capacity(request.messages.len());
     for message in &request.messages {
@@ -230,7 +240,8 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
         .sampling
         .to_gen(PromptKind::Chat, max_tokens)
         .map_err(invalid_request)?;
-    let prepared = PreparedRequest::prepare_chat(
+    validate_constrained_stop(&params.stop, constraint.as_ref()).map_err(invalid_request)?;
+    let mut prepared = PreparedRequest::prepare_chat(
         &info.prepare,
         &messages,
         &tools,
@@ -239,6 +250,16 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
         RequestSurface::ServeChat,
     )
     .map_err(prepare_http_error)?;
+    if let Some(spec) = constraint {
+        let preamble = if prepared.params.in_thinking {
+            inkwell_sampler::fsm::ReasoningPreamble::Active
+        } else {
+            inkwell_sampler::fsm::ReasoningPreamble::Inactive
+        };
+        validate_constraint(info.prepare.kind, &spec, &info.prepare.special_tokens, preamble)
+            .map_err(|err| invalid_request(err.to_string()))?;
+        prepared.params.constraint = Some(spec);
+    }
     Ok(PreparedChat {
         request: prepared,
         stream: request.stream,

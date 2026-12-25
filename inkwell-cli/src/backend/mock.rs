@@ -4,6 +4,16 @@ use inkwell_core::ModelKind;
 use super::Backend;
 use super::types::{BackendProvenance, EngineError, GenParams, GenChunk, GenStats, model_kind_name};
 
+/// Constraint settings captured by [`MockBackend::generate`] in server tests.
+#[cfg(all(test, feature = "server"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedConstraint {
+    /// Constraint specification supplied on [`GenParams`].
+    pub constraint: Option<super::ConstraintSpec>,
+    /// Reasoning-preamble flag supplied on [`GenParams`].
+    pub in_thinking: bool,
+}
+
 /// GPU-free backend with a deterministic toy tokenizer and a canned reply.
 ///
 /// Encoding maps each byte to an id, offset by `1 << 20` with special tokens on
@@ -22,6 +32,8 @@ pub struct MockBackend {
     warm_checkpoint: Vec<u32>,
     #[cfg(all(test, feature = "server"))]
     pub(crate) local_prefix_reuse: bool,
+    #[cfg(all(test, feature = "server"))]
+    pub(crate) last_constraint: std::sync::Arc<std::sync::Mutex<Option<RecordedConstraint>>>,
 }
 
 impl Default for MockBackend {
@@ -47,6 +59,8 @@ impl MockBackend {
             warm_checkpoint: Vec::new(),
             #[cfg(all(test, feature = "server"))]
             local_prefix_reuse: false,
+            #[cfg(all(test, feature = "server"))]
+            last_constraint: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -132,13 +146,17 @@ impl Backend for MockBackend {
     }
 
     fn token_id(&self, tok: &str) -> Option<u32> {
-        match tok {
-            "<|endoftext|>" => Some(1),
-            "<|message_model|>" => Some(3),
-            "<|content_text|>" => Some(4),
-            "<|content_thinking|>" => Some(5),
-            "<|content_invoke_tool_json|>" => Some(6),
-            "<|end_message|>" => Some(7),
+        match (self.kind, tok) {
+            (_, "<|endoftext|>") => Some(1),
+            (ModelKind::Inkling2Mini, "<|message_model|>") => Some(3),
+            (ModelKind::Inkling2Mini, "<|content_text|>") => Some(4),
+            (ModelKind::Inkling2Mini, "<|content_thinking|>") => Some(5),
+            (ModelKind::Inkling2Mini, "<|content_invoke_tool_json|>") => Some(6),
+            (ModelKind::Inkling2Mini, "<|end_message|>") => Some(7),
+            (ModelKind::Qwen4_35BA3B, "<think>") => Some(8),
+            (ModelKind::Qwen4_35BA3B, "</think>") => Some(9),
+            (ModelKind::Qwen4_35BA3B, "<tool_call>") => Some(10),
+            (ModelKind::Qwen4_35BA3B, "</tool_call>") => Some(11),
             _ => None,
         }
     }
@@ -157,6 +175,13 @@ impl Backend for MockBackend {
             return Err(EngineError::PromptTooLong {
                 len: prompt.len(),
                 max_ctx: self.ctx,
+            });
+        }
+        #[cfg(all(test, feature = "server"))]
+        {
+            *self.last_constraint.lock().expect("mock constraint lock") = Some(RecordedConstraint {
+                constraint: params.constraint.clone(),
+                in_thinking: params.in_thinking,
             });
         }
         let prefill_start = Instant::now();

@@ -350,6 +350,10 @@ pub struct GenParams {
     pub stop: Vec<String>,
     /// Parse the chat template's thinking/tool framing out of the output.
     pub chat_mode: bool,
+    /// Optional structured-output or forced tool-call grammar constraint.
+    pub constraint: Option<super::ConstraintSpec>,
+    /// Whether the rendered prompt ends inside an open `<think>` block.
+    pub in_thinking: bool,
     pub sampling_overrides: u8,
 }
 
@@ -367,6 +371,8 @@ impl Default for GenParams {
             seed: None,
             stop: Vec::new(),
             chat_mode: true,
+            constraint: None,
+            in_thinking: false,
             sampling_overrides: 0,
         }
     }

@@ -1,7 +1,17 @@
 use serde_json::{json, Value};
+use crate::backend::ConstraintSpec;
 use crate::chat_template::{parse_effort, ToolCall, ToolSpec};
 use super::MAX_STOP_SEQUENCES;
 use super::types::ApiToolCall;
+
+/// Parsed `OpenAI` `tool_choice` directive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ParsedToolChoice {
+    Auto,
+    None,
+    Required,
+    Named(String),
+}
 
 /// JSON type name for a validation message.
 pub(super) fn json_type_name(value: &Value) -> &'static str {
@@ -128,22 +138,185 @@ pub(super) fn validate_model(requested: Option<&str>, available: &str) -> Result
     }
 }
 
-/// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
-pub(super) fn parse_chat_tools(
-    tools: Option<&Value>,
-    tool_choice: Option<&Value>,
-) -> Result<Vec<ToolSpec>, String> {
-    if let Some(choice) = tool_choice {
-        match choice {
-            Value::Null => {}
-            Value::String(s) if s == "none" => return Ok(Vec::new()),
-            Value::String(s) if s == "auto" || s == "required" => {}
-            other => {
+/// Parse `OpenAI` `tool_choice` for `/v1/chat/completions`.
+pub(super) fn parse_tool_choice(raw: Option<&Value>) -> Result<ParsedToolChoice, String> {
+    match raw {
+        None | Some(Value::Null) => Ok(ParsedToolChoice::Auto),
+        Some(Value::String(s)) => match s.as_str() {
+            "auto" => Ok(ParsedToolChoice::Auto),
+            "none" => Ok(ParsedToolChoice::None),
+            "required" => Ok(ParsedToolChoice::Required),
+            _ => Err(format!(
+                "unsupported tool_choice: \"{s}\"; supported values are \"auto\", \"none\", \"required\", or {{\"type\":\"function\",\"function\":{{\"name\":\"...\"}}}}"
+            )),
+        },
+        Some(Value::Object(map)) => {
+            let choice_type = map.get("type").and_then(Value::as_str).ok_or_else(|| {
+                "tool_choice object must carry a string 'type' field set to \"function\"".to_owned()
+            })?;
+            if choice_type != "function" {
                 return Err(format!(
-                    "unsupported tool_choice: {other}; supported values are \"auto\", \"none\", or \"required\""
-                ))
+                    "unsupported tool_choice type '{choice_type}' (only 'function' is supported)"
+                ));
+            }
+            let function = map.get("function").and_then(Value::as_object).ok_or_else(|| {
+                "tool_choice.function must be an object".to_owned()
+            })?;
+            let name = function
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    "tool_choice.function.name must be a non-empty string".to_owned()
+                })?;
+            Ok(ParsedToolChoice::Named(name.to_owned()))
+        }
+        Some(other) => Err(format!(
+            "unsupported tool_choice: {other}; supported values are \"auto\", \"none\", \"required\", or {{\"type\":\"function\",\"function\":{{\"name\":\"...\"}}}}"
+        )),
+    }
+}
+
+/// Parse `OpenAI` `response_format` for `/v1/chat/completions`.
+///
+/// Both `strict: true` and `strict: false` compile and enforce the validated
+/// JSON Schema via `inkwell-sampler`; unsupported or invalid schema keywords
+/// are rejected upfront instead of being ignored.
+pub(super) fn parse_response_format(raw: Option<&Value>) -> Result<Option<ConstraintSpec>, String> {
+    let Some(raw) = raw else { return Ok(None) };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let Some(map) = raw.as_object() else {
+        return Err(format!(
+            "response_format must be an object, got {}",
+            json_type_name(raw)
+        ));
+    };
+    let kind = map.get("type").and_then(Value::as_str).ok_or_else(|| {
+        "response_format.type must be a string (\"text\", \"json_object\", or \"json_schema\")"
+            .to_owned()
+    })?;
+    match kind {
+        "text" => Ok(None),
+        "json_object" => Ok(Some(ConstraintSpec::JsonObject)),
+        "json_schema" => {
+            let spec = map.get("json_schema").and_then(Value::as_object).ok_or_else(|| {
+                "response_format.json_schema must be an object".to_owned()
+            })?;
+            let name = match spec.get("name") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+                Some(Value::String(_)) => {
+                    return Err("response_format.json_schema.name must not be empty".to_owned());
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "response_format.json_schema.name must be a string, got {}",
+                        json_type_name(other)
+                    ));
+                }
+            };
+            let strict = match spec.get("strict") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(flag)) => *flag,
+                Some(other) => {
+                    return Err(format!(
+                        "response_format.json_schema.strict must be a boolean, got {}",
+                        json_type_name(other)
+                    ));
+                }
+            };
+            let schema = spec.get("schema").ok_or_else(|| {
+                "response_format.json_schema.schema is required".to_owned()
+            })?;
+            if !schema.is_object() && !schema.is_boolean() {
+                return Err(format!(
+                    "response_format.json_schema.schema must be an object or boolean, got {}",
+                    json_type_name(schema)
+                ));
+            }
+            Ok(Some(ConstraintSpec::JsonSchema {
+                name,
+                schema: schema.clone(),
+                strict,
+            }))
+        }
+        other => Err(format!(
+            "unsupported response_format type '{other}'; supported values are \"text\", \"json_object\", or \"json_schema\""
+        )),
+    }
+}
+
+/// Reject `stop` sequences alongside a structured-output or forced tool-call
+/// constraint.
+///
+/// Stop matching runs on decoded text before the reply is finalized, so a stop
+/// sequence can slice a JSON or tool-call payload while still reporting
+/// `finish_reason: "stop"`. Rejecting the combination before queueing keeps
+/// constrained replies well-formed for both streaming and collected responses.
+pub(super) fn validate_constrained_stop(
+    stop: &[String],
+    constraint: Option<&ConstraintSpec>,
+) -> Result<(), String> {
+    if constraint.is_some() && !stop.is_empty() {
+        return Err(
+            "stop sequences cannot be combined with response_format or forced tool_choice"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// Resolve mutual exclusivity and build the request's [`ConstraintSpec`].
+///
+/// Forced `tool_choice` (`"required"` or named function) and structured
+/// `response_format` (`"json_object"` or `"json_schema"`) are mutually
+/// exclusive and rejected with `400 invalid_request`.
+pub(super) fn resolve_request_constraint(
+    tools: &[ToolSpec],
+    tool_choice: &ParsedToolChoice,
+    response_format: Option<ConstraintSpec>,
+) -> Result<Option<ConstraintSpec>, String> {
+    let forced_tool = match tool_choice {
+        ParsedToolChoice::Auto | ParsedToolChoice::None => None,
+        ParsedToolChoice::Required => Some(None),
+        ParsedToolChoice::Named(name) => Some(Some(name.clone())),
+    };
+    if let Some(forced_name) = forced_tool {
+        if response_format.is_some() {
+            return Err(
+                "response_format cannot be combined with forced tool_choice".to_owned(),
+            );
+        }
+        if tools.is_empty() {
+            return Err(
+                "forced tool_choice requires at least one declared tool".to_owned(),
+            );
+        }
+        if let Some(ref name) = forced_name {
+            if !tools.iter().any(|tool| tool.name == *name) {
+                return Err(format!("tool_choice names unknown tool '{name}'"));
             }
         }
+        return Ok(Some(ConstraintSpec::ToolCall {
+            tools: tools.to_vec(),
+            forced_name,
+        }));
+    }
+    Ok(response_format)
+}
+
+/// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
+///
+/// `tool_choice` is the already-parsed directive; `"none"` suppresses the
+/// declared tools.
+pub(super) fn parse_chat_tools(
+    tools: Option<&Value>,
+    tool_choice: &ParsedToolChoice,
+) -> Result<Vec<ToolSpec>, String> {
+    if matches!(tool_choice, ParsedToolChoice::None) {
+        return Ok(Vec::new());
     }
     let defs = match tools {
         None | Some(Value::Null) => return Ok(Vec::new()),

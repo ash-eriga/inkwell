@@ -5,8 +5,8 @@ use std::fmt;
 use serde::Serialize;
 use inkwell_core::ModelKind;
 use crate::backend::{
-    Backend, BackendProvenance, EngineError, GenParams, ModelSamplingConfig,
-    SamplingConfigProvenance, SamplingConfigState,
+    prompt_opens_in_thinking, resolve_special_tokens, Backend, BackendProvenance, EngineError,
+    GenParams, ModelSamplingConfig, SamplingConfigProvenance, SamplingConfigState,
 };
 use crate::chat_template::{render_parts, ChatMessage, PromptPart, PromptPartKind, ToolSpec};
 
@@ -79,6 +79,12 @@ pub struct PrepareContext {
     pub model_sampling: ModelSamplingConfig,
     /// Model family for template rendering.
     pub kind: ModelKind,
+    /// Special-token metadata for upfront constraint validation.
+    #[cfg_attr(
+        not(feature = "server"),
+        expect(dead_code, reason = "only the HTTP server validates constraints upfront")
+    )]
+    pub special_tokens: inkwell_sampler::fsm::SpecialTokens,
     /// Strict evaluation mode.
     pub strict_eval: bool,
 }
@@ -90,10 +96,17 @@ impl PrepareContext {
         let model_sampling = backend.sampling_config();
         let mut provenance = backend.provenance();
         provenance.sampling_config = model_sampling.provenance.clone();
+        let special_tokens = resolve_special_tokens(
+            backend.model_kind(),
+            backend.eos_id(),
+            |tok| backend.token_id(tok),
+            std::iter::empty(),
+        );
         Self {
             backend: provenance,
             model_sampling,
             kind: backend.model_kind(),
+            special_tokens,
             strict_eval: mode == EvalMode::Strict,
         }
     }
@@ -241,6 +254,7 @@ impl PreparedRequest {
     ) -> Self {
         let mut params = resolution.params;
         params.chat_mode = effort.is_some();
+        params.in_thinking = prompt_opens_in_thinking(&parts);
         let stop_policy = StopPolicy {
             max_tokens: params.max_tokens,
             stop: params.stop.clone(),
