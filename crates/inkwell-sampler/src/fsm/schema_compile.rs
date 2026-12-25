@@ -3,6 +3,7 @@
 use rustc_hash::FxHashMap;
 use serde_json::{Map, Value};
 
+use super::schema_validate::{nodes_disjoint, validate_literal};
 use super::FsmError;
 
 /// Index into [`CompiledSchema::nodes`].
@@ -137,42 +138,100 @@ impl<'a> Compiler<'a> {
 
     fn compile_object(&mut self, map: &Map<String, Value>) -> Result<SchemaId, FsmError> {
         check_supported_keywords(map)?;
+        if map.contains_key("const") || map.contains_key("enum") {
+            return self.compile_literal_enum(map);
+        }
         if let Some(ref_val) = map.get("$ref") {
+            ensure_siblings_allowed(map, &["$ref"], "$ref")?;
             let ref_str = ref_val.as_str().ok_or_else(|| FsmError::InvalidSchema("$ref must be a string".to_owned()))?;
             return self.resolve_ref(ref_str);
         }
-        if let Some(const_val) = map.get("const") {
-            if let Some(tv) = map.get("type") { validate_value_matches_type(const_val, tv)?; }
-            return Ok(self.push(SchemaNode::Enum(vec![encode_json(const_val)?])));
-        }
-        if let Some(enum_val) = map.get("enum") {
-            let items = enum_val.as_array().ok_or_else(|| FsmError::InvalidSchema("enum must be an array".to_owned()))?;
-            if items.is_empty() { return Err(FsmError::InvalidSchema("enum must not be empty".to_owned())); }
-            let mut variants = Vec::with_capacity(items.len());
-            for item in items {
-                if let Some(tv) = map.get("type") { validate_value_matches_type(item, tv)?; }
-                variants.push(encode_json(item)?);
-            }
-            return Ok(self.push(SchemaNode::Enum(variants)));
-        }
-        if let Some(union_val) = map.get("anyOf").or_else(|| map.get("oneOf")) {
-            let kw = if map.contains_key("anyOf") { "anyOf" } else { "oneOf" };
-            let list = union_val.as_array().ok_or_else(|| FsmError::InvalidSchema(format!("{kw} must be an array")))?;
-            if list.is_empty() { return Err(FsmError::InvalidSchema(format!("{kw} must not be empty"))); }
-            let mut alts = Vec::with_capacity(list.len());
-            for item in list { alts.push(self.compile_node(item)?); }
-            return Ok(self.push(SchemaNode::Union(alts)));
+        if map.contains_key("anyOf") || map.contains_key("oneOf") {
+            return self.compile_union(map);
         }
         if let Some(type_val) = map.get("type") {
             return self.compile_typed(type_val, map);
         }
-        if map.contains_key("properties") || map.contains_key("required") || map.contains_key("additionalProperties") {
+        let has_object = map.contains_key("properties")
+            || map.contains_key("required")
+            || map.contains_key("additionalProperties");
+        let has_array = map.contains_key("items")
+            || map.contains_key("minItems")
+            || map.contains_key("maxItems");
+        if has_object && has_array {
+            return Err(FsmError::UnsupportedCombination(
+                "object and array keywords require an explicit `type`".to_owned(),
+            ));
+        }
+        if has_object {
             return self.compile_object_schema(map);
         }
-        if map.contains_key("items") || map.contains_key("minItems") || map.contains_key("maxItems") {
+        if has_array {
             return self.compile_array_schema(map);
         }
         Ok(self.any_id)
+    }
+
+    fn compile_literal_enum(&mut self, map: &Map<String, Value>) -> Result<SchemaId, FsmError> {
+        let mut candidates: Vec<&Value> = Vec::new();
+        if let Some(const_val) = map.get("const") {
+            candidates.push(const_val);
+        }
+        if let Some(enum_val) = map.get("enum") {
+            let items = enum_val.as_array().ok_or_else(|| FsmError::InvalidSchema("enum must be an array".to_owned()))?;
+            if items.is_empty() {
+                return Err(FsmError::InvalidSchema("enum must not be empty".to_owned()));
+            }
+            if let Some(const_val) = map.get("const") {
+                if !items.iter().any(|item| item == const_val) {
+                    return Err(FsmError::InvalidSchema("const value is not a member of enum".to_owned()));
+                }
+            } else {
+                candidates.extend(items.iter());
+            }
+        }
+        let mut rest = map.clone();
+        rest.remove("const");
+        rest.remove("enum");
+        let rest_id = self.compile_object(&rest)?;
+        let mut variants = Vec::with_capacity(candidates.len());
+        for value in candidates {
+            if validate_literal(&self.nodes, rest_id, value) {
+                variants.push(encode_json(value)?);
+            }
+        }
+        if variants.is_empty() {
+            return Err(FsmError::InvalidSchema(
+                "no const/enum value satisfies sibling constraints".to_owned(),
+            ));
+        }
+        Ok(self.push(SchemaNode::Enum(variants)))
+    }
+
+    fn compile_union(&mut self, map: &Map<String, Value>) -> Result<SchemaId, FsmError> {
+        let kw = if map.contains_key("anyOf") { "anyOf" } else { "oneOf" };
+        ensure_siblings_allowed(map, &[kw], kw)?;
+        let union_val = map.get(kw).ok_or_else(|| FsmError::InvalidSchema(format!("{kw} must be an array")))?;
+        let list = union_val.as_array().ok_or_else(|| FsmError::InvalidSchema(format!("{kw} must be an array")))?;
+        if list.is_empty() {
+            return Err(FsmError::InvalidSchema(format!("{kw} must not be empty")));
+        }
+        let mut alts = Vec::with_capacity(list.len());
+        for item in list {
+            alts.push(self.compile_node(item)?);
+        }
+        if kw == "oneOf" {
+            for (i, &a) in alts.iter().enumerate() {
+                for (j, &b) in alts.iter().enumerate().skip(i + 1) {
+                    if !nodes_disjoint(&self.nodes, a, b) {
+                        return Err(FsmError::UnsupportedCombination(format!(
+                            "oneOf alternatives {i} and {j} may overlap; only provably disjoint alternatives are supported"
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(self.push(SchemaNode::Union(alts)))
     }
 
     fn compile_typed(&mut self, type_val: &Value, map: &Map<String, Value>) -> Result<SchemaId, FsmError> {
@@ -306,6 +365,25 @@ fn check_supported_keywords(map: &Map<String, Value>) -> Result<(), FsmError> {
     Ok(())
 }
 
+fn ensure_siblings_allowed(
+    map: &Map<String, Value>,
+    allowed: &[&str],
+    context: &str,
+) -> Result<(), FsmError> {
+    for key in map.keys() {
+        let key_str = key.as_str();
+        let structural = METADATA_KEYWORDS.contains(&key_str)
+            || matches!(key_str, "$defs" | "definitions")
+            || allowed.contains(&key_str);
+        if !structural {
+            return Err(FsmError::UnsupportedCombination(format!(
+                "`{context}` cannot be combined with `{key_str}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_usize_keyword(val: &Value, name: &str) -> Result<usize, FsmError> {
     let raw = val.as_u64().ok_or_else(|| FsmError::InvalidSchema(format!("{name} must be a non-negative integer")))?;
     usize::try_from(raw).map_err(|_| FsmError::InvalidSchema(format!("{name} overflows usize")))
@@ -318,27 +396,4 @@ fn encode_json(value: &Value) -> Result<Vec<u8>, FsmError> {
 fn encode_key_inner(key: &str) -> Result<Vec<u8>, FsmError> {
     let quoted = serde_json::to_string(key).map_err(|err| FsmError::InvalidSchema(format!("failed to serialize property key: {err}")))?;
     Ok(quoted.as_bytes()[1..quoted.len() - 1].to_vec())
-}
-
-fn validate_value_matches_type(value: &Value, type_val: &Value) -> Result<(), FsmError> {
-    let matches_one = |name: &str| match name {
-        "null" => value.is_null(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.is_i64() || value.is_u64(),
-        "number" => value.is_number(),
-        "string" => value.is_string(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        _ => false,
-    };
-    let ok = match type_val {
-        Value::String(name) => matches_one(name),
-        Value::Array(names) => names.iter().filter_map(Value::as_str).any(matches_one),
-        _ => false,
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(FsmError::InvalidSchema(format!("literal value {value} does not match declared type {type_val}")))
-    }
 }

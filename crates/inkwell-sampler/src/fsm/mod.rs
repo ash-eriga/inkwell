@@ -10,6 +10,7 @@ mod json;
 mod schema;
 mod schema_compile;
 mod schema_state;
+mod schema_validate;
 mod tool;
 mod tool_qwen;
 mod vocab;

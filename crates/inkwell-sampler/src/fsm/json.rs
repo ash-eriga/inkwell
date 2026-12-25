@@ -32,6 +32,60 @@ impl LiteralKind {
     }
 }
 
+const RANGE_STD: u8 = 0;
+const RANGE_E0: u8 = 1;
+const RANGE_ED: u8 = 2;
+const RANGE_F0: u8 = 3;
+const RANGE_F4: u8 = 4;
+
+/// Incremental UTF-8 decoder state carried across tokens and undo entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Utf8State(u8);
+
+impl Utf8State {
+    pub(crate) const GROUND: Self = Self(0);
+
+    pub(crate) const fn is_ground(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) const fn to_byte(self) -> u8 {
+        self.0
+    }
+
+    const fn pending(rem: u8, range: u8) -> Self {
+        Self((rem << 3) | range)
+    }
+
+    pub(crate) fn step(self, byte: u8) -> Option<Self> {
+        let rem = self.0 >> 3;
+        if rem == 0 {
+            return Some(match byte {
+                0x00..=0x7F => Self::GROUND,
+                0xC2..=0xDF => Self::pending(1, RANGE_STD),
+                0xE0 => Self::pending(2, RANGE_E0),
+                0xE1..=0xEC | 0xEE..=0xEF => Self::pending(2, RANGE_STD),
+                0xED => Self::pending(2, RANGE_ED),
+                0xF0 => Self::pending(3, RANGE_F0),
+                0xF1..=0xF3 => Self::pending(3, RANGE_STD),
+                0xF4 => Self::pending(3, RANGE_F4),
+                _ => return None,
+            });
+        }
+        let (min, max) = match self.0 & 7 {
+            RANGE_E0 => (0xA0, 0xBF),
+            RANGE_ED => (0x80, 0x9F),
+            RANGE_F0 => (0x90, 0xBF),
+            RANGE_F4 => (0x80, 0x8F),
+            _ => (0x80, 0xBF),
+        };
+        if byte < min || byte > max {
+            return None;
+        }
+        Some(if rem == 1 { Self::GROUND } else { Self::pending(rem - 1, RANGE_STD) })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Container { Object, Array }
 
@@ -40,7 +94,7 @@ enum JsonMode {
     ExpectObjectStart, ExpectValue,
     ObjStart, ObjKey, ObjColon, ObjAfterValue,
     ArrStart, ArrAfterValue,
-    StrNormal(StrTarget), StrEscape(StrTarget), StrUnicode { target: StrTarget, rem: u8 },
+    StrNormal(StrTarget, Utf8State), StrEscape(StrTarget), StrUnicode { target: StrTarget, rem: u8 },
     NumAfterMinus, NumZero, NumInt, NumFracStart, NumFrac, NumExpStart, NumExpSign, NumExp,
     Literal { kind: LiteralKind, idx: u8 },
     Done,
@@ -118,7 +172,9 @@ impl JsonStepper {
             JsonMode::ObjAfterValue => out.push(5),
             JsonMode::ArrStart => out.push(6),
             JsonMode::ArrAfterValue => out.push(7),
-            JsonMode::StrNormal(t) => out.extend_from_slice(&[8, u8::from(t == StrTarget::Key)]),
+            JsonMode::StrNormal(t, utf8) => {
+                out.extend_from_slice(&[8, u8::from(t == StrTarget::Key), utf8.to_byte()]);
+            }
             JsonMode::StrEscape(t) => out.extend_from_slice(&[9, u8::from(t == StrTarget::Key)]),
             JsonMode::StrUnicode { target, rem } => {
                 out.extend_from_slice(&[10, u8::from(target == StrTarget::Key), rem]);
@@ -160,7 +216,7 @@ impl JsonStepper {
             }
             JsonMode::ExpectValue => self.start_value(byte, JsonMode::ExpectValue),
             JsonMode::ObjStart | JsonMode::ObjKey if byte == b'"' => {
-                Some((JsonMode::StrNormal(StrTarget::Key), StackOp::None))
+                Some((JsonMode::StrNormal(StrTarget::Key, Utf8State::GROUND), StackOp::None))
             }
             JsonMode::ObjStart | JsonMode::ObjAfterValue if byte == b'}' => {
                 let popped = self.stack.pop()?;
@@ -175,11 +231,17 @@ impl JsonStepper {
             JsonMode::ArrStart => self.start_value(byte, JsonMode::ArrStart),
             JsonMode::ArrAfterValue if is_json_ws(byte) => Some((mode, StackOp::None)),
             JsonMode::ArrAfterValue if byte == b',' => Some((JsonMode::ExpectValue, StackOp::None)),
-            JsonMode::StrNormal(t) => Some((self.step_str_normal(t, byte)?, StackOp::None)),
-            JsonMode::StrEscape(t) if is_simple_escape(byte) => Some((JsonMode::StrNormal(t), StackOp::None)),
+            JsonMode::StrNormal(t, utf8) => Some((self.step_str_normal(t, utf8, byte)?, StackOp::None)),
+            JsonMode::StrEscape(t) if is_simple_escape(byte) => {
+                Some((JsonMode::StrNormal(t, Utf8State::GROUND), StackOp::None))
+            }
             JsonMode::StrEscape(t) if byte == b'u' => Some((JsonMode::StrUnicode { target: t, rem: 4 }, StackOp::None)),
             JsonMode::StrUnicode { target, rem } if byte.is_ascii_hexdigit() => {
-                let next = if rem <= 1 { JsonMode::StrNormal(target) } else { JsonMode::StrUnicode { target, rem: rem - 1 } };
+                let next = if rem <= 1 {
+                    JsonMode::StrNormal(target, Utf8State::GROUND)
+                } else {
+                    JsonMode::StrUnicode { target, rem: rem - 1 }
+                };
                 Some((next, StackOp::None))
             }
             JsonMode::Literal { kind, idx } => {
@@ -203,7 +265,7 @@ impl JsonStepper {
         match byte {
             b'{' => { self.stack.push(Container::Object); Some((JsonMode::ObjStart, StackOp::Pushed)) }
             b'[' => { self.stack.push(Container::Array); Some((JsonMode::ArrStart, StackOp::Pushed)) }
-            b'"' => Some((JsonMode::StrNormal(StrTarget::Value), StackOp::None)),
+            b'"' => Some((JsonMode::StrNormal(StrTarget::Value, Utf8State::GROUND), StackOp::None)),
             b'-' => Some((JsonMode::NumAfterMinus, StackOp::None)),
             b'0' => Some((JsonMode::NumZero, StackOp::None)),
             b'1'..=b'9' => Some((JsonMode::NumInt, StackOp::None)),
@@ -214,15 +276,15 @@ impl JsonStepper {
         }
     }
 
-    fn step_str_normal(&self, target: StrTarget, byte: u8) -> Option<JsonMode> {
-        if byte == b'"' {
+    fn step_str_normal(&self, target: StrTarget, utf8: Utf8State, byte: u8) -> Option<JsonMode> {
+        if utf8.is_ground() && byte == b'"' {
             Some(match target { StrTarget::Key => JsonMode::ObjColon, StrTarget::Value => self.finish_value_mode() })
-        } else if byte == b'\\' {
+        } else if utf8.is_ground() && byte == b'\\' {
             Some(JsonMode::StrEscape(target))
         } else if byte < 0x20 {
             None
         } else {
-            Some(JsonMode::StrNormal(target))
+            utf8.step(byte).map(|next| JsonMode::StrNormal(target, next))
         }
     }
 }

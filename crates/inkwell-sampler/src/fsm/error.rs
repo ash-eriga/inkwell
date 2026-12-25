@@ -15,6 +15,9 @@ pub enum FsmError {
     /// A JSON Schema keyword is not supported by this constraint compiler.
     #[error("unsupported JSON Schema keyword `{0}`")]
     UnsupportedKeyword(String),
+    /// A JSON Schema keyword combination cannot be enforced exactly by the FSM.
+    #[error("unsupported JSON Schema combination: {0}")]
+    UnsupportedCombination(String),
     /// A JSON Schema `$ref` is external, malformed, or unresolvable.
     #[error("invalid or unsupported JSON Schema $ref `{0}`")]
     InvalidRef(String),

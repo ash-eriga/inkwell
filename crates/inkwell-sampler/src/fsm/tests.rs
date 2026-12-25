@@ -371,6 +371,192 @@ fn schema_honestly_rejects_unsupported_keywords_and_cyclic_refs() {
     assert!(matches!(res, Err(FsmError::InvalidRef(_))));
 }
 
+#[test]
+fn json_strings_validate_utf8_across_tokens_and_cache() {
+    let vocab = build_vocab(&[b"\x80", b"\xC3", b"\xA9", b"\xE2", b"\x82", b"\xAC"]);
+    let mut c = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Inactive)
+        .expect("json constraint");
+    feed_and_assert_allowed(&mut c, &vocab, "{\"k\":\"");
+    let (_, ground_mask) = mask_for(&c, &vocab);
+    let quote = tok_id(&vocab, b"\"");
+    let lone = tok_id(&vocab, b"\x80");
+    let lead = tok_id(&vocab, b"\xC3");
+    let cont = tok_id(&vocab, b"\xA9");
+    assert!(ground_mask.allows(quote));
+    assert!(!ground_mask.allows(lone), "lone continuation byte must be rejected");
+
+    // A multibyte character may be split across tokens; the mask cache must
+    // distinguish the pending UTF-8 state from the ground state.
+    assert!(mask_for(&c, &vocab).1.allows(lead));
+    c.advance(lead);
+    let (_, pending_mask) = mask_for(&c, &vocab);
+    assert!(!pending_mask.allows(quote), "closing quote forbidden mid-sequence");
+    assert!(!pending_mask.allows(tok_id(&vocab, b"\\")), "escape forbidden mid-sequence");
+    assert!(pending_mask.allows(cont));
+    c.advance(cont);
+    feed_and_assert_allowed(&mut c, &vocab, "\"}");
+    assert!(c.is_complete());
+
+    let mut bad = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Inactive)
+        .expect("json constraint");
+    feed_and_assert_allowed(&mut bad, &vocab, "{\"k\":\"");
+    bad.advance(lone);
+    assert!(!mask_for(&bad, &vocab).1.allows(quote));
+    assert!(!bad.is_complete());
+
+    // Rollback restores the pending UTF-8 bytes.
+    let mut r = JsonObjectConstraint::new(Arc::clone(&vocab), ReasoningPreamble::Inactive)
+        .expect("json constraint");
+    feed_and_assert_allowed(&mut r, &vocab, "{\"k\":\"");
+    let cp = r.checkpoint();
+    r.advance(lead);
+    r.rollback(cp);
+    assert_eq!(mask_for(&r, &vocab).1, ground_mask);
+}
+
+#[test]
+fn schema_strings_and_keys_validate_utf8_across_tokens_and_rollback() {
+    let vocab = build_vocab(&[b"\x80", b"\xC3", b"\xA9", b"\xE2", b"\x82", b"\xAC"]);
+    let schema = json!({
+        "type": "object",
+        "properties": { "\u{e9}": { "type": "string" } },
+        "required": ["\u{e9}"],
+        "additionalProperties": false
+    });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &schema, ReasoningPreamble::Inactive)
+        .expect("schema compiles");
+    feed_and_assert_allowed(&mut c, &vocab, "{\"");
+    let quote = tok_id(&vocab, b"\"");
+    let lone = tok_id(&vocab, b"\x80");
+    let lead = tok_id(&vocab, b"\xC3");
+    let cont = tok_id(&vocab, b"\xA9");
+    let (_, key_ground) = mask_for(&c, &vocab);
+    assert!(key_ground.allows(lead));
+    assert!(!key_ground.allows(lone), "keys must reject lone continuation byte");
+
+    c.advance(lead);
+    let (_, key_pending) = mask_for(&c, &vocab);
+    assert!(!key_pending.allows(quote));
+    assert!(key_pending.allows(cont));
+    c.advance(cont);
+    feed_and_assert_allowed(&mut c, &vocab, "\":\"");
+
+    let (_, val_ground) = mask_for(&c, &vocab);
+    assert!(!val_ground.allows(lone), "values must reject lone continuation byte");
+    let cp = c.checkpoint();
+    let euro_lead = tok_id(&vocab, b"\xE2");
+    c.advance(euro_lead);
+    let (_, euro_pending) = mask_for(&c, &vocab);
+    assert!(!euro_pending.allows(quote), "closing quote forbidden mid-sequence");
+    c.rollback(cp);
+    assert_eq!(mask_for(&c, &vocab).1, val_ground);
+
+    c.advance(euro_lead);
+    c.advance(tok_id(&vocab, b"\x82"));
+    c.advance(tok_id(&vocab, b"\xAC"));
+    feed_and_assert_allowed(&mut c, &vocab, "\"}");
+    assert!(c.is_complete());
+}
+
+#[test]
+fn schema_intersects_enum_and_const_with_sibling_assertions() {
+    let vocab = build_vocab(&[]);
+    let enum_array = json!({ "type": "array", "enum": [[], [1]], "minItems": 1 });
+    let mut c = JsonSchemaConstraint::new(Arc::clone(&vocab), &enum_array, ReasoningPreamble::Inactive)
+        .expect("enum is intersected with minItems");
+    feed_and_assert_allowed(&mut c, &vocab, "[");
+    let (_, mask) = mask_for(&c, &vocab);
+    assert!(!mask.allows(tok_id(&vocab, b"]")), "empty array was filtered out by minItems");
+    assert!(mask.allows(tok_id(&vocab, b"1")));
+    feed_and_assert_allowed(&mut c, &vocab, "1]");
+    assert!(c.is_complete());
+
+    let const_array = json!({ "type": "array", "const": [1], "minItems": 1 });
+    let mut k = JsonSchemaConstraint::new(Arc::clone(&vocab), &const_array, ReasoningPreamble::Inactive)
+        .expect("const is intersected with minItems");
+    feed_and_assert_allowed(&mut k, &vocab, "[");
+    assert!(!mask_for(&k, &vocab).1.allows(tok_id(&vocab, b"]")));
+    feed_and_assert_allowed(&mut k, &vocab, "1]");
+    assert!(k.is_complete());
+
+    let const_bad = json!({ "type": "array", "const": [], "minItems": 1 });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &const_bad, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::InvalidSchema(_))),
+        "unsatisfiable const sibling combination must be rejected"
+    );
+
+    let enum_mixed = json!({ "type": "string", "enum": ["a", 1] });
+    let mut s = JsonSchemaConstraint::new(Arc::clone(&vocab), &enum_mixed, ReasoningPreamble::Inactive)
+        .expect("type filters mixed enum values");
+    feed_and_assert_allowed(&mut s, &vocab, "\"a\"");
+    assert!(s.is_complete());
+
+    let enum_bad = json!({ "type": "string", "enum": [1, true] });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &enum_bad, ReasoningPreamble::Inactive);
+    assert!(matches!(err, Err(FsmError::InvalidSchema(_))));
+}
+
+#[test]
+fn schema_enforces_oneof_exclusivity_policy_and_rejects_sibling_combinations() {
+    let vocab = build_vocab(&[]);
+    // Value 1 matches both branches, so oneOf exclusivity cannot be enforced.
+    let overlap = json!({ "oneOf": [{ "type": "number" }, { "type": "integer" }] });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &overlap, ReasoningPreamble::Inactive);
+    assert!(
+        matches!(err, Err(FsmError::UnsupportedCombination(_))),
+        "overlapping oneOf alternatives must be rejected"
+    );
+
+    // Provably disjoint oneOf is exact: 1 is accepted and 1.5 is rejected.
+    let disjoint = json!({ "oneOf": [{ "type": "integer" }, { "type": "string" }] });
+    let mut int_c = JsonSchemaConstraint::new(Arc::clone(&vocab), &disjoint, ReasoningPreamble::Inactive)
+        .expect("disjoint oneOf compiles");
+    feed_and_assert_allowed(&mut int_c, &vocab, "1");
+    assert!(int_c.is_complete());
+
+    let mut float_c = JsonSchemaConstraint::new(Arc::clone(&vocab), &disjoint, ReasoningPreamble::Inactive)
+        .expect("disjoint oneOf compiles");
+    feed_and_assert_allowed(&mut float_c, &vocab, "1");
+    let (_, dot_mask) = mask_for(&float_c, &vocab);
+    assert!(!dot_mask.allows(tok_id(&vocab, b".")), "1.5 is rejected by the integer branch");
+
+    let mut str_c = JsonSchemaConstraint::new(Arc::clone(&vocab), &disjoint, ReasoningPreamble::Inactive)
+        .expect("disjoint oneOf compiles");
+    feed_and_assert_allowed(&mut str_c, &vocab, "\"a\"");
+    assert!(str_c.is_complete());
+
+    let sibling = json!({
+        "type": "object",
+        "properties": { "a": { "type": "integer" } },
+        "anyOf": [{ "type": "object" }]
+    });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &sibling, ReasoningPreamble::Inactive);
+    assert!(matches!(err, Err(FsmError::UnsupportedCombination(_))));
+
+    let ref_sibling = json!({
+        "$defs": { "a": { "type": "integer" } },
+        "$ref": "#/$defs/a",
+        "type": "string"
+    });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &ref_sibling, ReasoningPreamble::Inactive);
+    assert!(matches!(err, Err(FsmError::UnsupportedCombination(_))));
+
+    let both_unions = json!({ "anyOf": [{ "type": "integer" }], "oneOf": [{ "type": "string" }] });
+    let err = JsonSchemaConstraint::new(Arc::clone(&vocab), &both_unions, ReasoningPreamble::Inactive);
+    assert!(matches!(err, Err(FsmError::UnsupportedCombination(_))));
+
+    let mixed_object_array = json!({
+        "properties": { "a": { "type": "integer" } },
+        "minItems": 1
+    });
+    let err = JsonSchemaConstraint::new(
+        Arc::clone(&vocab),
+        &mixed_object_array,
+        ReasoningPreamble::Inactive,
+    );
+    assert!(matches!(err, Err(FsmError::UnsupportedCombination(_))));
+}
 fn sample_tools() -> Vec<ToolSpec> {
     vec![
         ToolSpec {

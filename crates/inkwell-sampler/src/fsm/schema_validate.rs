@@ -1,0 +1,137 @@
+//! Concrete-value validation and disjointness proofs for compiled schemas.
+
+use serde_json::Value;
+
+use super::schema_compile::{AdditionalProps, SchemaId, SchemaNode};
+
+const CAT_NULL: u8 = 1;
+const CAT_BOOL: u8 = 2;
+const CAT_INT: u8 = 4;
+const CAT_NUM: u8 = 8;
+const CAT_STR: u8 = 16;
+const CAT_ARR: u8 = 32;
+const CAT_OBJ: u8 = 64;
+const CAT_ALL: u8 = CAT_NULL | CAT_BOOL | CAT_INT | CAT_NUM | CAT_STR | CAT_ARR | CAT_OBJ;
+
+/// Whether a concrete JSON value satisfies the compiled node `id`.
+pub(crate) fn validate_literal(nodes: &[SchemaNode], id: SchemaId, value: &Value) -> bool {
+    let Some(node) = nodes.get(id) else {
+        return false;
+    };
+    match node {
+        SchemaNode::Any => true,
+        SchemaNode::Null => value.is_null(),
+        SchemaNode::Bool => value.is_boolean(),
+        SchemaNode::Integer => value.is_i64() || value.is_u64(),
+        SchemaNode::Number => value.is_number(),
+        SchemaNode::String => value.is_string(),
+        SchemaNode::Enum(variants) => serde_json::to_vec(value)
+            .ok()
+            .is_some_and(|bytes| variants.iter().any(|v| v.as_slice() == bytes.as_slice())),
+        SchemaNode::Array { items, min_items, max_items } => {
+            let Some(arr) = value.as_array() else {
+                return false;
+            };
+            arr.len() >= *min_items
+                && max_items.is_none_or(|m| arr.len() <= m)
+                && arr.iter().all(|elem| validate_literal(nodes, *items, elem))
+        }
+        SchemaNode::Object { properties, required, additional } => {
+            let Some(obj) = value.as_object() else {
+                return false;
+            };
+            if !required
+                .iter()
+                .all(|&i| properties.get(i).is_some_and(|p| obj.contains_key(&p.name)))
+            {
+                return false;
+            }
+            obj.iter().all(|(key, val)| {
+                if let Some(prop) = properties.iter().find(|p| p.name == *key) {
+                    validate_literal(nodes, prop.schema, val)
+                } else {
+                    match additional {
+                        AdditionalProps::Deny => false,
+                        AdditionalProps::Any => true,
+                        AdditionalProps::Schema(sid) => validate_literal(nodes, *sid, val),
+                    }
+                }
+            })
+        }
+        SchemaNode::Union(alts) => alts.iter().any(|&alt| validate_literal(nodes, alt, value)),
+    }
+}
+
+/// Conservatively prove that no JSON value can satisfy both nodes.
+pub(crate) fn nodes_disjoint(nodes: &[SchemaNode], a: SchemaId, b: SchemaId) -> bool {
+    if a == b {
+        return false;
+    }
+    if type_categories(nodes, a) & type_categories(nodes, b) == 0 {
+        return true;
+    }
+    let (Some(na), Some(nb)) = (nodes.get(a), nodes.get(b)) else {
+        return false;
+    };
+    match (na, nb) {
+        (SchemaNode::Enum(va), _) => !variants_overlap_node(nodes, va, b),
+        (_, SchemaNode::Enum(vb)) => !variants_overlap_node(nodes, vb, a),
+        (SchemaNode::Union(alts), _) => alts.iter().all(|&alt| nodes_disjoint(nodes, alt, b)),
+        (_, SchemaNode::Union(alts)) => alts.iter().all(|&alt| nodes_disjoint(nodes, a, alt)),
+        (
+            SchemaNode::Array { items: left_items, min_items: left_min, max_items: left_max },
+            SchemaNode::Array { items: right_items, min_items: right_min, max_items: right_max },
+        ) => {
+            let disjoint_counts = left_max.is_some_and(|m| m < *right_min)
+                || right_max.is_some_and(|m| m < *left_min);
+            disjoint_counts
+                || (*left_min > 0
+                    && *right_min > 0
+                    && nodes_disjoint(nodes, *left_items, *right_items))
+        }
+        _ => false,
+    }
+}
+
+fn type_categories(nodes: &[SchemaNode], id: SchemaId) -> u8 {
+    let Some(node) = nodes.get(id) else {
+        return CAT_ALL;
+    };
+    match node {
+        SchemaNode::Any => CAT_ALL,
+        SchemaNode::Null => CAT_NULL,
+        SchemaNode::Bool => CAT_BOOL,
+        SchemaNode::Integer => CAT_INT,
+        SchemaNode::Number => CAT_INT | CAT_NUM,
+        SchemaNode::String => CAT_STR,
+        SchemaNode::Enum(variants) => variants
+            .iter()
+            .map(|bytes| serde_json::from_slice::<Value>(bytes).map_or(CAT_ALL, |v| value_categories(&v)))
+            .fold(0, |acc, cats| acc | cats),
+        SchemaNode::Array { .. } => CAT_ARR,
+        SchemaNode::Object { .. } => CAT_OBJ,
+        SchemaNode::Union(alts) => alts
+            .iter()
+            .fold(0, |acc, &alt| acc | type_categories(nodes, alt)),
+    }
+}
+
+fn value_categories(value: &Value) -> u8 {
+    match value {
+        Value::Null => CAT_NULL,
+        Value::Bool(_) => CAT_BOOL,
+        Value::String(_) => CAT_STR,
+        Value::Array(_) => CAT_ARR,
+        Value::Object(_) => CAT_OBJ,
+        Value::Number(num) => {
+            if num.is_i64() || num.is_u64() { CAT_INT | CAT_NUM } else { CAT_NUM }
+        }
+    }
+}
+
+fn variants_overlap_node(nodes: &[SchemaNode], variants: &[Vec<u8>], other: SchemaId) -> bool {
+    variants.iter().any(|bytes| match serde_json::from_slice::<Value>(bytes) {
+        Ok(value) => validate_literal(nodes, other, &value),
+        Err(_) => true,
+    })
+}
