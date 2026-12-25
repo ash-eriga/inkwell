@@ -12,6 +12,7 @@ use super::scratch::{build_kv, OwnedAllocs};
 use super::residency::ExpertPool;
 use super::chunk::ChunkScratch;
 use super::helpers::{FUSED_MOE, CH2_MOE};
+use crate::expert_fill::should_drop_shard_cache;
 
 impl InklingEngine {
     /// Load the checkpoint at `dir` (rexl3 safetensors + sidecar GGUF
@@ -358,8 +359,17 @@ impl InklingEngine {
         };
         let pool = ExpertPool::load(&md, &mut mem)?;
         let chunk_bytes = chunk.as_ref().map_or(0, ChunkScratch::bytes);
-        // Drop the shard page cache after the last expert is pinned.
-        drop_shard_cache(dir);
+        // Close the shard mappings first: POSIX_FADV_DONTNEED cannot drop
+        // pages a live mapping still pins, so advice while `md` is alive is a
+        // no-op on the pages the load just touched.
+        drop(md);
+        // The last expert is pinned: drop the shard page cache unless there is
+        // ample RAM left to keep it for the next start.
+        let host_reserve = inkwell_core::runtime_config::RuntimeConfig::global()?
+            .resources().host_ram_reserve_mib.saturating_mul(1 << 20);
+        if should_drop_shard_cache(crate::smart_mem::available_bytes(), host_reserve) {
+            drop_shard_cache(dir);
+        }
         let pool_cache_bytes = pool.cache.len();
         let pool_host_bytes = pool.total_host_bytes();
         let visits_vec: Vec<(u32, u32)> = cfg.visits().collect();
