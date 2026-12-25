@@ -1,4 +1,4 @@
-use super::{CudaStream, DeviceSlice, Error, Rate, Result, Shape, dim, inkwell_dense_batchf_launch, inkwell_dense_gemv_batchf, inkwell_dense_gemv_sf_ch2, inkwell_dense_gemv_sf_ch2_dual_ka4, inkwell_dense_had_in_n, inkwell_dense_sgemv_tgt, inkwell_exl3_gemv_had, inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, shape};
+use super::{CudaStream, DeviceSlice, Error, Rate, Result, Shape, dim, inkwell_dense_batchf_launch, inkwell_dense_gemv_batchf, inkwell_dense_gemv_sf_ch2, inkwell_dense_gemv_sf_ch2_dual_ka4, inkwell_dense_had_in_n, inkwell_dense_sf_ch2_launch, inkwell_dense_sgemv_tgt, inkwell_exl3_gemv_had, inkwell_exl3_gemv_m1, inkwell_exl3_gemv_mb, shape};
 
 /// Dense GEMV kernels stage one input row in a fixed 3,072-float shared
 /// array; must match `SGEMV_DENSE_MAXK` in `exl3_dense_fuse.cu`.
@@ -335,26 +335,18 @@ pub fn dense_gemv_sf_ch2(
     let nky = dim(ctx, "nky", nky)?;
     // SAFETY: slices are live device buffers sized by the caller for the
     // validated shape; t holds nky*n floats and ctr at least tn/8 ints.
+    // The patched nopless nvcc module copy is tried first (fail-closed).
     unsafe {
-        inkwell_dense_gemv_sf_ch2(
-            trel.as_const_ptr().cast(),
-            xh.as_f32(),
-            svh.as_const_ptr().cast(),
-            y_out.as_f32(),
-            t_part.as_f32(),
-            ctr.as_ptr().cast(),
-            shp.tk,
-            shp.tn,
-            i32::from(rate.ka),
-            i32::from(rate.halfk),
-            nky,
-            stream.raw(),
-        );
+        let (tr, xh, sv, y, t, ct) = (trel.as_const_ptr().cast(), xh.as_f32(), svh.as_const_ptr().cast(), y_out.as_f32(), t_part.as_f32(), ctr.as_ptr().cast());
+        let (ka, hk) = (i32::from(rate.ka), i32::from(rate.halfk));
+        if inkwell_dense_sf_ch2_launch(tr, xh, sv, y, t, ct, shp.tk, shp.tn, ka, hk, nky, stream.raw()) == 0 {
+            inkwell_dense_gemv_sf_ch2(tr, xh, sv, y, t, ct, shp.tk, shp.tn, ka, hk, nky, stream.raw());
+        }
     }
     crate::sys::check_launch(ctx)
 }
 
-/// Dual-row KA=4 dense fused GEMV + `had_out` (LoopCD unembed pair). Each
+/// Dual-row KA=4 dense fused GEMV + `had_out` (`LoopCD` unembed pair). Each
 /// output row is bit-identical to a separate [`dense_gemv_sf_ch2`] launch.
 ///
 /// # Errors
@@ -381,15 +373,9 @@ pub fn dense_gemv_sf_ch2_dual_ka4(
     // validated shape; the dual kernel is nky=1 and writes n outputs per row.
     unsafe {
         inkwell_dense_gemv_sf_ch2_dual_ka4(
-            trel.as_const_ptr().cast(),
-            xh0.as_f32(),
-            xh1.as_f32(),
-            svh.as_const_ptr().cast(),
-            y0_out.as_f32(),
-            y1_out.as_f32(),
-            shp.tk,
-            shp.tn,
-            stream.raw(),
+            trel.as_const_ptr().cast(), xh0.as_f32(), xh1.as_f32(),
+            svh.as_const_ptr().cast(), y0_out.as_f32(), y1_out.as_f32(),
+            shp.tk, shp.tn, stream.raw(),
         );
     }
     crate::sys::check_launch(ctx)

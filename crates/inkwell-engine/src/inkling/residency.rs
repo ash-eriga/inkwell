@@ -6,6 +6,7 @@ use super::weights::{rate_of, nky_of, ProjGeom, ExpertGeom};
 use super::scratch::{OwnedAllocs, OwnedPinned};
 use super::expert_copy::fill_layer;
 use super::helpers::fused_dev_pager;
+use super::residency_tiers::plan_tiered_pool;
 use crate::expert_fill::{fill_layers, ExpertIndex};
 
 /// VRAM left beside an explicitly sized pool for the pager tables.
@@ -27,22 +28,9 @@ pub(super) fn pool_bytes(slot_stride: usize) -> usize {
     }
     let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1504) << 20;
     let free = info.map_or(0, |i| i.free_mem);
-    // 90% cap: free_mem drifts (desktop spikes, internal driver pools) and a
-    // failed pool alloc aborts the load
-    free.saturating_sub(reserve).min(free / 10 * 9).min(cap).max(slot_stride)
-}
-
-/// Exclusive prefix sums of `v` (region base slot ids; totals stay <= 2048,
-/// far below u32 wrap).
-#[expect(clippy::cast_possible_truncation, reason = "slot totals <= 2048")]
-pub(super) fn prefix_sums(v: &[usize]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(v.len());
-    let mut acc = 0u32;
-    for &x in v {
-        out.push(acc);
-        acc += x as u32;
-    }
-    out
+    // Keep at least `reserve` (and a 160 MiB floor for driver/graph-capture
+    // pools) so a failed pool alloc never aborts the load.
+    free.saturating_sub(reserve.max(160 << 20)).min(cap).max(slot_stride)
 }
 
 /// Expert blob geometry for one expert, from its classified tensors.
@@ -99,10 +87,14 @@ pub(super) struct ExpertPool {
     pub(super) n_slots: usize,
     /// per-layer region base (global slot id offset)
     pub(super) base: Vec<u32>,
-    /// per-layer slot count
+    /// per-layer slot count (small + large)
     pub(super) nsl: Vec<usize>,
-    /// per-layer slot stride (bytes)
+    /// per-layer small-tier slot count (local slots `0..nsl_s[l]`)
+    pub(super) nsl_s: Vec<usize>,
+    /// per-layer large-tier slot stride (bytes; local slots `nsl_s[l]..nsl[l]`)
     pub(super) strides: Vec<usize>,
+    /// per-layer small-tier slot stride (bytes; equals `strides[l]` when 1-tier)
+    pub(super) small_strides: Vec<usize>,
     /// per-layer region byte offset inside `cache`
     pub(super) reg_off: Vec<u64>,
     pub(super) pager: Pager,
@@ -188,33 +180,9 @@ impl ExpertPool {
         // traffic and no slot wastes space on a stride it never needs.
         // INKWELL_NO_DEV_PAGER=1 keeps the uniform global pool the legacy
         // host pump was built on.
-        let (bases, nsl, strides, cache_bytes) = if fused_dev_pager() {
-            let strides: Vec<usize> = layer_bytes
-                .iter()
-                .map(|b| b.div_ceil(256) * 256)
-                .collect();
-            let used_total: usize = layer_used.iter().sum::<usize>().max(1);
-            let avg = strides.iter().sum::<usize>() / n_layers;
-            let budget = pool_bytes(avg);
-            let t_slots = budget / avg.max(1);
-            let mut nsl: Vec<usize> = (0..n_layers)
-                .map(|l| ((t_slots * layer_used[l]) / used_total).clamp(8, 128))
-                .collect();
-            // fit the budget (and the resolve kernel's shared tag array):
-            // shrink the regions whose bytes dominate until it fits
-            loop {
-                let total: usize = nsl.iter().sum();
-                let bytes: usize = nsl.iter().zip(&strides).map(|(n, s)| n * s).sum();
-                if (total <= 2048 && bytes <= budget) || nsl.iter().all(|&n| n <= 8) {
-                    break (prefix_sums(&nsl), nsl, strides.clone(), bytes);
-                }
-                // drop one slot from the region with the largest footprint
-                let worst = (0..n_layers)
-                    .filter(|&l| nsl[l] > 8)
-                    .max_by_key(|&l| nsl[l] * strides[l])
-                    .unwrap_or(0);
-                nsl[worst] -= 1;
-            }
+        let (bases, nsl, nsl_s, strides, small_strides, cache_bytes) = if fused_dev_pager() {
+            let plan = plan_tiered_pool(&geom, &layer_bytes, &layer_used, pool_bytes(slot_stride));
+            (plan.bases, plan.nsl, plan.nsl_s, plan.strides, plan.small_strides, plan.cache_bytes)
         } else {
             let budget = pool_bytes(slot_stride);
             let n = (budget / slot_stride).clamp(1, n_layers * 128);
@@ -222,15 +190,17 @@ impl ExpertPool {
             // n_slots total the stats and pager gate read
             let mut nsl = vec![0usize; n_layers];
             nsl[0] = n;
-            (vec![0u32; n_layers], nsl, vec![slot_stride; n_layers], n * slot_stride)
+            let strides = vec![slot_stride; n_layers];
+            (vec![0u32; n_layers], nsl.clone(), nsl, strides.clone(), strides, n * slot_stride)
         };
         let n_slots: usize = nsl.iter().sum();
-        let reg_off: Vec<u64> = nsl
-            .iter()
-            .zip(&strides)
-            .scan(0u64, |acc, (n, s)| {
+        let reg_off: Vec<u64> = (0..n_layers)
+            .scan(0u64, |acc, l| {
                 let o = *acc;
-                *acc += u64::try_from(*n).unwrap_or(0) * u64::try_from(*s).unwrap_or(0);
+                let ns = u64::try_from(nsl_s[l]).unwrap_or(0);
+                let nl = u64::try_from(nsl[l].saturating_sub(nsl_s[l])).unwrap_or(0);
+                *acc += ns * u64::try_from(small_strides[l]).unwrap_or(0)
+                    + nl * u64::try_from(strides[l]).unwrap_or(0);
                 Some(o)
             })
             .collect();
@@ -379,7 +349,9 @@ impl ExpertPool {
             n_slots,
             base: bases,
             nsl,
+            nsl_s,
             strides,
+            small_strides,
             reg_off,
             pager,
             desc_rows,

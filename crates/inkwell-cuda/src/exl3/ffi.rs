@@ -253,6 +253,11 @@ unsafe extern "C" {
     );
     pub(super) fn inkwell_dense_gemv_batchf(args: *const DenseGemvBatchArgs, stream: crate::sys::cudaStream_t);
     pub(super) fn inkwell_dense_sgemv_tgt() -> i32;
+    pub(super) fn inkwell_dense_sf_ch2_launch(
+        trel: *const u32, xh: *const f32, svh: *const u16, y: *mut f32, t: *mut f32,
+        ctr: *mut i32, tk: i32, tn: i32, ka: i32, halfk: i32, nky: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     pub(super) fn inkwell_dense_batchf_launch(args: *const DenseGemvBatchArgs, total: u32, stream: crate::sys::cudaStream_t) -> i32;
     pub(super) fn inkwell_exl3_grouped_supported() -> i32;
     pub(super) fn inkwell_exl3_grouped(x: *const f32, bank: *const u8, desc: *const i32,

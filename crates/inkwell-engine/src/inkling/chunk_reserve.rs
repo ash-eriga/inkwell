@@ -10,7 +10,7 @@ use super::chunk::{ChunkDevice, ChunkScratch, CudaDevice, MOE_STAGE_SLOTS};
 use super::residency::max_slot_stride;
 
 /// Smaller chunks to try when the configured one does not fit.
-const RETRY_CHUNKS: [usize; 2] = [64, 32];
+const RETRY_CHUNKS: [usize; 3] = [128, 64, 32];
 
 /// The configured chunk size followed by the smaller retry sizes.
 fn chunk_sizes(first: usize) -> impl Iterator<Item = usize> {

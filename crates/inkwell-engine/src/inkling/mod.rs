@@ -8,6 +8,7 @@ mod staging;
 mod scratch;
 mod load;
 mod residency;
+mod residency_tiers;
 mod expert_copy;
 mod graphs;
 mod attention;
@@ -270,7 +271,7 @@ impl InklingEngine {
         // hot set cannot dominate eviction forever (matches the serial
         // pager's `decay_uses`). Residency itself is preserved.
         self.pool.pager.decay_uses();
-        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+        if fused_dev_pager() && self.pool.n_slots <= 3072 {
             self.pool
                 .decay_lfu(&self.stream)
                 .expect("LFU counter decay memset");
@@ -311,7 +312,7 @@ impl InklingEngine {
     /// fill bytes in device counters, read synchronously here.
     #[must_use]
     pub fn pool_stats(&self) -> (usize, usize, u64, u64, u64) {
-        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+        if fused_dev_pager() && self.pool.n_slots <= 3072 {
             let mut hm = [0u8; 16];
             let mut fb = [0u8; 8];
             // The counters are written by pager kernels on the non-blocking

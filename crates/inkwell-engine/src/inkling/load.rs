@@ -55,7 +55,9 @@ impl InklingEngine {
         // eager CH2 module init: the selftest allocates and synchronizes,
         // which is illegal inside the per-visit graph captures later
         CH2_MOE.store(unsafe { inkwell_moe_ch2_init() } == 1, std::sync::atomic::Ordering::Relaxed);
-        // eager aux module init (decode mix + rmsnorm_mul3 nvcc kernels)
+        // eager aux module init (decode mix, rmsnorm_mul3, prefill pf_ch2 nvcc
+        // kernels; leave q4cubin uninitialized because clang's gemm_wide/narrow
+        // beat exl3_q4.fatbin by 25% on sm_61)
         unsafe { inkwell_aux_init() };
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;

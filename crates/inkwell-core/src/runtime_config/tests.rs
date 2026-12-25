@@ -98,20 +98,20 @@ fn numeric_and_enum_settings_reject_invalid_explicit_values() {
 #[test]
 fn inkling_prefill_chunk_is_bounded() {
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
-    assert_eq!(defaults.inkling().prefill_chunk, 128);
+    assert_eq!(defaults.inkling().prefill_chunk, 256);
     let off = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "0")]).expect("off");
     assert_eq!(off.inkling().prefill_chunk, 0);
-    let max = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "128")]).expect("max");
-    assert_eq!(max.inkling().prefill_chunk, 128);
-    let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "129")]).expect_err("over max");
+    let max = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "256")]).expect("max");
+    assert_eq!(max.inkling().prefill_chunk, 256);
+    let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "257")]).expect_err("over max");
     assert!(err.to_string().contains("INKWELL_INK_PREFILL_CHUNK"));
 }
 
 #[test]
-fn inkling_bounded_swa_is_opt_in() {
+fn inkling_bounded_swa_defaults_on_and_allows_opt_out() {
     let key = "INKWELL_INK_SWA_BOUNDED";
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
-    assert!(!defaults.inkling().attention_policy.swa_bounded);
+    assert!(defaults.inkling().attention_policy.swa_bounded);
     for (value, enabled) in [("0", false), ("1", true)] {
         let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
         assert_eq!(cfg.inkling().attention_policy.swa_bounded, enabled);

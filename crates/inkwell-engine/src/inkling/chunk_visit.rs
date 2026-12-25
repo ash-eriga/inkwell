@@ -1,11 +1,11 @@
 use std::time::Instant;
 use inkwell_core::{Error, Result};
-use inkwell_cuda::{inkling as ink, kernels};
+use inkwell_cuda::{exl3, inkling as ink, kernels};
 
 use super::chunk::{cp_add, i32_of, slab, ChunkScratch, PoolCache, BANK_SLOTS, EMB};
 use super::ffi::{
     inkwell_prefill_attn, inkwell_prefill_conv_post, inkwell_prefill_ctrl_down,
-    inkwell_prefill_ctrl_gf, inkwell_prefill_gate_mul, inkwell_prefill_kv_conv,
+    inkwell_prefill_ctrl_gf, inkwell_prefill_had_in_gated, inkwell_prefill_kv_conv,
     inkwell_prefill_kv_sconv, inkwell_prefill_qrbias, inkwell_prefill_router_logits,
     inkwell_prefill_router_topk, inkwell_prefill_rmsnorm_mul,
 };
@@ -155,35 +155,20 @@ impl InklingEngine {
                     let out0 = ch.in0;
                     self.mix_chunk_rows(ch, &attn_slots, 0, 0, qoff, 1, [Some(out0), None, None, None], 2304, c)?;
                     if !shared_swa {
-                        let in0 = ch.in0;
-                        let in1 = ch.in1;
-                        let in2 = ch.in2;
+                        let (in0, in1, in2) = (ch.in0, ch.in1, ch.in2);
                         self.d2d(&in1, &in0, c * EMB)?;
                         self.d2d(&in2, &in0, c * EMB)?;
                     }
                 } else {
-                    let o0 = ch.in0;
-                    let o1 = ch.in1;
-                    let o2 = ch.in2;
-                    self.mix_chunk_rows(
-                        ch,
-                        &attn_slots,
-                        0,
-                        0,
-                        qoff,
-                        3,
-                        [Some(o0), Some(o1), Some(o2), None],
-                        2304,
-                        c,
-                    )?;
+                    let (o0, o1, o2) = (ch.in0, ch.in1, ch.in2);
+                    self.mix_chunk_rows(ch, &attn_slots, 0, 0, qoff, 3, [Some(o0), Some(o1), Some(o2), None], 2304, c)?;
                 }
             } else {
                 let cur = ch.cur;
                 let in0 = ch.in0;
                 self.d2d(&in0, &cur, c * EMB)?;
                 if !shared_swa {
-                    let in1 = ch.in1;
-                    let in2 = ch.in2;
+                    let (in1, in2) = (ch.in1, ch.in2);
                     self.d2d(&in1, &cur, c * EMB)?;
                     self.d2d(&in2, &cur, c * EMB)?;
                 }
@@ -331,14 +316,22 @@ impl InklingEngine {
                     c_i, row0_i, 24, 8, i32_of(self.kv_cap[v])?, swa_win, ATTN_SCALE,
                     self.stream.raw(),
                 );
-                inkwell_prefill_gate_mul(
-                    ch.attn_out.as_f32(), ch.gate_lin.as_f32(), ch.q_proj.as_f32(),
-                    (c * 3072) as i64, self.stream.raw(),
-                );
             }
             let wo = &self.ws.exl3[layer_ix][4];
-            let gated = ch.q_proj;
-            self.dense_proj(ch, wo, &gated, &ch.wo_out, c)?;
+            let (xh, t_s, out_s) = (
+                ch.xh_dense.range(0, c * wo.k * 4),
+                ch.t_dense.range(0, c * wo.n * 4),
+                ch.wo_out.range(0, c * wo.n * 4),
+            );
+            // SAFETY: attn_out, gate_lin, wo.suh and xh cover c * 3072 elements.
+            unsafe {
+                inkwell_prefill_had_in_gated(
+                    ch.attn_out.as_f32(), ch.gate_lin.as_f32(), wo.suh.as_const_ptr(),
+                    xh.as_f32(), c_i, i32_of(wo.k)?, self.stream.raw(),
+                );
+            }
+            exl3::gemm_pf(&wo.trel, &xh, &t_s, c, wo.k, wo.n, wo.rate, &self.stream)?;
+            exl3::had_out_pf(&t_s, &wo.svh, &out_s, c, wo.n, &self.stream)?;
             let (ap_off, ap_len) = self.ws.g_attn_post(layer_ix);
             let ap = erng(&self.ws.glue_dev, ap_off, ap_len);
             let res_ptr = if boundary { std::ptr::null() } else { ch.cur.as_f32() };

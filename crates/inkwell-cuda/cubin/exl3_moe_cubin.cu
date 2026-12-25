@@ -277,8 +277,18 @@ static inline int ink_pw16_mask() {
 // k-range is precomputed in the prologue. Same affine out as inkwell_exl3_gemv_moe.
 __device__ __forceinline__ uint32_t ch2_mul16_lo(uint32_t U) {
     uint32_t r;
+#ifdef CH2_UNPATCHED_NVCC
+    asm("{\n\t.reg .u16 lo, hi;\n\t.reg .u32 t, h;\n\t"
+        "mov.b32 {lo, hi}, %1;\n\t"
+        "mul.wide.u16 t, lo, 0xd12d;\n\t"
+        "mul.wide.u16 h, lo, 0x83dc;\n\t"
+        "shf.l.wrap.b32 h, 0, h, 16;\n\t"
+        "add.u32 %0, h, t;\n\t}"
+        : "=r"(r) : "r"(U));
+#else
     asm("{\n\t.reg .u16 lo, hi;\n\t.reg .u32 t, p;\n\tmov.b32 {lo, hi}, %1;\n\tmul.wide.u16 t, lo, 0xd12d;\n\tmul.wide.u16 p, lo, 0x83dc;\n\tmov.b32 p, {0, p};\n\tadd.u32 %0, p, t;\n\t}"
         : "=r"(r) : "r"(U));
+#endif
     return r;
 }
 __device__ __forceinline__ uint32_t sgemv_mul16(uint32_t w) {   // (w & 0xffff) * 0x83DCD12D mod 2^32
@@ -297,6 +307,22 @@ template <int D> __device__ __forceinline__ uint32_t ch2_view(uint32_t hi, uint3
     else if constexpr (D == 32) return lo;
     else return lo << (D - 32);
 }
+#ifdef CH2_UNPATCHED_NVCC
+// Unpatched NVCC fallback (when CuAssembler is unavailable): exact high-half
+// 16x16 multiply via 2 XMAD + wrapped shift-add (LEA.HI), bit-exact without
+// SASS patching.
+__device__ __forceinline__ uint32_t ch2_mul16_hi(uint32_t U) {
+    uint32_t p;
+    asm("{\n\t.reg .u16 lo, w;\n\t.reg .u32 t, h;\n\t"
+        "mov.b32 {lo, w}, %1;\n\t"
+        "mul.wide.u16 t, w, 0xd12d;\n\t"
+        "mul.wide.u16 h, w, 0x83dc;\n\t"
+        "shf.l.wrap.b32 h, 0, h, 16;\n\t"
+        "add.u32 %0, h, t;\n\t}"
+        : "=r"(p) : "r"(U));
+    return p;
+}
+#else
 // ptxas cannot select the high-half XMAD.PSL form directly. It emits the full
 // low+high decomposition of U*0x83dc; the build-time SASS patcher retires the
 // low-half XMAD, leaving exactly ((U.H1*0x83dc)<<16) + U.H1*0xd12d.
@@ -306,6 +332,7 @@ __device__ __forceinline__ uint32_t ch2_mul16_hi(uint32_t U) {
         : "=r"(t) : "r"(U));
     return U * 0x83dcu + t;
 }
+#endif
 __device__ __forceinline__ float ch2_bs_f32(uint32_t p) {
 #ifdef CH2_USE_MAGIC_FADD
     const uint32_t bits = ink_bytesum_u32(p, 0x4B000000u);
@@ -943,7 +970,8 @@ extern const unsigned char ink_ch2nopless_cubin_end[];
 struct Ch2NpState {
     CUmodule mod = nullptr;
     CUfunction fn = nullptr;
-    CUfunction fn_batchf = nullptr;   // dense gemv_batchf (nvcc codegen)
+    CUfunction fn_sf_ch2 = nullptr;   // dense gemv_sf_ch2 (nvcc patched nopless)
+    CUfunction fn_batchf = nullptr;   // dense gemv_batchf (nvcc patched nopless)
     int state = 0;   // 0 uninitialised, 1 enabled, 2 disabled/unavailable
     size_t bytes = 0;
     double selftest_ms = 0.0;
@@ -1164,8 +1192,11 @@ extern "C" int ink_ch2nopless_startup() {
         g_ch2np.mod = nullptr;
         return 0;
     }
-    // dense batchf rides in the same module (nvcc codegen beats clang here);
-    // optional: the dense path falls back to the runtime-linked kernel
+    // dense sf_ch2 & batchf ride in the same patched nopless module;
+    // optional: the dense path falls back to the runtime-linked kernels
+    static const char* sf_name = "_Z24inkwell_exl3_gemv_sf_ch2PKjPKfPKtPfS5_Piiiiii";
+    if (cuModuleGetFunction(&g_ch2np.fn_sf_ch2, g_ch2np.mod, sf_name) != CUDA_SUCCESS)
+        g_ch2np.fn_sf_ch2 = nullptr;
     static const char* bf_name = "_Z24inkwell_exl3_gemv_batchf15GemvSfBatchArgs";
     if (cuModuleGetFunction(&g_ch2np.fn_batchf, g_ch2np.mod, bf_name) != CUDA_SUCCESS)
         g_ch2np.fn_batchf = nullptr;
@@ -1231,6 +1262,28 @@ extern "C" int inkwell_moe_ch2_launch(
     return ch2np_try_launch(grid, (cudaStream_t)stream, descs, descs2, ids,
                             xh, xh2, xh2s, t, tslot, tzoff, tk, tn, k, n,
                             nky, nullptr, 0, ink_pw16_mask()) ? 1 : 0;
+}
+
+// Dense single-projection sf_ch2 through the patched nopless module.
+// Returns 1 when launched, 0 when the caller must fall back to the
+// runtime-linked clang kernel.
+extern "C" int inkwell_dense_sf_ch2_launch(const uint32_t* trel, const float* xh,
+                                           const uint16_t* svh, float* y, float* t,
+                                           int* ctr, int tk, int tn, int ka, int halfk,
+                                           int nky, void* stream) {
+    if (g_ch2np.state != 1 || g_ch2np.fn_sf_ch2 == nullptr) return 0;
+    int pw16 = 0;
+    void* kp[11] = {&trel, &xh, &svh, &y, &t, &ctr, &tk, &tn, &ka, &halfk, &pw16};
+    const unsigned int nb = static_cast<unsigned int>((tn + 7) / 8);
+    const CUresult r = cuLaunchKernel(g_ch2np.fn_sf_ch2, nb, static_cast<unsigned int>(nky), 1,
+                                      256, 1, 1, 0, (CUstream)stream, kp, nullptr);
+    if (r == CUDA_SUCCESS) return 1;
+    static int warned = 0;
+    if (!warned) {
+        warned = 1;
+        fprintf(stderr, "ch2nopless: dense sf_ch2 disabled: cuLaunchKernel error %d\n", (int)r);
+    }
+    return 0;
 }
 
 // Dense multi-projection batchf through the module (nvcc codegen). `args`

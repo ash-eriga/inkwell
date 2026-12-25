@@ -30,7 +30,7 @@ mod compile;
 use compile::{CLANG_FLAGS, DEFAULT_ARCH, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
 #[path = "build_support/cubin.rs"]
 mod cubin;
-use cubin::{NVCC_ENV, embed, nvcc_compile};
+use cubin::{NVCC_ENV, embed, nvcc_compile, nvcc_compile_extra};
 
 #[cfg(test)]
 #[path = "build_support/tests.rs"]
@@ -218,13 +218,18 @@ fn main() {
                     println!("cargo:warning=ch2nopless: {}", note.lines().next().unwrap_or("failed"));
                 }
             } else {
-                println!("cargo:warning=ch2nopless: CuAssembler unavailable; MoE gemv uses the clang-built kernel");
+                println!("cargo:warning=ch2nopless: CuAssembler unavailable; using unpatched NVCC fatbin");
             }
             if usable {
                 let bytes = fs::read(&real).expect("read generated ch2nopless payload");
                 if fs::read(&payload).as_deref().ok() != Some(bytes.as_slice()) {
                     fs::rename(&real, &payload).expect("publish ch2nopless payload");
                 }
+            } else if arches.iter().any(|arch| arch == "sm_61") {
+                // Unpatched NVCC fatbin fallback (exact 2-XMAD + LEA.HI ch2_mul16_hi):
+                // gives moe_gemv_s, gemv_batchf, and gemv_sf_ch2 native NVCC sm_61
+                // codegen (REG=40/48, nky=1) even when CuAssembler is unavailable.
+                nvcc_compile_extra(&cache, &nvcc, &gxx, &moe_src, "-fatbin", &payload, &[], &["-DCH2_UNPATCHED_NVCC"], tools, &arches);
             } else if !fs::metadata(&payload).is_ok_and(|m| m.len() == 0) {
                 fs::write(&payload, []).expect("write empty ch2nopless payload");
             }
@@ -236,8 +241,9 @@ fn main() {
         if aux_src.is_file() {
             let payload = modules.join("exl3_aux.fatbin");
             let host = modules.join("exl3_aux_host.o");
+            let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
             for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
-                nvcc_compile(&cache, &nvcc, &gxx, &aux_src, mode, out, &[], tools, &arches);
+                nvcc_compile(&cache, &nvcc, &gxx, &aux_src, mode, out, &includes, tools, &arches);
             }
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "ch2aux", &payload, tools));

@@ -1,7 +1,7 @@
 use inkwell_core::Result;
 use inkwell_cuda::{exl3, sys, CudaEvent, CudaStream, DeviceSlice};
 use super::InklingEngine;
-use super::ffi::{inkwell_inkling_moe_had_in, inkwell_inkling_moe_had_out, inkwell_inkling_moe_had_out_zs, inkwell_inkling_moe_gemv_ch2_gu, inkwell_inkling_moe_gemv_ch2_dn, inkwell_inkling_moe_gemv, inkwell_inkling_moe_gemv_s};
+use super::ffi::{inkwell_inkling_moe_had_in, inkwell_inkling_moe_had_out_zs, inkwell_inkling_moe_epilogue_gu_had_in, inkwell_inkling_moe_had_out_wsum, inkwell_inkling_moe_gemv_ch2_gu, inkwell_inkling_moe_gemv_ch2_dn, inkwell_inkling_moe_gemv, inkwell_inkling_moe_gemv_s};
 use super::profile::PROF_GPU;
 use super::weights::ExpertGeom;
 use super::scratch::Scratch;
@@ -87,38 +87,49 @@ impl InklingEngine {
                 }
             }
         }
-        unsafe {
-            #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
-            {
-                // gates: planes ky*16 + row (row 0..7); ups: planes
-                // ky*16 + 8 + row; both fold into gu[slot*2304 | +1152].
-                // The cubin path wrote single planes (nky=1).
-                let nky_g = if ch2_gu { 1 } else { g0.gate.nky as i32 };
-                inkwell_inkling_moe_had_out_zs(
-                    t, base.add(32), sc.gu.as_f32(), 2304,
-                    ng as i32, nky_g, 16, 8, stream.raw(),
-                );
-                inkwell_inkling_moe_had_out_zs(
-                    t.add(8 * ng), base.add(40),
-                    sc.gu.as_f32().add(1152), 2304,
-                    ng as i32, nky_g, 16, 8, stream.raw(),
-                );
-            }
-        }
-        if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
-            ev_gu_t.record(stream)?;
-        }
-        // hidden = situ(gate, up) for all 8 slots, then the down projections
-        exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
+        let nky_g = if ch2_gu { 1 } else { g0.gate.nky as i32 };
         if waits {
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    inkwell_inkling_moe_had_out_zs(
+                        t, base.add(32), sc.gu.as_f32(), 2304,
+                        ng as i32, nky_g, 16, 8, stream.raw(),
+                    );
+                    inkwell_inkling_moe_had_out_zs(
+                        t.add(8 * ng), base.add(40),
+                        sc.gu.as_f32().add(1152), 2304,
+                        ng as i32, nky_g, 16, 8, stream.raw(),
+                    );
+                }
+            }
+            if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+                ev_gu_t.record(stream)?;
+            }
+            exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
             stream.wait_event(ev_dn)?;
-        }
-        unsafe {
-            #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
-            {
-                inkwell_inkling_moe_had_in(
-                    sc.hid.as_f32(), kd as i64, base.add(56), xh, kd as i32, 8, stream.raw(),
-                );
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    inkwell_inkling_moe_had_in(
+                        sc.hid.as_f32(), kd as i64, base.add(56), xh, kd as i32, 8, stream.raw(),
+                    );
+                }
+            }
+        } else {
+            // Fused gate/up had_out + SiTU + down had_in: 1 launch instead of 4,
+            // zero sc.gu / sc.hid global traffic.
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    inkwell_inkling_moe_epilogue_gu_had_in(
+                        t, base.add(32), base.add(40), base.add(56), xh,
+                        ng as i32, nky_g, 16, 8, situ_beta, situ_linear_beta, stream.raw(),
+                    );
+                }
+            }
+            if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+                ev_gu_t.record(stream)?;
             }
         }
         let ch2_dn = CH2_MOE.load(std::sync::atomic::Ordering::Relaxed)
@@ -145,19 +156,20 @@ impl InklingEngine {
                 }
             }
         }
+        // Fused down had_out + 8-expert weighted sum: 1 launch instead of 2,
+        // zero sc.dn global traffic.
         unsafe {
             #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
             {
-                inkwell_inkling_moe_had_out(
-                    t, base.add(64), sc.dn.as_f32(), 2304,
-                    nd as i32, g0.down.nky as i32, 8, stream.raw(),
+                inkwell_inkling_moe_had_out_wsum(
+                    t, base.add(64), w8.as_f32(), sc.moe_out.as_f32(),
+                    nd as i32, g0.down.nky as i32, stream.raw(),
                 );
             }
         }
         if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
             ev_dn_t.record(stream)?;
         }
-        exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
         // an event record captured into a graph cannot be waited on or
         // queried until the graph has executed; the caller records ev_cd
         // outside the capture in resident mode

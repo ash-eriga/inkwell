@@ -12,9 +12,9 @@
 /// K/V tile height of the chunked attention kernel.
 const ROW_ALIGN: usize = 32;
 /// Longest single append: one prefill chunk.
-const MAX_APPEND_ROWS: usize = 128;
+const MAX_APPEND_ROWS: usize = 256;
 /// Arena rows in bounded mode.
-const BOUNDED_ROWS: usize = 2304;
+const BOUNDED_ROWS: usize = 2432;
 /// Rows kept by a compaction or a prefix checkpoint: the 1024-row window plus
 /// one alignment tile.
 pub(crate) const KEEP_ROWS: usize = 1056;

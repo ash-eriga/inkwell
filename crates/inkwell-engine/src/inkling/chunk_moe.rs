@@ -6,7 +6,7 @@ use super::chunk::{
     cp_add, i32_of, moe_nc, ChunkScratch, PoolCache, CS, MOE_STAGE_SLOTS,
 };
 use super::ffi::{
-    inkwell_prefill_epilogue_gu, inkwell_prefill_gather, inkwell_prefill_group_gemv,
+    inkwell_prefill_epilogue_gu_had_in, inkwell_prefill_gather, inkwell_prefill_group_gemv,
     inkwell_prefill_had_in_rows, inkwell_prefill_had_out_scatter_rows, inkwell_prefill_wsum,
 };
 use super::helpers::f32s;
@@ -25,6 +25,9 @@ impl InklingEngine {
         // the host the ids needed to group pairs by expert.
         let t0 = Instant::now();
         let pin = Self::d2h(&mut self.down, &self.stream, &[(&ch.route_out, c * 16)])?;
+        // d2h synchronized self.stream, so all prior H2D copies from up.ring
+        // have completed; reset here so 256-token chunks never exhaust up.ring.
+        self.up.ring.reset();
         cp_add(2, t0);
         let t1 = Instant::now();
         let rb = f32s(&pin.as_slice()[..c * 16 * 4]);
@@ -48,7 +51,9 @@ impl InklingEngine {
         for (e, pairs) in groups.iter().enumerate() {
             pair_counts[e] = pairs.len();
         }
-        cache.plan_layer(&self.pool, self.stream.raw(), layer_ix, &pair_counts)?;
+        // Promote hot experts on self.stream so the single `hot` wave below
+        // runs without fragmenting pf_group_ch2_kernel into extra launches.
+        let _ = cache.plan_layer(&self.pool, self.stream.raw(), layer_ix, &pair_counts)?;
         let total_slots = MOE_STAGE_SLOTS.min(ch.stage_slots);
         let per_buf = (total_slots / 2).max(1);
         let stride_l = self.pool.strides[layer_ix];
@@ -57,7 +62,7 @@ impl InklingEngine {
         let mut resident = [None; 128];
         for e in 0..128usize {
             if let Some(local) = cache.map[layer_ix][e] {
-                let off = cache.reg_off[layer_ix] as usize + local * cache.strides[layer_ix];
+                let off = cache.slot_off(layer_ix, local);
                 // SAFETY: local slot lies inside the pool cache allocation.
                 resident[e] = Some(unsafe { cache_base.add(off) as usize });
             }
@@ -77,8 +82,7 @@ impl InklingEngine {
         CS[4].fetch_add(hot.len() as u64, std::sync::atomic::Ordering::Relaxed);
         CS[5].fetch_add(cold.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let cold_waves: Vec<Vec<usize>> = cold.chunks(per_buf).map(|s| s.to_vec()).collect();
-        // Prefetch the first cold wave while the hot wave runs (or while the
-        // first cold wave's metadata is prepared).
+        // Prefetch the first cold wave on h2d while `hot` computes on self.stream.
         if let Some(w0) = cold_waves.first() {
             self.prefetch_wave(ch, layer_ix, w0, 0, stride_l, cache)?;
             self.chunk_ev_copy[0].record(&self.pool.h2d)?;
@@ -330,14 +334,12 @@ impl InklingEngine {
                     }
                 }
             }
-            inkwell_prefill_epilogue_gu(
-                tg_ptr, tu_ptr, ch.hid_rows.as_f32(), ptr_u64(ptr_offs[3]),
-                ptr_u64(ptr_offs[4]), r_i, i32_of(1152)?,
+            // Fused gate/up had_out + SiTU + down had_in: eliminates ch.hid_rows
+            // global traffic and 1 launch per wave.
+            inkwell_prefill_epilogue_gu_had_in(
+                tg_ptr, tu_ptr, ch.xh_rows.as_f32(), ptr_u64(ptr_offs[3]),
+                ptr_u64(ptr_offs[4]), ptr_u64(ptr_offs[2]), r_i, i32_of(1152)?,
                 self.cfg.situ_beta, self.cfg.situ_linear_beta, self.stream.raw(),
-            );
-            inkwell_prefill_had_in_rows(
-                ch.hid_rows.as_f32(), ch.xh_rows.as_f32(), ptr_u64(ptr_offs[2]),
-                r_i, i32_of(1152)?, self.stream.raw(),
             );
             for nb in 0..3usize {
                 for kb in 0..6usize {

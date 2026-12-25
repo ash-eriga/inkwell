@@ -261,9 +261,13 @@ impl Drop for OwnedPinned {
 
 impl InklingEngine {
     pub(super) fn alloc_scratch(max_ctx: usize, mem: &mut OwnedAllocs) -> Result<(Scratch, usize)> {
-        // split-attention partials cover the largest slot cap (SWA slots can
-        // exceed max_ctx when the window is longer than the runtime context)
-        let nchunks = max_ctx.div_ceil(512).max(1);
+        // split-attention partials cover the largest slot cap (SWA and <=4K
+        // full use chunk_len=128; >4K full uses chunk_len=256)
+        let nchunks = if max_ctx <= 4096 {
+            max_ctx.div_ceil(128).max(8)
+        } else {
+            max_ctx.div_ceil(256).max(32)
+        };
         let zeros = mem.alloc_f32(max_ctx + 2)?;
         let null_stream: sys::cudaStream_t = std::ptr::null_mut();
         sys::memset_async(zeros.as_ptr().cast(), 0, (max_ctx + 2) * 4, null_stream)?;

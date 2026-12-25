@@ -37,12 +37,21 @@ fn invalid_setting(values: &BTreeMap<OsString, OsString>, name: &str, options: &
 struct Inputs(BTreeMap<OsString, OsString>);
 
 impl Inputs {
-    fn switch(&self, key: &str) -> Result<bool> {
+    fn switch_opt(&self, key: &str) -> Result<Option<bool>> {
         match self.0.get(OsStr::new(key)).map(|raw| raw.to_str()) {
-            None | Some(Some("0")) => Ok(false),
-            Some(Some("1")) => Ok(true),
+            None => Ok(None),
+            Some(Some("0")) => Ok(Some(false)),
+            Some(Some("1")) => Ok(Some(true)),
             _ => Err(invalid_setting(&self.0, key, "0 or 1")),
         }
+    }
+
+    fn switch(&self, key: &str) -> Result<bool> {
+        Ok(self.switch_opt(key)?.unwrap_or(false))
+    }
+
+    fn switch_default_on(&self, key: &str) -> Result<bool> {
+        Ok(self.switch_opt(key)?.unwrap_or(true))
     }
 
     fn present(&self, key: &str) -> bool {
