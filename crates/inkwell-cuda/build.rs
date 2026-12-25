@@ -170,7 +170,7 @@ fn main() {
 
     let archive = out_dir.join("libinkwell_cuda.a");
     let ch2 = manifest.join("ch2");
-    for tool in [&nvcc, &gxx, &ch2.join("build_nopless.py")] {
+    for tool in [&nvcc, &gxx, &ch2.join("build_nopless.py"), &ch2.join("compact_sm61.py")] {
         if tool.is_file() {
             println!("cargo:rerun-if-changed={}", tool.display());
         }
@@ -200,6 +200,7 @@ fn main() {
             let payload = modules.join("ch2nopless.payload");
             let real = modules.join("ch2nopless.real.cubin");
             let mut usable = false;
+            let compact = ch2.join("compact_sm61.py");
             if !arches.iter().any(|arch| arch == "sm_61") {
                 println!("cargo:warning=ch2nopless: target architectures omit sm_61; MoE gemv uses the clang-built kernel");
             } else if cuasm.is_file() && python.is_file() {
@@ -216,6 +217,28 @@ fn main() {
                 if !usable {
                     let note = String::from_utf8_lossy(&result.stdout);
                     println!("cargo:warning=ch2nopless: {}", note.lines().next().unwrap_or("failed"));
+                }
+            } else if compact.is_file() {
+                // Zero-dependency stdlib sm_61 XMAD patcher + in-place loop NOP compactor.
+                let _ = fs::remove_file(&real);
+                let result = Command::new("python3")
+                    .arg(&compact)
+                    .arg(&obj)
+                    .arg(&real)
+                    .arg(modules.join("ch2compact-work"))
+                    .arg(&cuda_home)
+                    .output()
+                    .expect("ch2 compact_sm61 generator");
+                usable = result.status.success() && real.is_file();
+                let note = String::from_utf8_lossy(&result.stdout);
+                if let Some(line) = note.lines().next() {
+                    println!("cargo:warning={line}");
+                }
+                if !usable {
+                    let err = String::from_utf8_lossy(&result.stderr);
+                    if let Some(line) = err.lines().next() {
+                        println!("cargo:warning=ch2-compact-sm61 stderr: {line}");
+                    }
                 }
             } else {
                 println!("cargo:warning=ch2nopless: CuAssembler unavailable; using unpatched NVCC fatbin");

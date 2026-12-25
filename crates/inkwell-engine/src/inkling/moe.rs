@@ -1,7 +1,14 @@
 use inkwell_core::Result;
 use inkwell_cuda::{exl3, sys, CudaEvent, CudaStream, DeviceSlice};
 use super::InklingEngine;
-use super::ffi::{inkwell_inkling_moe_had_in, inkwell_inkling_moe_had_out_zs, inkwell_inkling_moe_epilogue_gu_had_in, inkwell_inkling_moe_had_out_wsum, inkwell_inkling_moe_gemv_ch2_gu, inkwell_inkling_moe_gemv_ch2_dn, inkwell_inkling_moe_gemv, inkwell_inkling_moe_gemv_s};
+use super::ffi::{
+    inkwell_inkling_moe_had_in,
+    inkwell_inkling_moe_had_out_zs, inkwell_inkling_moe_epilogue_gu_had_in,
+    inkwell_inkling_moe_had_out_wsum,
+    inkwell_inkling_moe_gemv_ch2_gu,
+    inkwell_inkling_moe_gemv_ch2_dn,
+    inkwell_inkling_moe_gemv, inkwell_inkling_moe_gemv_s,
+};
 use super::profile::PROF_GPU;
 use super::weights::ExpertGeom;
 use super::scratch::Scratch;
@@ -212,7 +219,7 @@ impl InklingEngine {
     /// points at its zero-copy host blob.
     fn pump_experts(&mut self, layer: u32, ids: &[u32], _ring_ix: usize) -> Result<()> {
         let layer_ix = usize::try_from(layer).unwrap_or(0);
-        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+        if fused_dev_pager() && self.pool.n_slots <= 3072 {
             return Ok(());
         }
         // resolve also refreshes the LFU state for the next visit

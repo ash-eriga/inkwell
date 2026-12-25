@@ -22,38 +22,44 @@ struct InkMixPtrs {
     const float* p[DF_MIX_MAX_ROWS + 1];
 };
 
-// Inkling-2-Mini H=2304 variant, query strip in shared memory. Two-pass __ldg
-// read over the 9 KB row (hot in Pascal's 48 KB read-only L1) eliminates the
-// 72-float register array (regs 90 -> ~36, doubling occupancy 2 -> 4 blocks/SM)
-// while preserving the exact FP32 accumulation order.
-__global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304(InkMixPtrs rows,
+// Inkling-2-Mini H=2304 variant, query strip in shared memory. Single-pass
+// float4 __ldg read computes ss and raw dot together (2x fewer row reads, 4x
+// fewer load ops); precomputing p[j] / rms[j] eliminates ~20K IEEE divisions
+// per launch in the output loop.
+__device__ __forceinline__ void ink_mix_h2304_body(
+        const float* const* __restrict__ s_rows, int nrows,
         const float* __restrict__ q, float* __restrict__ out,
-        int embd, int nrows, float scale) {
-    __shared__ float s_q[2304];
-    __shared__ float s_rms[64];
-    __shared__ float s_p[64];
+        int embd, float scale, float* s_q, float* s_rms, float* s_p) {
     const int qc = blockIdx.y;
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    for (int i = threadIdx.x; i < embd; i += (int)blockDim.x)
-        s_q[i] = q[(size_t)qc * embd + i];
+    const int embd4 = embd >> 2;
+    const float4* q4 = reinterpret_cast<const float4*>(q + (size_t)qc * embd);
+    float4* sq4 = reinterpret_cast<float4*>(s_q);
+    for (int i = threadIdx.x; i < embd4; i += (int)blockDim.x)
+        sq4[i] = __ldg(&q4[i]);
     __syncthreads();
+    constexpr int kN4 = DF_MIX_NPL / 4; // 18 float4s per lane (2304 / 128)
     for (int j = w; j < nrows; j += nw) {
-        const float* col = rows.p[j];
+        const float4* col4 = reinterpret_cast<const float4*>(s_rows[j]);
         float ss = 0.f;
-#pragma unroll 4
-        for (int t = 0; t < DF_MIX_NPL; ++t) {
-            const float c = __ldg(col + lane + 32 * t);
-            ss += c * c;
-        }
-        for (int m = 16; m; m >>= 1) ss += __shfl_xor_sync(~0u, ss, m);
-        const float rms = sqrtf(ss / (float)embd + 1e-6f);
         float dp = 0.f;
-#pragma unroll 4
-        for (int t = 0; t < DF_MIX_NPL; ++t) {
-            dp += __ldg(col + lane + 32 * t) / rms * s_q[lane + 32 * t];
+#pragma unroll 6
+        for (int t = 0; t < kN4; ++t) {
+            const int idx = lane + 32 * t;
+            const float4 c = __ldg(&col4[idx]);
+            const float4 qv = sq4[idx];
+            ss += c.x * c.x + c.y * c.y + c.z * c.z + c.w * c.w;
+            dp += c.x * qv.x + c.y * qv.y + c.z * qv.z + c.w * qv.w;
         }
-        for (int m = 16; m; m >>= 1) dp += __shfl_xor_sync(~0u, dp, m);
-        if (lane == 0) { s_rms[j] = rms; s_p[j] = dp; }
+        for (int m = 16; m; m >>= 1) {
+            ss += __shfl_xor_sync(~0u, ss, m);
+            dp += __shfl_xor_sync(~0u, dp, m);
+        }
+        if (lane == 0) {
+            const float rms = sqrtf(ss / (float)embd + 1e-6f);
+            s_rms[j] = rms;
+            s_p[j] = dp / rms;
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -61,31 +67,44 @@ __global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304(InkMixPtr
         for (int j = 0; j < nrows; ++j) { s_p[j] *= scale; mx = fmaxf(mx, s_p[j]); }
         float d = 0.f;
         for (int j = 0; j < nrows; ++j) { s_p[j] = expf(s_p[j] - mx); d += s_p[j]; }
-        for (int j = 0; j < nrows; ++j) s_p[j] /= d;
+        const float inv_d = 1.f / d;
+        for (int j = 0; j < nrows; ++j) s_p[j] = (s_p[j] * inv_d) / s_rms[j];
     }
     __syncthreads();
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < embd; e += (int)gridDim.x * (int)blockDim.x) {
-        float a = 0.f;
-        for (int j0 = 0; j0 < nrows; j0 += 8) {
-            float v[8];
-#pragma unroll
-            for (int u = 0; u < 8; ++u) v[u] = (j0 + u < nrows) ? rows.p[j0 + u][e] : 0.f;
-#pragma unroll
-            for (int u = 0; u < 8; ++u) if (j0 + u < nrows) a += v[u] / s_rms[j0 + u] * s_p[j0 + u];
+    float4* out4 = reinterpret_cast<float4*>(out + (size_t)qc * embd);
+    for (int e4 = blockIdx.x * blockDim.x + threadIdx.x; e4 < embd4; e4 += (int)gridDim.x * (int)blockDim.x) {
+        float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int j = 0; j < nrows; ++j) {
+            const float wt = s_p[j];
+            const float4 v = __ldg(reinterpret_cast<const float4*>(s_rows[j]) + e4);
+            a.x += v.x * wt;
+            a.y += v.y * wt;
+            a.z += v.z * wt;
+            a.w += v.w * wt;
         }
-        out[(size_t)qc * embd + e] = a;
+        out4[e4] = a;
     }
 }
 
+__global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304(InkMixPtrs rows,
+        const float* __restrict__ q, float* __restrict__ out,
+        int embd, int nrows, float scale) {
+    __shared__ __align__(16) float s_q[2304];
+    __shared__ float s_rms[64];
+    __shared__ float s_p[64];
+    __shared__ const float* s_rows[DF_MIX_MAX_ROWS];
+    if (threadIdx.x < DF_MIX_MAX_ROWS) s_rows[threadIdx.x] = rows.p[threadIdx.x];
+    __syncthreads();
+    ink_mix_h2304_body(s_rows, min(nrows, DF_MIX_MAX_ROWS), q, out, embd, scale, s_q, s_rms, s_p);
+}
+
 // Graph-capture variant: row pointer table + live row count come from
-// device memory the host refreshes per visit. Row pointers are staged in
-// shared memory once per block (the output loop touches every pointer per
-// element; repeated global indirections dominate otherwise).
+// device memory the host refreshes per visit.
 __global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304_dev(
         const float* const* __restrict__ rows_dev, const int* __restrict__ nrows_dev,
         const float* __restrict__ q, float* __restrict__ out,
         int embd, float scale) {
-    __shared__ float s_q[2304];
+    __shared__ __align__(16) float s_q[2304];
     __shared__ float s_rms[64];
     __shared__ float s_p[64];
     __shared__ const float* s_rows[DF_MIX_MAX_ROWS];
@@ -93,49 +112,7 @@ __global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304_dev(
         s_rows[j] = rows_dev[j];
     __syncthreads();
     const int nrows = min(*nrows_dev, DF_MIX_MAX_ROWS);
-    const int qc = blockIdx.y;
-    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-    for (int i = threadIdx.x; i < embd; i += (int)blockDim.x)
-        s_q[i] = q[(size_t)qc * embd + i];
-    __syncthreads();
-    for (int j = w; j < nrows; j += nw) {
-        const float* col = s_rows[j];
-        float ss = 0.f;
-#pragma unroll 4
-        for (int t = 0; t < DF_MIX_NPL; ++t) {
-            const float c = __ldg(col + lane + 32 * t);
-            ss += c * c;
-        }
-        for (int m = 16; m; m >>= 1) ss += __shfl_xor_sync(~0u, ss, m);
-        const float rms = sqrtf(ss / (float)embd + 1e-6f);
-        float dp = 0.f;
-#pragma unroll 4
-        for (int t = 0; t < DF_MIX_NPL; ++t) {
-            dp += __ldg(col + lane + 32 * t) / rms * s_q[lane + 32 * t];
-        }
-        for (int m = 16; m; m >>= 1) dp += __shfl_xor_sync(~0u, dp, m);
-        if (lane == 0) { s_rms[j] = rms; s_p[j] = dp; }
-    }
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float mx = -INFINITY;
-        for (int j = 0; j < nrows; ++j) { s_p[j] *= scale; mx = fmaxf(mx, s_p[j]); }
-        float d = 0.f;
-        for (int j = 0; j < nrows; ++j) { s_p[j] = expf(s_p[j] - mx); d += s_p[j]; }
-        for (int j = 0; j < nrows; ++j) s_p[j] /= d;
-    }
-    __syncthreads();
-    for (int e = blockIdx.x * blockDim.x + threadIdx.x; e < embd; e += (int)gridDim.x * (int)blockDim.x) {
-        float a = 0.f;
-        for (int j0 = 0; j0 < nrows; j0 += 8) {
-            float v[8];
-#pragma unroll
-            for (int u = 0; u < 8; ++u) v[u] = (j0 + u < nrows) ? s_rows[j0 + u][e] : 0.f;
-#pragma unroll
-            for (int u = 0; u < 8; ++u) if (j0 + u < nrows) a += v[u] / s_rms[j0 + u] * s_p[j0 + u];
-        }
-        out[(size_t)qc * embd + e] = a;
-    }
+    ink_mix_h2304_body(s_rows, nrows, q, out, embd, scale, s_q, s_rms, s_p);
 }
 
 struct InkRms3Ptrs {

@@ -6,7 +6,7 @@ use super::ffi::inkwell_conv_post;
 use super::profile::{T_MIX, T_CTRL, T_ATTN, T_FFN, T_ROUTE, T_MOE, PROF_GPU, G_CTRL, G_ATTN, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, ms_us, acc};
 use super::weights::erng;
 use super::scratch::swa_window_start;
-use super::helpers::{FUSED_MOE, shared_swa_input};
+use super::helpers::{fused_dev_pager, FUSED_MOE, shared_swa_input};
 
 impl InklingEngine {
 
@@ -216,12 +216,14 @@ impl InklingEngine {
             self.ev_r0.record(&self.stream)?;
         }
         let ring_ix = kv_slot % 128;
+        let need_route_d2h = !(fused_dev_pager() && self.pool.n_slots <= 3072);
         self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 3, |s| {
             s.seg_route_build(
                 layer_ix,
                 s.cfg.n_expert_used as usize,
                 s.cfg.expert_weights_scale,
                 ring_ix,
+                need_route_d2h,
             )
         })?;
         if gpu {

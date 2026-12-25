@@ -31,6 +31,7 @@ pub fn attn_decode_exact(
     n_kv_head: usize,
     n_kv: usize,
     d_nkv: Option<&DeviceSlice>,
+    d_row0: Option<&DeviceSlice>,
     st: AttnStrides,
     scale: f32,
     stream: &CudaStream,
@@ -53,7 +54,7 @@ pub fn attn_decode_exact(
     let (v_s1, v_s2) = (dim(ctx, "v_s1", st.v_s1)?, dim(ctx, "v_s2", st.v_s2)?);
     let (q_s2, b_s2) = (dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?);
     // SAFETY: every slice is a live device buffer sized by the caller for the
-    // stride/length combination above; the optional length scalar is an i32.
+    // stride/length combination above; the optional length/row0 scalars are i32.
     unsafe {
         inkwell_attn_decode_gqa3_exact(
             k.as_const_ptr(),
@@ -65,6 +66,7 @@ pub fn attn_decode_exact(
             n_kv_head,
             n_kv,
             d_nkv.map_or(std::ptr::null(), ptr::<i32>),
+            d_row0.map_or(std::ptr::null(), ptr::<i32>),
             k_s1,
             k_s2,
             v_s1,
@@ -222,7 +224,7 @@ pub fn attn_decode(
 ) -> Result<()> {
     if fmt == KvFormat::F16 && nh == 3 * n_kv_head && n_kv < SPLIT_MIN_NKV {
         return attn_decode_exact(
-            k, v, q, bias, mask, out, n_kv_head, n_kv, d_nkv, st, scale, stream,
+            k, v, q, bias, mask, out, n_kv_head, n_kv, d_nkv, d_row0, st, scale, stream,
         );
     }
     attn_decode_split(

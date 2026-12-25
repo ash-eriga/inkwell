@@ -47,11 +47,10 @@ impl InklingEngine {
         ipos.extend_from_slice(&u32::try_from(swa_row).unwrap_or(u32::MAX).to_le_bytes());
         Self::h2d(&mut self.up, &self.stream, &[(self.sc.pos_dev, ipos)])?;
 
-        // whole-token graph: all 48 visits and the head replay with one host
-        // launch (the full-logits head returns its logits via the pinned ring).
-        // Under LoopCD the SWA path must stay the legacy exact form: a capture
-        // forces the graph-stable split-attention path, which drifts logits.
-        if self.loopcd.is_none() && self.token_graph_ok() {
+        // whole-token graph: all 48 visits, LoopCD boundary/head, and argmax
+        // replay with one host launch. SWA stays exact via `d_row0` when LoopCD
+        // is active, preserving bit-identical logits.
+        if self.token_graph_ok() {
             return self.feed_token(head);
         }
 
@@ -247,14 +246,12 @@ impl InklingEngine {
         Ok(logits)
     }
 
-    /// The head tail captured into the whole-token graph: output mix, final
-    /// norm, unembed, softcap, device argmax, staged id readback. The
-    /// caller syncs and reads `ST_ARG` after the graph executes.
+    /// The head tail captured into the whole-token graph: LoopCD-aware
+    /// output mix, final norm, unembed, softcap, device argmax, staged id
+    /// readback. The caller syncs and reads `ST_ARG` after the graph executes.
     fn capture_head_tail(&mut self) -> Result<()> {
-        self.head_mix_norm()?;
-        self.head_unembed()?;
+        self.head_logits()?;
         let stream = &self.stream;
-        ink::softcap(&self.sc.logits, 201_088, self.cfg.softcap, stream)?;
         kernels::argmax_f32(
             &self.sc.logits,
             &self.sc.arg_id,
@@ -272,13 +269,11 @@ impl InklingEngine {
         )
     }
 
-    /// Head tail for the full-logits graph variant: output mix, final norm,
-    /// unembed, softcap into sc.logits. The caller downloads the logits
-    /// after the graph executes.
+    /// Head tail for the full-logits graph variant: LoopCD-aware output mix,
+    /// final norm, unembed, softcap into sc.logits. The caller downloads the
+    /// logits after the graph executes.
     fn capture_head_logits(&mut self) -> Result<()> {
-        self.head_mix_norm()?;
-        self.head_unembed()?;
-        ink::softcap(&self.sc.logits, 201_088, self.cfg.softcap, &self.stream)
+        self.head_logits()
     }
 
     /// Write the whole-token graph's per-visit scalar slices (tau | nkv |

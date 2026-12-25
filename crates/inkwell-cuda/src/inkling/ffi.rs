@@ -11,6 +11,7 @@ unsafe extern "C" {
         n_kv_head: i32,
         n_kv: i32,
         d_nkv: *const i32,
+        d_row0: *const i32,
         k_s1: i32,
         k_s2: i32,
         v_s1: i32,
