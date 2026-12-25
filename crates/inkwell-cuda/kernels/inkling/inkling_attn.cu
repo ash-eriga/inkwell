@@ -109,10 +109,10 @@ __global__ void ink_attn_gqa3_exact(const void* __restrict__ K,
 
     float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f;
     for (int j = tid; j < n_kv; j += 256) {
-        const float mk = mask[j];
-        const float s0 = scores[j] * scale + bias[j + h0 * b_s2] + mk;
-        const float s1 = scores[n_kv + j] * scale + bias[j + (h0 + 1) * b_s2] + mk;
-        const float s2 = scores[2 * n_kv + j] * scale + bias[j + (h0 + 2) * b_s2] + mk;
+        const float mk = __ldg(&mask[j]);
+        const float s0 = scores[j] * scale + __ldg(&bias[j + h0 * b_s2]) + mk;
+        const float s1 = scores[n_kv + j] * scale + __ldg(&bias[j + (h0 + 1) * b_s2]) + mk;
+        const float s2 = scores[2 * n_kv + j] * scale + __ldg(&bias[j + (h0 + 2) * b_s2]) + mk;
         scores[j] = s0;
         scores[n_kv + j] = s1;
         scores[2 * n_kv + j] = s2;
@@ -211,12 +211,8 @@ __global__ void ink_attn_gqa3_exact(const void* __restrict__ K,
     const float inv1 = 1.f / red[1][0];
     const float inv2 = 1.f / red[2][0];
 
-    // PV: restage the same 128-row tile with V and give each of the 128
-    // columns to one thread, so the accumulator never leaves registers.
-    const int d = tid;
-    const float* score0 = scores;
-    const float* score1 = scores + n_kv;
-    const float* score2 = scores + 2 * n_kv;
+    // PV: restage the same 128-row tile with V; threads 0..127 own the 128
+    // output dimensions for all three heads.
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
     const char* Vh = (const char*)V + (size_t)hk * v_s2;
     const size_t vstep = (size_t)8 * v_s1;
@@ -230,28 +226,31 @@ __global__ void ink_attn_gqa3_exact(const void* __restrict__ K,
         if (tid < kGqaHd) {
             for (int r = 0; r < cnt; ++r) {
                 const int j = base + r;
-                const float vv = __half2float(((const __half*)kvbuf[r])[d]);
-                acc0 += score0[j] * vv;
-                acc1 += score1[j] * vv;
-                acc2 += score2[j] * vv;
+                const float vv = __half2float(((const __half*)kvbuf[r])[tid]);
+                acc0 += scores[j] * vv;
+                acc1 += scores[n_kv + j] * vv;
+                acc2 += scores[2 * n_kv + j] * vv;
             }
         }
         __syncthreads();
     }
     if (tid < kGqaHd) {
-        out[h0 * kGqaHd + d] = acc0 * inv0;
-        out[(h0 + 1) * kGqaHd + d] = acc1 * inv1;
-        out[(h0 + 2) * kGqaHd + d] = acc2 * inv2;
+        out[h0 * kGqaHd + tid] = acc0 * inv0;
+        out[(h0 + 1) * kGqaHd + tid] = acc1 * inv1;
+        out[(h0 + 2) * kGqaHd + tid] = acc2 * inv2;
     }
 }
 
 // ---------------------------------------------------------------- split path
 
-// Two warps, each lane owning four V columns: K and V are each read once per
-// chunk with no tile staging and no block-wide barrier inside the token loop.
-// One online-softmax state per grouped query head.
+// Four warps (128 threads, matching Pascal's 4 warp schedulers/SM), each lane
+// owning four V columns: K and V are each read once per chunk with no tile
+// staging and no block-wide barrier inside the token loop. The 3 GQA heads'
+// exact IEEE expf() calls run in parallel across lanes 0..gc-1 (1 MUFU op per
+// KV row instead of 3 full-warp MUFU ops) and broadcast via warp shuffle.
 template <bool Q8>
-__global__ void ink_attn_splitw(const void* __restrict__ K,
+__global__ void __launch_bounds__(128) ink_attn_splitw(
+                                const void* __restrict__ K,
                                 const void* __restrict__ V,
                                 const float* __restrict__ Q,
                                 const float* __restrict__ bias,
@@ -263,9 +262,9 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
                                 int q_s2, int b_s2, float scale, int chunk_len,
                                 int qper, int nsub) {
     extern __shared__ float sw[];
-    float* sacc = sw;                       // kMaxQg * 128
-    float* smm = sacc + kMaxQg * kGqaHd;
-    float* sml = smm + kMaxQg;
+    float* sacc = sw;                               // 3 * kMaxQg * 128 (warps 1..3)
+    float* smm = sacc + 3 * kMaxQg * kGqaHd;        // 4 * kMaxQg
+    float* sml = smm + 4 * kMaxQg;                  // 4 * kMaxQg
     if (d_nkv != nullptr) n_kv = d_nkv[0];
     // graph-safe SWA window: the physical first row rides in a device scalar
     const int row0 = d_row0 ? d_row0[0] : 0;
@@ -328,26 +327,45 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
         for (int g = 0; g < gc; ++g) {
             for (int o = 16; o > 0; o >>= 1) a[g] += __shfl_xor_sync(0xffffffffu, a[g], o);
         }
-        const float mk = mask[j];
+        const float mk = __ldg(&mask[j]);
+        float sc[kMaxQg];
+        bool live_g[kMaxQg];
+        bool gt_g[kMaxQg];
 #pragma unroll
         for (int g = 0; g < kMaxQg; ++g) {
-            if (g >= gc) continue;
-            const float sc = a[g] * scale + bias[j + (qbase + g) * b_s2] + mk;
-            // A masked row contributes p = 0 instead of seeding the running
-            // max with the mask sentinel (which would count as p = 1).
-            if (!(sc > -1e29f)) continue;
-            const float mold = mst[g];
-            if (sc > mold) {
-                const float c = expf(mold - sc);
-                mst[g] = sc;
-                lst[g] = lst[g] * c + 1.f;
-#pragma unroll
-                for (int f = 0; f < 4; ++f) acc[g][f] = acc[g][f] * c + vval[f];
+            if (g < gc) {
+                sc[g] = a[g] * scale + __ldg(&bias[j + (qbase + g) * b_s2]) + mk;
+                live_g[g] = sc[g] > -1e29f;
+                gt_g[g] = sc[g] > mst[g];
             } else {
-                const float p = expf(sc - mold);
-                lst[g] += p;
+                sc[g] = -1e30f;
+                live_g[g] = false;
+                gt_g[g] = false;
+            }
+        }
+        // Exact IEEE expf() for all 3 GQA heads in 1 warp-parallel call
+        // (lanes 0..gc-1), then shuffle-broadcast (bit-exact across lanes).
+        float ev = 0.f;
+        if (lane < gc) {
+            const float sc_l = (lane == 0) ? sc[0] : ((lane == 1) ? sc[1] : sc[2]);
+            const float m_l = (lane == 0) ? mst[0] : ((lane == 1) ? mst[1] : mst[2]);
+            if (sc_l > -1e29f) {
+                ev = expf(sc_l > m_l ? (m_l - sc_l) : (sc_l - m_l));
+            }
+        }
 #pragma unroll
-                for (int f = 0; f < 4; ++f) acc[g][f] += p * vval[f];
+        for (int g = 0; g < kMaxQg; ++g) {
+            const float e = __shfl_sync(0xffffffffu, ev, g);
+            if (!live_g[g]) continue;
+            if (gt_g[g]) {
+                mst[g] = sc[g];
+                lst[g] = lst[g] * e + 1.f;
+#pragma unroll
+                for (int f = 0; f < 4; ++f) acc[g][f] = acc[g][f] * e + vval[f];
+            } else {
+                lst[g] += e;
+#pragma unroll
+                for (int f = 0; f < 4; ++f) acc[g][f] += e * vval[f];
             }
         }
 #pragma unroll
@@ -357,38 +375,56 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
         }
     }
 
-    // Warp 0 parks its state in shared memory, warp 1 merges and writes the
-    // chunk partial: [max, den, acc[128]] per (chunk, query head).
-    if (w == 0) {
+    // All 4 warps publish their max/den; warps 1..3 park their accumulators
+    // in shared memory; warp 0 merges all 4 warps and writes the chunk partial.
+    if (lane == 0) {
 #pragma unroll
         for (int g = 0; g < kMaxQg; ++g) {
             if (g < gc) {
-                if (lane == 0) {
-                    smm[g] = mst[g];
-                    sml[g] = lst[g];
-                }
+                smm[w * kMaxQg + g] = mst[g];
+                sml[w * kMaxQg + g] = lst[g];
+            }
+        }
+    }
+    if (w > 0) {
 #pragma unroll
-                for (int f = 0; f < 4; ++f) sacc[g * kGqaHd + d0 + f] = acc[g][f];
+        for (int g = 0; g < kMaxQg; ++g) {
+            if (g < gc) {
+#pragma unroll
+                for (int f = 0; f < 4; ++f) {
+                    sacc[((w - 1) * kMaxQg + g) * kGqaHd + d0 + f] = acc[g][f];
+                }
             }
         }
     }
     __syncthreads();
 
-    if (w == 1) {
+    if (w == 0) {
 #pragma unroll
         for (int g = 0; g < kMaxQg; ++g) {
             if (g >= gc) continue;
+            const float mx = fmaxf(fmaxf(mst[g], smm[kMaxQg + g]),
+                                   fmaxf(smm[2 * kMaxQg + g], smm[3 * kMaxQg + g]));
+            float w_lane = 0.f;
+            if (lane < 4) {
+                w_lane = expf(smm[lane * kMaxQg + g] - mx);
+            }
+            const float w0 = __shfl_sync(0xffffffffu, w_lane, 0);
+            const float w1 = __shfl_sync(0xffffffffu, w_lane, 1);
+            const float w2 = __shfl_sync(0xffffffffu, w_lane, 2);
+            const float w3 = __shfl_sync(0xffffffffu, w_lane, 3);
             float* pb = part + ((size_t)chunk * nh + qbase + g) * (kGqaHd + 2);
-            const float mx = fmaxf(smm[g], mst[g]);
-            const float w0 = expf(smm[g] - mx);
-            const float w1 = expf(mst[g] - mx);
             if (lane == 0) {
                 pb[0] = mx;
-                pb[1] = sml[g] * w0 + lst[g] * w1;
+                pb[1] = lst[g] * w0 + sml[kMaxQg + g] * w1
+                      + sml[2 * kMaxQg + g] * w2 + sml[3 * kMaxQg + g] * w3;
             }
 #pragma unroll
             for (int f = 0; f < 4; ++f) {
-                pb[2 + d0 + f] = sacc[g * kGqaHd + d0 + f] * w0 + acc[g][f] * w1;
+                pb[2 + d0 + f] = acc[g][f] * w0
+                    + sacc[(0 * kMaxQg + g) * kGqaHd + d0 + f] * w1
+                    + sacc[(1 * kMaxQg + g) * kGqaHd + d0 + f] * w2
+                    + sacc[(2 * kMaxQg + g) * kGqaHd + d0 + f] * w3;
             }
         }
     }
@@ -472,13 +508,13 @@ void inkwell_attn_decode_splitw(const void* k, const void* v, const float* q,
     const int qper = (kMaxQg < ratio) ? kMaxQg : ratio;
     const int nsub = (ratio + qper - 1) / qper;
     const dim3 gp((unsigned)nchunks, (unsigned)(n_kv_head * nsub));
-    const size_t smw = (size_t)(kMaxQg * kGqaHd + 2 * kMaxQg) * sizeof(float);
+    const size_t smw = (size_t)(3 * kMaxQg * kGqaHd + 8 * kMaxQg) * sizeof(float);
     if (fmt == INK_KV_E4M3) {
-        ink_attn_splitw<true><<<gp, dim3(64), smw, (cudaStream_t)stream>>>(
+        ink_attn_splitw<true><<<gp, dim3(128), smw, (cudaStream_t)stream>>>(
             k, v, q, bias, mask, part, nh, n_kv_head, n_kv, d_nkv, d_row0,
             k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
     } else {
-        ink_attn_splitw<false><<<gp, dim3(64), smw, (cudaStream_t)stream>>>(
+        ink_attn_splitw<false><<<gp, dim3(128), smw, (cudaStream_t)stream>>>(
             k, v, q, bias, mask, part, nh, n_kv_head, n_kv, d_nkv, d_row0,
             k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
     }

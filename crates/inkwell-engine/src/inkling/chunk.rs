@@ -71,7 +71,6 @@ pub(super) struct ChunkScratch {
     pub(super) dn_all: DeviceSlice,
     pub(super) xh_rows: DeviceSlice,
     pub(super) t_rows: DeviceSlice,
-    pub(super) hid_rows: DeviceSlice,
     pub(super) stage: Option<DeviceSlice>,
     pub(super) stage_slots: usize,
     pub(super) stage_buf_bytes: usize,
@@ -202,7 +201,6 @@ impl ChunkScratch {
             dn_all: tx.f32(max_rows * EMB)?,
             xh_rows: tx.f32(max_pad_rows * EMB)?,
             t_rows: tx.f32(max_pad_rows * EMB)?,
-            hid_rows: tx.f32(max_pad_rows * 1152)?,
             stage: None,
             stage_slots: 0,
             stage_buf_bytes: 0,
@@ -222,7 +220,7 @@ impl ChunkScratch {
             self.msgs, self.bank, self.bank_outs, self.q_proj, self.k_proj, self.v_proj,
             self.r_proj, self.gate_lin, self.attn_out, self.wo_out, self.xh_dense,
             self.t_dense, self.dynkv, self.bias, self.tau, self.logits, self.route_out,
-            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows, self.hid_rows,
+            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows,
             self.gate_all, self.moe_out,
         ]
         .iter()
@@ -251,7 +249,7 @@ impl Drop for ChunkScratch {
             self.msgs, self.bank, self.bank_outs, self.q_proj, self.k_proj, self.v_proj,
             self.r_proj, self.gate_lin, self.attn_out, self.wo_out, self.xh_dense,
             self.t_dense, self.dynkv, self.bias, self.tau, self.logits, self.route_out,
-            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows, self.hid_rows,
+            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows,
             self.gate_all, self.moe_out,
         ] {
             free_slice(slice);
@@ -281,7 +279,7 @@ impl InklingEngine {
             && fused_dev_pager()
             && FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
             && self.pool.n_slots > 0
-            && self.pool.n_slots <= 2048
+            && self.pool.n_slots <= 3072
     }
 
     pub(super) fn prefill_step_len(&self) -> usize {

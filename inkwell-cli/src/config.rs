@@ -193,8 +193,14 @@ impl UserConfig {
             HostRamBudget::Megabytes(n) => n.to_string(),
         });
         set("INKWELL_Q4_HOST_RAM_RESERVE_MB", r.host_ram_reserve_mib.to_string());
-        // Inkling graph capture and desktop allocations can peak after pool sizing.
-        set("INKWELL_POOL_RESERVE_MB", r.vram_reserve_mib.saturating_add(384).to_string());
+        // Inkling graph capture and desktop allocations can peak after pool sizing;
+        // dedicated/headless profiles do not need the +384 MiB desktop spike cushion.
+        let pool_reserve_mib = if self.machine_profile == MachineProfile::Dedicated {
+            r.vram_reserve_mib.min(192)
+        } else {
+            r.vram_reserve_mib.saturating_add(384)
+        };
+        set("INKWELL_POOL_RESERVE_MB", pool_reserve_mib.to_string());
         if let Some(drafts) = self.defaults.mtp_drafts {
             set("INKWELL_MTP_DRAFTS", drafts.to_string());
         }

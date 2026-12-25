@@ -132,9 +132,11 @@ fn pool_cache_decay_clears_lfu_counters_but_keeps_residency() {
     cnt[1] = 7;
     let mut cache = PoolCache {
         nsl: vec![2],
+        nsl_s: vec![1],
         base: vec![0],
-        strides: vec![256],
-        reg_off: vec![0],
+        strides: vec![512],
+        small_strides: vec![256],
+        reg_off: vec![1024],
         tags: vec![0, 1],
         cnt,
         map: vec![vec![None; 128]],
@@ -143,6 +145,8 @@ fn pool_cache_decay_clears_lfu_counters_but_keeps_residency() {
         misses: 2,
         fill_bytes: 1024,
     };
+    assert_eq!(cache.slot_off(0, 0), 1024);
+    assert_eq!(cache.slot_off(0, 1), 1024 + 256);
     cache.map[0][0] = Some(0);
     cache.decay();
     assert!(cache.cnt.iter().all(|&c| c == 0));

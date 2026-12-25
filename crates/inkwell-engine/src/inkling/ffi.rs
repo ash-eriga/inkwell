@@ -27,20 +27,17 @@ unsafe extern "C" {
         mdescs: *mut u64,
         stream: sys::cudaStream_t,
     );
-    pub(super) fn inkwell_exl3_dp_resolve(
-        ids: *const i32,
-        tag: *mut i32,
-        cnt: *mut i32,
-        map: *mut i32,
-        miss: *mut i32,
-        nslots: i32,
-        slot_base: i32,
-        key_base: i32,
-        ring: i32,
-        pctl: *mut i32,
-        hm: *mut u64,
-        stream: sys::cudaStream_t,
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+    pub(super) fn inkwell_exl3_dp_resolve_stage(
+        ids: *const i32, rtab: *const u64, ttab: *const u8,
+        rows: *mut u64, rates: *mut u8, mdescs: *mut u64,
+        tag: *mut i32, cnt: *mut i32, mm: *mut i32, cache: *mut u8,
+        region_off: u64, small_stride: u64, slot_stride: u64,
+        n_small: i32, nslots: i32, slot_base: i32,
+        key_base: i32, ring: i32, pctl: *mut i32, hm: *mut u64,
+        bytes_tab: *const u64, stream: sys::cudaStream_t,
     );
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
     pub(super) fn inkwell_exl3_dp_fill(
         rtab: *const u64,
         ids: *const i32,
@@ -49,25 +46,14 @@ unsafe extern "C" {
         pctl: *mut i32,
         cache: *mut u8,
         region_off: u64,
+        small_stride: u64,
         slot_stride: u64,
+        n_small: i32,
         bytes_tab: *const u64,
         fill_bytes: *mut u64,
         key_base: i32,
         slot_base: i32,
         parts: i32,
-        ring: i32,
-        stream: sys::cudaStream_t,
-    );
-    pub(super) fn inkwell_exl3_dp_stage(
-        rtab: *const u64,
-        ids: *const i32,
-        mm: *const i32,
-        rows: *mut u64,
-        mdescs: *mut u64,
-        cache: *mut u8,
-        region_off: u64,
-        slot_stride: u64,
-        slot_base: i32,
         ring: i32,
         stream: sys::cudaStream_t,
     );
@@ -80,15 +66,15 @@ unsafe extern "C" {
         n_rows: i32,
         stream: sys::cudaStream_t,
     );
-    pub(super) fn inkwell_inkling_moe_had_out(
-        t: *const f32,
-        svh_rows: *const u64,
-        y: *mut f32,
-        yrstride: i64,
-        n: i32,
-        nky: i32,
-        n_rows: i32,
-        stream: sys::cudaStream_t,
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+    pub(super) fn inkwell_inkling_moe_epilogue_gu_had_in(
+        t: *const f32, svhg_rows: *const u64, svhu_rows: *const u64,
+        suhd_rows: *const u64, xh: *mut f32, n: i32, nky: i32, zrows: i32,
+        n_rows: i32, beta: f32, lin_beta: f32, stream: sys::cudaStream_t,
+    );
+    pub(super) fn inkwell_inkling_moe_had_out_wsum(
+        t: *const f32, svh_rows: *const u64, w8: *const f32, out: *mut f32,
+        n: i32, nky: i32, stream: sys::cudaStream_t,
     );
     pub(super) fn inkwell_inkling_moe_had_out_zs(
         t: *const f32,
@@ -240,12 +226,9 @@ unsafe extern "C" {
         scale: f32,
         stream: sys::cudaStream_t,
     );
-    pub(super) fn inkwell_prefill_gate_mul(
-        a: *const f32,
-        gate: *const f32,
-        out: *mut f32,
-        n: i64,
-        stream: sys::cudaStream_t,
+    pub(super) fn inkwell_prefill_had_in_gated(
+        a: *const f32, gate: *const f32, suh: *const u8, xh: *mut f32,
+        m: i32, k: i32, stream: sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
     pub(super) fn inkwell_prefill_conv_post(
@@ -368,17 +351,10 @@ unsafe extern "C" {
         stream: sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
-    pub(super) fn inkwell_prefill_epilogue_gu(
-        tg: *const f32,
-        tu: *const f32,
-        hid: *mut f32,
-        svhg_rows: *const u64,
-        svhu_rows: *const u64,
-        rows: i32,
-        n: i32,
-        beta: f32,
-        lin_beta: f32,
-        stream: sys::cudaStream_t,
+    pub(super) fn inkwell_prefill_epilogue_gu_had_in(
+        tg: *const f32, tu: *const f32, xh: *mut f32,
+        svhg_rows: *const u64, svhu_rows: *const u64, suhd_rows: *const u64,
+        rows: i32, n: i32, beta: f32, lin_beta: f32, stream: sys::cudaStream_t,
     );
     pub(super) fn inkwell_prefill_had_out_scatter_rows(
         t: *const f32,

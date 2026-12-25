@@ -221,8 +221,15 @@ impl InklingEngine {
         };
         // A captured compact SWA window can move after capture. Only split
         // attention consumes the live device offset; keep that graph topology
-        // even when the window still starts at row zero.
-        let nkv_arg = if use_dnk { cap } else { nkv_live };
+        // even when the window still starts at row zero. SWA live length never
+        // exceeds `self.cfg.swa` (1024), so cap the grid and use chunk_len=128
+        // (64 blocks = 12.8 warps/SM on GTX 1060 vs 16 blocks = 3.2 warps/SM).
+        let nkv_arg = if use_dnk {
+            if is_swa { cap.min(self.cfg.swa as usize) } else { cap }
+        } else {
+            nkv_live
+        };
+        let chunk_len = if is_swa || nkv_arg <= 4096 { 128 } else { 256 };
         if (use_dnk && is_swa)
             || inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.attn_split)
             || nkv_arg > ink::EXACT_MAX_NKV
@@ -242,7 +249,7 @@ impl InklingEngine {
                 if use_dnk && is_swa { Some(kvoff_ref) } else { None },
                 st,
                 ink::KvFormat::F16,
-                512,
+                chunk_len,
                 ATTN_SCALE,
                 stream,
             )?;

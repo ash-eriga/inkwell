@@ -47,7 +47,7 @@ pub struct InklingAttentionPolicy {
     pub attn_split: bool,
     /// Enabled when `INKWELL_SWA_DNK` is set.
     pub swa_dnk: bool,
-    /// Bounded sliding-window KV, enabled by `INKWELL_INK_SWA_BOUNDED=1`.
+    /// Bounded sliding-window KV, enabled by default (`INKWELL_INK_SWA_BOUNDED=0` opts out).
     pub swa_bounded: bool,
 }
 
@@ -98,7 +98,7 @@ pub struct InklingConfigPolicy {
 
 pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let present = |key| input.present(key);
-    let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=128)?.unwrap_or(128);
+    let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=256)?.unwrap_or(256);
     Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
@@ -113,7 +113,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                 attention_policy: InklingAttentionPolicy {
                     attn_split: present("INKWELL_ATTN_SPLIT"),
                     swa_dnk: present("INKWELL_SWA_DNK"),
-                    swa_bounded: input.switch("INKWELL_INK_SWA_BOUNDED")?,
+                    swa_bounded: input.switch_default_on("INKWELL_INK_SWA_BOUNDED")?,
                 },
                 ch2_policy: InklingCh2Policy {
                     ch2_nodn: present("INKWELL_CH2_NODN"),

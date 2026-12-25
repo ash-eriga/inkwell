@@ -320,7 +320,7 @@ impl InklingEngine {
         // a captured graph cannot carry
         !PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
             && fused_dev_pager()
-            && self.pool.n_slots <= 2048
+            && self.pool.n_slots <= 3072
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.token_graph)

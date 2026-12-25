@@ -24,12 +24,18 @@ pub(super) fn gencode_flags(arches: &[String]) -> Vec<String> {
 
 #[expect(clippy::too_many_arguments, reason = "Compiler invocation uses separate tool, input, output, cache and arch paths")]
 pub(super) fn nvcc_compile(cache: &Path, nvcc: &Path, gxx: &Path, src: &Path, mode: &str, out: &Path, includes: &[PathBuf], tools: Option<u64>, arches: &[String]) {
+    nvcc_compile_extra(cache, nvcc, gxx, src, mode, out, includes, &[], tools, arches);
+}
+
+#[expect(clippy::too_many_arguments, reason = "Compiler invocation uses separate tool, input, output, cache, flag and arch paths")]
+pub(super) fn nvcc_compile_extra(cache: &Path, nvcc: &Path, gxx: &Path, src: &Path, mode: &str, out: &Path, includes: &[PathBuf], extra_flags: &[&str], tools: Option<u64>, arches: &[String]) {
     let root = src.parent().and_then(Path::parent).expect("CUDA source root");
     let headers = ["kernels", "cubin"].iter().flat_map(|dir| collect_files(&root.join(dir), &["h", "cuh"])).collect::<Vec<_>>();
     let deps = local_deps(src, includes, &headers);
     let paths = std::iter::once(src).chain(deps.iter().map(PathBuf::as_path)).collect::<Vec<_>>();
     let gencode = gencode_flags(arches);
     let mut flags = NVCC_FLAGS.to_vec();
+    flags.extend(extra_flags.iter().copied());
     flags.extend(gencode.iter().map(String::as_str));
     flags.extend([mode, "-o"]);
     let include_text = includes.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>();
@@ -42,7 +48,7 @@ pub(super) fn nvcc_compile(cache: &Path, nvcc: &Path, gxx: &Path, src: &Path, mo
     let artifact = dir.join(out.file_name().expect("CUDA artifact name"));
     if !artifact.is_file() {
         let mut cmd = Command::new(nvcc);
-        cmd.args(NVCC_FLAGS).arg("-ccbin").arg(gxx).args(&gencode);
+        cmd.args(NVCC_FLAGS).args(extra_flags).arg("-ccbin").arg(gxx).args(&gencode);
         for include in includes {
             cmd.arg("-I").arg(include);
         }
