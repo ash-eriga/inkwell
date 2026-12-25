@@ -1519,6 +1519,103 @@ fn invalid_constraints_return_400_before_touching_backend() {
 }
 
 #[test]
+fn stop_sequences_are_rejected_with_constraints_for_streaming_and_collected_replies() {
+    let backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
+    let recorded = Arc::clone(&backend.last_constraint);
+    let server = start_mock_server(backend);
+    let schema = json!({
+        "type": "object",
+        "properties": { "answer": { "type": "integer" } },
+        "required": ["answer"],
+        "additionalProperties": false
+    });
+    let cases = vec![
+        ("json_object", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"},
+            "stop": ["}"]
+        })),
+        ("json_schema", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_schema", "json_schema": {"name": "x", "schema": schema}},
+            "stop": ["}"]
+        })),
+        ("tool_required", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": weather_tool_json(),
+            "tool_choice": "required",
+            "stop": ["\n"]
+        })),
+        ("tool_named", json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": weather_tool_json(),
+            "tool_choice": {"type": "function", "function": {"name": "get_weather"}},
+            "stop": ["{\"city\""]
+        })),
+    ];
+
+    for stream in [false, true] {
+        for (label, mut body) in cases.clone() {
+            body["stream"] = json!(stream);
+            let (status, _, reply) = exchange(
+                server.addr,
+                "POST",
+                "/v1/chat/completions",
+                &body.to_string(),
+            );
+            assert_eq!(status, 400, "stream={stream} {label}: {reply}");
+            assert_eq!(
+                json_body(&reply)["error"]["code"], "invalid_request",
+                "stream={stream} {label}: {reply}"
+            );
+            assert!(
+                reply.contains("stop sequences cannot be combined"),
+                "stream={stream} {label}: {reply}"
+            );
+            assert!(
+                recorded.lock().expect("mock constraint lock").is_none(),
+                "stream={stream} {label}: rejected request must not reach the backend"
+            );
+        }
+    }
+}
+
+#[test]
+fn stop_validation_keeps_empty_stop_and_unconstrained_stop_working() {
+    use crate::backend::ConstraintSpec;
+
+    let backend = crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
+    let recorded = Arc::clone(&backend.last_constraint);
+    let server = start_mock_server(backend);
+    let send = |body: Value| {
+        exchange(server.addr, "POST", "/v1/chat/completions", &body.to_string())
+    };
+
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "response_format": {"type": "json_object"},
+        "stop": [],
+        "reasoning_effort": "none"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        recorded.lock().expect("mock constraint lock").take().map(|seen| seen.constraint),
+        Some(Some(ConstraintSpec::JsonObject))
+    );
+
+    let (status, _, reply) = send(json!({
+        "messages": [{"role": "user", "content": "hi"}],
+        "stop": ["}"],
+        "reasoning_effort": "none"
+    }));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(
+        recorded.lock().expect("mock constraint lock").take().map(|seen| seen.constraint),
+        Some(None)
+    );
+}
+
+#[test]
 fn validation_helpers_parse_response_format_tool_choice_and_conflicts() {
     use super::validation::{
         parse_response_format, parse_tool_choice, resolve_request_constraint, ParsedToolChoice,

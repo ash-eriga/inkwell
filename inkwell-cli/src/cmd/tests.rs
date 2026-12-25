@@ -1,6 +1,4 @@
-#[cfg(feature = "server")]
-use crate::config;
-use crate::{FLAGS, SUBCOMMANDS, CliError, GenParams, run, unknown_runtime_env};
+use crate::{config, FLAGS, SUBCOMMANDS, CliError, GenParams, run, unknown_runtime_env};
 use crate::backend::{
     BackendProvenance, DeclaredSampling, ModelSamplingConfig, SamplingConfigProvenance,
     SamplingConfigState,

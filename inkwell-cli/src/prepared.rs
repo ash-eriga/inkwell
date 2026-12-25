@@ -11,7 +11,6 @@ use crate::backend::{
 use crate::chat_template::{render_parts, ChatMessage, PromptPart, PromptPartKind, ToolSpec};
 
 mod strict;
-#[cfg(feature = "server")]
 pub use strict::validate_strict_context;
 
 /// Which production surface prepared a request.

@@ -14,7 +14,7 @@ use super::types::{PromptKind, ChatRequest, CompletionRequest, TokenizeRequest};
 use super::validation::{
     extract_content_text, json_type_name, parse_api_tool_calls, parse_chat_tools,
     parse_effort_value, parse_response_format, parse_tool_choice, resolve_request_constraint,
-    validate_model,
+    validate_constrained_stop, validate_model,
 };
 use super::streaming::{unix_secs, next_id, stream_chat, finish_chat, stream_completion, finish_completion};
 
@@ -240,6 +240,7 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
         .sampling
         .to_gen(PromptKind::Chat, max_tokens)
         .map_err(invalid_request)?;
+    validate_constrained_stop(&params.stop, constraint.as_ref()).map_err(invalid_request)?;
     let mut prepared = PreparedRequest::prepare_chat(
         &info.prepare,
         &messages,

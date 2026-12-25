@@ -248,6 +248,26 @@ pub(super) fn parse_response_format(raw: Option<&Value>) -> Result<Option<Constr
     }
 }
 
+/// Reject `stop` sequences alongside a structured-output or forced tool-call
+/// constraint.
+///
+/// Stop matching runs on decoded text before the reply is finalized, so a stop
+/// sequence can slice a JSON or tool-call payload while still reporting
+/// `finish_reason: "stop"`. Rejecting the combination before queueing keeps
+/// constrained replies well-formed for both streaming and collected responses.
+pub(super) fn validate_constrained_stop(
+    stop: &[String],
+    constraint: Option<&ConstraintSpec>,
+) -> Result<(), String> {
+    if constraint.is_some() && !stop.is_empty() {
+        return Err(
+            "stop sequences cannot be combined with response_format or forced tool_choice"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// Resolve mutual exclusivity and build the request's [`ConstraintSpec`].
 ///
 /// Forced `tool_choice` (`"required"` or named function) and structured
