@@ -118,7 +118,10 @@ pub struct Engine {
     pub mtp_sources: ExpertSources,
     /// session state
     pub sess: Sess,
-    prefix: Option<prefix::Checkpoint>,
+    /// completed prefix checkpoints of the live session
+    prefix: Option<ladder::PrefixLadder>,
+    /// most checkpoints `prefix` may hold (`INKWELL_Q4_PREFIX_SLOTS`)
+    prefix_slots: usize,
     /// host copy of a long session displaced by an unrelated request
     stash: Option<stash::SessionStash>,
     /// shortest checkpoint worth stashing; `None` disables the stash
@@ -235,6 +238,7 @@ pub struct Sess {
     pub mtp_base: usize,
 }
 
+mod ladder;
 mod open;
 mod prefix;
 mod session;

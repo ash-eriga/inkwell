@@ -57,6 +57,22 @@ fn session_stash_is_opt_in_and_strictly_boolean() {
 }
 
 #[test]
+fn prefix_slots_default_to_one_and_are_bounded() {
+    use super::RuntimeConfig;
+    let key = "INKWELL_Q4_PREFIX_SLOTS";
+    let defaults = RuntimeConfig::from_pairs([] as [(&str, &str); 0]).unwrap();
+    assert_eq!(defaults.qwen4().residency_policy.prefix_slots, 1);
+    for (raw, expected) in [("1", 1), ("4", 4), ("8", 8)] {
+        let runtime = RuntimeConfig::from_pairs([(key, raw)]).unwrap();
+        assert_eq!(runtime.qwen4().residency_policy.prefix_slots, expected);
+    }
+    for raw in ["0", "9", "-1", "", "four"] {
+        let err = RuntimeConfig::from_pairs([(key, raw)]).expect_err("invalid slot count").to_string();
+        assert!(err.contains(key), "{err}");
+    }
+}
+
+#[test]
 fn draft_probability_bounds() {
     use super::RuntimeConfig;
     let key = "INKWELL_Q4_MTP_MIN_PROB";
@@ -81,6 +97,10 @@ pub struct Qwen4ResidencyPolicy {
     /// Keep a host copy of a long session while an unrelated request runs
     /// (default off; set `INKWELL_Q4_SESSION_STASH=1` to enable).
     pub session_stash: bool,
+    /// Prefix checkpoints kept at different depths of one session, `1..=8`
+    /// (`INKWELL_Q4_PREFIX_SLOTS`, default 1). More than one also keeps the
+    /// progress of a cancelled prefill.
+    pub prefix_slots: usize,
 }
 
 /// Telemetry switches.
@@ -184,6 +204,7 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                     keep_residency: !present("INKWELL_Q4_KEEP_RESIDENCY")
                         || input.switch("INKWELL_Q4_KEEP_RESIDENCY")?,
                     session_stash: input.switch("INKWELL_Q4_SESSION_STASH")?,
+                    prefix_slots: bounded("INKWELL_Q4_PREFIX_SLOTS", 1..=8, 1)?,
                 },
                 mtp_policy: Qwen4MtpPolicy {
                     reclaim_mtp: present("INKWELL_Q4_RECLAIM_MTP"),
