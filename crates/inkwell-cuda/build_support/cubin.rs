@@ -8,14 +8,22 @@ pub(super) const NVCC_ENV: &[&str] = &[
     "COMPILER_PATH", "GCC_EXEC_PREFIX",
 ];
 
-/// Build nvcc `-gencode` flags for each requested architecture: native SASS
-/// (`code=sm_XX`) plus PTX (`code=compute_XX`) so newer GPUs can JIT.
+/// Build nvcc `-gencode` flags: native SASS (`code=sm_XX`) for each requested
+/// architecture plus a single PTX (`code=compute_XX`) for the highest numeric
+/// compute capability so newer GPUs can JIT without bloating the fatbin.
 pub(super) fn gencode_flags(arches: &[String]) -> Vec<String> {
-    let mut flags = Vec::with_capacity(arches.len() * 4);
+    let mut flags = Vec::with_capacity(arches.len() * 2 + 2);
+    let mut max_cc: Option<(u32, &str)> = None;
     for arch in arches {
         let cc = arch.strip_prefix("sm_").expect("parse_arches validates sm_XX");
+        let num = cc.parse::<u32>().expect("parse_arches validates numeric sm_XX");
+        if max_cc.is_none_or(|(best, _)| num > best) {
+            max_cc = Some((num, cc));
+        }
         flags.push("-gencode".to_owned());
         flags.push(format!("arch=compute_{cc},code=sm_{cc}"));
+    }
+    if let Some((_, cc)) = max_cc {
         flags.push("-gencode".to_owned());
         flags.push(format!("arch=compute_{cc},code=compute_{cc}"));
     }

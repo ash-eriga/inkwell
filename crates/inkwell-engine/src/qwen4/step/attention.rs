@@ -21,10 +21,10 @@ pub(super) fn attn_proj(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, ro
     let t1 = ctx.scratch.all("t1");
     let t_idx = ctx.scratch.all("t_idx");
 
-    exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, rows, ctx.scratch.w_q8(), ctx.compute)?;
-    exl3_proj(k_proj, &mixed, &xh, &t1, &kk, rows, ctx.scratch.w_q8(), ctx.compute)?;
-    exl3_proj(v_proj, &mixed, &xh, &t1, &vv, rows, ctx.scratch.w_q8(), ctx.compute)?;
-    exl3_proj(idx_qk, &mixed, &xh, &t_idx, &idx, rows, ctx.scratch.w_q8(), ctx.compute)
+    exl3_proj(q_proj, &mixed, &xh, &t_wide, &qfull, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)?;
+    exl3_proj(k_proj, &mixed, &xh, &t1, &kk, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)?;
+    exl3_proj(v_proj, &mixed, &xh, &t1, &vv, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)?;
+    exl3_proj(idx_qk, &mixed, &xh, &t_idx, &idx, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)
 }
 
 /// The full-attention half's per-row pipeline: the indexer D2H, then per-row

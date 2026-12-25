@@ -243,15 +243,15 @@ template __global__ void exl3::sgemv::gemv_s_rate<5, 5, 0>(const uint32_t*, cons
 template __global__ void exl3::sgemv::gemv_s_rate<5, 6, 0>(const uint32_t*, const float*, float*, int, int);
 
 #define Q4C_GEMV_HAD_WRAPPERS(NC) \
-    extern "C" __global__ void __launch_bounds__(256, (NC) == 1 ? 8 : 4) q4c_gemv_had_m##NC##_k4( \
+    extern "C" __global__ void __launch_bounds__(256, EXL3_MIN_BLOCKS_256((NC) == 1 ? 8 : 4)) q4c_gemv_had_m##NC##_k4( \
         const uint32_t* trel, const float* xh, const uint16_t* svh, float* y, int tk, int tn) { \
         exl3::sgemv::gemv_s_body<NC, 4, 0, true>(trel, xh, y, tk, tn, 4, 0, svh); \
     } \
-    extern "C" __global__ void __launch_bounds__(256, (NC) == 1 ? 8 : 4) q4c_gemv_had_m##NC##_k5( \
+    extern "C" __global__ void __launch_bounds__(256, EXL3_MIN_BLOCKS_256((NC) == 1 ? 8 : 4)) q4c_gemv_had_m##NC##_k5( \
         const uint32_t* trel, const float* xh, const uint16_t* svh, float* y, int tk, int tn) { \
         exl3::sgemv::gemv_s_body<NC, 5, 0, true>(trel, xh, y, tk, tn, 5, 0, svh); \
     } \
-    extern "C" __global__ void __launch_bounds__(256, (NC) == 1 ? 8 : 4) q4c_gemv_had_m##NC##_k6( \
+    extern "C" __global__ void __launch_bounds__(256, EXL3_MIN_BLOCKS_256((NC) == 1 ? 8 : 4)) q4c_gemv_had_m##NC##_k6( \
         const uint32_t* trel, const float* xh, const uint16_t* svh, float* y, int tk, int tn) { \
         exl3::sgemv::gemv_s_body<NC, 6, 0, true>(trel, xh, y, tk, tn, 6, 0, svh); \
     }

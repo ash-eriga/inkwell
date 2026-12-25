@@ -27,7 +27,7 @@ mod cache;
 use cache::{fingerprint, lock, publish_archive};
 #[path = "build_support/compile.rs"]
 mod compile;
-use compile::{CLANG_FLAGS, DEFAULT_ARCH, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
+use compile::{CLANG_FLAGS, DEFAULT_ARCH, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches, parse_nvcc_version, validate_arches_for_cuda};
 #[path = "build_support/cubin.rs"]
 mod cubin;
 use cubin::{NVCC_ENV, embed, nvcc_compile};
@@ -86,6 +86,11 @@ fn main() {
         panic!("libcudart.so not found under {}", cuda_lib.display());
     }
     assert!(nvcc.is_file(), "nvcc not found at {}; set NVCC to its path", nvcc.display());
+    let nvcc_version = compiler_version(&nvcc);
+    let nvcc_version_text = String::from_utf8_lossy(&nvcc_version);
+    if let Some(cuda_ver) = parse_nvcc_version(&nvcc_version_text) {
+        validate_arches_for_cuda(&arches, cuda_ver).unwrap_or_else(|error| panic!("{error}"));
+    }
 
     let kernels = manifest.join("kernels");
     let include = kernels.join("include");
@@ -182,10 +187,8 @@ fn main() {
     {
         let env = NVCC_ENV.iter().map(|name| format!("{:?}", env::var_os(name))).collect::<Vec<_>>();
         let env = env.iter().map(String::as_str).collect::<Vec<_>>();
-        let version = compiler_version(&nvcc);
-        let version = String::from_utf8_lossy(&version);
         let mut env = env;
-        env.push(&version);
+        env.push(nvcc_version_text.as_ref());
         let tools = fingerprint(&[&nvcc, &gxx], &env, 0);
         // The previous cache compiled CH2 and aux with fast math. Keep those
         // binaries out of the new archive even when source mtimes are unchanged.

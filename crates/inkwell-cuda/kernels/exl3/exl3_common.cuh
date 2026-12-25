@@ -52,11 +52,15 @@ __device__ __forceinline__ uint32_t bytesum_u32(uint32_t p, uint32_t add) {
 #endif
 }
 
-// Low 16 bits * 0x83DCD12D mod 2^32 via two mul.wide.u16 products plus a
-// wrapped left shift and add. ptxas folds shift+add to LEA.HI: 2 XMAD + 1 LEA
-// instead of the 3-XMAD 32x32 constant multiply. Bit-exact for every 16-bit
-// input; the upper 16 bits of `u` are ignored.
+// Low 16 bits * 0x83DCD12D mod 2^32. On Turing+ (sm_75+), integer multiply
+// is a single full-rate IMAD; on Pascal (sm_61), two mul.wide.u16 products
+// plus a wrapped left shift and add fold to 2 XMAD + 1 LEA instead of the
+// 3-XMAD 32x32 constant multiply. Bit-exact for every 16-bit input; the upper
+// 16 bits of `u` are ignored.
 __device__ __forceinline__ uint32_t mul16_low(uint32_t u) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    return (u & 0xffffu) * 0x83DCD12Du;
+#else
     uint32_t p;
     asm("{\n\t.reg .u16 w, hi;\n\t.reg .u32 t, h;\n\t"
         "mov.b32 {w, hi}, %1;\n\t"
@@ -66,6 +70,7 @@ __device__ __forceinline__ uint32_t mul16_low(uint32_t u) {
         "add.u32 %0, h, t;\n\t}"
         : "=r"(p) : "r"(u));
     return p;
+#endif
 }
 
 // bytesum((w16 & 0xffff) * MUL) as float; the affine decode (KINV * bs + KOFF)

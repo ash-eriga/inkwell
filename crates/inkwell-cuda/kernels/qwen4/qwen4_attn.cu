@@ -782,8 +782,16 @@ __global__ void q4_attn_online_fp16_rows_kernel(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+#define Q4_ATTN_PP_MIN_BLOCKS 5
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#define Q4_ATTN_PP_MIN_BLOCKS 4
+#else
+#define Q4_ATTN_PP_MIN_BLOCKS 5
+#endif
+
 template <int DH, int TILE, bool NVFP4 = false>
-__global__ void __launch_bounds__(256, 5) q4_attn_online_fp16_pp_kernel(
+__global__ void __launch_bounds__(256, Q4_ATTN_PP_MIN_BLOCKS) q4_attn_online_fp16_pp_kernel(
     const __half* __restrict__ kv, const int* __restrict__ ids,
     const int* __restrict__ counts, const float* __restrict__ q,
     const float* __restrict__ gate, float* __restrict__ out,

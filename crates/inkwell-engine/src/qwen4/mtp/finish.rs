@@ -27,6 +27,7 @@ pub(super) fn moe_half_body(
     mtp_bank: &DeviceSlice,
     ring: &mut crate::qwen4::PinnedRing,
     inj: &DeviceSlice,
+    sm_count: usize,
     s: &CudaStream,
 ) -> Result<()> {
     let l = &w.mtp.layer;
@@ -68,10 +69,10 @@ pub(super) fn moe_half_body(
     let xh = scratch.row("xh", 0);
     let t1 = scratch.row("t1", 0);
     let t2 = scratch.row("t2", 0);
-    step::exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, 512 * 4), 1, None, s)?;
-    step::exl3_proj(&l.sh_u, &mixed, &xh, &t1, &sh_gu.range(512 * 4, 512 * 4), 1, None, s)?;
+    step::exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, 512 * 4), 1, None, sm_count, s)?;
+    step::exl3_proj(&l.sh_u, &mixed, &xh, &t1, &sh_gu.range(512 * 4, 512 * 4), 1, None, sm_count, s)?;
     inkwell_cuda::exl3::swiglu_pair(&sh_act, &sh_gu, 1, 512, s)?;
-    step::exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, 1, None, s)?;
+    step::exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, 1, None, sm_count, s)?;
     let sg = scratch.row("gate", 0);
     crate::qwen4::glue::gemv_f16(
         &w.dir,
@@ -121,6 +122,7 @@ pub(super) fn head_logits_body(
     draft_head: Option<&crate::qwen4::weights::Exl3W>,
     ring: &mut crate::qwen4::PinnedRing,
     out: HeadOut,
+    sm_count: usize,
     s: &CudaStream,
 ) -> Result<(inkwell_cuda::DeviceSlice, usize)> {
     let m = &w.mtp;
@@ -163,8 +165,8 @@ pub(super) fn head_logits_body(
     }
     let logits_dv = logits.range(0, dv * 4);
     match draft_head {
-        Some(h) => step::exl3_proj(h, &hidden, &xh, &t_head, &logits_dv, 1, None, s)?,
-        None => step::exl3_proj(&w.global.lm_head, &hidden, &xh, &t_head, &logits_dv, 1, None, s)?,
+        Some(h) => step::exl3_proj(h, &hidden, &xh, &t_head, &logits_dv, 1, None, sm_count, s)?,
+        None => step::exl3_proj(&w.global.lm_head, &hidden, &xh, &t_head, &logits_dv, 1, None, sm_count, s)?,
     }
     match out {
         HeadOut::Logits => {}
@@ -197,6 +199,7 @@ pub(super) fn run_d1(e: &mut Engine, inj: &DeviceSlice, out: HeadOut) -> Result<
     let res_a = e.scratch.all("m_res_a");
     let mode_id = out.mode_id();
     let draft_head = e.plan.draft_head;
+    let sm_count = usize::try_from(e.gpu.info.sm_count).unwrap_or(10);
     step::run_seg(
         &mut e.plan.graphs,
         (u32::MAX, 1, mode_id),
@@ -204,10 +207,10 @@ pub(super) fn run_d1(e: &mut Engine, inj: &DeviceSlice, out: HeadOut) -> Result<
         graphs_on,
         || {
             let s = &e.gpu.streams.compute;
-            super::input::attend_post_body(&e.w, &e.scratch, inj, s)?;
+            super::input::attend_post_body(&e.w, &e.scratch, inj, sm_count, s)?;
             let inj2 = super::input::hc_mix_one_body(&e.w, &e.scratch, &mut e.ring, 1, &res_a, s)?;
-            moe_half_body(&e.w, &e.scratch, &e.plan.mtp_bank, &mut e.ring, &inj2, s)?;
-            let _ = head_logits_body(&e.w, &e.scratch, draft_head.as_ref(), &mut e.ring, out, s)?;
+            moe_half_body(&e.w, &e.scratch, &e.plan.mtp_bank, &mut e.ring, &inj2, sm_count, s)?;
+            let _ = head_logits_body(&e.w, &e.scratch, draft_head.as_ref(), &mut e.ring, out, sm_count, s)?;
             super::input::set_res_in_body(&e.scratch, &res_a, s)
         },
     )?;

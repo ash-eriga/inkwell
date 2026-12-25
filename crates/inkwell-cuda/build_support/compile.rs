@@ -47,6 +47,53 @@ pub(super) fn compiler_version(tool: &Path) -> Vec<u8> {
     [result.stdout, result.stderr].concat()
 }
 
+/// Parse `(major, minor)` from `nvcc --version` output (e.g. `release 12.6`).
+pub(super) fn parse_nvcc_version(output: &str) -> Option<(u32, u32)> {
+    let (_, rest) = output.split_once("release ")?;
+    let token = rest
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .next()?;
+    let mut parts = token.split('.');
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+const fn min_cuda_for_cc(cc: u32) -> (u32, u32) {
+    match cc {
+        120.. => (12, 8),
+        90..=119 => (12, 0),
+        89 => (11, 8),
+        86..=88 => (11, 1),
+        80..=85 => (11, 0),
+        75..=79 => (10, 0),
+        _ => (0, 0),
+    }
+}
+
+/// Validate that the detected CUDA toolkit supports every requested `sm_XX`.
+///
+/// # Errors
+///
+/// Returns an actionable message naming the offending arch and versions.
+pub(super) fn validate_arches_for_cuda(
+    arches: &[String],
+    cuda_version: (u32, u32),
+) -> Result<(), String> {
+    for arch in arches {
+        let cc: u32 = arch
+            .strip_prefix("sm_")
+            .and_then(|digits| digits.parse().ok())
+            .ok_or_else(|| format!("invalid INKWELL_CUDA_ARCH entry {arch:?}; expected sm_XX"))?;
+        let required = min_cuda_for_cc(cc);
+        if cuda_version < required {
+            return Err(format!(
+                "INKWELL_CUDA_ARCH={arch} requires CUDA {}.{} or newer, but nvcc reports CUDA {}.{}; upgrade the CUDA toolkit (or set INKWELL_CUDA_HOME / NVCC) or remove {arch} from INKWELL_CUDA_ARCH",
+                required.0, required.1, cuda_version.0, cuda_version.1
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// All local headers a TU transitively includes, resolved against the shared
 /// `kernels/include/` dir and the including file's own directory.
 /// Angle-bracket system includes are ignored: they live in the toolkit.
