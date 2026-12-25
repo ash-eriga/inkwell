@@ -14,20 +14,21 @@ pub use attn::{
     attn_decode_exact_causal_b, attn_decode_split_causal_b, attn_qkvr_prep_causal_b, SinkGatherB,
 };
 pub use dense::{
-    dense_gemv_batchf_b, dense_gemv_sf_ch2_b, dense_gemv_sf_ch2_dual_ka4_b, mix_ptrs_b,
-    mix_ptrs_b_dev,
+    dense_gemv_batchf_b, dense_gemv_batchf_b_strided, dense_gemv_sf_ch2_b,
+    dense_gemv_sf_ch2_dual_ka4_b, mix_ptrs_b, mix_ptrs_b_dev,
 };
 pub use moe::{
-    moe_ragged_build, moe_ragged_epilogue_gu_had_in, moe_ragged_gemv_s, moe_ragged_had_in,
-    moe_ragged_had_out_wsum, MoeRaggedMeta, MoeRaggedPager,
+    moe_ragged_build, moe_ragged_build_bucketed, moe_ragged_epilogue_gu_had_in,
+    moe_ragged_gemv_s, moe_ragged_gemv_s_bucketed, moe_ragged_had_in, moe_ragged_had_out_wsum,
+    MoeRaggedBuckets, MoeRaggedMeta, MoeRaggedPager,
 };
 pub use mtp::{
     mtp_add_bias_res, mtp_add_rmsnorm, mtp_argmax_prob, mtp_dflare_mix_norm, mtp_gqa3_attn_f16,
     mtp_kv_append_f16, mtp_markov_gru, mtp_markov_pack, mtp_qk_norm_rope, mtp_silu_mul,
 };
 pub use ops::{
-    conv_post_b, ctrl_one_b, ctrl_triad_b, gate_router_fused_b, kv_sconv_b, loopcd_b,
-    pack_route_ids, rmsnorm_mul_b,
+    conv_post_b, ctrl_one_b, ctrl_triad_b, gate_router_fused_b, had_in_gated_b, kv_sconv_b,
+    loopcd_b, pack_route_ids, rmsnorm_mul_b, scatter_desc_rows, SpecDescUpdate,
 };
 
 /// Largest batch size supported by the specialized speculative verify kernels.

@@ -1,7 +1,7 @@
 //! Lazy device workspace (`SpecState`) and setup helpers for `B = 2..=4` verify.
 
 use inkwell_core::{Error, Result};
-use inkwell_cuda::inkling::spec::{MoeRaggedMeta, SPEC_MAX_B};
+use inkwell_cuda::inkling::spec::{MoeRaggedBuckets, MoeRaggedMeta, SPEC_MAX_B};
 use inkwell_cuda::{sys, DeviceSlice};
 
 use super::super::scratch::OwnedAllocs;
@@ -55,6 +55,8 @@ pub(in crate::inkling) struct SpecState {
     pub(super) tau_b_dev: DeviceSlice,
     // Whole-round CUDA graph executables, indexed as [bsz - 2][head_slot].
     pub(super) spec_exec: [[Option<sys::cudaGraphExec_t>; 3]; 3],
+    // Per-visit Pre-MoE CUDA graph executables for Desktop `Paged` mode.
+    pub(super) paged_pre_exec: [Vec<Option<sys::cudaGraphExec_t>>; 3],
     // Ragged MoE workspace
     pub(super) ids_compact: DeviceSlice,
     pub(super) d_n_union: DeviceSlice,
@@ -65,6 +67,9 @@ pub(in crate::inkling) struct SpecState {
     pub(super) u_of_c: DeviceSlice,
     pub(super) bs_to_c: DeviceSlice,
     pub(super) bs_to_u: DeviceSlice,
+    pub(super) d_m_cnt: DeviceSlice,
+    pub(super) u_m_list: DeviceSlice,
+    pub(super) desc_stage: DeviceSlice,
     pub(super) u_rows: DeviceSlice,
     pub(super) u_rates: DeviceSlice,
     pub(super) mm_u: DeviceSlice,
@@ -170,6 +175,11 @@ impl SpecState {
             nkv0_all: mem.alloc_i32(n_visits)?,
             tau_b_dev: mem.alloc_f32(max_b)?,
             spec_exec: [[None; 3]; 3],
+            paged_pre_exec: [
+                vec![None; n_visits],
+                vec![None; n_visits],
+                vec![None; n_visits],
+            ],
             ids_compact: mem.alloc_i32(max_c)?,
             d_n_union: mem.alloc_i32(1)?,
             u_ids: mem.alloc_i32(max_u)?,
@@ -179,6 +189,9 @@ impl SpecState {
             u_of_c: mem.alloc_i32(max_c)?,
             bs_to_c: mem.alloc_i32(max_c)?,
             bs_to_u: mem.alloc_i32(max_c)?,
+            d_m_cnt: mem.alloc_i32(4)?,
+            u_m_list: mem.alloc_i32(4 * max_u)?,
+            desc_stage: mem.alloc_bytes(max_u * 80)?,
             u_rows: mem.alloc_bytes(max_u * 9 * 8)?,
             u_rates: mem.alloc_bytes(max_u * 6)?,
             mm_u,
@@ -206,7 +219,8 @@ impl SpecState {
             + self.part.len() + self.zeros.len() + self.route_out.len() + self.arg_id.len()
             + self.arg_val.len() + self.logits.len() + self.d_n_union.len() + self.u_ids.len()
             + self.u_off.len() + self.u_tok.len() + self.u_slot.len() + self.u_of_c.len()
-            + self.bs_to_c.len() + self.bs_to_u.len() + self.u_rows.len() + self.u_rates.len()
+            + self.bs_to_c.len() + self.bs_to_u.len() + self.d_m_cnt.len() + self.u_m_list.len()
+            + self.desc_stage.len() + self.u_rows.len() + self.u_rates.len()
             + self.mm_u.len() + self.xh_g.len() + self.xh_u.len() + self.t_g.len() + self.t_u.len()
             + self.xh_d.len() + self.t_d.len() + self.ids_compact.len();
         s += self.ref_logits.as_ref().map_or(0, DeviceSlice::len);
@@ -227,6 +241,22 @@ impl SpecState {
                     unsafe { sys::graph_exec_destroy(exec); }
                 }
             }
+        }
+        for row in &mut self.paged_pre_exec {
+            for slot in row {
+                if let Some(exec) = slot.take() {
+                    // SAFETY: owned by `InklingEngine`, called only after stream sync.
+                    unsafe { sys::graph_exec_destroy(exec); }
+                }
+            }
+        }
+    }
+
+    pub(super) fn buckets(&self, h_m_cnt: Option<[usize; 4]>) -> MoeRaggedBuckets<'_> {
+        MoeRaggedBuckets {
+            d_m_cnt: &self.d_m_cnt,
+            u_m_list: &self.u_m_list,
+            h_m_cnt,
         }
     }
 

@@ -292,3 +292,76 @@ pub fn pack_route_ids(
     }
     check(ctx)
 }
+
+/// One packed descriptor row update matching `SpecDescUpdate` (80 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpecDescUpdate {
+    /// Destination u64 index inside `desc_rows`.
+    pub dest_idx: u32,
+    /// Padding for 8-byte alignment.
+    pub pad: u32,
+    /// 9 expert pointer entries (`gate/up/down` × `trel/suh/svh`).
+    pub row: [u64; 9],
+}
+
+/// Scatter `n` coalesced [`SpecDescUpdate`] records into `desc_rows` on GPU.
+///
+/// # Errors
+/// Invalid count or CUDA launch failure.
+pub fn scatter_desc_rows(
+    updates: &DeviceSlice,
+    desc_rows: &DeviceSlice,
+    n: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_scatter_desc_rows";
+    if n == 0 {
+        return Ok(());
+    }
+    let n_i = dim(ctx, "n", n)?;
+    // SAFETY: caller sizes `updates` for `n * 80` bytes and `desc_rows` for targets.
+    unsafe {
+        ffi::inkwell_spec_scatter_desc_rows(
+            updates.as_const_ptr().cast(),
+            desc_rows.as_ptr().cast(),
+            n_i,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Batched gated input Hadamard over `bsz` rows:
+/// `xh[b] = H128 * (suh .* (a[b] .* sigmoid(gate[b]))) / sqrt(128)`.
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+pub fn had_in_gated_b(
+    a: &DeviceSlice,
+    gate: &DeviceSlice,
+    suh: &DeviceSlice,
+    xh: &DeviceSlice,
+    k: usize,
+    bsz: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_had_in_gated_b";
+    let b_i = check_b(ctx, bsz)?;
+    if k == 0 || !k.is_multiple_of(128) {
+        return Err(invalid(ctx, "k must be a positive multiple of 128"));
+    }
+    // SAFETY: caller sizes `a`, `gate`, `xh` for `bsz * k` f32 and `suh` for `k` u16.
+    unsafe {
+        ffi::inkwell_spec_had_in_gated_b(
+            a.as_f32(),
+            gate.as_f32(),
+            suh.as_const_ptr().cast(),
+            xh.as_f32(),
+            dim(ctx, "k", k)?,
+            b_i,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}

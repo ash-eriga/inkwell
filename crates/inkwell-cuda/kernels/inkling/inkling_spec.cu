@@ -582,6 +582,8 @@ __global__ void __launch_bounds__(32) spec_moe_ragged_build(
         int* __restrict__ u_of_c,          // [B * 8]
         int* __restrict__ bs_to_c,         // [B * 8]
         int* __restrict__ bs_to_u,         // [B * 8]
+        int* __restrict__ d_m_cnt,         // [4] optional multiplicity counts
+        int* __restrict__ u_m_list,        // [4 * max_u] optional compact u indices
         unsigned long long* __restrict__ u_rows,  // [max_u * 9]
         unsigned char* __restrict__ u_rates,      // [max_u * 6]
         int* __restrict__ tag,
@@ -646,6 +648,20 @@ __global__ void __launch_bounds__(32) spec_moe_ragged_build(
     }
     if (is_first) s_cnt[u_of_first] = cnt_of_u;
     __syncwarp();
+    if (d_m_cnt != nullptr && u_m_list != nullptr) {
+#pragma unroll
+        for (int m = 1; m <= 4; ++m) {
+            const bool is_m = (lane < nu) && ((m < 4) ? (s_cnt[lane] == m) : (s_cnt[lane] >= 4));
+            const unsigned mask_m = __ballot_sync(0xffffffffu, is_m);
+            const int cnt_m = __popc(mask_m);
+            if (is_m) {
+                const int idx = __popc(mask_m & ((1u << lane) - 1u));
+                u_m_list[(m - 1) * max_u + idx] = lane;
+            }
+            if (lane == 0) d_m_cnt[m - 1] = cnt_m;
+        }
+        __syncwarp();
+    }
     int cval = (lane < nu) ? s_cnt[lane] : 0;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
@@ -2330,6 +2346,7 @@ void inkwell_spec_moe_ragged_build(
         int* d_n_union, int* u_ids, int* u_off,
         int* u_tok, int* u_slot, int* u_of_c,
         int* bs_to_c, int* bs_to_u,
+        int* d_m_cnt, int* u_m_list,
         unsigned long long* u_rows, unsigned char* u_rates,
         int* tag, int* cnt, int* mm_u, unsigned char* cache,
         unsigned long long region_off, unsigned long long small_stride,
@@ -2339,7 +2356,7 @@ void inkwell_spec_moe_ragged_build(
         const unsigned long long* bytes_tab, void* stream) {
     spec_moe_ragged_build<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         ids, bsz, rtab, ttab, d_n_union, u_ids, u_off, u_tok, u_slot, u_of_c,
-        bs_to_c, bs_to_u, u_rows, u_rates, tag, cnt, mm_u, cache,
+        bs_to_c, bs_to_u, d_m_cnt, u_m_list, u_rows, u_rates, tag, cnt, mm_u, cache,
         region_off, small_stride, slot_stride, n_small, nslots, slot_base,
         key_base, ring, max_u, pctl, hm, bytes_tab);
 }
@@ -2982,6 +2999,73 @@ void inkwell_mtp_argmax_prob(
         const float* logits, int n, int* out_id, float* out_prob, void* stream) {
     mtp_argmax_prob_k<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
         logits, n, out_id, out_prob);
+}
+
+struct SpecDescUpdate {
+    unsigned int dest_idx;
+    unsigned int pad;
+    unsigned long long row[9];
+};
+
+static_assert(sizeof(SpecDescUpdate) == 80, "SpecDescUpdate ABI mismatch");
+
+__global__ void spec_scatter_desc_rows_k(
+        const SpecDescUpdate* __restrict__ updates,
+        unsigned long long* __restrict__ desc_rows,
+        int n) {
+    const int i = static_cast<int>(blockIdx.x);
+    if (i >= n) return;
+    const int t = static_cast<int>(threadIdx.x);
+    if (t < 9) {
+        const size_t dst = static_cast<size_t>(updates[i].dest_idx) + t;
+        desc_rows[dst] = updates[i].row[t];
+    }
+}
+
+void inkwell_spec_scatter_desc_rows(
+        const void* updates, unsigned long long* desc_rows, int n, void* stream) {
+    if (n <= 0) return;
+    spec_scatter_desc_rows_k<<<static_cast<unsigned>(n), 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const SpecDescUpdate*>(updates), desc_rows, n);
+}
+
+__global__ void spec_had_in_gated_b_k(
+        const float* __restrict__ a, const float* __restrict__ gate,
+        const uint16_t* __restrict__ suh, float* __restrict__ xh,
+        int k, int bsz) {
+    const int seg = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int b = static_cast<int>(blockIdx.y);
+    const int base = seg * 128;
+    if (b >= bsz || base >= k) return;
+    const size_t roff = static_cast<size_t>(b) * k;
+    const int e0 = base + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = e0 + i;
+        if (e < k) {
+            const float sig = 1.f / (1.f + expf(-gate[roff + e]));
+            const float xg = __fmul_rn(a[roff + e], sig);
+            v[i] = __fmul_rn(xg, __half2float(__ushort_as_half(suh[e])));
+        } else {
+            v[i] = 0.f;
+        }
+    }
+    spec_had128_warp(v, lane * 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = e0 + i;
+        if (e < k) xh[roff + e] = v[i] * INV_SQRT128;
+    }
+}
+
+void inkwell_spec_had_in_gated_b(
+        const float* a, const float* gate, const uint16_t* suh,
+        float* xh, int k, int bsz, void* stream) {
+    const dim3 g(static_cast<unsigned>((k + 511) / 512), static_cast<unsigned>(bsz), 1);
+    spec_had_in_gated_b_k<<<g, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        a, gate, suh, xh, k, bsz);
 }
 
 }  // extern "C"

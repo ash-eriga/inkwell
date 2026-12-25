@@ -18,7 +18,7 @@ pub(in crate::inkling) struct InkSpecConfig {
     pub(in crate::inkling) mode: SpecMode,
     pub(in crate::inkling) max_k: usize,
     pub(in crate::inkling) mtp_nb: usize,
-    pub(in crate::inkling) mtp_th: f32,
+    pub(in crate::inkling) mtp_th: Option<f32>,
 }
 
 impl InkSpecConfig {
@@ -48,8 +48,7 @@ impl InkSpecConfig {
         let mtp_th = startup_var("INKWELL_INK_MTP_TH")
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
+            .map(|v| v.clamp(0.0, 1.0));
         Self { mode, max_k, mtp_nb, mtp_th }
     }
 }

@@ -44,6 +44,7 @@ unsafe extern "C" {
         d_n_union: *mut i32, u_ids: *mut i32, u_off: *mut i32,
         u_tok: *mut i32, u_slot: *mut i32, u_of_c: *mut i32,
         bs_to_c: *mut i32, bs_to_u: *mut i32,
+        d_m_cnt: *mut i32, u_m_list: *mut i32,
         u_rows: *mut u64, u_rates: *mut u8,
         tag: *mut i32, cnt: *mut i32, mm_u: *mut i32, cache: *mut u8,
         region_off: u64, small_stride: u64, slot_stride: u64,
@@ -205,7 +206,7 @@ unsafe extern "C" {
         stream: crate::sys::cudaStream_t,
     ) -> i32;
     pub(super) fn inkwell_spec_cubin_dense_batchf_b(
-        args: *const core::ffi::c_void, bsz: i32,
+        args: *const core::ffi::c_void, y_bstrides: *const i32, bsz: i32,
         stream: crate::sys::cudaStream_t,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
@@ -221,6 +222,7 @@ unsafe extern "C" {
         u_rows: *const u64, u_rates: *const u8,
         xh_a: *const f32, xh_b: *const f32,
         t_a: *mut f32, t_b: *mut f32,
+        d_m_cnt: *const i32, u_m_list: *const i32, h_m_cnt: *const i32,
         tk: i32, tn: i32, is_gu: i32, max_u: i32, max_m: i32,
         stream: crate::sys::cudaStream_t,
     ) -> i32;
@@ -274,5 +276,14 @@ unsafe extern "C" {
     pub(super) fn inkwell_mtp_argmax_prob(
         logits: *const f32, n: i32, out_id: *mut i32, out_prob: *mut f32,
         stream: crate::sys::cudaStream_t,
+    );
+    pub(super) fn inkwell_spec_scatter_desc_rows(
+        updates: *const core::ffi::c_void, desc_rows: *mut u64, n: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_spec_had_in_gated_b(
+        a: *const f32, gate: *const f32, suh: *const u16, xh: *mut f32,
+        k: i32, bsz: i32, stream: crate::sys::cudaStream_t,
     );
 }

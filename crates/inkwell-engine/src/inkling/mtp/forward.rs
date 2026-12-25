@@ -227,11 +227,12 @@ impl MtpDrafter {
             sys::memcpy(pr_b.as_mut_ptr().cast(), self.m_arg_prob.as_const_ptr().cast(), 4, sys::MEMCPY_D2H)?;
             prev = u32::from_le_bytes(id_b);
             let prob = f32::from_le_bytes(pr_b);
-            drafts.push(prev);
             if conf_th > 0.0 && prob < conf_th {
                 break;
             }
+            drafts.push(prev);
         }
+        up.ring.reset();
         Ok(drafts)
     }
 }
@@ -241,7 +242,5 @@ fn upload_temp(up: &mut Up, stream: &CudaStream, dst: &DeviceSlice, bytes: &[u8]
     let mut pin = up.ring.alloc(n)?;
     pin.as_mut_slice()[..n].copy_from_slice(bytes);
     sys::memcpy_async(dst.as_ptr().cast(), pin.ptr().cast(), n, sys::MEMCPY_H2D, stream.raw())?;
-    stream.synchronize()?;
-    up.ring.reset();
     Ok(())
 }

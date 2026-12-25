@@ -277,8 +277,44 @@ fn main() {
             let payload = modules.join("exl3_spec.fatbin");
             let host = modules.join("exl3_spec_host.o");
             let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
-            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
-                nvcc_compile_extra(&cache, &nvcc, &gxx, &spec_src, mode, out, &includes, &["-DCH2_UNPATCHED_NVCC"], tools, &arches);
+            let spec_compact = ch2.join("compact_spec_sm61.py");
+            if spec_compact.is_file() {
+                println!("cargo:rerun-if-changed={}", spec_compact.display());
+            }
+            let use_spec_compact = arches.iter().any(|arch| arch == "sm_61") && spec_compact.is_file();
+            if use_spec_compact {
+                // Compile without `-DCH2_UNPATCHED_NVCC` so `compact_spec_sm61.py`
+                // sees the patchable XMAD forms (2 insn/window after compaction).
+                nvcc_compile(&cache, &nvcc, &gxx, &spec_src, "-c", &host, &includes, tools, &arches);
+            } else {
+                nvcc_compile_extra(&cache, &nvcc, &gxx, &spec_src, "-c", &host, &includes, &["-DCH2_UNPATCHED_NVCC"], tools, &arches);
+            }
+            let mut compacted = false;
+            if use_spec_compact {
+                let real = modules.join("exl3_spec.compact.cubin");
+                let _ = fs::remove_file(&real);
+                let result = Command::new("python3")
+                    .arg(&spec_compact)
+                    .arg(&host)
+                    .arg(&real)
+                    .arg(modules.join("spec-compact-work"))
+                    .arg(&cuda_home)
+                    .output()
+                    .expect("spec compact_spec_sm61 generator");
+                compacted = result.status.success() && real.is_file();
+                let note = String::from_utf8_lossy(&result.stdout);
+                if let Some(line) = note.lines().next() {
+                    println!("cargo:warning={line}");
+                }
+                if compacted {
+                    let bytes = fs::read(&real).expect("read compacted spec cubin");
+                    if fs::read(&payload).as_deref().ok() != Some(bytes.as_slice()) {
+                        fs::rename(&real, &payload).expect("publish compacted spec cubin");
+                    }
+                }
+            }
+            if !compacted {
+                nvcc_compile_extra(&cache, &nvcc, &gxx, &spec_src, "-fatbin", &payload, &includes, &["-DCH2_UNPATCHED_NVCC"], tools, &arches);
             }
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "exl3spec", &payload, tools));

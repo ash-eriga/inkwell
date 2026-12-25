@@ -198,6 +198,7 @@ pub fn dense_gemv_batchf_b(
     unsafe {
         let ok = ffi::inkwell_spec_cubin_dense_batchf_b(
             std::ptr::from_ref(args).cast(),
+            std::ptr::null(),
             b_i,
             stream.raw(),
         );
@@ -210,6 +211,41 @@ pub fn dense_gemv_batchf_b(
         }
     }
     check(ctx)
+}
+
+/// Bit-exact batched multi-projection dense EXL3 GEMV with explicit per-proj
+/// output row strides (0 = packed `n`). Returns `Ok(true)` if the NVCC strided
+/// cubin launched directly, or `Ok(false)` when unavailable (caller should
+/// fall back to [`dense_gemv_batchf_b`] + D2D scatter).
+///
+/// # Errors
+/// Invalid batch or CUDA launch failure.
+pub fn dense_gemv_batchf_b_strided(
+    args: &DenseGemvBatchArgs,
+    y_bstrides: &[i32; 8],
+    bsz: usize,
+    stream: &CudaStream,
+) -> Result<bool> {
+    let ctx = "spec_dense_gemv_batchf_b_strided";
+    let b_i = check_b(ctx, bsz)?;
+    if !(2..=SPEC_MAX_B).contains(&bsz) {
+        return Err(invalid(ctx, "requires bsz in 2..=4"));
+    }
+    if args.total <= 0 || usize::try_from(args.total).unwrap_or(usize::MAX) > args.map.len() {
+        return Err(invalid(ctx, "invalid total block count"));
+    }
+    // SAFETY: `DenseGemvBatchArgs` matches `SpecCubinBatchArgs` and
+    // `y_bstrides` has 8 elements.
+    let ok = unsafe {
+        ffi::inkwell_spec_cubin_dense_batchf_b(
+            std::ptr::from_ref(args).cast(),
+            y_bstrides.as_ptr(),
+            b_i,
+            stream.raw(),
+        )
+    };
+    check(ctx)?;
+    Ok(ok != 0)
 }
 
 /// Bit-exact batched dual-row KA=4 unembed (`LoopCD` final + reference pairs)

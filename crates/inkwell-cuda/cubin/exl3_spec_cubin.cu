@@ -57,6 +57,33 @@ __device__ __forceinline__ int spec_cubin_perm_slot(int tid) {
     return (tid & ~15) + (((r & 7) >> 1) * 4) + (r & 1) + ((r & 8) ? 2 : 0);
 }
 
+// Patchable sm_61 CH2 16-bit products mirroring `exl3_moe_cubin.cu`:
+//   * Default (without CH2_UNPATCHED_NVCC): emits the patchable XMAD form that
+//     `ch2/compact_spec_sm61.py` rewrites to 2 instructions/window and compacts
+//     out of every hot loop.
+//   * `-DCH2_UNPATCHED_NVCC` fallback: exact 2-XMAD + LEA.HI (3 insn/window).
+__device__ __forceinline__ uint32_t spec_ch2_mul16_lo(uint32_t U) {
+#ifdef CH2_UNPATCHED_NVCC
+    return exl3ch2::ch2_mul16_lo(U);
+#else
+    uint32_t r;
+    asm("{\n\t.reg .u16 lo, hi;\n\t.reg .u32 t, p;\n\tmov.b32 {lo, hi}, %1;\n\tmul.wide.u16 t, lo, 0xd12d;\n\tmul.wide.u16 p, lo, 0x83dc;\n\tmov.b32 p, {0, p};\n\tadd.u32 %0, p, t;\n\t}"
+        : "=r"(r) : "r"(U));
+    return r;
+#endif
+}
+
+__device__ __forceinline__ uint32_t spec_ch2_mul16_hi(uint32_t U) {
+#ifdef CH2_UNPATCHED_NVCC
+    return exl3ch2::ch2_mul16_hi(U);
+#else
+    uint32_t t;
+    asm("{\n\t.reg .u16 lo, hi;\n\tmov.b32 {lo, hi}, %1;\n\tmul.wide.u16 %0, hi, 0xd12d;\n\t}"
+        : "=r"(t) : "r"(U));
+    return U * 0x83dcu + t;
+#endif
+}
+
 // Exact bit-identical 16-tile chunk decode shared across M rows.
 template <int KA, int H, int TN, int M, bool USE_CH2, int UNROLL>
 __device__ __forceinline__ void spec_cubin_exl3_chunk_m(
@@ -103,14 +130,14 @@ __device__ __forceinline__ void spec_cubin_exl3_chunk_m(
                     const uint32_t hi = __funnelshift_l(W1, W0, o);
                     const uint32_t p37 = __byte_perm(W0, W1, sel37);
                     const float f[8] = {
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(hi)),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(1)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(2)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(p37)),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(4)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(5)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(6)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_lo(p37)),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(hi)),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(1)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(2)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(p37)),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(4)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(5)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(6)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_lo(p37)),
                     };
                     SC_CH2_FMA();
                 }
@@ -122,14 +149,14 @@ __device__ __forceinline__ void spec_cubin_exl3_chunk_m(
                     const uint32_t W1 = __shfl_sync(0xffffffffu, W0, shfl_w1);
                     const uint32_t hi = __funnelshift_l(W1, W0, o);
                     const float f[8] = {
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(hi)),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(1)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(2)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(3)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(4)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(5)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(6)))),
-                        exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(7)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(hi)),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(1)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(2)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(3)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(4)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(5)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(6)))),
+                        exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(__funnelshift_l(hi, hi, SC_SG_D(7)))),
                     };
                     SC_CH2_FMA();
                 }
@@ -143,14 +170,14 @@ __device__ __forceinline__ void spec_cubin_exl3_chunk_m(
                 const uint32_t u26 = __funnelshift_l(W1, W0, 28);
                 const uint32_t p15 = __byte_perm(W0, W1, 0x0765u);
                 const float f[8] = {
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(u04)),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(p15)),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(u26)),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(W1)),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_lo(u04)),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_lo(p15)),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_lo(u26)),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_lo(W1)),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(u04)),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(p15)),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(u26)),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(W1)),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_lo(u04)),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_lo(p15)),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_lo(u26)),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_lo(W1)),
                 };
                 SC_CH2_FMA();
             }
@@ -166,14 +193,14 @@ __device__ __forceinline__ void spec_cubin_exl3_chunk_m(
                 const uint32_t hi = __funnelshift_l(W1, W0, o);
                 const uint32_t lo = __funnelshift_l(W2, W1, o);
                 const float f[8] = {
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(0)>(hi, lo))),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(1)>(hi, lo))),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(2)>(hi, lo))),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(3)>(hi, lo))),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(4)>(hi, lo))),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(5)>(hi, lo))),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(6)>(hi, lo))),
-                    exl3ch2::ch2_bs_f32(exl3ch2::ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(7)>(hi, lo))),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(0)>(hi, lo))),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(1)>(hi, lo))),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(2)>(hi, lo))),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(3)>(hi, lo))),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(4)>(hi, lo))),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(5)>(hi, lo))),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(6)>(hi, lo))),
+                    exl3ch2::ch2_bs_f32(spec_ch2_mul16_hi(exl3ch2::ch2_view<SC_SG_D(7)>(hi, lo))),
                 };
                 SC_CH2_FMA();
             }
@@ -192,14 +219,14 @@ __device__ __forceinline__ void spec_cubin_exl3_chunk_m(
             const uint32_t hi = __funnelshift_l(W1, W0, o);
             const uint32_t lo = __funnelshift_l(W2, W1, o);
             uint32_t pp[8];
-            pp[0] = exl3ch2::sgemv_mul16(exl3ch2::sgemv_win<SC_SG_D(0)>(hi, lo));
-            pp[1] = exl3ch2::sgemv_mul16(exl3ch2::sgemv_win<SC_SG_D(1)>(hi, lo));
-            pp[2] = exl3ch2::sgemv_mul16(exl3ch2::sgemv_win<SC_SG_D(2)>(hi, lo));
-            pp[3] = exl3ch2::sgemv_mul16(exl3ch2::sgemv_win<SC_SG_D(3)>(hi, lo));
-            pp[4] = exl3ch2::sgemv_mul16(exl3ch2::sgemv_win<SC_SG_D(4)>(hi, lo));
-            pp[5] = exl3ch2::sgemv_mul16(exl3ch2::sgemv_win<SC_SG_D(5)>(hi, lo));
-            pp[6] = exl3ch2::sgemv_mul16(exl3ch2::sgemv_win<SC_SG_D(6)>(hi, lo));
-            pp[7] = exl3ch2::sgemv_mul16(exl3ch2::sgemv_win<SC_SG_D(7)>(hi, lo));
+            pp[0] = spec_ch2_mul16_lo(exl3ch2::sgemv_win<SC_SG_D(0)>(hi, lo));
+            pp[1] = spec_ch2_mul16_lo(exl3ch2::sgemv_win<SC_SG_D(1)>(hi, lo));
+            pp[2] = spec_ch2_mul16_lo(exl3ch2::sgemv_win<SC_SG_D(2)>(hi, lo));
+            pp[3] = spec_ch2_mul16_lo(exl3ch2::sgemv_win<SC_SG_D(3)>(hi, lo));
+            pp[4] = spec_ch2_mul16_lo(exl3ch2::sgemv_win<SC_SG_D(4)>(hi, lo));
+            pp[5] = spec_ch2_mul16_lo(exl3ch2::sgemv_win<SC_SG_D(5)>(hi, lo));
+            pp[6] = spec_ch2_mul16_lo(exl3ch2::sgemv_win<SC_SG_D(6)>(hi, lo));
+            pp[7] = spec_ch2_mul16_lo(exl3ch2::sgemv_win<SC_SG_D(7)>(hi, lo));
             float f[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j)
@@ -386,20 +413,164 @@ __device__ __forceinline__ void spec_cubin_dense_dyn_body(
         const float* __restrict__ xh,
         const uint16_t* __restrict__ svh,
         float* __restrict__ y,
+        int y_bstride,
         float* __restrict__ t,
         int* __restrict__ ctr,
         int tk, int tn, int kk, int bx, int ky, int nky) {
-    switch (kk) {
-        case 3:  spec_cubin_dense_k_body<B, 3>(trel, xh, svh, y, t, ctr, tk, tn, bx, ky, nky); break;
-        case 4:  spec_cubin_dense_k_body<B, 4>(trel, xh, svh, y, t, ctr, tk, tn, bx, ky, nky); break;
-        case 5:  spec_cubin_dense_k_body<B, 5>(trel, xh, svh, y, t, ctr, tk, tn, bx, ky, nky); break;
-        case 6:  spec_cubin_dense_k_body<B, 6>(trel, xh, svh, y, t, ctr, tk, tn, bx, ky, nky); break;
-        case 7:  spec_cubin_dense_k_body<B, 7>(trel, xh, svh, y, t, ctr, tk, tn, bx, ky, nky); break;
-        case 8:  spec_cubin_dense_k_body<B, 8>(trel, xh, svh, y, t, ctr, tk, tn, bx, ky, nky); break;
-        case 10: spec_cubin_dense_k_body<B, 10>(trel, xh, svh, y, t, ctr, tk, tn, bx, ky, nky); break;
-        default: break;
+    // Single shared-memory slab & outer loop lifted out of switch(kk) so NVCC
+    // allocates 1x smem (~3-6 KB instead of 7x = 33-44 KB!) and keeps register
+    // pressure low (~48-56 regs instead of 96-100 regs!).
+    constexpr int UNR = (B <= 2) ? 4 : 2;
+    const bool use_ch2 = (kk >= 6 && kk != 10);
+    const int n = tn * 16;
+    const int y_bs = (y_bstride > 0) ? y_bstride : n;
+    const int k_stride = tk * 16;
+    const int tkc = (tk + nky - 1) / nky;
+    const int tk_lo = ky * tkc;
+    const int tk_hi = min(tk_lo + tkc, tk);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ __align__(16) float xs[B][256];
+    __shared__ float red[B][8];
+    __shared__ unsigned int ticket;
+    __shared__ __align__(16) float strip[B][128];
+
+    float sxl[B];
+    float a0[B];
+    float a1[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        sxl[b] = 0.f;
+        a0[b] = 0.f;
+        a1[b] = 0.f;
+    }
+
+    const int tn_i = bx * 8 + warp;
+    const bool live = tn_i < tn;
+    const int slot = use_ch2 ? spec_cubin_perm_slot(tid) : tid;
+
+    for (int c = tk_lo; c < tk_hi; c += 16) {
+        const int rows = min(16, tk_hi - c);
+        if (tid < rows * 16) {
+            const int e = c * 16 + tid;
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float v = xh[static_cast<size_t>(b) * k_stride + e];
+                sxl[b] += v;
+                xs[b][slot] = v;
+            }
+        }
+        __syncthreads();
+        if (live) {
+            switch (kk) {
+                case 3:  spec_cubin_exl3_chunk_m<1, 1, 0, B, false, UNR>(trel, tn, tn_i, c, c + rows, xs, a0, a1); break;
+                case 4:  spec_cubin_exl3_chunk_m<2, 0, 0, B, false, UNR>(trel, tn, tn_i, c, c + rows, xs, a0, a1); break;
+                case 5:  spec_cubin_exl3_chunk_m<2, 1, 0, B, false, UNR>(trel, tn, tn_i, c, c + rows, xs, a0, a1); break;
+                case 6:  spec_cubin_exl3_chunk_m<3, 0, 0, B, true,  UNR>(trel, tn, tn_i, c, c + rows, xs, a0, a1); break;
+                case 7:  spec_cubin_exl3_chunk_m<3, 1, 0, B, true,  UNR>(trel, tn, tn_i, c, c + rows, xs, a0, a1); break;
+                case 8:  spec_cubin_exl3_chunk_m<4, 0, 0, B, true,  UNR>(trel, tn, tn_i, c, c + rows, xs, a0, a1); break;
+                case 10: spec_cubin_exl3_chunk_m<5, 0, 0, B, false, UNR>(trel, tn, tn_i, c, c + rows, xs, a0, a1); break;
+                default: break;
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        float s = sxl[b];
+#pragma unroll
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (lane == 0) red[b][warp] = s;
+    }
+    __syncthreads();
+
+    float sx[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        float s = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s += red[b][i];
+        sx[b] = s;
+        a0[b] += __shfl_xor_sync(0xffffffffu, a0[b], 1);
+        a1[b] += __shfl_xor_sync(0xffffffffu, a1[b], 1);
+        a0[b] += __shfl_xor_sync(0xffffffffu, a0[b], 2);
+        a1[b] += __shfl_xor_sync(0xffffffffu, a1[b], 2);
+    }
+
+    float kinv, koff;
+    exl3::affine_consts(kinv, koff);
+    const bool wr = live && ((lane & 3) == 0);
+    const int scol = warp * 16 + (lane >> 2);
+
+    if (nky == 1) {
+        if (tid < 128) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) strip[b][tid] = 0.f;
+        }
+        __syncthreads();
+        if (wr) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float off = koff * sx[b];
+                strip[b][scol] = fmaf(kinv, a0[b], off);
+                strip[b][scol + 8] = fmaf(kinv, a1[b], off);
+            }
+        }
+        __syncthreads();
+    } else {
+        if (wr) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                const float off = koff * sx[b];
+                float* dst = &t[(static_cast<size_t>(b) * nky + ky) * n + bx * 128 + scol];
+                dst[0] = fmaf(kinv, a0[b], off);
+                dst[8] = fmaf(kinv, a1[b], off);
+            }
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) ticket = atomicAdd(&ctr[bx], 1u);
+        __syncthreads();
+        if (ticket != static_cast<unsigned>(nky) - 1) return;
+        __threadfence();
+        if (tid == 0) ctr[bx] = 0;
+        const int c = bx * 128 + tid;
+        if (tid < 128) {
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                float v = 0.f;
+                if (c < n) {
+                    const float* tb = t + static_cast<size_t>(b) * nky * n + c;
+                    for (int z = 0; z < nky; ++z) v += __ldcg(&tb[static_cast<size_t>(z) * n]);
+                }
+                strip[b][tid] = v;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (warp < B) {
+        const float4 sv = *reinterpret_cast<const float4*>(&strip[warp][lane * 4]);
+        float v[4] = {sv.x, sv.y, sv.z, sv.w};
+        spec_cubin_had128_warp(v, lane * 4);
+        const int c0 = bx * 128 + lane * 4;
+        float* yrow = y + static_cast<size_t>(warp) * y_bs;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = c0 + i;
+            if (c < n) {
+                yrow[c] = v[i] * SPEC_INV_SQRT128 * __half2float(__ushort_as_half(svh[c]));
+            }
+        }
     }
 }
+
+struct SpecBatchYStrides {
+    int s[8];
+};
 
 struct SpecCubinBatchProj {
     const uint32_t* trel;
@@ -436,7 +607,6 @@ __device__ __forceinline__ void spec_cubin_moe_run_m(
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int slot = spec_cubin_perm_slot(tid);
-    const bool use_ch2 = (kk >= 3 && kk <= 8);
 
     __shared__ __align__(16) float xs[M][256];
     __shared__ float red[M][8];
@@ -454,16 +624,16 @@ __device__ __forceinline__ void spec_cubin_moe_run_m(
         const int rows = min(16, tk - c);
         if (tid < rows * 16) {
             const int e = c * 16 + tid;
-            const int sdst = use_ch2 ? slot : tid;
 #pragma unroll
             for (int m = 0; m < M; ++m) {
                 const float v = xh_base[static_cast<size_t>(m) * k_stride + e];
                 sxl[m] += v;
-                xs[m][sdst] = v;
+                xs[m][slot] = v;
             }
         }
         __syncthreads();
         if (live) {
+            // Inkling MoE rates are strictly K1.5..K4.0 (kk = 3..8).
             switch (kk) {
                 case 3:  spec_cubin_exl3_chunk_m<1, 1, TN, M, true,  UNR>(trel, TN, tn_i, c, c + rows, xs, a0, a1); break;
                 case 4:  spec_cubin_exl3_chunk_m<2, 0, TN, M, true,  UNR>(trel, TN, tn_i, c, c + rows, xs, a0, a1); break;
@@ -471,7 +641,6 @@ __device__ __forceinline__ void spec_cubin_moe_run_m(
                 case 6:  spec_cubin_exl3_chunk_m<3, 0, TN, M, true,  UNR>(trel, TN, tn_i, c, c + rows, xs, a0, a1); break;
                 case 7:  spec_cubin_exl3_chunk_m<3, 1, TN, M, true,  UNR>(trel, TN, tn_i, c, c + rows, xs, a0, a1); break;
                 case 8:  spec_cubin_exl3_chunk_m<4, 0, TN, M, true,  UNR>(trel, TN, tn_i, c, c + rows, xs, a0, a1); break;
-                case 10: spec_cubin_exl3_chunk_m<5, 0, TN, M, false, UNR>(trel, TN, tn_i, c, c + rows, xs, a0, a1); break;
                 default: spec_cubin_exl3_chunk_m<4, 0, TN, M, true,  UNR>(trel, TN, tn_i, c, c + rows, xs, a0, a1); break;
             }
         }
@@ -521,12 +690,20 @@ __device__ __forceinline__ void spec_cubin_moe_entry(
         const float* __restrict__ xh_b,
         float* __restrict__ t_a,
         float* __restrict__ t_b,
-        int tk, int is_gu) {
-    const int u = static_cast<int>(blockIdx.y);
-    if (u >= *d_n_union) return;
+        const int* __restrict__ d_m_cnt,
+        const int* __restrict__ u_m_list,
+        int max_u, int tk, int is_gu) {
+    int u;
+    if (u_m_list != nullptr && d_m_cnt != nullptr) {
+        const int idx = static_cast<int>(blockIdx.y);
+        if (idx >= d_m_cnt[M - 1]) return;
+        u = u_m_list[(M - 1) * max_u + idx];
+    } else {
+        u = static_cast<int>(blockIdx.y);
+        if (u >= *d_n_union) return;
+        if ((u_off[u + 1] - u_off[u]) != M) return;
+    }
     const int c0 = u_off[u];
-    const int nc = u_off[u + 1] - c0;
-    if (nc != M) return;
     const int zsel = static_cast<int>(blockIdx.z);
     const int row_idx = is_gu ? (zsel ? 3 : 0) : 6;
     const int rate_idx = is_gu ? (zsel ? 2 : 0) : 4;
@@ -679,26 +856,28 @@ DEF_SF_CH2_B(3)
 DEF_SF_CH2_B(4)
 
 #define DEF_BATCHF(B, MINB) \
-    extern "C" __global__ void __launch_bounds__(256, MINB) sc_batchf_b##B(const SpecCubinBatchArgs a) { \
+    extern "C" __global__ void __launch_bounds__(256, MINB) sc_batchf_b##B( \
+            const SpecCubinBatchArgs a, const SpecBatchYStrides ys) { \
         if (blockIdx.x >= static_cast<unsigned>(a.total)) return; \
         const unsigned int m = a.map[blockIdx.x]; \
         const int pi = static_cast<int>(m >> 20); \
         const int ky = static_cast<int>((m >> 16) & 15); \
         const int bx = static_cast<int>(m & 0xffffu); \
         const SpecCubinBatchProj pr = a.p[pi]; \
-        spec_cubin_dense_dyn_body<B>(pr.trel, pr.xh, pr.svh, pr.y, pr.t, pr.ctr, \
+        spec_cubin_dense_dyn_body<B>(pr.trel, pr.xh, pr.svh, pr.y, ys.s[pi], pr.t, pr.ctr, \
                                      pr.tk, pr.tn, pr.ka * 2 + pr.halfk, bx, ky, pr.nky); \
     }
 
 #define DEF_BATCHF_UB(B) \
-    extern "C" __global__ void __launch_bounds__(256) sc_batchf_b##B(const SpecCubinBatchArgs a) { \
+    extern "C" __global__ void __launch_bounds__(256) sc_batchf_b##B( \
+            const SpecCubinBatchArgs a, const SpecBatchYStrides ys) { \
         if (blockIdx.x >= static_cast<unsigned>(a.total)) return; \
         const unsigned int m = a.map[blockIdx.x]; \
         const int pi = static_cast<int>(m >> 20); \
         const int ky = static_cast<int>((m >> 16) & 15); \
         const int bx = static_cast<int>(m & 0xffffu); \
         const SpecCubinBatchProj pr = a.p[pi]; \
-        spec_cubin_dense_dyn_body<B>(pr.trel, pr.xh, pr.svh, pr.y, pr.t, pr.ctr, \
+        spec_cubin_dense_dyn_body<B>(pr.trel, pr.xh, pr.svh, pr.y, ys.s[pi], pr.t, pr.ctr, \
                                      pr.tk, pr.tn, pr.ka * 2 + pr.halfk, bx, ky, pr.nky); \
     }
 
@@ -724,8 +903,11 @@ DEF_DUAL(4)
             const unsigned long long* __restrict__ u_rows, \
             const unsigned char* __restrict__ u_rates, \
             const float* __restrict__ xh_a, const float* __restrict__ xh_b, \
-            float* __restrict__ t_a, float* __restrict__ t_b, int tk, int is_gu) { \
-        spec_cubin_moe_entry<TN, M>(d_n_union, u_off, u_rows, u_rates, xh_a, xh_b, t_a, t_b, tk, is_gu); \
+            float* __restrict__ t_a, float* __restrict__ t_b, \
+            const int* __restrict__ d_m_cnt, const int* __restrict__ u_m_list, \
+            int max_u, int tk, int is_gu) { \
+        spec_cubin_moe_entry<TN, M>(d_n_union, u_off, u_rows, u_rates, xh_a, xh_b, \
+                                    t_a, t_b, d_m_cnt, u_m_list, max_u, tk, is_gu); \
     }
 
 DEF_MOE(72, 1, 5)  DEF_MOE(72, 2, 4)  DEF_MOE(72, 3, 4)  DEF_MOE(72, 4, 4)
@@ -827,11 +1009,16 @@ extern "C" int inkwell_spec_cubin_dense_sf_ch2_b(
     return r == CUDA_SUCCESS ? 1 : 0;
 }
 
-extern "C" int inkwell_spec_cubin_dense_batchf_b(const void* args, int bsz, void* stream) {
+extern "C" int inkwell_spec_cubin_dense_batchf_b(
+        const void* args, const int* y_bstrides, int bsz, void* stream) {
     if (g_spec.state != 1 || bsz < 2 || bsz > 4) return 0;
     const auto* ba = static_cast<const SpecCubinBatchArgs*>(args);
+    SpecBatchYStrides ys = {};
+    if (y_bstrides) {
+        for (int i = 0; i < 8; ++i) ys.s[i] = y_bstrides[i];
+    }
     CUfunction fn = g_spec.batchf[bsz - 2];
-    void* kp[1] = {const_cast<void*>(args)};
+    void* kp[2] = {const_cast<void*>(args), &ys};
     const CUresult r = cuLaunchKernel(fn, static_cast<unsigned>(ba->total), 1, 1,
                                       256, 1, 1, 0, static_cast<CUstream>(stream), kp, nullptr);
     return r == CUDA_SUCCESS ? 1 : 0;
@@ -853,14 +1040,21 @@ extern "C" int inkwell_spec_cubin_moe_ragged_gemv_s(
         const int* d_n_union, const int* u_off,
         const unsigned long long* u_rows, const unsigned char* u_rates,
         const float* xh_a, const float* xh_b, float* t_a, float* t_b,
+        const int* d_m_cnt, const int* u_m_list, const int* h_m_cnt,
         int tk, int tn, int is_gu, int max_u, int max_m, void* stream) {
     if (g_spec.state != 1 || (tn != 72 && tn != 144) || max_m < 1 || max_m > 4) return 0;
     const int ti = (tn == 144) ? 1 : 0;
     const unsigned gx = static_cast<unsigned>((tn + 7) / 8);
-    const unsigned gy = static_cast<unsigned>(max_u);
     const unsigned gz = static_cast<unsigned>(is_gu ? 2 : 1);
-    void* kp[10] = {&d_n_union, &u_off, &u_rows, &u_rates, &xh_a, &xh_b, &t_a, &t_b, &tk, &is_gu};
+    void* kp[13] = {&d_n_union, &u_off, &u_rows, &u_rates, &xh_a, &xh_b, &t_a, &t_b,
+                    &d_m_cnt, &u_m_list, &max_u, &tk, &is_gu};
     for (int m = 1; m <= max_m; ++m) {
+        unsigned gy = static_cast<unsigned>(max_u);
+        if (h_m_cnt != nullptr && u_m_list != nullptr && d_m_cnt != nullptr) {
+            const int cnt = h_m_cnt[m - 1];
+            if (cnt <= 0) continue;
+            gy = static_cast<unsigned>(cnt);
+        }
         const CUresult r = cuLaunchKernel(g_spec.moe[ti][m - 1], gx, gy, gz,
                                           256, 1, 1, 0, static_cast<CUstream>(stream), kp, nullptr);
         if (r != CUDA_SUCCESS) return 0;

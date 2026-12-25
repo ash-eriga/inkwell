@@ -4,11 +4,61 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::inkling::spec as sk;
 use inkwell_cuda::{exl3, inkling as ink, kernels, DeviceSlice};
 
+use super::super::helpers::f32s;
 use super::super::weights::erng;
 use super::super::{Head, InklingEngine};
 use super::{SpecState, EMB, LOGITS_PAD, VOCAB};
 
 impl InklingEngine {
+    /// Bit-exact greedy verification of `tokens` (`anchor` + `k` drafts, len in
+    /// `2..=4`). Returns the target model's `argmax` token for every row
+    /// `0..tokens.len()`, advancing engine state as if all rows committed; call
+    /// [`Self::rollback_spec`] if `emit < tokens.len()`.
+    ///
+    /// # Errors
+    /// Context exhaustion, invalid batch size, or CUDA failures.
+    pub fn verify_block_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        let bsz = tokens.len();
+        if bsz == 1 {
+            return Ok(vec![self.step_greedy(tokens[0])?]);
+        }
+        self.verify_block_inner(tokens, Head::Greedy)?;
+        let sp = self.spec.as_ref().expect("spec initialized");
+        let pin = Self::d2h(&mut self.down, &self.stream, &[(&sp.arg_id, bsz)])?;
+        let out = pin.as_slice()[..bsz * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        self.up.ring.reset();
+        self.down.reset();
+        Ok(out)
+    }
+
+    /// Bit-exact full-logits verification of `tokens` (`anchor` + `k` drafts,
+    /// len in `2..=4`) for lossless sampled verification via `inkwell-sampler`.
+    /// Returns `bsz * 200_058` softcapped f32 logits in row-major order.
+    ///
+    /// # Errors
+    /// Context exhaustion, invalid batch size, or CUDA failures.
+    pub fn verify_block_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let bsz = tokens.len();
+        if bsz == 1 {
+            return self.step_logits(tokens[0]);
+        }
+        self.verify_block_inner(tokens, Head::Yes)?;
+        let sp = self.spec.as_ref().expect("spec initialized");
+        let mut out = Vec::with_capacity(bsz * VOCAB);
+        for b in 0..bsz {
+            let row = erng(&sp.logits, b * LOGITS_PAD, VOCAB);
+            let pin = Self::d2h(&mut self.down, &self.stream, &[(&row, VOCAB)])?;
+            out.extend_from_slice(&f32s(&pin.as_slice()[..VOCAB * 4]));
+            self.down.reset();
+        }
+        self.up.ring.reset();
+        Ok(out)
+    }
     /// Roll back conv states and session position after a verify block of `bsz`
     /// tokens accepted `emit` tokens (`1 <= emit <= bsz`).
     ///

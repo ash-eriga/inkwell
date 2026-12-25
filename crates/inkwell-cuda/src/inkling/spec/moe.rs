@@ -63,6 +63,18 @@ pub struct MoeRaggedPager<'a> {
     pub bytes_tab: &'a DeviceSlice,
 }
 
+/// Optional multiplicity-bucketed ragged MoE dispatch metadata (`M = 1..=4`).
+#[derive(Debug, Clone, Copy)]
+pub struct MoeRaggedBuckets<'a> {
+    /// `[4]` i32 on device: live expert count for multiplicity `1, 2, 3, >=4`.
+    pub d_m_cnt: &'a DeviceSlice,
+    /// `[4 * max_u]` i32 on device: compact union indices per multiplicity bucket.
+    pub u_m_list: &'a DeviceSlice,
+    /// Optional host-known counts `[c1, c2, c3, c4]` (`Paged` mode) to skip
+    /// empty `M` buckets and launch exact active grid height.
+    pub h_m_cnt: Option<[usize; 4]>,
+}
+
 /// Build the deduplicated MoE expert union (and optionally resolve device pager
 /// slots and issue single-copy fills for unique missing experts).
 ///
@@ -80,9 +92,31 @@ pub fn moe_ragged_build(
     fill_bytes: Option<&DeviceSlice>,
     stream: &CudaStream,
 ) -> Result<()> {
+    moe_ragged_build_bucketed(ids, bsz, max_u, rtab, ttab, meta, None, pager, fill_bytes, stream)
+}
+
+/// Build the deduplicated MoE expert union with optional multiplicity buckets.
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ragged_build_bucketed(
+    ids: &DeviceSlice,
+    bsz: usize,
+    max_u: usize,
+    rtab: &DeviceSlice,
+    ttab: &DeviceSlice,
+    meta: MoeRaggedMeta<'_>,
+    buckets: Option<MoeRaggedBuckets<'_>>,
+    pager: Option<MoeRaggedPager<'_>>,
+    fill_bytes: Option<&DeviceSlice>,
+    stream: &CudaStream,
+) -> Result<()> {
     let ctx = "spec_moe_ragged_build";
     let b_i = check_b(ctx, bsz)?;
     let max_u_i = dim(ctx, "max_u", max_u)?;
+    let d_m_cnt = buckets.map_or(std::ptr::null_mut(), |b| b.d_m_cnt.as_ptr().cast());
+    let u_m_list = buckets.map_or(std::ptr::null_mut(), |b| b.u_m_list.as_ptr().cast());
     // SAFETY: caller sizes every meta buffer for `max_u >= 8 * bsz`.
     unsafe {
         if let Some(p) = pager {
@@ -95,8 +129,9 @@ pub fn moe_ragged_build(
                 ids.as_const_ptr().cast(), b_i, rtab.as_const_ptr().cast(), ttab.as_const_ptr(),
                 meta.d_n_union.as_ptr().cast(), meta.u_ids.as_ptr().cast(), meta.u_off.as_ptr().cast(),
                 meta.u_tok.as_ptr().cast(), meta.u_slot.as_ptr().cast(), meta.u_of_c.as_ptr().cast(),
-                meta.bs_to_c.as_ptr().cast(), meta.bs_to_u.as_ptr().cast(), meta.u_rows.as_ptr().cast(),
-                meta.u_rates.as_ptr(), p.tag.as_ptr().cast(), p.cnt.as_ptr().cast(), p.mm_u.as_ptr().cast(),
+                meta.bs_to_c.as_ptr().cast(), meta.bs_to_u.as_ptr().cast(), d_m_cnt, u_m_list,
+                meta.u_rows.as_ptr().cast(), meta.u_rates.as_ptr(),
+                p.tag.as_ptr().cast(), p.cnt.as_ptr().cast(), p.mm_u.as_ptr().cast(),
                 p.cache.as_ptr(), p.region_off, p.small_stride, p.slot_stride, n_small_i, nslots_i,
                 slot_base_i, key_base_i, ring_i, max_u_i, p.pctl.as_ptr().cast(), p.hm.as_ptr().cast(),
                 p.bytes_tab.as_const_ptr().cast(), stream.raw(),
@@ -116,8 +151,9 @@ pub fn moe_ragged_build(
                 ids.as_const_ptr().cast(), b_i, rtab.as_const_ptr().cast(), ttab.as_const_ptr(),
                 meta.d_n_union.as_ptr().cast(), meta.u_ids.as_ptr().cast(), meta.u_off.as_ptr().cast(),
                 meta.u_tok.as_ptr().cast(), meta.u_slot.as_ptr().cast(), meta.u_of_c.as_ptr().cast(),
-                meta.bs_to_c.as_ptr().cast(), meta.bs_to_u.as_ptr().cast(), meta.u_rows.as_ptr().cast(),
-                meta.u_rates.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                meta.bs_to_c.as_ptr().cast(), meta.bs_to_u.as_ptr().cast(), d_m_cnt, u_m_list,
+                meta.u_rows.as_ptr().cast(), meta.u_rates.as_ptr(),
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
                 std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 0, 0, max_u_i,
                 std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), stream.raw(),
             );
@@ -174,6 +210,29 @@ pub fn moe_ragged_gemv_s(
     max_m: usize,
     stream: &CudaStream,
 ) -> Result<()> {
+    moe_ragged_gemv_s_bucketed(meta, None, xh_a, xh_b, t_a, t_b, tk, tn, is_gu, max_u, max_m, stream)
+}
+
+/// Ragged MoE EXL3 GEMV using optional compact multiplicity buckets to skip
+/// empty `M` launches and eliminate idle blocks.
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn moe_ragged_gemv_s_bucketed(
+    meta: MoeRaggedMeta<'_>,
+    buckets: Option<MoeRaggedBuckets<'_>>,
+    xh_a: &DeviceSlice,
+    xh_b: Option<&DeviceSlice>,
+    t_a: &DeviceSlice,
+    t_b: Option<&DeviceSlice>,
+    tk: usize,
+    tn: usize,
+    is_gu: bool,
+    max_u: usize,
+    max_m: usize,
+    stream: &CudaStream,
+) -> Result<()> {
     let ctx = "spec_moe_ragged_gemv_s";
     if tn != 72 && tn != 144 {
         return Err(invalid(ctx, "tn must be 72 (gate/up) or 144 (down)"));
@@ -183,6 +242,17 @@ pub fn moe_ragged_gemv_s(
     let tn_i = dim(ctx, "tn", tn)?;
     let is_gu_i = i32::from(is_gu);
     let max_u_i = dim(ctx, "max_u", max_u)?;
+    let d_m_cnt = buckets.map_or(std::ptr::null(), |b| b.d_m_cnt.as_const_ptr().cast());
+    let u_m_list = buckets.map_or(std::ptr::null(), |b| b.u_m_list.as_const_ptr().cast());
+    let h_m_arr = buckets.and_then(|b| b.h_m_cnt).map(|c| {
+        [
+            i32::try_from(c[0]).unwrap_or(0),
+            i32::try_from(c[1]).unwrap_or(0),
+            i32::try_from(c[2]).unwrap_or(0),
+            i32::try_from(c[3]).unwrap_or(0),
+        ]
+    });
+    let h_m_ptr = h_m_arr.as_ref().map_or(std::ptr::null(), |a| a.as_ptr());
     // SAFETY: caller sizes `xh`/`t` for `max_u` consumer rows.
     unsafe {
         let ok = ffi::inkwell_spec_cubin_moe_ragged_gemv_s(
@@ -190,6 +260,7 @@ pub fn moe_ragged_gemv_s(
             meta.u_rows.as_const_ptr().cast(), meta.u_rates.as_const_ptr(),
             xh_a.as_f32(), opt_f32(xh_b), t_a.as_f32(),
             t_b.map_or(std::ptr::null_mut(), DeviceSlice::as_f32),
+            d_m_cnt, u_m_list, h_m_ptr,
             tk_i, tn_i, is_gu_i, max_u_i, max_m_i, stream.raw(),
         );
         if ok == 0 {

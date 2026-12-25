@@ -105,7 +105,7 @@ impl InklingEngine {
             let p = (pos0 as usize + b).max(8192) as f32;
             1.0 + 0.1 * (p / 8192.0).ln()
         }).collect();
-        let sp = self.spec.take().expect("spec enabled");
+        let mut sp = self.spec.take().expect("spec enabled");
         let max_b = sp.max_b;
         let nkv0_bytes: Vec<u8> = visits.iter().flat_map(|&(layer, _)| {
             let nkv0 = if self.cfg.is_full_attn(layer) { pos0 as usize + 1 } else { (pos0 as usize + 1).min(self.cfg.swa as usize) };
@@ -152,7 +152,7 @@ impl InklingEngine {
                     sk::mix_ptrs_b(&rows, &erng(&self.ws.glue_dev, qoff, 4 * EMB), &sp.msgs, EMB, rows.len(), 4, bsz, 1.0 / (EMB as f32).sqrt(), &self.stream)?;
                     true
                 } else { false };
-                self.verify_visit(&sp, layer, v, v, bsz, pos0, msgs)?;
+                self.verify_visit(&mut sp, layer, v, v, bsz, pos0, msgs)?;
                 if pass > 0 && layer + 1 == self.cfg.loop_end {
                     self.verify_loopcd_boundary(&sp, pass, Head::Yes, bsz, &mut ref_rows)?;
                 }
