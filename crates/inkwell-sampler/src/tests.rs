@@ -1,8 +1,11 @@
-use super::{Penalties, Rng, Sampler};
-use super::distribution::{SampleDist, apply_thresholds, draw};
+use super::{LogitBias, Penalties, Rng, Sampler, TokenBitmask};
+use super::distribution::{SampleDist, apply_thresholds, draw, softmax_weights};
 use super::scratch::{SamplerScratch, pack, key_logit};
 use super::penalties::apply_penalties;
 use super::simd::{argmax_finite, exp_fast};
+use super::topk0::{collect_ge_cutoff_scalar, min_p_logit_cutoff};
+#[cfg(target_arch = "x86_64")]
+use super::topk0::collect_ge_cutoff_avx2;
 #[cfg(target_arch = "x86_64")]
 use super::simd::{argmax_block_avx2, argmax_block_sse2};
 
@@ -416,5 +419,343 @@ fn thresholds_apply_to_unlimited_top_k() {
         }
         let s = Sampler { top_k: 0, top_p: 1.0, min_p: 0.5, temperature: 1.0 };
         assert_eq!(s.sample_into(&[1., 0., -1.], &mut Rng::new(seed), &mut SamplerScratch::new(3)), 0);
+    }
+}
+
+/// Deterministic pseudo-random logits centered at zero with configurable spread.
+#[expect(clippy::cast_precision_loss, reason = "test data generator")]
+fn broad_logits(n: usize, seed: u64, scale: f32) -> Vec<f32> {
+    let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    (0..n)
+        .map(|_| {
+            let r = (next() >> 11) as f32 / (1u64 << 53) as f32;
+            (r - 0.5) * 2.0 * scale
+        })
+        .collect()
+}
+
+/// Pre-PR full-sort oracle: packs, heapifies, and sorts every finite logit.
+fn oracle_distribution(logits: &[f32], s: &Sampler) -> SampleDist {
+    let mut scratch = SamplerScratch::new(logits.len());
+    let t = s.temperature;
+    let inv_t = (1.0 / t).min(f32::MAX);
+    let k = if s.top_k == 0 { logits.len() } else { s.top_k.min(logits.len()) };
+    let max = scratch.top_k_pass(logits, k);
+    let sum = softmax_weights(&mut scratch.cand, max, inv_t);
+    apply_thresholds(&mut scratch.cand, sum, s.top_p_eff(), s.min_p_eff());
+    if scratch.cand.is_empty() {
+        scratch.cand.push((0, 1.0));
+    }
+    let total: f64 = scratch.cand.iter().map(|c| f64::from(c.1)).sum();
+    let mut probs: Vec<_> = scratch
+        .cand
+        .iter()
+        .filter(|c| c.1 > 0.0)
+        .map(|&(id, w)| (id, f64::from(w) / total))
+        .collect();
+    probs.sort_unstable_by_key(|c| c.0);
+    SampleDist(probs)
+}
+
+fn assert_dist_matches(got: &SampleDist, want: &SampleDist, label: &str) {
+    assert!(!got.0.is_empty(), "{label}: empty distribution");
+    let total: f64 = got.0.iter().map(|c| c.1).sum();
+    assert!((total - 1.0).abs() < 1e-12, "{label}: probabilities sum to {total}");
+    assert!(
+        got.0.iter().all(|&(_, p)| p.is_finite() && p > 0.0),
+        "{label}: non-finite or non-positive probability"
+    );
+    let got_ids: Vec<u32> = got.0.iter().map(|c| c.0).collect();
+    let want_ids: Vec<u32> = want.0.iter().map(|c| c.0).collect();
+    assert_eq!(got_ids, want_ids, "{label}: support mismatch (got {} vs want {})", got_ids.len(), want_ids.len());
+    for (&(id, gp), &(_, wp)) in got.0.iter().zip(&want.0) {
+        assert!((gp - wp).abs() < 1e-6, "{label}: id {id} prob {gp} vs {wp}");
+    }
+}
+
+/// The top-p cutoff compares the cumulative mass against `top_p * Z`, where
+/// `Z` is the softmax denominator. The old full-sort oracle sums `Z`
+/// sequentially after sorting; on a huge flat vocabulary the running sum's ulp
+/// grows past the tail terms and loses a few parts in ten thousand of the
+/// mass, while the vectorized `exp_sum` stays closer to the exact value. That
+/// can move the nucleus boundary by tiny-probability tokens, so compare the
+/// distributions by total variation instead of exact support.
+fn assert_dist_close(got: &SampleDist, want: &SampleDist, label: &str) {
+    assert!(!got.0.is_empty(), "{label}: empty distribution");
+    let total: f64 = got.0.iter().map(|c| c.1).sum();
+    // f64 summation over a full-vocabulary support accumulates a few 1e-12.
+    assert!((total - 1.0).abs() < 1e-9, "{label}: probabilities sum to {total}");
+    assert!(
+        got.0.iter().all(|&(_, p)| p.is_finite() && p > 0.0),
+        "{label}: non-finite or non-positive probability"
+    );
+    let (mut i, mut j, mut diff) = (0usize, 0usize, 0.0_f64);
+    while i < got.0.len() || j < want.0.len() {
+        let (gid, gp) = got.0.get(i).copied().unwrap_or((u32::MAX, 0.0));
+        let (wid, wp) = want.0.get(j).copied().unwrap_or((u32::MAX, 0.0));
+        match gid.cmp(&wid) {
+            std::cmp::Ordering::Equal => {
+                diff += (gp - wp).abs();
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                diff += gp;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                diff += wp;
+                j += 1;
+            }
+        }
+    }
+    let tv = 0.5 * diff;
+    assert!(tv <= 2e-3, "{label}: total variation {tv} exceeds tolerance");
+}
+
+fn assert_dist_bit_identical(got: &SampleDist, want: &SampleDist, label: &str) {
+    assert_eq!(got.0.len(), want.0.len(), "{label}: length mismatch");
+    for (&(gid, gp), &(wid, wp)) in got.0.iter().zip(&want.0) {
+        assert_eq!(gid, wid, "{label}: id mismatch");
+        assert_eq!(gp.to_bits(), wp.to_bits(), "{label}: id {gid} bits differ ({gp} vs {wp})");
+    }
+}
+
+#[test]
+fn top_k_zero_matches_full_sort_oracle_across_distributions() {
+    let configs = [
+        (0.05_f32, 0.95_f32, 1.0_f32),
+        (0.05, 1.0, 1.0),
+        (0.0, 0.95, 1.0),
+        (0.0, 0.9, 0.01),
+        (0.05, 0.95, 0.01),
+        (0.05, 0.95, 2.0),
+        (0.0, 0.95, 2.0),
+        (1e-5, 1.0, 1.0),
+        (1.0, 1.0, 1.0),
+        (2.0, 0.95, 1.0),
+        (0.0, 0.0, 1.0),
+        (0.5, 0.0, 1.0),
+        (0.0, 1e-5, 1.0),
+    ];
+    let fixtures = [
+        ("peaked_4096", test_logits(4096)),
+        ("random_4096", broad_logits(4096, 17, 4.0)),
+        ("flat_4096", broad_logits(4096, 23, 0.05)),
+        ("equal_4096", vec![1.25_f32; 4096]),
+        ("single", vec![3.5_f32]),
+        ("pair", vec![2.0_f32, 1.5]),
+        ("block_256", broad_logits(256, 31, 2.5)),
+        ("equal_256", vec![0.0_f32; 256]),
+    ];
+    let mut scratch = SamplerScratch::new(64);
+    for (name, logits) in &fixtures {
+        for &(min_p, top_p, temperature) in &configs {
+            let s = Sampler { top_k: 0, top_p, min_p, temperature };
+            let got = s.distribution(logits, &mut scratch);
+            let want = oracle_distribution(logits, &s);
+            let label = format!("{name} min_p={min_p} top_p={top_p} t={temperature}");
+            assert_dist_matches(&got, &want, &label);
+        }
+    }
+}
+
+#[test]
+fn top_k_zero_matches_oracle_at_full_vocab_248k() {
+    let mut scratch = SamplerScratch::new(64);
+    let peaked = test_logits(248_320);
+    let broad = broad_logits(248_320, 99, 6.0);
+    let equal = vec![0.0_f32; 248_320];
+    let cases = [
+        ("peaked", &peaked, 0.05_f32, 0.95_f32, 0.7_f32),
+        ("equal_topp", &equal, 0.0, 0.95, 1.0),
+        ("equal_minp", &equal, 0.05, 0.95, 1.0),
+        ("peaked_no_minp", &peaked, 0.0, 0.95, 0.7),
+        ("broad_minp", &broad, 0.05, 0.95, 1.0),
+        ("broad_minp_only", &broad, 0.05, 1.0, 0.8),
+        ("broad_topp", &broad, 0.0, 0.95, 0.8),
+        ("broad_cold", &broad, 0.05, 0.95, 0.01),
+        ("broad_hot", &broad, 0.05, 0.95, 2.0),
+    ];
+    for (name, logits, min_p, top_p, temperature) in cases {
+        let s = Sampler { top_k: 0, top_p, min_p, temperature };
+        let got = s.distribution(logits, &mut scratch);
+        let want = oracle_distribution(logits, &s);
+        if top_p < 1.0 {
+            assert_dist_close(&got, &want, name);
+        } else {
+            // Without top-p there is no denominator-dependent cutoff, so the
+            // support and probabilities must match exactly.
+            assert_dist_matches(&got, &want, name);
+        }
+    }
+}
+
+#[test]
+fn top_k_zero_handles_non_finite_and_signed_zero() {
+    let mut scratch = SamplerScratch::new(64);
+    let cases: [(&str, Vec<f32>); 6] = [
+        ("all_nan", vec![f32::NAN; 64]),
+        ("all_neg_inf", vec![f32::NEG_INFINITY; 64]),
+        ("all_pos_inf", vec![f32::INFINITY; 64]),
+        ("mixed_non_finite", vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0, 0.5, 1.0, -2.0, f32::NAN]),
+        ("signed_zero_tie", vec![f32::NAN, -0.0, 0.0, -1.0, f32::INFINITY]),
+        ("extreme_finite", vec![-f32::MAX, f32::MAX, f32::MAX - 1.0, f32::NAN]),
+    ];
+    for (name, logits) in &cases {
+        for &(min_p, top_p, temperature) in &[
+            (0.05_f32, 0.95_f32, 1.0_f32),
+            (0.05, 1.0, 1.0),
+            (0.0, 0.95, 1.0),
+            (0.0, 0.0, 1.0),
+            (1.0, 1.0, 0.01),
+            (0.05, 0.95, 2.0),
+        ] {
+            let s = Sampler { top_k: 0, top_p, min_p, temperature };
+            let got = s.distribution(logits, &mut scratch);
+            let want = oracle_distribution(logits, &s);
+            let label = format!("{name} min_p={min_p} top_p={top_p} t={temperature}");
+            assert_dist_matches(&got, &want, &label);
+        }
+    }
+}
+
+#[test]
+fn top_k_zero_distribution_masked_with_bias() {
+    let base = broad_logits(2048, 55, 3.0);
+    let mut mask = TokenBitmask::new(base.len());
+    for id in (0_u32..2048).step_by(3) {
+        mask.set(id);
+    }
+    let bias = LogitBias {
+        entries: vec![(0, 4.0), (3, 3.5), (6, -5.0), (9, f32::INFINITY), (12, f32::NAN)],
+    };
+    let mut biased = base;
+    bias.apply_to_logits(&mut biased);
+
+    let mut scratch = SamplerScratch::new(64);
+    for &(min_p, top_p, temperature) in &[
+        (0.05_f32, 0.95_f32, 0.8_f32),
+        (0.05, 1.0, 1.0),
+        (0.0, 0.9, 1.2),
+        (0.0, 0.0, 1.0),
+        (1.0, 1.0, 0.5),
+    ] {
+        let s = Sampler { top_k: 0, top_p, min_p, temperature };
+        let mut got_logits = biased.clone();
+        let got = s
+            .distribution_masked(&mut got_logits, &mask, &mut scratch)
+            .expect("mask allows many finite tokens");
+        let mut want_logits = biased.clone();
+        mask.apply_to_logits(&mut want_logits);
+        let want = oracle_distribution(&want_logits, &s);
+        let label = format!("masked min_p={min_p} top_p={top_p} t={temperature}");
+        assert_dist_matches(&got, &want, &label);
+    }
+}
+
+#[test]
+fn top_k_positive_stays_bit_identical_to_oracle() {
+    let logits = broad_logits(4096, 77, 4.0);
+    let mut scratch = SamplerScratch::new(40);
+    for top_k in [1, 20, 40] {
+        for &(min_p, top_p, temperature) in &[(0.05_f32, 0.95_f32, 0.8_f32), (0.0, 1.0, 1.0), (0.2, 0.8, 1.5)] {
+            let s = Sampler { top_k, top_p, min_p, temperature };
+            let got = s.distribution(&logits, &mut scratch);
+            let want = oracle_distribution(&logits, &s);
+            let label = format!("top_k={top_k} min_p={min_p} top_p={top_p} t={temperature}");
+            assert_dist_bit_identical(&got, &want, &label);
+        }
+    }
+}
+
+#[test]
+fn top_k_zero_scratch_reuse_large_and_small() {
+    let mut scratch = SamplerScratch::new(64);
+    let large_flat = vec![0.0_f32; 8192];
+    let small_peaked = test_logits(64);
+    let large_peaked = test_logits(248_320);
+
+    let s_top_p = Sampler { top_k: 0, top_p: 0.951, min_p: 0.0, temperature: 1.0 };
+    let s_min_p = Sampler { top_k: 0, top_p: 0.95, min_p: 0.05, temperature: 0.8 };
+
+    // Warm up on a flat distribution (forces full growth), then alternate small & large.
+    let d_flat = s_top_p.distribution(&large_flat, &mut scratch);
+    assert_dist_matches(&d_flat, &oracle_distribution(&large_flat, &s_top_p), "flat warmup");
+    let heap_cap = scratch.heap.capacity();
+    let cand_cap = scratch.cand.capacity();
+
+    let d_small = s_min_p.distribution(&small_peaked, &mut scratch);
+    assert_dist_matches(&d_small, &oracle_distribution(&small_peaked, &s_min_p), "small after flat");
+    assert_eq!(scratch.heap.capacity(), heap_cap);
+    assert_eq!(scratch.cand.capacity(), cand_cap);
+
+    let d_large = s_min_p.distribution(&large_peaked, &mut scratch);
+    assert_dist_matches(&d_large, &oracle_distribution(&large_peaked, &s_min_p), "large peaked");
+    assert_eq!(scratch.heap.capacity(), heap_cap);
+    assert_eq!(scratch.cand.capacity(), cand_cap);
+
+    // Determinism of sample_into across reuse.
+    let mut rng_a = Rng::new(123);
+    let mut rng_b = Rng::new(123);
+    assert_eq!(
+        s_min_p.sample_into(&large_peaked, &mut rng_a, &mut scratch),
+        s_min_p.sample_into(&large_peaked, &mut rng_b, &mut scratch),
+    );
+    assert_eq!(scratch.heap.capacity(), heap_cap);
+    assert_eq!(scratch.cand.capacity(), cand_cap);
+}
+
+#[test]
+fn min_p_logit_cutoff_is_finite_and_conservative() {
+    for (max, inv_t, min_p) in [
+        (10.0_f32, 1.0_f32, 1.0_f32),
+        (10.0, 100.0, 0.05),
+        (10.0, f32::MAX, 0.05),
+        (-f32::MAX, 1.0, 0.05),
+        (f32::MAX, 1e-30, 0.05),
+        (0.0, 1.0, 1e-45),
+        (10.0, 1.0 / f32::MAX, 1e-30),
+    ] {
+        let cutoff = min_p_logit_cutoff(max, inv_t, min_p);
+        assert!(!cutoff.is_nan(), "cutoff NaN for ({max}, {inv_t}, {min_p})");
+        assert!(cutoff <= max, "cutoff {cutoff} exceeded max {max}");
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn collect_ge_cutoff_avx2_matches_scalar_across_tails() {
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let mut scalar = Vec::new();
+    let mut avx = Vec::new();
+    for n in [0_usize, 1, 7, 8, 31, 32, 33, 63, 64, 65, 4127] {
+        let logits: Vec<f32> = (0..n)
+            .map(|i| match i % 13 {
+                0 => f32::NAN,
+                1 => f32::NEG_INFINITY,
+                2 => f32::INFINITY,
+                3 => -0.0,
+                4 => 0.0,
+                5 => 1.5,
+                _ => -2.0,
+            })
+            .collect();
+        for cutoff in [f32::NEG_INFINITY, -2.0, -0.0, 0.0, 1.5, 2.0] {
+            scalar.clear();
+            avx.clear();
+            collect_ge_cutoff_scalar(&logits, cutoff, &mut scalar);
+            // SAFETY: AVX2 availability is verified at the start of this test.
+            unsafe { collect_ge_cutoff_avx2(&logits, cutoff, &mut avx) };
+            assert_eq!(avx, scalar, "n={n} cutoff={cutoff}");
+        }
     }
 }
