@@ -1,4 +1,4 @@
-use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, mtp, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
+use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, kv_ram, k, mtp, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
 
 impl Engine {
     /// Open the Qwen4 checkpoint named by `INKWELL_MODEL` (a directory).
@@ -79,10 +79,7 @@ impl Engine {
         // token slot) plus the batched verdict readback, and the accepted
         // re-appends stay on `ring`
         let chain_ring = PinnedRing::new(512 * 1024, 512 * 1024)?;
-        // The device pager owns its own slot map and cannot use this tail.
-        let host_pager = drafts == MAX_DRAFTS
-            || inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HOST_RAM_MB").is_some();
-        let shared_bytes = if nvfp4 && host_pager && prefill_bytes != 0 {
+        let shared_bytes = if nvfp4 && prefill_bytes != 0 {
             prefill_bytes + inkwell_cuda::arena::ARENA_ALIGN - 1
         } else {
             0
@@ -110,38 +107,12 @@ impl Engine {
             plan.mtp_bank = perm.alloc(mtp_pool)?;
         }
         plan.mtp_kv = perm.alloc(MTP_KV_POS * MTP_CELL)?;
-        // The trunk device pager: its device tables come out of `perm`
-        // first (the bank takes what remains), then the pinned expert pool
-        // is filled so every miss fills in-stream from pinned memory.
         let bank_budget = if nvfp4 {
             perm.free().saturating_sub(shared_bytes + perm.used().next_multiple_of(256) - perm.used())
         } else {
             perm.free().min(1960 * 1024 * 1024 + if reclaim_mtp { mtp_pool } else { 0 })
         };
-        // Five verify rows use the host pager's NP4 + NP1 split.
-        // Do not switch pager owners between groups as context trims drafts.
-        let (dp, bank_budget) = if host_pager {
-            (None, bank_budget)
-        } else { dp::Dp::build(
-            &mut perm,
-            w.config.n_layer as usize,
-            w.config.n_expert as usize,
-            w.pager_layout().slot_bytes(),
-            bank_budget,
-        ) };
-        if let Some(d) = &dp {
-            d.fill_pool(&w, &sources)?;
-            if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
-                eprintln!("dpdbg: after fill_pool free {}", perm.free());
-            }
-            d.upload_tables()?;
-            if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
-                eprintln!("dpdbg: after upload free {}, pool {}", perm.free(), bank_budget);
-            }
-        }
-        if dp.is_none() {
-            sources.preload_host_ram(&w)?;
-        }
+        sources.preload_host_ram(&w)?;
         let pool = bank_budget;
         plan.slot_bytes = w.pager_layout().slot_bytes();
         if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg) {
@@ -173,7 +144,7 @@ impl Engine {
         }
         let layers = w.config.n_layer as usize;
         let rolling = w.config.n_expert as usize * 2;
-        let fixed_per_layer = if dp.is_none() && sources.smart_enabled()
+        let fixed_per_layer = if sources.smart_enabled()
             && inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() != Ok("1")
         {
             (plan.bank.len() / plan.slot_bytes).saturating_sub(rolling) / layers
@@ -254,11 +225,7 @@ impl Engine {
                 total / mib(1),
             );
         }
-        let fill_draws_per_row = if dp.is_some() {
-            0
-        } else {
-            w.config.n_layer as usize * w.config.n_expert_used as usize
-        };
+        let fill_draws_per_row = w.config.n_layer as usize * w.config.n_expert_used as usize;
         let mut engine = Self {
             w,
             gpu,
@@ -271,7 +238,6 @@ impl Engine {
             plan,
             pager,
             sources,
-            dp,
             mtp_pager,
             mtp_sources,
             sess: Sess::default(),

@@ -22,7 +22,6 @@ use inkwell_pager::Pager;
 use super::glue;
 use super::moe::{self, ExpertSources};
 use super::ple;
-use super::dp::Dp;
 use super::profile;
 use super::state::{nky_for_shape, SSM_D_INNER as SDI, Scratch};
 use super::weights::{u32n, Exl3W, F16W, F32W, Weights};
@@ -141,7 +140,6 @@ pub(crate) fn run_layers(
     plan: &mut super::Plan,
     pager: &mut Pager,
     sources: &ExpertSources,
-    dp: Option<&Dp>,
     rows: usize,
     pos0: usize,
     committed: &[u32],
@@ -173,15 +171,9 @@ pub(crate) fn run_layers(
         if cancelled() {
             return Err(Error::Cancelled);
         }
-        run_layer(ctx, plan, pager, sources, dp, LayerBatch {
+        run_layer(ctx, plan, pager, sources, LayerBatch {
             layer: il, rows, pos0, committed, tokens: rows_tokens,
         }, ple_snaps, marks.as_deref_mut(), LayerMode::Batch { head_mode, segs_on })?;
-    }
-    // The host pager path may have evicted or refilled bank slots the
-    // device pager believed it owned: drop every tag so the next dp visit
-    // re-fills from the pool instead of trusting stale slot contents.
-    if let Some(d) = dp.filter(|_| rows > 4) {
-        d.invalidate(ctx.compute)?;
     }
     if with_head {
         head(ctx, rows, head_mode)?;
@@ -212,7 +204,6 @@ pub(super) fn run_layer(
     plan: &mut super::Plan,
     pager: &mut Pager,
     sources: &ExpertSources,
-    dp: Option<&Dp>,
     batch: LayerBatch<'_>,
     ple_snaps: Option<&[DeviceSlice]>,
     marks: Option<&mut super::state::RowMarks>,
@@ -239,11 +230,10 @@ pub(super) fn run_layer(
         profile::prefill_event("ple", ctx.compute)?;
     }
     let rec = ctx.w.config.is_recurrent(il);
-    let dp_on = dp.is_some() && rows <= 4;
     let bank = plan.shared_bank.filter(|_| pager.n_slots() > plan.bank.len() / plan.slot_bytes)
         .unwrap_or(plan.bank);
     let mut pf_slots: Vec<u32> = Vec::new();
-    if !dp_on && rows >= 64 && sources.smart_enabled() && matches!(mode, LayerMode::Prefill { .. }) {
+    if rows >= 64 && sources.smart_enabled() && matches!(mode, LayerMode::Prefill { .. }) {
         plan.pred_ev.record(ctx.compute)?;
         ctx.h2d.wait_event(&plan.pred_ev)?;
         let all_ids: Vec<u32> = (0..ctx.w.config.n_expert).collect();
@@ -253,7 +243,7 @@ pub(super) fn run_layer(
             pager.drain_fills(&mut pf_fills);
             pf_slots.extend(pf_fills.iter().map(|&(_, _, slot)| slot));
             let geom = &ctx.w.expert_geom[il as usize];
-            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }), None)?;
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, matches!(mode, LayerMode::Prefill { scan: true }), None)?;
             ctx.h2d_ev.record(ctx.h2d)?;
         }
     }
@@ -303,20 +293,15 @@ pub(super) fn run_layer(
         ffn_route(ctx, l, rows)
     })?;
     profile::mark("hc_post", ctx.compute)?;
-    // ---- the router's draws: device pager on the decode path (no host
-    // sync), else the host pager resolve ----
+    // ---- the router's draws: host pager resolve ----
     // When running unprofiled on CUDA, launch `ffn_shared` immediately after
     // segment 2 and D2H `moe_ids` on `ctx.h2d` (waiting only on `pred_ev` after
     // segment 2). That eliminates the compute-stream sync bubble before
     // `ffn_shared` and overlaps `pager.resolve_into` + expert H2D fills with
     // the shared expert's GPU kernels.
     let ids = ctx.scratch.all("moe_ids");
-    let overlap_route = !dp_on && rows <= super::MAX_ROWS && cfg!(not(feature = "host-glue")) && !profile::on();
-    let route = if dp_on {
-        run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
-        profile::mark("moe_shared", ctx.compute)?;
-        None
-    } else if overlap_route {
+    let overlap_route = rows <= super::MAX_ROWS && cfg!(not(feature = "host-glue")) && !profile::on();
+    let route = if overlap_route {
         plan.pred_ev.record(ctx.compute)?;
         run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
         ctx.h2d.wait_event(&plan.pred_ev)?;
@@ -334,7 +319,7 @@ pub(super) fn run_layer(
         }
         route.scan = matches!(mode, LayerMode::Prefill { scan: true });
         route.inflight_slots = pf_slots;
-        Some(route)
+        route
     } else {
         let mut route = moe::route_ids(
             pager,
@@ -352,45 +337,28 @@ pub(super) fn run_layer(
         route.inflight_slots = pf_slots;
         run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
         profile::mark("moe_shared", ctx.compute)?;
-        Some(route)
+        route
     };
     // ---- the miss fills + the fused routed-expert launches ----
     let dn = ctx.scratch.all("moe_dn");
-    if let (Some(d), true) = (dp, dp_on) {
-        moe::experts_forward_dp(
-            d,
-            &bank,
-            il,
-            &ctx.w.expert_geom[il as usize],
-            &ids,
-            &ctx.scratch.all("mixed"),
-            &dn,
-            rows,
-            k::N_EXPERT_USE,
-            ctx.scratch,
-            ctx.compute,
-        )?;
-    } else if let Some(route) = &route {
-        moe::experts_forward(
-            route,
-            sources,
-            ctx.w,
-            &bank,
-            il,
-            &ctx.w.expert_geom[il as usize],
-            &ctx.scratch.all("mixed"),
-            &dn,
-            rows,
-            k::N_EXPERT_USE,
-            ctx.ring,
-            ctx.h2d,
-            ctx.compute,
-            ctx.h2d_ev,
-            ctx.h2d_evs,
-            ctx.scratch,
-            dp,
-        ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;
-    }
+    moe::experts_forward(
+        &route,
+        sources,
+        ctx.w,
+        &bank,
+        il,
+        &ctx.w.expert_geom[il as usize],
+        &ctx.scratch.all("mixed"),
+        &dn,
+        rows,
+        k::N_EXPERT_USE,
+        ctx.ring,
+        ctx.h2d,
+        ctx.compute,
+        ctx.h2d_ev,
+        ctx.h2d_evs,
+        ctx.scratch,
+    ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;
     // ---- segment 4: combine + block epilogue ----
     // Segment 4 follows the cross-stream h2d_ev wait on multi-row passes;
     // keep it uncaptured for rows > 1 so replay never inherits an unrecorded

@@ -176,9 +176,6 @@ impl UserConfig {
             }
         };
         set("INKWELL_Q4_VRAM_RESERVE_MB", r.vram_reserve_mib.to_string());
-        if !r.host_ram_preload {
-            set("INKWELL_Q4_NO_DP", "1".into());
-        }
         set("INKWELL_Q4_GRAPHS", "1".into());
         set("INKWELL_EXL3_PF_DP4A", "2".into());
         if let Some(cap) = r.vram_cap_mib {
@@ -251,7 +248,7 @@ fn explicit_environment_wins() {
         assert_eq!(std::env::var("INKWELL_Q4_VRAM_RESERVE_MB").unwrap(), "999");
         assert_eq!(std::env::var("INKWELL_POOL_RESERVE_MB").unwrap(), "1432");
         assert_eq!(std::env::var("INKWELL_Q4_KV_MODE").unwrap(), "fp16_vram");
-        assert_eq!(std::env::var("INKWELL_Q4_NO_DP").unwrap(), "1");
+        assert!(std::env::var_os("INKWELL_Q4_NO_DP").is_none());
         assert_eq!(std::env::var("INKWELL_Q4_GRAPHS").unwrap(), "1");
         assert_eq!(std::env::var("INKWELL_EXL3_PF_DP4A").unwrap(), "2");
         return;

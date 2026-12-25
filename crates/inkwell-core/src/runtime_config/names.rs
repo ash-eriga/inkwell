@@ -96,6 +96,7 @@ pub const KNOWN_ENV_VARS: &[&str] = &[
     "INKWELL_Q4_MOE_WIDE_GROUPED",
     "INKWELL_Q4_MOE_WIDE_GROUPED_MAX",
     "INKWELL_Q4_NOFUSED",
+    // Deprecated no-op: retained so existing user scripts do not warn on an unknown env var.
     "INKWELL_Q4_NO_DP",
     "INKWELL_Q4_PANEL_FUSE",
     "INKWELL_Q4_PF_ROWS",

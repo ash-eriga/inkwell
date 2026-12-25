@@ -16,7 +16,6 @@ use inkwell_cuda::sys;
 use inkwell_pager::Pager;
 use inkwell_st::{ModelDir, TensorEntry};
 
-use super::dp::Dp;
 use super::profile;
 use super::state::{nky_of, Scratch};
 use super::weights::{ExpertGeom, Weights};
@@ -37,5 +36,3 @@ pub(crate) use panel::{fill_block};
 use panel::{d2h_i32, expert_chain, grouped_cap_for, grouped_batches, run_panel};
 mod fills;
 pub(crate) use fills::{ChunkSink, stage_fills, stage_fills_streaming, stage_expert_pub};
-mod direct;
-pub use direct::{experts_forward_dp};

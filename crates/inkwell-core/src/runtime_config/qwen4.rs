@@ -59,8 +59,6 @@ fn draft_probability_bounds() {
 /// Residency switches.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Qwen4ResidencyPolicy {
-    /// Enabled when `INKWELL_Q4_NO_DP` is set.
-    pub no_dp: bool,
     /// Keep rolling bank residency across sequences (default on; set
     /// `INKWELL_Q4_KEEP_RESIDENCY=0` to clear rolling slots on reset).
     pub keep_residency: bool,
@@ -163,7 +161,6 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                     decode_events: input.switch("INKWELL_Q4_DEC_EVENTS")?,
                 },
                 residency_policy: Qwen4ResidencyPolicy {
-                    no_dp: present("INKWELL_Q4_NO_DP"),
                     keep_residency: !present("INKWELL_Q4_KEEP_RESIDENCY")
                         || input.switch("INKWELL_Q4_KEEP_RESIDENCY")?,
                 },
