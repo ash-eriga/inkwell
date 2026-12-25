@@ -4,9 +4,10 @@ use std::sync::Arc;
 
 use super::schema::MultiStepper;
 use super::schema_compile::{AdditionalProps, CompiledSchema, SchemaNode, ToolParamSchema};
+use super::schema_key::KeyBuf;
 use super::schema_state::PropBits;
 use super::FsmError;
-use super::vocab::{ByteStepper, StepStatus};
+use super::vocab::{ByteStepper, StepStatus, MAX_CACHE_KEY_LEN};
 
 const FUNC_PREFIX: &[u8] = b"\n<function=";
 const PARAM_TAIL: &[u8] = b"parameter=";
@@ -71,7 +72,7 @@ enum QwenState {
     TagAfterLt { tool_idx: usize, seen: SeenParams },
     ParamOpen { tool_idx: usize, seen: SeenParams, idx: usize },
     FuncClose { tool_idx: usize, seen: SeenParams, idx: usize },
-    ParamKey { tool_idx: usize, seen: SeenParams, key: Vec<u8> },
+    ParamKey { tool_idx: usize, seen: SeenParams, key: KeyBuf },
     ParamKeyAfterGt { tool_idx: usize, seen: SeenParams, mode: ParamValKind },
     ParamRaw { tool_idx: usize, seen: SeenParams },
     ParamRawMaybeClose { tool_idx: usize, seen: SeenParams, idx: usize },
@@ -121,6 +122,19 @@ impl QwenBodyStepper {
         self.undo.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn collect_key_node_ptrs(&self, out: &mut Vec<usize>) {
+        let collect = |state: &QwenState, out: &mut Vec<usize>| {
+            if let QwenState::ParamKey { key, .. } = state {
+                key.collect_node_ptrs(out);
+            }
+        };
+        collect(&self.state, out);
+        for state in &self.undo {
+            collect(state, out);
+        }
+    }
+
     pub(crate) fn is_awaiting_close(&self) -> bool {
         matches!(self.state, QwenState::AwaitToolClose)
     }
@@ -139,7 +153,16 @@ impl QwenBodyStepper {
                 out.push(6); push_tool_seen(out, *tool_idx, seen); push_u32(out, *idx);
             }
             QwenState::ParamKey { tool_idx, seen, key } => {
-                out.push(7); push_tool_seen(out, *tool_idx, seen); push_bytes(out, key);
+                out.push(7); push_tool_seen(out, *tool_idx, seen);
+                let key_len = key.len();
+                push_u32(out, key_len);
+                if key_len > MAX_CACHE_KEY_LEN {
+                    if out.len() <= MAX_CACHE_KEY_LEN {
+                        out.resize(MAX_CACHE_KEY_LEN + 1, 0);
+                    }
+                } else {
+                    key.encode_bytes(out);
+                }
             }
             QwenState::ParamKeyAfterGt { tool_idx, seen, mode } => {
                 out.push(8); push_tool_seen(out, *tool_idx, seen);
@@ -217,7 +240,7 @@ impl QwenBodyStepper {
             QwenState::TagAfterLt { tool_idx, seen } => self.transition_tag(*tool_idx, seen, byte),
             QwenState::ParamOpen { tool_idx, seen, idx } => {
                 step_literal(PARAM_TAIL, *idx, byte).map(|next| match next {
-                    LitStep::Done => QwenState::ParamKey { tool_idx: *tool_idx, seen: seen.clone(), key: Vec::new() },
+                    LitStep::Done => QwenState::ParamKey { tool_idx: *tool_idx, seen: seen.clone(), key: KeyBuf::default() },
                     LitStep::Continue(i) => QwenState::ParamOpen { tool_idx: *tool_idx, seen: seen.clone(), idx: i },
                 })
             }
@@ -280,20 +303,21 @@ impl QwenBodyStepper {
         }
     }
 
-    fn transition_param_key(&self, tool_idx: usize, seen: &SeenParams, key: &[u8], byte: u8) -> Option<QwenState> {
+    fn transition_param_key(&self, tool_idx: usize, seen: &SeenParams, key: &KeyBuf, byte: u8) -> Option<QwenState> {
         let params = &self.tools[tool_idx].params;
         if byte == b'>' {
-            if key.is_empty() {
+            let key_bytes = key.to_vec();
+            if key_bytes.is_empty() {
                 return None;
             }
-            let matched = params.properties.iter().position(|p| p.name.as_bytes() == key);
+            let matched = params.properties.iter().position(|p| p.name.as_bytes() == key_bytes.as_slice());
             let mut next_seen = seen.clone();
             match matched {
                 Some(i) if seen.get(i) => return None,
                 Some(i) => next_seen.set(i),
                 None if params.additional == AdditionalProps::Deny => return None,
-                None if seen.has_extra(key) => return None,
-                None => next_seen.add_extra(key),
+                None if seen.has_extra(&key_bytes) => return None,
+                None => next_seen.add_extra(&key_bytes),
             }
             let mode = self.param_val_kind(tool_idx, matched);
             return Some(QwenState::ParamKeyAfterGt { tool_idx, seen: next_seen, mode });
@@ -301,11 +325,11 @@ impl QwenBodyStepper {
         if matches!(byte, b'\n' | b'\r') {
             return None;
         }
-        let mut next_key = key.to_vec();
+        let mut next_key = key.clone();
         next_key.push(byte);
         let ok = params.additional != AdditionalProps::Deny
             || params.properties.iter().enumerate().any(|(i, p)| {
-                !seen.get(i) && p.name.as_bytes().starts_with(&next_key)
+                !seen.get(i) && next_key.strip_prefix(p.name.as_bytes()).is_some()
             });
         ok.then_some(QwenState::ParamKey { tool_idx, seen: seen.clone(), key: next_key })
     }

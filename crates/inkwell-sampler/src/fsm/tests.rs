@@ -1071,6 +1071,50 @@ fn qwen4_rejects_duplicate_undeclared_parameters_and_rolls_back_extras() {
 }
 
 #[test]
+fn qwen4_long_parameter_key_retained_bytes_grow_linearly_and_roll_back() {
+    let vocab = build_vocab(&[]);
+    let tools = vec![ToolSpec { name: "log".to_owned(), parameters: json!({}) }];
+    let mut c = ToolChoiceConstraint::new(
+        Arc::clone(&vocab),
+        ToolDialect::Qwen4,
+        &tools,
+        &ToolChoiceMode::Named("log".to_owned()),
+        ReasoningPreamble::Inactive,
+    )
+    .expect("qwen constraint");
+    c.advance(TOOL_OPEN_ID);
+    feed_and_assert_allowed(&mut c, &vocab, "\n<function=log>\n<parameter=");
+    let start = c.checkpoint();
+    let x = tok_id(&vocab, b"x");
+    for _ in 0..1024 {
+        c.advance(x);
+    }
+    let small = c.retained_key_bytes();
+    for _ in 0..3072 {
+        c.advance(x);
+    }
+    let large = c.retained_key_bytes();
+    assert!(
+        large <= small * 4 + 256,
+        "Qwen retained key bytes must grow linearly: {small} at 1K -> {large} at 4K"
+    );
+
+    let before_close = c.checkpoint();
+    let before_mask = mask_for(&c, &vocab);
+    feed_and_assert_allowed(&mut c, &vocab, ">\n1\n</parameter>\n</function>\n");
+    assert_eq!(mask_for(&c, &vocab).1.single_allowed(), Some(TOOL_CLOSE_ID));
+    c.rollback(before_close);
+    assert_eq!(mask_for(&c, &vocab), before_mask, "rollback restores long Qwen key state");
+    feed_and_assert_allowed(&mut c, &vocab, ">\n1\n</parameter>\n</function>\n");
+    assert_eq!(mask_for(&c, &vocab).1.single_allowed(), Some(TOOL_CLOSE_ID));
+    c.rollback(start);
+    feed_and_assert_allowed(&mut c, &vocab, "k>\n2\n</parameter>\n</function>\n");
+    assert_eq!(mask_for(&c, &vocab).1.single_allowed(), Some(TOOL_CLOSE_ID));
+    c.advance(TOOL_CLOSE_ID);
+    assert!(c.is_complete());
+}
+
+#[test]
 fn tool_choice_long_arguments_retain_linear_state_and_rollback() {
     let vocab = build_vocab(&[]);
     let tools = vec![ToolSpec {

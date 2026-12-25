@@ -72,18 +72,23 @@ impl MultiStepper {
     }
 
     #[cfg(test)]
-    pub(crate) fn retained_key_bytes(&self) -> usize {
-        let mut ptrs = Vec::new();
+    pub(crate) fn collect_key_node_ptrs(&self, ptrs: &mut Vec<usize>) {
         for branch in &self.branches {
-            branch.collect_key_node_ptrs(&mut ptrs);
+            branch.collect_key_node_ptrs(ptrs);
         }
         for undo in &self.undo {
             if let MultiUndo::Snapshot(prev) = undo {
                 for branch in prev {
-                    branch.collect_key_node_ptrs(&mut ptrs);
+                    branch.collect_key_node_ptrs(ptrs);
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_key_bytes(&self) -> usize {
+        let mut ptrs = Vec::new();
+        self.collect_key_node_ptrs(&mut ptrs);
         ptrs.sort_unstable();
         ptrs.dedup();
         ptrs.len() * super::schema_key::KeyBuf::node_bytes()

@@ -73,7 +73,7 @@ impl KeyBuf {
         Some(&candidate[self.len()..])
     }
 
-    pub(crate) fn encode_bytes(&self, out: &mut Vec<u8>) {
+    pub(crate) fn to_vec(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(self.len());
         let mut node = self.head.as_deref();
         while let Some(current) = node {
@@ -81,7 +81,11 @@ impl KeyBuf {
             node = current.prev.as_deref();
         }
         bytes.reverse();
-        out.extend_from_slice(&bytes);
+        bytes
+    }
+
+    pub(crate) fn encode_bytes(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_vec());
     }
 
     #[cfg(test)]

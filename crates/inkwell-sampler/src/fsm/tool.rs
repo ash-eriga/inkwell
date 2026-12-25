@@ -141,6 +141,15 @@ impl ToolPhase {
             _ => 0,
         }
     }
+
+    #[cfg(test)]
+    fn collect_key_node_ptrs(&self, out: &mut Vec<usize>) {
+        match self {
+            Self::QwenBody(stepper) => stepper.collect_key_node_ptrs(out),
+            Self::InklingPayload { stepper, .. } => stepper.collect_key_node_ptrs(out),
+            _ => {}
+        }
+    }
 }
 
 /// [`TokenConstraint`] forcing a single valid tool call in the configured
@@ -470,5 +479,16 @@ impl ToolChoiceConstraint {
     pub(crate) fn retained_undo_entries(&self) -> usize {
         self.phase.retained_undo_entries()
             + self.undo.iter().map(|(phase, _)| phase.retained_undo_entries()).sum::<usize>()
+    }
+
+    pub(crate) fn retained_key_bytes(&self) -> usize {
+        let mut ptrs = Vec::new();
+        self.phase.collect_key_node_ptrs(&mut ptrs);
+        for (phase, _) in &self.undo {
+            phase.collect_key_node_ptrs(&mut ptrs);
+        }
+        ptrs.sort_unstable();
+        ptrs.dedup();
+        ptrs.len() * super::schema_key::KeyBuf::node_bytes()
     }
 }
