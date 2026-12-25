@@ -24,8 +24,22 @@ impl Engine {
         Ok(())
     }
 
+    /// Commit the host KV rows below `end`, dropping the stashed session
+    /// first when RAM is short.
+    pub(super) fn ensure_host_kv(&mut self, end: usize) -> Result<()> {
+        check_context(self.plan.ctx_cap, 0, end)?;
+        self.plan.ensure_host_kv(end, &self.sources, &mut self.stash)
+    }
+
+    /// Forget everything about earlier requests, including a stashed session.
+    pub fn reset(&mut self) {
+        self.stash = None;
+        self.reset_sequence();
+    }
+
     /// Reset to an empty sequence: every piece of recurrent state returns to
-    /// zero, on the device and in the session.
+    /// zero, on the device and in the session. A stashed session survives;
+    /// [`Self::reset`] drops it too.
     pub fn reset_sequence(&mut self) {
         self.prefix = None;
         let _ = self.clear_recurrent_state();
@@ -167,6 +181,34 @@ impl Engine {
         Ok(v)
     }
 
+    /// Copy a device plane into `out` through the idle ring (one sync).
+    pub(super) fn download_plane(&mut self, plane: DeviceSlice, out: &mut [u8]) -> Result<()> {
+        debug_assert_eq!(plane.len(), out.len());
+        let stream = &self.gpu.streams.compute;
+        let len = out.len();
+        let stage = self.ring.alloc(len)?;
+        inkwell_cuda::sys::memcpy_async(stage.ptr().cast(), plane.as_const_ptr().cast(), len,
+            inkwell_cuda::sys::MEMCPY_D2H, stream.raw())?;
+        stream.synchronize()?;
+        out.copy_from_slice(&stage.as_slice()[..len]);
+        self.ring.reset();
+        Ok(())
+    }
+
+    /// Copy `bytes` onto a device plane through the idle ring (one sync).
+    pub(super) fn upload_plane(&mut self, plane: DeviceSlice, bytes: &[u8]) -> Result<()> {
+        debug_assert_eq!(plane.len(), bytes.len());
+        let stream = &self.gpu.streams.compute;
+        let len = bytes.len();
+        let mut stage = self.ring.alloc(len)?;
+        stage.as_mut_slice()[..len].copy_from_slice(bytes);
+        inkwell_cuda::sys::memcpy_async(plane.as_ptr().cast(), stage.ptr().cast(), len,
+            inkwell_cuda::sys::MEMCPY_H2D, stream.raw())?;
+        stream.synchronize()?;
+        self.ring.reset();
+        Ok(())
+    }
+
     /// Run the layer stack (and head) for `tokens` at `pos0`, embeddings
     /// already placed. `ple_snaps` receives each row's Engram history when
     /// the caller wants rollback points.
@@ -216,6 +258,7 @@ impl Engine {
         async_emb: bool,
     ) -> Result<()> {
         let rows = tokens.len();
+        self.ensure_host_kv(pos0 + rows)?;
         // Borrow idle prefill scratch immediately for decode expert slots;
         // prefill reclaims only the borrowed tail via `pager.resize(permanent)`.
         if let Some(bank) = self.plan.shared_bank {
@@ -264,6 +307,7 @@ impl Engine {
     /// sub-batches).
     pub(crate) fn pass_no_head(&mut self, tokens: &[u32], pos0: usize, history: &[u32]) -> Result<()> {
         let rows = tokens.len();
+        self.ensure_host_kv(pos0 + rows)?;
         self.place_embeddings(tokens)?;
         let snaps = self.plan.ple_snaps.clone();
         let mut ctx = step::Ctx {

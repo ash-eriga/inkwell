@@ -128,7 +128,8 @@ impl std::fmt::Debug for Ctx<'_> {
 ///
 /// `committed` is the token history before `pos0` (the Engram windows read
 /// it); `rows_tokens` is the batch's own tokens in row order. `ple_snaps`,
-/// when given, receives each row's Engram history snapshot.
+/// when given, receives each row's Engram history snapshot. The caller has
+/// already committed the batch's host KV rows (`Engine::ensure_host_kv`).
 ///
 /// # Errors
 /// Any kernel or loader failure surfaces as [`Error`].
@@ -153,7 +154,6 @@ pub(crate) fn run_layers(
 ) -> Result<()> {
     let with_head = head_mode != HeadMode::Skip;
     super::check_context(plan.ctx_cap, pos0, rows)?;
-    plan.ensure_host_kv(pos0 + rows, sources)?;
     if with_head && !ctx.scratch.has_head() {
         return Err(Error::Invalid("tiled prefill scratch does not support the head".into()));
     }

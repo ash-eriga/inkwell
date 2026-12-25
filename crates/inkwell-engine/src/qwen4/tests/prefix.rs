@@ -4,6 +4,9 @@ use inkwell_core::Qwen4Config;
 use inkwell_tokenizer::Tokenizer;
 
 use crate::ModelConfig;
+use crate::qwen4::prefix::{
+    Checkpoint, MAX_BYTES, Source, admit_capture, reusable_boundary, reuse_source,
+};
 use crate::qwen4::{Engine, argmax, mtp};
 
 fn model_dir() -> PathBuf {
@@ -134,4 +137,93 @@ fn prefix_restore_matches_cold_prefill_across_multi_turn_chat() {
         let (cold_tokens3, _) = greedy_tokens(&mut e, &cold3, 256);
         assert_eq!(tokens3, cold_tokens3, "turn 3 greedy tokens differ for M={mode}");
     }
+}
+
+#[test]
+fn allocated_checkpoint_admits_recapture_without_reclaiming_ram() {
+    let mut slot = Checkpoint::synthetic((0..512).collect(), 512);
+    assert!(slot.reserve(1024, 4096, 10));
+    let before = slot.heap_bytes();
+    assert_eq!(slot.growth(1024, 4096, 10), 0);
+
+    // Even when RAM is below the reserve, zero growth bypasses the RAM gate.
+    let admitted = admit_capture(1024, slot.growth(1024, 4096, 10), 0, |_| {
+        panic!("RAM gate must be bypassed when existing buffers suffice");
+    });
+    assert!(admitted);
+    assert!(slot.reserve(1024, 4096, 10));
+    assert_eq!(slot.heap_bytes(), before);
+}
+
+#[test]
+fn growth_under_pressure_attempts_reclaim_and_preserves_checkpoint_on_failure() {
+    let tokens: Vec<u32> = (0..512).collect();
+    let mut extended = tokens.clone();
+    extended.extend(512..1024);
+
+    let mut slot = Checkpoint::synthetic(tokens.clone(), 512);
+    assert!(slot.reserve(512, 512, 4));
+
+    let growth = slot.growth(2048, 1024, 8);
+    assert!(growth > 0);
+    let mut attempted = None;
+    let admitted = admit_capture(2048, growth, 0, |deficit| {
+        attempted = Some(deficit);
+        false
+    });
+    assert_eq!(attempted, Some(growth));
+    assert!(!admitted);
+
+    // Capture was skipped, so the reusable checkpoint remains completely intact.
+    let kept = slot.committed(&extended).expect("checkpoint must survive failed admit");
+    assert_eq!(kept.tokens(), tokens.as_slice());
+    let survived = kept.surviving().expect("untouched checkpoint remains surviving");
+    assert_eq!(reusable_boundary(survived.tokens(), &extended), 512);
+}
+
+#[test]
+fn growth_under_pressure_succeeds_after_reclaim() {
+    let mut slot = Checkpoint::synthetic((0..512).collect(), 512);
+    assert!(slot.reserve(512, 512, 4));
+
+    let growth = slot.growth(2048, 1024, 8);
+    assert!(growth > 0);
+    let mut attempted = None;
+    let admitted = admit_capture(2048, growth, 0, |deficit| {
+        attempted = Some(deficit);
+        true
+    });
+    assert_eq!(attempted, Some(growth));
+    assert!(admitted);
+    assert!(slot.reserve(2048, 1024, 8));
+    assert_eq!(slot.growth(2048, 1024, 8), 0);
+}
+
+#[test]
+fn admit_capture_rejects_oversized_slot_before_reclaiming() {
+    let ring_bytes = 16 * 1024 * 1024;
+    let admitted = admit_capture(MAX_BYTES + ring_bytes + 1, 1024, ring_bytes, |_| {
+        panic!("reclaim must not run when required exceeds the slot cap");
+    });
+    assert!(!admitted);
+}
+
+#[test]
+fn mid_capture_failure_drops_overwritten_checkpoint() {
+    let mut slot = Checkpoint::synthetic((0..512).collect(), 512);
+    assert!(slot.reserve(512, 512, 4));
+    slot.begin_capture();
+    assert!(slot.surviving().is_none());
+}
+
+#[test]
+fn reuse_source_prefers_longer_prefix_and_active_on_tie() {
+    let main: Vec<u32> = (0..1024).collect();
+    let incoming: Vec<u32> = (0..1280).collect();
+
+    assert_eq!(reuse_source(&main[..512], &main[..512], &incoming), Source::Active(512));
+    assert_eq!(reuse_source(&main[..256], &main[..768], &incoming), Source::Stash(768));
+    assert_eq!(reuse_source(&main[..768], &main[..256], &incoming), Source::Active(768));
+    assert_eq!(reuse_source(&main[..256], &main[..256], &main[..256]), Source::Fresh);
+    assert_eq!(reuse_source(&[], &[], &incoming), Source::Fresh);
 }
