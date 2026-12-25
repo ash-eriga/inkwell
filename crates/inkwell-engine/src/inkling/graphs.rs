@@ -12,7 +12,7 @@ impl InklingEngine {
     /// use. Captured work does not execute, so the first call instantiates
     /// and then launches: both paths leave the segment executed exactly once.
     pub(super) fn run_seg(&mut self, key: u32, build: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        if self.loopcd.is_some() || !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs) {
+        if !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs) {
             // debug escape hatch: run the segment's launches directly
             return build(self);
         }

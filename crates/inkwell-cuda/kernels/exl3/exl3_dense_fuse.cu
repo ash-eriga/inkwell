@@ -308,20 +308,17 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_batchf(const GemvSfBatc
         }
         __syncthreads();
     }
-    {
-        const int c = bx * 128 + static_cast<int>(threadIdx.x);
-        const bool live128 = static_cast<int>(threadIdx.x) < 128;
-        for (int s = 1; s < 128; s <<= 1) {
-            const float u = !live128 ? 0.f
-                : (static_cast<int>(threadIdx.x) & s) ? strip[static_cast<int>(threadIdx.x) - s] - strip[static_cast<int>(threadIdx.x)]
-                                                      : strip[static_cast<int>(threadIdx.x)] + strip[static_cast<int>(threadIdx.x) + s];
-            __syncthreads();
-            if (live128) strip[static_cast<int>(threadIdx.x)] = u;
-            __syncthreads();
-        }
-        if (live128 && c < n) {
-            y[c] = strip[static_cast<int>(threadIdx.x)] * 0.08838834764831845f
-                 * __half2float(__ushort_as_half(svh[c]));
+    if (static_cast<int>(threadIdx.x) < 32) {
+        const float4 sv = *reinterpret_cast<const float4*>(&strip[lane * 4]);
+        float v[4] = {sv.x, sv.y, sv.z, sv.w};
+        dense_had128_warp(v, lane * 4);
+        const int c0 = bx * 128 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = c0 + i;
+            if (c < n) {
+                y[c] = v[i] * 0.08838834764831845f * __half2float(__ushort_as_half(svh[c]));
+            }
         }
     }
 }
@@ -365,8 +362,8 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2_dual_ka4(
     __shared__ __align__(16) float xs1[SGEMV_DENSE_MAXK];
     __shared__ float red0[8];
     __shared__ float red1[8];
-    __shared__ float strip0[128];
-    __shared__ float strip1[128];
+    __shared__ __align__(16) float strip0[128];
+    __shared__ __align__(16) float strip1[128];
     const int e_hi = tk * 16;
     float s0 = 0.f, s1 = 0.f;
     for (int e = static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
@@ -421,31 +418,23 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2_dual_ka4(
         strip1[scol + 8] = fmaf(kinv, b1, off1);
     }
     __syncthreads();
-    const int c = blockIdx.x * 128 + static_cast<int>(threadIdx.x);
-    const bool live128 = static_cast<int>(threadIdx.x) < 128;
-    for (int s = 1; s < 128; s <<= 1) {
-        const bool hi = live128 && ((static_cast<int>(threadIdx.x) & s) != 0);
-        float u0 = 0.f, u1 = 0.f;
-        if (live128) {
-            const int t = static_cast<int>(threadIdx.x);
-            const float a = strip0[hi ? t - s : t];
-            const float b = strip0[hi ? t : t + s];
-            u0 = hi ? a - b : a + b;
-            const float c0 = strip1[hi ? t - s : t];
-            const float d0 = strip1[hi ? t : t + s];
-            u1 = hi ? c0 - d0 : c0 + d0;
+    // Warp 0 and warp 1 run the two 128-point Hadamard butterflies in parallel
+    // with zero barriers (bit-identical to the 14-barrier shared-memory loop).
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (warp < 2) {
+        const float* src = (warp == 0) ? strip0 : strip1;
+        float* dst = (warp == 0) ? y0 : y1;
+        const float4 sv = *reinterpret_cast<const float4*>(&src[lane * 4]);
+        float v[4] = {sv.x, sv.y, sv.z, sv.w};
+        dense_had128_warp(v, lane * 4);
+        const int c0 = blockIdx.x * 128 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = c0 + i;
+            if (c < n) {
+                dst[c] = v[i] * 0.08838834764831845f * __half2float(__ushort_as_half(svh[c]));
+            }
         }
-        __syncthreads();
-        if (live128) {
-            strip0[static_cast<int>(threadIdx.x)] = u0;
-            strip1[static_cast<int>(threadIdx.x)] = u1;
-        }
-        __syncthreads();
-    }
-    if (live128 && c < n) {
-        const float sv = __half2float(__ushort_as_half(svh[c]));
-        y0[c] = strip0[static_cast<int>(threadIdx.x)] * 0.08838834764831845f * sv;
-        y1[c] = strip1[static_cast<int>(threadIdx.x)] * 0.08838834764831845f * sv;
     }
 }
 

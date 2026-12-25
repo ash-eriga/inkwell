@@ -917,9 +917,9 @@ void inkwell_clip_l2(const float* x, const float* w, float* y, int d, int h,
 void inkwell_mix_ptrs_dev(const float* const* rows_dev, const int* nrows_dev,
                           const float* q, float* out, int embd, int qcols,
                           float scale, void* stream) {
-    // graph-capture variant: one query column, Inkling geometry, the row
-    // table and count read from device memory at kernel run time
-    ink_mix_fused_ptrs_h2304_dev<<<dim3(9, (unsigned)qcols), 256, 0,
+    // graph-capture variant: Inkling geometry, 1 block per query column
+    // eliminates 9x redundant row/rms/dp work across blocks
+    ink_mix_fused_ptrs_h2304_dev<<<dim3(1, (unsigned)qcols), 256, 0,
                                    (cudaStream_t)stream>>>(
         rows_dev, nrows_dev, q, out, embd, scale);
 }
@@ -939,12 +939,8 @@ void inkwell_mix_ptrs(const float* const* rowptr, const float* q, float* out,
     for (int i = 0; i < kMixMaxRows + 1; ++i) p.p[i] = nullptr;
     for (int i = 0; i < rows && i < kMixMaxRows; ++i) p.p[i] = rowptr[i];
     if (embd == 2304) {
-        // The register variant spills at the Inkling geometry on sm_61; the
-        // shared-memory variant is bit-identical and spill-free. Grid x keeps
-        // one block per 256 outputs at qcols == 1 (latency) and a thinner
-        // slice once several query columns share the pass.
-        const int xb = qcols == 1 ? 9 : 3;
-        ink_mix_fused_ptrs_h2304<<<dim3((unsigned)xb, qcols), 256, 0,
+        // 1 block per query column avoids redundant row/rms/dp reads across blocks.
+        ink_mix_fused_ptrs_h2304<<<dim3(1u, qcols), 256, 0,
                                    (cudaStream_t)stream>>>(
             p, q, out, embd, rows, scale);
     } else {

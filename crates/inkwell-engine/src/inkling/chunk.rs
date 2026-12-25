@@ -168,39 +168,52 @@ impl ChunkScratch {
         let max_groups = max_pad_rows;
         let meta_bytes = max_pad_rows * 4 + 6 * max_pad_rows * 8 + 3 * max_groups * 32 + 64;
         let mut tx = AllocTx::new(dev);
+        // Attention scratch (`in0..in2`, `q_proj..bias`) and MoE scratch
+        // (`x_batch`, `xh_rows`, `t_rows`) have strictly disjoint lifetimes
+        // inside each visit. Aliasing them permanently shrinks ChunkScratch
+        // by ~55 MB at c=256 (+~26 resident experts) with zero invalidation.
+        let x_batch = tx.f32((max_pad_rows * EMB).max(c * (24 * 1025 + 64)))?;
+        let xh_rows = tx.f32((max_pad_rows * EMB).max(c * (3072 + 1024 + 1024 + 384 + 3072 + 3072 + 2304 + 3072 + 3072)))?;
+        let t_rows = tx.f32((max_pad_rows * EMB).max(c * 3 * EMB))?;
+        let mut xh_off = 0usize;
+        let mut take_xh = |elems: usize| -> DeviceSlice {
+            let s = slab(&xh_rows, xh_off, elems);
+            xh_off += elems;
+            s
+        };
         let mut sl = Self {
             c,
             max_rows,
             max_pad_rows,
             cur: tx.f32(emb)?,
             prelude: tx.f32(emb)?,
-            in0: tx.f32(emb)?,
-            in1: tx.f32(emb)?,
-            in2: tx.f32(emb)?,
+            in0: slab(&t_rows, 0, emb),
+            in1: slab(&t_rows, emb, emb),
+            in2: slab(&t_rows, 2 * emb, emb),
             fcur: tx.f32(emb)?,
             fcur_n: tx.f32(emb)?,
             msgs: tx.f32(c * 4 * EMB)?,
             bank: tx.f32(BANK_SLOTS * emb)?,
             bank_outs: tx.f32(2 * emb)?,
-            q_proj: tx.f32(c * 3072)?,
-            k_proj: tx.f32(c * 1024)?,
-            v_proj: tx.f32(c * 1024)?,
-            r_proj: tx.f32(c * 384)?,
-            gate_lin: tx.f32(c * 3072)?,
-            attn_out: tx.f32(c * 3072)?,
-            wo_out: tx.f32(c * 2304)?,
-            xh_dense: tx.f32(c * 3072)?,
-            t_dense: tx.f32(c * 3072)?,
-            dynkv: tx.f32(c * 64)?,
-            bias: tx.f32(c * 24 * 1025)?,
+            q_proj: take_xh(c * 3072),
+            k_proj: take_xh(c * 1024),
+            v_proj: take_xh(c * 1024),
+            r_proj: take_xh(c * 384),
+            gate_lin: take_xh(c * 3072),
+            attn_out: take_xh(c * 3072),
+            wo_out: take_xh(c * 2304),
+            xh_dense: take_xh(c * 3072),
+            t_dense: take_xh(c * 3072),
+            dynkv: slab(&x_batch, c * 24 * 1025, c * 64),
+            bias: slab(&x_batch, 0, c * 24 * 1025),
             tau: tx.f32(c)?,
             logits: tx.f32(c * 128)?,
             route_out: tx.f32(c * 16)?,
-            x_batch: tx.f32(max_pad_rows * EMB)?,
+            x_batch,
             meta: tx.bytes(meta_bytes)?,
             dn_all: tx.f32(max_rows * EMB)?,
-            xh_rows: tx.f32(max_pad_rows * EMB)?,
-            t_rows: tx.f32(max_pad_rows * EMB)?,
+            xh_rows,
+            t_rows,
             stage: None,
             stage_slots: 0,
             stage_buf_bytes: 0,
@@ -216,10 +229,8 @@ impl ChunkScratch {
 
     fn total_bytes(&self) -> usize {
         [
-            self.cur, self.prelude, self.in0, self.in1, self.in2, self.fcur, self.fcur_n,
-            self.msgs, self.bank, self.bank_outs, self.q_proj, self.k_proj, self.v_proj,
-            self.r_proj, self.gate_lin, self.attn_out, self.wo_out, self.xh_dense,
-            self.t_dense, self.dynkv, self.bias, self.tau, self.logits, self.route_out,
+            self.cur, self.prelude, self.fcur, self.fcur_n,
+            self.msgs, self.bank, self.bank_outs, self.tau, self.logits, self.route_out,
             self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows,
             self.gate_all, self.moe_out,
         ]
@@ -245,10 +256,8 @@ impl ChunkScratch {
 impl Drop for ChunkScratch {
     fn drop(&mut self) {
         for slice in [
-            self.cur, self.prelude, self.in0, self.in1, self.in2, self.fcur, self.fcur_n,
-            self.msgs, self.bank, self.bank_outs, self.q_proj, self.k_proj, self.v_proj,
-            self.r_proj, self.gate_lin, self.attn_out, self.wo_out, self.xh_dense,
-            self.t_dense, self.dynkv, self.bias, self.tau, self.logits, self.route_out,
+            self.cur, self.prelude, self.fcur, self.fcur_n,
+            self.msgs, self.bank, self.bank_outs, self.tau, self.logits, self.route_out,
             self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows,
             self.gate_all, self.moe_out,
         ] {

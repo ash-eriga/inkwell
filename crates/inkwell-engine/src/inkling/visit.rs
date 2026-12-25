@@ -4,14 +4,14 @@ use super::InklingEngine;
 use super::weights::erng;
 use super::staging::{ST_TAU, ST_NKV, ST_ARG, ST_KVOFF, ST_MIX, ST_MIX_SLICE};
 use super::scratch::swa_window_start;
-use super::helpers::FUSED_MOE;
+use super::helpers::{fused_dev_pager, FUSED_MOE};
 use super::profile::PROF_GPU;
 
 impl InklingEngine {
 
     /// Router segment: device FFN norm -> fused gate GEMV + top-8 router ->
-    /// staged weights|ids readback.
-    pub(super) fn seg_route_build(&mut self, layer_ix: usize, k: usize, wscale: f32, ring_ix: usize) -> Result<()> {
+    /// optional staged weights|ids readback (skipped under device pager).
+    pub(super) fn seg_route_build(&mut self, layer_ix: usize, k: usize, wscale: f32, ring_ix: usize, need_d2h: bool) -> Result<()> {
         let stream = &self.stream;
         let (fn_off, _) = self.ws.g_ffn_norm(layer_ix);
         kernels::rmsnorm_f32(
@@ -37,9 +37,9 @@ impl InklingEngine {
         )?;
         // into the visit's readback ring slot; the slot index is a function
         // of the visit index, so it stays stable across graph replays.
-        // Token mode skips it: the resident device pager never reads the
-        // ring, and 48 D2H nodes would serialize the token graph.
-        if !self.token_mode {
+        // Skip when token_mode or device pager is active: neither reads the
+        // ring, and 48 D2H nodes would add PCIe traffic per token.
+        if !self.token_mode && need_d2h {
             sys::memcpy_async(
                 self.route_pin.as_ptr().wrapping_add(ring_ix * 64).cast(),
                 self.sc.route_out.as_const_ptr().cast(),
@@ -183,7 +183,7 @@ impl InklingEngine {
                 self.stream.raw(),
             )?;
         }
-        if self.loopcd.is_none() && FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
             && !PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
             && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
@@ -210,24 +210,26 @@ impl InklingEngine {
             })?;
             // both records sit outside the capture: an event record captured
             // into a graph cannot be waited on or queried (cudaError 1)
-            // until the graph has executed, and the pump drains on both
-            self.route_ev[ring_ix].record(&self.stream)?;
-            self.pool.ev_cd.record(&self.stream)?;
-            if self.route_q.len() >= 128 {
-                self.route_q.pop_front();
+            // until the graph has executed, and the pump drains on both.
+            // Skip under the device pager, which never reads route_pin or ev_cd.
+            if !(fused_dev_pager() && self.pool.n_slots <= 3072) {
+                self.route_ev[ring_ix].record(&self.stream)?;
+                self.pool.ev_cd.record(&self.stream)?;
+                if self.route_q.len() >= 128 {
+                    self.route_q.pop_front();
+                }
+                self.route_q.push_back((layer, ring_ix));
             }
-            self.route_q.push_back((layer, ring_ix));
             return Ok(());
         }
         self.visit_body(layer, kv_slot, conv_slot, msgs, push_slot)?;
         // no capture here, so the expert pipeline may record its own
-        // completion event; the resident path defers the record to the
-        // caller (moe_forward_desc skips it), keep the ordering contract
-        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+        // completion event; the device pager never reads route_pin or waits
+        // on ev_cd, so skip those dead copies/events under it.
+        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && !(fused_dev_pager() && self.pool.n_slots <= 3072)
+        {
             self.pool.ev_cd.record(&self.stream)?;
-            // without the full-visit graph the route readback still needs
-            // its ring event and the pump its per-visit drain, or every
-            // expert read stays on the zero-copy blob path
             self.route_ev[ring_ix].record(&self.stream)?;
             if self.route_q.len() >= 128 {
                 self.route_q.pop_front();

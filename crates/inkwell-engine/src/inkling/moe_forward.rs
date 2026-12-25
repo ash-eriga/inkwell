@@ -105,11 +105,15 @@ impl InklingEngine {
                     pool.fill_bytes.as_f32().cast::<u64>(),
                     key_base,
                     slot_base,
-                    8,
+                    4,
                     ring_i,
                     stream.raw(),
                 );
             }
+            return Self::moe_fused_launch(
+                sc, g0, w8, situ_beta, situ_linear_beta, stream,
+                ev_gu_t, ev_dn_t, &pool.ev_dn, &pool.ev_cd, false, false, timing,
+            );
         } else {
             // SAFETY: the id table holds 8 valid expert indices for this layer;
             // the descriptor tables cover all 128 experts of every layer.

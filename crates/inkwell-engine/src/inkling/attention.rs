@@ -230,8 +230,11 @@ impl InklingEngine {
             nkv_live
         };
         let chunk_len = if is_swa || nkv_arg <= 4096 { 128 } else { 256 };
-        if (use_dnk && is_swa)
-            || inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.attn_split)
+        let attn_split = inkwell_core::runtime_config::RuntimeConfig::global()
+            .is_ok_and(|cfg| cfg.inkling().attention_policy.attn_split);
+        let exact_swa = self.loopcd.is_some();
+        if (use_dnk && is_swa && !exact_swa)
+            || attn_split
             || nkv_arg > ink::EXACT_MAX_NKV
         {
             ink::attn_decode_split(
@@ -264,6 +267,7 @@ impl InklingEngine {
                 8,
                 nkv_arg,
                 if use_dnk { Some(nkv_ref) } else { None },
+                if use_dnk && is_swa { Some(kvoff_ref) } else { None },
                 st,
                 ATTN_SCALE,
                 stream,
