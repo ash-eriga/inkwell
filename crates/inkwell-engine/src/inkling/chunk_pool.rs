@@ -132,6 +132,25 @@ impl PoolCache {
         self.cnt.fill(0);
     }
 
+    /// Update LFU counters and hit/miss stats for `layer` without promoting
+    /// any new experts into VRAM (avoids mid-macro-block `PCIe` churn).
+    pub(super) fn account_layer(&mut self, layer: usize, pair_counts: &[usize; 128]) {
+        let cnt_base = layer * 128;
+        for (e, &count) in pair_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let add = i32::try_from(count).unwrap_or(i32::MAX);
+            self.cnt[cnt_base + e] = self.cnt[cnt_base + e].saturating_add(add);
+            let pairs = u64::try_from(count).unwrap_or(u64::MAX);
+            if self.map[layer][e].is_some() {
+                self.hits = self.hits.saturating_add(pairs);
+            } else {
+                self.misses = self.misses.saturating_add(pairs);
+            }
+        }
+    }
+
     /// Promote the layer's hottest active experts into its pool slots. Any
     /// expert needing a new slot is copied from its pinned host blob on the
     /// compute stream; the caller launches the visit's kernels afterwards, so
@@ -213,6 +232,9 @@ impl PoolCache {
                     return Err(Error::Invalid("expert pool promotion has too few slots".into()));
                 }
                 pool.prefetch_experts(layer, &missing);
+                let mut wave_items = Vec::with_capacity(missing.len());
+                let mut wave_bytes = 0u64;
+                let wave_cnt = missing.len() as u64;
                 for (e, (_, _, slot)) in missing.drain(..).zip(victims.into_iter()) {
                     if let Some(old) = self.slot_expert[layer][slot] {
                         self.map[layer][old] = None;
@@ -221,15 +243,17 @@ impl PoolCache {
                     let off = self.slot_off(layer, slot);
                     // SAFETY: slot lies inside the pool cache allocation.
                     let dst = unsafe { pool.cache.as_ptr().add(off) };
-                    pool.copy_expert_h2d(layer, e, dst, stream, AdmitPolicy::Decode)?;
-                    CS[1].fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
-                    CS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.fill_bytes = self.fill_bytes.saturating_add(bytes as u64);
+                    wave_items.push((e, dst));
+                    wave_bytes = wave_bytes.saturating_add(bytes as u64);
                     self.slot_expert[layer][slot] = Some(e);
                     self.map[layer][e] = Some(slot);
                     self.tags[self.base[layer] as usize + slot] = i32::try_from(layer * 128 + e)
                         .map_err(|_| Error::Invalid("expert key exceeds i32".into()))?;
                 }
+                pool.copy_wave_h2d(layer, &wave_items, stream, AdmitPolicy::Decode)?;
+                CS[1].fetch_add(wave_bytes, std::sync::atomic::Ordering::Relaxed);
+                CS[3].fetch_add(wave_cnt, std::sync::atomic::Ordering::Relaxed);
+                self.fill_bytes = self.fill_bytes.saturating_add(wave_bytes);
             }
         }
         // Account against final residence: a promoted expert's first routed

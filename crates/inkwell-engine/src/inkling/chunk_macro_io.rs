@@ -1,0 +1,150 @@
+//! Host-RAM budgeting and chunked H2D/D2H helpers for macro-block prefill.
+
+use inkwell_core::Result;
+use inkwell_cuda::{sys, CudaStream, DeviceSlice, PinnedRing};
+
+use super::chunk::{BANK_SLOTS, EMB};
+use super::chunk_visit::VisitPlan;
+use super::weights::Up;
+
+/// Total host macro buffer cap (`512 MiB` comfortably holds `M = 16` at `c = 256`).
+pub(super) const MACRO_HOST_BUDGET_CAP_BYTES: usize = 512 << 20;
+/// Safety margin retained above the host RAM reserve when sizing macro-blocks.
+pub(super) const MACRO_RESERVE_MARGIN_BYTES: usize = 256 << 20;
+
+/// Conservative worst-case host RAM per chunk inside a macro-block.
+/// Keeps only `moe_out` (`2.25 MiB` at `c = 256`) rather than `dn_all` (`18 MiB`).
+pub(super) fn macro_chunk_host_bytes(chunk_c: usize, hidden_loopcd: bool, has_mtp: bool) -> usize {
+    let emb_bytes = chunk_c.saturating_mul(EMB).saturating_mul(4);
+    // cur + prelude + bank[8] + bank_outs[2] + fcur_n + moe_out
+    let mut total = emb_bytes.saturating_mul(1 + 1 + BANK_SLOTS + 2 + 1 + 1);
+    total = total.saturating_add(chunk_c.saturating_mul(16 * 4)); // route_out
+    if hidden_loopcd {
+        total = total.saturating_add(emb_bytes);
+    }
+    if has_mtp {
+        total = total.saturating_add(emb_bytes.saturating_mul(3));
+    }
+    total
+}
+
+/// Choose macro-block size `M` in chunks (`1..=min(ceil(n/c), macro_cap)`),
+/// counting evictable `SmartMemory` slab bytes alongside `MemAvailable` and
+/// capping total host macro buffer spend at [`MACRO_HOST_BUDGET_CAP_BYTES`].
+#[expect(clippy::too_many_arguments, reason = "pure sizing formula with explicit test inputs")]
+pub(super) fn choose_macro_chunks(
+    n_tokens: usize,
+    chunk_c: usize,
+    macro_cap: usize,
+    available_bytes: usize,
+    smart_reclaimable_bytes: usize,
+    reserve_bytes: usize,
+    hidden_loopcd: bool,
+    has_mtp: bool,
+) -> usize {
+    if chunk_c == 0 || macro_cap <= 1 || n_tokens <= chunk_c {
+        return 1;
+    }
+    let max_chunks = n_tokens.div_ceil(chunk_c).min(macro_cap);
+    let per_chunk = macro_chunk_host_bytes(chunk_c, hidden_loopcd, has_mtp);
+    if per_chunk == 0 {
+        return 1;
+    }
+    let effective_avail = available_bytes.saturating_add(smart_reclaimable_bytes);
+    let floor = reserve_bytes.saturating_add(MACRO_RESERVE_MARGIN_BYTES);
+    let headroom = effective_avail.saturating_sub(floor).min(MACRO_HOST_BUDGET_CAP_BYTES);
+    (headroom / per_chunk).clamp(1, max_chunks)
+}
+
+/// Per-chunk host FP32 inter-visit state kept across the 48 visits of a macro-block.
+pub(super) struct MacroChunkState {
+    pub(super) c: usize,
+    pub(super) pos0: usize,
+    pub(super) cur: Vec<f32>,
+    pub(super) prelude: Vec<f32>,
+    pub(super) bank: [Vec<f32>; BANK_SLOTS],
+    pub(super) bank_outs: [Vec<f32>; 2],
+    pub(super) taus: Vec<f32>,
+    pub(super) fcur_n: Vec<f32>,
+    pub(super) route_out: Vec<f32>,
+    pub(super) moe_out: Vec<f32>,
+    pub(super) moe_init: bool,
+    pub(super) loopcd_snap: Vec<f32>,
+    pub(super) taps: [Vec<f32>; 3],
+}
+
+/// Which `bank` slots a visit's Phase A needs uploaded before `visit_pre_moe`.
+pub(super) fn needed_bank_slots(layer_ix: usize, msgs: bool, plan: &VisitPlan) -> [bool; BANK_SLOTS] {
+    let mut need = [false; BANK_SLOTS];
+    if msgs {
+        for &s in &plan.bank_slots {
+            if s < BANK_SLOTS { need[s] = true; }
+        }
+    }
+    if layer_ix >= 1 {
+        for &s in &plan.attn_slots {
+            if s < BANK_SLOTS { need[s] = true; }
+        }
+    }
+    for &s in &plan.ffn_slots {
+        if s < BANK_SLOTS && plan.push_slot != Some(s) {
+            need[s] = true;
+        }
+    }
+    need
+}
+
+/// Upload an `f32` slice to `dst` via `up.ring` in `<= 4 MiB` chunks.
+pub(super) fn h2d_f32_chunked(up: &mut Up, stream: &CudaStream, dst: &DeviceSlice, data: &[f32]) -> Result<()> {
+    const MAX_BYTES: usize = 4 << 20;
+    let total = data.len() * 4;
+    let mut off = 0usize;
+    while off < total {
+        let take = (total - off).min(MAX_BYTES);
+        let pin = match up.ring.alloc(take) {
+            Ok(p) => p,
+            Err(_) => {
+                stream.synchronize()?;
+                up.ring.reset();
+                up.ring.alloc(take)?
+            }
+        };
+        // SAFETY: `data` covers `total` bytes in host memory; `pin` covers `take`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>().add(off), pin.ptr(), take);
+            sys::memcpy_async(dst.as_ptr().add(off).cast(), pin.ptr().cast(), take, sys::MEMCPY_H2D, stream.raw())?;
+        }
+        off += take;
+    }
+    Ok(())
+}
+
+/// Download `src` into an `f32` slice via `down` in `<= 4 MiB` chunks.
+pub(super) fn d2h_f32_chunked(down: &mut PinnedRing, stream: &CudaStream, src: &DeviceSlice, dst: &mut [f32]) -> Result<()> {
+    const MAX_BYTES: usize = 4 << 20;
+    let total = dst.len() * 4;
+    let mut off = 0usize;
+    while off < total {
+        let take = (total - off).min(MAX_BYTES);
+        let pin = match down.alloc(take) {
+            Ok(p) => p,
+            Err(_) => {
+                stream.synchronize()?;
+                down.reset();
+                down.alloc(take)?
+            }
+        };
+        // SAFETY: `src` covers `total` bytes on device; `pin` covers `take`.
+        unsafe {
+            sys::memcpy_async(pin.ptr().cast(), src.as_const_ptr().add(off).cast(), take, sys::MEMCPY_D2H, stream.raw())?;
+        }
+        stream.synchronize()?;
+        // SAFETY: stream drained above; `dst` covers `total` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pin.ptr(), dst.as_mut_ptr().cast::<u8>().add(off), take);
+        }
+        down.reset();
+        off += take;
+    }
+    Ok(())
+}

@@ -108,6 +108,20 @@ fn inkling_prefill_chunk_is_bounded() {
 }
 
 #[test]
+fn inkling_prefill_macro_is_bounded() {
+    let key = "INKWELL_INK_PREFILL_MACRO";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert_eq!(defaults.inkling().prefill_macro, 16);
+    let off = RuntimeConfig::from_pairs([(key, "1")]).expect("off");
+    assert_eq!(off.inkling().prefill_macro, 1);
+    let max = RuntimeConfig::from_pairs([(key, "64")]).expect("max");
+    assert_eq!(max.inkling().prefill_macro, 64);
+    assert!(RuntimeConfig::from_pairs([(key, "0")]).expect_err("below min").to_string().contains(key));
+    assert!(RuntimeConfig::from_pairs([(key, "65")]).expect_err("over max").to_string().contains(key));
+    assert!(unknown_env_warnings_from([key]).is_empty());
+}
+
+#[test]
 fn inkling_bounded_swa_defaults_on_and_allows_opt_out() {
     let key = "INKWELL_INK_SWA_BOUNDED";
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
@@ -118,5 +132,18 @@ fn inkling_bounded_swa_defaults_on_and_allows_opt_out() {
     }
     let err = RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch value");
     assert!(err.to_string().contains(key));
+    assert!(unknown_env_warnings_from([key]).is_empty());
+}
+
+#[test]
+fn inkling_pf_moe_dp4a_defaults_on_and_allows_opt_out() {
+    let key = "INKWELL_INK_PF_MOE_DP4A";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(defaults.inkling().pf_moe_dp4a);
+    for (value, enabled) in [("0", false), ("1", true)] {
+        let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+        assert_eq!(cfg.inkling().pf_moe_dp4a, enabled);
+    }
+    assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
     assert!(unknown_env_warnings_from([key]).is_empty());
 }

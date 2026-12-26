@@ -10,6 +10,7 @@ mod load;
 mod residency;
 mod residency_tiers;
 mod paged_host;
+mod paged_wave;
 mod cold_pool;
 mod expert_copy;
 mod graphs;
@@ -24,6 +25,9 @@ mod chunk_pool;
 mod chunk_reserve;
 mod chunk_moe;
 mod chunk_visit;
+mod chunk_macro;
+mod chunk_macro_dp4a;
+mod chunk_macro_io;
 mod decode;
 mod spec;
 mod ngram;
@@ -225,14 +229,22 @@ impl InklingEngine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn prefill(&mut self, ids: &[u32]) -> Result<()> {
+        self.prefill_interruptible(ids, &|| false)
+    }
+
+    /// Prefill prompt tokens (state only, no head), polling `cancelled`
+    /// between macro-blocks and visits so disconnects abort promptly while
+    /// keeping the full prompt available to layer-major macro-blocking.
+    pub(super) fn prefill_interruptible(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
         self.ngram.extend(ids);
         if self.chunk_active() {
-            return self.prefill_chunked(ids);
+            return self.prefill_chunked_interruptible(ids, cancelled);
         }
         for &id in ids {
+            self.check_prefill_cancelled(cancelled)?;
             self.feed(id, Head::No)?;
         }
         Ok(())

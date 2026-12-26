@@ -10,14 +10,53 @@ use super::ffi::{
 };
 use super::helpers::f32s;
 use super::paged_host::AdmitPolicy;
+use super::paged_wave::{allow_lookahead_prefetch, host_ram_reserve_bytes};
 use super::InklingEngine;
 
+pub(super) const ALL_128: [usize; 128] = {
+    let mut a = [0usize; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        a[i] = i;
+        i += 1;
+    }
+    a
+};
+
+pub(super) fn group_router_ids(rb: &[f32], c: usize) -> Result<(Vec<Vec<usize>>, [usize; 128])> {
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); 128];
+    let mut pair_counts = [0usize; 128];
+    for t in 0..c {
+        let base = t * 16;
+        for s in 0..8 {
+            let e = f32::to_bits(rb[base + 8 + s]) as usize;
+            if e >= 128 {
+                return Err(Error::Invalid("router expert id out of range".into()));
+            }
+            groups[e].push(t * 8 + s);
+            pair_counts[e] += 1;
+        }
+    }
+    Ok((groups, pair_counts))
+}
+
 impl InklingEngine {
+    pub(super) fn prefetch_next_layer_experts(&self, layer_ix: usize, next_layer: Option<usize>) {
+        if let Some(nl) = next_layer {
+            if nl != layer_ix && self.pool.is_paged()
+                && allow_lookahead_prefetch(crate::smart_mem::available_bytes(), host_ram_reserve_bytes())
+            {
+                self.pool.prefetch_experts(nl, &ALL_128);
+            }
+        }
+    }
+
     #[expect(clippy::too_many_lines, reason = "one grouped MoE pass over the chunk")]
     pub(super) fn chunk_moe(
         &mut self,
         ch: &mut ChunkScratch,
         layer_ix: usize,
+        next_layer: Option<usize>,
         c: usize,
         cache: &mut PoolCache,
     ) -> Result<()> {
@@ -31,26 +70,12 @@ impl InklingEngine {
         cp_add(2, t0);
         let t1 = Instant::now();
         let rb = f32s(&pin.as_slice()[..c * 16 * 4]);
-        let mut groups: Vec<Vec<usize>> = vec![Vec::new(); 128];
-        for t in 0..c {
-            let base = t * 16;
-            for s in 0..8 {
-                let e = f32::to_bits(rb[base + 8 + s]) as usize;
-                if e >= 128 {
-                    return Err(Error::Invalid("router expert id out of range".into()));
-                }
-                groups[e].push(t * 8 + s);
-            }
-        }
+        let (groups, pair_counts) = group_router_ids(&rb, c)?;
         let total_rows = c * 8;
         if total_rows > ch.max_rows {
             return Err(Error::Invalid("MoE row count exceeds chunk scratch".into()));
         }
         let nc = moe_nc(c);
-        let mut pair_counts = [0usize; 128];
-        for (e, pairs) in groups.iter().enumerate() {
-            pair_counts[e] = pairs.len();
-        }
         // Promote hot experts on self.stream so the single `hot` wave below
         // runs without fragmenting pf_group_ch2_kernel into extra launches.
         let _ = cache.plan_layer(&mut self.pool, self.stream.raw(), layer_ix, &pair_counts)?;
@@ -82,6 +107,7 @@ impl InklingEngine {
         CS[4].fetch_add(hot.len() as u64, std::sync::atomic::Ordering::Relaxed);
         CS[5].fetch_add(cold.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let cold_waves: Vec<Vec<usize>> = cold.chunks(per_buf).map(|s| s.to_vec()).collect();
+        self.prefetch_next_layer_experts(layer_ix, next_layer);
         // Prefetch the first cold wave on h2d while `hot` computes on self.stream.
         if let Some(w0) = cold_waves.first() {
             self.prefetch_wave(ch, layer_ix, w0, 0, stride_l, cache)?;
@@ -131,7 +157,7 @@ impl InklingEngine {
         Ok(())
     }
 
-    fn prefetch_wave(
+    pub(super) fn prefetch_wave(
         &mut self,
         ch: &ChunkScratch,
         layer_ix: usize,
@@ -143,20 +169,24 @@ impl InklingEngine {
         let stage = ch.stage.ok_or_else(|| Error::Invalid("stage missing".into()))?;
         self.pool.prefetch_experts(layer_ix, wave);
         let h2d = self.pool.h2d.raw();
+        let mut items = Vec::with_capacity(wave.len());
+        let mut total_bytes = 0u64;
         for (j, &e) in wave.iter().enumerate() {
             let g = self.pool.geom[layer_ix][e];
             // SAFETY: buffer index and slot stay inside the staging arena.
             let dst = unsafe { stage.as_ptr().add(buf_idx * ch.stage_buf_bytes + j * stride_l) };
-            self.pool.copy_expert_h2d(layer_ix, e, dst, h2d, AdmitPolicy::Scan)?;
-            CS[0].fetch_add(g.bytes as u64, std::sync::atomic::Ordering::Relaxed);
-            CS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            cache.fill_bytes = cache.fill_bytes.saturating_add(g.bytes as u64);
+            items.push((e, dst));
+            total_bytes = total_bytes.saturating_add(g.bytes as u64);
         }
+        self.pool.copy_wave_h2d(layer_ix, &items, h2d, AdmitPolicy::Scan)?;
+        CS[0].fetch_add(total_bytes, std::sync::atomic::Ordering::Relaxed);
+        CS[2].fetch_add(wave.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        cache.fill_bytes = cache.fill_bytes.saturating_add(total_bytes);
         Ok(())
     }
 
     #[expect(clippy::too_many_lines, reason = "one wave's metadata build and grouped launches")]
-    fn launch_moe_wave(
+    pub(super) fn launch_moe_wave(
         &mut self,
         ch: &mut ChunkScratch,
         layer_ix: usize,

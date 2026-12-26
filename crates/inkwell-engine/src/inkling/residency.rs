@@ -6,7 +6,7 @@ use super::weights::{rate_of, nky_of, ProjGeom, ExpertGeom};
 use super::scratch::{OwnedAllocs, OwnedPinned};
 use super::expert_copy::{fill_layer, CacheDrop};
 use super::helpers::{fused_dev_pager, FUSED_MOE};
-use super::paged_host::{AdmitPolicy, PagedHost};
+use super::paged_host::PagedHost;
 use super::residency_tiers::plan_tiered_pool;
 use crate::expert_fill::{fill_layers, ExpertIndex, InklingHostMode};
 use crate::inkling_host_pager::HostTierPager;
@@ -444,28 +444,6 @@ impl ExpertPool {
     pub(super) fn prefetch_experts(&self, layer: usize, experts: &[usize]) {
         if let HostBacking::Paged(ph) = &self.host {
             ph.prefetch_experts(layer, experts);
-        }
-    }
-
-    /// Copy expert `(layer, expert)` from host backing into device address
-    /// `dst_vram` on `stream` (used by chunked prefill).
-    pub(super) fn copy_expert_h2d(
-        &mut self,
-        layer: usize,
-        expert: usize,
-        dst_vram: *mut u8,
-        stream: sys::cudaStream_t,
-        admit: AdmitPolicy,
-    ) -> Result<()> {
-        let g = self.geom[layer][expert];
-        match &mut self.host {
-            HostBacking::Pinned(blobs) => {
-                // SAFETY: `blobs[layer]` covers `g.host_off..g.host_off + g.bytes`
-                // and `dst_vram` covers `g.bytes` in device memory.
-                let src = unsafe { blobs[layer].as_const_ptr().add(g.host_off) };
-                sys::memcpy_async(dst_vram.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, stream)
-            }
-            HostBacking::Paged(ph) => ph.copy_expert_h2d(layer, expert, &g, dst_vram, stream, admit),
         }
     }
 

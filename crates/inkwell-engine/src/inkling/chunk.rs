@@ -30,6 +30,11 @@ pub(super) fn cp_add(i: usize, t: Instant) {
 pub(super) const EMB: usize = 2304;
 pub(super) const BANK_SLOTS: usize = 8;
 pub(super) const MOE_STAGE_SLOTS: usize = 32;
+/// Elements needed in `xh_dense` for `exl3::gemm_pf` to take the `dp4a` path
+/// (`m * k * (4 + 1 + 0.25)` bytes = `m * (k + k/4 + k/16)` f32s).
+pub(super) const fn dp4a_xh_elems(c: usize, k: usize) -> usize {
+    c * (k + k / 4 + k / 16)
+}
 pub(super) fn moe_nc(c: usize) -> usize {
     if c <= 40 {
         4
@@ -174,7 +179,7 @@ impl ChunkScratch {
         // inside each visit. Aliasing them permanently shrinks ChunkScratch
         // by ~55 MB at c=256 (+~26 resident experts) with zero invalidation.
         let x_batch = tx.f32((max_pad_rows * EMB).max(c * (24 * 1025 + 64)))?;
-        let xh_rows = tx.f32((max_pad_rows * EMB).max(c * (3072 + 1024 + 1024 + 384 + 3072 + 3072 + 2304 + 3072 + 3072)))?;
+        let xh_rows = tx.f32((max_pad_rows * EMB).max(c * (3072 + 1024 + 1024 + 384 + 3072 + 3072 + 2304 + 4096 + 3072)))?;
         let t_rows = tx.f32((max_pad_rows * EMB).max(c * 3 * EMB))?;
         let mut xh_off = 0usize;
         let mut take_xh = |elems: usize| -> DeviceSlice {
@@ -203,7 +208,7 @@ impl ChunkScratch {
             gate_lin: take_xh(c * 3072),
             attn_out: take_xh(c * 3072),
             wo_out: take_xh(c * 2304),
-            xh_dense: take_xh(c * 3072),
+            xh_dense: take_xh(c * 4096),
             t_dense: take_xh(c * 3072),
             dynkv: slab(&x_batch, c * 24 * 1025, c * 64),
             bias: slab(&x_batch, 0, c * 24 * 1025),
@@ -300,9 +305,13 @@ impl InklingEngine {
         }
     }
 
-    /// Chunked prefill entry point: processes `ids` in slices up to the
-    /// configured chunk size.
-    pub(super) fn prefill_chunked(&mut self, ids: &[u32]) -> Result<()> {
+    /// Chunked prefill entry point: processes `ids` in macro-blocks (or
+    /// single chunks) while polling `cancelled` between visits and blocks.
+    pub(super) fn prefill_chunked_interruptible(
+        &mut self,
+        ids: &[u32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let Some(mut ch) = self.chunk.take() else {
             return Err(Error::Invalid("chunk prefill scratch missing".into()));
         };
@@ -317,7 +326,7 @@ impl InklingEngine {
                 return Err(e);
             }
         };
-        let result = self.prefill_chunked_inner(&mut ch, ids, &mut cache);
+        let result = self.prefill_chunked_inner(&mut ch, ids, &mut cache, cancelled);
         let writeback = (|| -> Result<()> {
             self.stream.synchronize()?;
             self.pool.h2d.synchronize()?;
@@ -395,21 +404,9 @@ impl InklingEngine {
         ch: &mut ChunkScratch,
         ids: &[u32],
         cache: &mut PoolCache,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
-        let chunk_size = ch.c;
-        let limit = self.max_ctx.min(self.cfg.ctx_train as usize);
-        for part in ids.chunks(chunk_size) {
-            let room = limit.saturating_sub(self.pos as usize);
-            if room == 0 {
-                return Err(Error::Invalid("context exhausted".into()));
-            }
-            if part.len() > room {
-                self.prefill_slice(ch, &part[..room], cache)?;
-                return Err(Error::Invalid("context exhausted".into()));
-            }
-            self.prefill_slice(ch, part, cache)?;
-        }
-        Ok(())
+        self.prefill_chunked_dispatch(ch, ids, cache, cancelled)
     }
 
 
@@ -472,11 +469,13 @@ impl InklingEngine {
         c: usize,
     ) -> Result<()> {
         let x_s = x.range(0, c * w.k * 4);
-        let xh = ch.xh_dense.range(0, c * w.k * 4);
+        let xh_had = ch.xh_dense.range(0, c * w.k * 4);
+        let xh_need = dp4a_xh_elems(c, w.k) * 4;
+        let xh_gemm = if xh_need <= ch.xh_dense.len() { ch.xh_dense.range(0, xh_need) } else { xh_had };
         let t_s = ch.t_dense.range(0, c * w.n * 4);
         let out_s = out.range(0, c * w.n * 4);
-        exl3::had_in_pf(&x_s, &w.suh, &xh, c, w.k, &self.stream)?;
-        exl3::gemm_pf(&w.trel, &xh, &t_s, c, w.k, w.n, w.rate, &self.stream)?;
+        exl3::had_in_pf(&x_s, &w.suh, &xh_had, c, w.k, &self.stream)?;
+        exl3::gemm_pf(&w.trel, &xh_gemm, &t_s, c, w.k, w.n, w.rate, &self.stream)?;
         exl3::had_out_pf(&t_s, &w.svh, &out_s, c, w.n, &self.stream)
     }
 }

@@ -68,7 +68,7 @@ pub(super) struct PagedHost {
     /// Multi-threaded byte-copy pool for parallel `SmartMemory` staging waves.
     pub(super) copy_pool: crate::smart_mem::fill::CopyPool,
     /// Persistent cold-SSD reader pool (eliminates per-visit `thread::scope` spawns).
-    cold_pool: ColdReadPool,
+    pub(super) cold_pool: ColdReadPool,
     promote_ticks: u64,
     pending_promote: Vec<usize>,
 }
@@ -389,34 +389,6 @@ impl PagedHost {
         let _ = (layer, experts);
     }
 
-    /// Copy expert `(layer, expert)` into device address `dst_vram` on `stream`.
-    pub(super) fn copy_expert_h2d(
-        &mut self,
-        layer: usize,
-        expert: usize,
-        g: &ExpertGeom,
-        dst_vram: *mut u8,
-        stream: sys::cudaStream_t,
-        admit: AdmitPolicy,
-    ) -> Result<()> {
-        let key = (u32::try_from(layer).unwrap_or(0), u32::try_from(expert).unwrap_or(0));
-        if let Some(sm) = self.smart.as_mut() {
-            sm.reap_direct()?;
-            if sm.has_direct_hit(key) {
-                if let Some(lease) = sm.lease_direct(key) {
-                    // SAFETY: `dst_vram` covers `g.bytes` in device memory.
-                    let tr = unsafe { lease.enqueue_finish_raw(dst_vram, 0, g.bytes, stream)? };
-                    sm.retain_direct(tr);
-                    return Ok(());
-                }
-            }
-        }
-        let slot = self.fetch_into_staging(layer, expert, g, admit)?;
-        let src = self.stage_ptr(slot);
-        sys::memcpy_async(dst_vram.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, stream)?;
-        self.record_staging_event(slot, stream)
-    }
-
     /// Return `(mode_label, resident_experts, ssd_reads)` for telemetry.
     pub(super) fn telemetry(&self) -> (&'static str, usize, u64) {
         let (mode, resident) = self.smart.as_ref().map_or(("ssd", 0), |s| ("smart", s.resident()));
@@ -470,13 +442,17 @@ fn fill_expert_dst(
     md.prefetch_tensors(entries.iter());
     copy_expert_from_entries(md, entries, &g.off, dst)?;
     pager.ssd_reads = pager.ssd_reads.saturating_add(1);
-    if let Some(sm) = smart.as_mut() {
-        let _ = match admit {
+    let admitted = if let Some(sm) = smart.as_mut() {
+        match admit {
             AdmitPolicy::Decode => sm.admit(key, dst),
             AdmitPolicy::Scan => sm.admit_scan(key, dst),
-        };
+        }
+    } else {
+        false
+    };
+    if super::paged_wave::should_drop_cold_pages(admitted, smart.is_some()) {
+        md.advise_dontneed_tensors(entries.iter());
     }
-    md.advise_dontneed_tensors(entries.iter());
     Ok(())
 }
 

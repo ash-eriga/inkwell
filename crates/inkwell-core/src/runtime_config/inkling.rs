@@ -96,11 +96,17 @@ pub struct InklingConfigPolicy {
     pub rms_mul3: bool,
     /// Chunked Inkling prefill size in tokens; 0 disables the chunked path.
     pub prefill_chunk: usize,
+    /// Layer-major multi-chunk prefill macro-block cap in chunks; 1 disables macro-blocking.
+    pub prefill_macro: usize,
+    /// Use pooled cross-chunk `dp4a` INT8 `MoE` GEMMs in macro-block prefill (`INKWELL_INK_PF_MOE_DP4A`).
+    pub pf_moe_dp4a: bool,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let present = |key| input.present(key);
     let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=256)?.unwrap_or(256);
+    let prefill_macro = input.bounded("INKWELL_INK_PREFILL_MACRO", 1..=64)?.unwrap_or(16);
+    let pf_moe_dp4a = input.switch_default_on("INKWELL_INK_PF_MOE_DP4A")?;
     Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
@@ -138,5 +144,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                 },
                 rms_mul3: !present("INKWELL_NO_RMS_MUL3"),
                 prefill_chunk,
+                prefill_macro,
+                pf_moe_dp4a,
             })
 }

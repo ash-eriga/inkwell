@@ -93,6 +93,13 @@ impl InklingEngine {
 
     /// Prefill every prompt token but the last, without logits.
     fn prefill_head(&mut self, head: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
+        if head.is_empty() {
+            return Ok(());
+        }
+        if self.chunk_active() {
+            self.check_prefill_cancelled(cancelled)?;
+            return self.prefill_interruptible(head, cancelled);
+        }
         let step = self.prefill_step_len().max(1);
         for part in head.chunks(step) {
             self.check_prefill_cancelled(cancelled)?;
@@ -107,7 +114,7 @@ impl InklingEngine {
         self.step_logits(last)
     }
 
-    fn check_prefill_cancelled(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    pub(super) fn check_prefill_cancelled(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
         if !cancelled() { return Ok(()); }
         self.stream.synchronize()?;
         Err(Error::Cancelled)

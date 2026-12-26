@@ -452,6 +452,15 @@ impl SmartMemory {
 
     pub(crate) fn resident(&self) -> usize { self.keys.len() }
 
+    /// Bytes held in evictable anonymous `SmartMemory` slab slots (excludes
+    /// direct-pinned slots already deducted from `MemAvailable`).
+    pub(crate) fn reclaimable_bytes(&self) -> usize {
+        self.keys
+            .len()
+            .saturating_sub(self.direct.resident_slots())
+            .saturating_mul(self.slab.stride)
+    }
+
     pub(crate) fn audit(&self, gpu: impl Iterator<Item = Key>) -> (usize, usize, usize, usize, usize, usize) {
         let (gpu, shared) = gpu.fold((0, 0), |(count, shared), key| {
             (count + 1, shared + usize::from(self.keys.contains_key(&key)))

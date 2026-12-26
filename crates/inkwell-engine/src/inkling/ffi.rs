@@ -331,6 +331,26 @@ unsafe extern "C" {
         ncols: i32,
         stream: sys::cudaStream_t,
     );
+    pub(super) fn inkwell_prefill_wsum_pairs(
+        dn: *const f32,
+        route: *const f32,
+        pair_mask: *const u8,
+        out: *mut f32,
+        c: i32,
+        ncols: i32,
+        stream: sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+    pub(super) fn inkwell_prefill_scatter_wadd_slabs(
+        dn: *const f32,
+        slabs: *const u64,
+        chunk_idx: *const i32,
+        tok_idx: *const i32,
+        weights: *const f32,
+        m: i32,
+        ncols: i32,
+        stream: sys::cudaStream_t,
+    );
 
     pub(super) fn inkwell_prefill_had_in_rows(
         x: *const f32,
