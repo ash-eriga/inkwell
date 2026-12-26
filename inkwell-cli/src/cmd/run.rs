@@ -11,11 +11,24 @@ pub(crate) fn load_config() -> Result<config::UserConfig, CliError> {
     config::UserConfig::load().map_err(setup_error)
 }
 
+pub(crate) fn validate_profile_for_session(
+    profile: config::MachineProfile,
+    session: crate::hardware::SessionKind,
+) -> Result<(), CliError> {
+    if profile == config::MachineProfile::Dedicated && session == crate::hardware::SessionKind::Desktop {
+        return Err(CliError::Usage(
+            "Dedicated / Headless profile cannot run inside an active desktop session (WAYLAND_DISPLAY, DISPLAY, or XDG_CURRENT_DESKTOP detected). Use `--profile desktop` (1024 MiB free VRAM) or configure a Custom profile.".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn profile(args: &[String]) -> Result<(), CliError> {
     let mut cfg = load_config()?;
     if let Some(value) = args.first().filter(|v| v.as_str() != "show") {
         let profile = config::MachineProfile::parse(value)
             .ok_or_else(|| CliError::Usage("profile expects desktop, dedicated, or show".into()))?;
+        validate_profile_for_session(profile, crate::hardware::session_kind())?;
         cfg.machine_profile = profile;
         cfg.resources = profile.resources();
         cfg.save().map_err(setup_error)?;
@@ -48,6 +61,7 @@ pub(crate) fn configured_args(args: &[String], mut cfg: config::UserConfig) -> R
         }
         index += 1;
     }
+    validate_profile_for_session(cfg.machine_profile, crate::hardware::session_kind())?;
     cfg.apply_env_defaults();
     Ok((filtered, cfg))
 }

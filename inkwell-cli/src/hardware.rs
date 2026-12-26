@@ -33,8 +33,24 @@ pub(crate) fn assess_fit(hw: &Hardware, kind: inkwell_core::ModelKind, size_gib:
     else { "✓ Fits (paged MoE)" }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionKind {
+    Desktop,
+    Headless,
+}
+
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+pub(crate) fn session_kind() -> SessionKind {
+    if ["WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP"].iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+    {
+        SessionKind::Desktop
+    } else {
+        SessionKind::Headless
+    }
+}
+
 impl Hardware {
-    #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
     pub(crate) fn probe() -> Self {
         let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         #[cfg(feature = "cuda")]
@@ -45,8 +61,7 @@ impl Hardware {
         #[cfg(not(feature = "cuda"))]
         let gpu = None;
         Self {
-            desktop: ["WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP"].iter()
-                .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())),
+            desktop: session_kind() == SessionKind::Desktop,
             ram_total: meminfo(&text, "MemTotal:"),
             ram_available: meminfo(&text, "MemAvailable:"),
             gpu,

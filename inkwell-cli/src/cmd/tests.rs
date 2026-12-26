@@ -570,3 +570,45 @@ fn bench_summary_ignores_warmup() {
         assert_eq!(super::run::resolve_prompt(&opts, prompt).unwrap(), "from file");
         std::fs::remove_file(path).unwrap();
     }
+
+    #[test]
+    fn validate_profile_for_session_blocks_dedicated_on_desktop() {
+        use config::MachineProfile::{Custom, Dedicated, MainDesktop};
+        use crate::hardware::SessionKind::{Desktop, Headless};
+        assert!(super::run::validate_profile_for_session(Dedicated, Desktop).is_err());
+        assert!(super::run::validate_profile_for_session(Dedicated, Headless).is_ok());
+        assert!(super::run::validate_profile_for_session(MainDesktop, Desktop).is_ok());
+        assert!(super::run::validate_profile_for_session(Custom, Desktop).is_ok());
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+    fn configured_args_blocks_dedicated_in_desktop_session() {
+        const CHILD: &str = "INKWELL_TEST_DEDICATED_GUARD_CHILD";
+        if let Ok(mode) = std::env::var(CHILD) {
+            let res = super::run::configured_args(
+                &args(&["--profile", "dedicated"]),
+                config::UserConfig::default(),
+            );
+            if mode == "desktop" {
+                let err = res.expect_err("dedicated must be rejected in desktop session");
+                assert!(matches!(err, CliError::Usage(_)));
+            } else {
+                let (_, cfg) = res.expect("dedicated must be accepted in headless session");
+                assert_eq!(cfg.machine_profile, config::MachineProfile::Dedicated);
+            }
+            return;
+        }
+        for mode in ["desktop", "headless"] {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "cmd::tests::configured_args_blocks_dedicated_in_desktop_session"])
+                .env(CHILD, mode)
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("DISPLAY")
+                .env_remove("XDG_CURRENT_DESKTOP");
+            if mode == "desktop" {
+                cmd.env("WAYLAND_DISPLAY", "wayland-1");
+            }
+            assert!(cmd.status().unwrap().success(), "mode={mode}");
+        }
+    }
