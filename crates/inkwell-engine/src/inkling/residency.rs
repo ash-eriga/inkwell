@@ -37,7 +37,7 @@ pub(super) fn pool_bytes(slot_stride: usize) -> usize {
         let room = info.map_or(usize::MAX, |i| i.free_mem.saturating_sub(POOL_TABLE_HEADROOM));
         return (mib << 20).min(cap).min(room);
     }
-    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1504) << 20;
+    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1000) << 20;
     let free = info.map_or(0, |i| i.free_mem);
     // Keep at least `reserve` (and a 160 MiB floor for driver/graph-capture
     // pools) so a failed pool alloc never aborts the load.

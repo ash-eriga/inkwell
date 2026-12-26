@@ -90,7 +90,7 @@ pub(super) fn prepare_ragged_paged(
 
     let mut m1_jobs = [H2dJob::default(); MAX_U];
     let mut n_m1 = 0usize;
-    let mut dn_jobs = [DownJob::default(); MAX_U];
+    let mut dn_jobs: [DownJob; MAX_U] = std::array::from_fn(|_| DownJob::default());
     let mut n_dn = 0usize;
     let mut overflows = [OverflowSlot::Ring(0); MAX_U];
     let mut n_ov = 0usize;
@@ -108,6 +108,7 @@ pub(super) fn prepare_ragged_paged(
         };
         let lgeom = &pool.geom[layer_ix];
         if let Some(smart) = ph.smart.as_mut() {
+            smart.reap_direct()?;
             smart.sample(crate::smart_mem::Sample::Throttled);
         }
 
@@ -212,21 +213,25 @@ pub(super) fn prepare_ragged_paged(
             ph.prefetch_experts(layer_ix, &miss_ids[..n_miss]);
         }
 
+        let l_u32 = u32::try_from(layer_ix).unwrap_or(0);
+        let is_direct = |expert: usize| {
+            ph.smart.as_ref().is_some_and(|sm| sm.has_direct_hit((l_u32, u32::try_from(expert).unwrap_or(0))))
+        };
         let mut total_aligned = 0usize;
-        for j in &hi_jobs[..n_hi] {
-            total_aligned = total_aligned.saturating_add(lgeom[j.expert].bytes.next_multiple_of(256).max(256));
-        }
-        for j in &m1_jobs[..n_m1] {
-            total_aligned = total_aligned.saturating_add(lgeom[j.expert].bytes.next_multiple_of(256).max(256));
+        let mut n_staged_h2d = 0usize;
+        for j in hi_jobs[..n_hi].iter().chain(m1_jobs[..n_m1].iter()) {
+            if !is_direct(j.expert) {
+                total_aligned = total_aligned.saturating_add(lgeom[j.expert].bytes.next_multiple_of(256).max(256));
+                n_staged_h2d += 1;
+            }
         }
         for &e in &host_ovs[..n_host_ov] {
             total_aligned = total_aligned.saturating_add(lgeom[e].bytes.next_multiple_of(256).max(256));
         }
-        let n_h2d = n_hi + n_m1;
         has_hi_h2d = n_hi > 0;
         has_m1_h2d = n_m1 > 0;
-        has_any_h2d = n_h2d > 0;
-        let two_stage = (n_h2d + n_host_ov.min(ph.stage_slots)) <= ph.stage_slots
+        has_any_h2d = n_hi > 0 || n_m1 > 0;
+        let two_stage = (n_staged_h2d + n_host_ov.min(ph.stage_slots)) <= ph.stage_slots
             && total_aligned <= ph.stage.len();
 
         let h2d = pool.h2d.raw();
@@ -244,6 +249,17 @@ pub(super) fn prepare_ragged_paged(
                 // Rare > 48 MiB visit fallback: full blob copy immediately.
                 for j in hi_jobs[..n_hi].iter().chain(m1_jobs[..n_m1].iter()) {
                     let g = &lgeom[j.expert];
+                    let key = (l_u32, u32::try_from(j.expert).unwrap_or(0));
+                    if ph.smart.as_ref().is_some_and(|sm| sm.has_direct_hit(key)) {
+                        if let Some(lease) = ph.smart.as_mut().and_then(|sm| sm.lease_direct(key)) {
+                            // SAFETY: `j.dst` covers `g.bytes` in device memory.
+                            let tr = unsafe { lease.enqueue_finish_raw(j.dst, 0, g.bytes, h2d)? };
+                            if let Some(sm) = ph.smart.as_mut() {
+                                sm.retain_direct(tr);
+                            }
+                            continue;
+                        }
+                    }
                     let slot = ph.fetch_into_staging(layer_ix, j.expert, g, j.admit)?;
                     sys::memcpy_async(j.dst.cast(), ph.stage_ptr(slot).cast(), g.bytes, sys::MEMCPY_H2D, h2d)?;
                     ph.record_staging_event(slot, h2d)?;

@@ -16,6 +16,9 @@ use crate::smart_mem::{Sample, SmartMemory};
 
 /// Cap on the pinned H2D staging ring used in `HostBacking::Paged` mode.
 const PAGED_STAGE_CAP_BYTES: usize = 48 << 20;
+/// Compact 4 KiB-aligned direct-pinned block stride (2624 KiB = 2.5625 MiB).
+/// Covers 89.6% of Inkling experts and fits +51% more pinned experts per MiB.
+const PAGED_DIRECT_PIN_STRIDE: usize = 2_686_976;
 /// Number of lightweight circular byte-range descriptors sharing the 48 MiB ring.
 /// At ~1.7 MiB average expert size, the ring holds ~28 concurrent experts.
 const MAX_RING_DESCS: usize = 36;
@@ -66,6 +69,8 @@ pub(super) struct PagedHost {
     pub(super) copy_pool: crate::smart_mem::fill::CopyPool,
     /// Persistent cold-SSD reader pool (eliminates per-visit `thread::scope` spawns).
     cold_pool: ColdReadPool,
+    promote_ticks: u64,
+    pending_promote: Vec<usize>,
 }
 
 impl PagedHost {
@@ -95,31 +100,34 @@ impl PagedHost {
             HostRam::Off => "off".to_owned(),
             HostRam::Megabytes(mib) => mib.to_string(),
         };
-        // 0 direct pinned slots: never call `configure_direct`, so 100% of
-        // host-cached experts live in evictable anonymous `SmartRamSlab` and
-        // shrink immediately under desktop RAM/PSI pressure.
-        let smart = SmartMemory::new(&host_ram_str, n_layers * 128, slot_stride);
+        let mut smart = SmartMemory::new(&host_ram_str, n_layers * 128, slot_stride);
+        if let Some(ref mut sm) = smart {
+            if host_ram_mb != HostRam::Off {
+                let mut cap = inkwell_core::runtime_config::RuntimeConfig::global()
+                    .ok()
+                    .and_then(|c| c.inkling().expert_policy.smart_pinned_mib)
+                    .unwrap_or(768);
+                if let HostRam::Megabytes(m) = host_ram_mb { cap = cap.min(m); }
+                if cap > 0 {
+                    sm.configure_direct_with_stride(Some(cap), PAGED_DIRECT_PIN_STRIDE.min(slot_stride));
+                }
+            }
+        }
         let stage_cap = PAGED_STAGE_CAP_BYTES.max(slot_stride);
         let stage = mem.pin_host(stage_cap)?;
         let ring = (0..MAX_RING_DESCS)
             .map(|_| Ok(RingSlot { off: 0, end: 0, ev: CudaEvent::dependency()?, armed: false }))
             .collect::<Result<Vec<_>>>()?;
         Ok(Box::new(Self {
-            md,
-            entries,
-            smart,
-            pager,
-            stage,
-            stage_stride: slot_stride,
-            stage_slots: MAX_RING_DESCS,
-            ring,
-            ring_head: 0,
-            ring_next: 0,
+            md, entries, smart, pager, stage, stage_stride: slot_stride,
+            stage_slots: MAX_RING_DESCS, ring, ring_head: 0, ring_next: 0,
             overflow_extra: Vec::new(),
             copy_pool: crate::smart_mem::fill::CopyPool::new(4)
                 .or_else(|_| crate::smart_mem::fill::CopyPool::new(1))
                 .map_err(Error::Io)?,
             cold_pool: ColdReadPool::new(3),
+            promote_ticks: 0,
+            pending_promote: Vec::new(),
         }))
     }
 
@@ -203,6 +211,31 @@ impl PagedHost {
             self.md.advise_dontneed_tensors(unsafe { (*j.entries).iter() });
         }
         Ok(())
+    }
+
+    /// Queue a slab slot for deferred promotion into the direct-pinned tier.
+    /// Warmup slots (`has_free_direct`) are all promoted; once full, accept
+    /// at most one swap per 8 ticks so `swap_pin` never thrashes TLBs.
+    pub(super) fn note_promote(&mut self, slot: usize) {
+        if !self.smart.as_ref().is_some_and(|sm| sm.can_pin_slot(slot)) {
+            return;
+        }
+        let free = self.smart.as_ref().is_some_and(SmartMemory::has_free_direct);
+        if free || (self.pending_promote.is_empty() && self.promote_ticks.is_multiple_of(8)) {
+            self.pending_promote.push(slot);
+        }
+    }
+
+    /// Run deferred direct-pinned promotions after `ev_dn` (while GPU computes).
+    pub(super) fn flush_deferred_promote(&mut self) {
+        self.promote_ticks = self.promote_ticks.wrapping_add(1);
+        if let Some(sm) = self.smart.as_mut() {
+            for slot in self.pending_promote.drain(..) {
+                sm.promote_if_hot(slot);
+            }
+        } else {
+            self.pending_promote.clear();
+        }
     }
 
     /// Admit cold experts already residing in staging slots into `SmartMemory`.
@@ -366,6 +399,18 @@ impl PagedHost {
         stream: sys::cudaStream_t,
         admit: AdmitPolicy,
     ) -> Result<()> {
+        let key = (u32::try_from(layer).unwrap_or(0), u32::try_from(expert).unwrap_or(0));
+        if let Some(sm) = self.smart.as_mut() {
+            sm.reap_direct()?;
+            if sm.has_direct_hit(key) {
+                if let Some(lease) = sm.lease_direct(key) {
+                    // SAFETY: `dst_vram` covers `g.bytes` in device memory.
+                    let tr = unsafe { lease.enqueue_finish_raw(dst_vram, 0, g.bytes, stream)? };
+                    sm.retain_direct(tr);
+                    return Ok(());
+                }
+            }
+        }
         let slot = self.fetch_into_staging(layer, expert, g, admit)?;
         let src = self.stage_ptr(slot);
         sys::memcpy_async(dst_vram.cast(), src.cast(), g.bytes, sys::MEMCPY_H2D, stream)?;
@@ -374,10 +419,7 @@ impl PagedHost {
 
     /// Return `(mode_label, resident_experts, ssd_reads)` for telemetry.
     pub(super) fn telemetry(&self) -> (&'static str, usize, u64) {
-        let (mode, resident) = self
-            .smart
-            .as_ref()
-            .map_or(("ssd", 0), |s| ("smart", s.resident()));
+        let (mode, resident) = self.smart.as_ref().map_or(("ssd", 0), |s| ("smart", s.resident()));
         (mode, resident, self.pager.ssd_reads)
     }
 
@@ -412,10 +454,7 @@ fn fill_expert_dst(
     admit: AdmitPolicy,
     dst: &mut [u8],
 ) -> Result<()> {
-    let key = (
-        u32::try_from(layer).unwrap_or(0),
-        u32::try_from(expert).unwrap_or(0),
-    );
+    let key = (u32::try_from(layer).unwrap_or(0), u32::try_from(expert).unwrap_or(0));
     if let Some(sm) = smart.as_mut() {
         sm.sample(Sample::Throttled);
         let (hit, _) = sm.copy_hit_deferred(key, dst);

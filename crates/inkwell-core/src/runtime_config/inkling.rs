@@ -60,6 +60,8 @@ pub struct InklingExpertPolicy {
     pub fused: bool,
     /// Enabled when `INKWELL_FUSED_RING` is set.
     pub fused_ring: bool,
+    /// Bounded direct-pinned `SmartMemory` backing cap in MiB for Inkling paged mode; `None` defaults to 2048 MiB, `Some(0)` disables direct pins.
+    pub smart_pinned_mib: Option<usize>,
 }
 
 /// Projection switches.
@@ -109,6 +111,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                     dev_pager: !present("INKWELL_NO_DEV_PAGER"),
                     fused: !present("INKWELL_NO_FUSED"),
                     fused_ring: present("INKWELL_FUSED_RING"),
+                    smart_pinned_mib: input.bounded("INKWELL_INK_SMART_PINNED_MB", 0..=usize::MAX)?,
                 },
                 attention_policy: InklingAttentionPolicy {
                     attn_split: present("INKWELL_ATTN_SPLIT"),

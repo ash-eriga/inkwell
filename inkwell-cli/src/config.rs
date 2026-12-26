@@ -193,12 +193,12 @@ impl UserConfig {
             HostRamBudget::Megabytes(n) => n.to_string(),
         });
         set("INKWELL_Q4_HOST_RAM_RESERVE_MB", r.host_ram_reserve_mib.to_string());
-        // Inkling graph capture and desktop allocations can peak after pool sizing;
-        // dedicated/headless profiles do not need the +384 MiB desktop spike cushion.
-        let pool_reserve_mib = if self.machine_profile == MachineProfile::Dedicated {
-            r.vram_reserve_mib.min(192)
-        } else {
-            r.vram_reserve_mib.saturating_add(384)
+        // Cap Inkling's VRAM pool reserve at 1000 MiB on MainDesktop and
+        // 192 MiB on Dedicated/Headless profiles.
+        let pool_reserve_mib = match self.machine_profile {
+            MachineProfile::Dedicated => r.vram_reserve_mib.min(192),
+            MachineProfile::MainDesktop => r.vram_reserve_mib.min(1000),
+            MachineProfile::Custom => r.vram_reserve_mib,
         };
         set("INKWELL_POOL_RESERVE_MB", pool_reserve_mib.to_string());
         if let Some(drafts) = self.defaults.mtp_drafts {
@@ -269,4 +269,34 @@ fn explicit_environment_wins() {
         .env("INKWELL_Q4_KV_MODE", "fp16_vram").env_remove("INKWELL_Q4_NO_DP")
         .env_remove("INKWELL_Q4_GRAPHS").env_remove("INKWELL_EXL3_PF_DP4A").status().unwrap();
     assert!(status.success());
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+fn profile_pool_reserve_defaults() {
+    const CHILD: &str = "INKWELL_TEST_POOL_RESERVE_CHILD";
+    if let Ok(profile) = std::env::var(CHILD) {
+        let cfg = if profile == "dedicated" {
+            UserConfig {
+                machine_profile: MachineProfile::Dedicated,
+                resources: MachineProfile::Dedicated.resources(),
+                ..UserConfig::default()
+            }
+        } else {
+            UserConfig::default()
+        };
+        cfg.apply_env_defaults();
+        let expected = if profile == "dedicated" { "192" } else { "1000" };
+        assert_eq!(std::env::var("INKWELL_POOL_RESERVE_MB").unwrap(), expected);
+        return;
+    }
+    for profile in ["desktop", "dedicated"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "config::profile_pool_reserve_defaults"])
+            .env(CHILD, profile)
+            .env_remove("INKWELL_POOL_RESERVE_MB")
+            .status()
+            .unwrap();
+        assert!(status.success(), "profile={profile}");
+    }
 }

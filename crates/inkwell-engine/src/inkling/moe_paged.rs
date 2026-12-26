@@ -82,6 +82,7 @@ impl InklingEngine {
             G_FUSED_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let lgeom = &pool.geom[layer_ix];
             if let Some(smart) = ph.smart.as_mut() {
+                smart.reap_direct()?;
                 smart.sample(crate::smart_mem::Sample::Throttled);
             }
             let use_gated = vram_stage.is_some();
@@ -156,9 +157,14 @@ impl InklingEngine {
             if n_miss > 0 {
                 ph.prefetch_experts(layer_ix, &miss_ids[..n_miss]);
             }
+            let l = u32::try_from(layer_ix).unwrap_or(0);
             let mut total_aligned = 0usize;
+            let mut n_staged_h2d = 0usize;
             for &(e, _) in &h2d_jobs[..n_h2d] {
-                total_aligned = total_aligned.saturating_add(lgeom[e].bytes.next_multiple_of(256).max(256));
+                if !ph.smart.as_ref().is_some_and(|sm| sm.has_direct_hit((l, u32::try_from(e).unwrap_or(0)))) {
+                    total_aligned = total_aligned.saturating_add(lgeom[e].bytes.next_multiple_of(256).max(256));
+                    n_staged_h2d += 1;
+                }
             }
             for &e in &host_ov_exps[..n_hov_exp] {
                 total_aligned = total_aligned.saturating_add(lgeom[e].bytes.next_multiple_of(256).max(256));
@@ -167,65 +173,96 @@ impl InklingEngine {
             if has_fills {
                 pool.h2d.wait_event(&pool.ev_cd)?;
                 let h2d = pool.h2d.raw();
-                let l = u32::try_from(layer_ix).unwrap_or(0);
-                if (n_h2d + n_hov_exp) <= ph.stage_slots && total_aligned <= ph.stage.len() {
+                if (n_staged_h2d + n_hov_exp) <= ph.stage_slots && total_aligned <= ph.stage.len() {
                     ph.ensure_contiguous_for_visit(total_aligned);
                     let mut slots = [0usize; 8];
                     let mut is_hit = [false; 8];
+                    let mut leases: [Option<crate::smart_mem::DirectLease>; 8] = std::array::from_fn(|_| None);
                     let mut hit_wave = [(0usize, 0usize, 0usize, 0usize); 8];
                     let mut n_hit = 0usize;
                     let mut cold_jobs = Vec::with_capacity(n_h2d);
-                    for (i, &(e, _)) in h2d_jobs[..n_h2d].iter().enumerate() {
-                        let g = &lgeom[e];
-                        let slot = ph.reserve_staging_slot(g.bytes)?;
-                        slots[i] = slot;
-                        if ph.smart.as_ref().is_some_and(|sm| sm.has_hit((l, u32::try_from(e).unwrap_or(0)))) {
-                            is_hit[i] = true;
-                            hit_wave[n_hit] = (i, e, slot, g.down_off);
-                            n_hit += 1;
-                        } else {
-                            cold_jobs.push((e, slot, AdmitPolicy::Decode));
-                        }
-                    }
-                    if n_hit > 0 {
-                        if let Some(sm) = ph.smart.as_mut() {
-                            for &(_, e, _, _) in &hit_wave[..n_hit] {
-                                let _ = sm.touch_hit_deferred((l, u32::try_from(e).unwrap_or(0)));
-                            }
-                        }
-                        for chunk in hit_wave[..n_hit].chunks(4) {
-                            if let Some(sm) = ph.smart.as_ref() {
-                                let base = ph.stage.as_ptr();
-                                let mut roffs = [0usize; 4];
-                                for (ci, &(_, _, slot, _)) in chunk.iter().enumerate() { roffs[ci] = ph.ring_off(slot); }
-                                ph.copy_pool.copy_wave(chunk.iter().enumerate().map(|(ci, &(_, e, _, len))| {
-                                    let src = &sm.resident_bytes((l, u32::try_from(e).unwrap_or(0)), lgeom[e].bytes)[..len];
-                                    // SAFETY: disjoint byte-packed staging slices covering `len`.
-                                    let dst = unsafe { std::slice::from_raw_parts_mut(base.add(roffs[ci]), len) };
-                                    (src, dst)
-                                }));
-                            }
-                            for &(ji, _, slot, len) in chunk {
-                                sys::memcpy_async(h2d_jobs[ji].1.cast(), ph.stage_ptr(slot).cast(), len, sys::MEMCPY_H2D, h2d)?;
-                            }
-                        }
-                    }
-                    if !cold_jobs.is_empty() {
-                        ph.read_cold_into_staging(layer_ix, lgeom, &cold_jobs)?;
+                    let mut queued_direct = false;
+                    let gu_res = (|| -> Result<()> {
+                        // Tier 0 first: zero-copy direct-pinned gate+up DMA.
                         for (i, &(e, dst)) in h2d_jobs[..n_h2d].iter().enumerate() {
-                            if !is_hit[i] {
-                                sys::memcpy_async(dst.cast(), ph.stage_ptr(slots[i]).cast(), lgeom[e].down_off, sys::MEMCPY_H2D, h2d)?;
+                            let g = &lgeom[e];
+                            let key = (l, u32::try_from(e).unwrap_or(0));
+                            if ph.smart.as_ref().is_some_and(|sm| sm.has_direct_hit(key)) {
+                                if let Some(lease) = ph.smart.as_mut().and_then(|sm| sm.lease_direct(key)) {
+                                    // SAFETY: `dst` covers `g.bytes >= g.down_off`.
+                                    unsafe { lease.enqueue_part_raw(dst, 0, g.down_off, h2d)?; }
+                                    queued_direct = true;
+                                    leases[i] = Some(lease);
+                                    continue;
+                                }
+                            }
+                            let slot = ph.reserve_staging_slot(g.bytes)?;
+                            slots[i] = slot;
+                            if ph.smart.as_ref().is_some_and(|sm| sm.has_hit(key)) {
+                                is_hit[i] = true;
+                                hit_wave[n_hit] = (i, e, slot, g.down_off);
+                                n_hit += 1;
+                            } else {
+                                cold_jobs.push((e, slot, AdmitPolicy::Decode));
                             }
                         }
+                        if n_hit > 0 {
+                            let mut promotes = [0usize; 8];
+                            let mut n_prom = 0usize;
+                            if let Some(sm) = ph.smart.as_mut() {
+                                for &(_, e, _, _) in &hit_wave[..n_hit] {
+                                    if let Some(s) = sm.touch_hit_deferred((l, u32::try_from(e).unwrap_or(0))) {
+                                        promotes[n_prom] = s;
+                                        n_prom += 1;
+                                    }
+                                }
+                            }
+                            for &s in &promotes[..n_prom] { ph.note_promote(s); }
+                            for chunk in hit_wave[..n_hit].chunks(4) {
+                                if let Some(sm) = ph.smart.as_ref() {
+                                    let base = ph.stage.as_ptr();
+                                    let mut roffs = [0usize; 4];
+                                    for (ci, &(_, _, slot, _)) in chunk.iter().enumerate() { roffs[ci] = ph.ring_off(slot); }
+                                    ph.copy_pool.copy_wave(chunk.iter().enumerate().map(|(ci, &(_, e, _, len))| {
+                                        let src = &sm.resident_bytes((l, u32::try_from(e).unwrap_or(0)), lgeom[e].bytes)[..len];
+                                        // SAFETY: disjoint byte-packed staging slices covering `len`.
+                                        let dst = unsafe { std::slice::from_raw_parts_mut(base.add(roffs[ci]), len) };
+                                        (src, dst)
+                                    }));
+                                }
+                                for &(ji, _, slot, len) in chunk {
+                                    sys::memcpy_async(h2d_jobs[ji].1.cast(), ph.stage_ptr(slot).cast(), len, sys::MEMCPY_H2D, h2d)?;
+                                }
+                            }
+                        }
+                        if !cold_jobs.is_empty() {
+                            ph.read_cold_into_staging(layer_ix, lgeom, &cold_jobs)?;
+                            for (i, &(e, dst)) in h2d_jobs[..n_h2d].iter().enumerate() {
+                                if leases[i].is_none() && !is_hit[i] {
+                                    sys::memcpy_async(dst.cast(), ph.stage_ptr(slots[i]).cast(), lgeom[e].down_off, sys::MEMCPY_H2D, h2d)?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })();
+                    if let Err(err) = gu_res {
+                        if queued_direct { let _ = sys::stream_sync(h2d); }
+                        return Err(err);
                     }
                     pool.ev_gu.record(&pool.h2d)?;
-                    // Stage `down`: cold first, then chunked-by-4 hits, then deferred admit.
+                    // Stage `down`: Tier 0 direct-pinned first, cold second, chunked-by-4 hits third.
                     let mut dn_hit = [(0usize, 0usize, 0usize, 0usize); 8];
                     let mut n_dn_hit = 0usize;
                     let mut evicted = [0usize; 8];
                     let mut n_ev = 0usize;
                     for (i, &(e, dst)) in h2d_jobs[..n_h2d].iter().enumerate() {
                         let g = &lgeom[e];
+                        if let Some(lease) = leases[i].take() {
+                            // SAFETY: `dst` covers `g.bytes >= g.down_off`.
+                            let tr = unsafe { lease.enqueue_finish_raw(dst.add(g.down_off), g.down_off, g.bytes - g.down_off, h2d)? };
+                            if let Some(sm) = ph.smart.as_mut() { sm.retain_direct(tr); }
+                            continue;
+                        }
                         if !is_hit[i] {
                             let src = unsafe { ph.stage_ptr(slots[i]).add(g.down_off) };
                             let dst_dn = unsafe { dst.add(g.down_off) };
@@ -277,9 +314,19 @@ impl InklingEngine {
                     if !cold_jobs.is_empty() {
                         ph.admit_staged_cold(layer_ix, lgeom, &cold_jobs);
                     }
+                    ph.flush_deferred_promote();
                 } else {
                     for &(e, dst) in &h2d_jobs[..n_h2d] {
                         let g = &lgeom[e];
+                        let key = (l, u32::try_from(e).unwrap_or(0));
+                        if ph.smart.as_ref().is_some_and(|sm| sm.has_direct_hit(key)) {
+                            if let Some(lease) = ph.smart.as_mut().and_then(|sm| sm.lease_direct(key)) {
+                                // SAFETY: `dst` covers `g.bytes`.
+                                let tr = unsafe { lease.enqueue_finish_raw(dst, 0, g.bytes, h2d)? };
+                                if let Some(sm) = ph.smart.as_mut() { sm.retain_direct(tr); }
+                                continue;
+                            }
+                        }
                         let slot = ph.fetch_into_staging(layer_ix, e, g, AdmitPolicy::Decode)?;
                         sys::memcpy_async(dst.cast(), ph.stage_ptr(slot).cast(), g.bytes, sys::MEMCPY_H2D, h2d)?;
                         ph.record_staging_event(slot, h2d)?;
