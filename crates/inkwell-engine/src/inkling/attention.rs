@@ -180,6 +180,13 @@ impl InklingEngine {
         };
         let is_k8v4 = self.kv_fmt == ink::KvFormat::K8V4;
         let meta_opt = is_k8v4.then(|| &self.kv_m[v]);
+        let k8v4_opt = is_k8v4.then(|| ink::K8v4Quality {
+            hk_rot: self.kv_hk_rot,
+            hv_rot: self.kv_hv_rot,
+            pkv_pat: self.kv_pkv.then(|| &self.kv_pkv_pat[v]),
+            pkv_idx: self.kv_pkv.then(|| &self.kv_pkv_idx[v]),
+            pkv_npat: self.kv_pkv.then(|| &self.kv_pkv_npat[v]),
+        });
         ink::attn_qkvr_prep(
             &self.sc.qkvr_proj,
             3072,
@@ -206,6 +213,7 @@ impl InklingEngine {
             self.cfg.qk_clip,
             self.cfg.rel_clip,
             Some(sink),
+            k8v4_opt,
             stream,
         )?;
         let q_dev = erng(&self.sc.qkvr_out, 0, 3072);
@@ -267,6 +275,7 @@ impl InklingEngine {
                 if is_swa { Some(kvoff_ref) } else { None },
                 st,
                 self.kv_fmt,
+                k8v4_opt,
                 512,
                 ATTN_SCALE,
                 stream,

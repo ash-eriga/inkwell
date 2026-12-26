@@ -61,11 +61,20 @@ pub struct InklingEngine {
     mix_dev: DeviceSlice,
     max_ctx: usize,
     kv_fmt: ink::KvFormat,
+    kv_hk_rot: bool,
+    kv_hv_rot: bool,
+    kv_pkv: bool,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
     /// Per-visit K8V4 metadata buffers (`[8][cap][6]` fp16); empty in FP16 mode.
     kv_m: Vec<DeviceSlice>,
+    /// Per-visit `PatternKV-V4` centroids (`[8][16][128]` f32); empty unless K8V4 + PKV.
+    kv_pkv_pat: Vec<DeviceSlice>,
+    /// Per-visit `PatternKV-V4` pattern ids (`[8][cap]` u8); empty unless K8V4 + PKV.
+    kv_pkv_idx: Vec<DeviceSlice>,
+    /// Per-visit `PatternKV-V4` pattern counts (`[8]` i32); empty unless K8V4 + PKV.
+    kv_pkv_npat: Vec<DeviceSlice>,
     /// per-slot device conv state for the fused prep: K triplets at 0,
     /// V triplets at 3*1024 (channel-major oldest/mid/newest)
     kv_conv: Vec<DeviceSlice>,
@@ -262,6 +271,14 @@ impl InklingEngine {
         for d in self.conv_a.iter().chain(&self.conv_f).chain(&self.kv_conv) {
             sys::memset_async(d.as_ptr().cast(), 0, d.len(), self.stream.raw())
                 .expect("conv state memset");
+        }
+        for d in &self.kv_pkv_npat {
+            sys::memset_async(d.as_ptr().cast(), 0, d.len(), self.stream.raw())
+                .expect("pkv npat memset");
+        }
+        for d in &self.kv_pkv_idx {
+            sys::memset_async(d.as_ptr().cast(), 255, d.len(), self.stream.raw())
+                .expect("pkv idx memset");
         }
         self.stream.synchronize().expect("conv state memset sync");
     }

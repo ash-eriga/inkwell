@@ -38,12 +38,13 @@ fn inkling_kv_bytes_k8v4_scales_with_context() {
     let b32 = inkling_kv_bytes_k8v4(&cfg, 32_768, 128);
     let b64 = inkling_kv_bytes_k8v4(&cfg, 65_536, 128);
     let b128 = inkling_kv_bytes_k8v4(&cfg, 131_072, 128);
-    assert_eq!(b32, 40 * (1152 * 1632 + 204) + 8 * (32_768 * 1632 + 204));
-    assert_eq!(b64, 40 * (1152 * 1632 + 204) + 8 * (65_536 * 1632 + 204));
-    assert_eq!(b128, 40 * (1152 * 1632 + 204) + 8 * (131_072 * 1632 + 204));
-    assert_eq!(b32.div_ceil(1_048_576), 480);
-    assert_eq!(b64.div_ceil(1_048_576), 888);
-    assert_eq!(b128.div_ceil(1_048_576), 1704);
+    let per_visit = |cap: usize| cap * 1640 + 65_996;
+    assert_eq!(b32, 40 * per_visit(1152) + 8 * per_visit(32_768));
+    assert_eq!(b64, 40 * per_visit(1152) + 8 * per_visit(65_536));
+    assert_eq!(b128, 40 * per_visit(1152) + 8 * per_visit(131_072));
+    assert_eq!(b32.div_ceil(1_048_576), 486);
+    assert_eq!(b64.div_ceil(1_048_576), 896);
+    assert_eq!(b128.div_ceil(1_048_576), 1716);
 }
 
 #[test]

@@ -34,6 +34,33 @@ pub const EXACT_MAX_NKV: usize = (48 * 1024 - 33_152) / 12 - 128;
 /// the crossover the Inkwell donor measured on the same shape.
 pub const SPLIT_MIN_NKV: usize = 320;
 
+/// K8V4 rotation and `PatternKV-V4` buffers passed to K8V4 prep and attention kernels.
+#[derive(Debug, Clone, Copy)]
+pub struct K8v4Quality<'a> {
+    /// Apply normalized `H128` to keys before INT8 quant and to queries before attention.
+    pub hk_rot: bool,
+    /// Apply normalized `H128` to values before UINT4 quant and inverse `H128` to attention output.
+    pub hv_rot: bool,
+    /// Mined `PatternKV-V4` centroids (`[hkv][16][128]` f32).
+    pub pkv_pat: Option<&'a DeviceSlice>,
+    /// Per-row `PatternKV-V4` pattern ids (`[hkv][cap]` u8; `255` = raw V).
+    pub pkv_idx: Option<&'a DeviceSlice>,
+    /// Per-head active pattern counts (`[hkv]` i32).
+    pub pkv_npat: Option<&'a DeviceSlice>,
+}
+
+impl Default for K8v4Quality<'_> {
+    fn default() -> Self {
+        Self {
+            hk_rot: true,
+            hv_rot: true,
+            pkv_pat: None,
+            pkv_idx: None,
+            pkv_npat: None,
+        }
+    }
+}
+
 /// KV cache payload format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvFormat {

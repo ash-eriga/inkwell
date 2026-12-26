@@ -245,7 +245,117 @@ __global__ void pf_kv_sconv_kernel(const unsigned short* __restrict__ wk,
     }
 }
 
-// ---- causal 4-tap K/V conv over a chunk + clip/rms + FP16 cache append -----
+// ---- online PatternKV-V4 K-means mining on post-conv RMS-normed V ----------
+
+__device__ __forceinline__ float pf_pkv_v_tok(
+        const float* __restrict__ vproj, const float* __restrict__ dynkv,
+        const float* __restrict__ vw, const float* __restrict__ st,
+        int t, int h, int d, int ch, int hkv, float conv_scale,
+        float* s_red, int hd) {
+    const int c = h * hd + d;
+    const float x0 = (t >= 3) ? vproj[(size_t)(t - 3) * 1024 + c] : st[3 * c + t];
+    const float x1 = (t >= 2) ? vproj[(size_t)(t - 2) * 1024 + c] : st[3 * c + t + 1];
+    const float x2 = (t >= 1) ? vproj[(size_t)(t - 1) * 1024 + c] : st[3 * c + t + 2];
+    const float x3 = vproj[(size_t)t * 1024 + c];
+    float acc = vw[4 * c] * x0 + vw[4 * c + 1] * x1
+              + vw[4 * c + 2] * x2 + vw[4 * c + 3] * x3;
+    if (dynkv) {
+        const int hh = c / (ch / hkv);
+        const float* dyn = dynkv + (size_t)t * 64 + 32;
+        acc += dyn[4 * hh] * x3 + dyn[4 * hh + 1] * x2
+             + dyn[4 * hh + 2] * x1 + dyn[4 * hh + 3] * x0;
+    }
+    const float v = (x3 + acc) * conv_scale;
+    float sq = v * v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+    if ((d & 31) == 0) s_red[d >> 5] = sq;
+    __syncthreads();
+    const float sum_sq = s_red[0] + s_red[1] + s_red[2] + s_red[3];
+    const float scale = rsqrtf(sum_sq / (float)hd + 1e-6f);
+    __syncthreads();
+    return v * scale;
+}
+
+__global__ void __launch_bounds__(128) pf_k8v4_pkv_mine_kernel(
+        const float* __restrict__ vproj, const float* __restrict__ dynkv,
+        const float* __restrict__ vw, const float* __restrict__ state,
+        float* __restrict__ pkv_pat, int* __restrict__ pkv_npat,
+        int C, float conv_scale, int hd, int hkv) {
+    if (C < INK_PKV_MAX_PAT || hd != 128) return;
+    __shared__ float cent[INK_PKV_MAX_PAT][128];
+    __shared__ float acc[INK_PKV_MAX_PAT][128];
+    __shared__ int cnt[INK_PKV_MAX_PAT];
+    __shared__ float s_red[4];
+    __shared__ float s_d2[INK_PKV_MAX_PAT][4];
+    __shared__ int s_best;
+
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    const int ch = hd * hkv;
+    const float* st = state + 3 * (size_t)1024;
+    const int S = (C < 256) ? C : 256;
+
+    for (int p = 0; p < INK_PKV_MAX_PAT; ++p) {
+        const int t = (p * C) / INK_PKV_MAX_PAT;
+        cent[p][d] = pf_pkv_v_tok(
+            vproj, dynkv, vw, st, t, h, d, ch, hkv, conv_scale, s_red, hd);
+    }
+    __syncthreads();
+
+    for (int it = 0; it < 4; ++it) {
+        for (int p = 0; p < INK_PKV_MAX_PAT; ++p) acc[p][d] = 0.f;
+        if (d < INK_PKV_MAX_PAT) cnt[d] = 0;
+        __syncthreads();
+
+        for (int s = 0; s < S; ++s) {
+            const int t = (s * C) / S;
+            const float v = pf_pkv_v_tok(
+                vproj, dynkv, vw, st, t, h, d, ch, hkv, conv_scale, s_red, hd);
+            for (int p = 0; p < INK_PKV_MAX_PAT; ++p) {
+                const float diff = v - cent[p][d];
+                float d2 = diff * diff;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    d2 += __shfl_xor_sync(0xffffffffu, d2, o);
+                }
+                if ((d & 31) == 0) s_d2[p][d >> 5] = d2;
+            }
+            __syncthreads();
+            if (d == 0) {
+                float best_d2 = 0.f;
+                int best_p = 0;
+                for (int p = 0; p < INK_PKV_MAX_PAT; ++p) {
+                    const float tot = s_d2[p][0] + s_d2[p][1] + s_d2[p][2] + s_d2[p][3];
+                    if (p == 0 || tot < best_d2) {
+                        best_d2 = tot;
+                        best_p = p;
+                    }
+                }
+                s_best = best_p;
+                cnt[best_p] += 1;
+            }
+            __syncthreads();
+            acc[s_best][d] += v;
+            __syncthreads();
+        }
+
+        for (int p = 0; p < INK_PKV_MAX_PAT; ++p) {
+            if (cnt[p] > 0) {
+                cent[p][d] = acc[p][d] / (float)cnt[p];
+            }
+        }
+        __syncthreads();
+    }
+
+    float* dst = pkv_pat + (size_t)h * INK_PKV_MAX_PAT * 128;
+    for (int p = 0; p < INK_PKV_MAX_PAT; ++p) {
+        dst[p * 128 + d] = cent[p][d];
+    }
+    if (d == 0) pkv_npat[h] = INK_PKV_MAX_PAT;
+}
+
+// ---- causal 4-tap K/V conv over a chunk + clip/rms + cache append ----------
 
 __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
         const float* __restrict__ kproj, const float* __restrict__ vproj,
@@ -253,7 +363,9 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
         const float* __restrict__ kw, const float* __restrict__ vw,
         float* __restrict__ state, void* __restrict__ kdst, void* __restrict__ vdst,
         __half* __restrict__ mdst,
-        int cap, int pos0, int C, int wrap, float conv_scale, float qk_thr, int hd, int hkv) {
+        int cap, int pos0, int C, int wrap, float conv_scale, float qk_thr, int hd, int hkv,
+        int hk_rot, int hv_rot, const float* __restrict__ pkv_pat,
+        unsigned char* __restrict__ pkv_idx, const int* __restrict__ pkv_npat) {
     __shared__ float s_red[8];
     __shared__ __align__(16) float s_out[128];
     __shared__ float s_f;
@@ -308,7 +420,8 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
                     ink_k8v4_quantize_k(
                         s_out, i,
                         (signed char*)kdst + ((size_t)h * cap + row) * hd,
-                        mdst + ((size_t)h * cap + row) * 6);
+                        mdst + ((size_t)h * cap + row) * 6,
+                        hk_rot);
                 }
             } else if (i < hd) {
                 const float y = s_out[i] * s_f;
@@ -345,7 +458,11 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
                     ink_k8v4_quantize_v(
                         s_out, i,
                         (unsigned char*)vdst + ((size_t)h * cap + row) * 64,
-                        mdst + ((size_t)h * cap + row) * 6);
+                        mdst + ((size_t)h * cap + row) * 6,
+                        hv_rot,
+                        pkv_pat ? (pkv_pat + (size_t)h * INK_PKV_MAX_PAT * 128) : nullptr,
+                        pkv_idx ? (pkv_idx + (size_t)h * cap + row) : nullptr,
+                        pkv_npat ? (pkv_npat + h) : nullptr);
                 }
             }
         }
@@ -476,7 +593,8 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
         const __half* __restrict__ meta,
         const float* __restrict__ Q, const float* __restrict__ bias,
         float* __restrict__ out, int C, int pos0, int nh, int kv_cap,
-        int swa_win, float scale) {
+        int swa_win, float scale, int hk_rot, int hv_rot,
+        const float* __restrict__ pkv_pat, const unsigned char* __restrict__ pkv_idx) {
     const int q0 = (gridDim.y - 1 - blockIdx.y) * kBq;
     const int hk = blockIdx.x;
     const int tid = threadIdx.x;
@@ -513,6 +631,17 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
             Lstate[tid] = 1.f;
         }
         __syncthreads();
+        if (Mh && hk_rot != 0) {
+            for (int qr = 0; qr < kBq; ++qr) {
+                const int gq = q0 + qr;
+                if (gq >= C) break;
+                s_had[tid] = Qs[tid][qr];
+                __syncthreads();
+                ink_had128_smem(s_had, tid, true);
+                Qs[tid][qr] = s_had[tid];
+            }
+            __syncthreads();
+        }
 
         float acc[4][8];
 #pragma unroll
@@ -612,6 +741,10 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
             __syncthreads();
 
             if (Mh) {
+                const float* pkv_pat_h = pkv_pat
+                    ? (pkv_pat + (size_t)hk * INK_PKV_MAX_PAT * 128) : nullptr;
+                const unsigned char* pkv_idx_h = pkv_idx
+                    ? (pkv_idx + (size_t)hk * kv_cap) : nullptr;
                 for (int idx = tid; idx < kcnt * 32; idx += 128) {
                     const int kr = idx >> 5;
                     const int lane4 = idx & 31;
@@ -622,10 +755,24 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
                     const unsigned short vb = *(const unsigned short*)(Vh4 + (size_t)kslot * 64 + lane4 * 2);
                     const float vsc = __half2float(__ldg(Mh + (size_t)kslot * 6 + 2 + 2 * grp));
                     const float vmn = __half2float(__ldg(Mh + (size_t)kslot * 6 + 3 + 2 * grp));
-                    KVh[d][kr]     = __float2half_rn((float)(vb & 0xfu) * vsc + vmn);
-                    KVh[d + 1][kr] = __float2half_rn((float)((vb >> 4) & 0xfu) * vsc + vmn);
-                    KVh[d + 2][kr] = __float2half_rn((float)((vb >> 8) & 0xfu) * vsc + vmn);
-                    KVh[d + 3][kr] = __float2half_rn((float)((vb >> 12) & 0xfu) * vsc + vmn);
+                    float v0 = (float)(vb & 0xfu) * vsc + vmn;
+                    float v1 = (float)((vb >> 4) & 0xfu) * vsc + vmn;
+                    float v2 = (float)((vb >> 8) & 0xfu) * vsc + vmn;
+                    float v3 = (float)((vb >> 12) & 0xfu) * vsc + vmn;
+                    if (pkv_pat_h != nullptr && pkv_idx_h != nullptr) {
+                        const unsigned int pid = (unsigned int)__ldg(pkv_idx_h + kslot);
+                        if (pid < (unsigned int)INK_PKV_MAX_PAT) {
+                            const float* pp = pkv_pat_h + (size_t)pid * 128 + d;
+                            v0 += __ldg(pp + 0);
+                            v1 += __ldg(pp + 1);
+                            v2 += __ldg(pp + 2);
+                            v3 += __ldg(pp + 3);
+                        }
+                    }
+                    KVh[d][kr]     = __float2half_rn(v0);
+                    KVh[d + 1][kr] = __float2half_rn(v1);
+                    KVh[d + 2][kr] = __float2half_rn(v2);
+                    KVh[d + 3][kr] = __float2half_rn(v3);
                 }
             } else {
                 for (int idx = tid; idx < kcnt * 32; idx += 128) {
@@ -707,7 +854,7 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
             __syncthreads();
         }
 
-        if (Mh) {
+        if (Mh && hv_rot != 0) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int qr = ty * 4 + i;
@@ -1515,14 +1662,27 @@ void inkwell_prefill_kv_sconv(const void* wk, const void* wv,
         (const unsigned short*)wk, (const unsigned short*)wv, xk, xv, dyn, nrows, ncols2);
 }
 
+void inkwell_pf_k8v4_pkv_mine(const float* vproj, const float* dynkv,
+                              const float* vw, const float* state,
+                              float* pkv_pat, int* pkv_npat,
+                              int C, float conv_scale, int hd, int hkv,
+                              void* stream) {
+    if (C < INK_PKV_MAX_PAT || hd != 128 || hkv <= 0) return;
+    pf_k8v4_pkv_mine_kernel<<<dim3((unsigned)hkv), 128, 0, (cudaStream_t)stream>>>(
+        vproj, dynkv, vw, state, pkv_pat, pkv_npat, C, conv_scale, hd, hkv);
+}
+
 void inkwell_prefill_kv_conv(const float* kproj, const float* vproj,
                              const float* dynkv, const float* kw, const float* vw,
                              float* state, void* kdst, void* vdst, void* mdst, int cap, int pos0,
                              int C, int wrap, float conv_scale, float qk_thr, int hd, int hkv,
+                             int hk_rot, int hv_rot, const float* pkv_pat,
+                             unsigned char* pkv_idx, const int* pkv_npat,
                              void* stream) {
     pf_kv_conv_kernel<<<dim3((unsigned)hkv, 2), 256, 0, (cudaStream_t)stream>>>(
         kproj, vproj, dynkv, kw, vw, state, kdst, vdst, (__half*)mdst,
-        cap, pos0, C, wrap, conv_scale, qk_thr, hd, hkv);
+        cap, pos0, C, wrap, conv_scale, qk_thr, hd, hkv,
+        hk_rot, hv_rot, pkv_pat, pkv_idx, pkv_npat);
 }
 
 void inkwell_prefill_qrbias(float* qproj, const float* rproj, const float* in0,
@@ -1538,11 +1698,13 @@ void inkwell_prefill_qrbias(float* qproj, const float* rproj, const float* in0,
 void inkwell_prefill_attn(const void* k, const void* v, const void* meta, const float* q,
                           const float* bias, float* out, int C, int pos0,
                           int nh, int n_kv_head, int kv_cap, int swa_win,
-                          float scale, void* stream) {
+                          float scale, int hk_rot, int hv_rot,
+                          const float* pkv_pat, const unsigned char* pkv_idx,
+                          void* stream) {
     const dim3 g((unsigned)n_kv_head, (unsigned)((C + kBq - 1) / kBq));
     pf_attn_kernel<<<g, 128, 0, (cudaStream_t)stream>>>(
         k, v, (const __half*)meta, q, bias, out, C, pos0, nh, kv_cap,
-        swa_win, scale);
+        swa_win, scale, hk_rot, hv_rot, pkv_pat, pkv_idx);
 }
 
 void inkwell_prefill_gate_mul(const float* a, const float* gate, float* out,

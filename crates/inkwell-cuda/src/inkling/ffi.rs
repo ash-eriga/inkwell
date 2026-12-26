@@ -45,6 +45,9 @@ unsafe extern "C" {
         scale: f32,
         chunk_len: i32,
         fmt: i32,
+        hk_rot: i32,
+        pkv_pat: *const f32,
+        pkv_idx: *const u8,
         stream: crate::sys::cudaStream_t,
     );
     pub(super) fn inkwell_attn_decode_reduce(
@@ -220,6 +223,11 @@ unsafe extern "C" {
         sink_mode: i32,
         sink_swa: i32,
         sink_rel_extent: i32,
+        hk_rot: i32,
+        hv_rot: i32,
+        pkv_pat: *const f32,
+        pkv_idx: *mut u8,
+        pkv_npat: *const i32,
         stream: crate::sys::cudaStream_t,
     );
     pub(super) fn inkwell_ctrl_apply(

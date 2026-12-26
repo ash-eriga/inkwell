@@ -265,8 +265,15 @@ impl InklingEngine {
                 free_vram / (1 << 20),
             );
         }
-        let (_, kv_k, kv_v, kv_m, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx, prefill_chunk, kv_fmt)?;
-        let kv_conv = (0..kv_k.len())
+        let kv_q = rc.map(|cfg| cfg.inkling().kv_quality_policy).unwrap_or_default();
+        let (kv_hk_rot, kv_hv_rot, kv_pkv) = if kv_fmt == ink::KvFormat::K8V4 {
+            (kv_q.kv_hk_rot, kv_q.kv_hv_rot, kv_q.kv_pkv)
+        } else {
+            (false, false, false)
+        };
+        let kv = build_kv(&cfg, max_ctx, prefill_chunk, kv_fmt, kv_pkv)?;
+        let kv_bytes = kv.total_bytes;
+        let kv_conv = (0..kv.kv_k.len())
             .map(|_| alloc_f32(6 * 1024))
             .collect::<Result<Vec<_>>>()?;
 
@@ -394,10 +401,16 @@ impl InklingEngine {
             tok_dev: alloc_f32(48 * 4)?,
             max_ctx,
             kv_fmt,
-            kv_cap,
-            kv_k,
-            kv_v,
-            kv_m,
+            kv_hk_rot,
+            kv_hv_rot,
+            kv_pkv,
+            kv_cap: kv.kv_cap,
+            kv_k: kv.kv_k,
+            kv_v: kv.kv_v,
+            kv_m: kv.kv_m,
+            kv_pkv_pat: kv.kv_pkv_pat,
+            kv_pkv_idx: kv.kv_pkv_idx,
+            kv_pkv_npat: kv.kv_pkv_npat,
             kv_conv,
             sc,
             chunk,

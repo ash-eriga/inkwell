@@ -4,10 +4,10 @@ use inkwell_cuda::{inkling as ink, kernels};
 
 use super::chunk::{cp_add, i32_of, slab, ChunkScratch, PoolCache, BANK_SLOTS, EMB};
 use super::ffi::{
-    inkwell_prefill_attn, inkwell_prefill_conv_post, inkwell_prefill_ctrl_down,
-    inkwell_prefill_ctrl_gf, inkwell_prefill_gate_mul, inkwell_prefill_kv_conv,
-    inkwell_prefill_kv_sconv, inkwell_prefill_qrbias, inkwell_prefill_router_logits,
-    inkwell_prefill_router_topk, inkwell_prefill_rmsnorm_mul,
+    inkwell_pf_k8v4_pkv_mine, inkwell_prefill_attn, inkwell_prefill_conv_post,
+    inkwell_prefill_ctrl_down, inkwell_prefill_ctrl_gf, inkwell_prefill_gate_mul,
+    inkwell_prefill_kv_conv, inkwell_prefill_kv_sconv, inkwell_prefill_qrbias,
+    inkwell_prefill_router_logits, inkwell_prefill_router_topk, inkwell_prefill_rmsnorm_mul,
 };
 use super::helpers::{shared_swa_input, ATTN_SCALE};
 use super::weights::{erng, f32_bytes};
@@ -294,13 +294,38 @@ impl InklingEngine {
             } else {
                 (1.0 / 3.0, 0)
             };
-            let (mdst_ptr, meta_ptr) = if self.kv_fmt == ink::KvFormat::K8V4 {
+            let is_k8v4 = self.kv_fmt == ink::KvFormat::K8V4;
+            let is_pkv = is_k8v4 && self.kv_pkv;
+            let (mdst_ptr, meta_ptr) = if is_k8v4 {
                 (self.kv_m[v].as_ptr().cast(), self.kv_m[v].as_const_ptr().cast())
             } else {
                 (std::ptr::null_mut(), std::ptr::null())
             };
+            if is_pkv && pos0 == 0 && c >= 16 {
+                // SAFETY: vproj/dynkv/vw/state cover C tokens and match pf_kv_conv;
+                // pkv_pat is [8][16][128] f32 and pkv_npat is [8] i32.
+                unsafe {
+                    inkwell_pf_k8v4_pkv_mine(
+                        ch.v_proj.as_f32(), dynkv_ptr, g.v_conv_dev.as_f32(),
+                        self.kv_conv[v].as_f32(), self.kv_pkv_pat[v].as_f32(),
+                        self.kv_pkv_npat[v].as_f32().cast::<i32>(),
+                        c_i, conv_scale, 128, 8, self.stream.raw(),
+                    );
+                }
+            }
+            let (pkv_pat_c, pkv_idx_m, pkv_idx_c, pkv_npat_c) = if is_pkv {
+                (
+                    self.kv_pkv_pat[v].as_f32().cast_const(),
+                    self.kv_pkv_idx[v].as_ptr(),
+                    self.kv_pkv_idx[v].as_const_ptr(),
+                    self.kv_pkv_npat[v].as_f32().cast::<i32>().cast_const(),
+                )
+            } else {
+                (std::ptr::null(), std::ptr::null_mut(), std::ptr::null(), std::ptr::null())
+            };
+            let (hk_i, hv_i) = (i32::from(self.kv_hk_rot), i32::from(self.kv_hv_rot));
             // SAFETY: k/v projections hold C*1024 f32; conv state has 6*1024
-            // f32; kdst/vdst (and mdst for K8V4) are the visit's ring arenas.
+            // f32; kdst/vdst (and mdst/pkv for K8V4) are the visit's ring arenas.
             unsafe {
                 inkwell_prefill_kv_conv(
                     ch.k_proj.as_f32(), ch.v_proj.as_f32(), dynkv_ptr,
@@ -308,7 +333,7 @@ impl InklingEngine {
                     self.kv_conv[v].as_f32(), self.kv_k[v].as_ptr(), self.kv_v[v].as_ptr(),
                     mdst_ptr,
                     i32_of(self.kv_cap[v])?, pos0_i, c_i, i32::from(is_swa), conv_scale, self.cfg.qk_clip,
-                    128, 8, self.stream.raw(),
+                    128, 8, hk_i, hv_i, pkv_pat_c, pkv_idx_m, pkv_npat_c, self.stream.raw(),
                 );
             }
             let tau_ptr = if is_swa {
@@ -332,7 +357,7 @@ impl InklingEngine {
                     meta_ptr,
                     ch.q_proj.as_f32(), ch.bias.as_f32(), ch.attn_out.as_f32(),
                     c_i, pos0_i, 24, 8, i32_of(self.kv_cap[v])?, swa_win, ATTN_SCALE,
-                    self.stream.raw(),
+                    hk_i, hv_i, pkv_pat_c, pkv_idx_c, self.stream.raw(),
                 );
                 inkwell_prefill_gate_mul(
                     ch.attn_out.as_f32(), ch.gate_lin.as_f32(), ch.q_proj.as_f32(),

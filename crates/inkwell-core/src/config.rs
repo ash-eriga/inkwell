@@ -277,17 +277,22 @@ pub fn inkling_kv_bytes(cfg: &InklingConfig, max_ctx: usize, prefill_chunk: usiz
         })
         .sum()
 }
-/// Exact device bytes allocated for all Inkling K8V4 KV arenas (K, V, and meta).
+/// Exact device bytes allocated for all Inkling K8V4 KV arenas (K, V, meta,
+/// and the conservative `PatternKV-V4` upper bound so auto-VRAM sizing never
+/// undercounts when `PatternKV-V4` is enabled).
 #[must_use]
 pub fn inkling_kv_bytes_k8v4(cfg: &InklingConfig, max_ctx: usize, prefill_chunk: usize) -> usize {
     let swa_cap = inkling_swa_cap(cfg, max_ctx, prefill_chunk);
+    let pkv_pat_bytes = 8 * 16 * 128 * 4;
+    let pkv_count_bytes = 256;
     cfg.visits()
         .map(|(layer, _)| {
             let cap = if cfg.is_full_attn(layer) { max_ctx } else { swa_cap };
             let k_bytes = (cap * 8 * 128 + 128).max(256);
             let v_bytes = (cap * 8 * 64 + 64).max(256);
             let m_bytes = (cap * 8 * 12 + 12).max(256);
-            k_bytes + v_bytes + m_bytes
+            let pkv_idx_bytes = (cap * 8).max(256);
+            k_bytes + v_bytes + m_bytes + pkv_pat_bytes + pkv_idx_bytes + pkv_count_bytes
         })
         .sum()
 }

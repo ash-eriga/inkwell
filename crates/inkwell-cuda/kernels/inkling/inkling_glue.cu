@@ -427,7 +427,9 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
         const int* __restrict__ sink_pos,
         const int* __restrict__ sink_dnkv,
         int sink_bias_off, int sink_ystride, int sink_nkv_static, int sink_ncols2,
-        int sink_mode, int sink_swa, int sink_rel_extent) {
+        int sink_mode, int sink_swa, int sink_rel_extent,
+        int hk_rot, int hv_rot, const float* __restrict__ pkv_pat,
+        unsigned char* __restrict__ pkv_idx, const int* __restrict__ pkv_npat) {
     __shared__ __align__(16) float s_conv[128];
     __shared__ float s_sr[16];
     __shared__ float s_sinkbuf[32];
@@ -473,7 +475,8 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
                 ink_k8v4_quantize_k(
                     s_conv, i,
                     (signed char*)kdst + ((size_t)h * kvcap + row) * hd,
-                    mdst + ((size_t)h * kvcap + row) * 6);
+                    mdst + ((size_t)h * kvcap + row) * 6,
+                    hk_rot);
             }
         } else if (i < hd) {
             const float y = c * f;
@@ -522,7 +525,11 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
                 ink_k8v4_quantize_v(
                     s_conv, i,
                     (unsigned char*)vdst + ((size_t)h * kvcap + row) * 64,
-                    mdst + ((size_t)h * kvcap + row) * 6);
+                    mdst + ((size_t)h * kvcap + row) * 6,
+                    hv_rot,
+                    pkv_pat ? (pkv_pat + (size_t)h * INK_PKV_MAX_PAT * 128) : nullptr,
+                    pkv_idx ? (pkv_idx + (size_t)h * kvcap + row) : nullptr,
+                    pkv_npat ? (pkv_npat + h) : nullptr);
             }
         }
         return;
@@ -996,7 +1003,9 @@ void inkwell_attn_qkvr_prep(
         const void* sink_w, const float* sink_inp, const void* sink_rel_bias,
         const void* sink_pos, const int* sink_dnkv,
         int sink_bias_off, int sink_ystride, int sink_nkv_static, int sink_ncols2,
-        int sink_mode, int sink_swa, int sink_rel_extent, void* stream) {
+        int sink_mode, int sink_swa, int sink_rel_extent,
+        int hk_rot, int hv_rot, const float* pkv_pat,
+        unsigned char* pkv_idx, const int* pkv_npat, void* stream) {
     ink_attn_qkvr_prep<<<2 * nh + 2 * hkv, 256, 0, (cudaStream_t)stream>>>(
         proj, nmax, dynkv, kw, vw, qw, rw, tau, state, k_region_off, v_region_off,
         out, kvpos, kdst, vdst, (__half*)mdst, kvcap, hd, nh, hkv, nrel,
@@ -1004,7 +1013,8 @@ void inkwell_attn_qkvr_prep(
         (const unsigned short*)sink_w, sink_inp, (const unsigned short*)sink_rel_bias,
         (const int*)sink_pos, sink_dnkv,
         sink_bias_off, sink_ystride, sink_nkv_static, sink_ncols2,
-        sink_mode, sink_swa, sink_rel_extent);
+        sink_mode, sink_swa, sink_rel_extent,
+        hk_rot, hv_rot, pkv_pat, pkv_idx, pkv_npat);
 }
 
 void inkwell_ctrl_apply(const float* g3, const float* cur, const float* msg,

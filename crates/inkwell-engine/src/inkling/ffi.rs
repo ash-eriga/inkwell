@@ -189,6 +189,20 @@ unsafe extern "C" {
         stream: sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+    pub(super) fn inkwell_pf_k8v4_pkv_mine(
+        vproj: *const f32,
+        dynkv: *const f32,
+        vw: *const f32,
+        state: *const f32,
+        pkv_pat: *mut f32,
+        pkv_npat: *mut i32,
+        c: i32,
+        conv_scale: f32,
+        hd: i32,
+        hkv: i32,
+        stream: sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
     pub(super) fn inkwell_prefill_kv_conv(
         kproj: *const f32,
         vproj: *const f32,
@@ -207,6 +221,11 @@ unsafe extern "C" {
         qk_thr: f32,
         hd: i32,
         hkv: i32,
+        hk_rot: i32,
+        hv_rot: i32,
+        pkv_pat: *const f32,
+        pkv_idx: *mut u8,
+        pkv_npat: *const i32,
         stream: sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
@@ -241,6 +260,10 @@ unsafe extern "C" {
         kv_cap: i32,
         swa_win: i32,
         scale: f32,
+        hk_rot: i32,
+        hv_rot: i32,
+        pkv_pat: *const f32,
+        pkv_idx: *const u8,
         stream: sys::cudaStream_t,
     );
     pub(super) fn inkwell_prefill_gate_mul(

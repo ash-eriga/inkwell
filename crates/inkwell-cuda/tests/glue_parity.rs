@@ -238,6 +238,7 @@ fn check_qkvr(c: &mut Ctx, nkv: usize, mode: i32, swa: i32, pos: usize, seed: u6
             swa,
             rel_extent,
         }),
+        None,
         &c.gpu.streams.compute,
     )
     .expect("qkvr launch");
@@ -318,112 +319,169 @@ fn qkvr_prep_k8v4_compact_and_wrapped_matches_refops() {
         let rel_extent = 64usize;
 
         for (pos, mode, swa, seed) in [(40usize, 0i32, 0i32, 211u64), (550usize, 2i32, 32i32, 212u64)] {
-            c.reset();
-            let mut proj = vec![0f32; 5 * nmax];
-            proj[..nh * hd].copy_from_slice(&refops::lcg_f32(seed, nh * hd));
-            proj[2 * nmax..2 * nmax + nh * nrel].copy_from_slice(&refops::lcg_f32(seed + 1, nh * nrel));
-            proj[3 * nmax..3 * nmax + ch].copy_from_slice(&refops::lcg_f32(seed + 2, ch));
-            proj[4 * nmax..4 * nmax + ch].copy_from_slice(&refops::lcg_f32(seed + 3, ch));
+            for use_pkv in [false, true] {
+                c.reset();
+                let mut proj = vec![0f32; 5 * nmax];
+                proj[..nh * hd].copy_from_slice(&refops::lcg_f32(seed, nh * hd));
+                proj[2 * nmax..2 * nmax + nh * nrel].copy_from_slice(&refops::lcg_f32(seed + 1, nh * nrel));
+                proj[3 * nmax..3 * nmax + ch].copy_from_slice(&refops::lcg_f32(seed + 2, ch));
+                proj[4 * nmax..4 * nmax + ch].copy_from_slice(&refops::lcg_f32(seed + 3, ch));
 
-            let qw = refops::lcg_f32(seed + 4, nh * hd);
-            let rw = refops::lcg_f32(seed + 5, nh * nrel);
-            let kw = refops::lcg_f32(seed + 6, 4 * ch);
-            let vw = refops::lcg_f32(seed + 7, 4 * ch);
-            let dynkv = refops::lcg_f32(seed + 8, 64);
-            let tau = vec![1.3f32];
-            let state: Vec<f32> = refops::lcg_f32(seed + 9, 6 * ch).iter().map(|v| 0.5 * v).collect();
-            let sink_w: Vec<u16> = refops::lcg_f32(seed + 10, nh * 2 * ncols2)
-                .iter().map(|v| refops::bf16_trunc(*v)).collect();
-            let sink_inp = refops::lcg_f32(seed + 11, 2 * ncols2);
-            let sink_rel_bias: Vec<u16> = refops::lcg_f32(seed + 12, (rel_extent + 1) * 16)
-                .iter().map(|v| refops::bf16_trunc(4.0 * v)).collect();
+                let qw = refops::lcg_f32(seed + 4, nh * hd);
+                let rw = refops::lcg_f32(seed + 5, nh * nrel);
+                let kw = refops::lcg_f32(seed + 6, 4 * ch);
+                let vw = refops::lcg_f32(seed + 7, 4 * ch);
+                let dynkv = refops::lcg_f32(seed + 8, 64);
+                let tau = vec![1.3f32];
+                let state: Vec<f32> = refops::lcg_f32(seed + 9, 6 * ch).iter().map(|v| 0.5 * v).collect();
+                let sink_w: Vec<u16> = refops::lcg_f32(seed + 10, nh * 2 * ncols2)
+                    .iter().map(|v| refops::bf16_trunc(*v)).collect();
+                let sink_inp = refops::lcg_f32(seed + 11, 2 * ncols2);
+                let sink_rel_bias: Vec<u16> = refops::lcg_f32(seed + 12, (rel_extent + 1) * 16)
+                    .iter().map(|v| refops::bf16_trunc(4.0 * v)).collect();
 
-            let (want_out, _, _) = refops::inkling::qkvr_prep_ref(
-                &proj, nmax, Some(&dynkv), Some(&kw), Some(&vw), Some(&qw), Some(&rw), Some(1.3),
-                &mut state.clone(), 0, ch, hd, nh, hkv, nrel, 0.5, 2.0, 2.0, pos,
-                Some(&sink_w), Some(&sink_inp), Some(&sink_rel_bias),
-                nkv, ncols2, mode, swa, rel_extent, nkv,
-            );
+                let (want_out, _, _) = refops::inkling::qkvr_prep_ref(
+                    &proj, nmax, Some(&dynkv), Some(&kw), Some(&vw), Some(&qw), Some(&rw), Some(1.3),
+                    &mut state.clone(), 0, ch, hd, nh, hkv, nrel, 0.5, 2.0, 2.0, pos,
+                    Some(&sink_w), Some(&sink_inp), Some(&sink_rel_bias),
+                    nkv, ncols2, mode, swa, rel_extent, nkv,
+                );
 
-            let bias_off = (nh + 2 * hkv) * hd + nh * nrel;
-            let out_len = bias_off + nh * nkv;
-            let projd = c.upload_f32(&proj);
-            let d_dynk = c.upload_f32(&dynkv);
-            let kwd = c.upload_f32(&kw);
-            let vwd = c.upload_f32(&vw);
-            let qwd = c.upload_f32(&qw);
-            let rwd = c.upload_f32(&rw);
-            let taud = c.upload_f32(&tau);
-            let stated = c.upload_f32(&state);
-            let outd = c.arena.alloc(out_len * 4).expect("out");
-            let kvposd = c.upload_bytes(&i32_of(&[pos as i32]));
-            let kdstd = c.arena.alloc(hkv * kvcap * hd).expect("kdst");
-            let vdstd = c.arena.alloc(hkv * kvcap * 64).expect("vdst");
-            let mdstd = c.arena.alloc(hkv * kvcap * 6 * 2).expect("mdst");
-            let sinkwd = c.upload_bytes(&u16_of(&sink_w));
-            let sinkinpd = c.upload_f32(&sink_inp);
-            let relbiasd = c.upload_bytes(&u16_of(&sink_rel_bias));
-            let posd = c.upload_bytes(&i32_of(&[pos as i32]));
-
-            inkling::attn_qkvr_prep(
-                &projd, nmax, Some(&d_dynk), Some(&kwd), Some(&vwd), Some(&qwd), Some(&rwd), Some(&taud),
-                &stated, 0, ch, &outd, &kvposd, Some(&kdstd), Some(&vdstd), Some(&mdstd), kvcap,
-                hd, nh, hkv, nrel, 0.5, 2.0, 2.0,
-                Some(inkling::SinkGather {
-                    w: Some(&sinkwd), inp: Some(&sinkinpd), rel_bias: Some(&relbiasd),
-                    pos: Some(&posd), dnkv: None, bias_off, ystride: nkv,
-                    nkv_static: nkv, ncols2, mode, swa, rel_extent,
-                }),
-                &c.gpu.streams.compute,
-            ).expect("qkvr k8v4 launch");
-            c.gpu.streams.compute.synchronize().expect("sync");
-
-            let got_out = c.download_f32(outd, out_len, &c.gpu.streams.compute);
-            let tag = format!("qkvr_k8v4 pos={pos} mode={mode}");
-            assert_parity(&want_out, &got_out, &tag);
-
-            let got_k16 = c.download_u16(kdstd, hkv * kvcap * hd / 2, &c.gpu.streams.compute);
-            let got_v16 = c.download_u16(vdstd, hkv * kvcap * 64 / 2, &c.gpu.streams.compute);
-            let got_m16 = c.download_u16(mdstd, hkv * kvcap * 6, &c.gpu.streams.compute);
-            let row = if mode == 2 { pos % kvcap } else { pos };
-            let k_base = nh * hd;
-            let v_base = k_base + hkv * hd;
-            for h in 0..hkv {
-                let (want_kq, want_km) = refops::inkling::k8v4_quant_k(&want_out[k_base + h * hd..k_base + (h + 1) * hd]);
-                let (want_vq, want_vm) = refops::inkling::k8v4_quant_v(&want_out[v_base + h * hd..v_base + (h + 1) * hd]);
-                let mut got_kq = [0i8; 128];
-                let k_off = (h * kvcap + row) * (hd / 2);
-                for i in 0..64 {
-                    let w = got_k16[k_off + i];
-                    got_kq[2 * i] = (w & 0xff) as u8 as i8;
-                    got_kq[2 * i + 1] = (w >> 8) as u8 as i8;
+                let bias_off = (nh + 2 * hkv) * hd + nh * nrel;
+                let out_len = bias_off + nh * nkv;
+                let k_base = nh * hd;
+                let v_base = k_base + hkv * hd;
+                let mut head_pats = vec![[[0.0f32; 128]; refops::inkling::PKV_MAX_PAT]; hkv];
+                let mut pkv_pat_flat = vec![0.0f32; hkv * refops::inkling::PKV_MAX_PAT * hd];
+                if use_pkv {
+                    // Head 0 pattern 0 closely tracks V[h=0] so the z-test accepts pid=0.
+                    for d in 0..hd {
+                        head_pats[0][0][d] = want_out[v_base + d] * 0.9;
+                    }
+                    // Head 1 patterns are large orthogonal noise so the z-test falls back to 255.
+                    let noise = refops::lcg_f32(seed + 77, refops::inkling::PKV_MAX_PAT * hd);
+                    for p in 0..refops::inkling::PKV_MAX_PAT {
+                        for d in 0..hd {
+                            head_pats[1][p][d] = noise[p * hd + d] * 10.0;
+                        }
+                    }
+                    for h in 0..hkv {
+                        for p in 0..refops::inkling::PKV_MAX_PAT {
+                            let dst = (h * refops::inkling::PKV_MAX_PAT + p) * hd;
+                            pkv_pat_flat[dst..dst + hd].copy_from_slice(&head_pats[h][p]);
+                        }
+                    }
                 }
-                let mut got_vq = [0u8; 64];
-                let v_off = (h * kvcap + row) * 32;
-                for i in 0..32 {
-                    let w = got_v16[v_off + i];
-                    got_vq[2 * i] = (w & 0xff) as u8;
-                    got_vq[2 * i + 1] = (w >> 8) as u8;
-                }
-                let m_off = (h * kvcap + row) * 6;
-                let got_km = [got_m16[m_off], got_m16[m_off + 1]];
-                let got_vm = [got_m16[m_off + 2], got_m16[m_off + 3], got_m16[m_off + 4], got_m16[m_off + 5]];
-                for g in 0..2 {
-                    assert!(got_km[g].abs_diff(want_km[g]) <= 1, "{tag} h={h} km[{g}] mismatch");
-                }
-                for g in 0..4 {
-                    assert!(got_vm[g].abs_diff(want_vm[g]) <= 1, "{tag} h={h} vm[{g}] mismatch");
-                }
-                let kd_got: Vec<f32> = refops::inkling::k8v4_dequant_k(&got_kq, &got_km).iter().map(|&x| x as f32).collect();
-                let kd_want: Vec<f32> = refops::inkling::k8v4_dequant_k(&want_kq, &want_km).iter().map(|&x| x as f32).collect();
-                let (kcos, _) = cosine_sqnr(&kd_want, &kd_got);
-                assert!(kcos >= 0.9999, "{tag} h={h} K dequant cos {kcos}");
-                let vd_got: Vec<f32> = refops::inkling::k8v4_dequant_v(&got_vq, &got_vm).iter().map(|&x| x as f32).collect();
-                let vd_want: Vec<f32> = refops::inkling::k8v4_dequant_v(&want_vq, &want_vm).iter().map(|&x| x as f32).collect();
-                let (vcos, _) = cosine_sqnr(&vd_want, &vd_got);
-                assert!(vcos >= 0.9999, "{tag} h={h} V dequant cos {vcos}");
-                for d in 0..128 {
-                    assert!(i16::from(got_kq[d]).abs_diff(i16::from(want_kq[d])) <= 1, "{tag} h={h} kq[{d}]");
+
+                let projd = c.upload_f32(&proj);
+                let d_dynk = c.upload_f32(&dynkv);
+                let kwd = c.upload_f32(&kw);
+                let vwd = c.upload_f32(&vw);
+                let qwd = c.upload_f32(&qw);
+                let rwd = c.upload_f32(&rw);
+                let taud = c.upload_f32(&tau);
+                let stated = c.upload_f32(&state);
+                let outd = c.arena.alloc(out_len * 4).expect("out");
+                let kvposd = c.upload_bytes(&i32_of(&[pos as i32]));
+                let kdstd = c.arena.alloc(hkv * kvcap * hd).expect("kdst");
+                let vdstd = c.arena.alloc(hkv * kvcap * 64).expect("vdst");
+                let mdstd = c.arena.alloc(hkv * kvcap * 6 * 2).expect("mdst");
+                let sinkwd = c.upload_bytes(&u16_of(&sink_w));
+                let sinkinpd = c.upload_f32(&sink_inp);
+                let relbiasd = c.upload_bytes(&u16_of(&sink_rel_bias));
+                let posd = c.upload_bytes(&i32_of(&[pos as i32]));
+                let pkv_pat_d = use_pkv.then(|| c.upload_f32(&pkv_pat_flat));
+                let pkv_idx_d = use_pkv.then(|| c.upload_bytes(&vec![0xaa_u8; hkv * kvcap]));
+                let pkv_npat_d = use_pkv.then(|| c.upload_bytes(&i32_of(&[16; 2])));
+
+                let hv_rot = !use_pkv;
+                let k8v4_opts = inkling::K8v4Quality {
+                    hk_rot: true,
+                    hv_rot,
+                    pkv_pat: pkv_pat_d.as_ref(),
+                    pkv_idx: pkv_idx_d.as_ref(),
+                    pkv_npat: pkv_npat_d.as_ref(),
+                };
+                inkling::attn_qkvr_prep(
+                    &projd, nmax, Some(&d_dynk), Some(&kwd), Some(&vwd), Some(&qwd), Some(&rwd), Some(&taud),
+                    &stated, 0, ch, &outd, &kvposd, Some(&kdstd), Some(&vdstd), Some(&mdstd), kvcap,
+                    hd, nh, hkv, nrel, 0.5, 2.0, 2.0,
+                    Some(inkling::SinkGather {
+                        w: Some(&sinkwd), inp: Some(&sinkinpd), rel_bias: Some(&relbiasd),
+                        pos: Some(&posd), dnkv: None, bias_off, ystride: nkv,
+                        nkv_static: nkv, ncols2, mode, swa, rel_extent,
+                    }),
+                    Some(k8v4_opts),
+                    &c.gpu.streams.compute,
+                ).expect("qkvr k8v4 launch");
+                c.gpu.streams.compute.synchronize().expect("sync");
+
+                let got_out = c.download_f32(outd, out_len, &c.gpu.streams.compute);
+                let tag = format!("qkvr_k8v4 pos={pos} mode={mode} pkv={use_pkv}");
+                assert_parity(&want_out, &got_out, &tag);
+
+                let got_k16 = c.download_u16(kdstd, hkv * kvcap * hd / 2, &c.gpu.streams.compute);
+                let got_v16 = c.download_u16(vdstd, hkv * kvcap * 64 / 2, &c.gpu.streams.compute);
+                let got_m16 = c.download_u16(mdstd, hkv * kvcap * 6, &c.gpu.streams.compute);
+                let got_idx: Vec<u8> = pkv_idx_d.map(|d| {
+                    c.download_u16(d, hkv * kvcap / 2, &c.gpu.streams.compute)
+                        .into_iter()
+                        .flat_map(u16::to_le_bytes)
+                        .collect()
+                }).unwrap_or_default();
+                let row = if mode == 2 { pos % kvcap } else { pos };
+                for h in 0..hkv {
+                    let (want_kq, want_km) = refops::inkling::k8v4_quant_k_opts(
+                        &want_out[k_base + h * hd..k_base + (h + 1) * hd], true,
+                    );
+                    let pats_opt = use_pkv.then_some(head_pats[h].as_slice());
+                    let (want_vq, want_vm, want_pid) = refops::inkling::k8v4_quant_v_opts(
+                        &want_out[v_base + h * hd..v_base + (h + 1) * hd], hv_rot, pats_opt,
+                        if use_pkv { refops::inkling::PKV_MAX_PAT } else { 0 },
+                    );
+                    if use_pkv {
+                        let got_pid = got_idx[h * kvcap + row];
+                        assert_eq!(got_pid, want_pid, "{tag} h={h} pkv_idx mismatch");
+                        if h == 0 {
+                            assert_eq!(got_pid, 0, "{tag}: expected head 0 to match pattern 0");
+                        } else {
+                            assert_eq!(got_pid, refops::inkling::PKV_NO_PAT, "{tag}: expected head 1 fallback 255");
+                        }
+                    }
+                    let mut got_kq = [0i8; 128];
+                    let k_off = (h * kvcap + row) * (hd / 2);
+                    for i in 0..64 {
+                        let w = got_k16[k_off + i];
+                        got_kq[2 * i] = (w & 0xff) as u8 as i8;
+                        got_kq[2 * i + 1] = (w >> 8) as u8 as i8;
+                    }
+                    let mut got_vq = [0u8; 64];
+                    let v_off = (h * kvcap + row) * 32;
+                    for i in 0..32 {
+                        let w = got_v16[v_off + i];
+                        got_vq[2 * i] = (w & 0xff) as u8;
+                        got_vq[2 * i + 1] = (w >> 8) as u8;
+                    }
+                    let m_off = (h * kvcap + row) * 6;
+                    let got_km = [got_m16[m_off], got_m16[m_off + 1]];
+                    let got_vm = [got_m16[m_off + 2], got_m16[m_off + 3], got_m16[m_off + 4], got_m16[m_off + 5]];
+                    for g in 0..2 {
+                        assert!(got_km[g].abs_diff(want_km[g]) <= 1, "{tag} h={h} km[{g}] mismatch");
+                    }
+                    for g in 0..4 {
+                        assert!(got_vm[g].abs_diff(want_vm[g]) <= 1, "{tag} h={h} vm[{g}] mismatch");
+                    }
+                    let kd_got: Vec<f32> = refops::inkling::k8v4_dequant_k(&got_kq, &got_km).iter().map(|&x| x as f32).collect();
+                    let kd_want: Vec<f32> = refops::inkling::k8v4_dequant_k(&want_kq, &want_km).iter().map(|&x| x as f32).collect();
+                    let (kcos, _) = cosine_sqnr(&kd_want, &kd_got);
+                    assert!(kcos >= 0.9999, "{tag} h={h} K dequant cos {kcos}");
+                    let vd_got: Vec<f32> = refops::inkling::k8v4_dequant_v_opts(&got_vq, &got_vm, hv_rot, pats_opt, want_pid).iter().map(|&x| x as f32).collect();
+                    let vd_want: Vec<f32> = refops::inkling::k8v4_dequant_v_opts(&want_vq, &want_vm, hv_rot, pats_opt, want_pid).iter().map(|&x| x as f32).collect();
+                    let (vcos, _) = cosine_sqnr(&vd_want, &vd_got);
+                    assert!(vcos >= 0.9999, "{tag} h={h} V dequant cos {vcos}");
+                    for d in 0..128 {
+                        assert!(i16::from(got_kq[d]).abs_diff(i16::from(want_kq[d])) <= 1, "{tag} h={h} kq[{d}]");
+                    }
                 }
             }
         }

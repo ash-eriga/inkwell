@@ -1,4 +1,4 @@
-use super::{inkwell_attn_qkvr_prep, CudaStream, DeviceSlice, Result, check, dim, invalid, opt_f32, ptr, ptr_mut};
+use super::{inkwell_attn_qkvr_prep, CudaStream, DeviceSlice, K8v4Quality, Result, check, dim, invalid, opt_f32, ptr, ptr_mut};
 
 /// One-launch decode pre-projection: Q/K/V/R from the fused `proj` buffer,
 /// the K/V conv state rings updated in place and appended to the FP16 ring,
@@ -49,6 +49,7 @@ pub fn attn_qkvr_prep(
     qk_thr: f32,
     rel_thr: f32,
     sink: Option<SinkGather<'_>>,
+    k8v4: Option<K8v4Quality<'_>>,
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "attn_qkvr_prep";
@@ -80,6 +81,18 @@ pub fn attn_qkvr_prep(
         dim(ctx, "k_region_off", k_region_off)?,
         dim(ctx, "v_region_off", v_region_off)?,
     );
+    let (hk_rot, hv_rot, pkv_pat_ptr, pkv_idx_ptr, pkv_npat_ptr) = if mdst.is_some() {
+        let opts = k8v4.unwrap_or_default();
+        (
+            i32::from(opts.hk_rot),
+            i32::from(opts.hv_rot),
+            opts.pkv_pat.map_or(std::ptr::null(), ptr::<f32>),
+            opts.pkv_idx.map_or(std::ptr::null_mut(), ptr_mut::<u8>),
+            opts.pkv_npat.map_or(std::ptr::null(), ptr::<i32>),
+        )
+    } else {
+        (0, 0, std::ptr::null(), std::ptr::null_mut(), std::ptr::null())
+    };
     // SAFETY: every pointer is a live device buffer of the extents the launch
     // ABI documents; optional ones are null when absent.
     unsafe {
@@ -120,6 +133,11 @@ pub fn attn_qkvr_prep(
             sink.mode,
             sink.swa,
             dim(ctx, "rel_extent", sink.rel_extent)?,
+            hk_rot,
+            hv_rot,
+            pkv_pat_ptr,
+            pkv_idx_ptr,
+            pkv_npat_ptr,
             stream.raw(),
         );
     }

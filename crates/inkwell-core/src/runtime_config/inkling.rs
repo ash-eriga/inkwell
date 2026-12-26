@@ -85,6 +85,28 @@ pub struct InklingProjectionPolicy {
     pub head_sf2: bool,
 }
 
+/// K8V4 KV-cache quality switches (`INKWELL_KVQ_HK`, `INKWELL_KVQ_HV`, `INKWELL_KVQ_PKV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InklingKvQualityPolicy {
+    /// Dual Hadamard `H128` rotation on keys and queries (default `true`).
+    pub kv_hk_rot: bool,
+    /// Online `PatternKV-V4` mining and residual quantization on values (default `true`).
+    pub kv_pkv: bool,
+    /// `H128` rotation on values and attention output. Always `false` when `kv_pkv` is `true`;
+    /// when `kv_pkv` is `false`, defaults to `true` unless `INKWELL_KVQ_HV=0`.
+    pub kv_hv_rot: bool,
+}
+
+impl Default for InklingKvQualityPolicy {
+    fn default() -> Self {
+        Self {
+            kv_hk_rot: true,
+            kv_pkv: true,
+            kv_hv_rot: false,
+        }
+    }
+}
+
 /// Startup switches for Inkling.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InklingConfigPolicy {
@@ -108,6 +130,8 @@ pub struct InklingConfigPolicy {
     pub prefill_chunk: usize,
     /// KV cache mode from `INKWELL_KV` (`auto`, `fp16`/`f16`, or `k8v4`).
     pub kv_mode: InklingKvMode,
+    /// K8V4 rotation and `PatternKV-V4` quality switches.
+    pub kv_quality_policy: InklingKvQualityPolicy,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
@@ -125,6 +149,20 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
             ))));
         }
     };
+    let kv_opt_out = |key: &str| -> Result<bool> {
+        match input.0.get(OsStr::new(key)).map(|raw| raw.to_str()) {
+            None | Some(Some("1")) => Ok(true),
+            Some(Some("0")) => Ok(false),
+            _ => Err(Error::Config(ConfigError::Invalid(format!(
+                "{key}={:?}: expected 0 or 1",
+                input.0.get(OsStr::new(key))
+            )))),
+        }
+    };
+    let key_hadamard = kv_opt_out("INKWELL_KVQ_HK")?;
+    let kv_pkv = kv_opt_out("INKWELL_KVQ_PKV")?;
+    let val_hadamard_raw = kv_opt_out("INKWELL_KVQ_HV")?;
+    let val_hadamard = !kv_pkv && val_hadamard_raw;
     Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
@@ -161,5 +199,10 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                 rms_mul3: !present("INKWELL_NO_RMS_MUL3"),
                 prefill_chunk,
                 kv_mode,
+                kv_quality_policy: InklingKvQualityPolicy {
+                    kv_hk_rot: key_hadamard,
+                    kv_pkv,
+                    kv_hv_rot: val_hadamard,
+                },
             })
 }

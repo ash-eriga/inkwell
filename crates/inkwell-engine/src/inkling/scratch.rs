@@ -56,16 +56,17 @@ pub(super) struct Scratch {
                             // [xh: k][t: 8n][ctr: 512] (5 attn + wo)
 }
 
-/// KV arenas per visit slot, head-major `[8][cap][128]`:
-/// `(slots, kv_k, kv_v, kv_m, caps, total_bytes)`. `kv_m` is empty for FP16.
-pub(super) type KvArenas = (
-    Vec<ink::InkKvSlot>,
-    Vec<DeviceSlice>,
-    Vec<DeviceSlice>,
-    Vec<DeviceSlice>,
-    Vec<usize>,
-    usize,
-);
+/// KV arenas per visit slot, head-major `[8][cap][128]`.
+pub(super) struct KvArenas {
+    pub(super) kv_k: Vec<DeviceSlice>,
+    pub(super) kv_v: Vec<DeviceSlice>,
+    pub(super) kv_m: Vec<DeviceSlice>,
+    pub(super) kv_pkv_pat: Vec<DeviceSlice>,
+    pub(super) kv_pkv_idx: Vec<DeviceSlice>,
+    pub(super) kv_pkv_npat: Vec<DeviceSlice>,
+    pub(super) kv_cap: Vec<usize>,
+    pub(super) total_bytes: usize,
+}
 
 /// Select the runtime Inkling KV cache format given available VRAM headroom.
 pub(super) fn select_kv_format(
@@ -124,12 +125,15 @@ pub(super) fn build_kv(
     max_ctx: usize,
     prefill_chunk: usize,
     kv_fmt: ink::KvFormat,
+    kv_pkv: bool,
 ) -> Result<KvArenas> {
     let swa_cap = inkwell_core::inkling_swa_cap(cfg, max_ctx, prefill_chunk);
-    let mut slots = Vec::new();
     let mut ks = Vec::new();
     let mut vs = Vec::new();
     let mut ms = Vec::new();
+    let mut pkv_pats = Vec::new();
+    let mut pkv_idxs = Vec::new();
+    let mut pkv_npats = Vec::new();
     let mut caps = Vec::new();
     let mut total = 0usize;
     let null_stream: sys::cudaStream_t = std::ptr::null_mut();
@@ -146,11 +150,23 @@ pub(super) fn build_kv(
             sys::memset_async(k.as_ptr().cast(), 0, k.len(), null_stream)?;
             sys::memset_async(v.as_ptr().cast(), 0, v.len(), null_stream)?;
             sys::memset_async(m.as_ptr().cast(), 0, m.len(), null_stream)?;
+            total += k.len() + v.len() + m.len();
             ks.push(k);
             vs.push(v);
             ms.push(m);
+            if kv_pkv {
+                let pat = alloc_bytes(8 * 16 * 128 * 4)?;
+                let idx = alloc_bytes((cap * 8).max(256))?;
+                let npat = alloc_bytes(256)?;
+                sys::memset_async(pat.as_ptr().cast(), 0, pat.len(), null_stream)?;
+                sys::memset_async(idx.as_ptr().cast(), 255, idx.len(), null_stream)?;
+                sys::memset_async(npat.as_ptr().cast(), 0, npat.len(), null_stream)?;
+                total += pat.len() + idx.len() + npat.len();
+                pkv_pats.push(pat);
+                pkv_idxs.push(idx);
+                pkv_npats.push(npat);
+            }
             caps.push(cap);
-            total += k.len() + v.len() + m.len();
         } else {
             // the f16 KV data occupies cap * 8 * 128 halves (cap * 4 * 128 f32);
             // the 64 f32 of slack keep the h=7 sink row (row nkv) inside the allocation
@@ -161,8 +177,6 @@ pub(super) fn build_kv(
             // uninitialized, so zero the arenas or the sink logit/vec are garbage
             sys::memset_async(k.as_ptr().cast(), 0, floats * 4, null_stream)?;
             sys::memset_async(v.as_ptr().cast(), 0, floats * 4, null_stream)?;
-            let ring = if swa { ink::KvRing::Wrap } else { ink::KvRing::Compact };
-            slots.push(ink::InkKvSlot::f16_ring(&k, &v, cap, 8, ring)?);
             ks.push(k);
             vs.push(v);
             caps.push(cap);
@@ -170,7 +184,16 @@ pub(super) fn build_kv(
         }
     }
     sys::stream_sync(null_stream)?;
-    Ok((slots, ks, vs, ms, caps, total))
+    Ok(KvArenas {
+        kv_k: ks,
+        kv_v: vs,
+        kv_m: ms,
+        kv_pkv_pat: pkv_pats,
+        kv_pkv_idx: pkv_idxs,
+        kv_pkv_npat: pkv_npats,
+        kv_cap: caps,
+        total_bytes: total,
+    })
 }
 
 #[test]
@@ -193,6 +216,9 @@ pub(super) fn build_kv_sizing_matches_inkling_kv_bytes() {
                 (cap * 8 * 128 + 128).max(256)
                     + (cap * 8 * 64 + 64).max(256)
                     + (cap * 8 * 12 + 12).max(256)
+                    + 8 * 16 * 128 * 4
+                    + (cap * 8).max(256)
+                    + 256
             })
             .sum();
         assert_eq!(total_k8v4, inkwell_core::inkling_kv_bytes_k8v4(&cfg, max_ctx, prefill_chunk));
