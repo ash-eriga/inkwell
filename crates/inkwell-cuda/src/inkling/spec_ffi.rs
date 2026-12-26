@@ -273,8 +273,11 @@ unsafe extern "C" {
         ho: *const f32, bias: *const f32, res: *const f32, out: *mut f32,
         n: i32, stream: crate::sys::cudaStream_t,
     );
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_mtp_argmax_prob(
-        logits: *const f32, n: i32, out_id: *mut i32, out_prob: *mut f32,
+        logits: *const f32, n: i32,
+        part_val: *mut f32, part_idx: *mut i32, part_sum: *mut f32,
+        out_id: *mut i32, out_prob: *mut f32,
         stream: crate::sys::cudaStream_t,
     );
     pub(super) fn inkwell_spec_scatter_desc_rows(

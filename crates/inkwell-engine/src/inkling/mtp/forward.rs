@@ -62,6 +62,71 @@ impl MtpDrafter {
         Ok(())
     }
 
+    /// Fused multi-projection EXL3 forward (`q/k/v`, `gate/up`, `kctx/vctx`)
+    /// sharing the same input matrix `x` via `sk::dense_gemv_batchf_b` when
+    /// `rows >= 2`. Falls back cleanly to serial `exl3_forward` otherwise.
+    fn exl3_forward_batch(
+        &self,
+        projs: &[(&Exl3W, &DeviceSlice)],
+        x: &DeviceSlice,
+        rows: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
+        let mut done = 0usize;
+        while done < rows {
+            let ch = (rows - done).min(4);
+            let can_fuse = ch >= 2
+                && projs.len() <= 3
+                && projs.iter().all(|(w, _)| {
+                    let kk = i32::from(w.rate.ka) * 2 + i32::from(w.rate.halfk);
+                    ((3..=8).contains(&kk) || kk == 10) && w.k <= 3072 && w.n < 32_768
+                });
+            if can_fuse {
+                let mut xh_off = 0usize;
+                let mut t_off = 0usize;
+                let mut bprojs = Vec::with_capacity(projs.len());
+                for (z, &(w, y)) in projs.iter().enumerate() {
+                    let xs = erng(x, done * w.k, ch * w.k);
+                    let ys = erng(y, done * w.n, ch * w.n);
+                    let xh_s = erng(&self.xh, xh_off, ch * w.k);
+                    exl3::had_in_b(&xs, &w.suh, &xh_s, w.k, ch, stream)?;
+                    let nky = w.nky.min(4);
+                    let t_s = erng(&self.t_part, t_off, ch * nky * w.n);
+                    let ctr_s = erng(&self.ctr, z * 512, 512);
+                    let (tk, tn) = exl3::proj_shape(w.k, w.n)?;
+                    bprojs.push(exl3::DenseGemvProj {
+                        trel: w.trel.as_const_ptr().cast(),
+                        xh: xh_s.as_f32(),
+                        svh: w.svh.as_const_ptr().cast(),
+                        y: ys.as_f32(),
+                        t: t_s.as_f32(),
+                        ctr: ctr_s.as_ptr().cast(),
+                        tk,
+                        tn,
+                        ka: i32::from(w.rate.ka),
+                        halfk: i32::from(w.rate.halfk),
+                        nky: i32::try_from(nky).unwrap_or(1),
+                        nb: (tn + 7) / 8,
+                    });
+                    xh_off += ch * w.k;
+                    t_off += ch * nky * w.n;
+                }
+                if let Some(args) = exl3::DenseGemvBatchArgs::build(&bprojs) {
+                    sk::dense_gemv_batchf_b(&args, ch, stream)?;
+                    done += ch;
+                    continue;
+                }
+            }
+            for &(w, y) in projs {
+                let xs = erng(x, done * w.k, ch * w.k);
+                let ys = erng(y, done * w.n, ch * w.n);
+                self.exl3_forward(w, &xs, &ys, ch, stream)?;
+            }
+            done += ch;
+        }
+        Ok(())
+    }
+
     /// Append `n_rows` committed target feature rows (`[4][feat_stride]`,
     /// row stride `H`) into the MTP FP16 KV caches and update `tap_last`.
     pub(in crate::inkling) fn ctx_append(
@@ -85,8 +150,12 @@ impl MtpDrafter {
                     &f_sub, feat_stride, H, &ly.alpha4, ly.dflare_norm.as_ref(),
                     &self.ctx_u, chunk, H, EPS, stream,
                 )?;
-                self.exl3_forward(&ly.kctx, &self.ctx_u, &self.ctx_k, chunk, stream)?;
-                self.exl3_forward(&ly.vctx, &self.ctx_u, &self.ctx_v, chunk, stream)?;
+                self.exl3_forward_batch(
+                    &[(&ly.kctx, &self.ctx_k), (&ly.vctx, &self.ctx_v)],
+                    &self.ctx_u,
+                    chunk,
+                    stream,
+                )?;
                 sk::mtp_qk_norm_rope(&self.ctx_k, &ly.k_norm_ctx, pos0, chunk, NKV, HD, THETA, EPS, stream)?;
                 sk::mtp_kv_append_f16(&self.ctx_k, &ly.kc, pos0, chunk, ly.cap, NKV, HD, stream)?;
                 sk::mtp_kv_append_f16(&self.ctx_v, &ly.vc, pos0, chunk, ly.cap, NKV, HD, stream)?;
@@ -118,7 +187,7 @@ impl MtpDrafter {
         anchor: u32,
         max_k: usize,
         nb_override: usize,
-        conf_th: f32,
+        conf_ths: [f32; 3],
         target_embed: &[u8],
         target_embed_off: usize,
         target_tok_norm: &[f32],
@@ -168,9 +237,12 @@ impl MtpDrafter {
                     Some(&self.res_buf), nb, H, EPS, stream,
                 )?;
             }
-            self.exl3_forward(&ly.q, &self.h_buf, &self.q_buf, nb, stream)?;
-            self.exl3_forward(&ly.k, &self.h_buf, &self.k_buf, nb, stream)?;
-            self.exl3_forward(&ly.v, &self.h_buf, &self.v_buf, nb, stream)?;
+            self.exl3_forward_batch(
+                &[(&ly.q, &self.q_buf), (&ly.k, &self.k_buf), (&ly.v, &self.v_buf)],
+                &self.h_buf,
+                nb,
+                stream,
+            )?;
             sk::mtp_qk_norm_rope(&self.q_buf, &ly.q_norm, c, nb, NH, HD, THETA, EPS, stream)?;
             sk::mtp_qk_norm_rope(&self.k_buf, &ly.k_norm, c, nb, NKV, HD, THETA, EPS, stream)?;
             let lo_all = c.saturating_sub(ly.cap);
@@ -184,8 +256,12 @@ impl MtpDrafter {
                 &self.o_buf, Some(&self.res_buf), &ly.post_ln, &self.h_buf,
                 Some(&self.res_buf), nb, H, EPS, stream,
             )?;
-            self.exl3_forward(&ly.gate, &self.h_buf, &self.g_buf, nb, stream)?;
-            self.exl3_forward(&ly.up, &self.h_buf, &self.u_buf, nb, stream)?;
+            self.exl3_forward_batch(
+                &[(&ly.gate, &self.g_buf), (&ly.up, &self.u_buf)],
+                &self.h_buf,
+                nb,
+                stream,
+            )?;
             sk::mtp_silu_mul(&self.g_buf, &self.u_buf, &self.act_buf, nb * FF, stream)?;
             self.exl3_forward(&ly.down, &self.act_buf, &self.x_buf, nb, stream)?;
         }
@@ -219,15 +295,39 @@ impl MtpDrafter {
             sk::mtp_add_bias_res(&self.m_ho, &self.ho_bias, &hid_i, &self.m_u2, H, stream)?;
             self.exl3_forward(target_unembed, &self.m_u2, &self.m_logits, 1, stream)?;
             ink::softcap(&self.m_logits, VOCAB, softcap, stream)?;
-            sk::mtp_argmax_prob(&self.m_logits, VOCAB, &self.m_arg_id, &self.m_arg_prob, stream)?;
-            let mut id_b = [0u8; 4];
-            let mut pr_b = [0u8; 4];
-            stream.synchronize()?;
-            sys::memcpy(id_b.as_mut_ptr().cast(), self.m_arg_id.as_const_ptr().cast(), 4, sys::MEMCPY_D2H)?;
-            sys::memcpy(pr_b.as_mut_ptr().cast(), self.m_arg_prob.as_const_ptr().cast(), 4, sys::MEMCPY_D2H)?;
-            prev = u32::from_le_bytes(id_b);
-            let prob = f32::from_le_bytes(pr_b);
-            if conf_th > 0.0 && prob < conf_th {
+            sk::mtp_argmax_prob(
+                &self.m_logits,
+                VOCAB,
+                Some((&self.m_part_val, &self.m_part_idx, &self.m_part_sum)),
+                &self.m_arg_id,
+                &self.m_arg_prob,
+                stream,
+            )?;
+            let pin_ptr = self.arg_pin.as_ptr();
+            sys::memcpy_async(
+                pin_ptr.cast(),
+                self.m_arg_id.as_const_ptr().cast(),
+                4,
+                sys::MEMCPY_D2H,
+                stream.raw(),
+            )?;
+            // SAFETY: `arg_pin` is an 8-byte pinned allocation; second u32 holds prob.
+            let prob_dst = unsafe { pin_ptr.add(4) };
+            sys::memcpy_async(
+                prob_dst.cast(),
+                self.m_arg_prob.as_const_ptr().cast(),
+                4,
+                sys::MEMCPY_D2H,
+                stream.raw(),
+            )?;
+            self.arg_ev.record(stream)?;
+            self.arg_ev.synchronize()?;
+            // SAFETY: `arg_ev` completed above and `arg_pin` covers 8 bytes.
+            let out_bytes = unsafe { std::slice::from_raw_parts(pin_ptr, 8) };
+            prev = u32::from_le_bytes([out_bytes[0], out_bytes[1], out_bytes[2], out_bytes[3]]);
+            let prob = f32::from_le_bytes([out_bytes[4], out_bytes[5], out_bytes[6], out_bytes[7]]);
+            let step_th = conf_ths[(i - 1).min(2)];
+            if step_th > 0.0 && prob < step_th {
                 break;
             }
             drafts.push(prev);

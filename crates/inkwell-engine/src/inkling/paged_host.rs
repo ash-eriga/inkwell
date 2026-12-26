@@ -6,6 +6,8 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::{sys, CudaEvent, DeviceSlice};
 use inkwell_st::{ModelDir, TensorEntry};
 
+use super::cold_pool::{ColdJob, ColdReadPool};
+
 use super::scratch::{OwnedAllocs, OwnedPinned};
 use super::weights::ExpertGeom;
 use crate::expert_fill::{copy_expert_from_entries, expert_tensor_entries};
@@ -18,7 +20,7 @@ const PAGED_STAGE_CAP_BYTES: usize = 48 << 20;
 /// (even in the all-overflow edge case).
 const MIN_PAGED_STAGE_SLOTS: usize = 8;
 /// Maximum staging slots in the pinned H2D ring.
-const MAX_PAGED_STAGE_SLOTS: usize = 16;
+const MAX_PAGED_STAGE_SLOTS: usize = 24;
 
 /// Whether a cold expert read uses normal admission or scan-resistant
 /// admission (so streaming prefill waves cannot evict hot decode experts).
@@ -55,6 +57,10 @@ pub(super) struct PagedHost {
     /// Lazily allocated overflow buffers for batched verify visits with more
     /// than `stage_slots` simultaneous overflow experts (`0 bytes` for `B=1`).
     overflow_extra: Vec<(OwnedPinned, CudaEvent, bool)>,
+    /// Multi-threaded byte-copy pool for parallel `SmartMemory` staging waves.
+    pub(super) copy_pool: crate::smart_mem::fill::CopyPool,
+    /// Persistent cold-SSD reader pool (eliminates per-visit `thread::scope` spawns).
+    cold_pool: ColdReadPool,
 }
 
 impl PagedHost {
@@ -107,7 +113,87 @@ impl PagedHost {
             stage_ev,
             stage_armed,
             overflow_extra: Vec::new(),
+            copy_pool: crate::smart_mem::fill::CopyPool::new(4)
+                .or_else(|_| crate::smart_mem::fill::CopyPool::new(1))
+                .map_err(Error::Io)?,
+            cold_pool: ColdReadPool::new(3),
         }))
+    }
+
+    /// Reserve the next staging ring slot and wait for its prior GPU read if armed.
+    pub(super) fn reserve_staging_slot(&mut self) -> Result<usize> {
+        let slot = self.stage_next;
+        self.stage_next = (slot + 1) % self.stage_slots;
+        if self.stage_armed[slot] {
+            self.stage_ev[slot].synchronize()?;
+            self.stage_armed[slot] = false;
+        }
+        Ok(slot)
+    }
+
+    /// Read cold SSD experts into disjoint pre-reserved staging slots without
+    /// spawning per-visit threads. Caller calls [`Self::admit_staged_cold`]
+    /// after `hit_wave` copies finish so new admissions cannot evict active hits.
+    pub(super) fn read_cold_into_staging(
+        &mut self,
+        layer: usize,
+        lgeom: &[ExpertGeom],
+        jobs: &[(usize, usize, AdmitPolicy)],
+    ) -> Result<()> {
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let stage_base = self.stage.as_ptr();
+        let stage_stride = self.stage_stride;
+        let mut raw_jobs = Vec::with_capacity(jobs.len());
+        for &(expert, slot, _admit) in jobs {
+            let entries = self
+                .entries
+                .get(layer * 128 + expert)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Format(format!("expert {layer}.{expert} entries missing")))?;
+            let g = &lgeom[expert];
+            // SAFETY: `slot < self.stage_slots` and `g.bytes <= stage_stride`.
+            let dst = unsafe { stage_base.add(slot * stage_stride) };
+            raw_jobs.push(ColdJob {
+                md: std::ptr::from_ref(&self.md),
+                entries: std::ptr::from_ref(entries),
+                offs: std::ptr::from_ref(&g.off),
+                dst,
+                len: g.bytes,
+            });
+        }
+        self.cold_pool.run(&raw_jobs)?;
+        for j in &raw_jobs {
+            self.pager.ssd_reads = self.pager.ssd_reads.saturating_add(1);
+            // SAFETY: `j.entries` points into `self.entries` for this call.
+            self.md.advise_dontneed_tensors(unsafe { (*j.entries).iter() });
+        }
+        Ok(())
+    }
+
+    /// Admit cold experts already residing in staging slots into `SmartMemory`.
+    pub(super) fn admit_staged_cold(
+        &mut self,
+        layer: usize,
+        lgeom: &[ExpertGeom],
+        jobs: &[(usize, usize, AdmitPolicy)],
+    ) {
+        let Some(sm) = self.smart.as_mut() else {
+            return;
+        };
+        let l = u32::try_from(layer).unwrap_or(0);
+        let stage_base = self.stage.as_ptr();
+        for &(expert, slot, admit) in jobs {
+            let g = &lgeom[expert];
+            // SAFETY: `slot < self.stage_slots` and `g.bytes <= self.stage_stride`.
+            let src = unsafe { std::slice::from_raw_parts(stage_base.add(slot * self.stage_stride), g.bytes) };
+            let key = (l, u32::try_from(expert).unwrap_or(0));
+            let _ = match admit {
+                AdmitPolicy::Decode => sm.admit(key, src),
+                AdmitPolicy::Scan => sm.admit_scan(key, src),
+            };
+        }
     }
 
     /// Reserve the next staging ring slot, wait for its prior GPU read if

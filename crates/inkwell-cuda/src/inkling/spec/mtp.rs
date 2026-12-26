@@ -242,21 +242,32 @@ pub fn mtp_add_bias_res(
 
 /// Device argmax + exact softmax probability of the winning token.
 ///
+/// When `parts` (`(part_val, part_idx, part_sum)`, each `>= 64` elements) is
+/// provided, uses a 64-block `float4` 1-pass online-softmax kernel across all
+/// SMs (~22x faster than single-block fallback).
+///
 /// # Errors
 /// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
 pub fn mtp_argmax_prob(
     logits: &DeviceSlice,
     n: usize,
+    parts: Option<(&DeviceSlice, &DeviceSlice, &DeviceSlice)>,
     out_id: &DeviceSlice,
     out_prob: &DeviceSlice,
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "mtp_argmax_prob";
-    // SAFETY: caller sizes `logits` for `n` f32 and scalar outputs for 1 element each.
+    let (pv, pi, ps) = match parts {
+        Some((v, i, s)) => (v.as_f32(), i.as_ptr().cast(), s.as_f32()),
+        None => (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()),
+    };
+    // SAFETY: caller sizes `logits` for `n` f32, optional `parts` for 64 elements,
+    // and scalar outputs for 1 element each.
     unsafe {
         ffi::inkwell_mtp_argmax_prob(
-            logits.as_f32(), dim(ctx, "n", n)?, out_id.as_ptr().cast(), out_prob.as_f32(),
-            stream.raw(),
+            logits.as_f32(), dim(ctx, "n", n)?, pv, pi, ps,
+            out_id.as_ptr().cast(), out_prob.as_f32(), stream.raw(),
         );
     }
     check(ctx)

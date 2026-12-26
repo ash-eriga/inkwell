@@ -10,6 +10,7 @@ mod load;
 mod residency;
 mod residency_tiers;
 mod paged_host;
+mod cold_pool;
 mod expert_copy;
 mod graphs;
 mod attention;

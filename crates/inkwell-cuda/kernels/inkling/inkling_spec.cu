@@ -2874,6 +2874,137 @@ __global__ void mtp_add_bias_res_k(
     if (i < n) out[i] = ho[i] + bias[i] + res[i];
 }
 
+__device__ __forceinline__ void mtp_online_merge(
+        float& m1, int& i1, float& d1, float m2, int i2, float d2) {
+    if (d2 == 0.f) return;
+    if (d1 == 0.f) {
+        m1 = m2;
+        i1 = i2;
+        d1 = d2;
+    } else if (m2 > m1) {
+        d1 = d2 + d1 * expf(m1 - m2);
+        m1 = m2;
+        i1 = i2;
+    } else if (m2 == m1) {
+        d1 += d2;
+        if (i2 < i1) i1 = i2;
+    } else {
+        d1 += d2 * expf(m2 - m1);
+    }
+}
+
+__global__ void __launch_bounds__(256) mtp_argmax_prob_part_k(
+        const float* __restrict__ logits,
+        int n,
+        float* __restrict__ part_val,
+        int* __restrict__ part_idx,
+        float* __restrict__ part_sum) {
+    __shared__ float s_val[8];
+    __shared__ int s_idx[8];
+    __shared__ float s_sum[8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int bx = static_cast<int>(blockIdx.x);
+    const int stride = static_cast<int>(gridDim.x) * static_cast<int>(blockDim.x);
+    const int gtid = bx * static_cast<int>(blockDim.x) + tid;
+
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    float den = 0.f;
+
+    const int n4 = n >> 2;
+    if ((reinterpret_cast<uintptr_t>(logits) & 15u) == 0) {
+        const float4* l4 = reinterpret_cast<const float4*>(logits);
+        for (int i4 = gtid; i4 < n4; i4 += stride) {
+            const float4 v4 = __ldg(&l4[i4]);
+            const int base = i4 << 2;
+            const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                mtp_online_merge(best, bi, den, vals[c], base + c, 1.f);
+            }
+        }
+        for (int i = (n4 << 2) + gtid; i < n; i += stride) {
+            mtp_online_merge(best, bi, den, __ldg(&logits[i]), i, 1.f);
+        }
+    } else {
+        for (int i = gtid; i < n; i += stride) {
+            mtp_online_merge(best, bi, den, __ldg(&logits[i]), i, 1.f);
+        }
+    }
+
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        const float od = __shfl_xor_sync(0xffffffffu, den, o);
+        mtp_online_merge(best, bi, den, ov, oi, od);
+    }
+    if (lane == 0) {
+        s_val[wid] = best;
+        s_idx[wid] = bi;
+        s_sum[wid] = den;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float bv = (lane < 8) ? s_val[lane] : -INFINITY;
+        int bix = (lane < 8) ? s_idx[lane] : 0x7fffffff;
+        float bd = (lane < 8) ? s_sum[lane] : 0.f;
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bix, o);
+            const float od = __shfl_xor_sync(0xffffffffu, bd, o);
+            mtp_online_merge(bv, bix, bd, ov, oi, od);
+        }
+        if (lane == 0) {
+            part_val[bx] = bv;
+            part_idx[bx] = bix;
+            part_sum[bx] = bd;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(64) mtp_argmax_prob_merge_k(
+        const float* __restrict__ part_val,
+        const int* __restrict__ part_idx,
+        const float* __restrict__ part_sum,
+        int n_parts,
+        int* __restrict__ out_id,
+        float* __restrict__ out_prob) {
+    __shared__ float s_val[2];
+    __shared__ int s_idx[2];
+    __shared__ float s_sum[2];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    float best = (tid < n_parts) ? part_val[tid] : -INFINITY;
+    int bi = (tid < n_parts) ? part_idx[tid] : 0x7fffffff;
+    float den = (tid < n_parts) ? part_sum[tid] : 0.f;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, best, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        const float od = __shfl_xor_sync(0xffffffffu, den, o);
+        mtp_online_merge(best, bi, den, ov, oi, od);
+    }
+    if (lane == 0) {
+        s_val[wid] = best;
+        s_idx[wid] = bi;
+        s_sum[wid] = den;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float bv = s_val[0];
+        int bix = s_idx[0];
+        float bd = s_sum[0];
+        mtp_online_merge(bv, bix, bd, s_val[1], s_idx[1], s_sum[1]);
+        *out_id = bix;
+        *out_prob = (bd > 0.f) ? (1.f / bd) : 0.f;
+    }
+}
+
 __global__ void mtp_argmax_prob_k(
         const float* __restrict__ logits,
         int n,
@@ -2996,9 +3127,17 @@ void inkwell_mtp_add_bias_res(
 }
 
 void inkwell_mtp_argmax_prob(
-        const float* logits, int n, int* out_id, float* out_prob, void* stream) {
-    mtp_argmax_prob_k<<<1, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, n, out_id, out_prob);
+        const float* logits, int n,
+        float* part_val, int* part_idx, float* part_sum,
+        int* out_id, float* out_prob, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (part_val != nullptr && part_idx != nullptr && part_sum != nullptr && n >= 1024) {
+        constexpr int kParts = 64;
+        mtp_argmax_prob_part_k<<<kParts, 256, 0, st>>>(logits, n, part_val, part_idx, part_sum);
+        mtp_argmax_prob_merge_k<<<1, 64, 0, st>>>(part_val, part_idx, part_sum, kParts, out_id, out_prob);
+    } else {
+        mtp_argmax_prob_k<<<1, 256, 0, st>>>(logits, n, out_id, out_prob);
+    }
 }
 
 struct SpecDescUpdate {

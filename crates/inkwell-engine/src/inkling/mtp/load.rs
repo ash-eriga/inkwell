@@ -3,10 +3,10 @@
 use std::path::Path;
 
 use inkwell_core::{Error, Result};
-use inkwell_cuda::{sys, DeviceSlice};
+use inkwell_cuda::{sys, CudaEvent, DeviceSlice};
 use memmap2::Mmap;
 
-use super::super::scratch::OwnedAllocs;
+use super::super::scratch::{OwnedAllocs, OwnedPinned};
 use super::super::weights::{f32_bytes, Exl3W, Up};
 use super::safetensors::StFile;
 use super::{FF, H, HD, LOGITS_PAD, NKV, N_LAYERS, NH, RANK, RNN_IN, WINDOW};
@@ -76,8 +76,13 @@ pub(in crate::inkling) struct MtpDrafter {
     pub(super) m_ho: DeviceSlice,
     pub(super) m_u2: DeviceSlice,
     pub(super) m_logits: DeviceSlice,
+    pub(super) m_part_val: DeviceSlice,
+    pub(super) m_part_idx: DeviceSlice,
+    pub(super) m_part_sum: DeviceSlice,
     pub(super) m_arg_id: DeviceSlice,
     pub(super) m_arg_prob: DeviceSlice,
+    pub(super) arg_pin: OwnedPinned,
+    pub(super) arg_ev: CudaEvent,
     // Target feature tap slabs (`[4][max_b][H]` for verify, `[4][1][H]` for latest row).
     pub(in crate::inkling) tap_buf: DeviceSlice,
     pub(in crate::inkling) tap_last: DeviceSlice,
@@ -266,8 +271,13 @@ impl MtpDrafter {
         let m_ho = mem.alloc_f32(H)?;
         let m_u2 = mem.alloc_f32(H)?;
         let m_logits = mem.alloc_f32(LOGITS_PAD)?;
+        let m_part_val = mem.alloc_f32(64)?;
+        let m_part_idx = mem.alloc_i32(64)?;
+        let m_part_sum = mem.alloc_f32(64)?;
         let m_arg_id = mem.alloc_i32(1)?;
         let m_arg_prob = mem.alloc_f32(1)?;
+        let arg_pin = OwnedPinned::new(8)?;
+        let arg_ev = CudaEvent::dependency()?;
         let tap_buf = mem.alloc_f32(4 * max_b * H)?;
         let tap_last = mem.alloc_f32(4 * H)?;
         sys::stream_sync(null_st)?;
@@ -289,7 +299,8 @@ impl MtpDrafter {
             + o_buf.len() + g_buf.len() + u_buf.len() + act_buf.len() + hid_buf.len()
             + f_buf.len() + ctx_u.len() + ctx_k.len() + ctx_v.len() + m_state.len()
             + m_w1.len() + m_rnn_in.len() + m_raw.len() + m_lat.len() + m_ho.len()
-            + m_u2.len() + m_logits.len() + m_arg_id.len() + m_arg_prob.len()
+            + m_u2.len() + m_logits.len() + m_part_val.len() + m_part_idx.len()
+            + m_part_sum.len() + m_arg_id.len() + m_arg_prob.len()
             + tap_buf.len() + tap_last.len();
         let vram_bytes = w_bytes + kv_bytes + sc_bytes;
 
@@ -333,8 +344,13 @@ impl MtpDrafter {
             m_ho,
             m_u2,
             m_logits,
+            m_part_val,
+            m_part_idx,
+            m_part_sum,
             m_arg_id,
             m_arg_prob,
+            arg_pin,
+            arg_ev,
             tap_buf,
             tap_last,
             max_b,

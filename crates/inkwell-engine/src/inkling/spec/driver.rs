@@ -45,15 +45,16 @@ impl InklingEngine {
         if mtp.ctx_pos != self.pos as usize || self.pos == 0 {
             return Ok(Vec::new());
         }
-        let conf_th = self
-            .spec_cfg
-            .mtp_th
-            .unwrap_or_else(|| if self.pool.is_paged() { 0.65 } else { 0.0 });
+        let conf_ths = match self.spec_cfg.mtp_th {
+            Some(th) => [th, th, th],
+            None if self.pool.is_paged() => [0.65, 0.75, 0.85],
+            None => [0.0, 0.0, 0.0],
+        };
         mtp.propose(
             seed,
             max_k,
             self.spec_cfg.mtp_nb,
-            conf_th,
+            conf_ths,
             &self.ws.embed,
             self.ws.embed_off,
             &self.ws.tok_norm,

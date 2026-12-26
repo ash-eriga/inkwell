@@ -9,7 +9,7 @@ use super::super::helpers::{rms_ng, shared_swa_input, ATTN_SCALE};
 use super::super::scratch::position_fits_context;
 use super::super::weights::{bf16_to_f32, erng, f32_bytes};
 use super::super::{Head, InklingEngine};
-use super::paged::{finish_ragged_paged, prepare_ragged_paged};
+use super::paged::{finish_ragged_paged, prepare_ragged_paged, stage_ragged_paged_down};
 use super::{SpecState, EMB, LOGITS_PAD, VOCAB};
 
 impl InklingEngine {
@@ -404,10 +404,10 @@ impl InklingEngine {
         }
         if let Some(slot) = push_slot { self.block_slots.push(slot); }
 
-        // 6. Ragged deduplicated MoE (2-stage ev_gu/ev_dn overlap + idle ChunkScratch::stage VRAM in Paged mode)
+        // 6. Ragged deduplicated MoE (draft-only bypass + ping-pong ChunkScratch::stage + split gu/dn overlap)
         let vram_stage = self.chunk.as_ref().and_then(|c| c.stage.map(|s| (s, c.stage_slots)));
         let paged_prep = if self.pool.is_paged() {
-            Some(prepare_ragged_paged(&mut self.pool, &sp.ids_compact, &sp.desc_stage, vram_stage, &self.route_pin, &self.route_ev[0], layer_ix, bsz, &self.stream)?)
+            Some(prepare_ragged_paged(&mut self.pool, &sp.ids_compact, &sp.desc_stage, vram_stage, &self.route_pin, &self.route_ev[0], layer_ix, kv_slot, bsz, &self.stream)?)
         } else { None };
         let rtab = erng(&self.pool.desc_rows, layer_ix * 128 * 9 * 2, 128 * 9 * 2);
         let ttab = self.pool.desc_rates.range(layer_ix * 128 * 8, 128 * 8);
@@ -435,13 +435,17 @@ impl InklingEngine {
         if has_fills { self.stream.wait_event(&self.pool.ev_gu)?; }
         sk::moe_ragged_had_in(&sp.fcur_n, meta, &sp.xh_g, &sp.xh_u, EMB, bsz, &self.stream)?;
         sk::moe_ragged_gemv_s_bucketed(meta, Some(buckets), &sp.xh_g, Some(&sp.xh_u), &sp.t_g, Some(&sp.t_u), 144, 72, true, sp.max_u, bsz, &self.stream)?;
+        // Stage `down` halves on CPU + h2d while GPU executes `had_in` + `sc_moe_t72_m*`.
+        if let Some(ref prep) = paged_prep {
+            stage_ragged_paged_down(&mut self.pool, prep, layer_ix)?;
+        }
         // `epilogue_gu_had_in` fuses `down.suh` (`off[7] >= g.down_off`), so wait `ev_dn` here.
         if has_fills { self.stream.wait_event(&self.pool.ev_dn)?; }
         sk::moe_ragged_epilogue_gu_had_in(&sp.t_g, &sp.t_u, meta, &sp.xh_d, 1152, bsz, self.cfg.situ_beta, self.cfg.situ_linear_beta, &self.stream)?;
         sk::moe_ragged_gemv_s_bucketed(meta, Some(buckets), &sp.xh_d, None, &sp.t_d, None, 72, 144, false, sp.max_u, bsz, &self.stream)?;
         sk::moe_ragged_had_out_wsum(&sp.t_d, meta, &sp.route_out, &sp.moe_out, EMB, bsz, &self.stream)?;
         if let Some(ref prep) = paged_prep {
-            finish_ragged_paged(&mut self.pool, &prep.overflows, &self.stream)?;
+            finish_ragged_paged(&mut self.pool, &prep.overflows[..prep.n_ov], &self.stream)?;
         }
 
         // 7. FFN post-conv with conv_snap rollback
