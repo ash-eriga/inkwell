@@ -21,6 +21,7 @@ mod chunk_moe;
 mod chunk_visit;
 mod decode;
 mod prefix;
+mod prefix_disk;
 #[cfg(test)]
 mod tests;
 mod helpers;
@@ -77,6 +78,7 @@ pub struct InklingEngine {
     eos: u32,
     pos: u32,
     prefix: Option<prefix::Checkpoint>,
+    disk_prefix: Option<crate::prefix_disk::DiskStore>,
     /// device argmax of the last greedy step
     greedy_id: u32,
     /// token-mode scalar array: per visit tau | nkv | kvoff, uploaded once

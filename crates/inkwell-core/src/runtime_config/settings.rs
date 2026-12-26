@@ -23,6 +23,7 @@ const COUNTS: &[(&str, usize, usize)] = &[
     ("INKWELL_EXL3_PF_DP4A", 0, 2),
     ("INKWELL_EXL3_PF_DP4A_STAGED_MIN", 16, 129),
     ("INKWELL_PREFILL_CHUNK", 1, usize::MAX),
+    ("INKWELL_PREFIX_CACHE_MIN_HITS", 1, 5),
     ("INKWELL_DEBUG_POOL", 0, usize::MAX >> 20),
 ];
 const OPT_IN: &[&str] = &[
@@ -34,7 +35,12 @@ const OPT_IN: &[&str] = &[
     "INKWELL_Q4_DECODE_DP4A", "INKWELL_Q4_DN_RESIDENT",
     "INKWELL_Q4_HC_NORM_F32", "INKWELL_CH2NOPLESS",
 ];
-const OPT_OUT: &[&str] = &["INKWELL_Q4_KV_CACHE", "INKWELL_FUSED_HOST", "INKWELL_LOOPCD_PROTECT_CTRL"];
+const OPT_OUT: &[&str] = &[
+    "INKWELL_PREFIX_DISK_CACHE",
+    "INKWELL_Q4_KV_CACHE",
+    "INKWELL_FUSED_HOST",
+    "INKWELL_LOOPCD_PROTECT_CTRL",
+];
 
 pub(super) fn parse(input: &Inputs) -> Result<BTreeMap<&'static str, RuntimeSetting>> {
     let mut result = BTreeMap::new();
@@ -59,7 +65,7 @@ pub(super) fn parse(input: &Inputs) -> Result<BTreeMap<&'static str, RuntimeSett
             result.insert(key, RuntimeSetting::Switch(enabled));
         }
     }
-    for key in ["INKWELL_MODEL", "INKWELL_MODELS_DIR"] {
+    for key in ["INKWELL_MODEL", "INKWELL_MODELS_DIR", "INKWELL_PREFIX_CACHE_DIR"] {
         if let Some(raw) = input.0.get(OsStr::new(key)) {
             result.insert(key, RuntimeSetting::Path(PathBuf::from(raw)));
         }

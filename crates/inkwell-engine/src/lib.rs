@@ -14,6 +14,8 @@ pub mod qwen4;
 #[cfg(feature = "cuda")]
 mod loopcd;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) mod prefix_disk;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod smart_mem;
 #[cfg(all(test, feature = "cuda"))]
 mod test_device;
@@ -233,12 +235,12 @@ impl Engine {
         self.prefill_interruptible(ids, true, &|| false)
     }
 
-    /// Number of tokens in the reusable Qwen4 checkpoint, or zero if absent.
+    /// Number of tokens in the reusable prompt checkpoint, or zero if absent.
     #[must_use]
     pub fn prefix_checkpoint_len(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.engine.prefix_checkpoint_len(),
-            Self::Inkling(_) => 0,
+            Self::Inkling(e) => e.prefix_checkpoint_len(),
         }
     }
 

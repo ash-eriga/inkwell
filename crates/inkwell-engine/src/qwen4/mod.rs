@@ -117,6 +117,7 @@ pub struct Engine {
     /// session state
     pub sess: Sess,
     prefix: Option<prefix::Checkpoint>,
+    disk_prefix: Option<crate::prefix_disk::DiskStore>,
     /// the token sampler
     pub sampler: Sampler,
     /// repetition and presence penalties applied before sampling
@@ -231,6 +232,7 @@ pub struct Sess {
 
 mod open;
 mod prefix;
+mod prefix_disk;
 mod session;
 
 /// Greedy argmax (first index on ties), matching the sampler's greedy arm.

@@ -259,6 +259,24 @@ impl Engine {
         } else {
             w.config.n_layer as usize * w.config.n_expert_used as usize
         };
+        let disk_prefix = if prefill_rows > MAX_ROWS {
+            let compat = format!(
+                "{}_rm{}_c{}_r{}_n{}",
+                if nvfp4 { "nvfp4" } else { "fp16" },
+                u8::from(reclaim_mtp),
+                if cap > MTP_KV_POS { "w" } else { "n" },
+                prefill_rows,
+                u8::from(runtime.qwen4().norm_f32),
+            );
+            crate::prefix_disk::DiskStore::open_for_model(
+                std::path::Path::new(dir),
+                "qwen4",
+                &compat,
+                prefill_rows,
+            )
+        } else {
+            None
+        };
         let mut engine = Self {
             w,
             gpu,
@@ -276,6 +294,7 @@ impl Engine {
             mtp_sources,
             sess: Sess::default(),
             prefix: None,
+            disk_prefix,
             sampler: Sampler::default(),
             penalties: Penalties::default(),
             rng: Rng::new(0x5154_4f4b_454e_3535),

@@ -364,6 +364,17 @@ impl InklingEngine {
         let pool_cache_bytes = pool.cache.len();
         let pool_host_bytes = pool.total_host_bytes();
         let visits_vec: Vec<(u32, u32)> = cfg.visits().collect();
+        let disk_compat = format!(
+            "f16_swa{}_c{}",
+            cfg.swa,
+            if max_ctx > cfg.swa as usize { "w" } else { "n" },
+        );
+        let disk_prefix = crate::prefix_disk::DiskStore::open_for_model(
+            dir,
+            "inkling",
+            &disk_compat,
+            super::prefix_disk::BLOCK_LEN,
+        );
 
         let eng = Self {
             cfg,
@@ -392,6 +403,7 @@ impl InklingEngine {
             eos,
             pos: 0,
             prefix: Some(prefix),
+            disk_prefix,
             greedy_id: 0,
             route_pin: pin_host_uninit(128 * 64)?,
             route_ev: (0..128).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>()?,

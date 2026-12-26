@@ -132,6 +132,23 @@ impl Layer {
             truncate_live(&mut slot.live, end);
         }
     }
+
+    pub(super) fn flush_writebacks(&mut self) -> Result<()> {
+        for slot in self.pending.iter_mut().flatten() {
+            if slot.live.is_empty() {
+                slot.done.synchronize()?;
+            } else {
+                slot.retire(&mut self.bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_identity(&mut self, len: usize) -> bool {
+        self.truncate(0);
+        self.seats.restore_identity(len);
+        len <= self.seats.slot_owner.len()
+    }
 }
 
 #[derive(Debug)]

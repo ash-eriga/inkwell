@@ -28,6 +28,7 @@ pub struct RuntimeConfig {
     qwen4: Qwen4ConfigPolicy,
     settings: BTreeMap<&'static str, RuntimeSetting>,
     values: BTreeMap<OsString, OsString>,
+    prefix_cache_dir: Option<std::path::PathBuf>,
 }
 
 fn invalid_setting(values: &BTreeMap<OsString, OsString>, name: &str, options: &str) -> Error {
@@ -81,16 +82,44 @@ impl RuntimeConfig {
     /// # Errors
     /// A recognized setting contains an invalid value.
     pub fn from_pairs<K: Into<OsString>, V: Into<OsString>>(pairs: impl IntoIterator<Item = (K, V)>) -> Result<Self> {
-        let values: BTreeMap<OsString, OsString> = pairs.into_iter().map(|(k, v)| (k.into(), v.into())).filter(|(k, _)| k.to_str().is_some_and(|name| KNOWN_ENV_VARS.contains(&name) || name == "CUDA_MODULE_LOADING")).collect();
+        let mut values = BTreeMap::new();
+        let mut xdg_cache_home: Option<OsString> = None;
+        let mut home: Option<OsString> = None;
+        for (k, v) in pairs {
+            let (k, v) = (k.into(), v.into());
+            match k.to_str() {
+                Some("XDG_CACHE_HOME") if !v.is_empty() => xdg_cache_home = Some(v),
+                Some("HOME") if !v.is_empty() => home = Some(v),
+                Some(name) if KNOWN_ENV_VARS.contains(&name) || name == "CUDA_MODULE_LOADING" => {
+                    values.insert(k, v);
+                }
+                _ => {}
+            }
+        }
         let input = Inputs(values);
+        let settings = settings::parse(&input)?;
+        let prefix_cache_dir = match settings.get("INKWELL_PREFIX_CACHE_DIR") {
+            Some(RuntimeSetting::Path(p)) if !p.as_os_str().is_empty() => Some(p.clone()),
+            _ => xdg_cache_home
+                .map(std::path::PathBuf::from)
+                .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".cache")))
+                .map(|base| base.join("inkwell").join("prefix-cache")),
+        };
         Ok(Self {
             resources: resources::parse(&input)?,
             qwen4: qwen4::parse(&input)?,
             inkling: inkling::parse(&input)?,
             loopcd: loopcd::parse(&input)?,
-            settings: settings::parse(&input)?,
+            settings,
             values: input.0,
+            prefix_cache_dir,
         })
+    }
+
+    /// Return the resolved persistent prefix-cache directory, if configured or derivable from `XDG_CACHE_HOME`/`HOME`.
+    #[must_use]
+    pub fn prefix_cache_dir(&self) -> Option<&std::path::Path> {
+        self.prefix_cache_dir.as_deref()
     }
 
     /// Return a validated additional startup setting by name, if supplied.

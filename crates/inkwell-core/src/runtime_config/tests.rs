@@ -106,3 +106,54 @@ fn inkling_prefill_chunk_is_bounded() {
     let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "129")]).expect_err("over max");
     assert!(err.to_string().contains("INKWELL_INK_PREFILL_CHUNK"));
 }
+
+#[test]
+fn prefix_disk_cache_env_vars_are_recognized_and_validated() {
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert_eq!(defaults.setting("INKWELL_PREFIX_DISK_CACHE"), None);
+    assert_eq!(defaults.setting("INKWELL_PREFIX_CACHE_MIN_HITS"), None);
+    assert_eq!(defaults.setting("INKWELL_PREFIX_CACHE_DIR"), None);
+    let custom = RuntimeConfig::from_pairs([
+        ("INKWELL_PREFIX_DISK_CACHE", "0"),
+        ("INKWELL_PREFIX_CACHE_MIN_HITS", "2"),
+        ("INKWELL_PREFIX_CACHE_DIR", "/tmp/inkwell-pfx-test"),
+    ]).expect("valid prefix cache settings");
+    assert_eq!(custom.setting("INKWELL_PREFIX_DISK_CACHE"), Some(&RuntimeSetting::Switch(false)));
+    assert_eq!(custom.setting("INKWELL_PREFIX_CACHE_MIN_HITS"), Some(&RuntimeSetting::Count(2)));
+    assert_eq!(
+        custom.setting("INKWELL_PREFIX_CACHE_DIR"),
+        Some(&RuntimeSetting::Path(std::path::PathBuf::from("/tmp/inkwell-pfx-test")))
+    );
+    assert!(!custom.effective_report().contains("/tmp/inkwell-pfx-test"));
+    assert_eq!(custom.prefix_cache_dir(), Some(std::path::Path::new("/tmp/inkwell-pfx-test")));
+    let from_xdg = RuntimeConfig::from_pairs([
+        ("XDG_CACHE_HOME", "/tmp/xdg-cache"),
+        ("HOME", "/tmp/home-dir"),
+    ]).expect("xdg cache");
+    assert_eq!(
+        from_xdg.prefix_cache_dir(),
+        Some(std::path::Path::new("/tmp/xdg-cache/inkwell/prefix-cache"))
+    );
+    let from_home = RuntimeConfig::from_pairs([("HOME", "/tmp/home-dir")]).expect("home cache");
+    assert_eq!(
+        from_home.prefix_cache_dir(),
+        Some(std::path::Path::new("/tmp/home-dir/.cache/inkwell/prefix-cache"))
+    );
+    assert_eq!(defaults.prefix_cache_dir(), None);
+    for key in [
+        "INKWELL_PREFIX_DISK_CACHE",
+        "INKWELL_PREFIX_CACHE_MIN_HITS",
+        "INKWELL_PREFIX_CACHE_DIR",
+    ] {
+        assert!(unknown_env_warnings_from([key]).is_empty(), "{key} should be recognized");
+    }
+    for (key, bad) in [
+        ("INKWELL_PREFIX_DISK_CACHE", "yes"),
+        ("INKWELL_PREFIX_CACHE_MIN_HITS", "0"),
+        ("INKWELL_PREFIX_CACHE_MIN_HITS", "6"),
+        ("INKWELL_PREFIX_CACHE_MIN_HITS", "bad"),
+    ] {
+        let err = RuntimeConfig::from_pairs([(key, bad)]).expect_err("invalid prefix cache setting");
+        assert!(err.to_string().contains(key));
+    }
+}

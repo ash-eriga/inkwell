@@ -105,6 +105,38 @@ impl Seats {
         debug_assert!(self.free_list.windows(2).all(|w| w[0] > w[1]));
     }
 
+    pub(super) fn restore_identity(&mut self, len: usize) {
+        if len > self.slot_owner.len() {
+            self.invalidate(0);
+            return;
+        }
+        self.cell_to_slot.fill(-1);
+        self.slot_owner.fill(-1);
+        self.slot_stamp.fill(0);
+        self.lru_prev.fill(-1);
+        self.lru_next.fill(-1);
+        self.free_list.clear();
+        self.stamp = 0;
+        for c in 0..len {
+            let ci = i32::try_from(c).expect("identity cell fits i32");
+            self.cell_to_slot[c] = ci;
+            self.slot_owner[c] = ci;
+            self.lru_prev[c] = if c == 0 { -1 } else { ci - 1 };
+            self.lru_next[c] = if c + 1 == len { -1 } else { ci + 1 };
+        }
+        for s in (len..self.slot_owner.len()).rev() {
+            self.free_list.push(u32::try_from(s).expect("slot index fits u32"));
+        }
+        self.lru_head = if len == 0 { -1 } else { 0 };
+        self.lru_tail = if len == 0 {
+            -1
+        } else {
+            i32::try_from(len - 1).expect("tail fits i32")
+        };
+        self.identity_len = len;
+        debug_assert!(self.free_list.windows(2).all(|w| w[0] > w[1]));
+    }
+
     #[cfg(test)]
     pub(super) fn plan_wave(&mut self, needed: &BTreeSet<i32>) -> Vec<(usize, i32)> {
         self.plan_sorted(needed.len(), needed.iter().copied())

@@ -42,13 +42,22 @@ impl Checkpoint {
 }
 
 impl InklingEngine {
-    pub(crate) fn prefill_logits(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
-        let (&last, prefix) = ids.split_last().ok_or_else(|| Error::Invalid("empty prompt".into()))?;
+    pub(crate) fn prefix_checkpoint_len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.prompt.len())
+    }
+
+    fn prefill_range(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         let step = self.prefill_step_len().max(1);
-        for part in prefix.chunks(step) {
+        for part in ids.chunks(step) {
             self.check_prefill_cancelled(cancelled)?;
             self.prefill(part)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn prefill_logits(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
+        let (&last, prefix) = ids.split_last().ok_or_else(|| Error::Invalid("empty prompt".into()))?;
+        self.prefill_range(prefix, cancelled)?;
         self.check_prefill_cancelled(cancelled)?;
         self.step_logits(last)
     }
@@ -78,18 +87,82 @@ impl InklingEngine {
     fn prefill_from_checkpoint(
         &mut self, ids: &[u32], prefix: &mut Checkpoint, cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<f32>, usize)> {
+        let mut disk_promote: Option<usize> = None;
         let boundary = if continuation(&prefix.prompt, ids) {
             // Forward only appends KV at absolute positions. The convolution
             // histories are the only prefix state overwritten by later tokens.
             prefix.copy_state(self, true)?;
             self.pos = u32::try_from(prefix.prompt.len())
                 .map_err(|_| Error::Invalid("Inkling position exceeds u32".into()))?;
-            prefix.prompt.len()
+            let at = prefix.prompt.len();
+            if let Some(store) = self.disk_prefix.take() {
+                let lookup = store.lookup_or_promote(ids);
+                self.disk_prefix = Some(store);
+                match lookup {
+                    crate::prefix_disk::Lookup::Promote(target) if target == at => {
+                        if let Err(err) = super::prefix_disk::save(self, &ids[..at]) {
+                            if let Some(store) = self.disk_prefix.as_ref() {
+                                store.warn_corrupt(std::path::Path::new("inkling"), &err.to_string());
+                            }
+                        }
+                    }
+                    crate::prefix_disk::Lookup::Promote(target)
+                        if target > at && target <= ids.len() =>
+                    {
+                        disk_promote = Some(target);
+                    }
+                    crate::prefix_disk::Lookup::Hit(_)
+                    | crate::prefix_disk::Lookup::Promote(_)
+                    | crate::prefix_disk::Lookup::Miss => {}
+                }
+            }
+            at
         } else {
-            self.reset();
-            0
+            let mut restored = None;
+            if let Some(store) = self.disk_prefix.take() {
+                match store.lookup_or_promote(ids) {
+                    crate::prefix_disk::Lookup::Hit(hit) => {
+                        if super::prefix_disk::restore(self, &hit).unwrap_or(false) {
+                            restored = Some(hit.boundary);
+                        } else {
+                            store.warn_corrupt(std::path::Path::new("inkling"), "checkpoint geometry mismatch");
+                        }
+                    }
+                    crate::prefix_disk::Lookup::Promote(target) => {
+                        if target > 0 && target <= ids.len() {
+                            disk_promote = Some(target);
+                        }
+                    }
+                    crate::prefix_disk::Lookup::Miss => {}
+                }
+                self.disk_prefix = Some(store);
+            }
+            if let Some(at) = restored {
+                at
+            } else {
+                self.reset();
+                0
+            }
         };
-        let logits = self.prefill_logits(&ids[boundary..], cancelled)?;
+        let logits = if let Some(target) = disk_promote.filter(|&t| t > boundary && t < ids.len()) {
+            self.prefill_range(&ids[boundary..target], cancelled)?;
+            if let Err(err) = super::prefix_disk::save(self, &ids[..target]) {
+                if let Some(store) = self.disk_prefix.as_ref() {
+                    store.warn_corrupt(std::path::Path::new("inkling"), &err.to_string());
+                }
+            }
+            self.prefill_logits(&ids[target..], cancelled)?
+        } else {
+            let logits = self.prefill_logits(&ids[boundary..], cancelled)?;
+            if disk_promote == Some(ids.len()) {
+                if let Err(err) = super::prefix_disk::save(self, ids) {
+                    if let Some(store) = self.disk_prefix.as_ref() {
+                        store.warn_corrupt(std::path::Path::new("inkling"), &err.to_string());
+                    }
+                }
+            }
+            logits
+        };
         prefix.copy_state(self, false)?;
         prefix.prompt.clear();
         prefix.prompt.extend_from_slice(ids);

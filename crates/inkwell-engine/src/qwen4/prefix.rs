@@ -30,11 +30,38 @@ fn fits(bytes: usize, allocated: usize, available: usize, reserve: usize, ring_b
         && available >= reserve.saturating_add(bytes.saturating_sub(allocated))
 }
 
-fn copy_draft_ring(ctx: usize, reclaim_mtp: bool) -> bool {
+pub(super) fn copy_draft_ring(ctx: usize, reclaim_mtp: bool) -> bool {
     ctx > MTP_KV_POS && !reclaim_mtp
 }
 
 impl Checkpoint {
+    pub(super) fn boundary(&self) -> usize { self.boundary }
+    pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
+    pub(super) fn bytes_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+    pub(super) fn qsa(&self) -> &[(QsaMark, bool)] { &self.qsa }
+    pub(super) fn ple_live(&self) -> Option<usize> { self.ple_live }
+    pub(super) fn mtp(&self) -> (usize, usize, usize) { self.mtp }
+
+    pub(super) fn prepare_from_disk(
+        &mut self,
+        device_bytes: usize,
+        boundary: usize,
+        ple_live: Option<usize>,
+        mtp: (usize, usize, usize),
+        qsa: Vec<(QsaMark, bool)>,
+    ) {
+        self.bytes.resize(device_bytes, 0);
+        self.captured = device_bytes;
+        self.boundary = boundary;
+        self.ple_live = ple_live;
+        self.mtp = mtp;
+        self.qsa = qsa;
+    }
+
+    pub(super) fn set_tokens(&mut self, tokens: &[u32]) {
+        self.tokens.clear();
+        self.tokens.extend_from_slice(tokens);
+    }
     fn planes(&self, e: &Engine) -> Vec<DeviceSlice> {
         let mut planes = Vec::new();
         let mut qsa = self.qsa.iter();
@@ -189,31 +216,94 @@ impl Engine {
             slot.bytes.capacity() + slot.tokens.capacity() * size_of::<u32>()
                 + slot.qsa.capacity() * size_of::<(QsaMark, bool)>() + size_of::<Checkpoint>()
         );
-        if !fits(required, allocated, moe::mem_available(), reserve, ring_bytes) {
-            self.reset_sequence();
-            return prefill::run_interruptible(self, tokens, cancelled).map(|logits| (logits, tokens.len()));
-        }
         let mut slot = self.prefix.take().unwrap_or_default();
-        let boundary = reusable_boundary(&slot.tokens, tokens);
+        let mut boundary = reusable_boundary(&slot.tokens, tokens);
+        let mut disk_promote: Option<usize> = None;
+        let can_cache_ram = fits(required, allocated, moe::mem_available(), reserve, ring_bytes);
+        let mut disk_restored = false;
         if boundary == 0 {
-            self.reset_sequence();
-        } else {
+            if let Some(store) = self.disk_prefix.take() {
+                match store.lookup_or_promote(tokens) {
+                    crate::prefix_disk::Lookup::Hit(hit) => {
+                        let slot_opt = can_cache_ram.then_some(&mut slot);
+                        let restored = super::prefix_disk::restore(self, slot_opt, &hit, tokens)
+                            .unwrap_or(false);
+                        if restored {
+                            boundary = hit.boundary;
+                            disk_restored = true;
+                        } else {
+                            store.warn_corrupt(std::path::Path::new("qwen4"), "checkpoint geometry mismatch");
+                        }
+                    }
+                    crate::prefix_disk::Lookup::Promote(target) => {
+                        if target > 0 && target <= capture_at {
+                            disk_promote = Some(target);
+                        }
+                    }
+                    crate::prefix_disk::Lookup::Miss => {}
+                }
+                self.disk_prefix = Some(store);
+            }
+            if !disk_restored {
+                self.reset_sequence();
+            }
+        } else if can_cache_ram {
             slot.restore(self)?;
+            if let Some(store) = self.disk_prefix.take() {
+                let lookup = store.lookup_or_promote(tokens);
+                self.disk_prefix = Some(store);
+                match lookup {
+                    crate::prefix_disk::Lookup::Promote(target)
+                        if target == boundary && slot.boundary == boundary =>
+                    {
+                        if let Err(err) = super::prefix_disk::save(self, &slot, tokens) {
+                            if let Some(store) = self.disk_prefix.as_ref() {
+                                store.warn_corrupt(std::path::Path::new("qwen4"), &err.to_string());
+                            }
+                        }
+                    }
+                    crate::prefix_disk::Lookup::Promote(target)
+                        if target > boundary && target <= capture_at =>
+                    {
+                        disk_promote = Some(target);
+                    }
+                    crate::prefix_disk::Lookup::Hit(_)
+                    | crate::prefix_disk::Lookup::Promote(_)
+                    | crate::prefix_disk::Lookup::Miss => {}
+                }
+            }
+        } else {
+            self.reset_sequence();
+            boundary = 0;
         }
-        let capture = if capture_at == boundary {
+        if !can_cache_ram {
+            let logits = prefill::run_with_checkpoint(self, &tokens[boundary..], None, cancelled)?;
+            return Ok((logits, tokens.len() - boundary));
+        }
+        let target_at = disk_promote.unwrap_or(capture_at);
+        let capture = if target_at == boundary {
             None
         } else if slot.bytes.try_reserve_exact(device_bytes.saturating_sub(slot.bytes.len())).is_ok()
-            && slot.tokens.try_reserve_exact(capture_at.saturating_sub(slot.tokens.len())).is_ok()
+            && slot.tokens.try_reserve_exact(target_at.saturating_sub(slot.tokens.len())).is_ok()
             && slot.qsa.try_reserve_exact(attention_layers.saturating_sub(slot.qsa.len())).is_ok()
         {
             slot.bytes.resize(device_bytes, 0);
-            Some((&mut slot, capture_at))
+            Some((&mut slot, target_at))
         } else {
             slot.boundary = 0;
             None
         };
         let logits = prefill::run_with_checkpoint(self, &tokens[boundary..], capture, cancelled)?;
         if slot.boundary != 0 {
+            if let Some(promote_at) = disk_promote {
+                if slot.boundary == promote_at {
+                    if let Err(err) = super::prefix_disk::save(self, &slot, tokens) {
+                        if let Some(store) = self.disk_prefix.as_ref() {
+                            store.warn_corrupt(std::path::Path::new("qwen4"), &err.to_string());
+                        }
+                    }
+                }
+            }
             slot.tokens.clear();
             slot.tokens.extend_from_slice(&tokens[..slot.boundary]);
             self.prefix = Some(slot);
