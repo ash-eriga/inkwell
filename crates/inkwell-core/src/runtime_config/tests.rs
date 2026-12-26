@@ -106,3 +106,24 @@ fn inkling_prefill_chunk_is_bounded() {
     let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "129")]).expect_err("over max");
     assert!(err.to_string().contains("INKWELL_INK_PREFILL_CHUNK"));
 }
+
+#[test]
+fn inkling_kv_mode_parses_and_rejects_unknown_values() {
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert_eq!(defaults.inkling().kv_mode, InklingKvMode::Auto);
+    for (raw, want) in [
+        ("", InklingKvMode::Auto),
+        ("auto", InklingKvMode::Auto),
+        ("f16", InklingKvMode::F16),
+        ("fp16", InklingKvMode::F16),
+        ("k8v4", InklingKvMode::K8V4),
+    ] {
+        let cfg = RuntimeConfig::from_pairs([("INKWELL_KV", raw)]).expect("valid INKWELL_KV");
+        assert_eq!(cfg.inkling().kv_mode, want, "raw={raw:?}");
+    }
+    let err = RuntimeConfig::from_pairs([("INKWELL_KV", "int8")]).expect_err("bad INKWELL_KV");
+    assert!(matches!(err, Error::Config(_)), "expected Error::Config, got {err:?}");
+    assert!(err.to_string().contains("INKWELL_KV"));
+    assert!(err.to_string().contains("int8"));
+    assert!(unknown_env_warnings_from(["INKWELL_KV"]).is_empty());
+}

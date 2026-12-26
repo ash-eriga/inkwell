@@ -1,4 +1,18 @@
+use std::ffi::OsStr;
+use crate::{ConfigError, Error};
 use super::{Inputs, Result};
+
+/// KV cache storage mode for Inkling (`INKWELL_KV`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InklingKvMode {
+    /// Choose FP16 when free VRAM fits with headroom, else fall back to K8V4.
+    #[default]
+    Auto,
+    /// Force FP16 KV cache.
+    F16,
+    /// Force K8V4 + H128-V4 quantized KV cache.
+    K8V4,
+}
 
 /// Graph switches.
 #[derive(Debug, Clone, Copy, Default)]
@@ -92,11 +106,25 @@ pub struct InklingConfigPolicy {
     pub rms_mul3: bool,
     /// Chunked Inkling prefill size in tokens; 0 disables the chunked path.
     pub prefill_chunk: usize,
+    /// KV cache mode from `INKWELL_KV` (`auto`, `fp16`/`f16`, or `k8v4`).
+    pub kv_mode: InklingKvMode,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let present = |key| input.present(key);
     let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=128)?.unwrap_or(128);
+    let kv_key = "INKWELL_KV";
+    let kv_mode = match input.0.get(OsStr::new(kv_key)).map(|raw| raw.to_str()) {
+        None | Some(Some("" | "auto")) => InklingKvMode::Auto,
+        Some(Some("f16" | "fp16")) => InklingKvMode::F16,
+        Some(Some("k8v4")) => InklingKvMode::K8V4,
+        _ => {
+            return Err(Error::Config(ConfigError::Invalid(format!(
+                "{kv_key}={:?}: expected auto, fp16, f16, or k8v4",
+                input.0.get(OsStr::new(kv_key))
+            ))));
+        }
+    };
     Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
@@ -132,5 +160,6 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                 },
                 rms_mul3: !present("INKWELL_NO_RMS_MUL3"),
                 prefill_chunk,
+                kv_mode,
             })
 }

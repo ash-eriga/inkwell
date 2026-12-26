@@ -28,7 +28,7 @@ mod helpers;
 pub use weights::bf16_to_f32;
 
 use inkwell_core::{Error, InklingConfig, Result};
-use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
+use inkwell_cuda::{inkling as ink, sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
 use inkwell_tokenizer::Tokenizer;
 use profile::{PROF, T_MIX, T_CTRL, T_ATTN, T_WO, T_FFN, T_ROUTE, T_MOE, T_HEAD, PROF_GPU, G_CTRL, G_ATTN, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, G_FUSED_VISITS, G_CHAIN_VISITS};
 use weights::{Up, Ws};
@@ -60,9 +60,12 @@ pub struct InklingEngine {
     /// pointers + counts), refreshed per visit outside any graph capture
     mix_dev: DeviceSlice,
     max_ctx: usize,
+    kv_fmt: ink::KvFormat,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
+    /// Per-visit K8V4 metadata buffers (`[8][cap][6]` fp16); empty in FP16 mode.
+    kv_m: Vec<DeviceSlice>,
     /// per-slot device conv state for the fused prep: K triplets at 0,
     /// V triplets at 3*1024 (channel-major oldest/mid/newest)
     kv_conv: Vec<DeviceSlice>,
@@ -350,7 +353,9 @@ impl InklingEngine {
 impl InklingEngine {
     pub(crate) fn runtime_summary(&self) -> crate::RuntimeSummary {
         crate::RuntimeSummary {
-            mtp_drafts: 0, graphs_enabled: self.token_graph_ok(), kv_mode: "swa_ring",
+            mtp_drafts: 0,
+            graphs_enabled: self.token_graph_ok(),
+            kv_mode: if self.kv_fmt == ink::KvFormat::K8V4 { "swa_ring_k8v4" } else { "swa_ring" },
             experts_resident: self.pool.host.iter().zip(&self.pool.geom)
                 .filter(|(host, _)| !host.is_empty()).map(|(_, geom)| geom.len()).sum(),
             ssd_expert_reads: 0,

@@ -181,12 +181,10 @@ fn choose_context(cfg: &mut UserConfig, title: &str) -> io::Result<bool> {
         else {
             let prefill_chunk = inkwell_core::runtime_config::RuntimeConfig::global()
                 .map_or(128, |rc| rc.inkling().prefill_chunk);
-            let kv_mib = inkwell_core::inkling_kv_bytes(
-                &inkwell_core::InklingConfig::inkling2_mini(),
-                ctx,
-                prefill_chunk,
-            ) / 1_048_576;
-            format!("Inkling FP16 · {kv_mib} MiB VRAM KV")
+            let icfg = inkwell_core::InklingConfig::inkling2_mini();
+            let fp16_mib = inkwell_core::inkling_kv_bytes(&icfg, ctx, prefill_chunk) / 1_048_576;
+            let k8v4_mib = inkwell_core::inkling_kv_bytes_k8v4(&icfg, ctx, prefill_chunk) / 1_048_576;
+            format!("Inkling FP16 · {fp16_mib} MiB VRAM KV (K8V4 auto · {k8v4_mib} MiB)")
         };
         (format!("{}K", ctx / 1024), desc)
     });

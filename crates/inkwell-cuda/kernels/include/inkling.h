@@ -19,6 +19,7 @@
 // KV cache format id, matching `inkling::KvFormat` on the Rust side.
 #define INK_KV_F16 0
 #define INK_KV_E4M3 1
+#define INK_KV_K8V4 2
 
 // One KV cache pass. Pointer-passed so the Rust and C layouts only have to
 // agree field by field; `fmt` selects which payload pointer is live.
@@ -61,8 +62,10 @@ void inkwell_attn_decode_gqa3_exact(const void* k, const void* v,
 void inkwell_attn_decode_splitw(const void* k, const void* v, const float* q,
                                 const float* bias, const float* mask,
                                 float* part, int nh, int n_kv_head, int n_kv,
-                                const int* d_nkv, const int* d_row0, int k_s1, int k_s2, int v_s1,
-                                int v_s2, int q_s2, int b_s2, float scale,
+                                const int* d_nkv, const int* d_row0, int k_s1,
+                                int k_s2, int v_s1, int v_s2,
+                                const void* meta, int m_s1, int m_s2,
+                                int q_s2, int b_s2, float scale,
                                 int chunk_len, int fmt, void* stream);
 
 // Merge chunk partials: one CTA per query head, 128 threads. `nchunks` is the
@@ -70,7 +73,8 @@ void inkwell_attn_decode_splitw(const void* k, const void* v, const float* q,
 // `chunk_len` so inactive chunks' stale partials are never summed.
 void inkwell_attn_decode_reduce(const float* part, const float* mask,
                                 float* out, int nh, int n_kv, const int* d_nkv,
-                                int nchunks, int chunk_len, void* stream);
+                                int nchunks, int chunk_len, int hv_rot,
+                                void* stream);
 
 // ---- exact f32-softmax prefill attention (kernels/inkling/inkling_prefill.cu) ----
 
@@ -161,7 +165,7 @@ void inkwell_attn_qkvr_prep(
         const float* proj, int nmax, const float* dynkv,
         const float* kw, const float* vw, const float* qw, const float* rw,
         const float* tau, float* state, int k_region_off, int v_region_off,
-        float* out, const int* kvpos, void* kdst, void* vdst, int kvcap,
+        float* out, const int* kvpos, void* kdst, void* vdst, void* mdst, int kvcap,
         int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
         const void* sink_w, const float* sink_inp, const void* sink_rel_bias,

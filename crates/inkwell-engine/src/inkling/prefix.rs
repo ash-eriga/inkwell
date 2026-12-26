@@ -25,7 +25,11 @@ fn swa_kv_bytes(engine: &InklingEngine) -> usize {
         .iter()
         .enumerate()
         .filter(|(_, &(layer, _))| !engine.cfg.is_full_attn(layer))
-        .map(|(v, _)| engine.kv_k[v].len() + engine.kv_v[v].len())
+        .map(|(v, _)| {
+            engine.kv_k[v].len()
+                + engine.kv_v[v].len()
+                + engine.kv_m.get(v).map_or(0, DeviceSlice::len)
+        })
         .sum()
 }
 
@@ -70,7 +74,10 @@ impl Checkpoint {
             if engine.cfg.is_full_attn(layer) {
                 continue;
             }
-            for plane in [&engine.kv_k[v], &engine.kv_v[v]] {
+            for plane in [Some(&engine.kv_k[v]), Some(&engine.kv_v[v]), engine.kv_m.get(v)]
+                .into_iter()
+                .flatten()
+            {
                 let len = plane.len();
                 // SAFETY: `self.swa_kv` is sized to the exact sum of all SWA
                 // plane byte lengths, and the stream sync below completes all

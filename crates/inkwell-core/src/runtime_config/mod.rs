@@ -12,7 +12,7 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
-pub use inkling::{InklingAttentionPolicy, InklingAuxPolicy, InklingCh2Policy, InklingConfigPolicy, InklingExpertPolicy, InklingGraphPolicy, InklingProfilerPolicy, InklingProjectionPolicy};
+pub use inkling::{InklingAttentionPolicy, InklingAuxPolicy, InklingCh2Policy, InklingConfigPolicy, InklingExpertPolicy, InklingGraphPolicy, InklingKvMode, InklingProfilerPolicy, InklingProjectionPolicy};
 pub use loopcd::{LoopCdMode, LoopCdPolicy};
 pub use names::{env_var_suggestion, unknown_env_warnings_from, KNOWN_ENV_VARS};
 pub use qwen4::{Qwen4ConfigPolicy, Qwen4MoePolicy, Qwen4MtpPolicy, Qwen4ResidencyPolicy, Qwen4TelemetryPolicy};

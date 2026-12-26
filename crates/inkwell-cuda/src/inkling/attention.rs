@@ -97,6 +97,7 @@ pub fn attn_decode_exact(
 pub fn attn_decode_split(
     k: &DeviceSlice,
     v: &DeviceSlice,
+    meta: Option<&DeviceSlice>,
     q: &DeviceSlice,
     bias: &DeviceSlice,
     mask: &DeviceSlice,
@@ -120,6 +121,9 @@ pub fn attn_decode_split(
             "n_kv, n_kv_head, nh and chunk_len must be positive",
         ));
     }
+    if fmt == KvFormat::K8V4 && meta.is_none() {
+        return Err(invalid(ctx, "K8V4 format requires metadata buffer"));
+    }
     if !nh.is_multiple_of(n_kv_head) {
         return Err(invalid(ctx, "nh must be a multiple of n_kv_head"));
     }
@@ -142,9 +146,12 @@ pub fn attn_decode_split(
     let (chunk_i, fmt_i) = (dim(ctx, "chunk_len", chunk_len)?, fmt.id());
     let (k_s1, k_s2) = (dim(ctx, "k_s1", st.k_s1)?, dim(ctx, "k_s2", st.k_s2)?);
     let (v_s1, v_s2) = (dim(ctx, "v_s1", st.v_s1)?, dim(ctx, "v_s2", st.v_s2)?);
+    let (m_s1, m_s2) = (dim(ctx, "m_s1", st.m_s1)?, dim(ctx, "m_s2", st.m_s2)?);
     let (q_s2, b_s2) = (dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?);
     let d_ptr = d_nkv.map_or(std::ptr::null(), ptr::<i32>);
     let row0_ptr = d_row0.map_or(std::ptr::null(), ptr::<i32>);
+    let meta_ptr = meta.map_or(std::ptr::null(), DeviceSlice::as_const_ptr);
+    let hv_rot = i32::from(fmt == KvFormat::K8V4);
     // SAFETY: every slice is a live device buffer sized by the caller for the
     // shape validated above.
     unsafe {
@@ -164,6 +171,9 @@ pub fn attn_decode_split(
             k_s2,
             v_s1,
             v_s2,
+            meta_ptr,
+            m_s1,
+            m_s2,
             q_s2,
             b_s2,
             scale,
@@ -185,6 +195,7 @@ pub fn attn_decode_split(
             d_ptr,
             nchunks_i,
             chunk_i,
+            hv_rot,
             stream.raw(),
         );
     }
@@ -204,6 +215,7 @@ pub fn attn_decode_split(
 pub fn attn_decode(
     k: &DeviceSlice,
     v: &DeviceSlice,
+    meta: Option<&DeviceSlice>,
     q: &DeviceSlice,
     bias: &DeviceSlice,
     mask: &DeviceSlice,
@@ -226,8 +238,8 @@ pub fn attn_decode(
         );
     }
     attn_decode_split(
-        k, v, q, bias, mask, part, out, nh, n_kv_head, n_kv, d_nkv, d_row0, st, fmt, chunk_len,
-        scale, stream,
+        k, v, meta, q, bias, mask, part, out, nh, n_kv_head, n_kv, d_nkv, d_row0, st, fmt,
+        chunk_len, scale, stream,
     )
 }
 

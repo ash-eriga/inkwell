@@ -1,6 +1,7 @@
 use std::path::Path;
+use inkwell_core::runtime_config::InklingKvMode;
 use inkwell_core::{Error, InklingConfig, Result};
-use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
+use inkwell_cuda::{inkling as ink, sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
 use inkwell_st::ModelDir;
 use super::{InklingEngine, LoopCd};
 use super::ffi::{inkwell_moe_ch2_init, inkwell_aux_init};
@@ -8,7 +9,7 @@ use super::profile::{PROF, PROF_GPU};
 use super::weights::{bf16_to_f32, f32_bytes, Exl3W, drop_shard_cache, Up, LayerGlue, Ws, GLUE_TAIL, rd_bf16, rd_f32, rd_packed, transpose_taps};
 use super::tokenizer::load_tokenizer;
 use super::staging::{ST_TOTSIZE, Stage};
-use super::scratch::{build_kv, alloc_f32, alloc_bytes, alloc_i32};
+use super::scratch::{build_kv, select_kv_format, alloc_f32, alloc_bytes, alloc_i32};
 use super::residency::{pin_host_uninit, ExpertPool};
 use super::chunk::ChunkScratch;
 use super::helpers::{FUSED_MOE, CH2_MOE};
@@ -247,12 +248,24 @@ impl InklingEngine {
         let embed_off = 8 + hdr_len
             + usize::try_from(emb_t.offset).map_err(|_| Error::Format("embed tensor offset".into()))?;
 
-        // ---- KV caches (F16): one slot per visit
-        let prefill_chunk = match inkwell_core::runtime_config::RuntimeConfig::global() {
-            Ok(cfg) => cfg.inkling().prefill_chunk,
-            Err(_) => 0,
-        };
-        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx, prefill_chunk)?;
+        // ---- KV caches (FP16 or K8V4 auto/forced): one slot per visit
+        let rc = inkwell_core::runtime_config::RuntimeConfig::global().ok();
+        let prefill_chunk = rc.map_or(0, |cfg| cfg.inkling().prefill_chunk);
+        let kv_mode = rc.map_or(InklingKvMode::Auto, |cfg| cfg.inkling().kv_mode);
+        let pool_reserve_mib = rc.and_then(|cfg| cfg.resources().pool_reserve_mib).unwrap_or(1504);
+        let free_vram = sys::device_info(0).map_or(0, |i| i.free_mem);
+        let fp16_bytes = inkwell_core::inkling_kv_bytes(&cfg, max_ctx, prefill_chunk);
+        let kv_fmt = select_kv_format(kv_mode, fp16_bytes, free_vram, pool_reserve_mib << 20);
+        if kv_mode == InklingKvMode::Auto && kv_fmt == ink::KvFormat::K8V4 {
+            let k8v4_bytes = inkwell_core::inkling_kv_bytes_k8v4(&cfg, max_ctx, prefill_chunk);
+            eprintln!(
+                "inkwell: Inkling auto-selected K8V4 KV cache (FP16 {} MiB -> K8V4 {} MiB, free VRAM {} MiB)",
+                fp16_bytes / (1 << 20),
+                k8v4_bytes / (1 << 20),
+                free_vram / (1 << 20),
+            );
+        }
+        let (_, kv_k, kv_v, kv_m, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx, prefill_chunk, kv_fmt)?;
         let kv_conv = (0..kv_k.len())
             .map(|_| alloc_f32(6 * 1024))
             .collect::<Result<Vec<_>>>()?;
@@ -380,9 +393,11 @@ impl InklingEngine {
             mix_dev: alloc_bytes(48 * 168)?,
             tok_dev: alloc_f32(48 * 4)?,
             max_ctx,
+            kv_fmt,
             kv_cap,
             kv_k,
             kv_v,
+            kv_m,
             kv_conv,
             sc,
             chunk,

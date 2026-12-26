@@ -294,13 +294,19 @@ impl InklingEngine {
             } else {
                 (1.0 / 3.0, 0)
             };
+            let (mdst_ptr, meta_ptr) = if self.kv_fmt == ink::KvFormat::K8V4 {
+                (self.kv_m[v].as_ptr().cast(), self.kv_m[v].as_const_ptr().cast())
+            } else {
+                (std::ptr::null_mut(), std::ptr::null())
+            };
             // SAFETY: k/v projections hold C*1024 f32; conv state has 6*1024
-            // f32; kdst/vdst are the visit's F16 arenas sized cap*8*128 halves.
+            // f32; kdst/vdst (and mdst for K8V4) are the visit's ring arenas.
             unsafe {
                 inkwell_prefill_kv_conv(
                     ch.k_proj.as_f32(), ch.v_proj.as_f32(), dynkv_ptr,
                     g.k_conv_dev.as_f32(), g.v_conv_dev.as_f32(),
                     self.kv_conv[v].as_f32(), self.kv_k[v].as_ptr(), self.kv_v[v].as_ptr(),
+                    mdst_ptr,
                     i32_of(self.kv_cap[v])?, pos0_i, c_i, i32::from(is_swa), conv_scale, self.cfg.qk_clip,
                     128, 8, self.stream.raw(),
                 );
@@ -323,6 +329,7 @@ impl InklingEngine {
                 );
                 inkwell_prefill_attn(
                     self.kv_k[v].as_const_ptr(), self.kv_v[v].as_const_ptr(),
+                    meta_ptr,
                     ch.q_proj.as_f32(), ch.bias.as_f32(), ch.attn_out.as_f32(),
                     c_i, pos0_i, 24, 8, i32_of(self.kv_cap[v])?, swa_win, ATTN_SCALE,
                     self.stream.raw(),

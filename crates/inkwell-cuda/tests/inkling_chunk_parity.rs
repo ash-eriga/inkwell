@@ -46,8 +46,17 @@ unsafe extern "C" {
         t: *const f32, svh_rows: *const u64, pair_map: *const i32, y: *mut f32,
         rows: i32, n: i32, stream: cudaStream_t,
     );
+    fn inkwell_prefill_kv_conv(
+        kproj: *const f32, vproj: *const f32, dynkv: *const f32,
+        kw: *const f32, vw: *const f32, state: *mut f32,
+        kdst: *mut u8, vdst: *mut u8, mdst: *mut std::ffi::c_void,
+        cap: i32, pos0: i32, c: i32, wrap: i32,
+        conv_scale: f32, qk_thr: f32, hd: i32, hkv: i32,
+        stream: cudaStream_t,
+    );
     fn inkwell_prefill_attn(
-        k: *const u8, v: *const u8, q: *const f32, bias: *const f32, out: *mut f32,
+        k: *const u8, v: *const u8, meta: *const std::ffi::c_void,
+        q: *const f32, bias: *const f32, out: *mut f32,
         c: i32, pos0: i32, nh: i32, n_kv_head: i32, kv_cap: i32, swa_win: i32,
         scale: f32, stream: cudaStream_t,
     );
@@ -289,7 +298,8 @@ fn chunk_attn_matches_reference_across_swa_wrap() {
         let stream = &c.gpu.streams.compute;
         unsafe {
             inkwell_prefill_attn(
-                dk.as_const_ptr(), dv.as_const_ptr(), dq.as_f32(), db.as_f32(),
+                dk.as_const_ptr(), dv.as_const_ptr(), std::ptr::null(),
+                dq.as_f32(), db.as_f32(),
                 dout.as_f32(), ck as i32, pos0 as i32, nh as i32, hkv as i32,
                 cap as i32, swa as i32, scale, stream.raw(),
             );
@@ -366,7 +376,8 @@ fn chunk_attn_matches_reference_with_wrapped_swa_ring() {
         let stream = &c.gpu.streams.compute;
         unsafe {
             inkwell_prefill_attn(
-                dk.as_const_ptr(), dv.as_const_ptr(), dq.as_f32(), db.as_f32(),
+                dk.as_const_ptr(), dv.as_const_ptr(), std::ptr::null(),
+                dq.as_f32(), db.as_f32(),
                 dout.as_f32(), ck as i32, pos0 as i32, nh as i32, hkv as i32,
                 cap as i32, swa as i32, scale, stream.raw(),
             );
@@ -410,6 +421,150 @@ fn chunk_attn_matches_reference_with_wrapped_swa_ring() {
         }
         assert!(worst <= 5.0e-4, "wrapped SWA attention max abs diff {worst:.3e}");
     });
+}
+
+#[test]
+fn chunk_attn_k8v4_compact_and_wrapped_matches_refops() {
+    let (nh, hkv, hd) = (24usize, 8usize, 128usize);
+    let ch = hkv * hd;
+    let scale = 0.088_388_35f32;
+    for (pos0, swa, cap, ck, seed) in [
+        (0usize, 0usize, 64usize, 40usize, 231u64),
+        (150usize, 64usize, 104usize, 40usize, 232u64),
+    ] {
+        common::with_ctx(|c: &mut Ctx| {
+            c.reset();
+            let (fill_pos0, fill_len) = if swa > 0 { (pos0 + ck - cap, cap) } else { (0, pos0 + ck) };
+            let kproj: Vec<f32> = lcg(seed, fill_len * ch).into_iter().map(|x| x * 0.5).collect();
+            let vproj: Vec<f32> = lcg(seed + 1, fill_len * ch).into_iter().map(|x| x * 0.5).collect();
+            let kw = lcg(seed + 2, ch * 4);
+            let vw = lcg(seed + 3, ch * 4);
+            let st0: Vec<f32> = lcg(seed + 4, 6 * ch).into_iter().map(|x| x * 0.25).collect();
+            let q = lcg(seed + 5, ck * nh * hd);
+            let bias: Vec<f32> = lcg(seed + 6, ck * nh * 1025).into_iter().map(|x| x * 0.5).collect();
+
+            let d_kp = c.upload_f32(&kproj);
+            let d_vp = c.upload_f32(&vproj);
+            let d_kw = c.upload_f32(&kw);
+            let d_vw = c.upload_f32(&vw);
+            let d_st_f16 = c.upload_f32(&st0);
+            let d_st_k8 = c.upload_f32(&st0);
+            let d_fk = c.arena.alloc(hkv * cap * hd * 2).expect("fk");
+            let d_fv = c.arena.alloc(hkv * cap * hd * 2).expect("fv");
+            let d_kk = c.arena.alloc(hkv * cap * hd).expect("kk");
+            let d_kv = c.arena.alloc(hkv * cap * 64).expect("kv");
+            let d_km = c.arena.alloc(hkv * cap * 12).expect("km");
+            let d_q = c.upload_f32(&q);
+            let d_b = c.upload_f32(&bias);
+            let d_out_f16 = c.arena.alloc(ck * nh * hd * 4).expect("out_f16");
+            let d_out_k8 = c.arena.alloc(ck * nh * hd * 4).expect("out_k8");
+            let stream = &c.gpu.streams.compute;
+            let wrap = i32::from(swa > 0);
+            unsafe {
+                inkwell_prefill_kv_conv(
+                    d_kp.as_f32(), d_vp.as_f32(), std::ptr::null(), d_kw.as_f32(), d_vw.as_f32(),
+                    d_st_f16.as_f32(), d_fk.as_ptr(), d_fv.as_ptr(), std::ptr::null_mut(),
+                    cap as i32, fill_pos0 as i32, fill_len as i32, wrap,
+                    0.447_213_6, 22.627_417, hd as i32, hkv as i32, stream.raw(),
+                );
+                inkwell_prefill_kv_conv(
+                    d_kp.as_f32(), d_vp.as_f32(), std::ptr::null(), d_kw.as_f32(), d_vw.as_f32(),
+                    d_st_k8.as_f32(), d_kk.as_ptr(), d_kv.as_ptr(), d_km.as_ptr().cast(),
+                    cap as i32, fill_pos0 as i32, fill_len as i32, wrap,
+                    0.447_213_6, 22.627_417, hd as i32, hkv as i32, stream.raw(),
+                );
+                inkwell_prefill_attn(
+                    d_fk.as_const_ptr(), d_fv.as_const_ptr(), std::ptr::null(),
+                    d_q.as_f32(), d_b.as_f32(), d_out_f16.as_f32(),
+                    ck as i32, pos0 as i32, nh as i32, hkv as i32,
+                    cap as i32, swa as i32, scale, stream.raw(),
+                );
+                inkwell_prefill_attn(
+                    d_kk.as_const_ptr(), d_kv.as_const_ptr(), d_km.as_const_ptr().cast(),
+                    d_q.as_f32(), d_b.as_f32(), d_out_k8.as_f32(),
+                    ck as i32, pos0 as i32, nh as i32, hkv as i32,
+                    cap as i32, swa as i32, scale, stream.raw(),
+                );
+            }
+            stream.synchronize().expect("sync");
+            let out_f16 = c.download_f32(d_out_f16, ck * nh * hd, stream);
+            let out_k8 = c.download_f32(d_out_k8, ck * nh * hd, stream);
+            let kk16 = c.download_u16(d_kk, hkv * cap * hd / 2, stream);
+            let kv16 = c.download_u16(d_kv, hkv * cap * 64 / 2, stream);
+            let km16 = c.download_u16(d_km, hkv * cap * 6, stream);
+
+            // FP64 reference over the exact K8V4 rows stored by pf_kv_conv_kernel.
+            let mut want_k8 = vec![0f32; ck * nh * hd];
+            for t in 0..ck {
+                let qp = pos0 + t;
+                let kstart = if swa > 0 { (qp + 1).saturating_sub(swa) } else { 0 };
+                for h in 0..nh {
+                    let hk = h / 3;
+                    let mut scores = Vec::with_capacity(qp + 1 - kstart);
+                    for kj in kstart..=qp {
+                        let slot = if swa > 0 { kj % cap } else { kj };
+                        let m_off = (hk * cap + slot) * 6;
+                        let k_off = (hk * cap + slot) * (hd / 2);
+                        let mut dot = 0f64;
+                        for g in 0..2usize {
+                            let ksc = refops::f16_to_f64(km16[m_off + g]);
+                            for i in 0..32usize {
+                                let w = kk16[k_off + g * 32 + i];
+                                let d0 = g * 64 + 2 * i;
+                                let q0 = f64::from(q[(t * nh + h) * hd + d0]);
+                                let q1 = f64::from(q[(t * nh + h) * hd + d0 + 1]);
+                                dot += q0 * f64::from((w & 0xff) as u8 as i8) * ksc;
+                                dot += q1 * f64::from((w >> 8) as u8 as i8) * ksc;
+                            }
+                        }
+                        let dist = (qp - kj).min(1024);
+                        let s = dot * f64::from(scale) + f64::from(bias[(t * nh + h) * 1025 + dist]);
+                        scores.push((s, slot));
+                    }
+                    let mx = scores.iter().map(|x| x.0).fold(0f64, f64::max);
+                    let mut den = (-mx).exp();
+                    for &(s, _) in &scores {
+                        den += (s - mx).exp();
+                    }
+                    let mut acc = vec![0f64; hd];
+                    for &(s, slot) in &scores {
+                        let p = (s - mx).exp();
+                        let m_off = (hk * cap + slot) * 6;
+                        let v_off = (hk * cap + slot) * 32;
+                        for g in 0..2usize {
+                            let vsc = refops::f16_to_f64(km16[m_off + 2 + 2 * g]);
+                            let vmn = refops::f16_to_f64(km16[m_off + 3 + 2 * g]);
+                            for i in 0..16usize {
+                                let w = kv16[v_off + g * 16 + i];
+                                let d0 = g * 64 + 4 * i;
+                                acc[d0]     += p * (f64::from(w & 0xf) * vsc + vmn);
+                                acc[d0 + 1] += p * (f64::from((w >> 4) & 0xf) * vsc + vmn);
+                                acc[d0 + 2] += p * (f64::from((w >> 8) & 0xf) * vsc + vmn);
+                                acc[d0 + 3] += p * (f64::from((w >> 12) & 0xf) * vsc + vmn);
+                            }
+                        }
+                    }
+                    for v in &mut acc {
+                        *v /= den;
+                    }
+                    let rot = refops::inkling::had128(&acc);
+                    for d in 0..hd {
+                        want_k8[(t * nh + h) * hd + d] = rot[d] as f32;
+                    }
+                }
+            }
+            let (cos_ref, sqnr_ref) = common::cosine_sqnr(&want_k8, &out_k8);
+            assert!(
+                cos_ref >= 0.999_9 && sqnr_ref >= 35.0,
+                "k8v4 prefill pos0={pos0} swa={swa} vs refops: cos={cos_ref:.9} sqnr={sqnr_ref:.1} dB"
+            );
+            let (cos_f16, _) = common::cosine_sqnr(&out_f16, &out_k8);
+            assert!(
+                cos_f16 > 0.995,
+                "k8v4 prefill pos0={pos0} swa={swa} vs f16: cos={cos_f16:.6}"
+            );
+        });
+    }
 }
 
 #[test]

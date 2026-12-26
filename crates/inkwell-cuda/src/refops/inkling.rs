@@ -106,3 +106,8 @@ pub use mix::{softcap, clip, clip_l2, kv_sconv, mix_ref, qkvr_prep_ref};
 mod control;
 #[allow(unused_imports, reason = "Parity binaries use different subsets of the reference API")]
 pub use control::{ctrl_ref, gf_ref, gf_ref_bf16, gate_router_ref};
+
+#[path = "inkling/k8v4.rs"]
+mod k8v4;
+#[allow(unused_imports, reason = "Parity binaries use different subsets of the reference API")]
+pub use k8v4::{H128_SCALE, had128, k8v4_quant_k, k8v4_quant_v, k8v4_dequant_k, k8v4_dequant_v, attn_decode_k8v4};

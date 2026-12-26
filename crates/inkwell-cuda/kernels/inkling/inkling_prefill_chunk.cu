@@ -13,6 +13,7 @@
 
 #include "inkling.h"
 #include "inkling_common.cuh"
+#include "inkling_k8v4.cuh"
 #include "../exl3/exl3_common.cuh"
 #include "../exl3/exl3_sgemv.cuh"
 #include "../exl3/exl3_ch2.cuh"
@@ -250,10 +251,11 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
         const float* __restrict__ kproj, const float* __restrict__ vproj,
         const float* __restrict__ dynkv,
         const float* __restrict__ kw, const float* __restrict__ vw,
-        float* __restrict__ state, __half* __restrict__ kdst, __half* __restrict__ vdst,
+        float* __restrict__ state, void* __restrict__ kdst, void* __restrict__ vdst,
+        __half* __restrict__ mdst,
         int cap, int pos0, int C, int wrap, float conv_scale, float qk_thr, int hd, int hkv) {
     __shared__ float s_red[8];
-    __shared__ float s_out[128];
+    __shared__ __align__(16) float s_out[128];
     __shared__ float s_f;
     const int h = blockIdx.x;
     const int is_v = blockIdx.y;
@@ -298,11 +300,20 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
             }
             __syncthreads();
             const int pos = pos0 + t;
-            if (i < hd) {
-                const float y = s_out[i] * s_f;
-                const int row = (wrap != 0 && cap > 0) ? (pos % cap) : pos;
+            const int row = (wrap != 0 && cap > 0) ? (pos % cap) : pos;
+            if (mdst) {
+                if (i < hd) s_out[i] *= s_f;
+                __syncthreads();
                 if (pos >= 0 && row < cap) {
-                    kdst[((size_t)h * cap + row) * hd + i] = __float2half(y);
+                    ink_k8v4_quantize_k(
+                        s_out, i,
+                        (signed char*)kdst + ((size_t)h * cap + row) * hd,
+                        mdst + ((size_t)h * cap + row) * 6);
+                }
+            } else if (i < hd) {
+                const float y = s_out[i] * s_f;
+                if (pos >= 0 && row < cap) {
+                    ((__half*)kdst)[((size_t)h * cap + row) * hd + i] = __float2half(y);
                 }
             }
         } else {
@@ -312,14 +323,29 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
                 for (int o = 16; o; o >>= 1) tmp += __shfl_xor_sync(0xffffffffu, tmp, o);
                 const float scale = rsqrtf(tmp / (float)hd + 1e-6f);
                 const float4 r = make_float4(scale * xs.x, scale * xs.y, scale * xs.z, scale * xs.w);
+                if (mdst) {
+                    *(float4*)(s_out + 4 * i) = r;
+                } else {
+                    const int pos = pos0 + t;
+                    const int row = (wrap != 0 && cap > 0) ? (pos % cap) : pos;
+                    if (pos >= 0 && row < cap) {
+                        __half* d = (__half*)vdst + ((size_t)h * cap + row) * hd + 4 * i;
+                        d[0] = __float2half(r.x);
+                        d[1] = __float2half(r.y);
+                        d[2] = __float2half(r.z);
+                        d[3] = __float2half(r.w);
+                    }
+                }
+            }
+            if (mdst) {
+                __syncthreads();
                 const int pos = pos0 + t;
                 const int row = (wrap != 0 && cap > 0) ? (pos % cap) : pos;
                 if (pos >= 0 && row < cap) {
-                    __half* d = vdst + ((size_t)h * cap + row) * hd + 4 * i;
-                    d[0] = __float2half(r.x);
-                    d[1] = __float2half(r.y);
-                    d[2] = __float2half(r.z);
-                    d[3] = __float2half(r.w);
+                    ink_k8v4_quantize_v(
+                        s_out, i,
+                        (unsigned char*)vdst + ((size_t)h * cap + row) * 64,
+                        mdst + ((size_t)h * cap + row) * 6);
                 }
             }
         }
@@ -446,7 +472,8 @@ constexpr int kPad = 36;
 constexpr float kMasked = -1e30f;
 
 __global__ void __launch_bounds__(128) pf_attn_kernel(
-        const __half* __restrict__ K, const __half* __restrict__ V,
+        const void* __restrict__ K, const void* __restrict__ V,
+        const __half* __restrict__ meta,
         const float* __restrict__ Q, const float* __restrict__ bias,
         float* __restrict__ out, int C, int pos0, int nh, int kv_cap,
         int swa_win, float scale) {
@@ -457,9 +484,13 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
     __shared__ __half KVh[kHd][kPad];
     __shared__ float S[kBq][kBk + 1];
     __shared__ float Mstate[kBq], Lstate[kBq], Alpha[kBq];
+    __shared__ float s_had[kHd];
 
-    const __half* Kh = K + (size_t)hk * kv_cap * kHd;
-    const __half* Vh = V + (size_t)hk * kv_cap * kHd;
+    const __half* Kh = (const __half*)K + (size_t)hk * kv_cap * kHd;
+    const __half* Vh = (const __half*)V + (size_t)hk * kv_cap * kHd;
+    const signed char* Kh8 = (const signed char*)K + (size_t)hk * kv_cap * kHd;
+    const unsigned char* Vh4 = (const unsigned char*)V + (size_t)hk * kv_cap * 64;
+    const __half* Mh = meta ? (meta + (size_t)hk * kv_cap * 6) : nullptr;
     const int tx = tid & 15;
     const int ty = tid >> 4;
     const int max_qpos = pos0 + min(q0 + kBq - 1, C - 1);
@@ -491,16 +522,32 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
 
         for (int k0 = k_start; k0 < k_end; k0 += kBk) {
             const int kcnt = min(kBk, k_end - k0);
-            for (int idx = tid; idx < kcnt * 32; idx += 128) {
-                const int kr = idx >> 5;
-                const int d = (idx & 31) * 4;
-                const int gk = k0 + kr;
-                const int kslot = (swa_win > 0) ? (gk % kv_cap) : gk;
-                const uint2 packed = *(const uint2*)(Kh + (size_t)kslot * kHd + d);
-                KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
-                KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
-                KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
-                KVh[d + 3][kr] = __ushort_as_half((unsigned short)(packed.y >> 16));
+            if (Mh) {
+                for (int idx = tid; idx < kcnt * 32; idx += 128) {
+                    const int kr = idx >> 5;
+                    const int d = (idx & 31) * 4;
+                    const int grp = d >> 6;
+                    const int gk = k0 + kr;
+                    const int kslot = (swa_win > 0) ? (gk % kv_cap) : gk;
+                    const unsigned int kb = *(const unsigned int*)(Kh8 + (size_t)kslot * kHd + d);
+                    const float ksc = __half2float(__ldg(Mh + (size_t)kslot * 6 + grp));
+                    KVh[d][kr]     = __float2half_rn((float)(signed char)(kb & 0xffu) * ksc);
+                    KVh[d + 1][kr] = __float2half_rn((float)(signed char)((kb >> 8) & 0xffu) * ksc);
+                    KVh[d + 2][kr] = __float2half_rn((float)(signed char)((kb >> 16) & 0xffu) * ksc);
+                    KVh[d + 3][kr] = __float2half_rn((float)(signed char)((kb >> 24) & 0xffu) * ksc);
+                }
+            } else {
+                for (int idx = tid; idx < kcnt * 32; idx += 128) {
+                    const int kr = idx >> 5;
+                    const int d = (idx & 31) * 4;
+                    const int gk = k0 + kr;
+                    const int kslot = (swa_win > 0) ? (gk % kv_cap) : gk;
+                    const uint2 packed = *(const uint2*)(Kh + (size_t)kslot * kHd + d);
+                    KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
+                    KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
+                    KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
+                    KVh[d + 3][kr] = __ushort_as_half((unsigned short)(packed.y >> 16));
+                }
             }
             __syncthreads();
 
@@ -564,16 +611,34 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
             }
             __syncthreads();
 
-            for (int idx = tid; idx < kcnt * 32; idx += 128) {
-                const int kr = idx >> 5;
-                const int d = (idx & 31) * 4;
-                const int gk = k0 + kr;
-                const int kslot = (swa_win > 0) ? (gk % kv_cap) : gk;
-                const uint2 packed = *(const uint2*)(Vh + (size_t)kslot * kHd + d);
-                KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
-                KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
-                KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
-                KVh[d + 3][kr] = __ushort_as_half((unsigned short)(packed.y >> 16));
+            if (Mh) {
+                for (int idx = tid; idx < kcnt * 32; idx += 128) {
+                    const int kr = idx >> 5;
+                    const int lane4 = idx & 31;
+                    const int d = lane4 * 4;
+                    const int grp = d >> 6;
+                    const int gk = k0 + kr;
+                    const int kslot = (swa_win > 0) ? (gk % kv_cap) : gk;
+                    const unsigned short vb = *(const unsigned short*)(Vh4 + (size_t)kslot * 64 + lane4 * 2);
+                    const float vsc = __half2float(__ldg(Mh + (size_t)kslot * 6 + 2 + 2 * grp));
+                    const float vmn = __half2float(__ldg(Mh + (size_t)kslot * 6 + 3 + 2 * grp));
+                    KVh[d][kr]     = __float2half_rn((float)(vb & 0xfu) * vsc + vmn);
+                    KVh[d + 1][kr] = __float2half_rn((float)((vb >> 4) & 0xfu) * vsc + vmn);
+                    KVh[d + 2][kr] = __float2half_rn((float)((vb >> 8) & 0xfu) * vsc + vmn);
+                    KVh[d + 3][kr] = __float2half_rn((float)((vb >> 12) & 0xfu) * vsc + vmn);
+                }
+            } else {
+                for (int idx = tid; idx < kcnt * 32; idx += 128) {
+                    const int kr = idx >> 5;
+                    const int d = (idx & 31) * 4;
+                    const int gk = k0 + kr;
+                    const int kslot = (swa_win > 0) ? (gk % kv_cap) : gk;
+                    const uint2 packed = *(const uint2*)(Vh + (size_t)kslot * kHd + d);
+                    KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
+                    KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
+                    KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
+                    KVh[d + 3][kr] = __ushort_as_half((unsigned short)(packed.y >> 16));
+                }
             }
             __syncthreads();
 
@@ -642,18 +707,41 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
             __syncthreads();
         }
 
+        if (Mh) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int qr = ty * 4 + i;
-            const int gq = q0 + qr;
-            if (gq < C) {
-                const float inv = 1.f / Lstate[qr];
-                float* dst = out + ((size_t)gq * nh + h) * kHd;
+            for (int i = 0; i < 4; ++i) {
+                const int qr = ty * 4 + i;
+                const int gq = q0 + qr;
+                if (gq < C) {
+                    const float inv = 1.f / Lstate[qr];
 #pragma unroll
-                for (int j = 0; j < 8; ++j) dst[tx + 16 * j] = acc[i][j] * inv;
+                    for (int j = 0; j < 8; ++j) Qs[tx + 16 * j][qr] = acc[i][j] * inv;
+                }
             }
+            __syncthreads();
+            for (int qr = 0; qr < kBq; ++qr) {
+                const int gq = q0 + qr;
+                if (gq >= C) break;
+                s_had[tid] = Qs[tid][qr];
+                __syncthreads();
+                ink_had128_smem(s_had, tid, true);
+                out[((size_t)gq * nh + h) * kHd + tid] = s_had[tid];
+            }
+            __syncthreads();
+        } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int qr = ty * 4 + i;
+                const int gq = q0 + qr;
+                if (gq < C) {
+                    const float inv = 1.f / Lstate[qr];
+                    float* dst = out + ((size_t)gq * nh + h) * kHd;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) dst[tx + 16 * j] = acc[i][j] * inv;
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
     }
 }
 
@@ -1429,11 +1517,11 @@ void inkwell_prefill_kv_sconv(const void* wk, const void* wv,
 
 void inkwell_prefill_kv_conv(const float* kproj, const float* vproj,
                              const float* dynkv, const float* kw, const float* vw,
-                             float* state, void* kdst, void* vdst, int cap, int pos0,
+                             float* state, void* kdst, void* vdst, void* mdst, int cap, int pos0,
                              int C, int wrap, float conv_scale, float qk_thr, int hd, int hkv,
                              void* stream) {
     pf_kv_conv_kernel<<<dim3((unsigned)hkv, 2), 256, 0, (cudaStream_t)stream>>>(
-        kproj, vproj, dynkv, kw, vw, state, (__half*)kdst, (__half*)vdst,
+        kproj, vproj, dynkv, kw, vw, state, kdst, vdst, (__half*)mdst,
         cap, pos0, C, wrap, conv_scale, qk_thr, hd, hkv);
 }
 
@@ -1447,13 +1535,13 @@ void inkwell_prefill_qrbias(float* qproj, const float* rproj, const float* in0,
         (const unsigned short*)rel_bias, tau, full, bias, qk_thr, rel_thr);
 }
 
-void inkwell_prefill_attn(const void* k, const void* v, const float* q,
+void inkwell_prefill_attn(const void* k, const void* v, const void* meta, const float* q,
                           const float* bias, float* out, int C, int pos0,
                           int nh, int n_kv_head, int kv_cap, int swa_win,
                           float scale, void* stream) {
     const dim3 g((unsigned)n_kv_head, (unsigned)((C + kBq - 1) / kBq));
     pf_attn_kernel<<<g, 128, 0, (cudaStream_t)stream>>>(
-        (const __half*)k, (const __half*)v, q, bias, out, C, pos0, nh, kv_cap,
+        k, v, (const __half*)meta, q, bias, out, C, pos0, nh, kv_cap,
         swa_win, scale);
 }
 

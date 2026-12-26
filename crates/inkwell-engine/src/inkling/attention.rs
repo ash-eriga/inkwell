@@ -178,6 +178,8 @@ impl InklingEngine {
             swa: i32::try_from(self.cfg.swa).unwrap_or(0),
             rel_extent: usize::try_from(self.cfg.rel_extent).unwrap_or(0),
         };
+        let is_k8v4 = self.kv_fmt == ink::KvFormat::K8V4;
+        let meta_opt = is_k8v4.then(|| &self.kv_m[v]);
         ink::attn_qkvr_prep(
             &self.sc.qkvr_proj,
             3072,
@@ -194,6 +196,7 @@ impl InklingEngine {
             &self.sc.pos_dev,
             Some(&self.kv_k[v]),
             Some(&self.kv_v[v]),
+            meta_opt,
             cap,
             128,
             24,
@@ -207,17 +210,33 @@ impl InklingEngine {
         )?;
         let q_dev = erng(&self.sc.qkvr_out, 0, 3072);
         let bias = erng(&self.sc.qkvr_out, 5504, 24 * bstride);
-        let st = ink::AttnStrides {
-            k_s1: 256,
-            k_s2: cap * 256,
-            v_s1: 256,
-            v_s2: cap * 256,
-            q_s2: 128,
-            b_s2: bstride,
+        let st = if is_k8v4 {
+            ink::AttnStrides {
+                k_s1: 128,
+                k_s2: cap * 128,
+                v_s1: 64,
+                v_s2: cap * 64,
+                m_s1: 12,
+                m_s2: cap * 12,
+                q_s2: 128,
+                b_s2: bstride,
+            }
+        } else {
+            ink::AttnStrides {
+                k_s1: 256,
+                k_s2: cap * 256,
+                v_s1: 256,
+                v_s2: cap * 256,
+                m_s1: 0,
+                m_s2: 0,
+                q_s2: 128,
+                b_s2: bstride,
+            }
         };
         // SWA always uses the full wrapped ring via split attention with the
         // live ring start in `d_row0` (never slice `kv_k`/`kv_v` or dispatch
-        // `attn_decode_exact`, which cannot wrap modulo `cap`).
+        // `attn_decode_exact`, which cannot wrap modulo `cap`). K8V4 also
+        // requires the split path (for K8V4 decode + inverse H128 reduce).
         let nkv_arg = if use_dnk {
             if is_swa {
                 (self.cfg.swa as usize).min(self.max_ctx)
@@ -227,13 +246,15 @@ impl InklingEngine {
         } else {
             nkv_live
         };
-        if is_swa
+        if is_k8v4
+            || is_swa
             || inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.attn_split)
             || nkv_arg > ink::EXACT_MAX_NKV
         {
             ink::attn_decode_split(
                 &self.kv_k[v],
                 &self.kv_v[v],
+                meta_opt,
                 &q_dev,
                 &bias,
                 &self.sc.zeros,
@@ -245,7 +266,7 @@ impl InklingEngine {
                 if use_dnk { Some(nkv_ref) } else { None },
                 if is_swa { Some(kvoff_ref) } else { None },
                 st,
-                ink::KvFormat::F16,
+                self.kv_fmt,
                 512,
                 ATTN_SCALE,
                 stream,

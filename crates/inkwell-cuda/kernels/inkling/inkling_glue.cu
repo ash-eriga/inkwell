@@ -21,6 +21,7 @@
 
 #include "inkling.h"
 #include "inkling_common.cuh"
+#include "inkling_k8v4.cuh"
 
 __global__ void loopcd_margin(const float* z, int n, float omega, float* weight) {
     __shared__ float a[256], b[256], sum[256];
@@ -416,7 +417,8 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
         const float* __restrict__ tau,
         float* __restrict__ state, int k_region_off, int v_region_off,
         float* __restrict__ out,
-        const int* __restrict__ kvpos, __half* __restrict__ kdst, __half* __restrict__ vdst,
+        const int* __restrict__ kvpos,
+        void* __restrict__ kdst, void* __restrict__ vdst, __half* __restrict__ mdst,
         int kvcap, int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
         const unsigned short* __restrict__ sink_w,
@@ -458,13 +460,28 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
         __syncthreads();
         const float c = i < hd ? s_conv[i] : 0.f;
         const float f = ink_glue_clip_factor(c, qk_thr);
-        if (i < hd) {
+        if (kdst && mdst) {
+            if (i < hd) {
+                const float y = c * f;
+                out[(size_t)nh * hd + (size_t)h * hd + i] = y;
+                s_conv[i] = y;
+            }
+            __syncthreads();
+            const int pos = kvpos[0];
+            const int row = (sink_mode == 2 && kvcap > 0) ? (pos % kvcap) : pos;
+            if (pos >= 0 && row < kvcap) {
+                ink_k8v4_quantize_k(
+                    s_conv, i,
+                    (signed char*)kdst + ((size_t)h * kvcap + row) * hd,
+                    mdst + ((size_t)h * kvcap + row) * 6);
+            }
+        } else if (i < hd) {
             const float y = c * f;
             out[(size_t)nh * hd + (size_t)h * hd + i] = y;
             if (kdst) {
                 const int pos = kvpos[0];
                 const int row = (sink_mode == 2 && kvcap > 0) ? (pos % kvcap) : pos;
-                if (pos >= 0 && row < kvcap) kdst[((size_t)h * kvcap + row) * hd + i] = __float2half(y);
+                if (pos >= 0 && row < kvcap) ((__half*)kdst)[((size_t)h * kvcap + row) * hd + i] = __float2half(y);
             }
         }
         return;
@@ -485,14 +502,27 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
             const float scale = rsqrtf(tmp / (float)hd + 1e-6f);
             const float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
             *(float4*)(out + (size_t)(nh + hkv) * hd + (size_t)h * hd + 4 * i) = r;
-            if (vdst) {
+            if (vdst && mdst) {
+                *(float4*)(s_conv + 4 * i) = r;
+            } else if (vdst) {
                 const int pos = kvpos[0];
                 const int row = (sink_mode == 2 && kvcap > 0) ? (pos % kvcap) : pos;
                 if (pos >= 0 && row < kvcap) {
-                    __half* d = vdst + ((size_t)h * kvcap + row) * hd + 4 * i;
+                    __half* d = (__half*)vdst + ((size_t)h * kvcap + row) * hd + 4 * i;
                     d[0] = __float2half(r.x); d[1] = __float2half(r.y);
                     d[2] = __float2half(r.z); d[3] = __float2half(r.w);
                 }
+            }
+        }
+        if (vdst && mdst) {
+            __syncthreads();
+            const int pos = kvpos[0];
+            const int row = (sink_mode == 2 && kvcap > 0) ? (pos % kvcap) : pos;
+            if (pos >= 0 && row < kvcap) {
+                ink_k8v4_quantize_v(
+                    s_conv, i,
+                    (unsigned char*)vdst + ((size_t)h * kvcap + row) * 64,
+                    mdst + ((size_t)h * kvcap + row) * 6);
             }
         }
         return;
@@ -960,7 +990,7 @@ void inkwell_attn_qkvr_prep(
         const float* proj, int nmax, const float* dynkv,
         const float* kw, const float* vw, const float* qw, const float* rw,
         const float* tau, float* state, int k_region_off, int v_region_off,
-        float* out, const int* kvpos, void* kdst, void* vdst, int kvcap,
+        float* out, const int* kvpos, void* kdst, void* vdst, void* mdst, int kvcap,
         int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
         const void* sink_w, const float* sink_inp, const void* sink_rel_bias,
@@ -969,7 +999,7 @@ void inkwell_attn_qkvr_prep(
         int sink_mode, int sink_swa, int sink_rel_extent, void* stream) {
     ink_attn_qkvr_prep<<<2 * nh + 2 * hkv, 256, 0, (cudaStream_t)stream>>>(
         proj, nmax, dynkv, kw, vw, qw, rw, tau, state, k_region_off, v_region_off,
-        out, kvpos, (__half*)kdst, (__half*)vdst, kvcap, hd, nh, hkv, nrel,
+        out, kvpos, kdst, vdst, (__half*)mdst, kvcap, hd, nh, hkv, nrel,
         conv_scale, qk_thr, rel_thr,
         (const unsigned short*)sink_w, sink_inp, (const unsigned short*)sink_rel_bias,
         (const int*)sink_pos, sink_dnkv,

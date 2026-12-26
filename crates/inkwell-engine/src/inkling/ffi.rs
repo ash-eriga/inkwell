@@ -198,6 +198,7 @@ unsafe extern "C" {
         state: *mut f32,
         kdst: *mut u8,
         vdst: *mut u8,
+        mdst: *mut std::ffi::c_void,
         cap: i32,
         pos0: i32,
         c: i32,
@@ -229,6 +230,7 @@ unsafe extern "C" {
     pub(super) fn inkwell_prefill_attn(
         k: *const u8,
         v: *const u8,
+        meta: *const std::ffi::c_void,
         q: *const f32,
         bias: *const f32,
         out: *mut f32,
