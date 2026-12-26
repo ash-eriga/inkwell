@@ -37,7 +37,7 @@ pub(super) fn pool_bytes(slot_stride: usize) -> usize {
         let room = info.map_or(usize::MAX, |i| i.free_mem.saturating_sub(POOL_TABLE_HEADROOM));
         return (mib << 20).min(cap).min(room);
     }
-    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1504) << 20;
+    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1024) << 20;
     let free = info.map_or(0, |i| i.free_mem);
     // Keep at least `reserve` (and a 160 MiB floor for driver/graph-capture
     // pools) so a failed pool alloc never aborts the load.
@@ -140,7 +140,8 @@ pub(super) struct ExpertPool {
     pub(super) geom: Vec<Box<[ExpertGeom]>>,
     /// high-priority H2D staging stream (legacy host-pump and paged paths)
     pub(super) h2d: CudaStream,
-    /// compute-stream gates: gate/up pieces staged, all pieces staged
+    /// compute-stream gates: m>=2 gate/up staged, all gate/up staged, all pieces staged
+    pub(super) ev_gu_hi: CudaEvent,
     pub(super) ev_gu: CudaEvent,
     pub(super) ev_dn: CudaEvent,
     /// compute-stream progress gate: the fill stream waits this before
@@ -274,6 +275,7 @@ impl ExpertPool {
             }
         };
         let h2d = CudaStream::with_priority(-1)?;
+        let ev_gu_hi = CudaEvent::dependency()?;
         let ev_gu = CudaEvent::dependency()?;
         let ev_dn = CudaEvent::dependency()?;
         let ev_cd = CudaEvent::dependency()?;
@@ -410,6 +412,7 @@ impl ExpertPool {
             host,
             geom,
             h2d,
+            ev_gu_hi,
             ev_gu,
             ev_dn,
             ev_cd,
@@ -433,7 +436,7 @@ impl ExpertPool {
     pub(super) fn total_host_bytes(&self) -> usize {
         match &self.host {
             HostBacking::Pinned(blobs) => blobs.iter().map(DeviceSlice::len).sum(),
-            HostBacking::Paged(ph) => ph.stage.len(),
+            HostBacking::Paged(ph) => ph.stage.len().saturating_add(ph.overflow_extra_bytes()),
         }
     }
 

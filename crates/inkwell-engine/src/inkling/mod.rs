@@ -10,6 +10,7 @@ mod load;
 mod residency;
 mod residency_tiers;
 mod paged_host;
+mod cold_pool;
 mod expert_copy;
 mod graphs;
 mod attention;
@@ -24,6 +25,9 @@ mod chunk_reserve;
 mod chunk_moe;
 mod chunk_visit;
 mod decode;
+mod spec;
+mod ngram;
+mod mtp;
 mod prefix;
 mod swa;
 #[cfg(test)]
@@ -78,6 +82,17 @@ pub struct InklingEngine {
     sc: Box<Scratch>,
     /// chunked prefill scratch (None when disabled or serial fallback)
     chunk: Option<chunk::ChunkScratch>,
+    /// lazy speculative verifier scratch (None when spec is disabled; 0 VRAM)
+    spec: Option<Box<spec::SpecState>>,
+    /// Speculative decoding runtime configuration (`INKWELL_INK_SPEC*`).
+    spec_cfg: mtp::InkSpecConfig,
+    /// Host-side prompt-lookup n-gram drafter (`0 MiB` VRAM).
+    ngram: ngram::NgramDrafter,
+    /// Optional DSpark MTP drafter (`None` unless `INKWELL_INK_SPEC=mtp|hybrid`).
+    mtp: Option<Box<mtp::MtpDrafter>>,
+    /// Checkpoint directory (used for lazy MTP loading).
+    #[allow(dead_code, reason = "used by lazy MTP load in tests and runtime")]
+    model_dir: std::path::PathBuf,
     loopcd: Option<LoopCd>,
     /// per-slot device conv triplets for the attn-post / ffn-post regions
     conv_a: Vec<DeviceSlice>,
@@ -177,6 +192,9 @@ impl Drop for InklingEngine {
                 sys::graph_exec_destroy(exec);
             }
         }
+        if let Some(sp) = self.spec.as_mut() {
+            sp.destroy_execs();
+        }
     }
 }
 
@@ -210,6 +228,7 @@ impl InklingEngine {
         if ids.is_empty() {
             return Ok(());
         }
+        self.ngram.extend(ids);
         if self.chunk_active() {
             return self.prefill_chunked(ids);
         }
@@ -225,6 +244,7 @@ impl InklingEngine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn step_greedy(&mut self, id: u32) -> Result<u32> {
+        self.ngram.push(id);
         self.feed(id, Head::Greedy)?;
         Ok(self.greedy_id)
     }
@@ -234,11 +254,13 @@ impl InklingEngine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn step_logits(&mut self, id: u32) -> Result<Vec<f32>> {
+        self.ngram.push(id);
         Ok(self.feed(id, Head::Yes)?.unwrap_or_default())
     }
 
     /// Greedy generation over an encoded prompt (last prompt token seeds
-    /// decode, matching the donor harness).
+    /// decode, matching the donor harness). Uses speculative decoding when
+    /// `INKWELL_INK_SPEC` is enabled.
     ///
     /// # Errors
     /// Any forward or CUDA failure.
@@ -250,10 +272,20 @@ impl InklingEngine {
         self.prefill(&prompt[..prompt.len() - 1])?;
         let mut id = prompt[prompt.len() - 1];
         let mut out = Vec::with_capacity(n_gen);
-        for _ in 0..n_gen {
-            let next = self.step_greedy(id)?;
-            out.push(next);
-            id = next;
+        while out.len() < n_gen {
+            let rem = n_gen - out.len();
+            let step = if self.spec_cfg.mode == mtp::SpecMode::Off {
+                vec![self.step_greedy(id)?]
+            } else {
+                self.step_speculative_greedy(id, rem)?
+            };
+            for tok in step {
+                out.push(tok);
+                id = tok;
+                if out.len() == n_gen {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -265,6 +297,10 @@ impl InklingEngine {
     pub fn reset(&mut self) {
         if let Some(prefix) = &mut self.prefix {
             prefix.invalidate();
+        }
+        self.ngram.clear();
+        if let Some(m) = &mut self.mtp {
+            m.reset();
         }
         self.pos = 0;
         self.swa_base = 0;
@@ -404,7 +440,7 @@ impl InklingEngine {
             HostBacking::Paged(ph) => ph.telemetry(),
         };
         crate::RuntimeSummary {
-            mtp_drafts: 0,
+            mtp_drafts: if self.spec_cfg.mode == mtp::SpecMode::Off { 0 } else { self.spec_cfg.max_k },
             graphs_enabled: self.token_graph_ok(),
             kv_mode: "swa_ring",
             experts_resident,

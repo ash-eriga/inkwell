@@ -26,14 +26,14 @@ struct InkMixPtrs {
 // float4 __ldg read computes ss and raw dot together (2x fewer row reads, 4x
 // fewer load ops); precomputing p[j] / rms[j] eliminates ~20K IEEE divisions
 // per launch in the output loop.
-__device__ __forceinline__ void ink_mix_h2304_body(
+__device__ __forceinline__ void ink_mix_h2304_body_qc(
         const float* const* __restrict__ s_rows, int nrows,
         const float* __restrict__ q, float* __restrict__ out,
-        int embd, float scale, float* s_q, float* s_rms, float* s_p) {
-    const int qc = blockIdx.y;
+        int embd, float scale, int qc_q, int qc_out,
+        float* s_q, float* s_rms, float* s_p) {
     const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
     const int embd4 = embd >> 2;
-    const float4* q4 = reinterpret_cast<const float4*>(q + (size_t)qc * embd);
+    const float4* q4 = reinterpret_cast<const float4*>(q + (size_t)qc_q * embd);
     float4* sq4 = reinterpret_cast<float4*>(s_q);
     for (int i = threadIdx.x; i < embd4; i += (int)blockDim.x)
         sq4[i] = __ldg(&q4[i]);
@@ -71,7 +71,7 @@ __device__ __forceinline__ void ink_mix_h2304_body(
         for (int j = 0; j < nrows; ++j) s_p[j] = (s_p[j] * inv_d) / s_rms[j];
     }
     __syncthreads();
-    float4* out4 = reinterpret_cast<float4*>(out + (size_t)qc * embd);
+    float4* out4 = reinterpret_cast<float4*>(out + (size_t)qc_out * embd);
     for (int e4 = blockIdx.x * blockDim.x + threadIdx.x; e4 < embd4; e4 += (int)gridDim.x * (int)blockDim.x) {
         float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
         for (int j = 0; j < nrows; ++j) {
@@ -84,6 +84,14 @@ __device__ __forceinline__ void ink_mix_h2304_body(
         }
         out4[e4] = a;
     }
+}
+
+__device__ __forceinline__ void ink_mix_h2304_body(
+        const float* const* __restrict__ s_rows, int nrows,
+        const float* __restrict__ q, float* __restrict__ out,
+        int embd, float scale, float* s_q, float* s_rms, float* s_p) {
+    ink_mix_h2304_body_qc(s_rows, nrows, q, out, embd, scale,
+                          (int)blockIdx.y, (int)blockIdx.y, s_q, s_rms, s_p);
 }
 
 __global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304(InkMixPtrs rows,
@@ -113,6 +121,47 @@ __global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304_dev(
     __syncthreads();
     const int nrows = min(*nrows_dev, DF_MIX_MAX_ROWS);
     ink_mix_h2304_body(s_rows, nrows, q, out, embd, scale, s_q, s_rms, s_p);
+}
+
+// Batched exact variant for speculative verify (B=2..4): grid.y = b * qcols + qc.
+// Calls `ink_mix_h2304_body_qc` verbatim with each row pointer shifted by
+// `b * embd`, so every output is 0-bit-diff identical to B=1.
+extern "C" __global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304_b_dev(
+        const float* const* __restrict__ rows_dev, const int* __restrict__ nrows_dev,
+        const float* __restrict__ q, float* __restrict__ out,
+        int embd, int qcols, float scale) {
+    __shared__ __align__(16) float s_q[2304];
+    __shared__ float s_rms[64];
+    __shared__ float s_p[64];
+    __shared__ const float* s_rows[DF_MIX_MAX_ROWS];
+    const int b = (int)blockIdx.y / qcols;
+    const int qc = (int)blockIdx.y - b * qcols;
+    for (int j = threadIdx.x; j < DF_MIX_MAX_ROWS; j += (int)blockDim.x) {
+        const float* base = rows_dev[j];
+        s_rows[j] = base ? (base + (size_t)b * embd) : nullptr;
+    }
+    __syncthreads();
+    const int nrows = min(*nrows_dev, DF_MIX_MAX_ROWS);
+    ink_mix_h2304_body_qc(s_rows, nrows, q, out, embd, scale,
+                          qc, (int)blockIdx.y, s_q, s_rms, s_p);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 4) inkwell_mix_fused_ptrs_h2304_b(
+        InkMixPtrs rows, const float* __restrict__ q, float* __restrict__ out,
+        int embd, int nrows, int qcols, float scale) {
+    __shared__ __align__(16) float s_q[2304];
+    __shared__ float s_rms[64];
+    __shared__ float s_p[64];
+    __shared__ const float* s_rows[DF_MIX_MAX_ROWS];
+    const int b = (int)blockIdx.y / qcols;
+    const int qc = (int)blockIdx.y - b * qcols;
+    if (threadIdx.x < DF_MIX_MAX_ROWS) {
+        const float* base = rows.p[threadIdx.x];
+        s_rows[threadIdx.x] = base ? (base + (size_t)b * embd) : nullptr;
+    }
+    __syncthreads();
+    ink_mix_h2304_body_qc(s_rows, min(nrows, DF_MIX_MAX_ROWS), q, out, embd, scale,
+                          qc, (int)blockIdx.y, s_q, s_rms, s_p);
 }
 
 struct InkRms3Ptrs {
@@ -154,6 +203,45 @@ __global__ void __launch_bounds__(1024) inkwell_rmsnorm_mul3_h2304(InkRms3Ptrs p
         r.z *= m.z;
         r.w *= m.w;
         ((float4*)p.o[row])[tid] = r;
+    }
+}
+
+// Batched exact RMS-norm+multiply for speculative verify (B=1..4): mirrors
+// `inkwell_rmsnorm_mul3_h2304` verbatim per block so NVCC codegen matches B=1
+// bit-for-bit.
+extern "C" __global__ void __launch_bounds__(1024) inkwell_rmsnorm_mul_b_h2304(
+        InkRms3Ptrs p, int n, int x_bs, int o_bs, float eps) {
+    __shared__ float s_sum[32];
+    const int row = blockIdx.x;
+    const int b = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    const int n4 = n >> 2;
+    const float4* x4 = (const float4*)(p.x[row] + (size_t)b * x_bs);
+    const float4* w4 = (const float4*)p.w[row];
+    float4 xs = make_float4(0.f, 0.f, 0.f, 0.f);
+    float tmp = 0.f;
+    if (tid < n4) {
+        xs = x4[tid];
+        tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) tmp += __shfl_xor_sync(~0u, tmp, off);
+    if (lane == 0) s_sum[wid] = tmp;
+    __syncthreads();
+    tmp = 0.f;
+    if (lane < 32) tmp = s_sum[lane];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) tmp += __shfl_xor_sync(~0u, tmp, off);
+    const float scale = rsqrtf(tmp / (float)n + eps);
+    if (tid < n4) {
+        float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+        const float4 m = w4[tid];
+        r.x *= m.x;
+        r.y *= m.y;
+        r.z *= m.z;
+        r.w *= m.w;
+        ((float4*)(p.o[row] + (size_t)b * o_bs))[tid] = r;
     }
 }
 
@@ -400,7 +488,10 @@ struct AuxState {
     CUmodule mod = nullptr;
     CUfunction mix = nullptr;
     CUfunction mix_dev = nullptr;
+    CUfunction mix_b = nullptr;
+    CUfunction mix_b_dev = nullptr;
     CUfunction rms3 = nullptr;
+    CUfunction rms_b = nullptr;
     CUfunction pf_ch2[3][6][2] = {};
     bool pf_ch2_ok = false;
     int state = 0;   // 0 uninitialised, 1 enabled, 2 unavailable
@@ -429,6 +520,12 @@ extern "C" int inkwell_aux_init() {
         "_Z28inkwell_mix_fused_ptrs_h230410InkMixPtrsPKfPfiif") == CUDA_SUCCESS;
     ok &= cuModuleGetFunction(&g_aux.mix_dev, g_aux.mod,
         "_Z32inkwell_mix_fused_ptrs_h2304_devPKPKfPKiS0_Pfif") == CUDA_SUCCESS;
+    (void)cuModuleGetFunction(&g_aux.mix_b, g_aux.mod,
+        "inkwell_mix_fused_ptrs_h2304_b");
+    (void)cuModuleGetFunction(&g_aux.mix_b_dev, g_aux.mod,
+        "inkwell_mix_fused_ptrs_h2304_b_dev");
+    (void)cuModuleGetFunction(&g_aux.rms_b, g_aux.mod,
+        "inkwell_rmsnorm_mul_b_h2304");
     ok &= cuModuleGetFunction(&g_aux.rms3, g_aux.mod,
         "_Z26inkwell_rmsnorm_mul3_h230411InkRms3Ptrsif") == CUDA_SUCCESS;
     if (!ok) {
@@ -487,6 +584,28 @@ extern "C" int inkwell_mix_dev_launch(const float* const* rows_dev, const int* n
     return r == CUDA_SUCCESS ? 1 : 0;
 }
 
+// Batched exact decode mix (B=2..4).
+extern "C" int inkwell_mix_b_launch(const void* rows, const float* q, float* out,
+                                    int embd, int nrows, int qcols, int bsz, float scale,
+                                    void* stream) {
+    if (g_aux.state != 1 || g_aux.mix_b == nullptr) return 0;
+    void* kp[7] = {const_cast<void*>(rows), &q, &out, &embd, &nrows, &qcols, &scale};
+    const CUresult r = cuLaunchKernel(g_aux.mix_b, 1, (unsigned int)(bsz * qcols), 1, 256, 1, 1,
+                                      0, (CUstream)stream, kp, nullptr);
+    return r == CUDA_SUCCESS ? 1 : 0;
+}
+
+extern "C" int inkwell_mix_b_dev_launch(const float* const* rows_dev, const int* nrows_dev,
+                                        const float* q, float* out,
+                                        int embd, int qcols, int bsz, float scale,
+                                        void* stream) {
+    if (g_aux.state != 1 || g_aux.mix_b_dev == nullptr) return 0;
+    void* kp[7] = {&rows_dev, &nrows_dev, &q, &out, &embd, &qcols, &scale};
+    const CUresult r = cuLaunchKernel(g_aux.mix_b_dev, 1, (unsigned int)(bsz * qcols), 1, 256, 1, 1,
+                                      0, (CUstream)stream, kp, nullptr);
+    return r == CUDA_SUCCESS ? 1 : 0;
+}
+
 // Three-row RMS-norm+multiply through the module. Returns 1/0.
 extern "C" int inkwell_rmsnorm_mul3_launch(const float* const* xs, const float* const* ws,
                                            float* const* outs, int rows, int n, float eps, void* stream) {
@@ -495,6 +614,18 @@ extern "C" int inkwell_rmsnorm_mul3_launch(const float* const* xs, const float* 
     for (int i = 0; i < rows; ++i) { p.x[i] = xs[i]; p.w[i] = ws[i]; p.o[i] = outs[i]; }
     void* kp[3] = {&p, &n, &eps};
     const CUresult r = cuLaunchKernel(g_aux.rms3, rows, 1, 1, 1024, 1, 1,
+                                      0, (CUstream)stream, kp, nullptr);
+    return r == CUDA_SUCCESS ? 1 : 0;
+}
+
+extern "C" int inkwell_rmsnorm_mul_b_launch(const float* const* xs, const float* const* ws,
+                                            float* const* outs, int rows, int n,
+                                            int x_bs, int o_bs, float eps, int bsz, void* stream) {
+    if (g_aux.state != 1 || g_aux.rms_b == nullptr) return 0;
+    InkRms3Ptrs p{};
+    for (int i = 0; i < rows; ++i) { p.x[i] = xs[i]; p.w[i] = ws[i]; p.o[i] = outs[i]; }
+    void* kp[5] = {&p, &n, &x_bs, &o_bs, &eps};
+    const CUresult r = cuLaunchKernel(g_aux.rms_b, rows, (unsigned int)bsz, 1, 1024, 1, 1,
                                       0, (CUstream)stream, kp, nullptr);
     return r == CUDA_SUCCESS ? 1 : 0;
 }

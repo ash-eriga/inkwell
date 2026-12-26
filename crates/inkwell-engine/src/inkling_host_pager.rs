@@ -170,6 +170,79 @@ impl HostTierPager {
         out
     }
 
+    /// Like [`Self::resolve_visit`], but weights LFU credit by `weights[i]`
+    /// (so shared `m >= 2` experts earn extra credit) and gates eviction: a
+    /// miss only evicts the coldest unprotected resident when its updated LFU
+    /// count is `>=` the victim's count, otherwise returning
+    /// [`SlotPlacement::Overflow`] so hot VRAM residents are never thrashed by
+    /// cold tail experts.
+    pub(crate) fn resolve_visit_gated(
+        &mut self,
+        layer: usize,
+        ids: &[usize],
+        weights: &[u8],
+        mut expert_bytes: impl FnMut(usize) -> usize,
+    ) -> Vec<SlotPlacement> {
+        let cnt_base = layer * EXPERTS_PER_LAYER;
+        let mut protected = [false; EXPERTS_PER_LAYER];
+        for (i, &e) in ids.iter().enumerate() {
+            if e < EXPERTS_PER_LAYER {
+                protected[e] = true;
+                let w = weights.get(i).copied().unwrap_or(1).max(1);
+                self.cnt[cnt_base + e] = self.cnt[cnt_base + e].saturating_add(i32::from(w));
+            }
+        }
+        let mut seen: [Option<SlotPlacement>; EXPERTS_PER_LAYER] = [None; EXPERTS_PER_LAYER];
+        let mut out = Vec::with_capacity(ids.len());
+        for &e in ids {
+            if e >= EXPERTS_PER_LAYER {
+                out.push(SlotPlacement::Overflow { expert: e });
+                continue;
+            }
+            if let Some(prev) = seen[e] {
+                out.push(prev);
+                continue;
+            }
+            let placement = if let Some(local_slot) = self.map[layer][e] {
+                self.hits = self.hits.saturating_add(1);
+                SlotPlacement::Hit {
+                    expert: e,
+                    local_slot,
+                    cache_off: self.slot_off(layer, local_slot),
+                }
+            } else {
+                self.misses = self.misses.saturating_add(1);
+                let bytes = expert_bytes(e);
+                let (lo, hi) = self.tier_range(layer, bytes);
+                let victim = self.pick_victim(layer, lo, hi, &protected).filter(|&slot| {
+                    self.slot_expert[layer][slot]
+                        .is_none_or(|old| self.cnt[cnt_base + e] >= self.cnt[cnt_base + old])
+                });
+                if let Some(local_slot) = victim {
+                    let evicted = self.slot_expert[layer][local_slot].take();
+                    if let Some(old) = evicted {
+                        self.map[layer][old] = None;
+                    }
+                    self.slot_expert[layer][local_slot] = Some(e);
+                    self.map[layer][e] = Some(local_slot);
+                    self.fill_bytes =
+                        self.fill_bytes.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+                    SlotPlacement::Fill {
+                        expert: e,
+                        local_slot,
+                        cache_off: self.slot_off(layer, local_slot),
+                        evicted,
+                    }
+                } else {
+                    SlotPlacement::Overflow { expert: e }
+                }
+            };
+            seen[e] = Some(placement);
+            out.push(placement);
+        }
+        out
+    }
+
     /// Pick a free slot in `lo..hi`, or else the coldest unprotected occupied
     /// slot (breaking ties by lowest slot index).
     fn pick_victim(
@@ -376,5 +449,26 @@ mod tests {
         assert_eq!(p.hits, 10);
         assert_eq!(p.misses, 6);
         assert_eq!(p.fill_bytes, 128 + 128 + 900 + 2048);
+    }
+
+    #[test]
+    fn gated_resolve_fills_free_refuses_colder_and_evicts_at_tie() {
+        let mut p = test_pager(2, 0);
+        let small = |_| 128usize;
+        // Free slots always fill.
+        let r0 = p.resolve_visit_gated(0, &[1, 2], &[2, 2], small);
+        assert!(matches!(r0[0], SlotPlacement::Fill { expert: 1, evicted: None, .. }));
+        assert!(matches!(r0[1], SlotPlacement::Fill { expert: 2, evicted: None, .. }));
+        // Colder miss (cnt=1 < 2) overflows instead of evicting hot residents.
+        let r1 = p.resolve_visit_gated(0, &[3], &[1], small);
+        assert_eq!(r1, vec![SlotPlacement::Overflow { expert: 3 }]);
+        assert_eq!((p.map[0][1], p.map[0][2], p.map[0][3]), (Some(0), Some(1), None));
+        // Second visit pushes expert 3 to cnt=2 == victim cnt=2 -> evicts lowest slot (1).
+        let r2 = p.resolve_visit_gated(0, &[3], &[1], small);
+        assert_eq!(
+            r2,
+            vec![SlotPlacement::Fill { expert: 3, local_slot: 0, cache_off: 0, evicted: Some(1) }]
+        );
+        assert_eq!((p.map[0][1], p.map[0][2], p.map[0][3]), (None, Some(1), Some(0)));
     }
 }

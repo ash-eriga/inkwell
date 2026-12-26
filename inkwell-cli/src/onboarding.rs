@@ -2,7 +2,6 @@ use std::{io, path::PathBuf};
 
 use crate::{config::{HostRamBudget, MachineProfile, UserConfig}, hardware::Hardware, models, theme};
 
-const PROFILES: [MachineProfile; 3] = [MachineProfile::MainDesktop, MachineProfile::Dedicated, MachineProfile::Custom];
 const CONTEXTS: [usize; 4] = [4096, 16384, 32768, 65536];
 
 fn ask_mib(label: &str, default: &str) -> io::Result<Option<String>> {
@@ -16,17 +15,30 @@ fn ask_mib(label: &str, default: &str) -> io::Result<Option<String>> {
 }
 
 pub(crate) fn choose_profile(step: &str, cfg: &mut UserConfig, hw: &Hardware) -> io::Result<bool> {
-    let items = PROFILES.map(|p| {
+    let profiles: &[MachineProfile] = if hw.desktop {
+        &[MachineProfile::MainDesktop, MachineProfile::Custom]
+    } else {
+        &[MachineProfile::Dedicated, MachineProfile::MainDesktop, MachineProfile::Custom]
+    };
+    let items: Vec<(String, String)> = profiles.iter().map(|&p| {
         let r = p.resources();
-        (p.label().into(), if p == MachineProfile::Custom { "Enter your own reserves".into() } else {
-            format!("Reserve {} MiB VRAM and {} MiB RAM · {}",
-                r.vram_reserve_mib, r.host_ram_reserve_mib, if r.host_ram_preload { "preload + smart offload" } else { "smart RAM↔SSD offload" })
-        })
-    });
+        let desc = match p {
+            MachineProfile::Custom => "Enter your own reserves".into(),
+            MachineProfile::Dedicated => format!(
+                "Aggressive ({} MiB VRAM reserve, {} MiB RAM reserve · preload + smart offload, headless only)",
+                r.vram_reserve_mib, r.host_ram_reserve_mib
+            ),
+            MachineProfile::MainDesktop => format!(
+                "Reserve {} MiB free VRAM and {} MiB RAM · smart RAM↔SSD offload",
+                r.vram_reserve_mib, r.host_ram_reserve_mib
+            ),
+        };
+        (p.label().into(), desc)
+    }).collect();
     let recommended = if cfg.onboarding_complete { cfg.machine_profile } else { hw.recommended() };
     let Some(i) = theme::select_one(step, &hw.summary(), &items,
-        PROFILES.iter().position(|&p| p == recommended).unwrap_or(0))? else { return Ok(false); };
-    let profile = PROFILES[i];
+        profiles.iter().position(|&p| p == recommended).unwrap_or(0))? else { return Ok(false); };
+    let profile = profiles[i];
     let mut resources = profile.resources();
     if profile == MachineProfile::Custom {
         let Some(vram) = ask_mib("VRAM reserve in MiB", &resources.vram_reserve_mib.to_string())? else { return Ok(false); };

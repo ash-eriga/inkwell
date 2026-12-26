@@ -17,6 +17,7 @@ pub(in crate::smart_mem) struct Direct {
     pending: Vec<Transfer>,
     free: Vec<PinnedBlock>,
     events: Vec<CudaEvent>,
+    stride: usize,
     epoch: u64,
 }
 
@@ -24,6 +25,7 @@ impl Direct {
     pub(in crate::smart_mem) fn free_slots(&self) -> usize { self.free.len() }
     pub(in crate::smart_mem) fn resident_slots(&self) -> usize { self.slots.len() }
     pub(in crate::smart_mem) fn cap(&self) -> usize { self.slots.len() + self.free.len() }
+    pub(in crate::smart_mem) fn max_len(&self) -> usize { self.stride }
     pub(in crate::smart_mem) fn has_free(&self) -> bool { !self.free.is_empty() }
     pub(in crate::smart_mem) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
 
@@ -33,6 +35,7 @@ impl Direct {
         let Ok(free) = PinnedBlock::fixed_pool(slots, stride) else { return; };
         self.free = free;
         self.events = events;
+        self.stride = stride;
     }
 
     pub(in crate::smart_mem) fn bytes(&self, slot: usize, len: usize) -> Option<&[u8]> {
@@ -50,6 +53,7 @@ impl Direct {
     }
 
     pub(in crate::smart_mem) fn admit(&mut self, slot: usize, src: &[u8], _reserve: usize) -> bool {
+        if src.len() > self.stride { return false; }
         let Some(mut bytes) = self.free.pop() else { return false; };
         bytes.as_mut_slice()[..src.len()].copy_from_slice(src);
         self.epoch = self.epoch.wrapping_add(1);
@@ -62,18 +66,22 @@ impl Direct {
         hot_slot: usize,
         hot_src: &[u8],
         victim_slot: usize,
+        vic_len: usize,
         mut write_victim: impl FnMut(&[u8]),
     ) -> bool {
         if self.leased(victim_slot) {
+            return false;
+        }
+        if self.slots.get(&victim_slot).is_none_or(|v| hot_src.len() > v.bytes.len()) {
             return false;
         }
         let Some(victim) = self.slots.remove(&victim_slot) else {
             return false;
         };
         let mut bytes = Arc::try_unwrap(victim).expect("leased slots cannot be evicted").bytes;
-        let len = hot_src.len();
-        write_victim(&bytes.as_slice()[..len]);
-        bytes.as_mut_slice()[..len].copy_from_slice(hot_src);
+        let out_len = vic_len.min(bytes.len());
+        write_victim(&bytes.as_slice()[..out_len]);
+        bytes.as_mut_slice()[..hot_src.len()].copy_from_slice(hot_src);
         self.epoch = self.epoch.wrapping_add(1);
         self.slots.insert(hot_slot, Arc::new(Resident { bytes, epoch: self.epoch }));
         true
@@ -83,9 +91,14 @@ impl Direct {
 impl SmartMemory {
 
     pub(crate) fn configure_direct(&mut self, cap_mib: Option<usize>) {
-        let stride = self.slab.stride;
-        let slots = pinned_slots(cap_mib, self.slots.len(), stride, crate::smart_mem::available_bytes(), self.reserve);
-        self.direct.configure(slots, stride);
+        self.configure_direct_with_stride(cap_mib, self.slab.stride);
+    }
+
+    pub(crate) fn configure_direct_with_stride(&mut self, cap_mib: Option<usize>, stride: usize) {
+        let aligned = stride.next_multiple_of(4096).min(self.slab.stride);
+        if aligned == 0 { return; }
+        let slots = pinned_slots(cap_mib, self.slots.len(), aligned, crate::smart_mem::available_bytes(), self.reserve);
+        self.direct.configure(slots, aligned);
         self.sample(crate::smart_mem::Sample::Immediate);
     }
 
@@ -117,6 +130,71 @@ impl SmartMemory {
     pub(crate) fn retain_direct(&mut self, transfer: Transfer) {
         self.direct.pending.push(transfer);
     }
+}
+
+#[test]
+fn split_raw_dma_copies_bit_identically_and_reaps_cleanly() {
+    let _gpu = inkwell_cuda::GpuContext::open(0).expect("native CUDA test");
+    let mut cache = SmartMemory::new("auto", 2, 4096).expect("cache");
+    cache.direct.configure(1, cache.slab.stride);
+    let src: Vec<u8> = (0..4096usize).map(|i| u8::try_from((i * 37 + 13) & 0xff).unwrap()).collect();
+    assert!(cache.admit((0, 0), &src));
+    assert!(cache.has_direct_hit((0, 0)));
+    let stream = CudaStream::with_priority(0).expect("stream");
+    let mut arena = inkwell_cuda::VramArena::with_capacity(0, 4096).expect("dev arena");
+    let dev = arena.alloc(4096).expect("dev alloc");
+    let lease = cache.lease_direct((0, 0)).expect("lease");
+    // SAFETY: `dev` is a live 4096-byte device allocation.
+    let tr = unsafe {
+        lease.enqueue_part_raw(dev.as_ptr(), 0, 2560, stream.raw()).expect("part 1");
+        lease.enqueue_finish_raw(dev.as_ptr().add(2560), 2560, 1536, stream.raw()).expect("part 2")
+    };
+    cache.retain_direct(tr);
+    stream.synchronize().expect("sync");
+    cache.reap_direct().expect("reap");
+    let mut got = vec![0u8; 4096];
+    sys::memcpy(got.as_mut_ptr().cast(), dev.as_const_ptr().cast(), 4096, sys::MEMCPY_D2H).expect("d2h");
+    assert_eq!(got, src);
+    assert_eq!(cache.direct.pending.len(), 0);
+}
+
+#[test]
+fn compact_pin_stride_and_exact_slot_len_swap() {
+    let _gpu = inkwell_cuda::GpuContext::open(0).expect("native CUDA test");
+    let mut cache = SmartMemory::new("auto", 4, 8192).expect("cache");
+    cache.direct.configure(1, 4096);
+    assert_eq!(cache.direct.max_len(), 4096);
+    cache.reserve = 0;
+    cache.tier = Some(crate::smart_mem::MemoryTier::RamActive);
+    cache.target = 4;
+    let vic_src = vec![0x11u8; 1536];
+    let big_src = vec![0x22u8; 6144];
+    let hot_src = vec![0x33u8; 3072];
+    assert!(cache.admit((0, 0), &vic_src));
+    assert!(cache.has_direct_hit((0, 0)));
+    assert!(cache.admit((0, 1), &big_src));
+    assert!(!cache.has_direct_hit((0, 1)));
+    assert!(cache.admit((0, 2), &hot_src));
+    assert!(!cache.has_direct_hit((0, 2)));
+    let (vic_slot, big_slot, hot_slot) = (cache.keys[&(0, 0)], cache.keys[&(0, 1)], cache.keys[&(0, 2)]);
+    assert!(cache.can_pin_slot(hot_slot));
+    assert!(!cache.can_pin_slot(big_slot));
+    // Oversized promotion is a no-op.
+    cache.promote_if_hot(big_slot);
+    assert!(cache.has_direct_hit((0, 0)));
+    assert!(!cache.has_direct_hit((0, 1)));
+    // Mark sentinel bytes past `vic_len` inside victim's slab slot and verify swap doesn't touch them.
+    cache.promote_if_hot(hot_slot);
+    assert!(cache.has_direct_hit((0, 2)));
+    assert!(!cache.has_direct_hit((0, 0)));
+    assert_eq!(cache.slab.slice(vic_slot, 1536), vic_src.as_slice());
+    assert_eq!(&cache.slab.slice(vic_slot, 4096)[1536..], &vec![0u8; 4096 - 1536][..]);
+    let mut got_hot = vec![0u8; 3072];
+    assert!(cache.copy_hit((0, 2), &mut got_hot));
+    assert_eq!(got_hot, hot_src);
+    let mut got_vic = vec![0u8; 1536];
+    assert!(cache.copy_hit((0, 0), &mut got_vic));
+    assert_eq!(got_vic, vic_src);
 }
 
 fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: usize, reserve: usize) -> usize {
@@ -213,6 +291,64 @@ impl Lease {
             dst.len(), sys::MEMCPY_H2D, stream.raw()).and_then(|()| self.done.record(stream));
         if let Err(error) = result {
             if stream.synchronize().is_err() {
+                std::mem::forget(self.resident);
+            }
+            return Err(error);
+        }
+        Ok(Transfer { resident: Some(self.resident), done: Some(self.done) })
+    }
+
+    /// Queue a partial H2D DMA copy from `off..off+len` of the pinned resident
+    /// without consuming the lease. Caller must finish with [`Self::enqueue_finish_raw`].
+    ///
+    /// # Safety
+    /// `dst` must be a valid device allocation covering at least `len` bytes.
+    pub(crate) unsafe fn enqueue_part_raw(
+        &self,
+        dst: *mut u8,
+        off: usize,
+        len: usize,
+        stream: sys::cudaStream_t,
+    ) -> Result<()> {
+        debug_assert_eq!(self.epoch, self.resident.epoch);
+        let end = off.checked_add(len).ok_or_else(|| inkwell_core::Error::Invalid("direct DMA range overflow".into()))?;
+        if end > self.resident.bytes.len() {
+            return Err(inkwell_core::Error::Invalid(format!(
+                "direct DMA range {off}..{end} exceeds resident len {}",
+                self.resident.bytes.len()
+            )));
+        }
+        // SAFETY: bounds checked above; `self.resident` remains alive while `&self` is held.
+        let src = unsafe { self.resident.bytes.ptr().add(off) };
+        sys::memcpy_async(dst.cast(), src.cast(), len, sys::MEMCPY_H2D, stream)
+    }
+
+    /// Queue the final H2D DMA copy from `off..off+len`, record the completion
+    /// event on `stream`, and return the retained [`Transfer`].
+    ///
+    /// # Safety
+    /// `dst` must be a valid device allocation covering at least `len` bytes.
+    pub(crate) unsafe fn enqueue_finish_raw(
+        self,
+        dst: *mut u8,
+        off: usize,
+        len: usize,
+        stream: sys::cudaStream_t,
+    ) -> Result<Transfer> {
+        debug_assert_eq!(self.epoch, self.resident.epoch);
+        let end = off.checked_add(len).ok_or_else(|| inkwell_core::Error::Invalid("direct DMA range overflow".into()))?;
+        if end > self.resident.bytes.len() {
+            return Err(inkwell_core::Error::Invalid(format!(
+                "direct DMA range {off}..{end} exceeds resident len {}",
+                self.resident.bytes.len()
+            )));
+        }
+        // SAFETY: bounds checked above; `self.resident` stays pinned inside `Transfer`.
+        let src = unsafe { self.resident.bytes.ptr().add(off) };
+        let result = sys::memcpy_async(dst.cast(), src.cast(), len, sys::MEMCPY_H2D, stream)
+            .and_then(|()| sys::event_record(self.done.raw(), stream));
+        if let Err(error) = result {
+            if sys::stream_sync(stream).is_err() {
                 std::mem::forget(self.resident);
             }
             return Err(error);

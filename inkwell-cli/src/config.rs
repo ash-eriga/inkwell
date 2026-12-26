@@ -34,11 +34,11 @@ impl MachineProfile {
     pub(crate) const fn resources(self) -> ResourcePolicy {
         if matches!(self, Self::Dedicated) {
             ResourcePolicy {
-                vram_reserve_mib: 384,
+                vram_reserve_mib: 0,
                 vram_cap_mib: None,
                 host_ram_preload: true,
                 host_ram_mb: HostRamBudget::All,
-                host_ram_reserve_mib: 1024,
+                host_ram_reserve_mib: 512,
             }
         } else {
             ResourcePolicy {
@@ -146,6 +146,13 @@ impl UserConfig {
         {
             cfg.resources.vram_reserve_mib = DESKTOP_VRAM_RESERVE_MIB;
         }
+        if cfg.machine_profile == MachineProfile::Dedicated
+            && cfg.resources.vram_reserve_mib == 384
+            && cfg.resources.host_ram_reserve_mib == 1024
+        {
+            cfg.resources.vram_reserve_mib = 0;
+            cfg.resources.host_ram_reserve_mib = 512;
+        }
         Ok(cfg)
     }
 
@@ -193,14 +200,7 @@ impl UserConfig {
             HostRamBudget::Megabytes(n) => n.to_string(),
         });
         set("INKWELL_Q4_HOST_RAM_RESERVE_MB", r.host_ram_reserve_mib.to_string());
-        // Inkling graph capture and desktop allocations can peak after pool sizing;
-        // dedicated/headless profiles do not need the +384 MiB desktop spike cushion.
-        let pool_reserve_mib = if self.machine_profile == MachineProfile::Dedicated {
-            r.vram_reserve_mib.min(192)
-        } else {
-            r.vram_reserve_mib.saturating_add(384)
-        };
-        set("INKWELL_POOL_RESERVE_MB", pool_reserve_mib.to_string());
+        set("INKWELL_POOL_RESERVE_MB", r.vram_reserve_mib.to_string());
         if let Some(drafts) = self.defaults.mtp_drafts {
             set("INKWELL_MTP_DRAFTS", drafts.to_string());
         }
@@ -218,9 +218,30 @@ fn profiles_round_trip_with_expected_reserves() {
         resources: MachineProfile::Dedicated.resources(), ..UserConfig::default() };
     let copy: UserConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
     assert_eq!(copy.machine_profile, MachineProfile::Dedicated);
-    assert_eq!(copy.resources.vram_reserve_mib, 384);
+    assert_eq!(copy.resources.vram_reserve_mib, 0);
+    assert_eq!(copy.resources.host_ram_reserve_mib, 512);
     assert_eq!(MachineProfile::MainDesktop.resources().vram_reserve_mib, 1024);
     assert_eq!(MachineProfile::MainDesktop.resources().host_ram_reserve_mib, 3072);
+}
+
+#[test]
+fn loading_a_saved_dedicated_profile_migrates_legacy_reserves_only() {
+    let round_trip = |cfg: &UserConfig| UserConfig::from_json(&serde_json::to_vec(cfg).unwrap()).unwrap();
+    let mut cfg = UserConfig {
+        machine_profile: MachineProfile::Dedicated,
+        resources: MachineProfile::Dedicated.resources(),
+        ..UserConfig::default()
+    };
+    cfg.resources.vram_reserve_mib = 384;
+    cfg.resources.host_ram_reserve_mib = 1024;
+    let migrated = round_trip(&cfg);
+    assert_eq!(migrated.resources.vram_reserve_mib, 0);
+    assert_eq!(migrated.resources.host_ram_reserve_mib, 512);
+    cfg.resources.vram_reserve_mib = 256;
+    assert_eq!(round_trip(&cfg).resources.vram_reserve_mib, 256);
+    cfg.resources.vram_reserve_mib = 384;
+    cfg.machine_profile = MachineProfile::Custom;
+    assert_eq!(round_trip(&cfg).resources.vram_reserve_mib, 384);
 }
 
 #[test]
@@ -269,4 +290,36 @@ fn explicit_environment_wins() {
         .env("INKWELL_Q4_KV_MODE", "fp16_vram").env_remove("INKWELL_Q4_NO_DP")
         .env_remove("INKWELL_Q4_GRAPHS").env_remove("INKWELL_EXL3_PF_DP4A").status().unwrap();
     assert!(status.success());
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+fn profile_pool_reserve_defaults() {
+    const CHILD: &str = "INKWELL_TEST_POOL_RESERVE_CHILD";
+    if let Ok(profile) = std::env::var(CHILD) {
+        let cfg = if profile == "dedicated" {
+            UserConfig {
+                machine_profile: MachineProfile::Dedicated,
+                resources: MachineProfile::Dedicated.resources(),
+                ..UserConfig::default()
+            }
+        } else {
+            UserConfig::default()
+        };
+        cfg.apply_env_defaults();
+        let expected = if profile == "dedicated" { "0" } else { "1024" };
+        assert_eq!(std::env::var("INKWELL_Q4_VRAM_RESERVE_MB").unwrap(), expected);
+        assert_eq!(std::env::var("INKWELL_POOL_RESERVE_MB").unwrap(), expected);
+        return;
+    }
+    for profile in ["desktop", "dedicated"] {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "config::profile_pool_reserve_defaults"])
+            .env(CHILD, profile)
+            .env_remove("INKWELL_Q4_VRAM_RESERVE_MB")
+            .env_remove("INKWELL_POOL_RESERVE_MB")
+            .status()
+            .unwrap();
+        assert!(status.success(), "profile={profile}");
+    }
 }

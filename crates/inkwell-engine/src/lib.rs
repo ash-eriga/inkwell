@@ -281,7 +281,7 @@ impl Engine {
             return Ok(Vec::new());
         }
         match self {
-            Self::Inkling(e) => Ok(vec![e.step_greedy(seed)?]),
+            Self::Inkling(e) => e.step_speculative_greedy(seed, max_emit),
             Self::Qwen4(q) => {
                 let mut group = qwen4::mtp::group_bounded(&mut q.engine, seed, max_emit - 1)?;
                 group.emitted.remove(0);
@@ -302,6 +302,9 @@ impl Engine {
         scratch: &mut inkwell_sampler::SamplerScratch, recent: &[u32],
     ) -> Result<Vec<u32>> {
         if max_emit == 0 { return Ok(Vec::new()); }
+        if let Self::Inkling(e) = self {
+            return e.step_speculative_sampled(seed, max_emit, sampler, penalties, rng, scratch, recent);
+        }
         if let Self::Qwen4(q) = self {
             if q.engine.drafts > 0 {
                 let sampling = qwen4::mtp::Sampling { sampler, penalties, rng, scratch, recent };

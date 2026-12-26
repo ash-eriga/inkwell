@@ -1,0 +1,168 @@
+//! Speculative head logits, `LoopCD` boundary handling, and conv/pos rollback.
+
+use inkwell_core::{Error, Result};
+use inkwell_cuda::inkling::spec as sk;
+use inkwell_cuda::{exl3, inkling as ink, kernels, DeviceSlice};
+
+use super::super::helpers::f32s;
+use super::super::weights::erng;
+use super::super::{Head, InklingEngine};
+use super::{SpecState, EMB, LOGITS_PAD, VOCAB};
+
+impl InklingEngine {
+    /// Bit-exact greedy verification of `tokens` (`anchor` + `k` drafts, len in
+    /// `2..=4`). Returns the target model's `argmax` token for every row
+    /// `0..tokens.len()`, advancing engine state as if all rows committed; call
+    /// [`Self::rollback_spec`] if `emit < tokens.len()`.
+    ///
+    /// # Errors
+    /// Context exhaustion, invalid batch size, or CUDA failures.
+    pub fn verify_block_greedy(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        let bsz = tokens.len();
+        if bsz == 1 {
+            return Ok(vec![self.step_greedy(tokens[0])?]);
+        }
+        self.verify_block_inner(tokens, Head::Greedy)?;
+        let sp = self.spec.as_ref().expect("spec initialized");
+        let pin = Self::d2h(&mut self.down, &self.stream, &[(&sp.arg_id, bsz)])?;
+        let out = pin.as_slice()[..bsz * 4]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        self.up.ring.reset();
+        self.down.reset();
+        Ok(out)
+    }
+
+    /// Bit-exact full-logits verification of `tokens` (`anchor` + `k` drafts,
+    /// len in `2..=4`) for lossless sampled verification via `inkwell-sampler`.
+    /// Returns `bsz * 200_058` softcapped f32 logits in row-major order.
+    ///
+    /// # Errors
+    /// Context exhaustion, invalid batch size, or CUDA failures.
+    pub fn verify_block_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let bsz = tokens.len();
+        if bsz == 1 {
+            return self.step_logits(tokens[0]);
+        }
+        self.verify_block_inner(tokens, Head::Yes)?;
+        let sp = self.spec.as_ref().expect("spec initialized");
+        let mut out = Vec::with_capacity(bsz * VOCAB);
+        for b in 0..bsz {
+            let row = erng(&sp.logits, b * LOGITS_PAD, VOCAB);
+            let pin = Self::d2h(&mut self.down, &self.stream, &[(&row, VOCAB)])?;
+            out.extend_from_slice(&f32s(&pin.as_slice()[..VOCAB * 4]));
+            self.down.reset();
+        }
+        self.up.ring.reset();
+        Ok(out)
+    }
+    /// Roll back conv states and session position after a verify block of `bsz`
+    /// tokens accepted `emit` tokens (`1 <= emit <= bsz`).
+    ///
+    /// # Errors
+    /// Invalid `emit` or CUDA copy failure.
+    pub fn rollback_spec(&mut self, emit: usize) -> Result<()> {
+        let (bsz, pos0, swa_row0) = {
+            let sp = self.spec.as_ref().ok_or_else(|| Error::Invalid("spec not enabled".into()))?;
+            (sp.last_bsz, sp.last_pos0, sp.last_swa_row0)
+        };
+        if emit == 0 || emit > bsz {
+            return Err(Error::Invalid(format!("rollback_spec: emit {emit} outside 1..={bsz}")));
+        }
+        if emit < bsz {
+            let sp = self.spec.as_ref().expect("spec enabled");
+            let snap_ix = emit - 1;
+            for v in 0..self.visits.len() {
+                let ca_src = erng(&sp.conv_a_snap[v], snap_ix * 3 * EMB, 3 * EMB);
+                let cf_src = erng(&sp.conv_f_snap[v], snap_ix * 3 * EMB, 3 * EMB);
+                let ck_src = erng(&sp.conv_kv_snap[v], snap_ix * 6 * 1024, 6 * 1024);
+                self.d2d(&self.conv_a[v], &ca_src, 3 * EMB)?;
+                self.d2d(&self.conv_f[v], &cf_src, 3 * EMB)?;
+                self.d2d(&self.kv_conv[v], &ck_src, 6 * 1024)?;
+            }
+        }
+        self.pos = pos0 + u32::try_from(emit).unwrap_or(0);
+        debug_assert_eq!(self.swa_row(), swa_row0 + emit);
+        Ok(())
+    }
+
+    pub(super) fn verify_loopcd_boundary(
+        &self,
+        sp: &SpecState,
+        pass: u32,
+        head: Head,
+        bsz: usize,
+        ref_rows: &mut usize,
+    ) -> Result<()> {
+        let (Some(s), Some(snap)) = (&self.loopcd, &sp.loopcd_snap) else { return Ok(()); };
+        let (max_b, hidden) = (sp.max_b, s.cfg.mode == crate::loopcd::Mode::Hidden);
+        if pass == s.cfg.reference + 1 {
+            if hidden {
+                self.d2d(&erng(snap, 0, bsz * EMB), &sp.cur, bsz * EMB)?;
+            } else if head != Head::No {
+                for (i, &slot) in self.block_slots.iter().enumerate() {
+                    self.d2d(&erng(snap, i * max_b * EMB, bsz * EMB), &erng(&sp.bank, slot * max_b * EMB, bsz * EMB), bsz * EMB)?;
+                }
+                self.d2d(&erng(snap, self.block_slots.len() * max_b * EMB, bsz * EMB), &sp.cur, bsz * EMB)?;
+                *ref_rows = self.block_slots.len() + 1;
+            }
+        }
+        if hidden && pass == self.cfg.n_loop && pass != s.cfg.reference + 1 {
+            sk::loopcd_b(&sp.cur, snap, None, None, EMB, EMB, s.cfg.omega, true, bsz, &self.stream)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_head_logits(
+        &self,
+        sp: &SpecState,
+        head: Head,
+        bsz: usize,
+        ref_rows: usize,
+    ) -> Result<()> {
+        if head == Head::No { return Ok(()); }
+        let (max_b, ue) = (sp.max_b, &self.ws.unembed);
+        let ((out_query_off, _), (out_norm_off, _)) = (self.ws.g_output_query(), self.ws.g_out_norm());
+        let fin_rows: Vec<*const f32> = self.block_slots.iter()
+            .map(|&s| unsafe { sp.bank.as_f32().add(s * max_b * EMB).cast_const() })
+            .chain(std::iter::once(sp.cur.as_f32().cast_const())).collect();
+        let mix_norm = |rows: &[*const f32], xh_out: &DeviceSlice, save_tap3: bool| -> Result<()> {
+            sk::mix_ptrs_b(rows, &erng(&self.ws.glue_dev, out_query_off, EMB), &sp.cur_h, EMB, rows.len(), 1, bsz, 1.0 / (EMB as f32).sqrt(), &self.stream)?;
+            kernels::rmsnorm_f32(&sp.cur_h, &erng(&self.ws.glue_dev, out_norm_off, EMB), &sp.cur_h, bsz, EMB, 1e-6, &self.stream)?;
+            if save_tap3 {
+                if let Some(mtp) = self.mtp.as_ref() {
+                    self.d2d(&erng(&mtp.tap_buf, 3 * mtp.max_b * EMB, bsz * EMB), &sp.cur_h, bsz * EMB)?;
+                }
+            }
+            exl3::had_in_b(&sp.cur_h, &ue.suh, xh_out, ue.k, bsz, &self.stream)
+        };
+        let mut dual_done = false;
+        if self.loopcd.as_ref().is_some_and(|s| s.cfg.mode != crate::loopcd::Mode::Hidden) {
+            if let (Some(snap), Some(ref_logits)) = (&sp.loopcd_snap, &sp.ref_logits) {
+                let r_rows: Vec<*const f32> = (0..ref_rows).map(|i| unsafe { snap.as_f32().add(i * max_b * EMB).cast_const() }).collect();
+                mix_norm(&r_rows, &sp.xh_ue_ref, false)?;
+                if i32::from(ue.rate.ka) * 2 + i32::from(ue.rate.halfk) == 8 {
+                    mix_norm(&fin_rows, &sp.xh_ue_fin, true)?;
+                    sk::dense_gemv_sf_ch2_dual_ka4_b(&ue.trel, &sp.xh_ue_fin, &sp.xh_ue_ref, &ue.svh, &sp.logits, ref_logits, ue.k, ue.n, ue.rate, bsz, &self.stream)?;
+                    dual_done = true;
+                } else {
+                    sk::dense_gemv_sf_ch2_b(&ue.trel, &sp.xh_ue_ref, &ue.svh, ref_logits, &self.sc.t, &self.sc.head_ctr, ue.k, ue.n, ue.rate, 1, bsz, &self.stream)?;
+                }
+            }
+        }
+        if !dual_done {
+            mix_norm(&fin_rows, &sp.xh_ue_fin, true)?;
+            sk::dense_gemv_sf_ch2_b(&ue.trel, &sp.xh_ue_fin, &ue.svh, &sp.logits, &self.sc.t, &self.sc.head_ctr, ue.k, ue.n, ue.rate, 1, bsz, &self.stream)?;
+        }
+        if let Some(s) = self.loopcd.as_ref().filter(|s| s.cfg.mode != crate::loopcd::Mode::Hidden) {
+            if let Some(ref_logits) = &sp.ref_logits {
+                let w = (s.cfg.mode == crate::loopcd::Mode::Adaptive).then_some(sp.loopcd_weight.as_ref()).flatten();
+                sk::loopcd_b(&sp.logits, ref_logits, s.mask.as_ref(), w, VOCAB, LOGITS_PAD, s.cfg.omega, false, bsz, &self.stream)?;
+            }
+        }
+        ink::softcap(&sp.logits, bsz * LOGITS_PAD, self.cfg.softcap, &self.stream)
+    }
+}
