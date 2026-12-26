@@ -222,21 +222,11 @@ impl MtpDrafter {
         // 3-layer DSpark body over `nb` tokens.
         for l in 0..N_LAYERS {
             let ly = &self.layers[l];
-            if l == 0 {
-                sys::memcpy_async(
-                    self.res_buf.as_ptr().cast(),
-                    self.x_buf.as_const_ptr().cast(),
-                    nb * H * 4,
-                    sys::MEMCPY_D2D,
-                    stream.raw(),
-                )?;
-                sk::mtp_add_rmsnorm(&self.x_buf, None, &ly.in_ln, &self.h_buf, None, nb, H, EPS, stream)?;
-            } else {
-                sk::mtp_add_rmsnorm(
-                    &self.x_buf, Some(&self.res_buf), &ly.in_ln, &self.h_buf,
-                    Some(&self.res_buf), nb, H, EPS, stream,
-                )?;
-            }
+            let res_in = (l > 0).then_some(&self.res_buf);
+            sk::mtp_add_rmsnorm(
+                &self.x_buf, res_in, &ly.in_ln, &self.h_buf,
+                Some(&self.res_buf), nb, H, EPS, stream,
+            )?;
             self.exl3_forward_batch(
                 &[(&ly.q, &self.q_buf), (&ly.k, &self.k_buf), (&ly.v, &self.v_buf)],
                 &self.h_buf,

@@ -1036,19 +1036,19 @@ extern "C" int inkwell_spec_cubin_dense_dual_ka4_b(
     return r == CUDA_SUCCESS ? 1 : 0;
 }
 
-extern "C" int inkwell_spec_cubin_moe_ragged_gemv_s(
+extern "C" int inkwell_spec_cubin_moe_ragged_gemv_s_range(
         const int* d_n_union, const int* u_off,
         const unsigned long long* u_rows, const unsigned char* u_rates,
         const float* xh_a, const float* xh_b, float* t_a, float* t_b,
         const int* d_m_cnt, const int* u_m_list, const int* h_m_cnt,
-        int tk, int tn, int is_gu, int max_u, int max_m, void* stream) {
-    if (g_spec.state != 1 || (tn != 72 && tn != 144) || max_m < 1 || max_m > 4) return 0;
+        int tk, int tn, int is_gu, int max_u, int m_lo, int m_hi, void* stream) {
+    if (g_spec.state != 1 || (tn != 72 && tn != 144) || m_lo < 1 || m_hi > 4 || m_lo > m_hi) return 0;
     const int ti = (tn == 144) ? 1 : 0;
     const unsigned gx = static_cast<unsigned>((tn + 7) / 8);
     const unsigned gz = static_cast<unsigned>(is_gu ? 2 : 1);
     void* kp[13] = {&d_n_union, &u_off, &u_rows, &u_rates, &xh_a, &xh_b, &t_a, &t_b,
                     &d_m_cnt, &u_m_list, &max_u, &tk, &is_gu};
-    for (int m = 1; m <= max_m; ++m) {
+    for (int m = m_lo; m <= m_hi; ++m) {
         unsigned gy = static_cast<unsigned>(max_u);
         if (h_m_cnt != nullptr && u_m_list != nullptr && d_m_cnt != nullptr) {
             const int cnt = h_m_cnt[m - 1];
@@ -1060,4 +1060,15 @@ extern "C" int inkwell_spec_cubin_moe_ragged_gemv_s(
         if (r != CUDA_SUCCESS) return 0;
     }
     return 1;
+}
+
+extern "C" int inkwell_spec_cubin_moe_ragged_gemv_s(
+        const int* d_n_union, const int* u_off,
+        const unsigned long long* u_rows, const unsigned char* u_rates,
+        const float* xh_a, const float* xh_b, float* t_a, float* t_b,
+        const int* d_m_cnt, const int* u_m_list, const int* h_m_cnt,
+        int tk, int tn, int is_gu, int max_u, int max_m, void* stream) {
+    return inkwell_spec_cubin_moe_ragged_gemv_s_range(
+        d_n_union, u_off, u_rows, u_rates, xh_a, xh_b, t_a, t_b,
+        d_m_cnt, u_m_list, h_m_cnt, tk, tn, is_gu, max_u, 1, max_m, stream);
 }

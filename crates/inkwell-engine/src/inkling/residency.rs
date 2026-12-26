@@ -140,7 +140,8 @@ pub(super) struct ExpertPool {
     pub(super) geom: Vec<Box<[ExpertGeom]>>,
     /// high-priority H2D staging stream (legacy host-pump and paged paths)
     pub(super) h2d: CudaStream,
-    /// compute-stream gates: gate/up pieces staged, all pieces staged
+    /// compute-stream gates: m>=2 gate/up staged, all gate/up staged, all pieces staged
+    pub(super) ev_gu_hi: CudaEvent,
     pub(super) ev_gu: CudaEvent,
     pub(super) ev_dn: CudaEvent,
     /// compute-stream progress gate: the fill stream waits this before
@@ -274,6 +275,7 @@ impl ExpertPool {
             }
         };
         let h2d = CudaStream::with_priority(-1)?;
+        let ev_gu_hi = CudaEvent::dependency()?;
         let ev_gu = CudaEvent::dependency()?;
         let ev_dn = CudaEvent::dependency()?;
         let ev_cd = CudaEvent::dependency()?;
@@ -410,6 +412,7 @@ impl ExpertPool {
             host,
             geom,
             h2d,
+            ev_gu_hi,
             ev_gu,
             ev_dn,
             ev_cd,

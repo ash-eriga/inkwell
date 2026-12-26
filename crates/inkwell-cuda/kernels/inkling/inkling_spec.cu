@@ -890,6 +890,45 @@ __global__ void spec_moe_ragged_had_in(
     }
 }
 
+// Gate + up had_in filtered by expert multiplicity [m_lo, m_hi].
+__global__ void spec_moe_ragged_had_in_range(
+        const float* __restrict__ fcur_n,    // [B][k]
+        const int* __restrict__ u_tok,       // [B*8]
+        const int* __restrict__ u_of_c,      // [B*8]
+        const int* __restrict__ u_off,       // [max_u + 1]
+        const unsigned long long* __restrict__ u_rows,
+        float* __restrict__ xh_g,            // [B*8][k]
+        float* __restrict__ xh_u,            // [B*8][k]
+        int k, int m_lo, int m_hi) {
+    const int seg = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int c = static_cast<int>(blockIdx.y);
+    const int proj = static_cast<int>(blockIdx.z);  // 0=gate, 1=up
+    const int bse = seg * 128;
+    if (bse >= k) return;
+    const int u = u_of_c[c];
+    const int m = u_off[u + 1] - u_off[u];
+    if (m < m_lo || m > m_hi) return;
+    const int tok = u_tok[c];
+    const auto* suh = reinterpret_cast<const uint16_t*>(
+        static_cast<uintptr_t>(u_rows[static_cast<size_t>(u) * 9 + (proj ? 4 : 1)]));
+    const float* xr = fcur_n + static_cast<size_t>(tok) * k;
+    const int e0 = bse + lane * 4;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int ei = e0 + i;
+        v[i] = (ei < k) ? xr[ei] * __half2float(__ushort_as_half(suh[ei])) : 0.f;
+    }
+    spec_had128_warp(v, lane * 4);
+    float* dst = (proj ? xh_u : xh_g) + static_cast<size_t>(c) * k;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int ei = e0 + i;
+        if (ei < k) dst[ei] = v[i] * INV_SQRT128;
+    }
+}
+
 template <int TN, int M>
 __device__ __forceinline__ void spec_moe_ragged_run_m(
         const uint32_t* __restrict__ trel,
@@ -2384,6 +2423,15 @@ void inkwell_spec_moe_ragged_had_in(
     const dim3 g(static_cast<unsigned>((k + 511) / 512), static_cast<unsigned>(bsz * 8), 2);
     spec_moe_ragged_had_in<<<g, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         fcur_n, u_tok, u_of_c, u_rows, xh_g, xh_u, k);
+}
+
+void inkwell_spec_moe_ragged_had_in_range(
+        const float* fcur_n, const int* u_tok, const int* u_of_c, const int* u_off,
+        const unsigned long long* u_rows, float* xh_g, float* xh_u,
+        int k, int bsz, int m_lo, int m_hi, void* stream) {
+    const dim3 g(static_cast<unsigned>((k + 511) / 512), static_cast<unsigned>(bsz * 8), 2);
+    spec_moe_ragged_had_in_range<<<g, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        fcur_n, u_tok, u_of_c, u_off, u_rows, xh_g, xh_u, k, m_lo, m_hi);
 }
 
 void inkwell_spec_moe_ragged_gemv_s(

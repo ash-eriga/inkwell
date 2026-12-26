@@ -190,6 +190,40 @@ pub fn moe_ragged_had_in(
     check(ctx)
 }
 
+/// Ragged MoE gate/up `had_in` filtered to consumers whose expert multiplicity
+/// lies in `m_lo..=m_hi` (enabling `m >= 2` early overlap with `m == 1` H2D).
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ragged_had_in_range(
+    fcur_n: &DeviceSlice,
+    meta: MoeRaggedMeta<'_>,
+    xh_g: &DeviceSlice,
+    xh_u: &DeviceSlice,
+    k: usize,
+    bsz: usize,
+    m_lo: usize,
+    m_hi: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_moe_ragged_had_in_range";
+    let b_i = check_b(ctx, bsz)?;
+    if m_lo < 1 || m_hi > 4 || m_lo > m_hi {
+        return Err(invalid(ctx, "m range must lie in 1..=4"));
+    }
+    // SAFETY: caller sizes consumer buffers for `bsz * 8` rows of `k` f32.
+    unsafe {
+        ffi::inkwell_spec_moe_ragged_had_in_range(
+            fcur_n.as_f32(), meta.u_tok.as_const_ptr().cast(), meta.u_of_c.as_const_ptr().cast(),
+            meta.u_off.as_const_ptr().cast(), meta.u_rows.as_const_ptr().cast(),
+            xh_g.as_f32(), xh_u.as_f32(), dim(ctx, "k", k)?, b_i,
+            dim(ctx, "m_lo", m_lo)?, dim(ctx, "m_hi", m_hi)?, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
 /// Ragged MoE EXL3 GEMV (`is_gu`: gate+up `tk=144, tn=72`; else down `tk=72, tn=144`).
 /// `max_m` bounds the expert multiplicity launched by the NVCC split-by-M
 /// cubin kernels (`1..=4`, normally the verify batch size `bsz`).
@@ -233,15 +267,45 @@ pub fn moe_ragged_gemv_s_bucketed(
     max_m: usize,
     stream: &CudaStream,
 ) -> Result<()> {
+    moe_ragged_gemv_s_bucketed_range(
+        meta, buckets, xh_a, xh_b, t_a, t_b, tk, tn, is_gu, max_u, 1, max_m, stream,
+    )
+}
+
+/// Ragged MoE EXL3 GEMV restricted to expert multiplicities in `m_lo..=m_hi`
+/// (enabling `m >= 2` early overlap with `m == 1` H2D staging).
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub fn moe_ragged_gemv_s_bucketed_range(
+    meta: MoeRaggedMeta<'_>,
+    buckets: Option<MoeRaggedBuckets<'_>>,
+    xh_a: &DeviceSlice,
+    xh_b: Option<&DeviceSlice>,
+    t_a: &DeviceSlice,
+    t_b: Option<&DeviceSlice>,
+    tk: usize,
+    tn: usize,
+    is_gu: bool,
+    max_u: usize,
+    m_lo: usize,
+    m_hi: usize,
+    stream: &CudaStream,
+) -> Result<()> {
     let ctx = "spec_moe_ragged_gemv_s";
     if tn != 72 && tn != 144 {
         return Err(invalid(ctx, "tn must be 72 (gate/up) or 144 (down)"));
     }
-    let max_m_i = check_b(ctx, max_m)?;
+    if m_lo < 1 || m_hi > 4 || m_lo > m_hi {
+        return Err(invalid(ctx, "m range must lie in 1..=4"));
+    }
     let tk_i = dim(ctx, "tk", tk)?;
     let tn_i = dim(ctx, "tn", tn)?;
     let is_gu_i = i32::from(is_gu);
     let max_u_i = dim(ctx, "max_u", max_u)?;
+    let m_lo_i = dim(ctx, "m_lo", m_lo)?;
+    let m_hi_i = dim(ctx, "m_hi", m_hi)?;
     let d_m_cnt = buckets.map_or(std::ptr::null(), |b| b.d_m_cnt.as_const_ptr().cast());
     let u_m_list = buckets.map_or(std::ptr::null(), |b| b.u_m_list.as_const_ptr().cast());
     let h_m_arr = buckets.and_then(|b| b.h_m_cnt).map(|c| {
@@ -255,15 +319,18 @@ pub fn moe_ragged_gemv_s_bucketed(
     let h_m_ptr = h_m_arr.as_ref().map_or(std::ptr::null(), |a| a.as_ptr());
     // SAFETY: caller sizes `xh`/`t` for `max_u` consumer rows.
     unsafe {
-        let ok = ffi::inkwell_spec_cubin_moe_ragged_gemv_s(
+        let ok = ffi::inkwell_spec_cubin_moe_ragged_gemv_s_range(
             meta.d_n_union.as_const_ptr().cast(), meta.u_off.as_const_ptr().cast(),
             meta.u_rows.as_const_ptr().cast(), meta.u_rates.as_const_ptr(),
             xh_a.as_f32(), opt_f32(xh_b), t_a.as_f32(),
             t_b.map_or(std::ptr::null_mut(), DeviceSlice::as_f32),
             d_m_cnt, u_m_list, h_m_ptr,
-            tk_i, tn_i, is_gu_i, max_u_i, max_m_i, stream.raw(),
+            tk_i, tn_i, is_gu_i, max_u_i, m_lo_i, m_hi_i, stream.raw(),
         );
         if ok == 0 {
+            if m_lo > 1 || m_hi < 4 {
+                return Err(invalid(ctx, "range dispatch requires exl3spec cubin"));
+            }
             ffi::inkwell_spec_moe_ragged_gemv_s(
                 meta.d_n_union.as_const_ptr().cast(), meta.u_off.as_const_ptr().cast(),
                 meta.u_rows.as_const_ptr().cast(), meta.u_rates.as_const_ptr(),

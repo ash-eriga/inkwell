@@ -16,11 +16,16 @@ use crate::smart_mem::{Sample, SmartMemory};
 
 /// Cap on the pinned H2D staging ring used in `HostBacking::Paged` mode.
 const PAGED_STAGE_CAP_BYTES: usize = 48 << 20;
-/// Minimum staging slots so all 8 routed experts of one visit fit at once
-/// (even in the all-overflow edge case).
-const MIN_PAGED_STAGE_SLOTS: usize = 8;
-/// Maximum staging slots in the pinned H2D ring.
-const MAX_PAGED_STAGE_SLOTS: usize = 24;
+/// Number of lightweight circular byte-range descriptors sharing the 48 MiB ring.
+/// At ~1.7 MiB average expert size, the ring holds ~28 concurrent experts.
+const MAX_RING_DESCS: usize = 36;
+
+struct RingSlot {
+    off: usize,
+    end: usize,
+    ev: CudaEvent,
+    armed: bool,
+}
 
 /// Whether a cold expert read uses normal admission or scan-resistant
 /// admission (so streaming prefill waves cannot evict hot decode experts).
@@ -47,13 +52,13 @@ pub(super) struct PagedHost {
     pub(super) entries: Vec<Option<[TensorEntry; 9]>>,
     pub(super) smart: Option<SmartMemory>,
     pub(super) pager: HostTierPager,
-    /// Small pinned H2D staging ring (`stage_slots * stage_stride` bytes).
+    /// Byte-packed circular pinned H2D staging ring (`PAGED_STAGE_CAP_BYTES`).
     pub(super) stage: DeviceSlice,
     pub(super) stage_stride: usize,
     pub(super) stage_slots: usize,
-    pub(super) stage_next: usize,
-    pub(super) stage_ev: Vec<CudaEvent>,
-    pub(super) stage_armed: Vec<bool>,
+    ring: Vec<RingSlot>,
+    ring_head: usize,
+    ring_next: usize,
     /// Lazily allocated overflow buffers for batched verify visits with more
     /// than `stage_slots` simultaneous overflow experts (`0 bytes` for `B=1`).
     overflow_extra: Vec<(OwnedPinned, CudaEvent, bool)>,
@@ -94,13 +99,11 @@ impl PagedHost {
         // host-cached experts live in evictable anonymous `SmartRamSlab` and
         // shrink immediately under desktop RAM/PSI pressure.
         let smart = SmartMemory::new(&host_ram_str, n_layers * 128, slot_stride);
-        let stage_slots = (PAGED_STAGE_CAP_BYTES / slot_stride)
-            .clamp(MIN_PAGED_STAGE_SLOTS, MAX_PAGED_STAGE_SLOTS);
-        let stage = mem.pin_host(stage_slots * slot_stride)?;
-        let stage_ev = (0..stage_slots)
-            .map(|_| CudaEvent::dependency())
+        let stage_cap = PAGED_STAGE_CAP_BYTES.max(slot_stride);
+        let stage = mem.pin_host(stage_cap)?;
+        let ring = (0..MAX_RING_DESCS)
+            .map(|_| Ok(RingSlot { off: 0, end: 0, ev: CudaEvent::dependency()?, armed: false }))
             .collect::<Result<Vec<_>>>()?;
-        let stage_armed = vec![false; stage_slots];
         Ok(Box::new(Self {
             md,
             entries,
@@ -108,10 +111,10 @@ impl PagedHost {
             pager,
             stage,
             stage_stride: slot_stride,
-            stage_slots,
-            stage_next: 0,
-            stage_ev,
-            stage_armed,
+            stage_slots: MAX_RING_DESCS,
+            ring,
+            ring_head: 0,
+            ring_next: 0,
             overflow_extra: Vec::new(),
             copy_pool: crate::smart_mem::fill::CopyPool::new(4)
                 .or_else(|_| crate::smart_mem::fill::CopyPool::new(1))
@@ -120,15 +123,48 @@ impl PagedHost {
         }))
     }
 
-    /// Reserve the next staging ring slot and wait for its prior GPU read if armed.
-    pub(super) fn reserve_staging_slot(&mut self) -> Result<usize> {
-        let slot = self.stage_next;
-        self.stage_next = (slot + 1) % self.stage_slots;
-        if self.stage_armed[slot] {
-            self.stage_ev[slot].synchronize()?;
-            self.stage_armed[slot] = false;
+    /// Wrap `ring_head` to `0` before a visit when `total_aligned` fits in
+    /// the ring but would wrap mid-visit (preventing intra-visit overlap).
+    pub(super) fn ensure_contiguous_for_visit(&mut self, total_aligned: usize) {
+        if total_aligned <= self.stage.len() && self.ring_head + total_aligned > self.stage.len() {
+            self.ring_head = 0;
         }
+    }
+
+    /// Reserve a 256-byte-aligned slice of `bytes` in the circular staging
+    /// ring, synchronizing any armed prior-visit descriptors that overlap it.
+    pub(super) fn reserve_staging_slot(&mut self, bytes: usize) -> Result<usize> {
+        let cap = self.stage.len();
+        let need = bytes.next_multiple_of(256).max(256);
+        if need > cap {
+            return Err(Error::Invalid(format!("expert size {bytes} exceeds staging ring {cap}")));
+        }
+        if self.ring_head + need > cap {
+            self.ring_head = 0;
+        }
+        let start = self.ring_head;
+        let end = start + need;
+        for r in &mut self.ring {
+            if r.armed && !(r.end <= start || r.off >= end) {
+                r.ev.synchronize()?;
+                r.armed = false;
+            }
+        }
+        let slot = self.ring_next;
+        self.ring_next = (slot + 1) % self.ring.len();
+        if self.ring[slot].armed {
+            self.ring[slot].ev.synchronize()?;
+            self.ring[slot].armed = false;
+        }
+        self.ring[slot].off = start;
+        self.ring[slot].end = end;
+        self.ring_head = end;
         Ok(slot)
+    }
+
+    /// Byte offset of descriptor `slot` inside `self.stage`.
+    pub(super) fn ring_off(&self, slot: usize) -> usize {
+        self.ring[slot].off
     }
 
     /// Read cold SSD experts into disjoint pre-reserved staging slots without
@@ -143,8 +179,6 @@ impl PagedHost {
         if jobs.is_empty() {
             return Ok(());
         }
-        let stage_base = self.stage.as_ptr();
-        let stage_stride = self.stage_stride;
         let mut raw_jobs = Vec::with_capacity(jobs.len());
         for &(expert, slot, _admit) in jobs {
             let entries = self
@@ -153,8 +187,7 @@ impl PagedHost {
                 .and_then(Option::as_ref)
                 .ok_or_else(|| Error::Format(format!("expert {layer}.{expert} entries missing")))?;
             let g = &lgeom[expert];
-            // SAFETY: `slot < self.stage_slots` and `g.bytes <= stage_stride`.
-            let dst = unsafe { stage_base.add(slot * stage_stride) };
+            let dst = self.stage_ptr(slot);
             raw_jobs.push(ColdJob {
                 md: std::ptr::from_ref(&self.md),
                 entries: std::ptr::from_ref(entries),
@@ -186,8 +219,9 @@ impl PagedHost {
         let stage_base = self.stage.as_ptr();
         for &(expert, slot, admit) in jobs {
             let g = &lgeom[expert];
-            // SAFETY: `slot < self.stage_slots` and `g.bytes <= self.stage_stride`.
-            let src = unsafe { std::slice::from_raw_parts(stage_base.add(slot * self.stage_stride), g.bytes) };
+            let off = self.ring[slot].off;
+            // SAFETY: `ring[slot]` covers `g.bytes` inside `self.stage`.
+            let src = unsafe { std::slice::from_raw_parts(stage_base.add(off), g.bytes) };
             let key = (l, u32::try_from(expert).unwrap_or(0));
             let _ = match admit {
                 AdmitPolicy::Decode => sm.admit(key, src),
@@ -196,8 +230,8 @@ impl PagedHost {
         }
     }
 
-    /// Reserve the next staging ring slot, wait for its prior GPU read if
-    /// armed, and fill it with `(layer, expert)` from `SmartMemory` or disk.
+    /// Reserve a byte-packed staging slot, wait for overlapping prior GPU reads
+    /// if armed, and fill it with `(layer, expert)` from `SmartMemory` or disk.
     pub(super) fn fetch_into_staging(
         &mut self,
         layer: usize,
@@ -205,16 +239,10 @@ impl PagedHost {
         g: &ExpertGeom,
         admit: AdmitPolicy,
     ) -> Result<usize> {
-        let slot = self.stage_next;
-        self.stage_next = (slot + 1) % self.stage_slots;
-        if self.stage_armed[slot] {
-            self.stage_ev[slot].synchronize()?;
-            self.stage_armed[slot] = false;
-        }
-        let off = slot * self.stage_stride;
-        // SAFETY: `stage` is a live pinned allocation covering
-        // `stage_slots * stage_stride` bytes, `g.bytes <= stage_stride`, and
-        // the prior GPU reader (if any) was synchronized above.
+        let slot = self.reserve_staging_slot(g.bytes)?;
+        let off = self.ring[slot].off;
+        // SAFETY: `ring[slot]` is a live disjoint slice covering `g.bytes`,
+        // and any overlapping prior GPU reader was synchronized above.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.stage.as_ptr().add(off), g.bytes) };
         fill_expert_dst(
             &self.md,
@@ -273,17 +301,17 @@ impl PagedHost {
         Ok((ptr, OverflowSlot::Extra(extra_ix)))
     }
 
-    /// Raw pointer to the start of staging ring slot `slot`.
+    /// Raw pointer to the start of staging ring descriptor `slot`.
     pub(super) fn stage_ptr(&self, slot: usize) -> *mut u8 {
-        // SAFETY: callers pass indices returned by `fetch_into_staging`
-        // (`< stage_slots`).
-        unsafe { self.stage.as_ptr().add(slot * self.stage_stride) }
+        // SAFETY: callers pass indices returned by `reserve_staging_slot`
+        // (`< ring.len()`), and `ring[slot].off < stage.len()`.
+        unsafe { self.stage.as_ptr().add(self.ring[slot].off) }
     }
 
-    /// Mark staging ring slot `slot` as in flight on `stream`.
+    /// Mark staging ring descriptor `slot` as in flight on `stream`.
     pub(super) fn record_staging_event(&mut self, slot: usize, stream: sys::cudaStream_t) -> Result<()> {
-        sys::event_record(self.stage_ev[slot].raw(), stream)?;
-        self.stage_armed[slot] = true;
+        sys::event_record(self.ring[slot].ev.raw(), stream)?;
+        self.ring[slot].armed = true;
         Ok(())
     }
 

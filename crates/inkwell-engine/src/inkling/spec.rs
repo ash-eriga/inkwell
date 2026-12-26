@@ -10,6 +10,7 @@ mod bisect;
 mod driver;
 mod head;
 mod paged;
+mod paged_stage;
 mod state;
 #[cfg(test)]
 mod tests;

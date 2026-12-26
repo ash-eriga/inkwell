@@ -69,6 +69,12 @@ unsafe extern "C" {
         k: i32, bsz: i32, stream: crate::sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_spec_moe_ragged_had_in_range(
+        fcur_n: *const f32, u_tok: *const i32, u_of_c: *const i32, u_off: *const i32,
+        u_rows: *const u64, xh_g: *mut f32, xh_u: *mut f32,
+        k: i32, bsz: i32, m_lo: i32, m_hi: i32, stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_spec_moe_ragged_gemv_s(
         d_n_union: *const i32, u_off: *const i32,
         u_rows: *const u64, u_rates: *const u8,
@@ -217,13 +223,13 @@ unsafe extern "C" {
         stream: crate::sys::cudaStream_t,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn inkwell_spec_cubin_moe_ragged_gemv_s(
+    pub(super) fn inkwell_spec_cubin_moe_ragged_gemv_s_range(
         d_n_union: *const i32, u_off: *const i32,
         u_rows: *const u64, u_rates: *const u8,
         xh_a: *const f32, xh_b: *const f32,
         t_a: *mut f32, t_b: *mut f32,
         d_m_cnt: *const i32, u_m_list: *const i32, h_m_cnt: *const i32,
-        tk: i32, tn: i32, is_gu: i32, max_u: i32, max_m: i32,
+        tk: i32, tn: i32, is_gu: i32, max_u: i32, m_lo: i32, m_hi: i32,
         stream: crate::sys::cudaStream_t,
     ) -> i32;
     #[allow(clippy::too_many_arguments)]
