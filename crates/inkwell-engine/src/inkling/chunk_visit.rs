@@ -301,7 +301,7 @@ impl InklingEngine {
                     ch.k_proj.as_f32(), ch.v_proj.as_f32(), dynkv_ptr,
                     g.k_conv_dev.as_f32(), g.v_conv_dev.as_f32(),
                     self.kv_conv[v].as_f32(), self.kv_k[v].as_ptr(), self.kv_v[v].as_ptr(),
-                    i32_of(self.kv_cap[v])?, pos0_i, c_i, conv_scale, self.cfg.qk_clip,
+                    i32_of(self.kv_cap[v])?, pos0_i, c_i, i32::from(is_swa), conv_scale, self.cfg.qk_clip,
                     128, 8, self.stream.raw(),
                 );
             }

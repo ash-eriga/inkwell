@@ -105,7 +105,7 @@ pub fn attn_decode_e4m3(
 ///
 /// `k16`/`v16` are the `[hkv][kv_cap][128]` halving ring, `q` is
 /// `[count][nh][128]`, and query `c` sits at absolute position `pos0 + c`.
-/// Windowed rings index row `p % swa_win`.
+/// Windowed rings index row `p % kv_cap`.
 pub fn flash_prefill_f16(
     k16: &[u16],
     v16: &[u16],
@@ -123,7 +123,7 @@ pub fn flash_prefill_f16(
     assert_eq!(q.len(), count * nh * HD);
     assert!(nh == 3 * hkv, "prefill reference needs nh == 3 * n_kv_head");
     let row = |buf: &[u16], hk: usize, p: usize, d: usize| {
-        let slot = if swa_win > 0 { p % swa_win } else { p };
+        let slot = if swa_win > 0 { p % kv_cap } else { p };
         f16_to_f64(buf[(hk * kv_cap + slot) * HD + d])
     };
     let mut out = vec![0f32; count * nh * HD];

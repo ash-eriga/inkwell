@@ -267,8 +267,10 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
     float* smm = sacc + kMaxQg * kGqaHd;
     float* sml = smm + kMaxQg;
     if (d_nkv != nullptr) n_kv = d_nkv[0];
-    // graph-safe SWA window: the physical first row rides in a device scalar
+    // graph-safe SWA window: the physical first row rides in a device scalar.
+    // When d_row0 is supplied, the head buffer is a ring of `ring_cap` rows.
     const int row0 = d_row0 ? d_row0[0] : 0;
+    const int ring_cap = (d_row0 != nullptr && k_s1 > 0) ? (k_s2 / k_s1) : 0;
 
     const int tid = threadIdx.x;
     const int lane = tid & 31;
@@ -285,8 +287,8 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
     if (j0 >= n_kv) return;
     const int j1 = min(n_kv, j0 + chunk_len);
     const int d0 = lane * 4;
-    const char* Kh = (const char*)K + (size_t)hk * k_s2 + (size_t)row0 * k_s1;
-    const char* Vh = (const char*)V + (size_t)hk * v_s2 + (size_t)row0 * v_s1;
+    const char* Kh = (const char*)K + (size_t)hk * k_s2;
+    const char* Vh = (const char*)V + (size_t)hk * v_s2;
 
     constexpr int kFmt = Q8 ? ink::kE4M3 : ink::kF16;
     float qr[kMaxQg][4] = {};
@@ -308,14 +310,18 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
     float kval[4] = {}, vval[4] = {};
     float knxt[4] = {}, vnxt[4] = {};
     if (j0 + w < j1) {
-        ink::load4<kFmt>(Kh + (size_t)(j0 + w) * k_s1, lane, kval);
-        ink::load4<kFmt>(Vh + (size_t)(j0 + w) * v_s1, lane, vval);
+        int r = row0 + (j0 + w);
+        if (ring_cap > 0 && r >= ring_cap) r -= ring_cap;
+        ink::load4<kFmt>(Kh + (size_t)r * k_s1, lane, kval);
+        ink::load4<kFmt>(Vh + (size_t)r * v_s1, lane, vval);
     }
     for (int j = j0 + w; j < j1; j += nw) {
         const int jn = j + nw;
         if (jn < j1) {
-            ink::load4<kFmt>(Kh + (size_t)jn * k_s1, lane, knxt);
-            ink::load4<kFmt>(Vh + (size_t)jn * v_s1, lane, vnxt);
+            int rn = row0 + jn;
+            if (ring_cap > 0 && rn >= ring_cap) rn -= ring_cap;
+            ink::load4<kFmt>(Kh + (size_t)rn * k_s1, lane, knxt);
+            ink::load4<kFmt>(Vh + (size_t)rn * v_s1, lane, vnxt);
         }
         float a[kMaxQg] = {};
 #pragma unroll

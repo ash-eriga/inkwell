@@ -463,7 +463,8 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
             out[(size_t)nh * hd + (size_t)h * hd + i] = y;
             if (kdst) {
                 const int pos = kvpos[0];
-                if (pos >= 0 && pos < kvcap) kdst[((size_t)h * kvcap + pos) * hd + i] = __float2half(y);
+                const int row = (sink_mode == 2 && kvcap > 0) ? (pos % kvcap) : pos;
+                if (pos >= 0 && row < kvcap) kdst[((size_t)h * kvcap + row) * hd + i] = __float2half(y);
             }
         }
         return;
@@ -486,8 +487,9 @@ __global__ void __launch_bounds__(256) ink_attn_qkvr_prep(
             *(float4*)(out + (size_t)(nh + hkv) * hd + (size_t)h * hd + 4 * i) = r;
             if (vdst) {
                 const int pos = kvpos[0];
-                if (pos >= 0 && pos < kvcap) {
-                    __half* d = vdst + ((size_t)h * kvcap + pos) * hd + 4 * i;
+                const int row = (sink_mode == 2 && kvcap > 0) ? (pos % kvcap) : pos;
+                if (pos >= 0 && row < kvcap) {
+                    __half* d = vdst + ((size_t)h * kvcap + row) * hd + 4 * i;
                     d[0] = __float2half(r.x); d[1] = __float2half(r.y);
                     d[2] = __float2half(r.z); d[3] = __float2half(r.w);
                 }

@@ -256,6 +256,27 @@ impl InklingConfig {
             && layer % self.attn_res_block_size == self.attn_res_block_size - 1
     }
 }
+/// Sliding-window ring capacity (in rows) for one Inkling SWA visit.
+///
+/// Guarantees zero write-before-read collisions during chunked prefill:
+/// `pf_kv_conv_kernel` writes up to `prefill_chunk` new rows before
+/// `pf_attn_kernel` reads `[pos0 - swa + 1, pos0 + C - 1]`.
+#[must_use]
+pub fn inkling_swa_cap(cfg: &InklingConfig, max_ctx: usize, prefill_chunk: usize) -> usize {
+    max_ctx.min(cfg.swa as usize + prefill_chunk.max(1))
+}
+/// Exact device bytes allocated for all Inkling FP16 KV arenas (K and V).
+#[must_use]
+pub fn inkling_kv_bytes(cfg: &InklingConfig, max_ctx: usize, prefill_chunk: usize) -> usize {
+    let swa_cap = inkling_swa_cap(cfg, max_ctx, prefill_chunk);
+    let floats = |cap: usize| cap * (cfg.n_head_kv as usize * cfg.head_dim as usize).div_ceil(2) + 64;
+    cfg.visits()
+        .map(|(layer, _)| {
+            let cap = if cfg.is_full_attn(layer) { max_ctx } else { swa_cap };
+            2 * floats(cap) * 4
+        })
+        .sum()
+}
 /// Static architecture config of a Qwen4-35B-A3B EXL3 checkpoint.
 /// The loader reads per-tensor bitrates from the checkpoint shard map.
 ///
@@ -418,6 +439,16 @@ mod tests {
             assert!(cfg.is_full_attn(layer), "layer {layer}");
         }
         assert!(!cfg.is_full_attn(4));
+    }
+    #[test]
+    fn inkling_kv_bytes_uses_f16_and_swa_ring() {
+        let cfg = InklingConfig::inkling2_mini();
+        assert_eq!(inkling_swa_cap(&cfg, 32_768, 128), 1152);
+        assert_eq!(inkling_swa_cap(&cfg, 512, 128), 512);
+        assert_eq!(inkling_swa_cap(&cfg, 32_768, 0), 1025);
+        let bytes_32k = inkling_kv_bytes(&cfg, 32_768, 128);
+        assert_eq!(bytes_32k, 40 * (1152 * 4096 + 512) + 8 * (32_768 * 4096 + 512));
+        assert_eq!(bytes_32k / 1_048_576, 1204);
     }
     #[test]
     fn inkling2_mini_rejects_bad_loop_and_experts() {

@@ -201,6 +201,7 @@ unsafe extern "C" {
         cap: i32,
         pos0: i32,
         c: i32,
+        wrap: i32,
         conv_scale: f32,
         qk_thr: f32,
         hd: i32,

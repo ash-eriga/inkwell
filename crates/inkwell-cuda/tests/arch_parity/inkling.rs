@@ -417,6 +417,102 @@ fn attn_decode_dyn_length_matches_static() {
 }
 
 #[test]
+fn attn_decode_split_wrapped_ring_d_row0_matches_refops() {
+    // Head-major ring `[hkv][kv_cap][HEAD_DIM]` with `row0 + n_kv > kv_cap`:
+    // verifies `ink_attn_splitw` wraps physical rows modulo `k_s2 / k_s1`.
+    let geo = REAL;
+    let kv_cap = 160usize;
+    let chunk_len = 32usize;
+    let st = AttnStrides {
+        k_s1: HEAD_DIM * 2,
+        k_s2: kv_cap * HEAD_DIM * 2,
+        v_s1: HEAD_DIM * 2,
+        v_s2: kv_cap * HEAD_DIM * 2,
+        q_s2: HEAD_DIM,
+        b_s2: geo.nh,
+    };
+    for (row0, n_kv, len_src, seed) in [
+        (100usize, 128usize, Len::Host, 67u64),
+        (159usize, 129usize, Len::Device, 68u64),
+    ] {
+        assert!(row0 + n_kv > kv_cap);
+        crate::common::with_ctx(|c: &mut Ctx| {
+            let cap_grid = if len_src == Len::Device { kv_cap } else { n_kv };
+            let (q, k_log, v_log, bias) = attn_inputs(geo, n_kv, seed);
+            let k_log16 = halves(&k_log);
+            let v_log16 = halves(&v_log);
+            let mut mask = vec![0f32; cap_grid + 1];
+            mask[n_kv] = 0.0;
+            let want = refops::inkling::attn_decode_f16(
+                &k_log16,
+                &v_log16,
+                &q,
+                &bias,
+                &mask[..=n_kv],
+                geo.nh,
+                geo.hkv,
+                n_kv,
+                SCALE,
+            );
+            // Poison unread ring slots so an unwrapped/out-of-window read fails loudly.
+            let mut k_ring16 = halves(
+                &refops::lcg_f32(seed + 10, geo.hkv * kv_cap * HEAD_DIM)
+                    .into_iter()
+                    .map(|x| x * 50.0)
+                    .collect::<Vec<_>>(),
+            );
+            let mut v_ring16 = halves(
+                &refops::lcg_f32(seed + 11, geo.hkv * kv_cap * HEAD_DIM)
+                    .into_iter()
+                    .map(|x| x * 50.0)
+                    .collect::<Vec<_>>(),
+            );
+            for j in 0..n_kv {
+                let r = (row0 + j) % kv_cap;
+                for hk in 0..geo.hkv {
+                    let src = (j * geo.hkv + hk) * HEAD_DIM;
+                    let dst = (hk * kv_cap + r) * HEAD_DIM;
+                    k_ring16[dst..dst + HEAD_DIM].copy_from_slice(&k_log16[src..src + HEAD_DIM]);
+                    v_ring16[dst..dst + HEAD_DIM].copy_from_slice(&v_log16[src..src + HEAD_DIM]);
+                }
+            }
+            let (kd, vd) = (upload_bits(c, &k_ring16), upload_bits(c, &v_ring16));
+            let (qd, bd, md) = (c.upload_f32(&q), c.upload_f32(&bias), c.upload_f32(&mask));
+            let part = alloc_partials(c, geo, cap_grid, chunk_len);
+            let out = alloc_out(c, geo);
+            let dn = (len_src == Len::Device).then(|| c.upload_bytes(&i32_of(n_kv).to_le_bytes()));
+            let d_row0 = c.upload_bytes(&i32_of(row0).to_le_bytes());
+            inkling::attn_decode_split(
+                &kd,
+                &vd,
+                &qd,
+                &bd,
+                &md,
+                &part,
+                &out,
+                geo.nh,
+                geo.hkv,
+                cap_grid,
+                dn.as_ref(),
+                Some(&d_row0),
+                st,
+                KvFormat::F16,
+                chunk_len,
+                SCALE,
+                &c.gpu.streams.compute,
+            )
+            .expect("launch wrapped split");
+            c.gpu.streams.compute.synchronize().expect("sync");
+            let got = c.download_f32(out, geo.nh * HEAD_DIM, &c.gpu.streams.compute);
+            let tag = format!("attn_decode_split wrapped row0={row0} n_kv={n_kv} cap={kv_cap} len={len_src:?}");
+            report(&tag, &want, &got);
+            let (bad, cos) = worst_head_cosine(&want, &got, geo.nh);
+            assert_parity(&want, &got, &format!("{tag} head={bad} cos={cos}"));
+        });
+    }
+}
+
+#[test]
 fn attn_decode_extreme_inputs_match_refops() {
     crate::common::with_ctx(|c: &mut Ctx| {
         let geo = TAIL;

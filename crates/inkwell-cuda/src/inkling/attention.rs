@@ -237,7 +237,7 @@ pub fn attn_decode(
 ///
 /// `q`/`out` are `[count][nh][HEAD_DIM]` with `nh == 3 * n_kv_head`, `k`/`v`
 /// are `[n_kv_head][kv_cap][HEAD_DIM]` halves and row `p` holds position
-/// `p % swa_win` when `swa_win` is non-zero (0 = no window). Query row `c`
+/// `p % kv_cap` when `swa_win` is non-zero (0 = no window). Query row `c`
 /// sits at absolute position `pos0 + c`.
 ///
 /// # Errors

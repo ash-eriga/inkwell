@@ -11,7 +11,7 @@ pub mod official_sampling;
 pub mod runtime_config;
 mod tensor;
 
-pub use config::{InklingConfig, ModelKind, Qwen4Config};
+pub use config::{InklingConfig, ModelKind, Qwen4Config, inkling_kv_bytes, inkling_swa_cap};
 pub use debug::DebugFlags;
 pub use dtypes::{DType, Exl3K, KvFormat};
 pub use error::{ConfigError, Error, Result};

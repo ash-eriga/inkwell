@@ -248,7 +248,11 @@ impl InklingEngine {
             + usize::try_from(emb_t.offset).map_err(|_| Error::Format("embed tensor offset".into()))?;
 
         // ---- KV caches (F16): one slot per visit
-        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx)?;
+        let prefill_chunk = match inkwell_core::runtime_config::RuntimeConfig::global() {
+            Ok(cfg) => cfg.inkling().prefill_chunk,
+            Err(_) => 0,
+        };
+        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx, prefill_chunk)?;
         let kv_conv = (0..kv_k.len())
             .map(|_| alloc_f32(6 * 1024))
             .collect::<Result<Vec<_>>>()?;
@@ -339,10 +343,6 @@ impl InklingEngine {
         let prefix = super::prefix::Checkpoint::new(prefix_bytes)?;
         let prefix_bytes = prefix.bytes();
         let hidden_loopcd = loopcd.as_ref().is_some_and(|s| s.cfg.mode == crate::loopcd::Mode::Hidden);
-        let prefill_chunk = match inkwell_core::runtime_config::RuntimeConfig::global() {
-            Ok(cfg) => cfg.inkling().prefill_chunk,
-            Err(_) => 0,
-        };
         let mut chunk = if prefill_chunk > 0 {
             ChunkScratch::try_alloc(prefill_chunk, hidden_loopcd)
         } else {

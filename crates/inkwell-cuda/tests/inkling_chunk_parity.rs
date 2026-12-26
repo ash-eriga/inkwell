@@ -336,6 +336,83 @@ fn chunk_attn_matches_reference_across_swa_wrap() {
 }
 
 #[test]
+fn chunk_attn_matches_reference_with_wrapped_swa_ring() {
+    common::with_ctx(|c: &mut Ctx| {
+        c.reset();
+        let (nh, hkv, hd) = (24usize, 8usize, 128usize);
+        let (swa, ck) = (64usize, 40usize);
+        let cap = swa + ck;
+        let pos0 = 150usize; // pos0 > cap forces wrapped ring indexing modulo cap
+        let scale = 0.088_388_35f32;
+        let mut kbits = vec![0u16; hkv * cap * hd];
+        let mut vbits = vec![0u16; hkv * cap * hd];
+        for h in 0..hkv {
+            for r in 0..cap {
+                for d in 0..hd {
+                    let kv = (((h * 7 + r * 3 + d * 5) % 19) as i32 - 9) as f64 * 0.0625;
+                    let vv = (((h * 5 + r * 11 + d * 13) % 17) as i32 - 8) as f64 * 0.0625;
+                    kbits[(h * cap + r) * hd + d] = refops::f64_to_f16(kv);
+                    vbits[(h * cap + r) * hd + d] = refops::f64_to_f16(vv);
+                }
+            }
+        }
+        let q = lcg(131, ck * nh * hd);
+        let bias: Vec<f32> = lcg(132, ck * nh * 1025).into_iter().map(|x| x * 0.5).collect();
+        let dk = c.upload_bytes(&u16_bytes(&kbits));
+        let dv = c.upload_bytes(&u16_bytes(&vbits));
+        let dq = c.upload_f32(&q);
+        let db = c.upload_f32(&bias);
+        let dout = c.arena.alloc(ck * nh * hd * 4).expect("out");
+        let stream = &c.gpu.streams.compute;
+        unsafe {
+            inkwell_prefill_attn(
+                dk.as_const_ptr(), dv.as_const_ptr(), dq.as_f32(), db.as_f32(),
+                dout.as_f32(), ck as i32, pos0 as i32, nh as i32, hkv as i32,
+                cap as i32, swa as i32, scale, stream.raw(),
+            );
+        }
+        stream.synchronize().expect("sync");
+        let out = c.download_f32(dout, ck * nh * hd, stream);
+        let kf: Vec<f32> = kbits.iter().map(|&b| refops::f16_to_f64(b) as f32).collect();
+        let vf: Vec<f32> = vbits.iter().map(|&b| refops::f16_to_f64(b) as f32).collect();
+        let mut worst = 0f64;
+        for t in 0..ck {
+            let qp = pos0 + t;
+            let kstart = (qp + 1).saturating_sub(swa);
+            for h in 0..nh {
+                let hk = h / 3;
+                let mut scores = Vec::with_capacity(swa);
+                for kj in kstart..=qp {
+                    let slot = kj % cap;
+                    let mut dot = 0f64;
+                    for d in 0..hd {
+                        let qv = f64::from(q[((t * nh + h) * hd) + d]);
+                        dot += qv * f64::from(kf[(hk * cap + slot) * hd + d]);
+                    }
+                    let dist = (qp - kj).min(1024);
+                    let s = dot * f64::from(scale) + f64::from(bias[((t * nh + h) * 1025) + dist]);
+                    scores.push((s, slot));
+                }
+                let mx = scores.iter().map(|x| x.0).fold(0f64, f64::max);
+                let mut den = (-mx).exp();
+                for &(s, _) in &scores {
+                    den += (s - mx).exp();
+                }
+                for d in 0..hd {
+                    let mut acc = 0f64;
+                    for &(s, slot) in &scores {
+                        acc += (s - mx).exp() * f64::from(vf[(hk * cap + slot) * hd + d]);
+                    }
+                    let got = f64::from(out[((t * nh + h) * hd) + d]);
+                    worst = worst.max((got - acc / den).abs());
+                }
+            }
+        }
+        assert!(worst <= 5.0e-4, "wrapped SWA attention max abs diff {worst:.3e}");
+    });
+}
+
+#[test]
 fn chunk_group_gemv_nc2_nc8_match_serial_rows() {
     common::with_ctx(|c: &mut Ctx| {
         c.reset();

@@ -84,7 +84,12 @@ pub(super) fn position_checks_allocated_and_training_context() {
     assert!(!position_fits_context(16384, 8192, 8192));
 }
 
-pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> {
+pub(super) fn kv_slot_floats(cap: usize) -> usize {
+    cap * 4 * 128 + 64
+}
+
+pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize, prefill_chunk: usize) -> Result<KvArenas> {
+    let swa_cap = inkwell_core::inkling_swa_cap(cfg, max_ctx, prefill_chunk);
     let mut slots = Vec::new();
     let mut ks = Vec::new();
     let mut vs = Vec::new();
@@ -92,13 +97,10 @@ pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> 
     let mut total = 0usize;
     for (layer, _pass) in cfg.visits() {
         let swa = !cfg.is_full_attn(layer);
-        // SWA windows are stored compactly at absolute rows (the fused prep
-        // appends at row = pos), so SWA slots need full-context rows too and
-        // the attention reads the live window through a row-offset view.
-        let cap = max_ctx;
-        // the f16 KV data occupies the first half of the f32 arena; the 64
-        // f32 of slack keep the h=7 sink row (row nkv) inside the allocation
-        let floats = cap * if swa { 4 } else { 8 } * 128 + if swa { 64 } else { 0 };
+        let cap = if swa { swa_cap } else { max_ctx };
+        // the f16 KV data occupies cap * 8 * 128 halves (cap * 4 * 128 f32);
+        // the 64 f32 of slack keep the h=7 sink row (row nkv) inside the allocation
+        let floats = kv_slot_floats(cap);
         let k = alloc_f32(floats)?;
         let v = alloc_f32(floats)?;
         // the attention sink reads the row just past n_kv; cudaMalloc memory is
@@ -111,11 +113,27 @@ pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> 
         ks.push(k);
         vs.push(v);
         caps.push(cap);
-        total += 2 * floats * 2;
+        total += 2 * floats * 4;
     }
     let null_stream: sys::cudaStream_t = std::ptr::null_mut();
     sys::stream_sync(null_stream)?;
     Ok((slots, ks, vs, caps, total))
+}
+
+#[test]
+pub(super) fn build_kv_sizing_matches_inkling_kv_bytes() {
+    let cfg = InklingConfig::inkling2_mini();
+    for (max_ctx, prefill_chunk) in [(32_768, 128), (512, 128), (32_768, 0), (16_384, 64)] {
+        let swa_cap = inkwell_core::inkling_swa_cap(&cfg, max_ctx, prefill_chunk);
+        let total: usize = cfg
+            .visits()
+            .map(|(layer, _)| {
+                let cap = if cfg.is_full_attn(layer) { max_ctx } else { swa_cap };
+                2 * kv_slot_floats(cap) * 4
+            })
+            .sum();
+        assert_eq!(total, inkwell_core::inkling_kv_bytes(&cfg, max_ctx, prefill_chunk));
+    }
 }
 
 /// Device allocation zeroed once (for the all-zero additive mask).

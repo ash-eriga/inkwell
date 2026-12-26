@@ -295,6 +295,14 @@ fn qkvr_prep_matches_f64_refops() {
 }
 
 #[test]
+fn qkvr_prep_wraps_swa_ring_past_kvcap() {
+    common::with_ctx(|c: &mut Ctx| {
+        // `check_qkvr` allocates kvcap=512; pos=550 forces K/V writes to wrap to row 38.
+        check_qkvr(c, 77, 2, 32, 550, 15);
+    });
+}
+
+#[test]
 fn ctrl_apply_matches_f64_refops() {
     common::with_ctx(|c: &mut Ctx| {
         for &n in &[1usize, 7, 1024, 2304] {

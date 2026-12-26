@@ -251,7 +251,7 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
         const float* __restrict__ dynkv,
         const float* __restrict__ kw, const float* __restrict__ vw,
         float* __restrict__ state, __half* __restrict__ kdst, __half* __restrict__ vdst,
-        int cap, int pos0, int C, float conv_scale, float qk_thr, int hd, int hkv) {
+        int cap, int pos0, int C, int wrap, float conv_scale, float qk_thr, int hd, int hkv) {
     __shared__ float s_red[8];
     __shared__ float s_out[128];
     __shared__ float s_f;
@@ -300,8 +300,9 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
             const int pos = pos0 + t;
             if (i < hd) {
                 const float y = s_out[i] * s_f;
-                if (pos >= 0 && pos < cap) {
-                    kdst[((size_t)h * cap + pos) * hd + i] = __float2half(y);
+                const int row = (wrap != 0 && cap > 0) ? (pos % cap) : pos;
+                if (pos >= 0 && row < cap) {
+                    kdst[((size_t)h * cap + row) * hd + i] = __float2half(y);
                 }
             }
         } else {
@@ -312,8 +313,9 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
                 const float scale = rsqrtf(tmp / (float)hd + 1e-6f);
                 const float4 r = make_float4(scale * xs.x, scale * xs.y, scale * xs.z, scale * xs.w);
                 const int pos = pos0 + t;
-                if (pos >= 0 && pos < cap) {
-                    __half* d = vdst + ((size_t)h * cap + pos) * hd + 4 * i;
+                const int row = (wrap != 0 && cap > 0) ? (pos % cap) : pos;
+                if (pos >= 0 && row < cap) {
+                    __half* d = vdst + ((size_t)h * cap + row) * hd + 4 * i;
                     d[0] = __float2half(r.x);
                     d[1] = __float2half(r.y);
                     d[2] = __float2half(r.z);
@@ -493,7 +495,8 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
                 const int kr = idx >> 5;
                 const int d = (idx & 31) * 4;
                 const int gk = k0 + kr;
-                const uint2 packed = *(const uint2*)(Kh + (size_t)gk * kHd + d);
+                const int kslot = (swa_win > 0) ? (gk % kv_cap) : gk;
+                const uint2 packed = *(const uint2*)(Kh + (size_t)kslot * kHd + d);
                 KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
                 KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
                 KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
@@ -565,7 +568,8 @@ __global__ void __launch_bounds__(128) pf_attn_kernel(
                 const int kr = idx >> 5;
                 const int d = (idx & 31) * 4;
                 const int gk = k0 + kr;
-                const uint2 packed = *(const uint2*)(Vh + (size_t)gk * kHd + d);
+                const int kslot = (swa_win > 0) ? (gk % kv_cap) : gk;
+                const uint2 packed = *(const uint2*)(Vh + (size_t)kslot * kHd + d);
                 KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
                 KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
                 KVh[d + 2][kr] = __ushort_as_half((unsigned short)(packed.y & 0xffffu));
@@ -1426,11 +1430,11 @@ void inkwell_prefill_kv_sconv(const void* wk, const void* wv,
 void inkwell_prefill_kv_conv(const float* kproj, const float* vproj,
                              const float* dynkv, const float* kw, const float* vw,
                              float* state, void* kdst, void* vdst, int cap, int pos0,
-                             int C, float conv_scale, float qk_thr, int hd, int hkv,
+                             int C, int wrap, float conv_scale, float qk_thr, int hd, int hkv,
                              void* stream) {
     pf_kv_conv_kernel<<<dim3((unsigned)hkv, 2), 256, 0, (cudaStream_t)stream>>>(
         kproj, vproj, dynkv, kw, vw, state, (__half*)kdst, (__half*)vdst,
-        cap, pos0, C, conv_scale, qk_thr, hd, hkv);
+        cap, pos0, C, wrap, conv_scale, qk_thr, hd, hkv);
 }
 
 void inkwell_prefill_qrbias(float* qproj, const float* rproj, const float* in0,

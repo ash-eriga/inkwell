@@ -78,7 +78,7 @@ void inkwell_attn_decode_reduce(const float* part, const float* mask,
 // One CTA per (KV head, 32-query block), 128 threads; every K/V tile is
 // reused by the three GQA query heads. The softmax denominator is f32 and
 // exact (no int8 QK, no quantized sum). q/out are [C][nh][128], K/V are
-// [n_kv_head][kv_cap][128] halves indexed `logical % swa_win` when swa_win>0,
+// [n_kv_head][kv_cap][128] halves indexed `logical % kv_cap` when swa_win>0,
 // `pos0 + row` is the absolute position of the first query.
 void inkwell_flash_prefill_gqa3(const void* k, const void* v, const float* q,
                                 float* out, int C, int pos0, int nh,
