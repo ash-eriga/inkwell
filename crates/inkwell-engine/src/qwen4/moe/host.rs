@@ -9,6 +9,7 @@ pub struct ExpertSources {
     promote_ticks: std::sync::atomic::AtomicU64,
     pub(super) fill_threads: usize,
     pub(super) fill_pool: Option<std::sync::Mutex<crate::smart_mem::fill::CopyPool>>,
+    pub(super) cold_pool: Option<std::sync::Mutex<super::cold::ColdPool>>,
     pub(in crate::qwen4) ssd_expert_reads: std::sync::atomic::AtomicU64,
     pub(super) preload_enabled: bool,
     pub(super) preloaded: Vec<Box<[u8]>>,
@@ -96,6 +97,7 @@ mod host_ram_tests {
             promote_ticks: std::sync::atomic::AtomicU64::new(0),
             fill_threads: 1,
             fill_pool: None,
+            cold_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: true,
             preloaded: vec![Box::new([1, 2]), Box::new([3, 4]), Box::new([5, 6])],
             hot: None,
@@ -157,7 +159,7 @@ impl ExpertSources {
         cache.lock().expect("smart cache poisoned").promote_if_hot(slot);
     }
 
-    /// Sort `fills` by SmartMemory tier (0 = direct pinned, 1 = anon RAM, 2 = cold)
+    /// Sort `fills` by `SmartMemory` tier (0 = direct pinned, 1 = anon RAM, 2 = cold)
     /// and return how many leading fills are direct-pinned hits.
     pub(super) fn sort_fills_by_tier(&self, layer: u32, fills: &mut [(u32, u32, u32)]) -> usize {
         let Some(cache) = &self.smart else { return 0; };
@@ -181,6 +183,47 @@ impl ExpertSources {
         }
         out
     }
+
+    /// Issue one coalesced `MADV_WILLNEED` sweep for a layer's experts that
+    /// are neither VRAM-resident nor cached in `SmartMemory`, overlapping OS
+    /// readahead with GPU compute on the preceding layer.
+    ///
+    /// Skipped whenever `MemAvailable` is less than 2 GiB above the configured
+    /// host RAM reserve so speculative page-cache faults never evict hot
+    /// `SmartMemory` experts on constrained hosts.
+    #[cfg(target_os = "linux")]
+    pub(in crate::qwen4) fn lookahead_has_headroom(&self) -> bool {
+        if self.smart.is_none() {
+            return false;
+        }
+        let reserve = inkwell_core::runtime_config::RuntimeConfig::global()
+            .map_or(3072 * MIB, |cfg| cfg.resources().host_ram_reserve_mib.saturating_mul(MIB));
+        mem_available() >= reserve.saturating_add(2048 * MIB)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(in crate::qwen4) fn lookahead_has_headroom(&self) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::qwen4) fn prefetch_layer_lookahead(
+        &self, md: &ModelDir, pager: &inkwell_pager::Pager, layer: u32, n_expert: u32,
+    ) {
+        let Some(cache) = &self.smart else { return; };
+        if !self.lookahead_has_headroom() {
+            return;
+        }
+        let guard = cache.lock().expect("smart cache poisoned");
+        md.prefetch_tensors((0..n_expert)
+            .filter(|&e| !pager.is_resident(layer, e) && !guard.has_hit((layer, e)))
+            .flat_map(|e| self.get(layer, e)));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(in crate::qwen4) fn prefetch_layer_lookahead(
+        &self, _md: &ModelDir, _pager: &inkwell_pager::Pager, _layer: u32, _n_expert: u32,
+    ) {}
 
     #[cfg(target_os = "linux")]
     pub(in crate::qwen4) fn configure_demand_reads(&self, w: &Weights) {
@@ -252,6 +295,10 @@ impl ExpertSources {
                     self.fill_pool = crate::smart_mem::fill::CopyPool::new(self.fill_threads)
                         .ok().map(std::sync::Mutex::new);
                     if self.fill_pool.is_none() { self.fill_threads = 1; }
+                }
+                if self.fill_threads > 1 {
+                    self.cold_pool = super::cold::ColdPool::new(self.fill_threads)
+                        .ok().map(std::sync::Mutex::new);
                 }
                 self.smart = Some(std::sync::Mutex::new(cache));
             }
@@ -348,6 +395,7 @@ impl ExpertSources {
             promote_ticks: std::sync::atomic::AtomicU64::new(0),
             fill_threads: 1,
             fill_pool: None,
+            cold_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: false,
             preloaded: Vec::new(),
             hot: None,
@@ -373,6 +421,7 @@ impl ExpertSources {
             promote_ticks: std::sync::atomic::AtomicU64::new(0),
             fill_threads: 1,
             fill_pool: None,
+            cold_pool: None,
             ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),            preload_enabled: false,
             preloaded: Vec::new(),
             hot: None,
@@ -405,5 +454,24 @@ impl ExpertSources {
     pub fn get(&self, layer: u32, expert: u32) -> &[TensorEntry; PIECES] {
         let at = layer as usize * self.n_expert + expert as usize;
         &self.pieces[at]
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_pieces_for_test(pieces: Vec<[TensorEntry; PIECES]>, n_expert: usize) -> Self {
+        Self {
+            exclusive_slots: 0,
+            smart: None,
+            pending_promote: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            promote_ticks: std::sync::atomic::AtomicU64::new(0),
+            fill_threads: 1,
+            fill_pool: None,
+            cold_pool: None,
+            ssd_expert_reads: std::sync::atomic::AtomicU64::new(0),
+            preload_enabled: false,
+            preloaded: Vec::new(),
+            hot: None,
+            pieces,
+            n_expert,
+        }
     }
 }

@@ -13,7 +13,6 @@
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing};
 use inkwell_cuda::exl3;
-use inkwell_cuda::graph::Graph;
 use inkwell_cuda::qwen4 as k;
 use inkwell_cuda::stream::{CudaEvent, CudaStream};
 use inkwell_cuda::sys;
@@ -27,66 +26,9 @@ use super::profile;
 use super::state::{nky_for_shape, SSM_D_INNER as SDI, Scratch};
 use super::weights::{u32n, Exl3W, F16W, F32W, Weights};
 
-/// Per-layer static segments captured as CUDA graphs (`INKWELL_Q4_GRAPHS=1`).
-///
-/// A segment's kernels are pointer-stable across passes (scratch planes,
-/// weights and per-layer state live at fixed addresses), so a capture taken
-/// on a segment's first use replays for every later pass of the same row
-/// count: one graph launch replaces ~10-20 host-side kernel launches per
-/// segment. Everything input-dependent — positions, router draws, the pager
-/// fills, the attention indexer's host round trips — stays outside the
-/// segments, between them, in stream order.
-#[derive(Debug, Default)]
-pub struct GraphCache {
-    /// graphs on?
-    on: bool,
-    /// `(layer, segment, rows)` -> captured segment
-    map: std::collections::HashMap<(u32, u8, usize), Graph>,
-    /// `(layer, segment, rows)` -> seen count before capture (avoids capturing
-    /// one-shot `rows` widths such as a final `rows=1` tail token)
-    seen: std::collections::HashMap<(u32, u8, usize), u8>,
-}
-
-impl GraphCache {
-    /// Arm from the environment (off under the profiler: a stream sync
-    /// inside a capture is illegal, and the marks sync).
-    #[must_use]
-    pub fn from_env() -> Self {
-        let on = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().graphs) && !profile::on();
-        Self { on, map: std::collections::HashMap::new(), seen: std::collections::HashMap::new() }
-    }
-
-    /// Graphs active?
-    #[must_use]
-    pub fn on(&self) -> bool { self.on }
-}
-
-/// Run one static segment: replay its graph when one exists, capture +
-/// launch on second use for trunk segments (first use for drafter segments),
-/// or run bare when graphs are off or during prefill.
-#[expect(clippy::fn_params_excessive_bools, reason = "`active` is the prefill-vs-decode arm, one call site per segment")]
-pub(in crate::qwen4) fn run_seg(
-    cache: &mut GraphCache, key: (u32, u8, usize), stream: &CudaStream,
-    active: bool, seg: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    if !cache.on || !active {
-        return seg();
-    }
-    if let Some(g) = cache.map.get(&key) {
-        return g.launch(stream);
-    }
-    if key.0 != u32::MAX {
-        let count = cache.seen.entry(key).or_insert(0);
-        if *count == 0 {
-            *count = 1;
-            return seg();
-        }
-    }
-    let g = Graph::capture(stream, seg)?;
-    g.launch(stream)?;
-    cache.map.insert(key, g);
-    Ok(())
-}
+mod graph;
+pub use graph::GraphCache;
+pub(in crate::qwen4) use graph::run_seg;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeadMode { Skip, Logits, Argmax }
@@ -205,24 +147,19 @@ pub(super) enum LayerMode {
     Batch { head_mode: HeadMode, segs_on: bool },
 }
 
-#[expect(clippy::too_many_arguments, clippy::too_many_lines,
-    reason = "one layer sequence with shared prefill and decode kernels")]
-pub(super) fn run_layer(
+#[expect(clippy::too_many_arguments, clippy::fn_params_excessive_bools,
+    reason = "shared pre-MoE prefix of one layer for standard and pooled prefill")]
+fn run_layer_pre_moe(
     ctx: &mut Ctx<'_>,
     plan: &mut super::Plan,
-    pager: &mut Pager,
     sources: &ExpertSources,
-    dp: Option<&Dp>,
     batch: LayerBatch<'_>,
     ple_snaps: Option<&[DeviceSlice]>,
     marks: Option<&mut super::state::RowMarks>,
-    mode: LayerMode,
+    with_head: bool,
+    segs_on: bool,
 ) -> Result<()> {
     let LayerBatch { layer: il, rows, pos0, committed, tokens: rows_tokens } = batch;
-    let (with_head, segs_on) = match mode {
-        LayerMode::Prefill { .. } => (false, false),
-        LayerMode::Batch { head_mode, segs_on } => (head_mode != HeadMode::Skip, segs_on),
-    };
     let l = &ctx.w.layers[il as usize];
     if plan.ple.is_some() && il == 1 {
         ple::apply(
@@ -239,24 +176,6 @@ pub(super) fn run_layer(
         profile::prefill_event("ple", ctx.compute)?;
     }
     let rec = ctx.w.config.is_recurrent(il);
-    let dp_on = dp.is_some() && rows <= 4;
-    let bank = plan.shared_bank.filter(|_| pager.n_slots() > plan.bank.len() / plan.slot_bytes)
-        .unwrap_or(plan.bank);
-    let mut pf_slots: Vec<u32> = Vec::new();
-    if !dp_on && rows >= 64 && sources.smart_enabled() && matches!(mode, LayerMode::Prefill { .. }) {
-        plan.pred_ev.record(ctx.compute)?;
-        ctx.h2d.wait_event(&plan.pred_ev)?;
-        let all_ids: Vec<u32> = (0..ctx.w.config.n_expert).collect();
-        let direct_ids = sources.filter_direct_hits(il, &all_ids);
-        if pager.prefetch_layer(il, &direct_ids, ctx.w.config.n_expert as usize) > 0 {
-            let mut pf_fills = Vec::new();
-            pager.drain_fills(&mut pf_fills);
-            pf_slots.extend(pf_fills.iter().map(|&(_, _, slot)| slot));
-            let geom = &ctx.w.expert_geom[il as usize];
-            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }), None)?;
-            ctx.h2d_ev.record(ctx.h2d)?;
-        }
-    }
     // ---- segment 0: attention mixer + the half's input projections ----
     run_seg(&mut plan.graphs, (il, 0, rows), ctx.compute, segs_on, || {
         hc_mix(ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
@@ -303,15 +222,56 @@ pub(super) fn run_layer(
         ffn_route(ctx, l, rows)
     })?;
     profile::mark("hc_post", ctx.compute)?;
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, clippy::too_many_lines,
+    reason = "one layer sequence with shared prefill and decode kernels")]
+pub(super) fn run_layer(
+    ctx: &mut Ctx<'_>,
+    plan: &mut super::Plan,
+    pager: &mut Pager,
+    sources: &ExpertSources,
+    dp: Option<&Dp>,
+    batch: LayerBatch<'_>,
+    ple_snaps: Option<&[DeviceSlice]>,
+    marks: Option<&mut super::state::RowMarks>,
+    mode: LayerMode,
+) -> Result<()> {
+    let LayerBatch { layer: il, rows, .. } = batch;
+    let (with_head, segs_on) = match mode {
+        LayerMode::Prefill { .. } => (false, false),
+        LayerMode::Batch { head_mode, segs_on } => (head_mode != HeadMode::Skip, segs_on),
+    };
+    let dp_on = dp.is_some() && rows <= 4;
+    let bank = plan.shared_bank.filter(|_| pager.n_slots() > plan.bank.len() / plan.slot_bytes)
+        .unwrap_or(plan.bank);
+    let mut pf_slots: Vec<u32> = Vec::new();
+    if !dp_on && rows >= 64 && sources.smart_enabled() && matches!(mode, LayerMode::Prefill { .. }) {
+        plan.pred_ev.record(ctx.compute)?;
+        ctx.h2d.wait_event(&plan.pred_ev)?;
+        let all_ids: Vec<u32> = (0..ctx.w.config.n_expert).collect();
+        let direct_ids = sources.filter_direct_hits(il, &all_ids);
+        if pager.prefetch_layer(il, &direct_ids, ctx.w.config.n_expert as usize) > 0 {
+            let mut pf_fills = Vec::new();
+            pager.drain_fills(&mut pf_fills);
+            pf_slots.extend(pf_fills.iter().map(|&(_, _, slot)| slot));
+            let geom = &ctx.w.expert_geom[il as usize];
+            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }), None)?;
+            ctx.h2d_ev.record(ctx.h2d)?;
+        }
+    }
+    run_layer_pre_moe(ctx, plan, sources, batch, ple_snaps, marks, with_head, segs_on)?;
+    let l = &ctx.w.layers[il as usize];
     // ---- the router's draws: device pager on the decode path (no host
     // sync), else the host pager resolve ----
     // When running unprofiled on CUDA, launch `ffn_shared` immediately after
     // segment 2 and D2H `moe_ids` on `ctx.h2d` (waiting only on `pred_ev` after
     // segment 2). That eliminates the compute-stream sync bubble before
     // `ffn_shared` and overlaps `pager.resolve_into` + expert H2D fills with
-    // the shared expert's GPU kernels.
+    // the shared expert's GPU kernels (for both decode and prefill tiles).
     let ids = ctx.scratch.all("moe_ids");
-    let overlap_route = !dp_on && rows <= super::MAX_ROWS && cfg!(not(feature = "host-glue")) && !profile::on();
+    let overlap_route = !dp_on && cfg!(not(feature = "host-glue")) && !profile::on();
     let route = if dp_on {
         run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
         profile::mark("moe_shared", ctx.compute)?;

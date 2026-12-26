@@ -107,13 +107,13 @@ pub(super) fn run_panel(
     {
         let gt = gu.range(0, narrow);
         let ut = gu.range(narrow, narrow);
-        for (p, out) in [(gate, &gt), (up, &ut)] {
+        for (p, dst) in [(gate, &gt), (up, &ut)] {
             let suh = at(p.suh_off, p.k * 2);
             let trel = at(p.trel_off, p.trel_b);
-            if !exl3::try_pf_fused(exl3::PfInput::Had(&io, &suh), &trel, &xh, out, scratch.w_q8(),
+            if !exl3::try_pf_fused(exl3::PfInput::Had(&io, &suh), &trel, &xh, dst, scratch.w_q8(),
                 rows, p.k, p.n, p.rate, compute)? {
                 exl3::had_in_pf(&io, &suh, &xh, rows, p.k, compute)?;
-                exl3::gemm_pf(&trel, &xh, out, rows, p.k, p.n, p.rate, compute)?;
+                exl3::gemm_pf(&trel, &xh, dst, rows, p.k, p.n, p.rate, compute)?;
             }
         }
         let scales = [&at(gate.svh_off, 1024), &at(up.svh_off, 1024), &at(down.suh_off, 1024)];
