@@ -59,6 +59,31 @@ fn parity_gate(reference: &[f32], test: &[f32], what: &str) {
     assert_parity(reference, test, what);
 }
 
+/// Parity gate for single-byte `int8` `__dp4a` attention paths: enforces the
+/// strict FP32 gate (`cos >= 0.99999`, `SQNR >= 60 dB`) when
+/// `INKWELL_Q4_ATTN_DP4A=0`, and the `dp4a` tolerance (`cos >= 0.9999`,
+/// `SQNR >= 42 dB`, entry-wise finiteness) when `dp4a` is active.
+#[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+fn dp4a_parity_gate(reference: &[f32], test: &[f32], what: &str) {
+    if std::env::var_os("INKWELL_Q4_ATTN_DP4A").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        parity_gate(reference, test, what);
+        return;
+    }
+    assert_eq!(reference.len(), test.len(), "{what}: length mismatch");
+    for (i, (&r, &t)) in reference.iter().zip(test.iter()).enumerate() {
+        assert_eq!(r.is_finite(), t.is_finite(), "{what}: finiteness at {i}");
+    }
+    let (cos, sqnr) = cosine_sqnr(reference, test);
+    if std::env::var_os("QWEN4_MARGINS").is_some() {
+        eprintln!(
+            "MARGIN {what} (dp4a): cos {cos:.9} sqnr {sqnr:.2} dB n {}",
+            reference.len()
+        );
+    }
+    assert!(cos >= 0.999_9, "{what}: dp4a cosine {cos} below 0.9999");
+    assert!(sqnr >= 42.0, "{what}: dp4a SQNR {sqnr} dB below 42");
+}
+
 /// Per-element exactness: every value must agree to `1e-6` absolute, and the
 /// comparison reports how many were not bit-equal so a "same bits" claim is
 /// visible rather than assumed.
@@ -974,7 +999,7 @@ fn attn_decode_fp16_and_q8() {
                 NKVH,
                 q::ATTN_SCALE,
             );
-            parity_gate(&reference_q8, &got_q8, "attn_paged_q8");
+            dp4a_parity_gate(&reference_q8, &got_q8, "attn_paged_q8");
         }
     });
 }
@@ -1792,12 +1817,12 @@ fn nvfp4_attention_matches_decoded_reference() {
         for rows in [1, 4, 5] {
             q::attn_nvfp4_rows(&slab, &di, &counts, &dq, &dg, &out, &scratch, rows, 32, st).unwrap();
             let got = c.download_f32(out, rows * G, st);
-            assert_parity(&reference[..rows * G], &got, "NVFP4 split");
+            dp4a_parity_gate(&reference[..rows * G], &got, "NVFP4 split");
         }
         for rows in [1, 16, 64] {
             q::attn_online_nvfp4_rows(&slab, &di, &counts, &dq, &dg, &out, rows, st).unwrap();
             let got = c.download_f32(out, rows * G, st);
-            assert_parity(&reference[..rows * G], &got, "NVFP4 online");
+            dp4a_parity_gate(&reference[..rows * G], &got, "NVFP4 online");
         }
     });
 }

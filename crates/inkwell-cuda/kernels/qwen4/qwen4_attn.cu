@@ -23,6 +23,7 @@
 #include "qwen4.h"
 #include "qwen4_nvfp4.cuh"
 #include "qwen4_common.cuh"
+#include "qwen4_attn_dp4a.cuh"
 
 // ---------------------------------------------------------------------------
 // Fused q/k preparation for `rows` chunk rows at positions `pos0 + row`.
@@ -1128,10 +1129,35 @@ void inkwell_qwen4_attn_qk_prep_rows(const float* qfull, const float* qn, const 
         k_raw_pitch, q_pitch, k_pitch, g_pitch);
 }
 
+static bool q4_attn_sm61_plus() {
+    static int cached = -1;
+    if (cached < 0) {
+        int dev = 0;
+        int major = 0;
+        int minor = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            cached = (major > 6 || (major == 6 && minor >= 1)) ? 1 : 0;
+        } else {
+            cached = 0;
+        }
+    }
+    return cached == 1;
+}
+
 void inkwell_qwen4_attn_nvfp4_rows(
     const void* slab, const int* ids, const int* counts, const float* q, const float* gate,
-    float* out, float* partial, int slots, int rows, int split_cap, void* stream) {
+    float* out, float* partial, int slots, int rows, int split_cap, int use_dp4a, void* stream) {
     const auto st = (cudaStream_t)stream;
+    if (use_dp4a != 0 && q4_attn_sm61_plus()) {
+        q4_attn_nvfp4_splitk_dp4a_1row_kernel<<<dim3(rows, 2 * split_cap), 256, 0, st>>>(
+            static_cast<const unsigned char*>(slab), ids, counts, q, partial,
+            slots, split_cap, .0625f);
+        q4_attn_combine_kernel<<<dim3(16, rows), 256, 0, st>>>(
+            partial, gate, out, 16, split_cap, 256, counts, 0, true);
+        return;
+    }
     q4_attn_fp16_kernel<8, 1, 4, true><<<dim3(rows, 2 * split_cap), 256, 0, st>>>(
         static_cast<const __half*>(slab), nullptr, 1, ids, 0, slots, q, partial,
         2, 8, split_cap, .0625f, counts);
@@ -1512,8 +1538,14 @@ __global__ void __launch_bounds__(256, 2) q4_attn_online_nvfp4_bm2_kernel(
 
 void inkwell_qwen4_attn_online_nvfp4_rows(
     const void* slab, const int* ids, const int* counts, const float* q,
-    const float* gate, float* out, int slots, int rows, void* stream) {
+    const float* gate, float* out, int slots, int rows, int use_dp4a, void* stream) {
     // Remapped kv_ram waves and sparse/mixed chunks: always use BM=1.
+    if (use_dp4a != 0 && q4_attn_sm61_plus()) {
+        q4_attn_online_nvfp4_dp4a_bm1_kernel<<<dim3(rows, 2), 256, 0,
+            (cudaStream_t)stream>>>(static_cast<const unsigned char*>(slab),
+                                    ids, counts, q, gate, out, slots, rows, .0625f);
+        return;
+    }
     q4_attn_online_fp16_pp_kernel<256, 4, true><<<dim3(rows, 2), 256, 0,
         (cudaStream_t)stream>>>(static_cast<const __half*>(slab), ids, counts, q,
                                 gate, out, slots, 16, 2, .0625f);
@@ -1521,7 +1553,19 @@ void inkwell_qwen4_attn_online_nvfp4_rows(
 
 void inkwell_qwen4_attn_online_nvfp4_rows_dense(
     const void* slab, const int* ids, const int* counts, const float* q,
-    const float* gate, float* out, int slots, int rows, void* stream) {
+    const float* gate, float* out, int slots, int rows, int use_dp4a, void* stream) {
+    if (use_dp4a != 0 && q4_attn_sm61_plus()) {
+        if (rows >= 2) {
+            q4_attn_online_nvfp4_dp4a_bm2_kernel<<<dim3((rows + 1) / 2, 2), 256, 0,
+                (cudaStream_t)stream>>>(static_cast<const unsigned char*>(slab),
+                                        ids, counts, q, gate, out, slots, rows, .0625f);
+            return;
+        }
+        q4_attn_online_nvfp4_dp4a_bm1_kernel<<<dim3(rows, 2), 256, 0,
+            (cudaStream_t)stream>>>(static_cast<const unsigned char*>(slab),
+                                    ids, counts, q, gate, out, slots, rows, .0625f);
+        return;
+    }
     if (rows >= 2) {
         q4_attn_online_nvfp4_bm2_kernel<<<dim3((rows + 1) / 2, 2), 256, 0,
             (cudaStream_t)stream>>>(static_cast<const unsigned char*>(slab),
@@ -1589,7 +1633,7 @@ void inkwell_qwen4_attn_paged_q8(const void* kv, const int* block_table, int pag
                                  const int* ids, int n_ids, int n_kv, const float* q,
                                  const float* gate, float* out, int n_qh, int n_kvh, int dh,
                                  float scale, float* scratch, long long scratch_bytes,
-                                 void* stream) {
+                                 int use_dp4a, void* stream) {
     int ratio = 0;
     int n_splits = 0;
     if (kv == nullptr || block_table == nullptr || page_tokens <= 0 || ids == nullptr ||
@@ -1599,6 +1643,19 @@ void inkwell_qwen4_attn_paged_q8(const void* kv, const int* block_table, int pag
     }
     const int grid = n_kvh * n_splits;
     const cudaStream_t s = (cudaStream_t)stream;
+    if (use_dp4a != 0 && q4_attn_sm61_plus()) {
+        if (page_tokens == 1) {
+            q4_attn_paged_q8_dp4a_kernel<8, 1, 4><<<grid, 256, 0, s>>>(
+                (const q4_kv_q8_block*)kv, block_table, page_tokens, ids, n_ids, n_kv, q, scratch,
+                n_kvh, ratio, n_splits, scale);
+        } else {
+            q4_attn_paged_q8_dp4a_kernel<8, 0, 4><<<grid, 256, 0, s>>>(
+                (const q4_kv_q8_block*)kv, block_table, page_tokens, ids, n_ids, n_kv, q, scratch,
+                n_kvh, ratio, n_splits, scale);
+        }
+        q4_attn_combine_kernel<<<n_qh, 256, 0, s>>>(scratch, gate, out, n_qh, n_splits, dh);
+        return;
+    }
     if (page_tokens == 1) {
         q4_attn_paged_q8_kernel<8, 1, 4><<<grid, 256, 0, s>>>(
             (const q4_kv_q8_block*)kv, block_table, page_tokens, ids, n_ids, n_kv, q, scratch,

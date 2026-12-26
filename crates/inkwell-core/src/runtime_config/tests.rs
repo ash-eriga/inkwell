@@ -36,13 +36,18 @@ fn report_is_deterministic_and_typo_is_not_recognized() {
     assert_eq!(a.effective_report(), b.effective_report());
     assert!(!a.effective_report().contains("/private/model"));
     assert_eq!(a.setting("INKWELL_Q4_ATTN_ONLINE_PF"), Some(&RuntimeSetting::Switch(true)));
-    assert_eq!(unknown_env_warnings_from(["INKWELL_Q4_DRAFTS"]), ["INKWELL_Q4_DRAFTS"]);
+    assert_eq!(unknown_env_warnings_from(["INKWELL_Q4_ATTN_DP4A", "INKWELL_Q4_DRAFTS"]), ["INKWELL_Q4_DRAFTS"]);
     assert_eq!(env_var_suggestion("INKWELL_Q4_DRAFTS"), Some("INKWELL_MTP_DRAFTS"));
+    let dp4a_off = RuntimeConfig::from_pairs([("INKWELL_Q4_ATTN_DP4A", "0")]).expect("dp4a off");
+    let dp4a_on = RuntimeConfig::from_pairs([("INKWELL_Q4_ATTN_DP4A", "1")]).expect("dp4a on");
+    assert_eq!(dp4a_off.setting("INKWELL_Q4_ATTN_DP4A"), Some(&RuntimeSetting::Switch(false)));
+    assert_eq!(dp4a_on.setting("INKWELL_Q4_ATTN_DP4A"), Some(&RuntimeSetting::Switch(true)));
 }
 
 #[test]
 fn supplementary_settings_reject_bad_values() {
     for (key, invalid) in [
+        ("INKWELL_Q4_ATTN_DP4A", "2"),
         ("INKWELL_Q4_ATTN_ONLINE_PF", ""),
         ("INKWELL_Q4_ATTN_ONLINE_PP", "true"),
         ("INKWELL_QWEN4_CTX", "-1"),

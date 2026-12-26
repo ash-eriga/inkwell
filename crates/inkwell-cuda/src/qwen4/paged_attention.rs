@@ -1,6 +1,13 @@
 use super::{ATTN_SCALE, CudaStream, DeviceSlice, Error, HEAD_DIM, KV_NVFP4_CELL_BYTES, N_HEAD, N_HEAD_KV, Result, check, dim, inkwell_qwen4_attn_fp16_rows, inkwell_qwen4_attn_nvfp4_rows, inkwell_qwen4_attn_online_fp16_rows, inkwell_qwen4_attn_online_nvfp4_rows, inkwell_qwen4_attn_online_nvfp4_rows_dense, inkwell_qwen4_attn_online_rows, inkwell_qwen4_attn_paged_q8, inkwell_qwen4_kv_pack_nvfp4, inkwell_qwen4_kv_scatter_nvfp4, pitch};
 use super::attention::{nvfp4_capacity, nvfp4_extent};
 
+fn attn_dp4a_enabled() -> i32 {
+    static DP4A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    i32::from(*DP4A.get_or_init(|| {
+        inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_DP4A").as_deref() != Ok("0")
+    }))
+}
+
 /// Pack post-RoPE K and projected V. Nonfinite channels encode as zero.
 ///
 /// # Errors
@@ -92,7 +99,8 @@ pub fn attn_nvfp4_rows(
     unsafe {
         inkwell_qwen4_attn_nvfp4_rows(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
             counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
-            scratch.as_f32(), slots, dim(ctx, "rows", rows)?, dim(ctx, "split cap", split_cap)?, stream.raw());
+            scratch.as_f32(), slots, dim(ctx, "rows", rows)?, dim(ctx, "split cap", split_cap)?,
+            attn_dp4a_enabled(), stream.raw());
     }
     check(ctx)
 }
@@ -122,7 +130,7 @@ pub fn attn_online_nvfp4_rows(
     unsafe {
         inkwell_qwen4_attn_online_nvfp4_rows(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
             counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
-            slots, dim(ctx, "rows", rows)?, stream.raw());
+            slots, dim(ctx, "rows", rows)?, attn_dp4a_enabled(), stream.raw());
     }
     check(ctx)
 }
@@ -157,7 +165,7 @@ pub fn attn_online_nvfp4_rows_dense(
     unsafe {
         inkwell_qwen4_attn_online_nvfp4_rows_dense(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
             counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
-            slots, dim(ctx, "rows", rows)?, stream.raw());
+            slots, dim(ctx, "rows", rows)?, attn_dp4a_enabled(), stream.raw());
     }
     check(ctx)
 }
@@ -286,6 +294,7 @@ pub fn attn_paged_q8(
             scale,
             scratch.as_f32(),
             sb,
+            attn_dp4a_enabled(),
             stream.raw(),
         );
     }

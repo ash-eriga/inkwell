@@ -34,7 +34,12 @@ const OPT_IN: &[&str] = &[
     "INKWELL_Q4_DECODE_DP4A", "INKWELL_Q4_DN_RESIDENT",
     "INKWELL_Q4_HC_NORM_F32", "INKWELL_CH2NOPLESS",
 ];
-const OPT_OUT: &[&str] = &["INKWELL_Q4_KV_CACHE", "INKWELL_FUSED_HOST", "INKWELL_LOOPCD_PROTECT_CTRL"];
+const OPT_OUT: &[&str] = &[
+    "INKWELL_Q4_ATTN_DP4A",
+    "INKWELL_Q4_KV_CACHE",
+    "INKWELL_FUSED_HOST",
+    "INKWELL_LOOPCD_PROTECT_CTRL",
+];
 
 pub(super) fn parse(input: &Inputs) -> Result<BTreeMap<&'static str, RuntimeSetting>> {
     let mut result = BTreeMap::new();

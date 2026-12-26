@@ -114,7 +114,7 @@ void inkwell_qwen4_attn_paged_q8(const void* kv, const int* block_table, int pag
                                  const int* ids, int n_ids, int n_kv, const float* q,
                                  const float* gate, float* out, int n_qh, int n_kvh, int dh,
                                  float scale, float* scratch, long long scratch_bytes,
-                                 void* stream);
+                                 int use_dp4a, void* stream);
 
 // Exact f32-softmax prefill attention over flat f32 KV planes: one block per
 // (row, kv head), online softmax, ascending cell order. Dense causal cells
@@ -212,8 +212,10 @@ void inkwell_qwen4_moe_combine(const float* dn, const float* w, const float* sha
 void inkwell_qwen4_kv_pack_nvfp4(const float*, const float*, void*, int, void*);
 void inkwell_qwen4_kv_scatter_nvfp4(const void*, const int*, void*, int, int, void*);
 void inkwell_qwen4_attn_nvfp4_rows(const void*, const int*, const int*, const float*, const float*,
-                                 float*, float*, int, int, int, void*);
+                                   float*, float*, int, int, int, int, void*);
 void inkwell_qwen4_attn_online_nvfp4_rows(const void*, const int*, const int*, const float*, const float*,
-                                        float*, int, int, void*);
+                                          float*, int, int, int, void*);
+void inkwell_qwen4_attn_online_nvfp4_rows_dense(const void*, const int*, const int*, const float*,
+                                                const float*, float*, int, int, int, void*);
 
 }  // extern "C"

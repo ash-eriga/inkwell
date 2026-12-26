@@ -194,9 +194,9 @@ unsafe extern "C" {
     );
     pub(super) fn inkwell_qwen4_kv_pack_nvfp4(k: *const f32, v: *const f32, dst: *mut u8, rows: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_kv_scatter_nvfp4(src: *const u8, slots: *const i32, slab: *mut u8, entrants: i32, capacity: i32, stream: *mut core::ffi::c_void);
-    pub(super) fn inkwell_qwen4_attn_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, partial: *mut f32, slots: i32, rows: i32, split_cap: i32, stream: *mut core::ffi::c_void);
-    pub(super) fn inkwell_qwen4_attn_online_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, stream: *mut core::ffi::c_void);
-    pub(super) fn inkwell_qwen4_attn_online_nvfp4_rows_dense(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, stream: *mut core::ffi::c_void);
+    pub(super) fn inkwell_qwen4_attn_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, partial: *mut f32, slots: i32, rows: i32, split_cap: i32, use_dp4a: i32, stream: *mut core::ffi::c_void);
+    pub(super) fn inkwell_qwen4_attn_online_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, use_dp4a: i32, stream: *mut core::ffi::c_void);
+    pub(super) fn inkwell_qwen4_attn_online_nvfp4_rows_dense(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, use_dp4a: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_attn_online_fp16_rows(
         kv: *const c_void, ids: *const i32, counts: *const i32, q: *const f32,
         gate: *const f32, out: *mut f32, pos0: i32, rows: i32,
@@ -241,6 +241,7 @@ unsafe extern "C" {
         scale: f32,
         scratch: *mut f32,
         scratch_bytes: i64,
+        use_dp4a: i32,
         stream: cudaStream_t,
     );
     pub(super) fn inkwell_qwen4_attn_online_rows(
