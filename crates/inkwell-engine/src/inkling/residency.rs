@@ -392,12 +392,44 @@ impl ExpertPool {
     /// Zero the device pager's LFU counters at a session boundary while
     /// keeping slotted experts resident, matching `Pager::decay_uses`.
     pub(super) fn decay_lfu(&self, stream: &CudaStream) -> Result<()> {
-        let offset = self.n_slots * 4;
-        let bytes = self.geom.len() * 128 * 4;
-        // SAFETY: `dp` was allocated with n_slots tags followed by n_keys
-        // LFU counters in `load`.
-        unsafe {
-            sys::memset_async(self.dp.as_ptr().add(offset).cast(), 0, bytes, stream.raw())
-        }
+        decay_lfu_in(&self.dp, self.n_slots, self.geom.len(), stream)
     }
+}
+
+/// Byte range `(offset, len)` of the LFU counter table inside the pager
+/// state `dp`: `n_slots` tag i32 entries followed by `n_layers * 128`
+/// counters. Validates the range against `dp_len`.
+pub(super) fn lfu_counter_range(dp_len: usize, n_slots: usize, n_layers: usize) -> Result<(usize, usize)> {
+    let offset = n_slots
+        .checked_mul(4)
+        .ok_or_else(|| Error::Invalid("LFU counter offset overflow".into()))?;
+    let len = n_layers
+        .checked_mul(128)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| Error::Invalid("LFU counter length overflow".into()))?;
+    let end = offset
+        .checked_add(len)
+        .ok_or_else(|| Error::Invalid("LFU counter range overflow".into()))?;
+    if end > dp_len {
+        return Err(Error::Invalid(format!(
+            "LFU counters {offset}..{end} exceed pager state {dp_len} bytes"
+        )));
+    }
+    Ok((offset, len))
+}
+
+/// Zero the LFU counters inside pager state `dp`, leaving the adjacent tag
+/// table and per-visit rings untouched.
+pub(super) fn decay_lfu_in(
+    dp: &DeviceSlice,
+    n_slots: usize,
+    n_layers: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let (offset, len) = lfu_counter_range(dp.len(), n_slots, n_layers)?;
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: the checked range lies inside the live `dp` allocation.
+    unsafe { sys::memset_async(dp.as_ptr().add(offset).cast(), 0, len, stream.raw()) }
 }
