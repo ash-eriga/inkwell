@@ -14,6 +14,7 @@
 #include "inkling.h"
 #include "inkling_common.cuh"
 #include "inkling_k8v4.cuh"
+#include "inkling_k8v4_flash.cuh"
 #include "../exl3/exl3_common.cuh"
 #include "../exl3/exl3_sgemv.cuh"
 #include "../exl3/exl3_ch2.cuh"
@@ -1701,6 +1702,14 @@ void inkwell_prefill_attn(const void* k, const void* v, const void* meta, const 
                           float scale, int hk_rot, int hv_rot,
                           const float* pkv_pat, const unsigned char* pkv_idx,
                           void* stream) {
+    if (C <= 0 || n_kv_head <= 0) return;
+    if (meta != nullptr && nh == n_kv_head * 3) {
+        ink_k8v4_flash::launch(
+            k, v, (const __half*)meta, q, bias, out, C, pos0, nh, n_kv_head,
+            kv_cap, swa_win, scale, hk_rot, hv_rot, pkv_pat, pkv_idx,
+            (cudaStream_t)stream);
+        return;
+    }
     const dim3 g((unsigned)n_kv_head, (unsigned)((C + kBq - 1) / kBq));
     pf_attn_kernel<<<g, 128, 0, (cudaStream_t)stream>>>(
         k, v, (const __half*)meta, q, bias, out, C, pos0, nh, kv_cap,

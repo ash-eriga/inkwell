@@ -918,3 +918,256 @@ fn chunk_group_gemv_nc2_nc8_match_serial_rows() {
         }
     });
 }
+
+#[test]
+fn chunk_attn_k8v4_flash_edge_cases_match_refops() {
+    // Covers non-multiple C (1, 17, 128), pos0 > kRelExtent (1024) exercising
+    // both the cached bias_far fast path and the dist=1024 transition tile,
+    // Dual H128 (hk=1, hv=1), PatternKV-V4 (hk=1, hv=0, pkv), naive K8V4
+    // (hk=0, hv=0), wrapped SWA ring, and an all-zero Q row.
+    let (nh, hkv, hd) = (24usize, 8usize, 128usize);
+    let ch = hkv * hd;
+    let scale = 0.088_388_35f32;
+    let conv_scale = 0.447_213_6f32;
+    let cases = [
+        // (pos0, swa, cap, ck, hk_rot, hv_rot, use_pkv, seed)
+        (1100usize, 0usize, 1104usize, 1usize, 1i32, 1i32, false, 401u64),
+        (1100usize, 0usize, 1120usize, 17usize, 1i32, 1i32, false, 402u64),
+        (0usize, 0usize, 128usize, 128usize, 1i32, 1i32, false, 403u64),
+        (1100usize, 0usize, 1120usize, 17usize, 0i32, 0i32, false, 404u64),
+        (1100usize, 0usize, 1120usize, 17usize, 1i32, 0i32, true, 405u64),
+        (200usize, 64usize, 81usize, 17usize, 0i32, 0i32, false, 406u64),
+    ];
+    for (pos0, swa, cap, ck, hk_rot, hv_rot, use_pkv, seed) in cases {
+        common::with_ctx(|ctx: &mut Ctx| {
+            ctx.reset();
+            let (fill_pos0, fill_len) = if swa > 0 {
+                (pos0 + ck - cap, cap)
+            } else {
+                (0, pos0 + ck)
+            };
+            let kproj: Vec<f32> = lcg(seed, fill_len * ch).into_iter().map(|val| val * 0.5).collect();
+            let mut vproj: Vec<f32> = lcg(seed + 1, fill_len * ch)
+                .into_iter()
+                .map(|val| val * if use_pkv { 0.08 } else { 0.5 })
+                .collect();
+            if use_pkv {
+                let mut proto = vec![0.0f32; hkv * 4 * hd];
+                for hk in 0..hkv {
+                    for pat in 0..4usize {
+                        let raw = lcg(seed + 50 + (hk * 4 + pat) as u64, hd);
+                        let dst = (hk * 4 + pat) * hd;
+                        for dim in 0..hd {
+                            proto[dst + dim] = raw[dim] * 3.0;
+                        }
+                    }
+                }
+                for tok in 0..fill_len {
+                    for hk in 0..hkv {
+                        let off = tok * ch + hk * hd;
+                        let pat = tok % 4;
+                        let src = (hk * 4 + pat) * hd;
+                        for dim in 0..hd {
+                            vproj[off + dim] += proto[src + dim];
+                        }
+                    }
+                }
+            }
+            let kw = if use_pkv {
+                vec![0.0f32; ch * 4]
+            } else {
+                lcg(seed + 2, ch * 4)
+            };
+            let vw = if use_pkv {
+                vec![0.0f32; ch * 4]
+            } else {
+                lcg(seed + 3, ch * 4)
+            };
+            let st0: Vec<f32> = if use_pkv {
+                vec![0.0f32; 6 * ch]
+            } else {
+                lcg(seed + 4, 6 * ch).into_iter().map(|val| val * 0.25).collect()
+            };
+            let mut q = lcg(seed + 5, ck * nh * hd);
+            if ck == 17 && !use_pkv && hk_rot == 0 {
+                // Exercise the qmax == 0 guard on one query row.
+                for val in &mut q[..hd] {
+                    *val = 0.0;
+                }
+            }
+            let bias: Vec<f32> = lcg(seed + 6, ck * nh * 1025)
+                .into_iter()
+                .map(|val| val * 0.5)
+                .collect();
+
+            let d_kp = ctx.upload_f32(&kproj);
+            let d_vp = ctx.upload_f32(&vproj);
+            let d_kw = ctx.upload_f32(&kw);
+            let d_vw = ctx.upload_f32(&vw);
+            let d_st = ctx.upload_f32(&st0);
+            let d_kk = ctx.arena.alloc(hkv * cap * hd).expect("kk");
+            let d_kv = ctx.arena.alloc(hkv * cap * 64).expect("kv");
+            let d_km = ctx.arena.alloc(hkv * cap * 12).expect("km");
+            let d_pat = if use_pkv {
+                Some(ctx.arena.alloc(hkv * refops::inkling::PKV_MAX_PAT * hd * 4).expect("pat"))
+            } else {
+                None
+            };
+            let d_idx = if use_pkv {
+                Some(ctx.upload_bytes(&vec![255u8; hkv * cap]))
+            } else {
+                None
+            };
+            let d_npat = if use_pkv {
+                Some(ctx.upload_bytes(&vec![0u8; 256]))
+            } else {
+                None
+            };
+            let d_q = ctx.upload_f32(&q);
+            let d_b = ctx.upload_f32(&bias);
+            let d_out = ctx.arena.alloc(ck * nh * hd * 4).expect("out");
+            let stream = &ctx.gpu.streams.compute;
+            let wrap = i32::from(swa > 0);
+            unsafe {
+                if let (Some(pat), Some(npat)) = (&d_pat, &d_npat) {
+                    inkwell_pf_k8v4_pkv_mine(
+                        d_vp.as_f32(), std::ptr::null(), d_vw.as_f32(), d_st.as_f32(),
+                        pat.as_f32(), npat.as_f32().cast::<i32>(),
+                        fill_len as i32, conv_scale, hd as i32, hkv as i32, stream.raw(),
+                    );
+                }
+                let pat_ptr = d_pat.as_ref().map_or(std::ptr::null(), |buf| buf.as_f32().cast_const());
+                let idx_mut = d_idx.as_ref().map_or(std::ptr::null_mut(), inkwell_cuda::DeviceSlice::as_ptr);
+                let idx_ptr = d_idx.as_ref().map_or(std::ptr::null(), inkwell_cuda::DeviceSlice::as_const_ptr);
+                let npat_ptr = d_npat.as_ref().map_or(std::ptr::null(), |buf| buf.as_f32().cast::<i32>().cast_const());
+                inkwell_prefill_kv_conv(
+                    d_kp.as_f32(), d_vp.as_f32(), std::ptr::null(), d_kw.as_f32(), d_vw.as_f32(),
+                    d_st.as_f32(), d_kk.as_ptr(), d_kv.as_ptr(), d_km.as_ptr().cast(),
+                    cap as i32, fill_pos0 as i32, fill_len as i32, wrap,
+                    conv_scale, 22.627_417, hd as i32, hkv as i32,
+                    hk_rot, hv_rot, pat_ptr, idx_mut, npat_ptr, stream.raw(),
+                );
+                inkwell_prefill_attn(
+                    d_kk.as_const_ptr(), d_kv.as_const_ptr(), d_km.as_const_ptr().cast(),
+                    d_q.as_f32(), d_b.as_f32(), d_out.as_f32(),
+                    ck as i32, pos0 as i32, nh as i32, hkv as i32,
+                    cap as i32, swa as i32, scale,
+                    hk_rot, hv_rot, pat_ptr, idx_ptr, stream.raw(),
+                );
+            }
+            stream.synchronize().expect("sync");
+            let out = ctx.download_f32(d_out, ck * nh * hd, stream);
+            let kk16 = ctx.download_u16(d_kk, hkv * cap * hd / 2, stream);
+            let kv16 = ctx.download_u16(d_kv, hkv * cap * 64 / 2, stream);
+            let km16 = ctx.download_u16(d_km, hkv * cap * 6, stream);
+            let got_pats = d_pat.map(|buf| {
+                ctx.download_f32(buf, hkv * refops::inkling::PKV_MAX_PAT * hd, stream)
+            });
+            let got_idx = d_idx.map(|buf| {
+                ctx.download_u16(buf, hkv * cap / 2, stream)
+                    .into_iter()
+                    .flat_map(u16::to_le_bytes)
+                    .collect::<Vec<u8>>()
+            });
+
+            let mut want = vec![0f32; ck * nh * hd];
+            for tok in 0..ck {
+                let qp = pos0 + tok;
+                let kstart = if swa > 0 { (qp + 1).saturating_sub(swa) } else { 0 };
+                for head in 0..nh {
+                    let hk = head / 3;
+                    let q64: Vec<f64> = q[(tok * nh + head) * hd..(tok * nh + head + 1) * hd]
+                        .iter()
+                        .map(|&val| f64::from(val))
+                        .collect();
+                    let qrot = if hk_rot != 0 {
+                        refops::inkling::had128(&q64)
+                    } else {
+                        q64
+                    };
+                    let mut scores = Vec::with_capacity(qp + 1 - kstart);
+                    for kj in kstart..=qp {
+                        let slot = if swa > 0 { kj % cap } else { kj };
+                        let m_off = (hk * cap + slot) * 6;
+                        let k_off = (hk * cap + slot) * (hd / 2);
+                        let mut dot = 0f64;
+                        for grp in 0..2usize {
+                            let ksc = refops::f16_to_f64(km16[m_off + grp]);
+                            for idx in 0..32usize {
+                                let word = kk16[k_off + grp * 32 + idx];
+                                let dim0 = grp * 64 + 2 * idx;
+                                dot += qrot[dim0] * f64::from((word & 0xff) as u8 as i8) * ksc;
+                                dot += qrot[dim0 + 1] * f64::from((word >> 8) as u8 as i8) * ksc;
+                            }
+                        }
+                        let dist = (qp - kj).min(1024);
+                        let logit = dot * f64::from(scale)
+                            + f64::from(bias[(tok * nh + head) * 1025 + dist]);
+                        scores.push((logit, slot));
+                    }
+                    let mx = scores.iter().map(|entry| entry.0).fold(0f64, f64::max);
+                    let mut den = (-mx).exp();
+                    for &(logit, _) in &scores {
+                        den += (logit - mx).exp();
+                    }
+                    let mut acc = vec![0f64; hd];
+                    for &(logit, slot) in &scores {
+                        let prob = (logit - mx).exp();
+                        let m_off = (hk * cap + slot) * 6;
+                        let v_off = (hk * cap + slot) * 32;
+                        let pid = got_idx
+                            .as_ref()
+                            .map_or(255usize, |arr| usize::from(arr[hk * cap + slot]));
+                        for grp in 0..2usize {
+                            let vsc = refops::f16_to_f64(km16[m_off + 2 + 2 * grp]);
+                            let vmn = refops::f16_to_f64(km16[m_off + 3 + 2 * grp]);
+                            for idx in 0..16usize {
+                                let word = kv16[v_off + grp * 16 + idx];
+                                let dim0 = grp * 64 + 4 * idx;
+                                let mut v0 = f64::from(word & 0xf) * vsc + vmn;
+                                let mut v1 = f64::from((word >> 4) & 0xf) * vsc + vmn;
+                                let mut v2 = f64::from((word >> 8) & 0xf) * vsc + vmn;
+                                let mut v3 = f64::from((word >> 12) & 0xf) * vsc + vmn;
+                                if pid < refops::inkling::PKV_MAX_PAT {
+                                    if let Some(pats) = &got_pats {
+                                        let po = (hk * refops::inkling::PKV_MAX_PAT + pid) * hd + dim0;
+                                        v0 += f64::from(pats[po]);
+                                        v1 += f64::from(pats[po + 1]);
+                                        v2 += f64::from(pats[po + 2]);
+                                        v3 += f64::from(pats[po + 3]);
+                                    }
+                                }
+                                acc[dim0] += prob * v0;
+                                acc[dim0 + 1] += prob * v1;
+                                acc[dim0 + 2] += prob * v2;
+                                acc[dim0 + 3] += prob * v3;
+                            }
+                        }
+                    }
+                    for val in &mut acc {
+                        *val /= den;
+                    }
+                    let final_row = if hv_rot != 0 {
+                        refops::inkling::had128(&acc)
+                    } else {
+                        acc
+                    };
+                    for dim in 0..hd {
+                        want[(tok * nh + head) * hd + dim] = final_row[dim] as f32;
+                    }
+                }
+            }
+            for (idx, (&want_v, &got_v)) in want.iter().zip(&out).enumerate() {
+                assert!(
+                    want_v.is_finite() && got_v.is_finite(),
+                    "non-finite at idx={idx} (pos0={pos0} swa={swa} ck={ck} hk={hk_rot} hv={hv_rot} pkv={use_pkv})"
+                );
+            }
+            let (cos_ref, sqnr_ref) = common::cosine_sqnr(&want, &out);
+            assert!(
+                cos_ref >= 0.999_9 && sqnr_ref >= 35.0,
+                "k8v4 flash pos0={pos0} swa={swa} ck={ck} hk={hk_rot} hv={hv_rot} pkv={use_pkv}: cos={cos_ref:.9} sqnr={sqnr_ref:.1} dB"
+            );
+        });
+    }
+}
