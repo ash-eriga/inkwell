@@ -1,6 +1,7 @@
 use std::path::Path;
+use inkwell_core::runtime_config::InklingKvMode;
 use inkwell_core::{Error, InklingConfig, Result};
-use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
+use inkwell_cuda::{inkling as ink, sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
 use inkwell_st::ModelDir;
 use super::{InklingEngine, LoopCd};
 use super::ffi::{inkwell_moe_ch2_init, inkwell_aux_init};
@@ -8,7 +9,8 @@ use super::profile::{PROF, PROF_GPU};
 use super::weights::{bf16_to_f32, f32_bytes, Exl3W, drop_shard_cache, Up, LayerGlue, Ws, GLUE_TAIL, rd_bf16, rd_f32, rd_packed, transpose_taps};
 use super::tokenizer::load_tokenizer;
 use super::staging::{ST_TOTSIZE, Stage};
-use super::scratch::{build_kv, alloc_bytes, OwnedAllocs};
+use super::scratch::{build_kv, select_kv_format, alloc_bytes};
+use super::owned::OwnedAllocs;
 use super::residency::ExpertPool;
 use super::chunk::ChunkScratch;
 use super::helpers::{FUSED_MOE, CH2_MOE};
@@ -248,9 +250,32 @@ impl InklingEngine {
         let embed_off = 8 + hdr_len
             + usize::try_from(emb_t.offset).map_err(|_| Error::Format("embed tensor offset".into()))?;
 
-        // ---- KV caches (F16): one slot per visit
-        let (_, kv_k, kv_v, kv_cap, kv_bytes) = build_kv(&cfg, max_ctx, &mut mem)?;
-        let kv_conv = (0..kv_k.len())
+        // ---- KV caches (FP16 or K8V4 auto/forced): one slot per visit
+        let rc = inkwell_core::runtime_config::RuntimeConfig::global().ok();
+        let prefill_chunk = rc.map_or(0, |cfg| cfg.inkling().prefill_chunk);
+        let kv_mode = rc.map_or(InklingKvMode::Auto, |cfg| cfg.inkling().kv_mode);
+        let pool_reserve_mib = rc.and_then(|cfg| cfg.resources().pool_reserve_mib).unwrap_or(1504);
+        let free_vram = sys::device_info(0).map_or(0, |i| i.free_mem);
+        let fp16_bytes = inkwell_core::inkling_kv_bytes(&cfg, max_ctx, prefill_chunk);
+        let kv_fmt = select_kv_format(kv_mode, fp16_bytes, free_vram, pool_reserve_mib << 20);
+        if kv_mode == InklingKvMode::Auto && kv_fmt == ink::KvFormat::K8V4 {
+            let k8v4_bytes = inkwell_core::inkling_kv_bytes_k8v4(&cfg, max_ctx, prefill_chunk);
+            eprintln!(
+                "inkwell: Inkling auto-selected K8V4 KV cache (FP16 {} MiB -> K8V4 {} MiB, free VRAM {} MiB)",
+                fp16_bytes / (1 << 20),
+                k8v4_bytes / (1 << 20),
+                free_vram / (1 << 20),
+            );
+        }
+        let kv_q = rc.map(|cfg| cfg.inkling().kv_quality_policy).unwrap_or_default();
+        let (kv_hk_rot, kv_hv_rot, kv_pkv) = if kv_fmt == ink::KvFormat::K8V4 {
+            (kv_q.kv_hk_rot, kv_q.kv_hv_rot, kv_q.kv_pkv)
+        } else {
+            (false, false, false)
+        };
+        let kv = build_kv(&cfg, max_ctx, prefill_chunk, kv_fmt, kv_pkv, &mut mem)?;
+        let kv_bytes = kv.total_bytes;
+        let kv_conv = (0..kv.kv_k.len())
             .map(|_| mem.alloc_f32(6 * 1024))
             .collect::<Result<Vec<_>>>()?;
 
@@ -340,10 +365,6 @@ impl InklingEngine {
         let prefix = super::prefix::Checkpoint::new(prefix_bytes)?;
         let prefix_bytes = prefix.bytes();
         let hidden_loopcd = loopcd.as_ref().is_some_and(|s| s.cfg.mode == crate::loopcd::Mode::Hidden);
-        let prefill_chunk = match inkwell_core::runtime_config::RuntimeConfig::global() {
-            Ok(cfg) => cfg.inkling().prefill_chunk,
-            Err(_) => 0,
-        };
         let mut chunk = if prefill_chunk > 0 {
             ChunkScratch::try_alloc(prefill_chunk, hidden_loopcd)
         } else {
@@ -383,9 +404,17 @@ impl InklingEngine {
             mix_dev: mem.alloc_bytes(48 * 168)?,
             tok_dev: mem.alloc_f32(48 * 4)?,
             max_ctx,
-            kv_cap,
-            kv_k,
-            kv_v,
+            kv_fmt,
+            kv_hk_rot,
+            kv_hv_rot,
+            kv_pkv,
+            kv_cap: kv.kv_cap,
+            kv_k: kv.kv_k,
+            kv_v: kv.kv_v,
+            kv_m: kv.kv_m,
+            kv_pkv_pat: kv.kv_pkv_pat,
+            kv_pkv_idx: kv.kv_pkv_idx,
+            kv_pkv_npat: kv.kv_pkv_npat,
             kv_conv,
             sc,
             chunk,

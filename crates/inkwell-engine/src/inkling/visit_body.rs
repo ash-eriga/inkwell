@@ -5,7 +5,6 @@ use super::InklingEngine;
 use super::ffi::inkwell_conv_post;
 use super::profile::{T_MIX, T_CTRL, T_ATTN, T_FFN, T_ROUTE, T_MOE, PROF_GPU, G_CTRL, G_ATTN, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, ms_us, acc};
 use super::weights::erng;
-use super::scratch::swa_window_start;
 use super::helpers::{FUSED_MOE, shared_swa_input};
 
 impl InklingEngine {
@@ -158,22 +157,13 @@ impl InklingEngine {
         }
         if is_swa {
             // the graph-stable SWA form: capacity grid, live n_kv and the
-            // window base row through device scalars
-            // the graph-stable SWA form: capacity grid, live n_kv and the
-            // window base row through device scalars. A captured launch
-            // cannot take the legacy row-offset view: its base pointer is a
-            // launch parameter and the offset changes per token.
+            // ring base row through device scalars.
             let use_dnk = self.capturing_visit
                 || inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.swa_dnk);
-            let kv_off = if use_dnk {
-                0
-            } else {
-                swa_window_start(pos as usize, n_kv) * 256
-            };
-            self.seg_attn_build(kv_slot, layer_ix, true, shared_swa, cap, bstride, n_kv, use_dnk, kv_off)?;
+            self.seg_attn_build(kv_slot, layer_ix, true, shared_swa, cap, bstride, n_kv, use_dnk)?;
         } else {
             self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 1, |s| {
-                s.seg_attn_build(kv_slot, layer_ix, false, false, cap, bstride, n_kv, true, 0)
+                s.seg_attn_build(kv_slot, layer_ix, false, false, cap, bstride, n_kv, true)
             })?;
         }
         if gpu {

@@ -3,7 +3,7 @@ use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice};
 use inkwell_pager::{ExpertLayout, Pager};
 use inkwell_st::ModelDir;
 use super::weights::{rate_of, nky_of, ProjGeom, ExpertGeom};
-use super::scratch::{OwnedAllocs, OwnedPinned};
+use super::owned::{OwnedAllocs, OwnedPinned};
 use super::expert_copy::{geom_proj_base, copy_expert};
 use super::helpers::fused_dev_pager;
 

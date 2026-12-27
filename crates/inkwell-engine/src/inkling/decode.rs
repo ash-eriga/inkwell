@@ -18,7 +18,7 @@ impl InklingEngine {
     /// # Errors
     /// CUDA failures or context exhaustion.
     pub(super) fn feed(&mut self, id: u32, head: Head) -> Result<Option<Vec<f32>>> {
-        let cap = self.kv_cap.iter().copied().fold(self.max_ctx, usize::min);
+        let cap = self.context_cap();
         if !position_fits_context(cap, self.cfg.ctx_train as usize, self.pos as usize) {
             return Err(Error::Invalid("context exhausted".into()));
         }
@@ -301,8 +301,8 @@ impl InklingEngine {
             }
             self.stage.write_u32(vs + 4, u32::try_from(n_kv).unwrap_or(u32::MAX));
             if is_swa {
-                let kv_off = swa_window_start(pos as usize, n_kv) * 256;
-                self.stage.write_u32(vs + 8, u32::try_from(kv_off / 256).unwrap_or(u32::MAX));
+                let row0 = swa_window_start(pos as usize, n_kv) % self.kv_cap[v];
+                self.stage.write_u32(vs + 8, u32::try_from(row0).unwrap_or(u32::MAX));
             }
         }
     }

@@ -20,6 +20,7 @@ unsafe extern "C" {
         scale: f32,
         stream: crate::sys::cudaStream_t,
     );
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_attn_decode_splitw(
         k: *const u8,
         v: *const u8,
@@ -36,11 +37,17 @@ unsafe extern "C" {
         k_s2: i32,
         v_s1: i32,
         v_s2: i32,
+        meta: *const u8,
+        m_s1: i32,
+        m_s2: i32,
         q_s2: i32,
         b_s2: i32,
         scale: f32,
         chunk_len: i32,
         fmt: i32,
+        hk_rot: i32,
+        pkv_pat: *const f32,
+        pkv_idx: *const u8,
         stream: crate::sys::cudaStream_t,
     );
     pub(super) fn inkwell_attn_decode_reduce(
@@ -52,6 +59,7 @@ unsafe extern "C" {
         d_nkv: *const i32,
         nchunks: i32,
         chunk_len: i32,
+        hv_rot: i32,
         stream: crate::sys::cudaStream_t,
     );
     pub(super) fn inkwell_flash_prefill_gqa3(
@@ -194,6 +202,7 @@ unsafe extern "C" {
         kvpos: *const i32,
         kdst: *mut u8,
         vdst: *mut u8,
+        mdst: *mut u8,
         kvcap: i32,
         hd: i32,
         nh: i32,
@@ -214,6 +223,11 @@ unsafe extern "C" {
         sink_mode: i32,
         sink_swa: i32,
         sink_rel_extent: i32,
+        hk_rot: i32,
+        hv_rot: i32,
+        pkv_pat: *const f32,
+        pkv_idx: *mut u8,
+        pkv_npat: *const i32,
         stream: crate::sys::cudaStream_t,
     );
     pub(super) fn inkwell_ctrl_apply(

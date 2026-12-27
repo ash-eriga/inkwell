@@ -1,4 +1,4 @@
-use super::{AttnStrides, CudaStream, DeviceSlice, EXACT_MAX_NKV, KvFormat, MAX_SPLIT, Result, SPLIT_MIN_NKV, check, dim, inkwell_attn_decode_gqa3_exact, inkwell_attn_decode_reduce, inkwell_attn_decode_splitw, inkwell_flash_prefill_gqa3, invalid, ptr, split_partials_len};
+use super::{AttnStrides, CudaStream, DeviceSlice, EXACT_MAX_NKV, K8v4Quality, KvFormat, MAX_SPLIT, Result, SPLIT_MIN_NKV, check, dim, inkwell_attn_decode_gqa3_exact, inkwell_attn_decode_reduce, inkwell_attn_decode_splitw, inkwell_flash_prefill_gqa3, invalid, ptr, split_partials_len};
 
 /// Exact single-block GQA3 decode: one CTA per KV head scores the whole window
 /// in f32 and softmaxes it exactly, then applies it to V.
@@ -97,6 +97,7 @@ pub fn attn_decode_exact(
 pub fn attn_decode_split(
     k: &DeviceSlice,
     v: &DeviceSlice,
+    meta: Option<&DeviceSlice>,
     q: &DeviceSlice,
     bias: &DeviceSlice,
     mask: &DeviceSlice,
@@ -109,6 +110,7 @@ pub fn attn_decode_split(
     d_row0: Option<&DeviceSlice>,
     st: AttnStrides,
     fmt: KvFormat,
+    k8v4: Option<K8v4Quality<'_>>,
     chunk_len: usize,
     scale: f32,
     stream: &CudaStream,
@@ -119,6 +121,9 @@ pub fn attn_decode_split(
             ctx,
             "n_kv, n_kv_head, nh and chunk_len must be positive",
         ));
+    }
+    if fmt == KvFormat::K8V4 && meta.is_none() {
+        return Err(invalid(ctx, "K8V4 format requires metadata buffer"));
     }
     if !nh.is_multiple_of(n_kv_head) {
         return Err(invalid(ctx, "nh must be a multiple of n_kv_head"));
@@ -142,9 +147,22 @@ pub fn attn_decode_split(
     let (chunk_i, fmt_i) = (dim(ctx, "chunk_len", chunk_len)?, fmt.id());
     let (k_s1, k_s2) = (dim(ctx, "k_s1", st.k_s1)?, dim(ctx, "k_s2", st.k_s2)?);
     let (v_s1, v_s2) = (dim(ctx, "v_s1", st.v_s1)?, dim(ctx, "v_s2", st.v_s2)?);
+    let (m_s1, m_s2) = (dim(ctx, "m_s1", st.m_s1)?, dim(ctx, "m_s2", st.m_s2)?);
     let (q_s2, b_s2) = (dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?);
     let d_ptr = d_nkv.map_or(std::ptr::null(), ptr::<i32>);
     let row0_ptr = d_row0.map_or(std::ptr::null(), ptr::<i32>);
+    let meta_ptr = meta.map_or(std::ptr::null(), DeviceSlice::as_const_ptr);
+    let (hk_rot, hv_rot, pkv_pat_ptr, pkv_idx_ptr) = if fmt == KvFormat::K8V4 {
+        let opts = k8v4.unwrap_or_default();
+        (
+            i32::from(opts.hk_rot),
+            i32::from(opts.hv_rot),
+            opts.pkv_pat.map_or(std::ptr::null(), ptr::<f32>),
+            opts.pkv_idx.map_or(std::ptr::null(), DeviceSlice::as_const_ptr),
+        )
+    } else {
+        (0, 0, std::ptr::null(), std::ptr::null())
+    };
     // SAFETY: every slice is a live device buffer sized by the caller for the
     // shape validated above.
     unsafe {
@@ -164,11 +182,17 @@ pub fn attn_decode_split(
             k_s2,
             v_s1,
             v_s2,
+            meta_ptr,
+            m_s1,
+            m_s2,
             q_s2,
             b_s2,
             scale,
             chunk_i,
             fmt_i,
+            hk_rot,
+            pkv_pat_ptr,
+            pkv_idx_ptr,
             stream.raw(),
         );
     }
@@ -185,6 +209,7 @@ pub fn attn_decode_split(
             d_ptr,
             nchunks_i,
             chunk_i,
+            hv_rot,
             stream.raw(),
         );
     }
@@ -204,6 +229,7 @@ pub fn attn_decode_split(
 pub fn attn_decode(
     k: &DeviceSlice,
     v: &DeviceSlice,
+    meta: Option<&DeviceSlice>,
     q: &DeviceSlice,
     bias: &DeviceSlice,
     mask: &DeviceSlice,
@@ -216,6 +242,7 @@ pub fn attn_decode(
     d_row0: Option<&DeviceSlice>,
     st: AttnStrides,
     fmt: KvFormat,
+    k8v4: Option<K8v4Quality<'_>>,
     chunk_len: usize,
     scale: f32,
     stream: &CudaStream,
@@ -226,8 +253,8 @@ pub fn attn_decode(
         );
     }
     attn_decode_split(
-        k, v, q, bias, mask, part, out, nh, n_kv_head, n_kv, d_nkv, d_row0, st, fmt, chunk_len,
-        scale, stream,
+        k, v, meta, q, bias, mask, part, out, nh, n_kv_head, n_kv, d_nkv, d_row0, st, fmt, k8v4,
+        chunk_len, scale, stream,
     )
 }
 
@@ -237,7 +264,7 @@ pub fn attn_decode(
 ///
 /// `q`/`out` are `[count][nh][HEAD_DIM]` with `nh == 3 * n_kv_head`, `k`/`v`
 /// are `[n_kv_head][kv_cap][HEAD_DIM]` halves and row `p` holds position
-/// `p % swa_win` when `swa_win` is non-zero (0 = no window). Query row `c`
+/// `p % kv_cap` when `swa_win` is non-zero (0 = no window). Query row `c`
 /// sits at absolute position `pos0 + c`.
 ///
 /// # Errors

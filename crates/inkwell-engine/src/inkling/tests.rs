@@ -3,7 +3,7 @@ use super::chunk_pool::PoolCache;
 use super::staging::{ST_MIX, ST_MIX_SLICE, ST_VSCALAR, ST_VSLICE, ST_TOTSIZE};
 use super::helpers::shared_swa_input;
 use super::residency::{decay_lfu_in, lfu_counter_range};
-use super::scratch::OwnedAllocs;
+use super::owned::OwnedAllocs;
 use inkwell_core::{Error, Result};
 use inkwell_cuda::DeviceSlice;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -182,14 +182,14 @@ fn decay_lfu_in_zeroes_only_counters_and_leaves_tags_and_rings() {
     let n_keys = n_layers * 128;
     let mut host = Vec::with_capacity(n_slots + n_keys + tail);
     host.extend_from_slice(&[0x1234, -2, 77]);
-    host.extend((0..n_keys).map(|i| i as i32 + 1));
-    host.extend((0..tail).map(|i| -100 - i as i32));
+    host.extend((0..n_keys).map(|i| 1 + i32::try_from(i).expect("test index fits i32")));
+    host.extend((0..tail).map(|i| -100 - i32::try_from(i).expect("test index fits i32")));
     let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut c = crate::test_device::TestDevice::open();
     let dp = c.upload(&bytes);
     decay_lfu_in(&dp, n_slots, n_layers, &c.gpu.streams.compute).expect("decay in bounds");
     c.gpu.streams.compute.synchronize().expect("decay sync");
-    let got: Vec<i32> = c.read_f32(dp).into_iter().map(|v| v.to_bits() as i32).collect();
+    let got: Vec<i32> = c.read_f32(dp).into_iter().map(|v| v.to_bits().cast_signed()).collect();
     let cnt_start = n_slots;
     let cnt_end = n_slots + n_keys;
     assert_eq!(&got[..cnt_start], &host[..cnt_start], "tags must stay untouched");
@@ -200,7 +200,7 @@ fn decay_lfu_in_zeroes_only_counters_and_leaves_tags_and_rings() {
     let short_len = (n_slots + n_keys - 1) * 4;
     let short = c.upload(&bytes[..short_len]);
     assert!(decay_lfu_in(&short, n_slots, n_layers, &c.gpu.streams.compute).is_err());
-    let untouched: Vec<i32> = c.read_f32(short).into_iter().map(|v| v.to_bits() as i32).collect();
+    let untouched: Vec<i32> = c.read_f32(short).into_iter().map(|v| v.to_bits().cast_signed()).collect();
     assert_eq!(untouched, host[..short_len / 4], "rejected decay must not write");
 }
 

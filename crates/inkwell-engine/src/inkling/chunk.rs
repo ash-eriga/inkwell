@@ -378,7 +378,7 @@ impl InklingEngine {
         cache: &mut PoolCache,
     ) -> Result<()> {
         let chunk_size = ch.c;
-        let cap = self.kv_cap.iter().copied().fold(self.max_ctx, usize::min);
+        let cap = self.context_cap();
         let limit = cap.min(self.cfg.ctx_train as usize);
         for part in ids.chunks(chunk_size) {
             let room = limit.saturating_sub(self.pos as usize);

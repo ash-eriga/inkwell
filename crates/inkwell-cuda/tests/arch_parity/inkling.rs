@@ -254,6 +254,7 @@ fn check_split(
                     want,
                 )
             }
+            KvFormat::K8V4 => unreachable!("K8V4 is covered by attn_decode_split_k8v4_compact_and_wrapped_matches_refops"),
         };
         let (qd, bd, md) = (c.upload_f32(&q), c.upload_f32(&bias), c.upload_f32(&mask));
         let part = alloc_partials(c, geo, cap, chunk_len);
@@ -264,6 +265,7 @@ fn check_split(
         inkling::attn_decode_split(
             &kd,
             &vd,
+            None,
             &qd,
             &bd,
             &md,
@@ -276,6 +278,7 @@ fn check_split(
             None,
             AttnStrides::contiguous(fmt, geo.hkv, geo.nh),
             fmt,
+            None,
             chunk_len,
             SCALE,
             &c.gpu.streams.compute,
@@ -375,6 +378,7 @@ fn attn_decode_split_matches_path_choice() {
             inkling::attn_decode(
                 &kd,
                 &vd,
+                None,
                 &qd,
                 &bd,
                 &md,
@@ -387,6 +391,7 @@ fn attn_decode_split_matches_path_choice() {
                 None,
                 AttnStrides::contiguous(KvFormat::F16, geo.hkv, geo.nh),
                 KvFormat::F16,
+                None,
                 256,
                 SCALE,
                 &c.gpu.streams.compute,
@@ -414,6 +419,348 @@ fn attn_decode_dyn_length_matches_static() {
     check_split(REAL, 37, 32, KvFormat::F16, 0.0, 61, Len::Device);
     check_split(REAL, 353, 32, KvFormat::F16, 0.0, 62, Len::Device);
     check_split(REAL, 37, 32, KvFormat::E4M3, 0.0, 63, Len::Device);
+}
+
+#[test]
+fn attn_decode_split_wrapped_ring_d_row0_matches_refops() {
+    // Head-major ring `[hkv][kv_cap][HEAD_DIM]` with `row0 + n_kv > kv_cap`:
+    // verifies `ink_attn_splitw` wraps physical rows modulo `k_s2 / k_s1`.
+    let geo = REAL;
+    let kv_cap = 160usize;
+    let chunk_len = 32usize;
+    let st = AttnStrides {
+        k_s1: HEAD_DIM * 2,
+        k_s2: kv_cap * HEAD_DIM * 2,
+        v_s1: HEAD_DIM * 2,
+        v_s2: kv_cap * HEAD_DIM * 2,
+        m_s1: 0,
+        m_s2: 0,
+        q_s2: HEAD_DIM,
+        b_s2: geo.nh,
+    };
+    for (row0, n_kv, len_src, seed) in [
+        (100usize, 128usize, Len::Host, 67u64),
+        (159usize, 129usize, Len::Device, 68u64),
+    ] {
+        assert!(row0 + n_kv > kv_cap);
+        crate::common::with_ctx(|c: &mut Ctx| {
+            let cap_grid = if len_src == Len::Device { kv_cap } else { n_kv };
+            let (q, k_log, v_log, bias) = attn_inputs(geo, n_kv, seed);
+            let k_log16 = halves(&k_log);
+            let v_log16 = halves(&v_log);
+            let mut mask = vec![0f32; cap_grid + 1];
+            mask[n_kv] = 0.0;
+            let want = refops::inkling::attn_decode_f16(
+                &k_log16,
+                &v_log16,
+                &q,
+                &bias,
+                &mask[..=n_kv],
+                geo.nh,
+                geo.hkv,
+                n_kv,
+                SCALE,
+            );
+            // Poison unread ring slots so an unwrapped/out-of-window read fails loudly.
+            let mut k_ring16 = halves(
+                &refops::lcg_f32(seed + 10, geo.hkv * kv_cap * HEAD_DIM)
+                    .into_iter()
+                    .map(|x| x * 50.0)
+                    .collect::<Vec<_>>(),
+            );
+            let mut v_ring16 = halves(
+                &refops::lcg_f32(seed + 11, geo.hkv * kv_cap * HEAD_DIM)
+                    .into_iter()
+                    .map(|x| x * 50.0)
+                    .collect::<Vec<_>>(),
+            );
+            for j in 0..n_kv {
+                let r = (row0 + j) % kv_cap;
+                for hk in 0..geo.hkv {
+                    let src = (j * geo.hkv + hk) * HEAD_DIM;
+                    let dst = (hk * kv_cap + r) * HEAD_DIM;
+                    k_ring16[dst..dst + HEAD_DIM].copy_from_slice(&k_log16[src..src + HEAD_DIM]);
+                    v_ring16[dst..dst + HEAD_DIM].copy_from_slice(&v_log16[src..src + HEAD_DIM]);
+                }
+            }
+            let (kd, vd) = (upload_bits(c, &k_ring16), upload_bits(c, &v_ring16));
+            let (qd, bd, md) = (c.upload_f32(&q), c.upload_f32(&bias), c.upload_f32(&mask));
+            let part = alloc_partials(c, geo, cap_grid, chunk_len);
+            let out = alloc_out(c, geo);
+            let dn = (len_src == Len::Device).then(|| c.upload_bytes(&i32_of(n_kv).to_le_bytes()));
+            let d_row0 = c.upload_bytes(&i32_of(row0).to_le_bytes());
+            inkling::attn_decode_split(
+                &kd,
+                &vd,
+                None,
+                &qd,
+                &bd,
+                &md,
+                &part,
+                &out,
+                geo.nh,
+                geo.hkv,
+                cap_grid,
+                dn.as_ref(),
+                Some(&d_row0),
+                st,
+                KvFormat::F16,
+                None,
+                chunk_len,
+                SCALE,
+                &c.gpu.streams.compute,
+            )
+            .expect("launch wrapped split");
+            c.gpu.streams.compute.synchronize().expect("sync");
+            let got = c.download_f32(out, geo.nh * HEAD_DIM, &c.gpu.streams.compute);
+            let tag = format!("attn_decode_split wrapped row0={row0} n_kv={n_kv} cap={kv_cap} len={len_src:?}");
+            report(&tag, &want, &got);
+            let (bad, cos) = worst_head_cosine(&want, &got, geo.nh);
+            assert_parity(&want, &got, &format!("{tag} head={bad} cos={cos}"));
+        });
+    }
+}
+
+#[test]
+fn attn_decode_split_k8v4_compact_and_wrapped_matches_refops() {
+    // Default K8V4 mode: Dual Hadamard H128-K8 + H128-V4.
+    let geo = REAL;
+    let chunk_len = 32usize;
+    let k8v4_opts = inkling::K8v4Quality {
+        hk_rot: true,
+        hv_rot: true,
+        pkv_pat: None,
+        pkv_idx: None,
+        pkv_npat: None,
+    };
+    for (row0, n_kv, kv_cap, len_src, seed) in [
+        (0usize, 128usize, 128usize, Len::Host, 171u64),
+        (100usize, 128usize, 160usize, Len::Device, 172u64),
+    ] {
+        crate::common::with_ctx(|c: &mut Ctx| {
+            let cap_grid = if len_src == Len::Device { kv_cap } else { n_kv };
+            let (q, k_log, v_log, bias) = attn_inputs(geo, n_kv, seed);
+            let mut mask = vec![0f32; cap_grid + 1];
+            mask[n_kv] = 0.0;
+            let k_log16 = halves(&k_log);
+            let v_log16 = halves(&v_log);
+            let want_f16 = refops::inkling::attn_decode_f16(
+                &k_log16, &v_log16, &q, &bias, &mask[..=n_kv], geo.nh, geo.hkv, n_kv, SCALE,
+            );
+            // Poison unread ring slots so an unwrapped read fails loudly.
+            let mut k_ring = vec![127i8; geo.hkv * kv_cap * HEAD_DIM];
+            let mut v_ring = vec![0xffu8; geo.hkv * kv_cap * 64];
+            let mut m_ring = vec![f64_to_f16(10.0); geo.hkv * kv_cap * 6];
+            for j in 0..n_kv {
+                let r = (row0 + j) % kv_cap;
+                for hk in 0..geo.hkv {
+                    let src = (j * geo.hkv + hk) * HEAD_DIM;
+                    let (kq, km) = refops::inkling::k8v4_quant_k_opts(&k_log[src..src + HEAD_DIM], true);
+                    let (vq, vm, _) = refops::inkling::k8v4_quant_v_opts(&v_log[src..src + HEAD_DIM], true, None, 0);
+                    let k_dst = (hk * kv_cap + r) * HEAD_DIM;
+                    let v_dst = (hk * kv_cap + r) * 64;
+                    let m_dst = (hk * kv_cap + r) * 6;
+                    k_ring[k_dst..k_dst + HEAD_DIM].copy_from_slice(&kq);
+                    v_ring[v_dst..v_dst + 64].copy_from_slice(&vq);
+                    m_ring[m_dst..m_dst + 2].copy_from_slice(&km);
+                    m_ring[m_dst + 2..m_dst + 6].copy_from_slice(&vm);
+                }
+            }
+            let want_k8v4 = refops::inkling::attn_decode_k8v4_opts(
+                &k_ring, &v_ring, &m_ring, &q, &bias, &mask[..=n_kv],
+                geo.nh, geo.hkv, n_kv, row0, kv_cap, SCALE,
+                true, true, None, None,
+            );
+            let k_bytes: Vec<u8> = k_ring.iter().map(|&b| b.to_ne_bytes()[0]).collect();
+            let kd = c.upload_bytes(&k_bytes);
+            let vd = c.upload_bytes(&v_ring);
+            let metad = upload_bits(c, &m_ring);
+            let (qd, bd, md) = (c.upload_f32(&q), c.upload_f32(&bias), c.upload_f32(&mask));
+            let part = alloc_partials(c, geo, cap_grid, chunk_len);
+            let out = alloc_out(c, geo);
+            let dn = (len_src == Len::Device).then(|| c.upload_bytes(&i32_of(n_kv).to_le_bytes()));
+            let d_row0 = (row0 > 0 || kv_cap > n_kv).then(|| c.upload_bytes(&i32_of(row0).to_le_bytes()));
+            let st = AttnStrides {
+                k_s1: HEAD_DIM,
+                k_s2: kv_cap * HEAD_DIM,
+                v_s1: 64,
+                v_s2: kv_cap * 64,
+                m_s1: 12,
+                m_s2: kv_cap * 12,
+                q_s2: HEAD_DIM,
+                b_s2: geo.nh,
+            };
+            inkling::attn_decode_split(
+                &kd, &vd, Some(&metad), &qd, &bd, &md, &part, &out,
+                geo.nh, geo.hkv, cap_grid, dn.as_ref(), d_row0.as_ref(),
+                st, KvFormat::K8V4, Some(k8v4_opts), chunk_len, SCALE,
+                &c.gpu.streams.compute,
+            )
+            .expect("launch k8v4 dual-hadamard split");
+            c.gpu.streams.compute.synchronize().expect("sync");
+            let got = c.download_f32(out, geo.nh * HEAD_DIM, &c.gpu.streams.compute);
+            let tag = format!("attn_decode_split K8V4+H128 row0={row0} n_kv={n_kv} cap={kv_cap} len={len_src:?}");
+            report(&tag, &want_k8v4, &got);
+            assert_parity(&want_k8v4, &got, &tag);
+            let (cos_f16, _) = cosine_sqnr(&want_f16, &got);
+            eprintln!("[parity] {tag} vs f16: cos={cos_f16:.6}");
+            assert!(cos_f16 > 0.996, "{tag}: cosine vs f16 {cos_f16} <= 0.996");
+        });
+    }
+}
+
+#[test]
+fn attn_decode_split_k8v4_pkv_compact_and_wrapped_matches_refops() {
+    // Opt-in PatternKV-V4 mode (INKWELL_KVQ_PKV=1): H128-K8 + PatternKV-V4.
+    let geo = REAL;
+    let chunk_len = 32usize;
+    for (row0, n_kv, kv_cap, len_src, seed) in [
+        (0usize, 128usize, 128usize, Len::Host, 181u64),
+        (100usize, 128usize, 160usize, Len::Device, 182u64),
+    ] {
+        crate::common::with_ctx(|c: &mut Ctx| {
+            let cap_grid = if len_src == Len::Device { kv_cap } else { n_kv };
+            let (q, k_log, mut v_log, bias) = attn_inputs(geo, n_kv, seed);
+            // Build patterned values with strong shared per-channel structure
+            // plus occasional outlier tokens to exercise pid == 255 fallback.
+            let mut pat_src = vec![[0.0f32; HEAD_DIM]; geo.hkv * 4];
+            for hk in 0..geo.hkv {
+                for p in 0..4usize {
+                    let raw = refops::lcg_f32(seed + 40 + (hk * 4 + p) as u64, HEAD_DIM);
+                    for d in 0..HEAD_DIM {
+                        pat_src[hk * 4 + p][d] = raw[d] * 8.0;
+                    }
+                }
+            }
+            for j in 0..n_kv {
+                for hk in 0..geo.hkv {
+                    let off = (j * geo.hkv + hk) * HEAD_DIM;
+                    if j % 23 == 7 {
+                        for d in 0..HEAD_DIM {
+                            v_log[off + d] *= 10.0;
+                        }
+                    } else {
+                        let pat = &pat_src[hk * 4 + (j % 4)];
+                        for d in 0..HEAD_DIM {
+                            v_log[off + d] = pat[d] + v_log[off + d] * 0.15;
+                        }
+                    }
+                }
+            }
+            let mut pkv_pat_flat = vec![0.0f32; geo.hkv * refops::inkling::PKV_MAX_PAT * HEAD_DIM];
+            let mut head_pats = Vec::with_capacity(geo.hkv);
+            for hk in 0..geo.hkv {
+                let rows: Vec<[f32; HEAD_DIM]> = (0..n_kv)
+                    .map(|j| {
+                        let off = (j * geo.hkv + hk) * HEAD_DIM;
+                        v_log[off..off + HEAD_DIM].try_into().unwrap()
+                    })
+                    .collect();
+                let pats = refops::inkling::pkv_mine_patterns(&rows);
+                for (p, pat) in pats.iter().enumerate() {
+                    let dst = (hk * refops::inkling::PKV_MAX_PAT + p) * HEAD_DIM;
+                    pkv_pat_flat[dst..dst + HEAD_DIM].copy_from_slice(pat);
+                }
+                head_pats.push(pats);
+            }
+            let mut mask = vec![0f32; cap_grid + 1];
+            mask[n_kv] = 0.0;
+            let k_log16 = halves(&k_log);
+            let v_log16 = halves(&v_log);
+            let want_f16 = refops::inkling::attn_decode_f16(
+                &k_log16, &v_log16, &q, &bias, &mask[..=n_kv], geo.nh, geo.hkv, n_kv, SCALE,
+            );
+            // Poison unread ring slots so an unwrapped read fails loudly.
+            let mut k_ring = vec![127i8; geo.hkv * kv_cap * HEAD_DIM];
+            let mut v_ring = vec![0xffu8; geo.hkv * kv_cap * 64];
+            let mut v_ring_plain = vec![0xffu8; geo.hkv * kv_cap * 64];
+            let mut m_ring = vec![f64_to_f16(10.0); geo.hkv * kv_cap * 6];
+            let mut m_ring_plain = vec![f64_to_f16(10.0); geo.hkv * kv_cap * 6];
+            let mut idx_ring = vec![refops::inkling::PKV_NO_PAT; geo.hkv * kv_cap];
+            let mut matched = 0usize;
+            let mut fallback = 0usize;
+            for j in 0..n_kv {
+                let r = (row0 + j) % kv_cap;
+                for hk in 0..geo.hkv {
+                    let src = (j * geo.hkv + hk) * HEAD_DIM;
+                    let (kq, km) = refops::inkling::k8v4_quant_k_opts(&k_log[src..src + HEAD_DIM], true);
+                    let (vq, vm, pid) = refops::inkling::k8v4_quant_v_opts(
+                        &v_log[src..src + HEAD_DIM], false, Some(&head_pats[hk]), refops::inkling::PKV_MAX_PAT,
+                    );
+                    let (vq_p, vm_p, _) = refops::inkling::k8v4_quant_v_opts(
+                        &v_log[src..src + HEAD_DIM], false, None, 0,
+                    );
+                    if pid < 16 { matched += 1; } else { fallback += 1; }
+                    let k_dst = (hk * kv_cap + r) * HEAD_DIM;
+                    let v_dst = (hk * kv_cap + r) * 64;
+                    let m_dst = (hk * kv_cap + r) * 6;
+                    k_ring[k_dst..k_dst + HEAD_DIM].copy_from_slice(&kq);
+                    v_ring[v_dst..v_dst + 64].copy_from_slice(&vq);
+                    v_ring_plain[v_dst..v_dst + 64].copy_from_slice(&vq_p);
+                    m_ring[m_dst..m_dst + 2].copy_from_slice(&km);
+                    m_ring[m_dst + 2..m_dst + 6].copy_from_slice(&vm);
+                    m_ring_plain[m_dst..m_dst + 2].copy_from_slice(&km);
+                    m_ring_plain[m_dst + 2..m_dst + 6].copy_from_slice(&vm_p);
+                    idx_ring[hk * kv_cap + r] = pid;
+                }
+            }
+            assert!(matched > 0 && fallback > 0, "expected both matched ({matched}) and fallback ({fallback}) rows");
+            let want_pkv = refops::inkling::attn_decode_k8v4_opts(
+                &k_ring, &v_ring, &m_ring, &q, &bias, &mask[..=n_kv],
+                geo.nh, geo.hkv, n_kv, row0, kv_cap, SCALE,
+                true, false, Some(&pkv_pat_flat), Some(&idx_ring),
+            );
+            let want_plain = refops::inkling::attn_decode_k8v4_opts(
+                &k_ring, &v_ring_plain, &m_ring_plain, &q, &bias, &mask[..=n_kv],
+                geo.nh, geo.hkv, n_kv, row0, kv_cap, SCALE,
+                true, false, None, None,
+            );
+            let k_bytes: Vec<u8> = k_ring.iter().map(|&b| b.to_ne_bytes()[0]).collect();
+            let kd = c.upload_bytes(&k_bytes);
+            let vd = c.upload_bytes(&v_ring);
+            let metad = upload_bits(c, &m_ring);
+            let pkv_pat_d = c.upload_f32(&pkv_pat_flat);
+            let pkv_idx_d = c.upload_bytes(&idx_ring);
+            let (qd, bd, md) = (c.upload_f32(&q), c.upload_f32(&bias), c.upload_f32(&mask));
+            let part = alloc_partials(c, geo, cap_grid, chunk_len);
+            let out = alloc_out(c, geo);
+            let dn = (len_src == Len::Device).then(|| c.upload_bytes(&i32_of(n_kv).to_le_bytes()));
+            let d_row0 = (row0 > 0 || kv_cap > n_kv).then(|| c.upload_bytes(&i32_of(row0).to_le_bytes()));
+            let st = AttnStrides {
+                k_s1: HEAD_DIM,
+                k_s2: kv_cap * HEAD_DIM,
+                v_s1: 64,
+                v_s2: kv_cap * 64,
+                m_s1: 12,
+                m_s2: kv_cap * 12,
+                q_s2: HEAD_DIM,
+                b_s2: geo.nh,
+            };
+            let k8v4_opts = inkling::K8v4Quality {
+                hk_rot: true,
+                hv_rot: false,
+                pkv_pat: Some(&pkv_pat_d),
+                pkv_idx: Some(&pkv_idx_d),
+                pkv_npat: None,
+            };
+            inkling::attn_decode_split(
+                &kd, &vd, Some(&metad), &qd, &bd, &md, &part, &out,
+                geo.nh, geo.hkv, cap_grid, dn.as_ref(), d_row0.as_ref(),
+                st, KvFormat::K8V4, Some(k8v4_opts), chunk_len, SCALE,
+                &c.gpu.streams.compute,
+            )
+            .expect("launch k8v4 pkv split");
+            c.gpu.streams.compute.synchronize().expect("sync");
+            let got = c.download_f32(out, geo.nh * HEAD_DIM, &c.gpu.streams.compute);
+            let tag = format!("attn_decode_split K8V4+PKV row0={row0} n_kv={n_kv} cap={kv_cap} len={len_src:?}");
+            report(&tag, &want_pkv, &got);
+            assert_parity(&want_pkv, &got, &tag);
+            let (_, sqnr_pkv) = cosine_sqnr(&want_f16, &got);
+            let (_, sqnr_plain) = cosine_sqnr(&want_f16, &want_plain);
+            eprintln!("[parity] {tag} vs f16: pkv_sqnr={sqnr_pkv:.2} dB vs plain_sqnr={sqnr_plain:.2} dB (matched={matched}, fallback={fallback})");
+            assert!(sqnr_pkv > sqnr_plain + 3.0, "{tag}: PKV SQNR {sqnr_pkv:.2} did not beat plain {sqnr_plain:.2}");
+        });
+    }
 }
 
 #[test]
@@ -460,6 +807,7 @@ fn attn_decode_extreme_inputs_match_refops() {
         inkling::attn_decode_split(
             &kd,
             &vd,
+            None,
             &qd,
             &bd,
             &md,
@@ -472,6 +820,7 @@ fn attn_decode_extreme_inputs_match_refops() {
             None,
             AttnStrides::contiguous(KvFormat::F16, geo.hkv, geo.nh),
             KvFormat::F16,
+            None,
             32,
             SCALE,
             &c.gpu.streams.compute,
@@ -579,6 +928,7 @@ fn check_append(fmt: KvFormat, cap: usize, total: usize, ring: KvRing, batch: us
                 let slot = InkKvSlot::e4m3_ring(&kq, &vq, cap, hkv, ring).expect("slot");
                 (slot, kq, vq)
             }
+            KvFormat::K8V4 => unreachable!("K8V4 uses qkvr_prep/prefill_kv_conv"),
         };
 
         // Batch-write the first `batch` tokens, then append the rest one at a
@@ -618,6 +968,7 @@ fn check_append(fmt: KvFormat, cap: usize, total: usize, ring: KvRing, batch: us
                             KvFormat::E4M3 => {
                                 dst[at] = refops::inkling::e4m3_encode(vals[src]);
                             }
+                            KvFormat::K8V4 => unreachable!("K8V4 uses qkvr_prep/prefill_kv_conv"),
                         }
                     }
                 }
