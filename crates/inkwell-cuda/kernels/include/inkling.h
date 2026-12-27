@@ -19,6 +19,7 @@
 // KV cache format id, matching `inkling::KvFormat` on the Rust side.
 #define INK_KV_F16 0
 #define INK_KV_E4M3 1
+#define INK_KV_K8V4 2
 
 // One KV cache pass. Pointer-passed so the Rust and C layouts only have to
 // agree field by field; `fmt` selects which payload pointer is live.
@@ -61,16 +62,21 @@ void inkwell_attn_decode_gqa3_exact(const void* k, const void* v,
 void inkwell_attn_decode_splitw(const void* k, const void* v, const float* q,
                                 const float* bias, const float* mask,
                                 float* part, int nh, int n_kv_head, int n_kv,
-                                const int* d_nkv, const int* d_row0, int k_s1, int k_s2, int v_s1,
-                                int v_s2, int q_s2, int b_s2, float scale,
-                                int chunk_len, int fmt, void* stream);
+                                const int* d_nkv, const int* d_row0, int k_s1,
+                                int k_s2, int v_s1, int v_s2,
+                                const void* meta, int m_s1, int m_s2,
+                                int q_s2, int b_s2, float scale,
+                                int chunk_len, int fmt, int hk_rot,
+                                const float* pkv_pat,
+                                const unsigned char* pkv_idx, void* stream);
 
 // Merge chunk partials: one CTA per query head, 128 threads. `nchunks` is the
 // launched grid width; the live count is recomputed from `n_kv` and
 // `chunk_len` so inactive chunks' stale partials are never summed.
 void inkwell_attn_decode_reduce(const float* part, const float* mask,
                                 float* out, int nh, int n_kv, const int* d_nkv,
-                                int nchunks, int chunk_len, void* stream);
+                                int nchunks, int chunk_len, int hv_rot,
+                                void* stream);
 
 // ---- exact f32-softmax prefill attention (kernels/inkling/inkling_prefill.cu) ----
 
@@ -78,7 +84,7 @@ void inkwell_attn_decode_reduce(const float* part, const float* mask,
 // One CTA per (KV head, 32-query block), 128 threads; every K/V tile is
 // reused by the three GQA query heads. The softmax denominator is f32 and
 // exact (no int8 QK, no quantized sum). q/out are [C][nh][128], K/V are
-// [n_kv_head][kv_cap][128] halves indexed `logical % swa_win` when swa_win>0,
+// [n_kv_head][kv_cap][128] halves indexed `logical % kv_cap` when swa_win>0,
 // `pos0 + row` is the absolute position of the first query.
 void inkwell_flash_prefill_gqa3(const void* k, const void* v, const float* q,
                                 float* out, int C, int pos0, int nh,
@@ -161,13 +167,23 @@ void inkwell_attn_qkvr_prep(
         const float* proj, int nmax, const float* dynkv,
         const float* kw, const float* vw, const float* qw, const float* rw,
         const float* tau, float* state, int k_region_off, int v_region_off,
-        float* out, const int* kvpos, void* kdst, void* vdst, int kvcap,
+        float* out, const int* kvpos, void* kdst, void* vdst, void* mdst, int kvcap,
         int hd, int nh, int hkv, int nrel,
         float conv_scale, float qk_thr, float rel_thr,
         const void* sink_w, const float* sink_inp, const void* sink_rel_bias,
         const void* sink_pos, const int* sink_dnkv,
         int sink_bias_off, int sink_ystride, int sink_nkv_static, int sink_ncols2,
-        int sink_mode, int sink_swa, int sink_rel_extent, void* stream);
+        int sink_mode, int sink_swa, int sink_rel_extent,
+        int hk_rot, int hv_rot, const float* pkv_pat,
+        unsigned char* pkv_idx, const int* pkv_npat, void* stream);
+
+// Online PatternKV-V4 K-means mining (M = 16 patterns/head, 4 iterations) on
+// post-conv RMS-normed V at prefill chunk 0 (pos0 == 0 && C >= 16).
+void inkwell_pf_k8v4_pkv_mine(const float* vproj, const float* dynkv,
+                              const float* vw, const float* state,
+                              float* pkv_pat, int* pkv_npat,
+                              int C, float conv_scale, int hd, int hkv,
+                              void* stream);
 
 // Loop controller: y[i] = (cur[i] - tanh(g3[ng+i]) * cur[i]) + tanh(g3[i]) * msg[i].
 void inkwell_ctrl_apply(const float* g3, const float* cur, const float* msg,

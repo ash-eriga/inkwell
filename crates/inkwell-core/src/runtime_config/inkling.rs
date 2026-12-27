@@ -1,4 +1,18 @@
+use std::ffi::OsStr;
+use crate::{ConfigError, Error};
 use super::{Inputs, Result};
+
+/// KV cache storage mode for Inkling (`INKWELL_KV`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InklingKvMode {
+    /// Choose FP16 when free VRAM fits with headroom, else fall back to K8V4.
+    #[default]
+    Auto,
+    /// Force FP16 KV cache.
+    F16,
+    /// Force K8V4 + H128-V4 quantized KV cache.
+    K8V4,
+}
 
 /// Graph switches.
 #[derive(Debug, Clone, Copy, Default)]
@@ -71,6 +85,29 @@ pub struct InklingProjectionPolicy {
     pub head_sf2: bool,
 }
 
+/// K8V4 KV-cache quality switches (`INKWELL_KVQ_HK`, `INKWELL_KVQ_HV`, `INKWELL_KVQ_PKV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InklingKvQualityPolicy {
+    /// Dual Hadamard `H128` rotation on keys and queries (default `true`).
+    pub kv_hk_rot: bool,
+    /// Online `PatternKV-V4` mining and residual quantization on values, opt-in via
+    /// `INKWELL_KVQ_PKV=1` (default `false`).
+    pub kv_pkv: bool,
+    /// `H128` rotation on values and attention output. Defaults to `true` unless
+    /// `INKWELL_KVQ_HV=0` or `kv_pkv` is `true` (always `false` when `kv_pkv` is `true`).
+    pub kv_hv_rot: bool,
+}
+
+impl Default for InklingKvQualityPolicy {
+    fn default() -> Self {
+        Self {
+            kv_hk_rot: true,
+            kv_pkv: false,
+            kv_hv_rot: true,
+        }
+    }
+}
+
 /// Startup switches for Inkling.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InklingConfigPolicy {
@@ -92,11 +129,51 @@ pub struct InklingConfigPolicy {
     pub rms_mul3: bool,
     /// Chunked Inkling prefill size in tokens; 0 disables the chunked path.
     pub prefill_chunk: usize,
+    /// KV cache mode from `INKWELL_KV` (`auto`, `fp16`/`f16`, or `k8v4`).
+    pub kv_mode: InklingKvMode,
+    /// K8V4 rotation and `PatternKV-V4` quality switches.
+    pub kv_quality_policy: InklingKvQualityPolicy,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let present = |key| input.present(key);
     let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=128)?.unwrap_or(128);
+    let kv_key = "INKWELL_KV";
+    let kv_mode = match input.0.get(OsStr::new(kv_key)).map(|raw| raw.to_str()) {
+        None | Some(Some("" | "auto")) => InklingKvMode::Auto,
+        Some(Some("f16" | "fp16")) => InklingKvMode::F16,
+        Some(Some("k8v4")) => InklingKvMode::K8V4,
+        _ => {
+            return Err(Error::Config(ConfigError::Invalid(format!(
+                "{kv_key}={:?}: expected auto, fp16, f16, or k8v4",
+                input.0.get(OsStr::new(kv_key))
+            ))));
+        }
+    };
+    let kv_opt_out = |key: &str| -> Result<bool> {
+        match input.0.get(OsStr::new(key)).map(|raw| raw.to_str()) {
+            None | Some(Some("1")) => Ok(true),
+            Some(Some("0")) => Ok(false),
+            _ => Err(Error::Config(ConfigError::Invalid(format!(
+                "{key}={:?}: expected 0 or 1",
+                input.0.get(OsStr::new(key))
+            )))),
+        }
+    };
+    let kv_opt_in = |key: &str| -> Result<bool> {
+        match input.0.get(OsStr::new(key)).map(|raw| raw.to_str()) {
+            None | Some(Some("0")) => Ok(false),
+            Some(Some("1")) => Ok(true),
+            _ => Err(Error::Config(ConfigError::Invalid(format!(
+                "{key}={:?}: expected 0 or 1",
+                input.0.get(OsStr::new(key))
+            )))),
+        }
+    };
+    let key_hadamard = kv_opt_out("INKWELL_KVQ_HK")?;
+    let kv_pkv = kv_opt_in("INKWELL_KVQ_PKV")?;
+    let val_hadamard_raw = kv_opt_out("INKWELL_KVQ_HV")?;
+    let val_hadamard = !kv_pkv && val_hadamard_raw;
     Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
@@ -132,5 +209,11 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                 },
                 rms_mul3: !present("INKWELL_NO_RMS_MUL3"),
                 prefill_chunk,
+                kv_mode,
+                kv_quality_policy: InklingKvQualityPolicy {
+                    kv_hk_rot: key_hadamard,
+                    kv_pkv,
+                    kv_hv_rot: val_hadamard,
+                },
             })
 }

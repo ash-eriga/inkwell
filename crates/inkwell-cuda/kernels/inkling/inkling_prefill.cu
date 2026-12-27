@@ -76,7 +76,7 @@ __global__ void __launch_bounds__(128) ink_flash_prefill_gqa3(
                 const int kr = idx >> 5;
                 const int d = (idx & 31) * 4;
                 const int logical = k0 + kr;
-                const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
+                const int slot = (swa_win > 0) ? (logical % kv_cap) : logical;
                 const uint2 packed = *(const uint2*)(Kh + (size_t)slot * kHd + d);
                 KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
                 KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));
@@ -146,7 +146,7 @@ __global__ void __launch_bounds__(128) ink_flash_prefill_gqa3(
                 const int kr = idx >> 5;
                 const int d = (idx & 31) * 4;
                 const int logical = k0 + kr;
-                const int slot = (swa_win > 0) ? (logical % swa_win) : logical;
+                const int slot = (swa_win > 0) ? (logical % kv_cap) : logical;
                 const uint2 packed = *(const uint2*)(Vh + (size_t)slot * kHd + d);
                 KVh[d][kr] = __ushort_as_half((unsigned short)(packed.x & 0xffffu));
                 KVh[d + 1][kr] = __ushort_as_half((unsigned short)(packed.x >> 16));

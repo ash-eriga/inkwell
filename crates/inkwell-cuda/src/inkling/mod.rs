@@ -34,14 +34,43 @@ pub const EXACT_MAX_NKV: usize = (48 * 1024 - 33_152) / 12 - 128;
 /// the crossover the Inkwell donor measured on the same shape.
 pub const SPLIT_MIN_NKV: usize = 320;
 
-/// KV cache payload format. The Inkling ports keep exactly these two
-/// (DESIGN §6.5); INT8/E5M2/K8V4 are not ported.
+/// K8V4 rotation and `PatternKV-V4` buffers passed to K8V4 prep and attention kernels.
+#[derive(Debug, Clone, Copy)]
+pub struct K8v4Quality<'a> {
+    /// Apply normalized `H128` to keys before INT8 quant and to queries before attention.
+    pub hk_rot: bool,
+    /// Apply normalized `H128` to values before UINT4 quant and inverse `H128` to attention output.
+    pub hv_rot: bool,
+    /// Mined `PatternKV-V4` centroids (`[hkv][16][128]` f32).
+    pub pkv_pat: Option<&'a DeviceSlice>,
+    /// Per-row `PatternKV-V4` pattern ids (`[hkv][cap]` u8; `255` = raw V).
+    pub pkv_idx: Option<&'a DeviceSlice>,
+    /// Per-head active pattern counts (`[hkv]` i32).
+    pub pkv_npat: Option<&'a DeviceSlice>,
+}
+
+impl Default for K8v4Quality<'_> {
+    fn default() -> Self {
+        Self {
+            hk_rot: true,
+            hv_rot: true,
+            pkv_pat: None,
+            pkv_idx: None,
+            pkv_npat: None,
+        }
+    }
+}
+
+/// KV cache payload format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvFormat {
     /// IEEE binary16, the exact default.
     F16,
     /// `E4M3FN`: 4 exponent bits, 3 mantissa, saturating at 448.
     E4M3,
+    /// K8V4 + H128-V4: symmetric int8 keys, H128-rotated packed uint4 values,
+    /// and 6 fp16 metadata values per row (`[ksc0, ksc1, vsc0, vmn0, vsc1, vmn1]`).
+    K8V4,
 }
 
 impl KvFormat {
@@ -51,19 +80,20 @@ impl KvFormat {
         match self {
             Self::F16 => 0,
             Self::E4M3 => 1,
+            Self::K8V4 => 2,
         }
     }
 
-    /// Bytes per head-dim element in this format.
+    /// Bytes per head-dim element for keys in this format.
     #[must_use]
     pub fn elem_bytes(self) -> usize {
         match self {
             Self::F16 => 2,
-            Self::E4M3 => 1,
+            Self::E4M3 | Self::K8V4 => 1,
         }
     }
 
-    /// Bytes of one head row (`HEAD_DIM` elements).
+    /// Bytes of one key head row (`HEAD_DIM` elements).
     #[must_use]
     pub fn row_bytes(self) -> usize {
         HEAD_DIM * self.elem_bytes()
@@ -177,9 +207,9 @@ impl InkKvSlot {
     }
 }
 
-/// Strides of one attention view: K/V in bytes (format dependent), Q and bias
-/// in f32 elements. The byte form is what lets the same kernel read FP16 and
-/// E4M3 rows.
+/// Strides of one attention view: K/V/meta in bytes (format dependent), Q and
+/// bias in f32 elements. The byte form is what lets the same kernel read FP16,
+/// E4M3, and K8V4 rows.
 #[derive(Debug, Clone, Copy)]
 pub struct AttnStrides {
     /// K row stride, bytes.
@@ -190,6 +220,10 @@ pub struct AttnStrides {
     pub v_s1: usize,
     /// V head stride, bytes.
     pub v_s2: usize,
+    /// K8V4 metadata row stride, bytes (`0` for F16/E4M3).
+    pub m_s1: usize,
+    /// K8V4 metadata head stride, bytes (`0` for F16/E4M3).
+    pub m_s2: usize,
     /// Q head stride, f32 elements.
     pub q_s2: usize,
     /// Bias head stride, f32 elements.
@@ -198,17 +232,34 @@ pub struct AttnStrides {
 
 impl AttnStrides {
     /// Strides for a `[n_kv][n_kv_head][HEAD_DIM]` KV cache (fp16 halves or
-    /// E4M3 bytes per element), a `[nh][HEAD_DIM]` query and a `[n_kv][nh]`
-    /// bias: the layout the decode kernels address as
-    /// `K[row * k_s1 + head * k_s2 + dim]`.
+    /// E4M3 bytes per element, or K8V4 int8 K / packed uint4 V / 6 fp16 meta),
+    /// a `[nh][HEAD_DIM]` query and a `[n_kv][nh]` bias: the layout the decode
+    /// kernels address as `K[row * k_s1 + head * k_s2 + dim]`.
     #[must_use]
     pub fn contiguous(fmt: KvFormat, n_kv_head: usize, nh: usize) -> Self {
+        if fmt == KvFormat::K8V4 {
+            let k_head = HEAD_DIM;
+            let v_head = HEAD_DIM / 2;
+            let m_head = 6 * 2;
+            return Self {
+                k_s1: n_kv_head * k_head,
+                k_s2: k_head,
+                v_s1: n_kv_head * v_head,
+                v_s2: v_head,
+                m_s1: n_kv_head * m_head,
+                m_s2: m_head,
+                q_s2: HEAD_DIM,
+                b_s2: nh,
+            };
+        }
         let (row, head) = (n_kv_head * fmt.row_bytes(), fmt.row_bytes());
         Self {
             k_s1: row,
             k_s2: head,
             v_s1: row,
             v_s2: head,
+            m_s1: 0,
+            m_s2: 0,
             q_s2: HEAD_DIM,
             b_s2: nh,
         }

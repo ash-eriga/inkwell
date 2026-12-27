@@ -178,7 +178,14 @@ fn choose_context(cfg: &mut UserConfig, title: &str) -> io::Result<bool> {
             format!("Qwen4 NVFP4 · {:.1} MiB host KV + bounded VRAM cache",
                 f64::from(u32::try_from(ctx * 5760).expect("context bound")) / 1_048_576.0)
         } else if qwen { format!("Qwen4 FP16 · {} MiB VRAM KV", ctx * 20_480 / 1_048_576) }
-        else { "Inkling · confirm available memory for this context".into() };
+        else {
+            let prefill_chunk = inkwell_core::runtime_config::RuntimeConfig::global()
+                .map_or(128, |rc| rc.inkling().prefill_chunk);
+            let icfg = inkwell_core::InklingConfig::inkling2_mini();
+            let fp16_mib = inkwell_core::inkling_kv_bytes(&icfg, ctx, prefill_chunk) / 1_048_576;
+            let k8v4_mib = inkwell_core::inkling_kv_bytes_k8v4(&icfg, ctx, prefill_chunk) / 1_048_576;
+            format!("Inkling FP16 · {fp16_mib} MiB VRAM KV (K8V4 auto · {k8v4_mib} MiB)")
+        };
         (format!("{}K", ctx / 1024), desc)
     });
     let default = CONTEXTS.iter().position(|&ctx| ctx == cfg.defaults.ctx).unwrap_or(1);

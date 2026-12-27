@@ -1,3 +1,4 @@
+use inkwell_core::runtime_config::InklingKvMode;
 use inkwell_core::{InklingConfig, Result};
 use inkwell_cuda::{inkling as ink, sys, CudaStream, DeviceSlice, PinnedBlock, PinnedRing};
 use super::InklingEngine;
@@ -55,10 +56,41 @@ pub(super) struct Scratch {
                             // [xh: k][t: 8n][ctr: 512] (5 attn + wo)
 }
 
-/// KV arenas per visit slot: F16, head-major `[8][cap][128]`.
-/// The per-visit KV arenas: K/V device buffers, per-slot caps, total
-/// allocated bytes.
-pub(super) type KvArenas = (Vec<ink::InkKvSlot>, Vec<DeviceSlice>, Vec<DeviceSlice>, Vec<usize>, usize);
+/// KV arenas per visit slot, head-major `[8][cap][128]`.
+pub(super) struct KvArenas {
+    pub(super) kv_k: Vec<DeviceSlice>,
+    pub(super) kv_v: Vec<DeviceSlice>,
+    pub(super) kv_m: Vec<DeviceSlice>,
+    pub(super) kv_pkv_pat: Vec<DeviceSlice>,
+    pub(super) kv_pkv_idx: Vec<DeviceSlice>,
+    pub(super) kv_pkv_npat: Vec<DeviceSlice>,
+    pub(super) kv_cap: Vec<usize>,
+    pub(super) total_bytes: usize,
+}
+
+/// Select the runtime Inkling KV cache format given available VRAM headroom.
+pub(super) fn select_kv_format(
+    mode: InklingKvMode,
+    fp16_bytes: usize,
+    free_vram: usize,
+    reserve_bytes: usize,
+) -> ink::KvFormat {
+    match mode {
+        InklingKvMode::F16 => ink::KvFormat::F16,
+        InklingKvMode::K8V4 => ink::KvFormat::K8V4,
+        InklingKvMode::Auto => {
+            if fp16_bytes
+                .saturating_add(reserve_bytes)
+                .saturating_add(768 << 20)
+                <= free_vram
+            {
+                ink::KvFormat::F16
+            } else {
+                ink::KvFormat::K8V4
+            }
+        }
+    }
+}
 
 pub(super) fn position_fits_context(runtime: usize, training: usize, pos: usize) -> bool {
     pos < runtime.min(training)
@@ -84,38 +116,145 @@ pub(super) fn position_checks_allocated_and_training_context() {
     assert!(!position_fits_context(16384, 8192, 8192));
 }
 
-pub(super) fn build_kv(cfg: &InklingConfig, max_ctx: usize) -> Result<KvArenas> {
-    let mut slots = Vec::new();
+pub(super) fn kv_slot_floats(cap: usize) -> usize {
+    cap * 4 * 128 + 64
+}
+
+pub(super) fn build_kv(
+    cfg: &InklingConfig,
+    max_ctx: usize,
+    prefill_chunk: usize,
+    kv_fmt: ink::KvFormat,
+    kv_pkv: bool,
+) -> Result<KvArenas> {
+    let swa_cap = inkwell_core::inkling_swa_cap(cfg, max_ctx, prefill_chunk);
     let mut ks = Vec::new();
     let mut vs = Vec::new();
+    let mut ms = Vec::new();
+    let mut pkv_pats = Vec::new();
+    let mut pkv_idxs = Vec::new();
+    let mut pkv_npats = Vec::new();
     let mut caps = Vec::new();
     let mut total = 0usize;
+    let null_stream: sys::cudaStream_t = std::ptr::null_mut();
     for (layer, _pass) in cfg.visits() {
         let swa = !cfg.is_full_attn(layer);
-        // SWA windows are stored compactly at absolute rows (the fused prep
-        // appends at row = pos), so SWA slots need full-context rows too and
-        // the attention reads the live window through a row-offset view.
-        let cap = max_ctx;
-        // the f16 KV data occupies the first half of the f32 arena; the 64
-        // f32 of slack keep the h=7 sink row (row nkv) inside the allocation
-        let floats = cap * if swa { 4 } else { 8 } * 128 + if swa { 64 } else { 0 };
-        let k = alloc_f32(floats)?;
-        let v = alloc_f32(floats)?;
-        // the attention sink reads the row just past n_kv; cudaMalloc memory is
-        // uninitialized, so zero the arenas or the sink logit/vec are garbage
-        let null_stream: sys::cudaStream_t = std::ptr::null_mut();
-        sys::memset_async(k.as_ptr().cast(), 0, floats * 4, null_stream)?;
-        sys::memset_async(v.as_ptr().cast(), 0, floats * 4, null_stream)?;
-        let ring = if swa { ink::KvRing::Wrap } else { ink::KvRing::Compact };
-        slots.push(ink::InkKvSlot::f16_ring(&k, &v, cap, 8, ring)?);
-        ks.push(k);
-        vs.push(v);
-        caps.push(cap);
-        total += 2 * floats * 2;
+        let cap = if swa { swa_cap } else { max_ctx };
+        if kv_fmt == ink::KvFormat::K8V4 {
+            let k_bytes = (cap * 8 * 128 + 128).max(256);
+            let v_bytes = (cap * 8 * 64 + 64).max(256);
+            let m_bytes = (cap * 8 * 12 + 12).max(256);
+            let k = alloc_bytes(k_bytes)?;
+            let v = alloc_bytes(v_bytes)?;
+            let m = alloc_bytes(m_bytes)?;
+            sys::memset_async(k.as_ptr().cast(), 0, k.len(), null_stream)?;
+            sys::memset_async(v.as_ptr().cast(), 0, v.len(), null_stream)?;
+            sys::memset_async(m.as_ptr().cast(), 0, m.len(), null_stream)?;
+            total += k.len() + v.len() + m.len();
+            ks.push(k);
+            vs.push(v);
+            ms.push(m);
+            if kv_pkv {
+                let pat = alloc_bytes(8 * 16 * 128 * 4)?;
+                let idx = alloc_bytes((cap * 8).max(256))?;
+                let npat = alloc_bytes(256)?;
+                sys::memset_async(pat.as_ptr().cast(), 0, pat.len(), null_stream)?;
+                sys::memset_async(idx.as_ptr().cast(), 255, idx.len(), null_stream)?;
+                sys::memset_async(npat.as_ptr().cast(), 0, npat.len(), null_stream)?;
+                total += pat.len() + idx.len() + npat.len();
+                pkv_pats.push(pat);
+                pkv_idxs.push(idx);
+                pkv_npats.push(npat);
+            }
+            caps.push(cap);
+        } else {
+            // the f16 KV data occupies cap * 8 * 128 halves (cap * 4 * 128 f32);
+            // the 64 f32 of slack keep the h=7 sink row (row nkv) inside the allocation
+            let floats = kv_slot_floats(cap);
+            let k = alloc_f32(floats)?;
+            let v = alloc_f32(floats)?;
+            // the attention sink reads the row just past n_kv; cudaMalloc memory is
+            // uninitialized, so zero the arenas or the sink logit/vec are garbage
+            sys::memset_async(k.as_ptr().cast(), 0, floats * 4, null_stream)?;
+            sys::memset_async(v.as_ptr().cast(), 0, floats * 4, null_stream)?;
+            ks.push(k);
+            vs.push(v);
+            caps.push(cap);
+            total += 2 * floats * 4;
+        }
     }
-    let null_stream: sys::cudaStream_t = std::ptr::null_mut();
     sys::stream_sync(null_stream)?;
-    Ok((slots, ks, vs, caps, total))
+    Ok(KvArenas {
+        kv_k: ks,
+        kv_v: vs,
+        kv_m: ms,
+        kv_pkv_pat: pkv_pats,
+        kv_pkv_idx: pkv_idxs,
+        kv_pkv_npat: pkv_npats,
+        kv_cap: caps,
+        total_bytes: total,
+    })
+}
+
+#[test]
+pub(super) fn build_kv_sizing_matches_inkling_kv_bytes() {
+    let cfg = InklingConfig::inkling2_mini();
+    for (max_ctx, prefill_chunk) in [(32_768, 128), (512, 128), (32_768, 0), (16_384, 64)] {
+        let swa_cap = inkwell_core::inkling_swa_cap(&cfg, max_ctx, prefill_chunk);
+        let total_f16: usize = cfg
+            .visits()
+            .map(|(layer, _)| {
+                let cap = if cfg.is_full_attn(layer) { max_ctx } else { swa_cap };
+                2 * kv_slot_floats(cap) * 4
+            })
+            .sum();
+        assert_eq!(total_f16, inkwell_core::inkling_kv_bytes(&cfg, max_ctx, prefill_chunk));
+        let total_k8v4: usize = cfg
+            .visits()
+            .map(|(layer, _)| {
+                let cap = if cfg.is_full_attn(layer) { max_ctx } else { swa_cap };
+                (cap * 8 * 128 + 128).max(256)
+                    + (cap * 8 * 64 + 64).max(256)
+                    + (cap * 8 * 12 + 12).max(256)
+                    + 8 * 16 * 128 * 4
+                    + (cap * 8).max(256)
+                    + 256
+            })
+            .sum();
+        assert_eq!(total_k8v4, inkwell_core::inkling_kv_bytes_k8v4(&cfg, max_ctx, prefill_chunk));
+    }
+}
+
+#[test]
+pub(super) fn select_kv_format_respects_mode_and_vram() {
+    let cfg = InklingConfig::inkling2_mini();
+    let reserve = 1504usize << 20;
+    let fp16_64k = inkwell_core::inkling_kv_bytes(&cfg, 65_536, 128);
+    let fp16_32k = inkwell_core::inkling_kv_bytes(&cfg, 32_768, 128);
+    // Explicit modes override VRAM headroom.
+    assert_eq!(select_kv_format(InklingKvMode::F16, fp16_64k, 0, reserve), ink::KvFormat::F16);
+    assert_eq!(
+        select_kv_format(InklingKvMode::K8V4, fp16_32k, 24 << 30, reserve),
+        ink::KvFormat::K8V4
+    );
+    // Auto chooses FP16 when reserve + 768 MiB headroom fits, else K8V4.
+    assert_eq!(
+        select_kv_format(
+            InklingKvMode::Auto,
+            fp16_32k,
+            fp16_32k + reserve + (768 << 20),
+            reserve,
+        ),
+        ink::KvFormat::F16
+    );
+    assert_eq!(
+        select_kv_format(InklingKvMode::Auto, fp16_64k, 6 << 30, reserve),
+        ink::KvFormat::K8V4
+    );
+    assert_eq!(
+        select_kv_format(InklingKvMode::Auto, fp16_32k, 4 << 30, reserve),
+        ink::KvFormat::K8V4
+    );
 }
 
 /// Device allocation zeroed once (for the all-zero additive mask).

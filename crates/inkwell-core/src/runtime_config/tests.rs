@@ -106,3 +106,111 @@ fn inkling_prefill_chunk_is_bounded() {
     let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "129")]).expect_err("over max");
     assert!(err.to_string().contains("INKWELL_INK_PREFILL_CHUNK"));
 }
+
+#[test]
+fn inkling_kv_mode_parses_and_rejects_unknown_values() {
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert_eq!(defaults.inkling().kv_mode, InklingKvMode::Auto);
+    for (raw, want) in [
+        ("", InklingKvMode::Auto),
+        ("auto", InklingKvMode::Auto),
+        ("f16", InklingKvMode::F16),
+        ("fp16", InklingKvMode::F16),
+        ("k8v4", InklingKvMode::K8V4),
+    ] {
+        let cfg = RuntimeConfig::from_pairs([("INKWELL_KV", raw)]).expect("valid INKWELL_KV");
+        assert_eq!(cfg.inkling().kv_mode, want, "raw={raw:?}");
+    }
+    let err = RuntimeConfig::from_pairs([("INKWELL_KV", "int8")]).expect_err("bad INKWELL_KV");
+    assert!(matches!(err, Error::Config(_)), "expected Error::Config, got {err:?}");
+    assert!(err.to_string().contains("INKWELL_KV"));
+    assert!(err.to_string().contains("int8"));
+    assert!(unknown_env_warnings_from(["INKWELL_KV"]).is_empty());
+}
+
+#[test]
+fn inkling_kv_quality_policy_defaults_and_interactions() {
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert_eq!(
+        defaults.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: true,
+            kv_pkv: false,
+            kv_hv_rot: true,
+        }
+    );
+    // Explicit INKWELL_KVQ_HV=0 turns off H128-V4 while keeping H128-K8 enabled.
+    let without_val_rot = RuntimeConfig::from_pairs([("INKWELL_KVQ_HV", "0")]).expect("no hv");
+    assert_eq!(
+        without_val_rot.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: true,
+            kv_pkv: false,
+            kv_hv_rot: false,
+        }
+    );
+    // Opt-in PatternKV-V4 forces kv_hv_rot=false.
+    let pkv = RuntimeConfig::from_pairs([("INKWELL_KVQ_PKV", "1")]).expect("pkv");
+    assert_eq!(
+        pkv.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: true,
+            kv_pkv: true,
+            kv_hv_rot: false,
+        }
+    );
+    // When PatternKV-V4 is enabled, hv_rot stays false even if INKWELL_KVQ_HV=1.
+    let pkv_forces_hv_off = RuntimeConfig::from_pairs([
+        ("INKWELL_KVQ_PKV", "1"),
+        ("INKWELL_KVQ_HV", "1"),
+    ])
+    .expect("pkv forces hv off");
+    assert_eq!(
+        pkv_forces_hv_off.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: true,
+            kv_pkv: true,
+            kv_hv_rot: false,
+        }
+    );
+    // Explicit INKWELL_KVQ_PKV=0 keeps the default Dual Hadamard configuration.
+    let no_pkv = RuntimeConfig::from_pairs([("INKWELL_KVQ_PKV", "0")]).expect("no pkv");
+    assert_eq!(
+        no_pkv.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: true,
+            kv_pkv: false,
+            kv_hv_rot: true,
+        }
+    );
+    // INKWELL_KVQ_HK=0 disables dual Hadamard on K/Q orthogonally.
+    let without_key_rot = RuntimeConfig::from_pairs([("INKWELL_KVQ_HK", "0")]).expect("no hk");
+    assert_eq!(
+        without_key_rot.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: false,
+            kv_pkv: false,
+            kv_hv_rot: true,
+        }
+    );
+    // Disabling both INKWELL_KVQ_HK and INKWELL_KVQ_HV selects naive K8V4.
+    let naive = RuntimeConfig::from_pairs([
+        ("INKWELL_KVQ_HK", "0"),
+        ("INKWELL_KVQ_HV", "0"),
+    ])
+    .expect("naive k8v4");
+    assert_eq!(
+        naive.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: false,
+            kv_pkv: false,
+            kv_hv_rot: false,
+        }
+    );
+    for key in ["INKWELL_KVQ_HK", "INKWELL_KVQ_HV", "INKWELL_KVQ_PKV"] {
+        let err = RuntimeConfig::from_pairs([(key, "bad")]).expect_err("invalid kvq");
+        assert!(matches!(err, Error::Config(_)), "expected Error::Config, got {err:?}");
+        assert!(err.to_string().contains(key));
+        assert!(unknown_env_warnings_from([key]).is_empty());
+    }
+}

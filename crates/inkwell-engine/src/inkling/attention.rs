@@ -7,15 +7,24 @@ use super::staging::{ST_TAU, ST_NKV, ST_KVOFF};
 use super::helpers::ATTN_SCALE;
 
 impl InklingEngine {
+    /// Context limit across full-attention visits (excluding wrapped SWA rings).
+    pub(super) fn context_cap(&self) -> usize {
+        self.visits
+            .iter()
+            .zip(&self.kv_cap)
+            .filter(|((layer, _), _)| self.cfg.is_full_attn(*layer))
+            .map(|(_, &c)| c)
+            .fold(self.max_ctx, usize::min)
+    }
 
     /// Attention segment: staged inputs (+tau) -> five projections -> dynamic
-    /// taps -> fused prep -> split attention (live `n_kv` through `nkv_dev`)
-    /// -> wo projection -> post-conv into the device residual.
+    /// taps -> fused prep -> split attention (live `n_kv` through `nkv_dev`,
+    /// ring start `row0` through `kvoff_dev` for SWA) -> wo projection ->
+    /// post-conv into the device residual.
     ///
-    /// `use_dnk` selects the graph-stable form (capacity grid, live `n_kv`
-    /// through `nkv_dev`, K/V from row 0); the SWA path runs directly with
-    /// the live length and a K/V view offset by the window start, because
-    /// the offset changes every token and would freeze into a capture.
+    /// `use_dnk` selects the graph-stable form (capacity grid and live `n_kv`
+    /// through `nkv_dev`). SWA always uses the full ring buffer with `d_row0`
+    /// through split attention.
     #[allow(
         clippy::too_many_lines,
         clippy::fn_params_excessive_bools,
@@ -32,7 +41,6 @@ impl InklingEngine {
         bstride: usize,
         nkv_live: usize,
         use_dnk: bool,
-        kv_off: usize,
     ) -> Result<()> {
         let stream = &self.stream;
         let kin = if shared_swa { &self.sc.in0 } else { &self.sc.in1 };
@@ -49,7 +57,15 @@ impl InklingEngine {
         let nkv_ref = if self.token_mode { &tok_nkv } else { &self.nkv_dev };
         let kvoff_ref = if self.token_mode { &tok_kvoff } else { &self.kvoff_dev };
         if !self.token_mode {
-            if !is_swa {
+            if is_swa {
+                sys::memcpy_async(
+                    self.kvoff_dev.as_ptr().cast(),
+                    self.stage.src(ST_KVOFF).cast(),
+                    4,
+                    sys::MEMCPY_H2D,
+                    stream.raw(),
+                )?;
+            } else {
                 sys::memcpy_async(
                     self.sc.tau_dev.as_ptr().cast(),
                     self.stage.src(ST_TAU).cast(),
@@ -66,15 +82,6 @@ impl InklingEngine {
                     sys::MEMCPY_H2D,
                     stream.raw(),
                 )?;
-                if is_swa {
-                    sys::memcpy_async(
-                        self.kvoff_dev.as_ptr().cast(),
-                        self.stage.src(ST_KVOFF).cast(),
-                        4,
-                        sys::MEMCPY_H2D,
-                        stream.raw(),
-                    )?;
-                }
             }
         }
         let g = &self.ws.glue[layer_ix];
@@ -171,6 +178,15 @@ impl InklingEngine {
             swa: i32::try_from(self.cfg.swa).unwrap_or(0),
             rel_extent: usize::try_from(self.cfg.rel_extent).unwrap_or(0),
         };
+        let is_k8v4 = self.kv_fmt == ink::KvFormat::K8V4;
+        let meta_opt = is_k8v4.then(|| &self.kv_m[v]);
+        let k8v4_opt = is_k8v4.then(|| ink::K8v4Quality {
+            hk_rot: self.kv_hk_rot,
+            hv_rot: self.kv_hv_rot,
+            pkv_pat: self.kv_pkv.then(|| &self.kv_pkv_pat[v]),
+            pkv_idx: self.kv_pkv.then(|| &self.kv_pkv_idx[v]),
+            pkv_npat: self.kv_pkv.then(|| &self.kv_pkv_npat[v]),
+        });
         ink::attn_qkvr_prep(
             &self.sc.qkvr_proj,
             3072,
@@ -187,6 +203,7 @@ impl InklingEngine {
             &self.sc.pos_dev,
             Some(&self.kv_k[v]),
             Some(&self.kv_v[v]),
+            meta_opt,
             cap,
             128,
             24,
@@ -196,33 +213,56 @@ impl InklingEngine {
             self.cfg.qk_clip,
             self.cfg.rel_clip,
             Some(sink),
+            k8v4_opt,
             stream,
         )?;
         let q_dev = erng(&self.sc.qkvr_out, 0, 3072);
         let bias = erng(&self.sc.qkvr_out, 5504, 24 * bstride);
-        // SWA reads the live window through a row-offset view; full slots
-        // read from row 0 with the live length behind `nkv_dev`
-        let k_view = self.kv_k[v].range(kv_off, self.kv_k[v].len() - kv_off);
-        let v_view = self.kv_v[v].range(kv_off, self.kv_v[v].len() - kv_off);
-        let st = ink::AttnStrides {
-            k_s1: 256,
-            k_s2: cap * 256,
-            v_s1: 256,
-            v_s2: cap * 256,
-            q_s2: 128,
-            b_s2: bstride,
+        let st = if is_k8v4 {
+            ink::AttnStrides {
+                k_s1: 128,
+                k_s2: cap * 128,
+                v_s1: 64,
+                v_s2: cap * 64,
+                m_s1: 12,
+                m_s2: cap * 12,
+                q_s2: 128,
+                b_s2: bstride,
+            }
+        } else {
+            ink::AttnStrides {
+                k_s1: 256,
+                k_s2: cap * 256,
+                v_s1: 256,
+                v_s2: cap * 256,
+                m_s1: 0,
+                m_s2: 0,
+                q_s2: 128,
+                b_s2: bstride,
+            }
         };
-        // A captured compact SWA window can move after capture. Only split
-        // attention consumes the live device offset; keep that graph topology
-        // even when the window still starts at row zero.
-        let nkv_arg = if use_dnk { cap } else { nkv_live };
-        if (use_dnk && is_swa)
+        // SWA always uses the full wrapped ring via split attention with the
+        // live ring start in `d_row0` (never slice `kv_k`/`kv_v` or dispatch
+        // `attn_decode_exact`, which cannot wrap modulo `cap`). K8V4 also
+        // requires the split path (for K8V4 decode + inverse H128 reduce).
+        let nkv_arg = if use_dnk {
+            if is_swa {
+                (self.cfg.swa as usize).min(self.max_ctx)
+            } else {
+                cap
+            }
+        } else {
+            nkv_live
+        };
+        if is_k8v4
+            || is_swa
             || inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.attn_split)
             || nkv_arg > ink::EXACT_MAX_NKV
         {
             ink::attn_decode_split(
-                &k_view,
-                &v_view,
+                &self.kv_k[v],
+                &self.kv_v[v],
+                meta_opt,
                 &q_dev,
                 &bias,
                 &self.sc.zeros,
@@ -232,17 +272,18 @@ impl InklingEngine {
                 8,
                 nkv_arg,
                 if use_dnk { Some(nkv_ref) } else { None },
-                if use_dnk && is_swa { Some(kvoff_ref) } else { None },
+                if is_swa { Some(kvoff_ref) } else { None },
                 st,
-                ink::KvFormat::F16,
+                self.kv_fmt,
+                k8v4_opt,
                 512,
                 ATTN_SCALE,
                 stream,
             )?;
         } else {
             ink::attn_decode_exact(
-                &k_view,
-                &v_view,
+                &self.kv_k[v],
+                &self.kv_v[v],
                 &q_dev,
                 &bias,
                 &self.sc.zeros,
