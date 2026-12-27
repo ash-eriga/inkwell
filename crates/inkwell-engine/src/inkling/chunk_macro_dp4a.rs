@@ -264,10 +264,17 @@ impl InklingEngine {
             let xh_gu_gemm = ch.xh_rows.range(0, dp4a_xh_elems(m, EMB) * 4);
             let t_g = slab(&ch.t_rows, 0, m * n_mid);
             let t_u = slab(&ch.t_rows, m * n_mid, m * n_mid);
-            exl3::had_in_pf(&x_s, &g_suh, &xh_gu_had, m, EMB, &self.stream)?;
-            exl3::gemm_pf(&g_trel, &xh_gu_gemm, &t_g, m, EMB, n_mid, g.gate.rate, &self.stream)?;
-            exl3::had_in_pf(&x_s, &u_suh, &xh_gu_had, m, EMB, &self.stream)?;
-            exl3::gemm_pf(&u_trel, &xh_gu_gemm, &t_u, m, EMB, n_mid, g.up.rate, &self.stream)?;
+            for (suh, trel, t, rate) in [
+                (&g_suh, &g_trel, &t_g, g.gate.rate),
+                (&u_suh, &u_trel, &t_u, g.up.rate),
+            ] {
+                // One kernel for Hadamard + Q8 quantization; `false` enqueues nothing.
+                let src = exl3::PfInput::Had(&x_s, suh);
+                if !exl3::try_pf_fused(src, trel, &xh_gu_gemm, t, None, m, EMB, n_mid, rate, &self.stream)? {
+                    exl3::had_in_pf(&x_s, suh, &xh_gu_had, m, EMB, &self.stream)?;
+                    exl3::gemm_pf(trel, &xh_gu_gemm, t, m, EMB, n_mid, rate, &self.stream)?;
+                }
+            }
 
             let xh_dn_had = slab(&ch.xh_rows, 0, m * n_mid);
             let xh_dn_gemm = ch.xh_rows.range(0, dp4a_xh_elems(m, n_mid) * 4);

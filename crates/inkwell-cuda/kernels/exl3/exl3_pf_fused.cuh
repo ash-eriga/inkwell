@@ -246,4 +246,255 @@ static void launch_fused(const uint32_t* trel, const int8_t* x, const float2* dx
                           256, 0, st>>>(trel, x, dx, t, n, k, m);
 }
 
+// One group of four consecutive trellis windows. The primary template covers
+// the paired rates (KA 2..5, hk == 0) with compile-time geometry; all four
+// windows come out of one funnel shift.
+template <int KA>
+struct Window {
+    static constexpr int NW = 2;
+    int m0, m1, d;
+    __device__ __forceinline__ static int words(int, int) { return exl3::words_of(KA, 0); }
+    __device__ __forceinline__ void init(int c, int p, int, int) { geo<KA>(c, p, m0, m1, d); }
+    __device__ __forceinline__ void load(const uint32_t* ring, unsigned (&r)[NW]) const {
+        r[0] = __ldg(ring + m0);
+        r[1] = __ldg(ring + m1);
+    }
+    __device__ __forceinline__ void decode(const unsigned (&r)[NW], int, int,
+                                           unsigned (&v)[4]) const {
+        const unsigned a = __funnelshift_l(r[1], r[0], d);
+        v[0] = q8_fast(a >> 16);
+        v[1] = q8_fast(a >> (16 - KA));
+        v[2] = q8_fast(a >> (16 - 2 * KA));
+        v[3] = q8_fast(a >> (16 - 3 * KA));
+    }
+};
+
+// Runtime-rate fallback (hk == 1 or ka == 6). Groups start at a multiple of
+// four, so the windows sit at column-independent offsets 0, ka+hk, 2ka+hk and
+// 3ka+2hk below the group top. The group spans at most 36 bits, hence three
+// circular ring words always cover it; windows 2,3 use a second funnel shift.
+template <>
+struct Window<0> {
+    static constexpr int NW = 3;
+    int m0, m1, m2, d;
+    __device__ __forceinline__ static int words(int ka, int hk) { return exl3::words_of(ka, hk); }
+    __device__ __forceinline__ void init(int c, int p, int ka, int hk) {
+        const int nw = exl3::words_of(ka, hk);
+        const int b = exl3::bstart(32 * (c & 7) + 8 * p + 4 * (c >> 3), ka, hk, nw * 32);
+        m0 = b >> 5;
+        m1 = m0 + 1 == nw ? 0 : m0 + 1;
+        m2 = m1 + 1 == nw ? 0 : m1 + 1;
+        d = b & 31;
+    }
+    __device__ __forceinline__ void load(const uint32_t* ring, unsigned (&r)[NW]) const {
+        r[0] = __ldg(ring + m0);
+        r[1] = __ldg(ring + m1);
+        r[2] = __ldg(ring + m2);
+    }
+    __device__ __forceinline__ void decode(const unsigned (&r)[NW], int ka, int hk,
+                                           unsigned (&v)[4]) const {
+        const int s1 = ka + hk;
+        const int e = d + 2 * ka + hk;
+        const bool next = e >= 32;
+        const unsigned a = __funnelshift_l(r[1], r[0], d);
+        const unsigned b = __funnelshift_l(next ? r[2] : r[1], next ? r[1] : r[0], e & 31);
+        v[0] = q8_fast(a >> 16);
+        v[1] = q8_fast(a >> (16 - s1));
+        v[2] = q8_fast(b >> 16);
+        v[3] = q8_fast(b >> (16 - s1));
+    }
+};
+
+// Fused trellis decode + DP4A GEMM over the row-major q8 plane (`xq` is
+// [m][tk/2][8] words, `xs` is [m][tk/2] {scale, scale * sum}).
+//
+// Four warps of 4x8 lanes; a warp owns BM/4 rows by all 64 columns and a lane
+// owns RM x 8 outputs (8x8 at BM=128, 4x8 at BM=64). Every LDS.128 of a warp
+// covers each bank with one address: X rows are contiguous, and the W panel
+// keeps column quads {8t..8t+3} at 4t and {8t+4..8t+7} at 48+4t. The offset of
+// 48 (not 32) also makes the 32-column staging stores conflict-free.
+//
+// `trel` ring rate: KA != 0 fixes (KA, hk = 0); KA == 0 reads (ka, hk).
+// `out` must be 16-byte aligned with n = 16 * tn a multiple of 64.
+template <int BM, int KA>
+__global__ void __launch_bounds__(128, BM == 128 ? 2 : 3) gemm_tile_q8(
+    const uint32_t* __restrict__ trel, const int* __restrict__ xq,
+    const float2* __restrict__ xs, float* __restrict__ out,
+    int m, int tk, int tn, int ka, int hk) {
+#if __CUDA_ARCH__ >= 610
+    static_assert(BM == 64 || BM == 128, "one or two X words per thread");
+    constexpr int RM = BM / 16, RN = 8, NX = BM / 64, HI = 48;
+    // Integer dot products accumulate on top of the bits of 1.5 * 2^23. A
+    // 32-element block stays within 32 * 127 * 127 < 2^22, so reinterpreting
+    // and subtracting the bias converts to float exactly.
+    constexpr int MAGIC_I = 0x4B400000;
+    constexpr float MAGIC_F = 12582912.f;
+    using Win = Window<KA>;
+    __shared__ __align__(16) int sw[2][8][HI + 32];
+    __shared__ __align__(16) int sx[2][8][BM];
+    __shared__ __align__(16) float sscale[2][BM];
+    __shared__ __align__(16) float ssum[2][BM];
+
+    const int tid = threadIdx.x;
+    const int row0 = blockIdx.y * BM, col0 = blockIdx.x * 64;
+    const int blocks = tk / 2, n = tn * 16;
+
+    // Weight staging: one column and window pair, both 16-row tiles of a block.
+    const int col = tid & 63, pair = tid >> 6;
+    const int wslot = (col >> 3) * 4 + (col & 3) + ((col & 4) ? HI : 0);
+    const int words = Win::words(ka, hk);
+    const int tile_row = tn * words;
+    const uint32_t* ring = trel + (col0 + col) / 16 * words;
+    Win win[2];
+    win[0].init(col & 15, 2 * pair, ka, hk);
+    win[1].init(col & 15, 2 * pair + 1, ka, hk);
+    unsigned rw[2][2][Win::NW];
+
+    // Activation staging: NX int4s of one row per thread.
+    const int srow = tid & (BM - 1);
+    const int xhalf = BM == 128 ? 0 : tid >> 6;
+    const bool row_live = row0 + srow < m;
+    const size_t xat = static_cast<size_t>(row0 + srow) * blocks;
+    const int4* xp = reinterpret_cast<const int4*>(xq + xat * 8) + xhalf;
+    const float2* sp = xs + xat;
+    int4 xreg[NX];
+#pragma unroll
+    for (int i = 0; i < NX; ++i) xreg[i] = make_int4(0, 0, 0, 0);
+    float2 sreg = make_float2(0.f, 0.f);
+
+    auto prefetch = [&]() {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            win[0].load(ring + h * tile_row, rw[h][0]);
+            win[1].load(ring + h * tile_row, rw[h][1]);
+        }
+        ring += 2 * tile_row;
+        if (row_live) {
+#pragma unroll
+            for (int i = 0; i < NX; ++i) xreg[i] = __ldg(xp + i);
+            if (tid < BM) sreg = __ldg(sp);
+        }
+        xp += 2;
+        ++sp;
+    };
+    auto commit = [&](int slot) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            unsigned f[4], g[4];
+            win[0].decode(rw[h][0], ka, hk, f);
+            win[1].decode(rw[h][1], ka, hk, g);
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+                sw[slot][h * 4 + pair + 2 * j][wslot] = static_cast<int>(
+                    f[2 * j] | (f[2 * j + 1] << 8) | (g[2 * j] << 16) | (g[2 * j + 1] << 24));
+        }
+#pragma unroll
+        for (int i = 0; i < NX; ++i) {
+            const int q = (xhalf + i) * 4;
+            sx[slot][q][srow] = xreg[i].x;
+            sx[slot][q + 1][srow] = xreg[i].y;
+            sx[slot][q + 2][srow] = xreg[i].z;
+            sx[slot][q + 3][srow] = xreg[i].w;
+        }
+        if (tid < BM) {
+            sscale[slot][srow] = sreg.x;
+            ssum[slot][srow] = sreg.y;
+        }
+    };
+
+    const int wrow = (tid >> 5) * (BM / 4);
+    const int rm = wrow + ((tid >> 3) & 3) * RM;
+    const int rn = tid & 7;
+    // Uniform per warp: a warp entirely past the M tail only helps staging.
+    const bool warp_live = row0 + wrow < m;
+    float acc[RM][RN];
+    float input_sum[RM];
+#pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        input_sum[i] = 0.f;
+#pragma unroll
+        for (int j = 0; j < RN; ++j) acc[i][j] = 0.f;
+    }
+
+    prefetch();
+    commit(0);
+    __syncthreads();
+    for (int b = 0; b < blocks; ++b) {
+        const int cur = b & 1;
+        const bool more = b + 1 < blocks;
+        if (more) prefetch();
+        if (warp_live) {
+            int dot[RM][RN];
+#pragma unroll
+            for (int i = 0; i < RM; ++i)
+#pragma unroll
+                for (int j = 0; j < RN; ++j) dot[i][j] = MAGIC_I;
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                int x[RM];
+#pragma unroll
+                for (int i = 0; i < RM; i += 4) {
+                    const int4 v = *reinterpret_cast<const int4*>(&sx[cur][q][rm + i]);
+                    x[i] = v.x; x[i + 1] = v.y; x[i + 2] = v.z; x[i + 3] = v.w;
+                }
+                const int4 wa = *reinterpret_cast<const int4*>(&sw[cur][q][rn * 4]);
+                const int4 wb = *reinterpret_cast<const int4*>(&sw[cur][q][HI + rn * 4]);
+                const int w[RN] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
+#pragma unroll
+                for (int i = 0; i < RM; ++i)
+#pragma unroll
+                    for (int j = 0; j < RN; ++j) dot[i][j] = __dp4a(x[i], w[j], dot[i][j]);
+            }
+#pragma unroll
+            for (int i = 0; i < RM; i += 4) {
+                const float4 sv = *reinterpret_cast<const float4*>(&sscale[cur][rm + i]);
+                const float4 uv = *reinterpret_cast<const float4*>(&ssum[cur][rm + i]);
+                const float scale[4] = {sv.x, sv.y, sv.z, sv.w};
+                const float sum[4] = {uv.x, uv.y, uv.z, uv.w};
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    input_sum[i + r] += sum[r];
+#pragma unroll
+                    for (int j = 0; j < RN; ++j)
+                        acc[i + r][j] = fmaf(__fsub_rn(__int_as_float(dot[i + r][j]), MAGIC_F),
+                                             scale[r], acc[i + r][j]);
+                }
+            }
+        }
+        if (more) commit(cur ^ 1);
+        __syncthreads();
+    }
+
+    float kinv, koff;
+    exl3::affine_consts(kinv, koff);
+    const float residual = fmaf(510.f, kinv, koff);
+    const float s4 = 4.f * kinv;
+#pragma unroll
+    for (int i = 0; i < RM; ++i) {
+        const int gr = row0 + rm + i;
+        if (gr < m) {
+            const float bias = residual * input_sum[i];
+            float4* o = reinterpret_cast<float4*>(
+                out + static_cast<size_t>(gr) * n + col0 + rn * RN);
+            o[0] = make_float4(fmaf(s4, acc[i][0], bias), fmaf(s4, acc[i][1], bias),
+                               fmaf(s4, acc[i][2], bias), fmaf(s4, acc[i][3], bias));
+            o[1] = make_float4(fmaf(s4, acc[i][4], bias), fmaf(s4, acc[i][5], bias),
+                               fmaf(s4, acc[i][6], bias), fmaf(s4, acc[i][7], bias));
+        }
+    }
+#endif
+}
+
+template <int KA>
+static void launch_gemm_tile(const uint32_t* trel, const int* xq, const float2* xs, float* t,
+                             int m, int tk, int tn, int ka, int hk, cudaStream_t st) {
+    const unsigned gx = static_cast<unsigned>(tn / 4);
+    if (m > 64) {
+        gemm_tile_q8<128, KA><<<dim3(gx, static_cast<unsigned>((m + 127) / 128)), 128, 0, st>>>(
+            trel, xq, xs, t, m, tk, tn, ka, hk);
+    } else {
+        gemm_tile_q8<64, KA><<<dim3(gx, 1), 128, 0, st>>>(trel, xq, xs, t, m, tk, tn, ka, hk);
+    }
+}
+
 }  // namespace exl3_pf

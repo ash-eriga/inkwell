@@ -76,12 +76,13 @@ static bool pf_dp4a_supported() { return pf_dp4a_capability() >= 61; }
 
 static void launch_dp4a(const uint32_t* trel, const int* q, const float* scales, float* t,
     int m, int tk, int tn, int ka, int hk, cudaStream_t st) {
-    if (m > 64) {
-        exl3_gemm_pf_dp4a_bm128<<<dim3(tn / 4, (m + 127) / 128), 512, 0, st>>>(
-            trel, q, reinterpret_cast<const float2*>(scales), t, m, tk, tn, ka, hk);
-    } else {
-        exl3_gemm_pf_dp4a<<<dim3(tn / 4, (m + 63) / 64), 256, 0, st>>>(
-            trel, q, reinterpret_cast<const float2*>(scales), t, m, tk, tn, ka, hk);
+    const auto* xs = reinterpret_cast<const float2*>(scales);
+    switch (hk == 0 ? ka : 0) {
+        case 2: exl3_pf::launch_gemm_tile<2>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
+        case 3: exl3_pf::launch_gemm_tile<3>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
+        case 4: exl3_pf::launch_gemm_tile<4>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
+        case 5: exl3_pf::launch_gemm_tile<5>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
+        default: exl3_pf::launch_gemm_tile<0>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
     }
 }
 
