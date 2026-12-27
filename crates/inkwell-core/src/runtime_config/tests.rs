@@ -135,31 +135,27 @@ fn inkling_kv_quality_policy_defaults_and_interactions() {
         defaults.inkling().kv_quality_policy,
         InklingKvQualityPolicy {
             kv_hk_rot: true,
-            kv_pkv: true,
-            kv_hv_rot: false,
-        }
-    );
-    // Disabling PatternKV-V4 automatically enables H128-V4 alongside H128-K8.
-    let no_pkv = RuntimeConfig::from_pairs([("INKWELL_KVQ_PKV", "0")]).expect("no pkv");
-    assert_eq!(
-        no_pkv.inkling().kv_quality_policy,
-        InklingKvQualityPolicy {
-            kv_hk_rot: true,
             kv_pkv: false,
             kv_hv_rot: true,
         }
     );
-    // Explicit INKWELL_KVQ_HV=0 with PKV disabled turns off H128-V4.
-    let no_pkv_no_hv = RuntimeConfig::from_pairs([
-        ("INKWELL_KVQ_PKV", "0"),
-        ("INKWELL_KVQ_HV", "0"),
-    ])
-    .expect("no pkv no hv");
+    // Explicit INKWELL_KVQ_HV=0 turns off H128-V4 while keeping H128-K8 enabled.
+    let without_val_rot = RuntimeConfig::from_pairs([("INKWELL_KVQ_HV", "0")]).expect("no hv");
     assert_eq!(
-        no_pkv_no_hv.inkling().kv_quality_policy,
+        without_val_rot.inkling().kv_quality_policy,
         InklingKvQualityPolicy {
             kv_hk_rot: true,
             kv_pkv: false,
+            kv_hv_rot: false,
+        }
+    );
+    // Opt-in PatternKV-V4 forces kv_hv_rot=false.
+    let pkv = RuntimeConfig::from_pairs([("INKWELL_KVQ_PKV", "1")]).expect("pkv");
+    assert_eq!(
+        pkv.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: true,
+            kv_pkv: true,
             kv_hv_rot: false,
         }
     );
@@ -169,14 +165,45 @@ fn inkling_kv_quality_policy_defaults_and_interactions() {
         ("INKWELL_KVQ_HV", "1"),
     ])
     .expect("pkv forces hv off");
-    assert!(!pkv_forces_hv_off.inkling().kv_quality_policy.kv_hv_rot);
-    // INKWELL_KVQ_HK=0 disables dual Hadamard on K/Q orthogonally.
-    let no_hk = RuntimeConfig::from_pairs([("INKWELL_KVQ_HK", "0")]).expect("no hk");
     assert_eq!(
-        no_hk.inkling().kv_quality_policy,
+        pkv_forces_hv_off.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: true,
+            kv_pkv: true,
+            kv_hv_rot: false,
+        }
+    );
+    // Explicit INKWELL_KVQ_PKV=0 keeps the default Dual Hadamard configuration.
+    let no_pkv = RuntimeConfig::from_pairs([("INKWELL_KVQ_PKV", "0")]).expect("no pkv");
+    assert_eq!(
+        no_pkv.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: true,
+            kv_pkv: false,
+            kv_hv_rot: true,
+        }
+    );
+    // INKWELL_KVQ_HK=0 disables dual Hadamard on K/Q orthogonally.
+    let without_key_rot = RuntimeConfig::from_pairs([("INKWELL_KVQ_HK", "0")]).expect("no hk");
+    assert_eq!(
+        without_key_rot.inkling().kv_quality_policy,
         InklingKvQualityPolicy {
             kv_hk_rot: false,
-            kv_pkv: true,
+            kv_pkv: false,
+            kv_hv_rot: true,
+        }
+    );
+    // Disabling both INKWELL_KVQ_HK and INKWELL_KVQ_HV selects naive K8V4.
+    let naive = RuntimeConfig::from_pairs([
+        ("INKWELL_KVQ_HK", "0"),
+        ("INKWELL_KVQ_HV", "0"),
+    ])
+    .expect("naive k8v4");
+    assert_eq!(
+        naive.inkling().kv_quality_policy,
+        InklingKvQualityPolicy {
+            kv_hk_rot: false,
+            kv_pkv: false,
             kv_hv_rot: false,
         }
     );

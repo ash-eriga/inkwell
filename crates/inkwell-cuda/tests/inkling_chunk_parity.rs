@@ -433,7 +433,7 @@ fn chunk_attn_matches_reference_with_wrapped_swa_ring() {
 
 #[test]
 fn chunk_attn_k8v4_compact_and_wrapped_matches_refops() {
-    // Dual Hadamard: H128-K8 + H128-V4 (INKWELL_KVQ_PKV=0).
+    // Default K8V4 mode: Dual Hadamard H128-K8 + H128-V4.
     let (nh, hkv, hd) = (24usize, 8usize, 128usize);
     let ch = hkv * hd;
     let scale = 0.088_388_35f32;
@@ -585,7 +585,7 @@ fn chunk_attn_k8v4_compact_and_wrapped_matches_refops() {
 
 #[test]
 fn chunk_attn_k8v4_pkv_compact_and_wrapped_matches_refops() {
-    // Default K8V4 mode: H128-K8 + online PatternKV-V4 mining/attention.
+    // Opt-in PatternKV-V4 mode (INKWELL_KVQ_PKV=1): H128-K8 + online PatternKV-V4 mining/attention.
     let (nh, hkv, hd) = (24usize, 8usize, 128usize);
     let ch = hkv * hd;
     let scale = 0.088_388_35f32;

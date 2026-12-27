@@ -90,10 +90,11 @@ pub struct InklingProjectionPolicy {
 pub struct InklingKvQualityPolicy {
     /// Dual Hadamard `H128` rotation on keys and queries (default `true`).
     pub kv_hk_rot: bool,
-    /// Online `PatternKV-V4` mining and residual quantization on values (default `true`).
+    /// Online `PatternKV-V4` mining and residual quantization on values, opt-in via
+    /// `INKWELL_KVQ_PKV=1` (default `false`).
     pub kv_pkv: bool,
-    /// `H128` rotation on values and attention output. Always `false` when `kv_pkv` is `true`;
-    /// when `kv_pkv` is `false`, defaults to `true` unless `INKWELL_KVQ_HV=0`.
+    /// `H128` rotation on values and attention output. Defaults to `true` unless
+    /// `INKWELL_KVQ_HV=0` or `kv_pkv` is `true` (always `false` when `kv_pkv` is `true`).
     pub kv_hv_rot: bool,
 }
 
@@ -101,8 +102,8 @@ impl Default for InklingKvQualityPolicy {
     fn default() -> Self {
         Self {
             kv_hk_rot: true,
-            kv_pkv: true,
-            kv_hv_rot: false,
+            kv_pkv: false,
+            kv_hv_rot: true,
         }
     }
 }
@@ -159,8 +160,18 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
             )))),
         }
     };
+    let kv_opt_in = |key: &str| -> Result<bool> {
+        match input.0.get(OsStr::new(key)).map(|raw| raw.to_str()) {
+            None | Some(Some("0")) => Ok(false),
+            Some(Some("1")) => Ok(true),
+            _ => Err(Error::Config(ConfigError::Invalid(format!(
+                "{key}={:?}: expected 0 or 1",
+                input.0.get(OsStr::new(key))
+            )))),
+        }
+    };
     let key_hadamard = kv_opt_out("INKWELL_KVQ_HK")?;
-    let kv_pkv = kv_opt_out("INKWELL_KVQ_PKV")?;
+    let kv_pkv = kv_opt_in("INKWELL_KVQ_PKV")?;
     let val_hadamard_raw = kv_opt_out("INKWELL_KVQ_HV")?;
     let val_hadamard = !kv_pkv && val_hadamard_raw;
     Ok(InklingConfigPolicy {

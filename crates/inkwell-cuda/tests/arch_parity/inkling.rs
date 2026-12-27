@@ -523,7 +523,7 @@ fn attn_decode_split_wrapped_ring_d_row0_matches_refops() {
 
 #[test]
 fn attn_decode_split_k8v4_compact_and_wrapped_matches_refops() {
-    // Dual Hadamard: H128-K8 + H128-V4 (INKWELL_KVQ_PKV=0 default).
+    // Default K8V4 mode: Dual Hadamard H128-K8 + H128-V4.
     let geo = REAL;
     let chunk_len = 32usize;
     let k8v4_opts = inkling::K8v4Quality {
@@ -611,7 +611,7 @@ fn attn_decode_split_k8v4_compact_and_wrapped_matches_refops() {
 
 #[test]
 fn attn_decode_split_k8v4_pkv_compact_and_wrapped_matches_refops() {
-    // Default K8V4 mode: Dual Hadamard H128-K8 + PatternKV-V4.
+    // Opt-in PatternKV-V4 mode (INKWELL_KVQ_PKV=1): H128-K8 + PatternKV-V4.
     let geo = REAL;
     let chunk_len = 32usize;
     for (row0, n_kv, kv_cap, len_src, seed) in [
