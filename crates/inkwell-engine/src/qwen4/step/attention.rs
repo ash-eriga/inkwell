@@ -150,6 +150,11 @@ pub(super) fn full_attn_rows(
         if rows >= 16 && *ATTN_ONLINE.get_or_init(|| {
             inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_ONLINE_PF").as_deref() != Ok("0")
         }) {
+            if inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().attn_dp4a {
+                return k::attn_dp4a_fp16_rows(
+                    &layer.kv, &ids, &counts_dev, &q, &gsig, &attn_out, pos0, dense, rows, ctx.compute,
+                );
+            }
             return k::attn_online_fp16_rows(
                 &layer.kv, &ids, &counts_dev, &q, &gsig, &attn_out, pos0, rows, ctx.compute,
             );

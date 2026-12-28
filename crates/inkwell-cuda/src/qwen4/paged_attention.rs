@@ -1,4 +1,4 @@
-use super::{ATTN_SCALE, CudaStream, DeviceSlice, Error, HEAD_DIM, KV_NVFP4_CELL_BYTES, N_HEAD, N_HEAD_KV, Result, check, dim, inkwell_qwen4_attn_fp16_rows, inkwell_qwen4_attn_nvfp4_rows, inkwell_qwen4_attn_online_fp16_rows, inkwell_qwen4_attn_online_nvfp4_rows, inkwell_qwen4_attn_online_rows, inkwell_qwen4_attn_paged_q8, inkwell_qwen4_kv_pack_nvfp4, inkwell_qwen4_kv_scatter_nvfp4, pitch};
+use super::{ATTN_SCALE, CudaStream, DeviceSlice, Error, HEAD_DIM, KV_NVFP4_CELL_BYTES, N_HEAD, N_HEAD_KV, Result, check, dim, inkwell_qwen4_attn_dp4a_fp16_rows, inkwell_qwen4_attn_dp4a_nvfp4_rows, inkwell_qwen4_attn_fp16_rows, inkwell_qwen4_attn_nvfp4_rows, inkwell_qwen4_attn_online_fp16_rows, inkwell_qwen4_attn_online_nvfp4_rows, inkwell_qwen4_attn_online_rows, inkwell_qwen4_attn_paged_q8, inkwell_qwen4_kv_pack_nvfp4, inkwell_qwen4_kv_scatter_nvfp4, pitch};
 use super::attention::{nvfp4_capacity, nvfp4_extent};
 
 /// Pack post-RoPE K and projected V. Nonfinite channels encode as zero.
@@ -123,6 +123,95 @@ pub fn attn_online_nvfp4_rows(
         inkwell_qwen4_attn_online_nvfp4_rows(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
             counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
             slots, dim(ctx, "rows", rows)?, stream.raw());
+    }
+    check(ctx)
+}
+
+/// Row, position and plane checks shared by both int8 attention formats. The
+/// kernels load ids, queries and gates (and store outputs) 16 bytes at a time.
+fn dp4a_extents(
+    ids: &DeviceSlice, counts: &DeviceSlice, planes: [&DeviceSlice; 3],
+    pos0: usize, dense: usize, rows: usize, slots: usize,
+) -> Result<()> {
+    if !(1..=256).contains(&rows)
+        || dense > rows
+        || slots == 0
+        || (dense > 0 && pos0.saturating_add(dense) > slots)
+        || i32::try_from(pos0.saturating_add(rows)).is_err()
+    {
+        return Err(Error::Invalid("invalid int8 attention geometry".into()));
+    }
+    if !nvfp4_extent(ids, rows * 2056 * 4, 16)
+        || !nvfp4_extent(counts, rows * 4, 4)
+        || !planes.iter().all(|x| nvfp4_extent(x, rows * N_HEAD * HEAD_DIM * 4, 16))
+    {
+        return Err(Error::Invalid("invalid int8 attention extents or alignment".into()));
+    }
+    Ok(())
+}
+
+/// Int8 `dp4a` prefill attention over an NVFP4 slab, approximating
+/// [`attn_online_nvfp4_rows`].
+///
+/// Rows `0..dense` attend slots `0..=pos0 + row`, so the slab must hold cell `i`
+/// in slot `i` for them; their ids and counts are not read. The remaining rows
+/// attend their own slot lists (2,056 i32 IDs per row), with counts clamped to
+/// 0–2,056 and invalid slots ignored. Gate is already sigmoided.
+///
+/// # Errors
+/// Invalid geometry, extents, alignment, or a CUDA launch failure.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+pub fn attn_dp4a_nvfp4_rows(
+    slab: &DeviceSlice, slot_ids: &DeviceSlice, counts: &DeviceSlice, q: &DeviceSlice,
+    gate: &DeviceSlice, out: &DeviceSlice, pos0: usize, dense: usize, rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "attn_dp4a_nvfp4_rows";
+    let capacity = nvfp4_capacity(slab)?;
+    dp4a_extents(slot_ids, counts, [q, gate, out], pos0, dense, rows, slab.len() / KV_NVFP4_CELL_BYTES)?;
+    // SAFETY: extents and vector-load alignment were validated above; the kernels
+    // bound dense rows by the slab capacity and check each listed slot.
+    unsafe {
+        inkwell_qwen4_attn_dp4a_nvfp4_rows(
+            slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(),
+            dim(ctx, "position", pos0)?, dim(ctx, "dense", dense)?, dim(ctx, "rows", rows)?,
+            capacity, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Int8 `dp4a` prefill attention over the flat FP16 cache, approximating
+/// [`attn_online_fp16_rows`].
+///
+/// Rows `0..dense` attend cells `0..=pos0 + row`; their ids and counts are not
+/// read. The remaining rows attend their own cell lists (2,056 i32 IDs per row),
+/// ignoring cells past the row's position or the cache. Gate is already sigmoided.
+///
+/// # Errors
+/// Invalid geometry, extents, alignment, or a CUDA launch failure.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+pub fn attn_dp4a_fp16_rows(
+    kv: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice, q: &DeviceSlice,
+    gate: &DeviceSlice, out: &DeviceSlice, pos0: usize, dense: usize, rows: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "attn_dp4a_fp16_rows";
+    let slots = kv.len() / (4 * N_HEAD_KV * HEAD_DIM);
+    if !(kv.as_const_ptr() as usize).is_multiple_of(16) {
+        return Err(Error::Invalid("misaligned FP16 KV cache".into()));
+    }
+    dp4a_extents(ids, counts, [q, gate, out], pos0, dense, rows, slots)?;
+    // SAFETY: extents and vector-load alignment were validated above; the kernels
+    // bound every row by the cache capacity and check each listed cell.
+    unsafe {
+        inkwell_qwen4_attn_dp4a_fp16_rows(
+            kv.as_const_ptr().cast(), ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(),
+            dim(ctx, "position", pos0)?, dim(ctx, "dense", dense)?, dim(ctx, "rows", rows)?,
+            dim(ctx, "slots", slots)?, stream.raw(),
+        );
     }
     check(ctx)
 }

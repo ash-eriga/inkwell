@@ -35,7 +35,7 @@ use inkwell_cuda::qwen4::{
     self as q, CellList, DeltaRows, NormGate, NormReduce, QkPitches, RouterGate,
 };
 use crate::refops::qwen4 as rq;
-use crate::refops::{f64_to_f16, lcg_f32};
+use crate::refops::{f16_to_f64, f64_to_f16, lcg_f32};
 use inkwell_cuda::DeviceSlice;
 
 const N_EMBD: usize = q::N_EMBD;
@@ -1683,6 +1683,249 @@ fn nvfp4_attention_matches_decoded_reference() {
             q::attn_online_nvfp4_rows(&slab, &di, &counts, &dq, &dg, &out, rows, st).unwrap();
             let got = c.download_f32(out, rows * G, st);
             assert_parity(&reference[..rows * G], &got, "NVFP4 online");
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// int8 dp4a prefill attention
+// ---------------------------------------------------------------------------
+
+const DP4A_SLOTS: usize = 128;
+const DP4A_STRIDE: usize = 2056;
+const DP4A_ROW: usize = NQH * DH;
+
+#[derive(Clone, Copy)]
+enum KvFormat {
+    Fp16,
+    Nvfp4,
+}
+
+#[derive(Clone, Copy)]
+enum KvContent {
+    /// Uniform K and V: a flat softmax.
+    Plain,
+    /// `50 K[0]`, `5 V[0]`: cell 0 takes nearly all or none of each query.
+    Sink,
+    /// `50 K[0]` with `V = 2`: any softmax mass lost to rounding shows directly.
+    ConstVSink,
+}
+
+struct Dp4aCase {
+    what: &'static str,
+    pos0: usize,
+    dense: usize,
+    rows: usize,
+}
+
+/// `[slot][K0 K1]` and `[slot][V0 V1]` planes.
+fn dp4a_content(content: KvContent) -> (Vec<f32>, Vec<f32>) {
+    let cell = NKVH * DH;
+    let mut k = lcg_f32(201, DP4A_SLOTS * cell);
+    let mut v = lcg_f32(203, DP4A_SLOTS * cell);
+    if !matches!(content, KvContent::Plain) {
+        for x in &mut k[..cell] {
+            *x *= 50.0;
+        }
+    }
+    match content {
+        KvContent::Plain => {}
+        KvContent::Sink => {
+            for x in &mut v[..cell] {
+                *x *= 5.0;
+            }
+        }
+        KvContent::ConstVSink => v.fill(2.0),
+    }
+    (k, v)
+}
+
+/// The packed cache and the exact values it stores, as `[slot][K0 K1 V0 V1]`.
+fn dp4a_cache(format: KvFormat, k: &[f32], v: &[f32]) -> (Vec<u8>, Vec<f64>) {
+    let cell = NKVH * DH;
+    let mut packed = Vec::new();
+    let mut exact = Vec::with_capacity(2 * k.len());
+    for (k, v) in k.chunks_exact(cell).zip(v.chunks_exact(cell)) {
+        match format {
+            KvFormat::Fp16 => {
+                for plane in [k, v] {
+                    packed.extend(f16_bytes(plane));
+                    exact.extend(plane.iter().map(|&x| f16_to_f64(f16_bits(x))));
+                }
+            }
+            KvFormat::Nvfp4 => {
+                let bytes = nv_golden(k, v);
+                for plane in 0..2 {
+                    for ch in 0..cell {
+                        let code = (bytes[plane * 256 + ch / 2] >> (4 * (ch & 1))) & 15;
+                        let mag = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][usize::from(code & 7)];
+                        let scale = f64::from(nv_scale(bytes[512 + plane * 32 + ch / 16]));
+                        exact.push(if code & 8 == 0 { mag * scale } else { -mag * scale });
+                    }
+                }
+                packed.extend(bytes);
+            }
+        }
+    }
+    (packed, exact)
+}
+
+/// Per-row lists with `-1` and past-the-slab holes. The entries beyond each count
+/// name a real cell, so reading past a count is visible. The final sparse row is
+/// all holes; one row's count exceeds the stride and must be clamped.
+fn dp4a_lists(case: &Dp4aCase) -> (Vec<i32>, Vec<i32>) {
+    let mut ids = vec![0i32; case.rows * DP4A_STRIDE];
+    let mut counts = vec![-1i32; case.rows];
+    for r in case.dense..case.rows {
+        let i = r - case.dense;
+        let count: usize = if i == 5 { 4000 } else { [1, 16, 17, 100, 128][i % 5] };
+        counts[r] = count as i32;
+        let all_holes = r + 1 == case.rows;
+        for j in 0..count.min(DP4A_STRIDE) {
+            ids[r * DP4A_STRIDE + j] = if all_holes || j % 9 == 4 {
+                -1
+            } else if j == 3 {
+                0
+            } else if j % 31 == 7 {
+                (DP4A_SLOTS + j) as i32
+            } else {
+                ((j * 13 + r * 7) % DP4A_SLOTS) as i32
+            };
+        }
+    }
+    (ids, counts)
+}
+
+/// `gate * softmax(q k^T / 16) v` in f64 over the values the cache stores.
+fn dp4a_reference(
+    format: KvFormat, case: &Dp4aCase, exact: &[f64], q: &[f32], gate: &[f32], ids: &[i32],
+    counts: &[i32],
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(case.rows * DP4A_ROW);
+    for r in 0..case.rows {
+        let causal = case.pos0 + r + 1;
+        let cells: Vec<usize> = if r < case.dense {
+            (0..causal).collect()
+        } else {
+            // NVFP4 lists name slab slots, which carry no position to bound.
+            let end = match format {
+                KvFormat::Fp16 => causal.min(DP4A_SLOTS),
+                KvFormat::Nvfp4 => DP4A_SLOTS,
+            };
+            let count = (counts[r] as usize).min(DP4A_STRIDE);
+            ids[r * DP4A_STRIDE..r * DP4A_STRIDE + count]
+                .iter()
+                .filter_map(|&id| usize::try_from(id).ok().filter(|&id| id < end))
+                .collect()
+        };
+        for h in 0..NQH {
+            let at = r * DP4A_ROW + h * DH;
+            let ch = h / (NQH / NKVH) * DH;
+            let query = &q[at..at + DH];
+            let logits: Vec<f64> = cells
+                .iter()
+                .map(|&cell| {
+                    let key = &exact[cell * 4 * DH + ch..][..DH];
+                    let dot: f64 = query.iter().zip(key).map(|(&a, &b)| f64::from(a) * b).sum();
+                    dot * f64::from(q::ATTN_SCALE)
+                })
+                .collect();
+            let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut mass = 0f64;
+            let mut acc = [0f64; DH];
+            for (&cell, &logit) in cells.iter().zip(&logits) {
+                let w = (logit - max).exp();
+                mass += w;
+                let value = &exact[(cell * 4 + NKVH) * DH + ch..][..DH];
+                for (a, &x) in acc.iter_mut().zip(value) {
+                    *a += w * x;
+                }
+            }
+            out.extend(acc.iter().zip(&gate[at..at + DH]).map(|(&a, &g)| {
+                if mass > 0.0 { (a / mass * f64::from(g)) as f32 } else { 0.0 }
+            }));
+        }
+    }
+    out
+}
+
+/// Int8 operands cannot meet the 60 dB gate of the FP32 kernels: one uniform
+/// plane against its own maximum is already about 48 dB. The floors leave room
+/// for Q, K, V and the weights together. A constant V removes all of that noise
+/// except the softmax normalization, so that case keeps the full 60 dB.
+fn dp4a_matches_ref(ctx: &mut Ctx, format: KvFormat) {
+    let max_rows = 64;
+    let q = lcg_f32(205, max_rows * DP4A_ROW);
+    let gate: Vec<f32> = lcg_f32(207, max_rows * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    let qd = upload(ctx, &q);
+    let gd = upload(ctx, &gate);
+    let out = ctx.arena.alloc(max_rows * DP4A_ROW * 4).expect("arena");
+    let cases = [
+        Dp4aCase { what: "dense, odd rows", pos0: 40, dense: 37, rows: 37 },
+        Dp4aCase { what: "dense from zero", pos0: 0, dense: 64, rows: 64 },
+        Dp4aCase { what: "mixed", pos0: 60, dense: 20, rows: 48 },
+        Dp4aCase { what: "sparse", pos0: 100, dense: 0, rows: 24 },
+    ];
+    for (content, name, floor) in [
+        (KvContent::Plain, "plain", 36.0),
+        (KvContent::Sink, "sink", 30.0),
+        (KvContent::ConstVSink, "constant-V sink", 60.0),
+    ] {
+        let (k, v) = dp4a_content(content);
+        let (packed, exact) = dp4a_cache(format, &k, &v);
+        let kv = ctx.upload_bytes(&packed);
+        for case in &cases {
+            let (ids, counts) = dp4a_lists(case);
+            let idd = ctx.upload_bytes(&i32_bytes(&ids));
+            let cd = ctx.upload_bytes(&i32_bytes(&counts));
+            let st = &ctx.gpu.streams.compute;
+            match format {
+                KvFormat::Fp16 => q::attn_dp4a_fp16_rows(
+                    &kv, &idd, &cd, &qd, &gd, &out, case.pos0, case.dense, case.rows, st,
+                ),
+                KvFormat::Nvfp4 => q::attn_dp4a_nvfp4_rows(
+                    &kv, &idd, &cd, &qd, &gd, &out, case.pos0, case.dense, case.rows, st,
+                ),
+            }
+            .expect("dp4a attention launch");
+            let got = ctx.download_f32(out, case.rows * DP4A_ROW, st);
+            let want = dp4a_reference(format, case, &exact, &q, &gate, &ids, &counts);
+            let what = format!("{name}, {}", case.what);
+            assert!(got.iter().all(|x| x.is_finite()), "{what}: nonfinite output");
+            let (cos, sqnr) = cosine_sqnr(&want, &got);
+            assert!(sqnr >= floor, "{what}: SQNR {sqnr:.2} dB below {floor} (cosine {cos:.7})");
+        }
+    }
+}
+
+#[test]
+fn attn_dp4a_fp16_dense_and_sparse_matches_ref() {
+    with_ctx(|ctx| dp4a_matches_ref(ctx, KvFormat::Fp16));
+}
+
+#[test]
+fn attn_dp4a_nvfp4_dense_and_sparse_matches_ref() {
+    with_ctx(|ctx| dp4a_matches_ref(ctx, KvFormat::Nvfp4));
+}
+
+/// Shapes the kernels would read or write out of bounds must not launch.
+#[test]
+fn attn_dp4a_rejects_bad_geometry() {
+    with_ctx(|ctx| {
+        let rows = 2;
+        let kv = ctx.arena.alloc(8 * 2048).expect("arena");
+        let slab = ctx.arena.alloc(8 * q::KV_NVFP4_CELL_BYTES).expect("arena");
+        let ids = ctx.arena.alloc(rows * DP4A_STRIDE * 4).expect("arena");
+        let counts = ctx.arena.alloc(rows * 4).expect("arena");
+        let plane = ctx.arena.alloc(rows * DP4A_ROW * 4).expect("arena");
+        let st = &ctx.gpu.streams.compute;
+        // (pos0, dense, rows): no rows, dense past rows, dense past the cache,
+        // more rows than the planes hold, more rows than the launch limit.
+        for (pos0, dense, n) in [(0, 0, 0), (0, 3, 2), (7, 2, 2), (0, 0, 3), (0, 0, 257)] {
+            assert!(q::attn_dp4a_fp16_rows(
+                &kv, &ids, &counts, &plane, &plane, &plane, pos0, dense, n, st).is_err());
+            assert!(q::attn_dp4a_nvfp4_rows(
+                &slab, &ids, &counts, &plane, &plane, &plane, pos0, dense, n, st).is_err());
         }
     });
 }

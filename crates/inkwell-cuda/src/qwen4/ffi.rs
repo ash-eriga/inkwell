@@ -167,6 +167,16 @@ unsafe extern "C" {
     pub(super) fn inkwell_qwen4_kv_scatter_nvfp4(src: *const u8, slots: *const i32, slab: *mut u8, entrants: i32, capacity: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_attn_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, partial: *mut f32, slots: i32, rows: i32, split_cap: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_attn_online_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, stream: *mut core::ffi::c_void);
+    pub(super) fn inkwell_qwen4_attn_dp4a_nvfp4_rows(
+        slab: *const c_void, ids: *const i32, counts: *const i32, q: *const f32,
+        gate: *const f32, out: *mut f32, pos0: i32, dense: i32, rows: i32,
+        slots: i32, stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_qwen4_attn_dp4a_fp16_rows(
+        kv: *const c_void, ids: *const i32, counts: *const i32, q: *const f32,
+        gate: *const f32, out: *mut f32, pos0: i32, dense: i32, rows: i32,
+        slots: i32, stream: cudaStream_t,
+    );
     pub(super) fn inkwell_qwen4_attn_online_fp16_rows(
         kv: *const c_void, ids: *const i32, counts: *const i32, q: *const f32,
         gate: *const f32, out: *mut f32, pos0: i32, rows: i32,
