@@ -479,13 +479,9 @@ impl InklingEngine {
         c: usize,
     ) -> Result<()> {
         let x_s = x.range(0, c * w.k * 4);
-        let xh_had = ch.xh_dense.range(0, c * w.k * 4);
-        let xh_need = dp4a_xh_elems(c, w.k) * 4;
-        let xh_gemm = if xh_need <= ch.xh_dense.len() { ch.xh_dense.range(0, xh_need) } else { xh_had };
         let t_s = ch.t_dense.range(0, c * w.n * 4);
         let out_s = out.range(0, c * w.n * 4);
-        exl3::had_in_pf(&x_s, &w.suh, &xh_had, c, w.k, &self.stream)?;
-        exl3::gemm_pf(&w.trel, &xh_gemm, &t_s, c, w.k, w.n, w.rate, &self.stream)?;
+        exl3::had_in_gemm_pf(&x_s, &w.suh, &w.trel, &ch.xh_dense, &t_s, c, w.k, w.n, w.rate, &self.stream)?;
         exl3::had_out_pf(&t_s, &w.svh, &out_s, c, w.n, &self.stream)
     }
 }

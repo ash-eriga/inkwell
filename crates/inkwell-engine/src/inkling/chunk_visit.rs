@@ -2,10 +2,10 @@ use std::time::Instant;
 use inkwell_core::{Error, Result};
 use inkwell_cuda::{exl3, inkling as ink, kernels, DeviceSlice};
 
-use super::chunk::{cp_add, dp4a_xh_elems, i32_of, slab, ChunkScratch, PoolCache, BANK_SLOTS, EMB};
+use super::chunk::{cp_add, i32_of, slab, ChunkScratch, PoolCache, BANK_SLOTS, EMB};
 use super::ffi::{
-    inkwell_prefill_attn, inkwell_prefill_conv_post, inkwell_prefill_ctrl_down,
-    inkwell_prefill_ctrl_gf, inkwell_prefill_had_in_gated, inkwell_prefill_kv_conv,
+    inkwell_prefill_attn, inkwell_prefill_conv_post, inkwell_prefill_ctrl_down, inkwell_prefill_ctrl_gf,
+    inkwell_prefill_had_in_gated, inkwell_prefill_had_in_gated_q8, inkwell_prefill_kv_conv,
     inkwell_prefill_kv_sconv, inkwell_prefill_qrbias, inkwell_prefill_router_logits,
     inkwell_prefill_router_topk, inkwell_prefill_rmsnorm_mul,
 };
@@ -395,15 +395,19 @@ impl InklingEngine {
             );
         }
         let wo = &self.ws.exl3[layer_ix][4];
-        let xh_had = ch.xh_dense.range(0, c * wo.k * 4);
-        let xh_need = dp4a_xh_elems(c, wo.k) * 4;
-        let xh_gemm = if xh_need <= ch.xh_dense.len() { ch.xh_dense.range(0, xh_need) } else { xh_had };
+        let (a, gate, suh, wo_k) = (ch.attn_out.as_f32(), ch.gate_lin.as_f32(), wo.suh.as_const_ptr(), i32_of(wo.k)?);
         let (t_s, out_s) = (ch.t_dense.range(0, c * wo.n * 4), ch.wo_out.range(0, c * wo.n * 4));
-        // SAFETY: attn_out, gate_lin, wo.suh and xh_had cover c * 3072 elements.
-        unsafe {
-            inkwell_prefill_had_in_gated(ch.attn_out.as_f32(), ch.gate_lin.as_f32(), wo.suh.as_const_ptr(), xh_had.as_f32(), c_i, i32_of(wo.k)?, self.stream.raw());
+        if exl3::pf_q8_ready(&ch.xh_dense, c, wo.k, wo.n) {
+            let (q, scales) = exl3::pf_q8_planes(&ch.xh_dense, c, wo.k);
+            // SAFETY: attn_out, gate_lin, wo.suh and the Q8 planes cover c * 3072 elements.
+            unsafe { inkwell_prefill_had_in_gated_q8(a, gate, suh, q.as_ptr().cast(), scales.as_f32(), c_i, wo_k, self.stream.raw()) };
+            exl3::gemm_pf_q8(&wo.trel, &ch.xh_dense, &t_s, c, wo.k, wo.n, wo.rate, &self.stream)?;
+        } else {
+            let xh = ch.xh_dense.range(0, c * wo.k * 4);
+            // SAFETY: attn_out, gate_lin, wo.suh and xh cover c * 3072 elements.
+            unsafe { inkwell_prefill_had_in_gated(a, gate, suh, xh.as_f32(), c_i, wo_k, self.stream.raw()) };
+            exl3::gemm_pf(&wo.trel, &ch.xh_dense, &t_s, c, wo.k, wo.n, wo.rate, &self.stream)?;
         }
-        exl3::gemm_pf(&wo.trel, &xh_gemm, &t_s, c, wo.k, wo.n, wo.rate, &self.stream)?;
         exl3::had_out_pf(&t_s, &wo.svh, &out_s, c, wo.n, &self.stream)?;
         let (ap_off, ap_len) = self.ws.g_attn_post(layer_ix);
         let ap = erng(&self.ws.glue_dev, ap_off, ap_len);

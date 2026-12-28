@@ -207,6 +207,15 @@ unsafe extern "C" {
         trel: *const u32, x: *const f32, t: *mut f32, q: *mut i32, scales: *mut f32,
         m: i32, tk: i32, tn: i32, ka: i32, hk: i32, stream: crate::sys::cudaStream_t,
     ) -> i32;
+    pub(super) fn inkwell_exl3_try_gemm_pf_q8(
+        trel: *const u32, q: *const i32, scales: *const f32, t: *mut f32,
+        m: i32, tk: i32, tn: i32, ka: i32, hk: i32, stream: crate::sys::cudaStream_t,
+    ) -> i32;
+    pub(super) fn inkwell_exl3_try_had_in_gemm_pf_dp4a(
+        trel: *const u32, x: *const f32, suh: *const u16, t: *mut f32, q: *mut i32,
+        scales: *mut f32, m: i32, tk: i32, tn: i32, ka: i32, hk: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     pub(super) fn inkwell_exl3_gemm_pf(
         trel: *const u32,
         xh: *const f32,

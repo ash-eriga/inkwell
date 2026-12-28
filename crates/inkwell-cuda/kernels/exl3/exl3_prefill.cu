@@ -96,6 +96,28 @@ extern "C" int inkwell_exl3_try_gemm_pf_dp4a(const uint32_t* trel, const float* 
     return 1;
 }
 
+// GEMM over row-major Q8 planes a fused producer already wrote.
+extern "C" int inkwell_exl3_try_gemm_pf_q8(const uint32_t* trel, const int* q,
+    const float* scales, float* t, int m, int tk, int tn, int ka, int hk, void* stream) {
+    if (!pf_dp4a_supported()) return 0;
+    launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, static_cast<cudaStream_t>(stream));
+    return 1;
+}
+
+// had_in_pf + quantization in one kernel, then the DP4A GEMM: the same values
+// as had_in_pf followed by inkwell_exl3_try_gemm_pf_dp4a, without the fp32 plane.
+extern "C" int inkwell_exl3_try_had_in_gemm_pf_dp4a(const uint32_t* trel, const float* x,
+    const uint16_t* suh, float* t, int* q, float* scales, int m, int tk, int tn, int ka, int hk,
+    void* stream) {
+    if (!pf_dp4a_supported()) return 0;
+    const auto st = static_cast<cudaStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((tk + 31) / 32), static_cast<unsigned>(m));
+    had_in_pf_kernel_q8<<<grid, 128, 0, st>>>(
+        x, suh, q, reinterpret_cast<float2*>(scales), m, tk * 16, false);
+    launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, st);
+    return 1;
+}
+
 extern "C" int inkwell_exl3_try_pf_fused(const uint32_t* trel, const float* x,
     const float* up, const uint16_t* s0, const uint16_t* s1, const uint16_t* s2,
     int* q, float* scales, float* t, int m, int tk, int tn, int ka, int hk, uint4* w, void* stream) {

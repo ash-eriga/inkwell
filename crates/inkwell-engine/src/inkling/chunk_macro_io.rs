@@ -162,7 +162,67 @@ impl InklingEngine {
         d2h_f32_chunked(&mut self.down, &self.stream, &ch.cur, &mut st.cur)?;
         d2h_f32_chunked(&mut self.down, &self.stream, &ch.fcur_n, &mut st.fcur_n)
     }
+
+    /// One pinned block for the router outputs of all `n_chunks` chunks of a
+    /// visit, so Phase A drains the stream once instead of after every chunk.
+    /// `None` (not `wanted`, or no room in `down`) means one drain per chunk.
+    /// Phase A must start with `down` rewound.
+    pub(super) fn route_batch(&mut self, wanted: bool, n_chunks: usize, chunk_c: usize) -> Option<inkwell_cuda::PinnedBlock> {
+        if !wanted {
+            return None;
+        }
+        self.down.alloc(n_chunks * chunk_c * ROUTE_ROW_BYTES).ok()
+    }
+
+    /// Bring chunk `ix`'s router output back: queued into its slice of `batch`,
+    /// or synchronously without one. The host groups pairs by expert, so Phase B
+    /// always needs it.
+    pub(super) fn fetch_route_out(
+        &mut self,
+        ch: &ChunkScratch,
+        st: &mut MacroChunkState,
+        ix: usize,
+        batch: Option<&inkwell_cuda::PinnedBlock>,
+    ) -> Result<()> {
+        let Some(pin) = batch else {
+            // This drains the stream, which makes the ring resets safe.
+            d2h_f32_chunked(&mut self.down, &self.stream, &ch.route_out, &mut st.route_out)?;
+            self.up.ring.reset();
+            self.down.reset();
+            return Ok(());
+        };
+        // SAFETY: slice `ix` of `ch.c` rows lies inside `pin` and `st.c <= ch.c`.
+        // The copy is stream-ordered before the next chunk rewrites `route_out`.
+        let dst = unsafe { pin.ptr().add(ix * ch.c * ROUTE_ROW_BYTES) };
+        sys::memcpy_async(dst.cast(), ch.route_out.as_const_ptr().cast(), st.c * ROUTE_ROW_BYTES, sys::MEMCPY_D2H, self.stream.raw())
+    }
+
+    /// Drain the stream once and hand every chunk its queued router output.
+    pub(super) fn finish_route_out(
+        &mut self,
+        batch: Option<&inkwell_cuda::PinnedBlock>,
+        states: &mut [MacroChunkState],
+        chunk_c: usize,
+    ) -> Result<()> {
+        let Some(pin) = batch else {
+            return Ok(());
+        };
+        self.stream.synchronize()?;
+        for (ix, st) in states.iter_mut().enumerate() {
+            // SAFETY: the queued copies are complete; `route_out` holds `st.c` rows.
+            unsafe {
+                let src = pin.ptr().add(ix * chunk_c * ROUTE_ROW_BYTES);
+                std::ptr::copy_nonoverlapping(src, st.route_out.as_mut_ptr().cast::<u8>(), st.c * ROUTE_ROW_BYTES);
+            }
+        }
+        self.up.ring.reset();
+        self.down.reset();
+        Ok(())
+    }
 }
+
+/// Router output bytes per token: 8 weights and 8 expert ids.
+const ROUTE_ROW_BYTES: usize = 16 * 4;
 
 /// Upload an `f32` slice to `dst` via `up.ring` in `<= 4 MiB` chunks.
 pub(super) fn h2d_f32_chunked(up: &mut Up, stream: &CudaStream, dst: &DeviceSlice, data: &[f32]) -> Result<()> {

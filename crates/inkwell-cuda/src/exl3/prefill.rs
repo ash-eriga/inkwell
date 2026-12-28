@@ -170,6 +170,83 @@ pub fn gemm_pf(
     crate::sys::check_launch(ctx)
 }
 
+/// Whether a prefill GEMM of this shape can take Q8 input written straight into
+/// the [`pf_q8_planes`] of `scratch`.
+#[must_use]
+pub fn pf_q8_ready(scratch: &DeviceSlice, m: usize, k: usize, n: usize) -> bool {
+    pf_dp4a_enabled() && m >= 16 && k.is_multiple_of(128) && n.is_multiple_of(64)
+        && scratch.len() >= m * k + m * k / 4 && super::grouped_supported()
+}
+
+/// Row-major Q8 words and `{scale, scale * sum}` pairs of `m` rows at the start
+/// of `scratch`.
+///
+/// # Panics
+/// When `scratch` is too small; check [`pf_q8_ready`] first.
+#[must_use]
+pub fn pf_q8_planes(scratch: &DeviceSlice, m: usize, k: usize) -> (DeviceSlice, DeviceSlice) {
+    (scratch.range(0, m * k), scratch.range(m * k, m * k / 4))
+}
+
+/// [`gemm_pf`] over the [`pf_q8_planes`] a fused producer wrote into `scratch`.
+///
+/// # Errors
+/// [`Error::Invalid`] unless [`pf_q8_ready`], [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+#[allow(clippy::many_single_char_names, reason = "t/m/k/n are the GEMM's own dimension names")]
+pub fn gemm_pf_q8(
+    trel: &DeviceSlice, scratch: &DeviceSlice, t: &DeviceSlice,
+    m: usize, k: usize, n: usize, rate: Rate, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_gemm_pf_q8";
+    let s = shape(ctx, k, n, rate)?;
+    if !pf_q8_ready(scratch, m, k, n) {
+        return Err(Error::Invalid(format!("{ctx}: Q8 prefill is unavailable for {m}x{k}x{n}")));
+    }
+    let (q, scales) = pf_q8_planes(scratch, m, k);
+    // SAFETY: the planes cover m*k words and pairs, disjoint from the output.
+    let launched = unsafe {
+        super::ffi::inkwell_exl3_try_gemm_pf_q8(trel.as_const_ptr().cast(), q.as_const_ptr().cast(),
+            scales.as_f32(), t.as_f32(), dim(ctx, "m", m)?, s.tk, s.tn,
+            i32::from(rate.ka), i32::from(rate.halfk), stream.raw())
+    };
+    if launched == 0 {
+        return Err(Error::Invalid(format!("{ctx}: device lacks dp4a")));
+    }
+    crate::sys::check_launch(ctx)
+}
+
+/// [`had_in_pf`] then [`gemm_pf`], with the transformed input written directly
+/// as Q8 when [`pf_q8_ready`]. The output bits are the same either way.
+/// `scratch` holds at least `m * k` f32s and is disjoint from `x` and `t`.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+#[allow(clippy::many_single_char_names, reason = "x/t/m/k/n are the GEMM's own dimension names")]
+pub fn had_in_gemm_pf(
+    x: &DeviceSlice, suh: &DeviceSlice, trel: &DeviceSlice, scratch: &DeviceSlice, t: &DeviceSlice,
+    m: usize, k: usize, n: usize, rate: Rate, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "exl3_had_in_gemm_pf";
+    if pf_q8_ready(scratch, m, k, n) {
+        let s = shape(ctx, k, n, rate)?;
+        let (q, scales) = pf_q8_planes(scratch, m, k);
+        // SAFETY: the planes cover m*k words and pairs, disjoint from input and
+        // output; both launches share one stream.
+        let launched = unsafe {
+            super::ffi::inkwell_exl3_try_had_in_gemm_pf_dp4a(trel.as_const_ptr().cast(), x.as_f32(),
+                suh.as_const_ptr().cast(), t.as_f32(), q.as_ptr().cast(), scales.as_f32(),
+                dim(ctx, "m", m)?, s.tk, s.tn, i32::from(rate.ka), i32::from(rate.halfk), stream.raw())
+        };
+        if launched != 0 {
+            return crate::sys::check_launch(ctx);
+        }
+    }
+    had_in_pf(x, suh, &scratch.range(0, m * k * 4), m, k, stream)?;
+    gemm_pf(trel, scratch, t, m, k, n, rate, stream)
+}
+
 /// Whether the optional Q8 workspace should be reserved for prefill.
 #[must_use]
 pub fn pf_dp4a_enabled() -> bool {

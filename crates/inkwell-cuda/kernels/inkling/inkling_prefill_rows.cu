@@ -120,6 +120,33 @@ __global__ void __launch_bounds__(128) pf_rows_had_out_wsum_kernel(
     *dst = acc;
 }
 
+// q[row] = Q8(H128 * (suh .* (a .* sigmoid(gate))) / sqrt(128)): the arithmetic
+// of pf_had_in_gated_kernel followed by exl3_quant_f32_to_q8_k32, without the
+// fp32 plane in between.
+__global__ void __launch_bounds__(128) pf_had_in_gated_q8_kernel(
+        const float* __restrict__ a, const float* __restrict__ gate,
+        const uint16_t* __restrict__ suh, int* __restrict__ q,
+        float2* __restrict__ scales, int k) {
+    const int row = blockIdx.y;
+    const int lane = threadIdx.x & 31;
+    const int seg = blockIdx.x * 4 + static_cast<int>(threadIdx.x >> 5);
+    if (seg >= k / 128) return;
+    const int e = seg * 128 + lane * 4;
+    const size_t at = static_cast<size_t>(row) * k + e;
+    const float4 av = *reinterpret_cast<const float4*>(a + at);
+    const float4 gv = *reinterpret_cast<const float4*>(gate + at);
+    float s[4];
+    load_scales(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(suh)), e, s);
+    float v[4] = {
+        __fmul_rn(__fmul_rn(av.x, 1.f / (1.f + expf(-gv.x))), s[0]),
+        __fmul_rn(__fmul_rn(av.y, 1.f / (1.f + expf(-gv.y))), s[1]),
+        __fmul_rn(__fmul_rn(av.z, 1.f / (1.f + expf(-gv.z))), s[2]),
+        __fmul_rn(__fmul_rn(av.w, 1.f / (1.f + expf(-gv.w))), s[3]),
+    };
+    had128_warp(v, lane * 4);
+    store_q8_warp(v, at, lane, q, scales);
+}
+
 template <int KA>
 void launch_tiles(const exl3_pf::TileDesc* d, int count, int tk, int tn, int bm,
                   cudaStream_t st) {
@@ -146,6 +173,14 @@ void inkwell_prefill_rows_had_in_q8(const uint64_t* x_rows, const uint64_t* suh_
     if (rows <= 0) return;
     pf_rows_had_in_q8_kernel<<<row_grid(k, rows), 128, 0, static_cast<cudaStream_t>(stream)>>>(
         x_rows, suh_rows, q, reinterpret_cast<float2*>(scales), k);
+}
+
+// Gated `wo` input of `m` rows, stored as the same row-major Q8 planes.
+void inkwell_prefill_had_in_gated_q8(const float* a, const float* gate, const void* suh, int* q,
+                                     float* scales, int m, int k, void* stream) {
+    if (m <= 0) return;
+    pf_had_in_gated_q8_kernel<<<row_grid(k, m), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        a, gate, static_cast<const uint16_t*>(suh), q, reinterpret_cast<float2*>(scales), k);
 }
 
 // `ka` is 2..5 when every descriptor has that whole-bit rate and 0 when the

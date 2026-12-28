@@ -124,6 +124,7 @@ impl InklingEngine {
         let tap_ix = tap_buf.and(match v { 5 => Some(0usize), 23 => Some(1), 41 => Some(2), _ => None });
         let mut swa_base_v = swa_base_start;
         let sets = vram_sets(states.len());
+        let batch = self.route_batch(sets && tap_ix.is_none(), states.len(), ch.c);
         for (ix, st) in states.iter_mut().enumerate() {
             let c = st.c;
             let swa_row0_i = if is_swa { i32_of(self.shift_swa_visit(v, &mut swa_base_v, st.pos0, c)?)? } else { 0 };
@@ -142,12 +143,9 @@ impl InklingEngine {
                 let src = slab(&buf, 0, c * EMB);
                 d2h_f32_chunked(&mut self.down, &self.stream, &src, &mut st.taps[ti])?;
             }
-            // The host groups pairs by expert, so the router output always comes
-            // back. This drains the stream, which makes the ring resets safe.
-            d2h_f32_chunked(&mut self.down, &self.stream, &ch.route_out, &mut st.route_out)?;
-            self.up.ring.reset();
-            self.down.reset();
+            self.fetch_route_out(ch, st, ix, batch.as_ref())?;
         }
+        self.finish_route_out(batch.as_ref(), states, ch.c)?;
         Ok(swa_base_v)
     }
 

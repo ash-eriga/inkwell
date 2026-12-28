@@ -231,6 +231,11 @@ unsafe extern "C" {
         m: i32, k: i32, stream: sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+    pub(super) fn inkwell_prefill_had_in_gated_q8(
+        a: *const f32, gate: *const f32, suh: *const u8, q: *mut i32, scales: *mut f32,
+        m: i32, k: i32, stream: sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
     pub(super) fn inkwell_prefill_conv_post(
         x_in: *const f32,
         state: *mut f32,

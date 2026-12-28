@@ -225,26 +225,33 @@ impl PagedHost {
 
     /// Queue a slab slot for deferred promotion into a zero-copy tier.
     /// Every slot is promoted while free pinned blocks remain. After that,
-    /// accept one in-place page-lock per flush, and once that budget is spent
-    /// one swap per 8 ticks so `swap_pin` never thrashes TLBs.
+    /// accept up to 16 in-place page-locks per flush, and once that budget is
+    /// spent one swap per 8 ticks so `swap_pin` never thrashes TLBs.
     pub(super) fn note_promote(&mut self, slot: usize) {
+        const MAX_LOCKS_PER_FLUSH: usize = 16;
         let Some(sm) = self.smart.as_ref() else { return; };
+        let queued = self.pending_promote.len();
         let fits_pool = sm.can_pin_slot(slot);
-        let swap_due = fits_pool && self.promote_ticks.is_multiple_of(8);
-        if (fits_pool && sm.has_free_direct())
-            || (self.pending_promote.is_empty() && (swap_due || sm.can_lock_in_place(slot)))
-        {
+        let swap_due = fits_pool && queued == 0 && self.promote_ticks.is_multiple_of(8);
+        let wanted = (fits_pool && sm.has_free_direct())
+            || swap_due
+            || (queued < MAX_LOCKS_PER_FLUSH && sm.can_lock_in_place(slot));
+        if wanted && !self.pending_promote.contains(&slot) {
             self.pending_promote.push(slot);
         }
     }
 
-    /// Run promotions deferred by [`Self::note_promote`].
+    /// Run promotions deferred by [`Self::note_promote`]. Several queued slots
+    /// can outrun the in-place budget; only a due tick may then swap, and once.
     pub(super) fn flush_deferred_promote(&mut self) {
+        let mut swap_left = self.promote_ticks.is_multiple_of(8);
         self.promote_ticks = self.promote_ticks.wrapping_add(1);
         if let Some(sm) = self.smart.as_mut() {
             for slot in self.pending_promote.drain(..) {
-                let free_block = sm.can_pin_slot(slot) && sm.has_free_direct();
-                if free_block || !sm.lock_in_place(slot) {
+                if sm.can_pin_slot(slot) && sm.has_free_direct() {
+                    sm.promote_if_hot(slot);
+                } else if !sm.lock_in_place(slot) && swap_left {
+                    swap_left = false;
                     sm.promote_if_hot(slot);
                 }
             }
