@@ -41,6 +41,30 @@ fn report_is_deterministic_and_typo_is_not_recognized() {
 }
 
 #[test]
+fn lora_settings_default_parse_and_reject_bad_values() {
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(defaults.lora().path.is_none());
+    assert_eq!(defaults.lora().scale.to_bits(), 1.0_f32.to_bits());
+    assert!(defaults.effective_report().contains("lora: configured=false scale=1\n"));
+    let config = RuntimeConfig::from_pairs([("INKWELL_LORA", "/private/adapter"), ("INKWELL_LORA_SCALE", "-0.5")])
+        .expect("valid adapter settings");
+    assert_eq!(config.lora().path.as_deref(), Some(std::path::Path::new("/private/adapter")));
+    assert_eq!(config.lora().scale.to_bits(), (-0.5_f32).to_bits());
+    let report = config.effective_report();
+    assert!(report.contains("lora: configured=true scale=-0.5\n"));
+    assert!(!report.contains("private") && !report.contains("adapter"));
+    for (key, bad) in [
+        ("INKWELL_LORA", ""), ("INKWELL_LORA", " \t"),
+        ("INKWELL_LORA_SCALE", ""), ("INKWELL_LORA_SCALE", "strong"),
+        ("INKWELL_LORA_SCALE", "NaN"), ("INKWELL_LORA_SCALE", "inf"),
+    ] {
+        let error = RuntimeConfig::from_pairs([(key, bad)]).expect_err("invalid adapter setting").to_string();
+        assert!(error.contains(&format!("{key}=")), "{error}");
+    }
+    assert_eq!(unknown_env_warnings_from(["INKWELL_LORA", "INKWELL_LORA_SCALE"]), Vec::<String>::new());
+}
+
+#[test]
 fn supplementary_settings_reject_bad_values() {
     for (key, invalid) in [
         ("INKWELL_Q4_ATTN_ONLINE_PF", ""),

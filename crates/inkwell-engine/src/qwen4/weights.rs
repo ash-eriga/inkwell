@@ -9,12 +9,15 @@
 
 use std::path::Path;
 
+use inkwell_core::runtime_config::RuntimeConfig;
 use inkwell_core::{Error, Exl3K, Qwen4Config, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing, VramArena};
 use inkwell_cuda::exl3::Rate;
 use inkwell_cuda::stream::CudaStream;
 use inkwell_cuda::sys;
 use inkwell_st::{Exl3Tensor, ModelDir, StDType, TensorEntry};
+
+use crate::lora::LoraAttach;
 
 /// `model.language_model.layers.{L}.{rest}`
 fn lname(l: u32, rest: &str) -> String {
@@ -131,17 +134,20 @@ fn binary16_conversion_matches_all_finite_values() {
 }
 
 impl Weights {
-    /// Open `dir`, resolve the config, and upload every resident weight.
+    /// Open `dir`, resolve the config, and upload every resident weight along
+    /// with the configured `LoRA` adapter's pairs.
     ///
     /// # Errors
     /// [`Error::Format`] when the checkpoint does not match the Qwen4
-    /// layout; [`Error::Cuda`] on transfer failure.
+    /// layout; [`Error::Cuda`] on transfer failure; any adapter load error,
+    /// including one that matches no weight.
     pub fn load(
         dir: &Path,
         ring: &mut PinnedRing,
         arena: &mut VramArena,
         h2d: &CudaStream,
     ) -> Result<Self> {
+        let lora = LoraAttach::from_policy(RuntimeConfig::global()?.lora())?;
         let md = ModelDir::open(dir)?;
         // The Engram table is read ~500 B/token at random offsets; random
         // advice stops readahead from caching unused neighbourhoods of a
@@ -167,6 +173,7 @@ impl Weights {
             arena,
             h2d,
             pending: 0,
+            lora,
         };
         let n_layer = config.n_layer;
         let layers = (0..n_layer)
@@ -179,6 +186,7 @@ impl Weights {
             .collect::<Result<Vec<_>>>()?;
         let mtp_expert_geom = up.expert_geom(0, true)?;
         up.finish()?;
+        up.lora.finish("qwen4")?;
         // Host pages of device-resident weights are dead weight against the
         // process's memory cap: after load only the routed-expert tier, the
         // MTP expert tier (pager fills) and the embedding table (per-token

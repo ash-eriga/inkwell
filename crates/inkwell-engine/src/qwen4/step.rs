@@ -400,6 +400,9 @@ pub(super) use mix::hc_mix;
 /// GEMV's 4-row arms take the tiled prefill GEMM (`t` then only needs
 /// `rows * w.n`, which every caller's plane covers).
 ///
+/// An attached adapter then adds its delta to `y`, reusing `xh` as scratch;
+/// `x` must therefore not overlap `xh`, `t` or `y`.
+///
 /// # Errors
 /// Any kernel failure surfaces as [`Error`].
 #[expect(clippy::too_many_arguments, reason = "Projection parameters mirror the device launch contract")]
@@ -426,7 +429,10 @@ pub fn exl3_proj(
         exl3_proj_pf_raw(w, x, xh, t, rows, w_q8, stream)?;
         exl3::had_out_pf(t, &w.svh, y, rows, w.n, stream)?;
     }
-    Ok(())
+    match &w.lora {
+        Some(lora) => lora.apply(x, xh, y, rows, stream),
+        None => Ok(()),
+    }
 }
 
 fn exl3_proj_pf_raw(

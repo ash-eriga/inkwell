@@ -17,14 +17,16 @@ impl InklingEngine {
     /// tokenizer + optional mtp.safetensors) and prepare the device.
     ///
     /// # Errors
-    /// Missing tensors, unsupported shapes, or CUDA failures.
+    /// Missing tensors, unsupported shapes, CUDA failures, or a configured
+    /// `LoRA` adapter that is invalid or matches no projection.
     ///
     /// # Panics
     /// Panics if a fixed-size controller/glue table arrives with an
     /// unexpected element count (guarded by `expect` with a reason).
     #[expect(clippy::too_many_lines, reason = "one long, linear loader is easier to audit than a dozen helpers")]
     pub fn load(dir: &Path, max_ctx: usize) -> Result<Self> {
-        inkwell_core::runtime_config::RuntimeConfig::global()?;
+        let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
+        let mut lora = crate::lora::LoraAttach::from_policy(runtime.lora())?;
         let cfg = InklingConfig::inkling2_mini();
         cfg.validate()?;
         let contrast = crate::loopcd::Config::from_env(if cfg.loop_start < cfg.loop_end { cfg.n_loop } else { 0 })?;
@@ -64,15 +66,16 @@ impl InklingEngine {
         let mut exl3 = Vec::with_capacity(cfg.n_layer as usize);
         for il in 0..cfg.n_layer {
             let lp = format!("model.llm.layers.{il}.attn.");
-            let wq = Exl3W::load(&md, &format!("{lp}wq_du"), &mut up)?;
-            let wk = Exl3W::load(&md, &format!("{lp}wk_dv"), &mut up)?;
-            let wv = Exl3W::load(&md, &format!("{lp}wv_dv"), &mut up)?;
-            let rel = Exl3W::load(&md, &format!("{lp}wr_du"), &mut up)?;
-            let wo = Exl3W::load(&md, &format!("{lp}wo_ud"), &mut up)?;
-            let gate = Exl3W::load(&md, &format!("{lp}gate_attn"), &mut up)?;
+            let wq = Exl3W::load(&md, &format!("{lp}wq_du"), &mut up, &mut lora)?;
+            let wk = Exl3W::load(&md, &format!("{lp}wk_dv"), &mut up, &mut lora)?;
+            let wv = Exl3W::load(&md, &format!("{lp}wv_dv"), &mut up, &mut lora)?;
+            let rel = Exl3W::load(&md, &format!("{lp}wr_du"), &mut up, &mut lora)?;
+            let wo = Exl3W::load(&md, &format!("{lp}wo_ud"), &mut up, &mut lora)?;
+            let gate = Exl3W::load(&md, &format!("{lp}gate_attn"), &mut up, &mut lora)?;
             exl3.push([wq, wk, wv, rel, wo, gate]);
         }
-        let unembed = Exl3W::load(&md, "model.llm.unembed", &mut up)?;
+        let unembed = Exl3W::load(&md, "model.llm.unembed", &mut up, &mut lora)?;
+        lora.finish("inkling")?;
 
         // ---- packed bf16 glue weights
 

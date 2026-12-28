@@ -8,6 +8,7 @@
 //! server drive either engine through one match.
 
 pub mod inkling;
+pub mod lora;
 pub mod qwen4;
 mod loopcd;
 mod smart_mem;

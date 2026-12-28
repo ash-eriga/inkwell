@@ -12,8 +12,6 @@ inkwell-pager = { workspace = true }
 inkwell-cuda = { workspace = true }
 inkwell-sampler = { workspace = true }
 memmap2 = { workspace = true }
-
-[dev-dependencies]
 serde_json = { workspace = true }
 
 [features]

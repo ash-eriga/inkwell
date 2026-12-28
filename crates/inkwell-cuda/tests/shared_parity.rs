@@ -515,6 +515,45 @@ fn gate_mul_matches_f64_refops() {
     });
 }
 
+// ---------------------------------------------------------------- lora delta
+
+#[test]
+#[allow(clippy::many_single_char_names, reason = "names mirror the kernel's parameters")]
+fn lora_add_matches_f64_refops() {
+    common::with_ctx(|c: &mut Ctx| {
+        // [m, k, n, r]: Inkling attention widths, a batched verify group, tail
+        // shapes on every dimension, and the all-ones degenerate case.
+        for dims in [[1usize, 2304, 3072, 64], [4, 2304, 1024, 16], [3, 1500, 700, 7], [2, 5, 257, 3], [1, 1, 1, 1]] {
+            let [m, k, n, r] = dims;
+            let x = lcg(951, m * k);
+            let gate: Vec<f32> = lcg(952, m * k).iter().map(|v| 8.0 * v).collect();
+            let a = lcg(953, r * k);
+            let b = lcg(954, n * r);
+            let y = lcg(955, m * n);
+            let xd = c.upload_f32(&x);
+            let gd = c.upload_f32(&gate);
+            let ad = c.upload_f32(&a);
+            let bd = c.upload_f32(&b);
+            let td = c.arena.alloc(m * r * 4).expect("tmp");
+            for gated in [false, true] {
+                let yd = c.upload_f32(&y);
+                let stream = &c.gpu.streams.compute;
+                let launch = |scale: f32| if gated {
+                    kernels::lora_add_gated_f32(&xd, &gd, &ad, &bd, &td, &yd, m, k, n, r, scale, stream)
+                } else {
+                    kernels::lora_add_f32(&xd, &ad, &bd, &td, &yd, m, k, n, r, scale, stream)
+                };
+                launch(0.0).expect("zero scale");
+                assert_eq!(c.download_f32(yd, m * n, stream), y, "zero scale must not touch y");
+                launch(0.75).expect("lora launch");
+                let got = c.download_f32(yd, m * n, stream);
+                let want = refops::lora_add_ref(&x, gated.then_some(gate.as_slice()), &a, &b, &y, dims, 0.75);
+                assert_parity(&want, &got, &format!("lora_add {dims:?} gated={gated}"));
+            }
+        }
+    });
+}
+
 #[allow(dead_code)]
 #[path = "../src/refops.rs"]
 mod refops;

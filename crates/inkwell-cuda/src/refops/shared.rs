@@ -239,4 +239,47 @@ pub fn gate_mul_ref(gates: &[f32], src: &[f32], m: usize, n: usize) -> Vec<f32> 
         .collect()
 }
 
+/// f64 reference for the unmerged `LoRA` delta over `dims = [m, k, n, r]`:
+/// `y[m][n] + scale * b[n][r] @ (a[r][k] @ xv[m][k])`, where `xv` is `x`, or
+/// `x * sigmoid(gate)` when a gate is given.
+#[allow(
+    clippy::many_single_char_names,
+    reason = "x/a/b/y and k/n mirror the kernel's parameter names"
+)]
+#[must_use]
+pub fn lora_add_ref(
+    x: &[f32],
+    gate: Option<&[f32]>,
+    a: &[f32],
+    b: &[f32],
+    y: &[f32],
+    dims: [usize; 4],
+    scale: f32,
+) -> Vec<f32> {
+    let [rows, k, n, rank] = dims;
+    assert_eq!(x.len(), rows * k);
+    assert_eq!(a.len(), rank * k);
+    assert_eq!(b.len(), n * rank);
+    assert_eq!(y.len(), rows * n);
+    let xv: Vec<f64> = x
+        .iter()
+        .enumerate()
+        .map(|(i, &v)| {
+            f64::from(v) * gate.map_or(1.0, |g| 1.0 / (1.0 + (-f64::from(g[i])).exp()))
+        })
+        .collect();
+    let mut out = Vec::with_capacity(rows * n);
+    for (xr, yr) in xv.chunks_exact(k).zip(y.chunks_exact(n)) {
+        let tmp: Vec<f64> = a
+            .chunks_exact(k)
+            .map(|ar| ar.iter().zip(xr).map(|(&w, &v)| f64::from(w) * v).sum())
+            .collect();
+        for (br, &base) in b.chunks_exact(rank).zip(yr) {
+            let delta: f64 = br.iter().zip(&tmp).map(|(&w, &t)| f64::from(w) * t).sum();
+            out.push((f64::from(base) + f64::from(scale) * delta) as f32);
+        }
+    }
+    out
+}
+
 // Submodule refops for the P2/P3 ported kernel groups (Inkling / Qwen4).

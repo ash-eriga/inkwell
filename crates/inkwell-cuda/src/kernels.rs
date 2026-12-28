@@ -4,6 +4,8 @@
 use inkwell_core::{Error, Result};
 use crate::arena::DeviceSlice;
 use crate::stream::CudaStream;
+mod lora;
+pub use lora::{lora_add_f32, lora_add_gated_f32};
 unsafe extern "C" {
     fn inkwell_rmsnorm_f32(
         x: *const f32,

@@ -1,5 +1,6 @@
 use inkwell_core::{Error, Result};
 use inkwell_cuda::{exl3, inkling as ink, sys, DeviceSlice};
+use inkwell_cuda::kernels::lora_add_gated_f32;
 use super::InklingEngine;
 use super::ffi::inkwell_conv_post;
 use super::weights::erng;
@@ -150,6 +151,18 @@ impl InklingEngine {
             wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 2 * 3072, 384), stream)?;
             wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)?;
         }
+        // adapter deltas, once for both arms; `xh` is dead until `wo`
+        for (w, inp, out) in [
+            (wq, &self.sc.in0, erng(&self.sc.qkvr_proj, 0, 3072)),
+            (wk, kin, erng(&self.sc.qkvr_proj, 3 * 3072, 1024)),
+            (wv, vin, erng(&self.sc.qkvr_proj, 4 * 3072, 1024)),
+            (wr, &self.sc.in0, erng(&self.sc.qkvr_proj, 2 * 3072, 384)),
+            (wg, &self.sc.in0, self.sc.gate_lin),
+        ] {
+            if let Some(lora) = &w.lora {
+                lora.apply(inp, &self.sc.xh, &out, 1, stream)?;
+            }
+        }
         if let (Some(kp), Some(vp)) = (&self.ws.kconv_proj[layer_ix], &self.ws.vconv_proj[layer_ix]) {
             ink::kv_sconv(&kp.dev, &vp.dev, kin, vin, &erng(&self.sc.dynkv, 0, 32), &erng(&self.sc.dynkv, 32, 32), 32, 1152, stream)?;
         }
@@ -294,6 +307,13 @@ impl InklingEngine {
         } else {
             exl3::gemv_m1(&wo.trel, &self.sc.xh, &self.sc.t, wo.k, wo.n, wo.rate, wo.nky, stream)?;
             exl3::had_out(&self.sc.t, &wo.svh, &self.sc.wo_out, wo.n, wo.nky, wo.n, stream)?;
+        }
+        // the delta sees the same gated input as `had_in_gated` above
+        if let Some(lora) = &wo.lora {
+            lora_add_gated_f32(
+                &self.sc.attn_out, &self.sc.gate_lin, &lora.a, &lora.b, &self.sc.xh, &self.sc.wo_out,
+                1, lora.k, lora.n, lora.rank, lora.scale, stream,
+            )?;
         }
         // post-conv straight into the device residual; boundary layers take
         // no residual (their block push already captured the pre-attention

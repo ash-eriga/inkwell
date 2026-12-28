@@ -104,7 +104,7 @@ pub use exl3::{f16_to_f64, f64_to_f16, exl3_dec_mul1, exl3_step_widths, exl3_til
 #[path = "refops/shared.rs"]
 mod shared;
 #[allow(unused_imports, reason = "Parity binaries use different subsets of the reference API")]
-pub use shared::{swiglu_ref, situ_ref, expert_wsum_ref, argmax_ref, f32_to_f16_bits, embed_gather_ref_f32, embed_gather_ref_f16, gemv_f16_ref, kv_pack_ref, f32_to_f16_vec, bf16_trunc, gate_mul_ref};
+pub use shared::{swiglu_ref, situ_ref, expert_wsum_ref, argmax_ref, f32_to_f16_bits, embed_gather_ref_f32, embed_gather_ref_f16, gemv_f16_ref, kv_pack_ref, f32_to_f16_vec, bf16_trunc, gate_mul_ref, lora_add_ref};
 
 #[path = "refops/inkling.rs"]
 pub mod inkling;

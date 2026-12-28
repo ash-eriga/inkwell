@@ -36,6 +36,8 @@ const FLAGS: &[&str] = &[
     "--no-loopcd",
     "--loopcd-omega",
     "--loopcd-ref",
+    "--lora",
+    "--lora-scale",
     "--model",
     "--ctx",
     "--effort",
@@ -246,6 +248,8 @@ OPTIONS:
     --no-loopcd        disable LoopCD (same as --loopcd off)
     --loopcd-omega <f> correction weight
     --loopcd-ref <n>   reference pass index
+    --lora <path>      unmerged LoRA adapter: directory or .safetensors file
+    --lora-scale <f>   multiplier on the adapter's own scale (default 1)
 
 SERVE OPTIONS:
     --host <addr>      bind address (default 127.0.0.1)

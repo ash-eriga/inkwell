@@ -7,7 +7,7 @@ use crate::chat_template::ChatMessage;
 use crate::prepared::{
     PrepareContext, PrepareError, PreparedRequest, RequestSurface, SamplingFieldSource,
 };
-use super::args::{suggest, nearest, edit_distance, parse_port, parse_ctx, parse_run_opts};
+use super::args::{suggest, nearest, edit_distance, parse_port, parse_ctx, parse_run_opts, apply_lora};
 use super::bench::{parse_bench, resize_prompt, bench_summary};
 #[cfg(not(feature = "cuda"))]
 use super::bench::bench;
@@ -52,6 +52,73 @@ fn bench_and_serve_apply_config_before_loading_backend() {
         }
     }
     std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Valid flags write the process environment, so they run in a child process.
+#[test]
+fn lora_flags_reach_the_environment_from_every_command() {
+    const CHILD: &str = "INKWELL_LORA_FLAG_TEST";
+    let snapshot = || std::env::vars().collect::<std::collections::HashMap<_, _>>();
+    let lora = |scale: &str| args(&["--lora", "/adapters/a", "--lora-scale", scale]);
+    if let Some(command) = snapshot().get(CHILD) {
+        match command.as_str() {
+            "run" => {
+                let mut prompt = None;
+                parse_run_opts(&[lora("-0.5"), args(&["hello"])].concat(), &mut prompt).unwrap();
+                assert_eq!(prompt.as_deref(), Some("hello"));
+            }
+            "bench" => assert!(parse_bench(&lora("-0.5")).is_ok()),
+            _ => {
+                let line = [args(&["serve"]), lora("-0.5"), args(&["--invalid-test-option"])].concat();
+                let err = run(&line).unwrap_err().to_string();
+                assert!(err.contains("unknown flag --invalid-test-option"), "{err}");
+            }
+        }
+        let env = snapshot();
+        assert_eq!(env["INKWELL_LORA"], "/adapters/a");
+        assert_eq!(env["INKWELL_LORA_SCALE"], "-0.5");
+        return;
+    }
+    let config = std::env::temp_dir().join(format!("inkwell-lora-flags-{}", std::process::id()));
+    let serve = cfg!(feature = "server").then_some("serve");
+    for command in ["run", "bench"].into_iter().chain(serve) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cmd::tests::lora_flags_reach_the_environment_from_every_command"])
+            .env(CHILD, command)
+            .env("XDG_CONFIG_HOME", &config)
+            .env_remove("INKWELL_LORA")
+            .env_remove("INKWELL_LORA_SCALE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{command}");
+    }
+}
+
+#[test]
+fn lora_flags_reject_bad_values() {
+    let cases: [(&[&str], &str); 8] = [
+        (&["--lora"], "--lora needs a value"),
+        (&["--lora", ""], "non-empty"),
+        (&["--lora", " \t"], "non-empty"),
+        (&["--lora-scale"], "--lora-scale needs a value"),
+        (&["--lora-scale", "strong"], "finite number"),
+        (&["--lora-scale", "NaN"], "finite number"),
+        (&["--lora-scale", "-inf"], "finite number"),
+        (&["--lora-scale", "1e99"], "finite number"),
+    ];
+    for (line, needle) in cases {
+        let line = args(line);
+        let err = apply_lora(&line, &mut 0).expect_err("bad adapter flag");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains(needle), "{line:?}: {err}");
+        assert!(matches!(parse_run_opts(&line, &mut None), Err(CliError::Usage(_))), "{line:?}");
+        assert!(matches!(parse_bench(&line), Err(CliError::Usage(_))), "{line:?}");
+    }
+    let mut index = 0;
+    assert!(!apply_lora(&args(&["--loopcd", "off"]), &mut index).unwrap());
+    assert_eq!(index, 0);
+    assert_eq!(nearest("--lroa", FLAGS), Some("--lora"));
+    assert_eq!(nearest("--lora-scal", FLAGS), Some("--lora-scale"));
 }
 
 #[test]

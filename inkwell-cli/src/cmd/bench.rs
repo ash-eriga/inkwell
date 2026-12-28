@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool};
 use crate::{chat_template, FLAGS, CliError, GenParams, Backend};
 use crate::chat_template::{encode_parts, render_parts, ChatMessage};
-use super::args::{suggest, next_val, parse_ctx, parse_count, is_sampling_flag, apply_sampling};
+use super::args::{suggest, next_val, parse_ctx, parse_count, is_sampling_flag, apply_sampling, apply_lora};
 use super::run::{load_config, configured_args, load_backend};
 
 pub(super) struct BenchOpts {
@@ -43,6 +43,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| CliError::Usage("--prompt-tokens expects comma-separated token IDs".into()))?);
             }
+            _ if apply_lora(args, &mut index)? => {}
             other if is_sampling_flag(other) => apply_sampling(other, &next_val(args, &mut index, other)?, &mut params)?,
             other => {
                 return Err(CliError::Usage(format!(

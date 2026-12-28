@@ -1,4 +1,5 @@
 use super::{ModelDir, PinnedRing, VramArena, CudaStream, DeviceSlice, Result, sys, TensorEntry, Error, Exl3Tensor, Exl3W, nlen, rate_of, Rate, F16W, StDType, f16_to_f32, F32W, ExpertGeom, LayerW, lname, GlobalW, PleW, MtpW};
+use crate::lora::{LoraAttach, LoraW};
 
 /// Pinned budget recycled per flush: the ring is capped at 256 MiB, so the
 /// loader syncs + rewinds it once this many staged bytes are in flight.
@@ -11,6 +12,8 @@ pub(super) struct Uploader<'a> {
     pub(super) h2d: &'a CudaStream,
     /// unflushed H2D bytes; the ring is recycled past a budget
     pub(super) pending: usize,
+    /// the configured adapter, claimed pair by pair as weights upload
+    pub(super) lora: LoraAttach,
 }
 
 impl Uploader<'_> {
@@ -65,6 +68,16 @@ impl Uploader<'_> {
             .ok_or_else(|| Error::Format(format!("missing tensor {name}")))
     }
 
+    /// Upload the adapter pair for the EXL3 group `base`, if there is one.
+    fn attach_lora(&mut self, base: &str, k: usize, n: usize) -> Result<Option<LoraW>> {
+        let Some(pair) = self.lora.claim(base, k, n)? else {
+            return Ok(None);
+        };
+        let down = self.f32_up(&pair.a)?.w;
+        let up = self.f32_up(&pair.b)?.w;
+        Ok(Some(pair.on_device(down, up)))
+    }
+
     /// Upload an EXL3 group (trellis + scales).
     fn exl3(&mut self, t: &Exl3Tensor) -> Result<Exl3W> {
         let md = self.md;
@@ -104,6 +117,7 @@ impl Uploader<'_> {
             rate: rate_of(t.k),
             k: t.rows as usize,
             n: t.cols as usize,
+            lora: self.attach_lora(&t.base, t.rows as usize, t.cols as usize)?,
         })
     }
 
@@ -153,6 +167,7 @@ impl Uploader<'_> {
             rate,
             k,
             n,
+            lora: self.attach_lora(base, k, n)?,
         })
     }
 

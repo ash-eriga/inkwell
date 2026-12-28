@@ -5,6 +5,7 @@ use crate::{Error, Result};
 
 mod inkling;
 mod loopcd;
+mod lora;
 mod names;
 mod qwen4;
 mod resources;
@@ -14,6 +15,7 @@ mod tests;
 
 pub use inkling::{InklingAttentionPolicy, InklingAuxPolicy, InklingCh2Policy, InklingConfigPolicy, InklingExpertPolicy, InklingGraphPolicy, InklingProfilerPolicy, InklingProjectionPolicy};
 pub use loopcd::{LoopCdMode, LoopCdPolicy};
+pub use lora::LoraPolicy;
 pub use names::{env_var_suggestion, unknown_env_warnings_from, KNOWN_ENV_VARS};
 pub use qwen4::{Qwen4ConfigPolicy, Qwen4MoePolicy, Qwen4MtpPolicy, Qwen4ResidencyPolicy, Qwen4TelemetryPolicy};
 pub use resources::{HostRam, KvMode, ResourceConfig};
@@ -24,6 +26,7 @@ pub use settings::RuntimeSetting;
 pub struct RuntimeConfig {
     resources: ResourceConfig,
     loopcd: LoopCdPolicy,
+    lora: LoraPolicy,
     inkling: InklingConfigPolicy,
     qwen4: Qwen4ConfigPolicy,
     settings: BTreeMap<&'static str, RuntimeSetting>,
@@ -88,6 +91,7 @@ impl RuntimeConfig {
             qwen4: qwen4::parse(&input)?,
             inkling: inkling::parse(&input),
             loopcd: loopcd::parse(&input)?,
+            lora: lora::parse(&input)?,
             settings: settings::parse(&input)?,
             values: input.0,
         })
@@ -106,8 +110,9 @@ impl RuntimeConfig {
             !matches!(value, RuntimeSetting::Path(_))
         }).collect();
         format!(
-            "resources: {:?}\nqwen4: {:?}\ninkling: {:?}\nloopcd: {:?}\noverrides: {overrides:?}",
+            "resources: {:?}\nqwen4: {:?}\ninkling: {:?}\nloopcd: {:?}\nlora: configured={} scale={}\noverrides: {overrides:?}",
             self.resources, self.qwen4, self.inkling, self.loopcd,
+            self.lora.path.is_some(), self.lora.scale,
         )
     }
 
@@ -136,6 +141,12 @@ impl RuntimeConfig {
     #[must_use]
     pub const fn loopcd(&self) -> &LoopCdPolicy {
         &self.loopcd
+    }
+
+    /// Startup `LoRA` adapter policy.
+    #[must_use]
+    pub const fn lora(&self) -> &LoraPolicy {
+        &self.lora
     }
 
     /// Shared resource policy.

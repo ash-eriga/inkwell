@@ -2,7 +2,7 @@ use crate::CliError;
 #[cfg(feature = "server")]
 use crate::{chat_template, server, FLAGS};
 #[cfg(feature = "server")]
-use super::args::{suggest, next_val, parse_port, parse_ctx};
+use super::args::{suggest, next_val, parse_port, parse_ctx, apply_loopcd, apply_lora};
 #[cfg(feature = "server")]
 use super::run::{load_config, configured_args, load_backend};
 
@@ -29,7 +29,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
             "--effort" => effort = next_val(args, &mut index, arg)?,
             "--strict-eval" => strict_eval = true,
             "--announce-port" => announce_port = true,
-            _ if super::args::apply_loopcd(args, &mut index)? => {}
+            _ if apply_loopcd(args, &mut index)? || apply_lora(args, &mut index)? => {}
             other => {
                 return Err(CliError::Usage(format!(
                     "unknown flag {other}{}",

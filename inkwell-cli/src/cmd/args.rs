@@ -163,6 +163,29 @@ pub(crate) fn apply_loopcd(args: &[String], index: &mut usize) -> Result<bool, C
     Ok(true)
 }
 
+/// Apply one `LoRA` adapter flag; `false` when the argument is not one. The
+/// engine reads the settings from the environment once, when it loads.
+pub(crate) fn apply_lora(args: &[String], index: &mut usize) -> Result<bool, CliError> {
+    let flag = args[*index].as_str();
+    let (key, value) = match flag {
+        "--lora" => {
+            let path = next_val(args, index, flag)?;
+            if path.trim().is_empty() {
+                return Err(CliError::Usage("--lora needs a non-empty adapter path".into()));
+            }
+            ("INKWELL_LORA", path)
+        }
+        "--lora-scale" => {
+            let value = next_val(args, index, flag)?;
+            parse_float(flag, &value)?;
+            ("INKWELL_LORA_SCALE", value)
+        }
+        _ => return Ok(false),
+    };
+    std::env::set_var(key, value);
+    Ok(true)
+}
+
 /// Flags shared by `run` and `chat`.
 pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Result<CliRunOpts, CliError> {
     let mut opts = CliRunOpts::default();
@@ -183,7 +206,7 @@ pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Re
             "--stdin" => opts.read_stdin = true,
             "--strict-eval" => opts.strict_eval = true,
             "--no-stats" => opts.show_stats = false,
-            _ if apply_loopcd(args, &mut index)? => {}
+            _ if apply_loopcd(args, &mut index)? || apply_lora(args, &mut index)? => {}
             other => {
                 if is_sampling_flag(other) {
                     let value = next_val(args, &mut index, other)?;

@@ -53,6 +53,8 @@ pub(super) fn ffn_shared(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, r
     let (gate, up, down) = (&l.sh_g, &l.sh_u, &l.sh_d);
     if rows > crate::qwen4::MAX_ROWS && gate.n == 512 && up.n == 512 && down.k == 512
         && [gate.k, up.k, down.n].iter().all(|v| v.is_multiple_of(128))
+        // the fused chain never materializes the outputs a delta adds to
+        && gate.lora.is_none() && up.lora.is_none() && down.lora.is_none()
     {
         let gt = sh_gu.range(0, half * 4);
         let ut = sh_gu.range(half * 4, half * 4);
