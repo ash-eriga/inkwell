@@ -253,8 +253,8 @@ fn spec_mtp_and_ngram_bit_exact_parity() {
                     eng.rollback_spec(em).expect("rollback");
                     eng.ngram.extend(&blk[..em]);
                     if let Some(mut mtp) = eng.mtp.take() {
-                        let tap = mtp.tap_buf;
-                        let stride = mtp.max_b * 2304;
+                        let tap = mtp.tap_buf();
+                        let stride = mtp.max_b() * 2304;
                         let res = mtp.ctx_append(&tap, stride, em, &eng.stream);
                         eng.mtp = Some(mtp);
                         res.expect("ctx_append");
@@ -293,7 +293,7 @@ fn spec_mtp_and_ngram_bit_exact_parity() {
     eng_mtp.enable_spec(4).expect("enable_spec(4) mtp");
     eng_mtp.configure_spec_for_test(SpecMode::Mtp, 2).expect("load mtp");
     #[expect(clippy::cast_precision_loss, reason = "display only")]
-    let mtp_mib = eng_mtp.mtp.as_ref().map_or(0, |m| m.vram_bytes) as f64 / (1024.0 * 1024.0);
+    let mtp_mib = eng_mtp.mtp.as_ref().map_or(0, |m| m.vram_bytes()) as f64 / (1024.0 * 1024.0);
     eprintln!("[spec e2e] MTP VRAM (host markov_w1, shared scratch, F16 KV): {mtp_mib:.2} MiB");
     run_mode(&mut eng_mtp, "mtp", SpecMode::Mtp);
 }

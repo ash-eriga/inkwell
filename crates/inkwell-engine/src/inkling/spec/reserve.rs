@@ -5,7 +5,7 @@ use std::path::Path;
 use inkwell_core::Result;
 use inkwell_cuda::inkling::spec::SPEC_MAX_B;
 
-use super::super::mtp::{InkSpecConfig, MtpDrafter, SpecMode};
+use super::super::mtp::{Drafter, InkSpecConfig, SpecMode};
 use super::super::weights::Up;
 use super::SpecState;
 
@@ -21,7 +21,7 @@ pub(in crate::inkling) struct SpecShape {
 /// Drafter and verifier workspace held before the expert pool is sized.
 pub(in crate::inkling) struct SpecReserve {
     pub(in crate::inkling) cfg: InkSpecConfig,
-    pub(in crate::inkling) mtp: Option<Box<MtpDrafter>>,
+    pub(in crate::inkling) mtp: Option<Box<Drafter>>,
     pub(in crate::inkling) spec: Option<Box<SpecState>>,
     pub(in crate::inkling) bytes: usize,
 }
@@ -62,11 +62,7 @@ pub(in crate::inkling) fn reserve_spec(
 }
 
 fn allocate(dir: &Path, shape: SpecShape, cfg: InkSpecConfig, up: &mut Up) -> Result<SpecReserve> {
-    let mtp = if matches!(cfg.mode, SpecMode::Mtp | SpecMode::Hybrid) {
-        Some(Box::new(MtpDrafter::load(dir, shape.max_ctx, SPEC_MAX_B, cfg.mtp_nb, up)?))
-    } else {
-        None
-    };
+    let mtp = Drafter::load(cfg.mode, dir, shape.max_ctx, SPEC_MAX_B, cfg.mtp_nb, up)?;
     let spec = Box::new(SpecState::alloc(
         cfg.max_k + 1,
         shape.max_ctx,
@@ -74,6 +70,6 @@ fn allocate(dir: &Path, shape: SpecShape, cfg: InkSpecConfig, up: &mut Up) -> Re
         shape.has_loopcd,
         shape.has_ref_logits,
     )?);
-    let bytes = spec.bytes + mtp.as_ref().map_or(0, |m| m.vram_bytes);
+    let bytes = spec.bytes + mtp.as_ref().map_or(0, |m| m.vram_bytes());
     Ok(SpecReserve { cfg, mtp, spec: Some(spec), bytes })
 }

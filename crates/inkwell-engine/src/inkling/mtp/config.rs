@@ -12,6 +12,8 @@ pub(in crate::inkling) enum SpecMode {
     Ngram,
     Mtp,
     Hybrid,
+    /// `DFlash` 2 block drafter (`dflash2.safetensors`); opt-in only.
+    DFlash2,
 }
 
 /// Parsed runtime speculative configuration for Inkling-2-Mini.
@@ -36,6 +38,7 @@ fn select_mode(setting: &str, has_mtp: bool) -> (SpecMode, bool) {
         "ngram" => (SpecMode::Ngram, false),
         "mtp" => (SpecMode::Mtp, false),
         "hybrid" => (SpecMode::Hybrid, false),
+        "dflash2" | "dflash" => (SpecMode::DFlash2, false),
         _ => (SpecMode::Off, false),
     }
 }
@@ -54,10 +57,11 @@ impl InkSpecConfig {
         let max_k = parsed_k
             .unwrap_or(sk::SPEC_MAX_B - 1)
             .clamp(1, sk::SPEC_MAX_B - 1);
+        let default_nb = if mode == SpecMode::DFlash2 { 8 } else { max_k + 1 };
         let mtp_nb = startup_var("INKWELL_INK_MTP_NB")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(max_k + 1)
+            .unwrap_or(default_nb)
             .clamp(max_k + 1, 8);
         let mtp_th = startup_var("INKWELL_INK_MTP_TH")
             .ok()
@@ -87,6 +91,16 @@ mod tests {
             assert_eq!(select_mode("ngram", has_mtp), (SpecMode::Ngram, false));
             assert_eq!(select_mode(" MTP ", has_mtp), (SpecMode::Mtp, false));
             assert_eq!(select_mode("hybrid", has_mtp), (SpecMode::Hybrid, false));
+        }
+    }
+
+    #[test]
+    fn dflash2_is_explicit_and_never_the_default() {
+        for has_mtp in [false, true] {
+            for name in ["dflash2", "dflash", " DFlash2 "] {
+                assert_eq!(select_mode(name, has_mtp), (SpecMode::DFlash2, false));
+            }
+            assert_ne!(select_mode("", has_mtp).0, SpecMode::DFlash2);
         }
     }
 }

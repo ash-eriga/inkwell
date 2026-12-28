@@ -163,7 +163,7 @@ impl Sampler {
     ) -> SampleDist {
         let t = self.temperature;
         let inv_t = (1.0 / t).min(f32::MAX);
-        let k = self.top_k.max(1);
+        let k = if self.top_k == 0 { ids.len().max(1) } else { self.top_k };
         let max = scratch.top_k_candidates(ids, vals, k);
         let sum = softmax_weights(&mut scratch.cand, max, inv_t);
         apply_thresholds(&mut scratch.cand, sum, self.top_p_eff(), self.min_p_eff());
@@ -254,4 +254,30 @@ unsafe fn argmax_avx512(logits: &[f32]) -> usize {
     }
     logits[start + vector_end..end].iter().position(|&v| v == best)
         .map_or(0, |i| start + vector_end + i)
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use super::{Sampler, SamplerScratch};
+
+    #[test]
+    fn disabled_top_k_keeps_every_candidate() {
+        let ids = [11u32, 3, 42, 7, 19];
+        let vals = [2.0f32, 1.5, 1.0, 0.5, 0.0];
+        let mut scratch = SamplerScratch::new(16);
+        let full = Sampler { top_k: 0, ..Sampler::default() };
+        let dist = full.distribution_from_candidates(&ids, &vals, &mut scratch);
+
+        assert_eq!(dist.0.iter().map(|c| c.0).collect::<Vec<_>>(), [3, 7, 11, 19, 42]);
+        let den: f64 = vals.iter().map(|&v| f64::from(v).exp()).sum();
+        for (id, val) in ids.iter().zip(vals) {
+            let got = dist.0.iter().find(|c| c.0 == *id).map_or(0.0, |c| c.1);
+            let want = f64::from(val).exp() / den;
+            assert!((got - want).abs() < 1e-3, "token {id}: {got} vs {want}");
+        }
+
+        let cut = Sampler { top_k: 2, ..Sampler::default() };
+        let dist = cut.distribution_from_candidates(&ids, &vals, &mut scratch);
+        assert_eq!(dist.0.iter().map(|c| c.0).collect::<Vec<_>>(), [3, 11]);
+    }
 }

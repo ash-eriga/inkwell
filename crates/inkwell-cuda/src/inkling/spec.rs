@@ -6,6 +6,7 @@ use super::{dim, invalid, spec_ffi as ffi, Result};
 
 mod attn;
 mod dense;
+mod dflash;
 mod moe;
 mod mtp;
 mod ops;
@@ -16,6 +17,11 @@ pub use attn::{
 pub use dense::{
     dense_gemv_batchf_b, dense_gemv_batchf_b_strided, dense_gemv_sf_ch2_b,
     dense_gemv_sf_ch2_dual_ka4_b, mix_ptrs_b, mix_ptrs_b_dev,
+};
+pub use dflash::{
+    dflash_conv_quant_g128, dflash_dyn_conv, dflash_f16_gemm, dflash_gqa_attn_f16,
+    dflash_pack_taps, dflash_q4_g128_gate_up, dflash_q4_g128_gemm, dflash_quant_x_g128,
+    dflash_topk16_rows, DflashQ4, DFLASH_MAX_ROWS, DFLASH_TOPK_PARTS,
 };
 pub use moe::{
     moe_ragged_build, moe_ragged_build_bucketed, moe_ragged_epilogue_gu_had_in,

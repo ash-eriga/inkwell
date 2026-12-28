@@ -158,7 +158,7 @@ impl InklingEngine {
             kernels::rmsnorm_f32(&sp.cur_h, &erng(&self.ws.glue_dev, out_norm_off, EMB), &sp.cur_h, bsz, EMB, 1e-6, &self.stream)?;
             if save_tap3 {
                 if let Some(mtp) = self.mtp.as_ref() {
-                    self.d2d(&erng(&mtp.tap_buf, 3 * mtp.max_b * EMB, bsz * EMB), &sp.cur_h, bsz * EMB)?;
+                    self.d2d(&erng(&mtp.tap_buf(), 3 * mtp.max_b() * EMB, bsz * EMB), &sp.cur_h, bsz * EMB)?;
                 }
             }
             exl3::had_in_b(&sp.cur_h, &ue.suh, xh_out, ue.k, bsz, &self.stream)

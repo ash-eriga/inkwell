@@ -35,6 +35,7 @@ mod decode;
 mod spec;
 mod ngram;
 mod mtp;
+mod dflash;
 mod prefix;
 mod swa;
 #[cfg(test)]
@@ -95,9 +96,10 @@ pub struct InklingEngine {
     spec_cfg: mtp::InkSpecConfig,
     /// Host-side prompt-lookup n-gram drafter (`0 MiB` VRAM).
     ngram: ngram::NgramDrafter,
-    /// Optional DSpark MTP drafter: `INKWELL_INK_SPEC=mtp|hybrid`, or unset
-    /// with `mtp.safetensors` in the checkpoint directory.
-    mtp: Option<Box<mtp::MtpDrafter>>,
+    /// Optional model drafter: DSpark MTP for `INKWELL_INK_SPEC=mtp|hybrid`,
+    /// or unset with `mtp.safetensors` in the checkpoint directory; `DFlash` 2
+    /// for `INKWELL_INK_SPEC=dflash2`.
+    mtp: Option<Box<mtp::Drafter>>,
     /// Checkpoint directory (used for lazy MTP loading).
     #[allow(dead_code, reason = "used by lazy MTP load in tests and runtime")]
     model_dir: std::path::PathBuf,

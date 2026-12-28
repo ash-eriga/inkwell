@@ -9,23 +9,23 @@ use memmap2::Mmap;
 use super::super::weights::{bf16_to_f32, nky_of, rate_of, Exl3W, Up};
 
 /// Mapped single-file safetensors container.
-pub(super) struct StFile {
-    pub(super) mmap: Mmap,
-    pub(super) data_start: usize,
+pub(in crate::inkling) struct StFile {
+    pub(in crate::inkling) mmap: Mmap,
+    pub(in crate::inkling) data_start: usize,
     tensors: HashMap<String, StTensor>,
 }
 
 /// Metadata entry for one safetensors tensor.
 #[derive(Clone)]
-pub(super) struct StTensor {
-    pub(super) dtype: String,
-    pub(super) shape: Vec<usize>,
-    pub(super) start: usize,
+pub(in crate::inkling) struct StTensor {
+    pub(in crate::inkling) dtype: String,
+    pub(in crate::inkling) shape: Vec<usize>,
+    pub(in crate::inkling) start: usize,
     end: usize,
 }
 
 impl StFile {
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    pub(in crate::inkling) fn open(path: &Path) -> Result<Self> {
         let file = std::fs::File::open(path)?;
         // SAFETY: read-only mapping of an immutable checkpoint shard.
         let mmap = unsafe { Mmap::map(&file)? };
@@ -48,11 +48,11 @@ impl StFile {
         Ok(Self { mmap, data_start, tensors })
     }
 
-    pub(super) fn tensor(&self, name: &str) -> Option<&StTensor> {
+    pub(in crate::inkling) fn tensor(&self, name: &str) -> Option<&StTensor> {
         self.tensors.get(name)
     }
 
-    pub(super) fn data(&self, t: &StTensor) -> Result<&[u8]> {
+    pub(in crate::inkling) fn data(&self, t: &StTensor) -> Result<&[u8]> {
         let s = self.data_start.saturating_add(t.start);
         let e = self.data_start.saturating_add(t.end);
         self.mmap
@@ -60,7 +60,7 @@ impl StFile {
             .ok_or_else(|| Error::Format(format!("mtp tensor out of range: {s}..{e}")))
     }
 
-    pub(super) fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
+    pub(in crate::inkling) fn read_f32(&self, name: &str) -> Result<Vec<f32>> {
         let t = self
             .tensor(name)
             .ok_or_else(|| Error::Format(format!("mtp missing tensor {name}")))?;
@@ -83,7 +83,7 @@ impl StFile {
         }
     }
 
-    pub(super) fn read_f32_any(&self, candidates: &[&str]) -> Result<Vec<f32>> {
+    pub(in crate::inkling) fn read_f32_any(&self, candidates: &[&str]) -> Result<Vec<f32>> {
         for &name in candidates {
             if self.tensors.contains_key(name) {
                 return self.read_f32(name);
@@ -107,7 +107,7 @@ impl StFile {
         keys
     }
 
-    pub(super) fn load_exl3(&self, base: &str, up: &mut Up) -> Result<Exl3W> {
+    pub(in crate::inkling) fn load_exl3(&self, base: &str, up: &mut Up) -> Result<Exl3W> {
         let t_name = format!("{base}.trellis");
         let t = self
             .tensor(&t_name)
