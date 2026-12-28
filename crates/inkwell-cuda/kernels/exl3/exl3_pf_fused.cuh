@@ -317,7 +317,7 @@ struct Window<0> {
 // `trel` ring rate: KA != 0 fixes (KA, hk = 0); KA == 0 reads (ka, hk).
 // `out` must be 16-byte aligned with n = 16 * tn a multiple of 64.
 template <int BM, int KA>
-__global__ void __launch_bounds__(128, BM == 128 ? 2 : 3) gemm_tile_q8(
+__device__ __forceinline__ void gemm_tile_q8_body(
     const uint32_t* __restrict__ trel, const int* __restrict__ xq,
     const float2* __restrict__ xs, float* __restrict__ out,
     int m, int tk, int tn, int ka, int hk) {
@@ -485,15 +485,51 @@ __global__ void __launch_bounds__(128, BM == 128 ? 2 : 3) gemm_tile_q8(
 #endif
 }
 
+template <int BM, int KA>
+__global__ void __launch_bounds__(128, BM == 128 ? 2 : 3) gemm_tile_q8(
+    const uint32_t* __restrict__ trel, const int* __restrict__ xq,
+    const float2* __restrict__ xs, float* __restrict__ out,
+    int m, int tk, int tn, int ka, int hk) {
+    gemm_tile_q8_body<BM, KA>(trel, xq, xs, out, m, tk, tn, ka, hk);
+}
+
+// One row tile (m <= BM rows) of one weight matrix in a grouped launch.
+struct TileDesc {
+    const uint32_t* trel;
+    const int* xq;
+    const float2* xs;
+    float* out;
+    int m, ka, hk, pad;
+};
+static_assert(sizeof(TileDesc) == 48, "TileDesc is built byte for byte by the host");
+
+// Same GEMM over many (matrix, row tile) pairs of one shape: blockIdx.z picks
+// the descriptor, so short batches of different experts fill the device
+// together instead of draining it between launches. The grid must have y = 1.
+template <int BM, int KA>
+__global__ void __launch_bounds__(128, BM == 128 ? 2 : 3) gemm_tile_q8_grouped(
+    const TileDesc* __restrict__ descs, int tk, int tn) {
+    const TileDesc d = descs[blockIdx.z];
+    gemm_tile_q8_body<BM, KA>(d.trel, d.xq, d.xs, d.out, d.m, tk, tn, d.ka, d.hk);
+}
+
 template <int KA>
 static void launch_gemm_tile(const uint32_t* trel, const int* xq, const float2* xs, float* t,
                              int m, int tk, int tn, int ka, int hk, cudaStream_t st) {
     const unsigned gx = static_cast<unsigned>(tn / 4);
-    if (m > 64) {
-        gemm_tile_q8<128, KA><<<dim3(gx, static_cast<unsigned>((m + 127) / 128)), 128, 0, st>>>(
-            trel, xq, xs, t, m, tk, tn, ka, hk);
-    } else {
-        gemm_tile_q8<64, KA><<<dim3(gx, 1), 128, 0, st>>>(trel, xq, xs, t, m, tk, tn, ka, hk);
+    // A remainder of at most 64 rows runs as one BM=64 tile: a BM=128 tile
+    // would stage the whole weight panel with most of its warps idle.
+    const int rem = m % 128;
+    const int wide = rem > 64 ? m : m - rem;
+    if (wide > 0) {
+        gemm_tile_q8<128, KA><<<dim3(gx, static_cast<unsigned>((wide + 127) / 128)), 128, 0, st>>>(
+            trel, xq, xs, t, wide, tk, tn, ka, hk);
+    }
+    if (wide < m) {
+        const size_t blocks = static_cast<size_t>(wide) * (tk / 2);
+        gemm_tile_q8<64, KA><<<dim3(gx, 1), 128, 0, st>>>(
+            trel, xq + blocks * 8, xs + blocks, t + static_cast<size_t>(wide) * tn * 16,
+            m - wide, tk, tn, ka, hk);
     }
 }
 

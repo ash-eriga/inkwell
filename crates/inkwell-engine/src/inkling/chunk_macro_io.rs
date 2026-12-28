@@ -3,9 +3,16 @@
 use inkwell_core::Result;
 use inkwell_cuda::{sys, CudaStream, DeviceSlice, PinnedRing};
 
-use super::chunk::{BANK_SLOTS, EMB};
+use super::chunk::{slab, ChunkScratch, BANK_SLOTS, EMB};
 use super::chunk_visit::VisitPlan;
 use super::weights::Up;
+use super::InklingEngine;
+
+/// Whether a macro-block of `n_chunks` keeps its inter-visit state in the two
+/// VRAM `ChunkSet`s (chunk `i` owns set `i`) instead of host buffers.
+pub(super) const fn vram_sets(n_chunks: usize) -> bool {
+    n_chunks == 2
+}
 
 /// Total host macro buffer cap (`512 MiB` comfortably holds `M = 16` at `c = 256`).
 pub(super) const MACRO_HOST_BUDGET_CAP_BYTES: usize = 512 << 20;
@@ -92,6 +99,69 @@ pub(super) fn needed_bank_slots(layer_ix: usize, msgs: bool, plan: &VisitPlan) -
         }
     }
     need
+}
+
+impl InklingEngine {
+    /// Upload the host state one visit's Phase A reads (host-backed blocks only).
+    pub(super) fn upload_visit_state(
+        &mut self,
+        ch: &ChunkScratch,
+        st: &MacroChunkState,
+        need_bank: &[bool; BANK_SLOTS],
+        plan: &VisitPlan,
+        msgs: bool,
+        is_swa: bool,
+    ) -> Result<()> {
+        let emb = st.c * EMB;
+        if !is_swa {
+            h2d_f32_chunked(&mut self.up, &self.stream, &ch.tau, &st.taus)?;
+        }
+        h2d_f32_chunked(&mut self.up, &self.stream, &ch.cur, &st.cur)?;
+        if plan.pass2_reset.is_some() && !st.prelude.is_empty() {
+            h2d_f32_chunked(&mut self.up, &self.stream, &ch.prelude, &st.prelude)?;
+        }
+        if msgs {
+            if let Some(k) = plan.bank_out_active {
+                if plan.pass2_reset != Some(k) && !st.bank_outs[k].is_empty() {
+                    let dst = slab(&ch.bank_outs, k * emb, emb);
+                    h2d_f32_chunked(&mut self.up, &self.stream, &dst, &st.bank_outs[k])?;
+                }
+            }
+        }
+        for (s, &need) in need_bank.iter().enumerate() {
+            if need && !st.bank[s].is_empty() {
+                let dst = slab(&ch.bank, s * emb, emb);
+                h2d_f32_chunked(&mut self.up, &self.stream, &dst, &st.bank[s])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Save the state one visit's Phase A produced (host-backed blocks only).
+    pub(super) fn download_visit_state(
+        &mut self,
+        ch: &ChunkScratch,
+        st: &mut MacroChunkState,
+        plan: &VisitPlan,
+    ) -> Result<()> {
+        let emb = st.c * EMB;
+        if plan.loop_enter {
+            st.prelude.resize(emb, 0.0);
+            d2h_f32_chunked(&mut self.down, &self.stream, &ch.prelude, &mut st.prelude)?;
+        }
+        if let Some(k) = plan.pass2_reset {
+            st.bank_outs[k].resize(emb, 0.0);
+            let src = slab(&ch.bank_outs, k * emb, emb);
+            d2h_f32_chunked(&mut self.down, &self.stream, &src, &mut st.bank_outs[k])?;
+        }
+        if let Some(slot) = plan.push_slot {
+            st.bank[slot].resize(emb, 0.0);
+            let src = slab(&ch.bank, slot * emb, emb);
+            d2h_f32_chunked(&mut self.down, &self.stream, &src, &mut st.bank[slot])?;
+        }
+        d2h_f32_chunked(&mut self.down, &self.stream, &ch.cur, &mut st.cur)?;
+        d2h_f32_chunked(&mut self.down, &self.stream, &ch.fcur_n, &mut st.fcur_n)
+    }
 }
 
 /// Upload an `f32` slice to `dst` via `up.ring` in `<= 4 MiB` chunks.

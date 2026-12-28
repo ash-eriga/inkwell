@@ -1580,11 +1580,21 @@ void inkwell_prefill_qrbias(float* qproj, const float* rproj, const float* in0,
         (const unsigned short*)rel_bias, tau, full, bias, qk_thr, rel_thr);
 }
 
+// 64x64-tiled variant for wide chunks (inkling_prefill_attn.cu).
+void inkwell_prefill_attn_wide(const void* k, const void* v, const float* q,
+                               const float* bias, float* out, int C, int pos0,
+                               int nh, int kv_cap, int swa_win, float scale,
+                               void* stream);
+
 void inkwell_prefill_attn(const void* k, const void* v, const float* q,
                           const float* bias, float* out, int C, int pos0,
                           int nh, int n_kv_head, int kv_cap, int swa_win,
                           float scale, void* stream) {
     (void)n_kv_head;
+    if (C > kBq) {
+        inkwell_prefill_attn_wide(k, v, q, bias, out, C, pos0, nh, kv_cap, swa_win, scale, stream);
+        return;
+    }
     const dim3 g((unsigned)nh, (unsigned)((C + kBq - 1) / kBq));
     pf_attn_kernel<<<g, 128, 0, (cudaStream_t)stream>>>(
         (const __half*)k, (const __half*)v, q, bias, out, C, pos0, nh, kv_cap,

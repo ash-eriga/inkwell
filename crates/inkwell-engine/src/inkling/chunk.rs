@@ -16,6 +16,7 @@ use super::ffi::inkwell_prefill_mix;
 use super::helpers::FUSED_MOE;
 use super::residency::HostBacking;
 pub(super) use super::chunk_pool::PoolCache;
+use super::chunk_sets::ChunkSet;
 use super::scratch::{alloc_bytes, alloc_f32};
 use super::weights::{erng, Exl3W};
 use super::InklingEngine;
@@ -83,6 +84,9 @@ pub(super) struct ChunkScratch {
     pub(super) gate_all: DeviceSlice,
     pub(super) moe_out: DeviceSlice,
     pub(super) loopcd_snap: Option<DeviceSlice>,
+    /// State set that is not selected (see `chunk_sets`).
+    pub(super) alt: ChunkSet,
+    pub(super) active_set: usize,
     pub(super) bytes: usize,
 }
 
@@ -226,6 +230,8 @@ impl ChunkScratch {
             gate_all: tx.f32(4 * c * 64)?,
             moe_out: tx.f32(c * EMB)?,
             loopcd_snap: if hidden_loopcd { Some(tx.f32(emb)?) } else { None },
+            alt: ChunkSet::alloc_with(|n| tx.f32(n), c, hidden_loopcd)?,
+            active_set: 0,
             bytes: 0,
         };
         sl.bytes = sl.total_bytes();
@@ -244,6 +250,7 @@ impl ChunkScratch {
         .map(DeviceSlice::len)
         .sum::<usize>()
             + self.loopcd_snap.map_or(0, |s| s.len())
+            + self.alt.slices().map(|s| s.len()).sum::<usize>()
             + self.stage.map_or(0, |s| s.len())
     }
 
@@ -270,6 +277,9 @@ impl Drop for ChunkScratch {
             free_slice(slice);
         }
         if let Some(slice) = self.loopcd_snap {
+            free_slice(slice);
+        }
+        for slice in self.alt.slices() {
             free_slice(slice);
         }
         if let Some(slice) = self.stage {

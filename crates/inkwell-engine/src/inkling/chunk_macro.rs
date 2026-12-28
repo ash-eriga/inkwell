@@ -13,10 +13,11 @@ use inkwell_cuda::{sys, DeviceSlice};
 
 use super::chunk::{cp_add, i32_of, moe_nc, slab, ChunkScratch, PoolCache, BANK_SLOTS, CS, EMB, MOE_STAGE_SLOTS};
 use super::chunk_macro_dp4a::{
-    moe_vram_slabs, partition_wave_dp4a, pf_moe_dp4a_active, MAX_VRAM_MOE_SLABS,
+    moe_vram_slabs, partition_wave_dp4a, pf_moe_dp4a_active, row_kernels_ready, MAX_VRAM_MOE_SLABS,
 };
 use super::chunk_macro_io::{
-    choose_macro_chunks, d2h_f32_chunked, h2d_f32_chunked, needed_bank_slots, MacroChunkState,
+    choose_macro_chunks, d2h_f32_chunked, h2d_f32_chunked, needed_bank_slots, vram_sets,
+    MacroChunkState,
 };
 use super::chunk_moe::group_router_ids;
 use super::chunk_visit::VisitPlan;
@@ -75,7 +76,8 @@ impl InklingEngine {
     }
 
     fn init_macro_states(&self, ch_c: usize, ids: &[u32], pos_start: u32) -> Result<Vec<MacroChunkState>> {
-        let mut states = Vec::with_capacity(ids.len().div_ceil(ch_c));
+        let n_chunks = ids.len().div_ceil(ch_c);
+        let mut states = Vec::with_capacity(n_chunks);
         let mut off = 0usize;
         for part in ids.chunks(ch_c) {
             let c = part.len();
@@ -90,7 +92,7 @@ impl InklingEngine {
                 bank: std::array::from_fn(|_| Vec::new()),
                 bank_outs: std::array::from_fn(|_| Vec::new()),
                 taus,
-                fcur_n: vec![0.0f32; c * EMB],
+                fcur_n: if vram_sets(n_chunks) { Vec::new() } else { vec![0.0f32; c * EMB] },
                 route_out: vec![0.0f32; c * 16],
                 moe_out: Vec::new(),
                 moe_init: false,
@@ -120,53 +122,27 @@ impl InklingEngine {
         let need_bank = needed_bank_slots(layer_ix, msgs, plan);
         let tap_ix = tap_buf.and(match v { 5 => Some(0usize), 23 => Some(1), 41 => Some(2), _ => None });
         let mut swa_base_v = swa_base_start;
-        for st in states.iter_mut() {
+        let sets = vram_sets(states.len());
+        for (ix, st) in states.iter_mut().enumerate() {
             let c = st.c;
             let swa_row0_i = if is_swa { i32_of(self.shift_swa_visit(v, &mut swa_base_v, st.pos0, c)?)? } else { 0 };
-            if !is_swa {
-                h2d_f32_chunked(&mut self.up, &self.stream, &ch.tau, &st.taus)?;
-            }
-            h2d_f32_chunked(&mut self.up, &self.stream, &ch.cur, &st.cur)?;
-            if plan.pass2_reset.is_some() && !st.prelude.is_empty() {
-                h2d_f32_chunked(&mut self.up, &self.stream, &ch.prelude, &st.prelude)?;
-            }
-            if msgs {
-                if let Some(k) = plan.bank_out_active {
-                    if plan.pass2_reset != Some(k) && !st.bank_outs[k].is_empty() {
-                        let dst = slab(&ch.bank_outs, k * c * EMB, c * EMB);
-                        h2d_f32_chunked(&mut self.up, &self.stream, &dst, &st.bank_outs[k])?;
-                    }
-                }
-            }
-            for (s, &need) in need_bank.iter().enumerate() {
-                if need && !st.bank[s].is_empty() {
-                    let dst = slab(&ch.bank, s * c * EMB, c * EMB);
-                    h2d_f32_chunked(&mut self.up, &self.stream, &dst, &st.bank[s])?;
-                }
+            if sets {
+                ch.select_set(ix);
+            } else {
+                self.upload_visit_state(ch, st, &need_bank, plan, msgs, is_swa)?;
             }
             let tap_dst = tap_ix.and(tap_buf).map(|b| slab(&b, 0, c * EMB));
             self.visit_pre_moe(ch, v, layer, pass, i32_of(st.pos0)?, swa_row0_i, c, plan, tap_dst)?;
-            if plan.loop_enter {
-                st.prelude.resize(c * EMB, 0.0);
-                d2h_f32_chunked(&mut self.down, &self.stream, &ch.prelude, &mut st.prelude)?;
-            }
-            if let Some(k) = plan.pass2_reset {
-                st.bank_outs[k].resize(c * EMB, 0.0);
-                let src = slab(&ch.bank_outs, k * c * EMB, c * EMB);
-                d2h_f32_chunked(&mut self.down, &self.stream, &src, &mut st.bank_outs[k])?;
-            }
-            if let Some(slot) = plan.push_slot {
-                st.bank[slot].resize(c * EMB, 0.0);
-                let src = slab(&ch.bank, slot * c * EMB, c * EMB);
-                d2h_f32_chunked(&mut self.down, &self.stream, &src, &mut st.bank[slot])?;
+            if !sets {
+                self.download_visit_state(ch, st, plan)?;
             }
             if let (Some(ti), Some(buf)) = (tap_ix, tap_buf) {
                 st.taps[ti].resize(c * EMB, 0.0);
                 let src = slab(&buf, 0, c * EMB);
                 d2h_f32_chunked(&mut self.down, &self.stream, &src, &mut st.taps[ti])?;
             }
-            d2h_f32_chunked(&mut self.down, &self.stream, &ch.cur, &mut st.cur)?;
-            d2h_f32_chunked(&mut self.down, &self.stream, &ch.fcur_n, &mut st.fcur_n)?;
+            // The host groups pairs by expert, so the router output always comes
+            // back. This drains the stream, which makes the ring resets safe.
             d2h_f32_chunked(&mut self.down, &self.stream, &ch.route_out, &mut st.route_out)?;
             self.up.ring.reset();
             self.down.reset();
@@ -291,8 +267,17 @@ impl InklingEngine {
             return self.run_wave_across_chunks(ch, layer_ix, wave, bases, states, all_groups);
         }
         let (dp4a_e, fp32_e) = partition_wave_dp4a(wave, pair_counts, use_dp4a);
-        for e in dp4a_e {
+        // Experts run one by one until the fused GEMM has proved itself on this
+        // device; from then on the rest of every wave goes out as row tables.
+        // Both paths add experts in wave order.
+        let mut rest = dp4a_e.as_slice();
+        while let Some((&e, tail)) = rest.split_first() {
+            if row_kernels_ready() {
+                self.run_rows_wave_to_slabs(ch, layer_ix, rest, bases, states, all_groups, slab_ptrs, up_used)?;
+                break;
+            }
             self.run_dp4a_expert_to_slabs(ch, layer_ix, e, bases[e], states, all_groups, slab_ptrs, up_used)?;
+            rest = tail;
         }
         if !fp32_e.is_empty() {
             self.run_fp32_wave_to_slabs(ch, layer_ix, &fp32_e, bases, states, all_groups, vram_slabs, up_used)?;
@@ -364,8 +349,12 @@ impl InklingEngine {
         let is_hidden_boundary = pass > 0 && layer + 1 == self.cfg.loop_end;
         let save_snap = is_hidden_boundary && matches!(loopcd, Some((LoopCdMode::Hidden, r, _)) if pass == r + 1);
         let apply_snap = is_hidden_boundary && matches!(loopcd, Some((LoopCdMode::Hidden, r, _)) if pass == self.cfg.n_loop && pass != r + 1);
+        let sets = vram_sets(states.len());
         for (m, st) in states.iter_mut().enumerate() {
             let c = st.c;
+            if sets {
+                ch.select_set(m);
+            }
             if let Some(slabs) = vram_slabs {
                 let moe_out = ch.moe_out;
                 self.d2d(&moe_out, &slabs[m], c * EMB)?;
@@ -373,6 +362,11 @@ impl InklingEngine {
                 h2d_f32_chunked(&mut self.up, &self.stream, &ch.moe_out, &st.moe_out)?;
             } else {
                 sys::memset_async(ch.moe_out.as_ptr().cast(), 0, c * EMB * 4, self.stream.raw())?;
+            }
+            if sets {
+                // `cur` and the LoopCD snapshot never left the selected set.
+                self.visit_post_moe(ch, v, layer, pass, c, loopcd)?;
+                continue;
             }
             h2d_f32_chunked(&mut self.up, &self.stream, &ch.cur, &st.cur)?;
             if apply_snap && !st.loopcd_snap.is_empty() {
@@ -393,6 +387,11 @@ impl InklingEngine {
             self.up.ring.reset();
             self.down.reset();
         }
+        if sets {
+            self.stream.synchronize()?;
+            self.up.ring.reset();
+            self.down.reset();
+        }
         Ok(())
     }
 
@@ -406,6 +405,14 @@ impl InklingEngine {
         let pos_start = self.pos;
         let swa_base_start = self.swa_base;
         let mut states = self.init_macro_states(ch.c, ids, pos_start)?;
+        let sets = vram_sets(states.len());
+        if sets {
+            for (ix, st) in states.iter().enumerate() {
+                ch.select_set(ix);
+                h2d_f32_chunked(&mut self.up, &self.stream, &ch.tau, &st.taus)?;
+                h2d_f32_chunked(&mut self.up, &self.stream, &ch.cur, &st.cur)?;
+            }
+        }
         self.block_slots.clear();
         self.prelude_slots.clear();
         self.bank_slots.clear();
@@ -434,18 +441,22 @@ impl InklingEngine {
         if self.mtp.is_some() {
             let final_slots = self.block_slots.clone();
             let tc_full = tap_alloc.alloc_f32(4 * ch.c * EMB)?;
-            for st in &states {
+            for (ix, st) in states.iter().enumerate() {
                 let c = st.c;
                 let tc = slab(&tc_full, 0, 4 * c * EMB);
                 for ti in 0..3 {
                     h2d_f32_chunked(&mut self.up, &self.stream, &slab(&tc, ti * c * EMB, c * EMB), &st.taps[ti])?;
                 }
-                for &s in &final_slots {
-                    if s < BANK_SLOTS && !st.bank[s].is_empty() {
-                        h2d_f32_chunked(&mut self.up, &self.stream, &slab(&ch.bank, s * c * EMB, c * EMB), &st.bank[s])?;
+                if sets {
+                    ch.select_set(ix);
+                } else {
+                    for &s in &final_slots {
+                        if s < BANK_SLOTS && !st.bank[s].is_empty() {
+                            h2d_f32_chunked(&mut self.up, &self.stream, &slab(&ch.bank, s * c * EMB, c * EMB), &st.bank[s])?;
+                        }
                     }
+                    h2d_f32_chunked(&mut self.up, &self.stream, &ch.cur, &st.cur)?;
                 }
-                h2d_f32_chunked(&mut self.up, &self.stream, &ch.cur, &st.cur)?;
                 self.finalize_mtp_tap(ch, &tc, &final_slots, c)?;
                 self.up.ring.reset();
                 self.down.reset();

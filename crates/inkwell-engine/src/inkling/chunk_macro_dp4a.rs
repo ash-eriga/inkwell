@@ -1,17 +1,29 @@
 //! Pooled cross-chunk `dp4a` INT8 `MoE` execution and zero-sync VRAM `moe_out`
 //! slabs for layer-major macro-block prefill.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use inkwell_core::{Error, Result};
 use inkwell_cuda::{exl3, sys, CudaStream, DeviceSlice};
 
 use super::chunk::{dp4a_xh_elems, i32_of, moe_nc, slab, ChunkScratch, BANK_SLOTS, EMB};
-use super::chunk_macro_io::MacroChunkState;
+use super::chunk_macro_io::{vram_sets, MacroChunkState};
 use super::ffi::{
-    inkwell_prefill_epilogue_gu_had_in, inkwell_prefill_scatter_wadd_slabs,
-    inkwell_prefill_wsum_pairs,
+    inkwell_prefill_epilogue_gu_had_in, inkwell_prefill_gather,
+    inkwell_prefill_scatter_wadd_slabs, inkwell_prefill_wsum_pairs,
 };
 use super::weights::{ExpertGeom, Up};
 use super::InklingEngine;
+
+/// Set once `exl3::try_pf_fused` has launched. It refuses devices without the
+/// `dp4a` tile GEMM, whose body the grouped row-table launch shares and which
+/// compiles to nothing below sm_61.
+static FUSED_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// Whether the row-table wave kernels are known to work on this device.
+pub(super) fn row_kernels_ready() -> bool {
+    FUSED_SEEN.load(Ordering::Relaxed)
+}
 
 /// Maximum chunks backed by dead `ChunkScratch` VRAM slabs during Phase B.
 pub(super) const MAX_VRAM_MOE_SLABS: usize = 16;
@@ -36,10 +48,15 @@ pub(super) fn pf_moe_dp4a_active() -> bool {
 /// Borrow up to 16 strictly disjoint VRAM slabs of `ch.c * EMB` f32s that are
 /// dead throughout `macro_phase_b` and `macro_phase_c` (none alias `ch.cur`,
 /// `ch.moe_out`, `ch.loopcd_snap`, `ch.x_batch`, `ch.xh_rows`, `ch.t_rows`,
-/// `ch.dn_all`, `ch.meta`, `ch.logits`, or `ch.route_out`).
+/// `ch.dn_all`, `ch.meta`, `ch.logits`, or `ch.route_out`). A block that keeps
+/// its state in VRAM sets only borrows `ch.msgs`: `bank`, `bank_outs` and
+/// `prelude` stay live there.
 pub(super) fn moe_vram_slabs(ch: &ChunkScratch, count: usize) -> Vec<DeviceSlice> {
     debug_assert!(count <= MAX_VRAM_MOE_SLABS);
     let stride = ch.c * EMB;
+    if vram_sets(count) {
+        return (0..count).map(|i| slab(&ch.msgs, i * stride, stride)).collect();
+    }
     let mut out = Vec::with_capacity(count);
     for i in 0..BANK_SLOTS {
         out.push(slab(&ch.bank, i * stride, stride));
@@ -130,7 +147,8 @@ pub(super) fn h2d_bytes_ring(
     Ok(())
 }
 
-fn gather_expert_x_h2d(
+/// Upload the host `fcur_n` rows of `slice` to consecutive rows of `dst`.
+pub(super) fn gather_expert_x_h2d(
     up: &mut Up,
     stream: &CudaStream,
     up_used: &mut usize,
@@ -199,7 +217,7 @@ fn build_dp4a_meta(
     Ok((blob, offs))
 }
 
-fn build_pooled_pairs(
+pub(super) fn build_pooled_pairs(
     expert: usize,
     states: &[MacroChunkState],
     all_groups: &[Vec<Vec<usize>>],
@@ -216,6 +234,41 @@ fn build_pooled_pairs(
 }
 
 impl InklingEngine {
+    /// Gather the rows of `slice` from the VRAM sets into `dst`. Uses `ch.meta`
+    /// for the pair table; later uploads to it are ordered on the stream.
+    fn gather_expert_x_sets(
+        &mut self,
+        ch: &ChunkScratch,
+        up_used: &mut usize,
+        dst: &DeviceSlice,
+        slice: &[PooledPair],
+    ) -> Result<()> {
+        let mut table = Vec::with_capacity(slice.len() * 4);
+        for p in slice {
+            table.extend_from_slice(&i32_of(p.tok * 8)?.to_le_bytes());
+        }
+        let table_dst = ch.meta.range(0, table.len());
+        h2d_bytes_ring(&mut self.up, &self.stream, up_used, &table_dst, &table)?;
+        let mut start = 0usize;
+        // Pairs are ordered by chunk, so each chunk is one contiguous run.
+        while start < slice.len() {
+            let chunk = slice[start].chunk;
+            let rows = slice[start..].iter().take_while(|p| p.chunk == chunk).count();
+            // SAFETY: the table and `dst` cover `slice.len()` rows and every
+            // pair indexes a token row of its chunk's `fcur_n`.
+            unsafe {
+                inkwell_prefill_gather(
+                    ch.set(chunk).fcur_n.as_f32(),
+                    table_dst.as_const_ptr().cast::<i32>().add(start),
+                    dst.as_f32().add(start * EMB),
+                    i32_of(rows)?, i32_of(EMB)?, self.stream.raw(),
+                );
+            }
+            start += rows;
+        }
+        Ok(())
+    }
+
     /// Run one expert pooled across all `M` chunks using `exl3::gemm_pf`
     /// (`dp4a` INT8 `bm128`/`bm64`) and accumulate directly into VRAM slabs.
     #[expect(clippy::too_many_arguments, reason = "pooled expert dispatch across VRAM slabs")]
@@ -252,7 +305,11 @@ impl InklingEngine {
             let m = next_dp4a_slice(pairs.len() - off, m_cap);
             let slice = &pairs[off..off + m];
             let x_s = slab(&ch.x_batch, 0, m * EMB);
-            gather_expert_x_h2d(&mut self.up, &self.stream, up_used, &x_s, states, slice)?;
+            if vram_sets(states.len()) {
+                self.gather_expert_x_sets(ch, up_used, &x_s, slice)?;
+            } else {
+                gather_expert_x_h2d(&mut self.up, &self.stream, up_used, &x_s, states, slice)?;
+            }
             let (meta_blob, offs) = build_dp4a_meta(base_e, &g, slab_ptrs, slice)?;
             if meta_blob.len() > ch.meta.len() {
                 return Err(Error::Invalid("pooled dp4a meta exceeds chunk scratch".into()));
@@ -270,7 +327,9 @@ impl InklingEngine {
             ] {
                 // One kernel for Hadamard + Q8 quantization; `false` enqueues nothing.
                 let src = exl3::PfInput::Had(&x_s, suh);
-                if !exl3::try_pf_fused(src, trel, &xh_gu_gemm, t, None, m, EMB, n_mid, rate, &self.stream)? {
+                if exl3::try_pf_fused(src, trel, &xh_gu_gemm, t, None, m, EMB, n_mid, rate, &self.stream)? {
+                    FUSED_SEEN.store(true, Ordering::Relaxed);
+                } else {
                     exl3::had_in_pf(&x_s, suh, &xh_gu_had, m, EMB, &self.stream)?;
                     exl3::gemm_pf(trel, &xh_gu_gemm, t, m, EMB, n_mid, rate, &self.stream)?;
                 }
@@ -331,9 +390,13 @@ impl InklingEngine {
             let wave_m: Vec<usize> = wave.iter().copied().filter(|&e| !groups[e].is_empty()).collect();
             if wave_m.is_empty() { continue; }
             let c = st.c;
-            // SAFETY: host f32 slices cover `len * 4` bytes on little-endian targets.
-            let fcur_b = unsafe { std::slice::from_raw_parts(st.fcur_n.as_ptr().cast::<u8>(), st.fcur_n.len() * 4) };
-            h2d_bytes_ring(&mut self.up, &self.stream, up_used, &ch.fcur_n, fcur_b)?;
+            if vram_sets(states.len()) {
+                ch.select_set(m);
+            } else {
+                // SAFETY: host f32 slices cover `len * 4` bytes on little-endian targets.
+                let fcur_b = unsafe { std::slice::from_raw_parts(st.fcur_n.as_ptr().cast::<u8>(), st.fcur_n.len() * 4) };
+                h2d_bytes_ring(&mut self.up, &self.stream, up_used, &ch.fcur_n, fcur_b)?;
+            }
             ensure_up_ring(&mut self.up, &self.stream, up_used, ch.meta.len())?;
             self.launch_moe_wave(ch, layer_ix, &wave_m, bases, groups, moe_nc(c))?;
             *up_used = up_used.saturating_add(ch.meta.len());

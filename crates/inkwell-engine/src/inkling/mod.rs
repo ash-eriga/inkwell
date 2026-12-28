@@ -1,6 +1,7 @@
 //! Direct-CUDA engine for Inkling-2-Mini.
 
 mod ffi;
+mod ffi_rows;
 mod profile;
 mod weights;
 mod tokenizer;
@@ -23,11 +24,13 @@ mod moe_paged;
 mod chunk;
 mod chunk_pool;
 mod chunk_reserve;
+mod chunk_sets;
 mod chunk_moe;
 mod chunk_visit;
 mod chunk_macro;
 mod chunk_macro_dp4a;
 mod chunk_macro_io;
+mod chunk_macro_rows;
 mod decode;
 mod spec;
 mod ngram;
