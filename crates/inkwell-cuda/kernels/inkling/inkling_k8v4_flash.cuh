@@ -41,6 +41,12 @@
 // Tile phases (each "|" is a __syncthreads):
 //   load K, meta | Q*K^T, row max | online softmax | quantize P, load V | P*V |
 //
+// Conditional 16-bit P_lo residual (attention sinks): pass 0 checks whether
+// uint8 rounding of peff = p * vsc changes any row's warp sum by > 1/64 and
+// > 8.0 P units (via __syncthreads_or, zero extra shared memory). If flagged,
+// the tile repeats for pass 1 (positive residuals * 510) and pass 2 (negative
+// residuals * 510), reusing the exact same Q*K^T, load_v, and uint8 gemm.
+//
 // Shared memory: 44,816 B, or 49,024 B with PatternKV (limit 49,152 B).
 
 #pragma once
@@ -72,6 +78,8 @@ constexpr float kLog2E = 1.4426950408889634f;
 // 1.5 * 2^23: adding an integer |n| < 2^22 to these bits yields float(magic + n).
 constexpr int kMagicBits = 0x4B400000;
 constexpr float kMagic = 12582912.f;
+// Residual units are within +-0.5 P_hi LSB, so +-0.5 -> 255 fills uint8.
+constexpr float kResidualScale = 510.f;
 
 // ---- Scalar primitives ----------------------------------------------------
 
@@ -124,6 +132,39 @@ __device__ __forceinline__ float ink_rcp_nr(float x) {
 // Exact int -> float for an accumulator that was initialized to kMagicBits.
 __device__ __forceinline__ float magic_to_float(int acc) {
     return __int_as_float(acc) - kMagic;
+}
+
+// Strict round-to-nearest add (prevents fusing or cancelling kMagic).
+__device__ __forceinline__ float ink_fadd_rn(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 200
+    float d;
+    asm("add.rn.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+#else
+    return a + b;
+#endif
+}
+
+// True if rounding peff = p * vsc to uint8 changes any row's warp sum by more
+// than 1/64 (1.56%) and more than 8.0 P units (> 3.1% of the tile's >= 255 peak).
+// Each ds packs two 16-bit fields plus kMagicBits: (rsum - sum(q_hi)) * 128 in
+// [31:16] and rsum * 0.5 in [15:0]. Across 8 lanes (64 keys): |sum diff| <= 4096
+// (int16) and sum half <= 8160 (uint16).
+__device__ __forceinline__ bool row_is_lossy(const unsigned int (&ds)[8], int lc) {
+    const bool b4 = (lc & 4) != 0, b2 = (lc & 2) != 0, b1 = (lc & 1) != 0;
+    unsigned int a[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        a[i] = (b4 ? ds[i + 4] : ds[i]) + __shfl_xor_sync(0xffffffffu, b4 ? ds[i] : ds[i + 4], 4);
+    unsigned int c[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+        c[i] = (b2 ? a[i + 2] : a[i]) + __shfl_xor_sync(0xffffffffu, b2 ? a[i] : a[i + 2], 2);
+    unsigned int t = (b1 ? c[1] : c[0]) + __shfl_xor_sync(0xffffffffu, b1 ? c[0] : c[1], 1);
+    t -= 8u * (unsigned int)kMagicBits;
+    const int diff = (int)t >> 16;
+    const int half = (int)(t & 0xffffu);
+    return abs(diff) > 4 * half && abs(diff) > 1024;
 }
 
 struct OpMax {
@@ -557,7 +598,8 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
     const int min_kpos = (swa_win > 0) ? max(0, pos0 + rows.tok(0) - swa_win + 1) : 0;
     const int k_end = pos0 + rows.tok(kBq - 1) + 1;
 
-    for (int k0 = (min_kpos / kBk) * kBk; k0 < k_end; k0 += kBk) {
+    int pass = 0;  // 0: uint8 P_hi; 1/2: cold positive/negative P_lo residuals
+    for (int k0 = (min_kpos / kBk) * kBk; k0 < k_end; ) {
         KvTile kt;
         kt.base = (size_t)rows.kv_h * (size_t)kv_cap;
         kt.slot0 = (swa_win > 0) ? (k0 % kv_cap) : k0;
@@ -577,6 +619,7 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
         }
         __syncthreads();
 
+        bool need_lo = false;
         {  // Scope of sc: it must be dead before load_v and P * V.
         // ---- Q * K^T, relative bias, causal/SWA mask, warp row max ----
         float sc[8][8];  // logits, then softmax weights
@@ -643,12 +686,16 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
         // ---- Online softmax: rescale state, weights, L, FP32 vmn term ----
         if (live) {
             RowScratch& rs = s.meta.tile.row;
-            const float new_m = fmaxf(own_m, fmaxf(row_max, s.body.tile.mx[w ^ 2][lane]));
-            const float alpha = ink_fast_exp2(own_m - new_m);
-            const bool rescale = __any_sync(0xffffffffu, new_m > own_m) != 0;
-            own_m = new_m;
+            float alpha = 1.f;
+            bool rescale = false;
+            if (pass == 0) {
+                const float new_m = fmaxf(own_m, fmaxf(row_max, s.body.tile.mx[w ^ 2][lane]));
+                alpha = ink_fast_exp2(own_m - new_m);
+                rescale = __any_sync(0xffffffffu, new_m > own_m) != 0;
+                own_m = new_m;
+            }
 
-            rs.tmp[w][lane] = new_m;
+            rs.tmp[w][lane] = own_m;
             __syncwarp();
             {
                 float m[8];
@@ -658,39 +705,41 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
 #pragma unroll
                     for (int j = 0; j < 8; ++j) sc[i][j] = ink_fast_exp2(sc[i][j] - m[i]);
             }
-            __syncwarp();
-            if (rescale) {
-                rs.tmp[w][lane] = alpha;
+            if (pass == 0) {
                 __syncwarp();
-                float al[8];
-                load8(&rs.tmp[w][lr * 8], 4, al);
+                if (rescale) {
+                    rs.tmp[w][lane] = alpha;
+                    __syncwarp();
+                    float al[8];
+                    load8(&rs.tmp[w][lr * 8], 4, al);
 #pragma unroll
-                for (int i = 0; i < 8; ++i)
+                    for (int i = 0; i < 8; ++i)
 #pragma unroll
-                    for (int f = 0; f < 8; ++f) O[i][f] *= al[i];
-            }
+                        for (int f = 0; f < 8; ++f) O[i][f] *= al[i];
+                }
 
-            {
-                float sum[8];
+                {
+                    float sum[8];
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    sum[i] = sc[i][0];
+                    for (int i = 0; i < 8; ++i) {
+                        sum[i] = sc[i][0];
 #pragma unroll
-                    for (int j = 1; j < 8; ++j) sum[i] += sc[i][j];
+                        for (int j = 1; j < 8; ++j) sum[i] += sc[i][j];
+                    }
+                    own_l = fmaf(own_l, alpha, reduce_scatter8<OpAdd>(sum, lc));
                 }
-                own_l = fmaf(own_l, alpha, reduce_scatter8<OpAdd>(sum, lc));
-            }
 #pragma unroll
-            for (int g = 0; g < 2; ++g) {
-                float veff[8], sum[8];
-                load8(&s.meta.tile.veff[g][col0], 32, veff);
+                for (int g = 0; g < 2; ++g) {
+                    float veff[8], sum[8];
+                    load8(&s.meta.tile.veff[g][col0], 32, veff);
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    sum[i] = sc[i][0] * veff[0];
+                    for (int i = 0; i < 8; ++i) {
+                        sum[i] = sc[i][0] * veff[0];
 #pragma unroll
-                    for (int j = 1; j < 8; ++j) sum[i] = fmaf(sc[i][j], veff[j], sum[i]);
+                        for (int j = 1; j < 8; ++j) sum[i] = fmaf(sc[i][j], veff[j], sum[i]);
+                    }
+                    own_vadd[g] = fmaf(own_vadd[g], alpha, reduce_scatter8<OpAdd>(sum, lc));
                 }
-                own_vadd[g] = fmaf(own_vadd[g], alpha, reduce_scatter8<OpAdd>(sum, lc));
             }
             {
                 float vsc0[8], vsc1[8], pm[8];
@@ -706,13 +755,13 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
                 }
                 rs.pmax[w][lane] = reduce_scatter8<OpMax>(pm, lc);
             }
-            if (HAS_PKV && bh == 0) s.pkv.accumulate(sc, rh * 32 + lane, col0, lc, alpha);
+            if (HAS_PKV && bh == 0 && pass == 0) s.pkv.accumulate(sc, rh * 32 + lane, col0, lc, alpha);
         }
         __syncthreads();  // Both key halves have published pmax.
 
         // ---- Quantize peff = p * vsc to uint8; each lane packs its own keys ----
         if (live) {
-            if (HAS_PKV && bh == 1) s.pkv.accumulate(sc, rh * 32 + lane, col0, lc, 1.f);
+            if (HAS_PKV && bh == 1 && pass == 0) s.pkv.accumulate(sc, rh * 32 + lane, col0, lc, 1.f);
             const RowScratch& rs = s.meta.tile.row;
             float inv[8], other[8];
             load8(&rs.pmax[w][lr * 8], 4, inv);
@@ -725,32 +774,84 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
 #pragma unroll
                 for (int j = 0; j < 8; ++j) sc[i][j] *= inv[i];
             }
+            if (__builtin_expect(pass == 0, 1)) {
 #pragma unroll
-            for (int g = 0; g < 2; ++g) {
-                float vsc[8];
-                load8(&s.meta.tile.vsc[g][col0], 32, vsc);
-#pragma unroll
-                for (int jh = 0; jh < 2; ++jh) {
+                for (int g = 0; g < 2; ++g) {
+                    float vsc[8];
+                    load8(&s.meta.tile.vsc[g][col0], 32, vsc);
+                    unsigned int ds[8];
 #pragma unroll
                     for (int ih = 0; ih < 2; ++ih) {
-                        unsigned int word[4];
+                        // Two independent accumulators cut the 8-deep serial FFMA chain in half.
+                        float rsum_a[4] = {0.f, 0.f, 0.f, 0.f};
+                        float rsum_b[4] = {0.f, 0.f, 0.f, 0.f};
+                        int qsum[4] = {0, 0, 0, 0};
+#pragma unroll
+                        for (int jh = 0; jh < 2; ++jh) {
+                            unsigned int word[4];
+#pragma unroll
+                            for (int z = 0; z < 4; ++z) {
+                                const int i = ih * 4 + z;
+                                unsigned int qb[4];
+                                // sc * vsc = peff * inv <= 255 up to rounding, so the
+                                // low byte of the magic sum is the rounded uint8.
+#pragma unroll
+                                for (int e = 0; e < 4; ++e) {
+                                    const int j = jh * 4 + e;
+                                    qb[e] = __float_as_uint(fmaf(sc[i][j], vsc[j], kMagic));
+                                    float& rdst = (e & 1) ? rsum_b[z] : rsum_a[z];
+                                    rdst = fmaf(sc[i][j], vsc[j], rdst);
+                                }
+                                word[z] = __byte_perm(__byte_perm(qb[0], qb[1], 0x0040u),
+                                                      __byte_perm(qb[2], qb[3], 0x0040u), 0x5410u);
+                                qsum[z] = ink_dp4a<true>((int)word[z], (int)0x80808080u, qsum[z]);
+                            }
+                            const int k4 = b_idx + jh * 8;  // k4 & 7 == lc
+                            s.body.tile.p[g][k4][(a_idx + ih) ^ lc] = make_int4(
+                                (int)word[0], (int)word[1], (int)word[2], (int)word[3]);
+                        }
 #pragma unroll
                         for (int z = 0; z < 4; ++z) {
-                            const int i = ih * 4 + z;
-                            unsigned int qb[4];
-                            // sc * vsc = peff * inv <= 255 up to rounding, so the
-                            // low byte of the magic sum is the rounded uint8.
-#pragma unroll
-                            for (int e = 0; e < 4; ++e) {
-                                const int j = jh * 4 + e;
-                                qb[e] = __float_as_uint(fmaf(sc[i][j], vsc[j], kMagic));
-                            }
-                            word[z] = __byte_perm(__byte_perm(qb[0], qb[1], 0x0040u),
-                                                  __byte_perm(qb[2], qb[3], 0x0040u), 0x5410u);
+                            const float rsum = rsum_a[z] + rsum_b[z];
+                            const int w_diff = __float_as_int(fmaf(rsum, 128.f, kMagic)) + qsum[z];
+                            const unsigned int h_rs =
+                                (unsigned int)__float_as_int(fmaf(rsum, 0.5f, kMagic));
+                            ds[ih * 4 + z] = ((unsigned int)w_diff << 16) + h_rs;
                         }
-                        const int k4 = b_idx + jh * 8;  // k4 & 7 == lc
-                        s.body.tile.p[g][k4][(a_idx + ih) ^ lc] = make_int4(
-                            (int)word[0], (int)word[1], (int)word[2], (int)word[3]);
+                    }
+                    need_lo = need_lo || row_is_lossy(ds, lc);
+                }
+            } else {
+                const float rscale = (pass == 1) ? kResidualScale : -kResidualScale;
+#pragma unroll
+                for (int g = 0; g < 2; ++g) {
+                    float vsc[8];
+                    load8(&s.meta.tile.vsc[g][col0], 32, vsc);
+#pragma unroll
+                    for (int ih = 0; ih < 2; ++ih) {
+#pragma unroll
+                        for (int jh = 0; jh < 2; ++jh) {
+                            unsigned int word[4];
+#pragma unroll
+                            for (int z = 0; z < 4; ++z) {
+                                const int i = ih * 4 + z;
+                                unsigned int qb[4];
+#pragma unroll
+                                for (int e = 0; e < 4; ++e) {
+                                    const int j = jh * 4 + e;
+                                    const float qm = fmaf(sc[i][j], vsc[j], kMagic);
+                                    const float q_hi = ink_fadd_rn(qm, -kMagic);
+                                    const float err = fmaf(sc[i][j], vsc[j], -q_hi);
+                                    const float r = fminf(fmaxf(err * rscale, 0.f), 255.f);
+                                    qb[e] = __float_as_uint(ink_fadd_rn(r, kMagic));
+                                }
+                                word[z] = __byte_perm(__byte_perm(qb[0], qb[1], 0x0040u),
+                                                      __byte_perm(qb[2], qb[3], 0x0040u), 0x5410u);
+                            }
+                            const int k4 = b_idx + jh * 8;  // k4 & 7 == lc
+                            s.body.tile.p[g][k4][(a_idx + ih) ^ lc] = make_int4(
+                                (int)word[0], (int)word[1], (int)word[2], (int)word[3]);
+                        }
                     }
                 }
             }
@@ -762,17 +863,21 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
         } else {
             load_v<false>(V, kt, w, lane, s.body.tile.b);
         }
-        __syncthreads();  // P and V are ready.
+        if (pass == 1) need_lo = true;
+        const bool any_lo = (__syncthreads_or(need_lo ? 1 : 0) != 0);  // P and V are ready.
 
         // ---- P * V for this warp's rows and dim group ----
         if (live) {
             int uacc[8][8];
             gemm<true, 0, 32, 0, 2>(s.body.tile.p[bh], s.body.tile.b, a_idx, b_idx, uacc);
             const RowScratch& rs = s.meta.tile.row;
+            const float psc_k = (pass == 0) ? (1.f / (255.f * 16.f))
+                              : (pass == 1) ? (1.f / (255.f * 16.f * kResidualScale))
+                                            : (-1.f / (255.f * 16.f * kResidualScale));
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 const float pm = fmaxf(rs.pmax[w][lr * 8 + i], rs.pmax[w ^ 2][lr * 8 + i]);
-                const float psc = pm * (1.f / (255.f * 16.f));
+                const float psc = pm * psc_k;
 #pragma unroll
                 for (int f = 0; f < 8; ++f) {
                     O[i][f] = fmaf(magic_to_float(uacc[i][f]), psc, O[i][f]);
@@ -780,6 +885,12 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
             }
         }
         __syncthreads();  // Tile buffers may be overwritten.
+        if (__builtin_expect(any_lo, 0)) {
+            pass += 1;
+        } else {
+            pass = 0;
+            k0 += kBk;
+        }
     }
 
     // ---- Epilogue: regroup rows, normalize, PatternKV, H128, store ----
