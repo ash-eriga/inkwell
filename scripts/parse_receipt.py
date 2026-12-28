@@ -24,6 +24,8 @@ REQUIRED_SMART_MEM_TESTS = frozenset({
 })
 KV_BACKING_FILTER = "qwen4::kv_ram::backing::host_backing_mincore_tracks_commit_release_and_repeated_cycles"
 REQUIRED_KV_BACKING_TESTS = frozenset({KV_BACKING_FILTER})
+LFU_DECAY_FILTER = "inkling::tests::decay_lfu_in_zeroes_only_counters_and_leaves_tags_and_rings"
+REQUIRED_LFU_DECAY_TESTS = frozenset({LFU_DECAY_FILTER})
 
 
 def unique(pattern, source):
@@ -151,18 +153,39 @@ def gpu_receipt(a):
         or len(kv_passed_ids) != kv_counts["passed"]
         or len(kv_ignored_ids) != kv_counts["ignored"]
     )
+    lfu_log = read("lfu_decay")
+    lfu_statuses = re.findall(
+        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;(?: \d+ measured;)? (\d+) filtered out;", lfu_log, re.M
+    )
+    lfu_counts = {k: sum(int(row[i]) for row in lfu_statuses)
+                  for i, k in enumerate(("passed", "failed", "ignored"), 1)}
+    lfu_ok = lfu_counts["passed"] > 0 and lfu_counts["failed"] == 0 and all(row[0] == "ok" for row in lfu_statuses)
+    lfu_passed_ids = re.findall(r"^test ([\w:]+) \.\.\. ok$", lfu_log, re.M)
+    lfu_ignored_ids = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", lfu_log, re.M)
+    lfu_missing = sorted(REQUIRED_LFU_DECAY_TESTS.difference(lfu_passed_ids))
+    lfu_unexpected_ignored = sorted(lfu_ignored_ids)
+    lfu_foreign = sorted(name for name in [*lfu_passed_ids, *lfu_ignored_ids] if name not in REQUIRED_LFU_DECAY_TESTS)
+    lfu_incomplete = (
+        not lfu_ok
+        or bool(lfu_missing)
+        or bool(lfu_unexpected_ignored)
+        or bool(lfu_foreign)
+        or len(lfu_passed_ids) != lfu_counts["passed"]
+        or len(lfu_ignored_ids) != lfu_counts["ignored"]
+    )
     devices = []
     for line in read("gpu").splitlines():
         name, total, free = line.rsplit(",", 2)
         devices.append(dict(name=name.strip(), total_mib=int(total), free_mib=int(free)))
     memory = re.search(r"^MemAvailable:\s+(\d+)", read("mem"), re.M)
-    status = "pass" if a.reason == "ok" and cuda_ok and not incomplete and not sm_incomplete and not kv_incomplete and devices and memory else "fail"
+    status = "pass" if a.reason == "ok" and cuda_ok and not incomplete and not sm_incomplete and not kv_incomplete and not lfu_incomplete and devices and memory else "fail"
     result = dict(schema_version=1, commit=a.commit, dirty=a.dirty == "true",
                   git_status=read("git-status"), timestamp_utc=timestamp(), gpu=devices,
                   nvcc=read("nvcc").strip(), mem_available_kib=int(memory[1]) if memory else None,
                   cuda_tests=dict(**counts, wall_s=float(a.wall), filter=a.op or None),
                   smart_mem_tests=dict(**sm_counts, wall_s=float(read("smart_mem-time").strip() or 0), filter="smart_mem::"),
                   kv_backing_tests=dict(**kv_counts, wall_s=float(read("kv_backing-time").strip() or 0), filter=KV_BACKING_FILTER),
+                  lfu_decay_tests=dict(**lfu_counts, wall_s=float(read("lfu_decay-time").strip() or 0), filter=LFU_DECAY_FILTER),
                   cli_parity=a.parity, parity_stdout_sha256=read("hash").strip() or None,
                   peak_vram_mib=int(a.peak) if a.peak else None, status=status, reason=a.reason,
                   binary_path=read("binary-path").strip() or None,
@@ -210,6 +233,21 @@ def gpu_receipt(a):
             if kv_foreign:
                 kv_reasons.append(f"unexpected tests in host KV backing inventory: {', '.join(kv_foreign)}")
             reasons.append("incomplete host KV backing leak test inventory; " + "; ".join(kv_reasons))
+        if lfu_incomplete:
+            lfu_reasons = []
+            if not lfu_ok:
+                lfu_reasons.append(f"LFU decay boundary test did not pass ({lfu_counts['passed']} passed, {lfu_counts['failed']} failed)")
+            if lfu_missing:
+                lfu_reasons.append(f"missing required LFU decay ID: {', '.join(lfu_missing)}")
+            if len(lfu_passed_ids) != lfu_counts["passed"]:
+                lfu_reasons.append(f"LFU decay passed inventory mismatch: {len(lfu_passed_ids)} listed vs {lfu_counts['passed']} reported")
+            if len(lfu_ignored_ids) != lfu_counts["ignored"]:
+                lfu_reasons.append(f"LFU decay ignored inventory mismatch: {len(lfu_ignored_ids)} listed vs {lfu_counts['ignored']} reported")
+            if lfu_unexpected_ignored:
+                lfu_reasons.append(f"unexpected ignored LFU decay tests: {', '.join(lfu_unexpected_ignored)}")
+            if lfu_foreign:
+                lfu_reasons.append(f"unexpected tests in LFU decay inventory: {', '.join(lfu_foreign)}")
+            reasons.append("incomplete LFU decay boundary test inventory; " + "; ".join(lfu_reasons))
         result["reason"] = "; ".join(reasons) if reasons else "missing GPU metadata or no passing native CUDA tests"
     write(a.out, result)
     return 0 if status == "pass" else 1
