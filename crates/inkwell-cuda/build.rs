@@ -246,6 +246,17 @@ fn main() {
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "q4c", &payload, tools));
         }
+
+        let v8_src = cubin.join("q4_attn_v8_cubin.cu");
+        if v8_src.is_file() {
+            let payload = modules.join("q4_attn_v8.cubin");
+            let host = modules.join("q4_attn_v8_host.o");
+            for (mode, out) in [("-cubin", &payload), ("-c", &host)] {
+                nvcc_compile(&cache, &nvcc, &gxx, &v8_src, mode, out, &[], tools);
+            }
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "q4attnv8", &payload, tools));
+        }
     }
 
     objects.extend(extra_objects);

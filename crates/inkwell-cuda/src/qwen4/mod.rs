@@ -163,8 +163,11 @@ pub use conv::{conv1d_ring, conv1d_rows, conv_copy};
 mod attention;
 pub use attention::{attn_qk_prep, QkPitches, attn_qk_prep_rows, attn_fp16, KV_NVFP4_CELL_BYTES};
 
+mod attn_v8;
+pub use attn_v8::{attn_dp4a_fp16_rows, attn_dp4a_fp16_rows_clang, attn_dp4a_nvfp4_rows, attn_dp4a_nvfp4_rows_clang, attn_v8_init};
+
 mod paged_attention;
-pub use paged_attention::{kv_pack_nvfp4, kv_scatter_nvfp4, attn_nvfp4_rows, attn_online_nvfp4_rows, attn_dp4a_nvfp4_rows, attn_dp4a_fp16_rows, attn_online_fp16_rows, attn_fp16_rows, attn_paged_q8, CellList, attn_online_rows};
+pub use paged_attention::{kv_pack_nvfp4, kv_scatter_nvfp4, attn_nvfp4_rows, attn_nvfp4_rows_fp32, attn_online_nvfp4_rows, attn_online_fp16_rows, attn_fp16_rows, attn_paged_q8, CellList, attn_online_rows};
 
 mod qsa;
 pub use qsa::{qsa_score_q8, qsa_topk, qsa_scatter};
