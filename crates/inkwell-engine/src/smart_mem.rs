@@ -261,7 +261,7 @@ impl SmartMemory {
         for _ in 0..self.slots.len().saturating_mul(2) {
             let i = self.hand;
             self.hand = (i + 1) % self.slots.len();
-            if if allow_pinned { self.direct.leased(i) } else { self.direct.is_pinned(i) } { continue; }
+            if self.direct.leased(i) || (!allow_pinned && self.direct.is_pinned(i)) { continue; }
             let Some((key, touched)) = self.slots[i].as_mut() else { continue; };
             if std::mem::replace(touched, false) { continue; }
             self.keys.remove(key);
@@ -276,7 +276,7 @@ impl SmartMemory {
 
     pub(crate) fn drop_exclusive(&mut self, key: Key) {
         let Some(&i) = self.keys.get(&key) else { return; };
-        if self.direct.is_pinned(i) {
+        if self.direct.is_pinned(i) || self.direct.leased(i) {
             // Leave active DMA leases intact, but make pinned duplicates
             // first-in-line for replacement by hot rolling experts.
             if let Some((_, touched)) = self.slots[i].as_mut() {
@@ -287,6 +287,7 @@ impl SmartMemory {
         self.keys.remove(&key);
         self.slots[i] = None;
         self.slot_len[i] = 0;
+        self.direct.release(i);
         self.slab.release(i);
         self.free.push(i);
     }
@@ -294,7 +295,7 @@ impl SmartMemory {
     pub(crate) fn promote_if_hot(&mut self, hot_slot: usize) {
         let hot_len = self.slot_len[hot_slot];
         if self.slots[hot_slot].is_none()
-            || self.direct.is_pinned(hot_slot)
+            || self.direct.is_direct(hot_slot)
             || hot_len == 0
             || hot_len > self.direct.max_len()
         {
@@ -351,7 +352,7 @@ impl SmartMemory {
 
     pub(crate) fn tier_rank(&self, key: Key) -> u8 {
         match self.keys.get(&key) {
-            Some(&slot) if self.direct.is_pinned(slot) => 0,
+            Some(&slot) if self.direct.is_direct(slot) => 0,
             Some(_) => 1,
             None => 2,
         }
@@ -362,7 +363,7 @@ impl SmartMemory {
         if let Some(bytes) = self.direct.bytes(i, dst.len()) { dst.copy_from_slice(bytes); }
         else { self.slab.copy(i, dst); }
         let was_touched = std::mem::replace(&mut self.slots[i].as_mut().expect("resident slot").1, true);
-        let promote = (was_touched && !self.direct.is_pinned(i)).then_some(i);
+        let promote = (was_touched && !self.direct.is_direct(i)).then_some(i);
         (true, promote)
     }
 

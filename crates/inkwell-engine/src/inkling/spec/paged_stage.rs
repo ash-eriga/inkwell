@@ -12,13 +12,13 @@ use super::super::weights::ExpertGeom;
 use super::paged::PagedPrep;
 use crate::expert_fill::copy_expert_from_entries;
 
-pub(super) const MAX_U: usize = 32;
+pub(in crate::inkling) const MAX_U: usize = 32;
 
 #[derive(Clone, Copy)]
-pub(super) struct H2dJob {
-    pub(super) expert: usize,
-    pub(super) dst: *mut u8,
-    pub(super) admit: AdmitPolicy,
+pub(in crate::inkling) struct H2dJob {
+    pub(in crate::inkling) expert: usize,
+    pub(in crate::inkling) dst: *mut u8,
+    pub(in crate::inkling) admit: AdmitPolicy,
 }
 
 impl Default for H2dJob {
@@ -27,7 +27,7 @@ impl Default for H2dJob {
     }
 }
 
-pub(super) struct DownJob {
+pub(in crate::inkling) struct DownJob {
     pub(super) expert: usize,
     pub(super) dst: *mut u8,
     pub(super) stage_slot: usize,
@@ -84,7 +84,7 @@ pub(super) fn upload_desc_updates_coalesced(
 /// - Tier 0: direct-pinned zero-copy `enqueue_part_raw` (0 ring slots, 0 CPU copy).
 /// - Tier 1: anonymous slab via chunked-by-4 `CopyPool::copy_wave` -> H2D.
 /// - Tier 2: cold SSD via `ColdReadPool` overlapped with Tier 0+1 DMAs -> H2D.
-pub(super) fn stage_gu_group(
+pub(in crate::inkling) fn stage_gu_group(
     ph: &mut PagedHost,
     layer_ix: usize,
     lgeom: &[ExpertGeom],
@@ -205,11 +205,50 @@ pub(super) fn stage_ragged_paged_down(
     prep: &mut PagedPrep,
     layer_ix: usize,
 ) -> Result<()> {
-    if !prep.dn_pending {
+    if !prep.dn_pending || !matches!(pool.host, HostBacking::Paged(_)) {
         return Ok(());
     }
+    let cold = stage_down_group(pool, layer_ix, &mut prep.dn_jobs[..prep.n_dn])?;
+    finish_down_group(pool, layer_ix, &cold);
+    Ok(())
+}
+
+/// Cold experts whose whole blob sits in the staging ring, waiting for
+/// [`finish_down_group`] to admit them into `SmartMemory`.
+pub(in crate::inkling) struct ColdAdmits {
+    jobs: [(usize, usize, AdmitPolicy); MAX_U],
+    n: usize,
+}
+
+/// Queue every job's `down` half on `pool.h2d` and record `pool.ev_dn`.
+/// On error the copy stream is drained while the jobs still hold their leases.
+pub(in crate::inkling) fn stage_down_group(
+    pool: &mut ExpertPool,
+    layer_ix: usize,
+    jobs: &mut [DownJob],
+) -> Result<ColdAdmits> {
+    let queued = queue_down(pool, layer_ix, jobs);
+    if queued.is_err() {
+        let _ = pool.h2d.synchronize();
+    }
+    queued
+}
+
+/// Host-only work left after [`stage_down_group`]: admit cold experts, then
+/// run deferred promotions. Nothing on the GPU waits for it.
+pub(in crate::inkling) fn finish_down_group(pool: &mut ExpertPool, layer_ix: usize, cold: &ColdAdmits) {
     let HostBacking::Paged(ph) = &mut pool.host else {
-        return Ok(());
+        return;
+    };
+    if cold.n > 0 {
+        ph.admit_staged_cold(layer_ix, &pool.geom[layer_ix], &cold.jobs[..cold.n]);
+    }
+    ph.flush_deferred_promote();
+}
+
+fn queue_down(pool: &mut ExpertPool, layer_ix: usize, jobs: &mut [DownJob]) -> Result<ColdAdmits> {
+    let HostBacking::Paged(ph) = &mut pool.host else {
+        return Err(Error::Invalid("paged down staging called without paged host backing".into()));
     };
     let lgeom = &pool.geom[layer_ix];
     let l = u32::try_from(layer_ix).unwrap_or(0);
@@ -221,11 +260,10 @@ pub(super) fn stage_ragged_paged_down(
     let mut cold_admit = [(0usize, 0usize, AdmitPolicy::Decode); MAX_U];
     let mut n_cold = 0usize;
     // Tier 0 first: zero-copy direct-pinned down DMA before staging work.
-    for i in 0..prep.n_dn {
-        if let Some(lease) = prep.dn_jobs[i].direct_lease.take() {
-            let expert = prep.dn_jobs[i].expert;
-            let dst = prep.dn_jobs[i].dst;
-            let g = &lgeom[expert];
+    for (i, job) in jobs.iter_mut().enumerate() {
+        let (expert, dst, slot) = (job.expert, job.dst, job.stage_slot);
+        let g = &lgeom[expert];
+        if let Some(lease) = job.direct_lease.take() {
             // SAFETY: `dst` covers `g.bytes >= g.down_off`.
             let tr = unsafe {
                 lease.enqueue_finish_raw(dst.add(g.down_off), g.down_off, g.bytes - g.down_off, h2d)?
@@ -235,11 +273,7 @@ pub(super) fn stage_ragged_paged_down(
             }
             continue;
         }
-        let expert = prep.dn_jobs[i].expert;
-        let dst = prep.dn_jobs[i].dst;
-        let slot = prep.dn_jobs[i].stage_slot;
-        let g = &lgeom[expert];
-        if prep.dn_jobs[i].in_stage {
+        if job.in_stage {
             // SAFETY: `stage_ptr` covers `g.bytes >= g.down_off`, `dst` covers `g.bytes`.
             let src = unsafe { ph.stage_ptr(slot).add(g.down_off) };
             let dst_dn = unsafe { dst.add(g.down_off) };
@@ -266,7 +300,7 @@ pub(super) fn stage_ragged_paged_down(
                 ring_offs[ci] = ph.ring_off(slot);
             }
             ph.copy_pool.copy_wave(chunk.iter().enumerate().map(|(ci, &(ji, _, off, len))| {
-                let e = prep.dn_jobs[ji].expert;
+                let e = jobs[ji].expert;
                 let src = &sm.resident_bytes((l, u32::try_from(e).unwrap_or(0)), lgeom[e].bytes)[off..off + len];
                 // SAFETY: disjoint byte-packed staging slices covering `off + len <= g.bytes`.
                 let dst = unsafe { std::slice::from_raw_parts_mut(stage_base.add(ring_offs[ci] + off), len) };
@@ -274,7 +308,7 @@ pub(super) fn stage_ragged_paged_down(
             }));
         }
         for &(ji, slot, off, len) in chunk {
-            let dst = prep.dn_jobs[ji].dst;
+            let dst = jobs[ji].dst;
             // SAFETY: `stage_ptr` and `dst` both cover `off + len <= g.bytes`.
             let src = unsafe { ph.stage_ptr(slot).add(off) };
             let dst_dn = unsafe { dst.add(off) };
@@ -286,9 +320,7 @@ pub(super) fn stage_ragged_paged_down(
         pool.ev_gu.synchronize()?;
     }
     for &ji in &evicted_jobs[..n_evicted] {
-        let expert = prep.dn_jobs[ji].expert;
-        let dst = prep.dn_jobs[ji].dst;
-        let slot = prep.dn_jobs[ji].stage_slot;
+        let DownJob { expert, dst, stage_slot: slot, .. } = jobs[ji];
         let g = &lgeom[expert];
         let entries = ph
             .entries
@@ -308,9 +340,5 @@ pub(super) fn stage_ragged_paged_down(
         n_cold += 1;
     }
     pool.ev_dn.record(&pool.h2d)?;
-    if n_cold > 0 {
-        ph.admit_staged_cold(layer_ix, lgeom, &cold_admit[..n_cold]);
-    }
-    ph.flush_deferred_promote();
-    Ok(())
+    Ok(ColdAdmits { jobs: cold_admit, n: n_cold })
 }

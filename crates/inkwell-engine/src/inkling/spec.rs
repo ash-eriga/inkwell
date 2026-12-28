@@ -16,6 +16,9 @@ mod state;
 mod tests;
 mod verify;
 
+pub(super) use paged_stage::{
+    finish_down_group, stage_down_group, stage_gu_group, DownJob, H2dJob, MAX_U,
+};
 pub(super) use state::SpecState;
 
 pub(super) const EMB: usize = 2304;

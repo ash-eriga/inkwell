@@ -23,7 +23,6 @@ impl InklingEngine {
     /// stream events (no-ops in resident mode, where nothing is staged).
     #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
     #[expect(clippy::fn_params_excessive_bools, reason = "the wait gate mirrors the fill-path mode")]
-    #[expect(clippy::too_many_lines, reason = "one linear expert pipeline; the args are the pipeline's stages")]
     pub(super) fn moe_fused_launch(
         sc: &Scratch,
         g0: &ExpertGeom,
@@ -39,8 +38,26 @@ impl InklingEngine {
         record_cd: bool,
         timing: bool,
     ) -> Result<()> {
+        Self::moe_launch_gate_up(sc, g0, situ_beta, situ_linear_beta, stream, ev_gu_t, waits, timing)?;
+        Self::moe_launch_down(sc, g0, w8, stream, ev_dn_t, ev_dn, ev_cd, waits, record_cd, timing)
+    }
+
+    /// First half of [`Self::moe_fused_launch`]. With `waits` it reads only
+    /// the gate/up pieces, so the caller may still be staging `down`; without
+    /// it the fused epilogue also applies `down`'s input scales.
+    #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
+    #[expect(clippy::fn_params_excessive_bools, reason = "the wait gate mirrors the fill-path mode")]
+    pub(super) fn moe_launch_gate_up(
+        sc: &Scratch,
+        g0: &ExpertGeom,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+        stream: &CudaStream,
+        ev_gu_t: &CudaEvent,
+        waits: bool,
+        timing: bool,
+    ) -> Result<()> {
         let (kg, ng) = (g0.gate.k, g0.gate.n);
-        let (kd, nd) = (g0.down.k, g0.down.n);
         // SAFETY/ABI: the kernels read the u64 row pointers from this
         // device buffer; the allocation is at least 8-byte aligned
         #[expect(clippy::cast_ptr_alignment, reason = "576 B alloc holds 8-byte row pointers")]
@@ -115,15 +132,6 @@ impl InklingEngine {
                 ev_gu_t.record(stream)?;
             }
             exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
-            stream.wait_event(ev_dn)?;
-            unsafe {
-                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
-                {
-                    inkwell_inkling_moe_had_in(
-                        sc.hid.as_f32(), kd as i64, base.add(56), xh, kd as i32, 8, stream.raw(),
-                    );
-                }
-            }
         } else {
             // Fused gate/up had_out + SiTU + down had_in: 1 launch instead of 4,
             // zero sc.gu / sc.hid global traffic.
@@ -138,6 +146,48 @@ impl InklingEngine {
             }
             if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
                 ev_gu_t.record(stream)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Second half of [`Self::moe_fused_launch`]: `down` and the weighted
+    /// sum. With `waits`, `ev_dn` must already cover this visit's `down`
+    /// copies, because waiting on an unrecorded event does not block.
+    #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
+    #[expect(clippy::fn_params_excessive_bools, reason = "the wait gate mirrors the fill-path mode")]
+    pub(super) fn moe_launch_down(
+        sc: &Scratch,
+        g0: &ExpertGeom,
+        w8: &DeviceSlice,
+        stream: &CudaStream,
+        ev_dn_t: &CudaEvent,
+        ev_dn: &CudaEvent,
+        ev_cd: &CudaEvent,
+        waits: bool,
+        record_cd: bool,
+        timing: bool,
+    ) -> Result<()> {
+        let (kd, nd) = (g0.down.k, g0.down.n);
+        #[expect(clippy::cast_ptr_alignment, reason = "576 B alloc holds 8-byte row pointers")]
+        let base = sc.slots_dev.as_ptr().cast::<u64>();
+        let rates_ptr = sc.rates_dev.as_ptr();
+        let xh = sc.xh_me.as_f32();
+        let t = sc.t.as_f32();
+        let use_sgemv = !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().expert_policy.fused_ring);
+        // SAFETY: route_out holds 16 f32; the id half starts at element 8.
+        let ids_dev = unsafe { sc.route_out.as_f32().add(8).cast::<i32>() };
+        #[expect(clippy::cast_ptr_alignment, reason = "table allocs are 256-byte aligned")]
+        let mdescs = sc.moe_descs.as_f32().cast::<u64>();
+        if waits {
+            stream.wait_event(ev_dn)?;
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    inkwell_inkling_moe_had_in(
+                        sc.hid.as_f32(), kd as i64, base.add(56), xh, kd as i32, 8, stream.raw(),
+                    );
+                }
             }
         }
         let ch2_dn = CH2_MOE.load(std::sync::atomic::Ordering::Relaxed)

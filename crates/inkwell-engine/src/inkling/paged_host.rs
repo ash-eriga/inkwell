@@ -103,13 +103,18 @@ impl PagedHost {
         let mut smart = SmartMemory::new(&host_ram_str, n_layers * 128, slot_stride);
         if let Some(ref mut sm) = smart {
             if host_ram_mb != HostRam::Off {
-                let mut cap = inkwell_core::runtime_config::RuntimeConfig::global()
+                let explicit = inkwell_core::runtime_config::RuntimeConfig::global()
                     .ok()
-                    .and_then(|c| c.inkling().expert_policy.smart_pinned_mib)
-                    .unwrap_or(768);
+                    .and_then(|c| c.inkling().expert_policy.smart_pinned_mib);
+                let mut cap = explicit.unwrap_or(768);
                 if let HostRam::Megabytes(m) = host_ram_mb { cap = cap.min(m); }
                 if cap > 0 {
+                    let available = crate::smart_mem::available_bytes();
                     sm.configure_direct_with_stride(Some(cap), PAGED_DIRECT_PIN_STRIDE.min(slot_stride));
+                    // An explicit pin cap or RAM budget is the caller's exact limit.
+                    if explicit.is_none() && matches!(host_ram_mb, HostRam::Auto | HostRam::All) {
+                        sm.enable_in_place(available);
+                    }
                 }
             }
         }
@@ -213,25 +218,30 @@ impl PagedHost {
         Ok(())
     }
 
-    /// Queue a slab slot for deferred promotion into the direct-pinned tier.
-    /// Warmup slots (`has_free_direct`) are all promoted; once full, accept
-    /// at most one swap per 8 ticks so `swap_pin` never thrashes TLBs.
+    /// Queue a slab slot for deferred promotion into a zero-copy tier.
+    /// Every slot is promoted while free pinned blocks remain. After that,
+    /// accept one in-place page-lock per flush, and once that budget is spent
+    /// one swap per 8 ticks so `swap_pin` never thrashes TLBs.
     pub(super) fn note_promote(&mut self, slot: usize) {
-        if !self.smart.as_ref().is_some_and(|sm| sm.can_pin_slot(slot)) {
-            return;
-        }
-        let free = self.smart.as_ref().is_some_and(SmartMemory::has_free_direct);
-        if free || (self.pending_promote.is_empty() && self.promote_ticks.is_multiple_of(8)) {
+        let Some(sm) = self.smart.as_ref() else { return; };
+        let fits_pool = sm.can_pin_slot(slot);
+        let swap_due = fits_pool && self.promote_ticks.is_multiple_of(8);
+        if (fits_pool && sm.has_free_direct())
+            || (self.pending_promote.is_empty() && (swap_due || sm.can_lock_in_place(slot)))
+        {
             self.pending_promote.push(slot);
         }
     }
 
-    /// Run deferred direct-pinned promotions after `ev_dn` (while GPU computes).
+    /// Run promotions deferred by [`Self::note_promote`].
     pub(super) fn flush_deferred_promote(&mut self) {
         self.promote_ticks = self.promote_ticks.wrapping_add(1);
         if let Some(sm) = self.smart.as_mut() {
             for slot in self.pending_promote.drain(..) {
-                sm.promote_if_hot(slot);
+                let free_block = sm.can_pin_slot(slot) && sm.has_free_direct();
+                if free_block || !sm.lock_in_place(slot) {
+                    sm.promote_if_hot(slot);
+                }
             }
         } else {
             self.pending_promote.clear();

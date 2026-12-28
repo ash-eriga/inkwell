@@ -11,9 +11,18 @@ pub(super) struct Resident {
     bytes: PinnedBlock,
 }
 
+/// Spare host RAM above the reserve that must stay swappable before any slab
+/// slot is page-locked in place. A 7 GiB desktop therefore locks none.
+const IN_PLACE_HEADROOM: usize = 4096 * MIB;
+
 #[derive(Debug, Default)]
 pub(in crate::smart_mem) struct Direct {
     slots: HashMap<usize, Arc<Resident>>,
+    /// Slab slots page-locked where they lie: zero-copy like `slots`, but
+    /// still evictable, so they never count toward [`Self::cap`].
+    in_place: HashMap<usize, Arc<Resident>>,
+    in_place_bytes: usize,
+    in_place_cap: usize,
     pending: Vec<Transfer>,
     free: Vec<PinnedBlock>,
     events: Vec<CudaEvent>,
@@ -27,7 +36,31 @@ impl Direct {
     pub(in crate::smart_mem) fn cap(&self) -> usize { self.slots.len() + self.free.len() }
     pub(in crate::smart_mem) fn max_len(&self) -> usize { self.stride }
     pub(in crate::smart_mem) fn has_free(&self) -> bool { !self.free.is_empty() }
+    /// Whether `slot` owns a block of the fixed pinned pool.
     pub(in crate::smart_mem) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
+    /// Whether `slot` can be read by DMA without a staging copy.
+    pub(in crate::smart_mem) fn is_direct(&self, slot: usize) -> bool { self.resident(slot).is_some() }
+
+    fn resident(&self, slot: usize) -> Option<&Arc<Resident>> {
+        self.slots.get(&slot).or_else(|| self.in_place.get(&slot))
+    }
+
+    /// Page-lock slab slot `slot` in place; a driver refusal stops further tries.
+    ///
+    /// # Safety
+    /// `ptr..ptr + len` must be `slot`'s own page-aligned slab range, and
+    /// [`Self::release`] must run before those pages are discarded or unmapped.
+    unsafe fn lock_in_place(&mut self, slot: usize, ptr: *mut u8, len: usize) -> bool {
+        // SAFETY: forwarded from the caller's contract.
+        let Ok(bytes) = (unsafe { PinnedBlock::register_in_place(ptr, len) }) else {
+            self.in_place_cap = self.in_place_bytes;
+            return false;
+        };
+        self.epoch = self.epoch.wrapping_add(1);
+        self.in_place_bytes += len;
+        self.in_place.insert(slot, Arc::new(Resident { bytes, epoch: self.epoch }));
+        true
+    }
 
     pub(in crate::smart_mem) fn configure(&mut self, slots: usize, stride: usize) {
         if slots == 0 { return; }
@@ -43,12 +76,16 @@ impl Direct {
     }
 
     pub(in crate::smart_mem) fn leased(&self, slot: usize) -> bool {
-        self.slots.get(&slot).is_some_and(|r| Arc::strong_count(r) > 1)
+        self.resident(slot).is_some_and(|r| Arc::strong_count(r) > 1)
     }
 
     pub(in crate::smart_mem) fn release(&mut self, slot: usize) {
         if let Some(r) = self.slots.remove(&slot) {
             self.free.push(Arc::try_unwrap(r).expect("leased slots cannot be evicted").bytes);
+        }
+        if let Some(r) = self.in_place.remove(&slot) {
+            let bytes = Arc::try_unwrap(r).expect("leased slots cannot be evicted").bytes;
+            self.in_place_bytes -= bytes.len();
         }
     }
 
@@ -102,6 +139,42 @@ impl SmartMemory {
         self.sample(crate::smart_mem::Sample::Immediate);
     }
 
+    /// Allow hot slab slots to be page-locked in place, sized from the
+    /// `available` host RAM measured before this cache filled any of it.
+    pub(crate) fn enable_in_place(&mut self, available: usize) {
+        if !self.direct.events.is_empty() {
+            self.direct.in_place_cap = in_place_budget(available, self.reserve);
+        }
+    }
+
+    /// Whether `slot` holds an expert that may be page-locked in place now.
+    pub(crate) fn can_lock_in_place(&self, slot: usize) -> bool {
+        self.tier == Some(crate::smart_mem::MemoryTier::RamActive)
+            && self.slots.get(slot).is_some_and(Option::is_some)
+            && !self.direct.is_direct(slot)
+            && self.direct.in_place_bytes + self.locked_len(slot) <= self.direct.in_place_cap
+    }
+
+    /// Page-lock a hot slab slot where it lies, making later hits zero-copy.
+    pub(crate) fn lock_in_place(&mut self, slot: usize) -> bool {
+        if !self.can_lock_in_place(slot) { return false; }
+        #[cfg(unix)]
+        {
+            let len = self.locked_len(slot);
+            // SAFETY: `slot` is a live slab index, so its stride is in bounds.
+            let ptr = unsafe { self.slab.map.as_mut_ptr().add(slot * self.slab.stride) };
+            // SAFETY: slab strides are page-aligned and disjoint. Every path that
+            // discards a slot releases it first, and `direct` drops before `slab`.
+            unsafe { self.direct.lock_in_place(slot, ptr, len) }
+        }
+        #[cfg(not(unix))]
+        { false }
+    }
+
+    fn locked_len(&self, slot: usize) -> usize {
+        self.slot_len[slot].next_multiple_of(4096).min(self.slab.stride)
+    }
+
     pub(crate) fn reap_direct(&mut self) -> Result<()> {
         let mut i = 0;
         while i < self.direct.pending.len() {
@@ -116,12 +189,12 @@ impl SmartMemory {
     }
 
     pub(crate) fn has_direct_hit(&self, key: Key) -> bool {
-        self.keys.get(&key).is_some_and(|&slot| self.direct.is_pinned(slot))
+        self.keys.get(&key).is_some_and(|&slot| self.direct.is_direct(slot))
     }
 
     pub(crate) fn lease_direct(&mut self, key: Key) -> Option<Lease> {
         let slot = *self.keys.get(&key)?;
-        let resident = Arc::clone(self.direct.slots.get(&slot)?);
+        let resident = Arc::clone(self.direct.resident(slot)?);
         let done = self.direct.events.pop()?;
         self.touch_hit(key);
         Some(Lease { epoch: resident.epoch, resident, done })
@@ -202,6 +275,59 @@ fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: 
     let headroom = if cap_mib.is_some() { 512 * MIB } else { 1024 * MIB };
     let spare = available.saturating_sub(reserve).saturating_sub(headroom);
     total.min(cap.min(spare) / stride)
+}
+
+fn in_place_budget(available: usize, reserve: usize) -> usize {
+    available.saturating_sub(reserve).saturating_sub(IN_PLACE_HEADROOM)
+}
+
+#[test]
+fn in_place_budget_is_zero_on_a_tight_desktop_and_grows_with_headroom() {
+    let budget = |available_gib: usize| in_place_budget(available_gib * 1024 * MIB, 3072 * MIB) / MIB;
+    assert_eq!([0, 3, 7, 10, 11].map(budget), [0, 0, 0, 3072, 4096]);
+}
+
+#[test]
+fn in_place_slots_dma_without_copying_and_stay_evictable() {
+    let _gpu = inkwell_cuda::GpuContext::open(0).expect("native CUDA test");
+    let mut cache = SmartMemory::new("auto", 3, 8192).expect("cache");
+    cache.direct.configure(1, 4096);
+    cache.reserve = 0;
+    cache.tier = Some(crate::smart_mem::MemoryTier::RamActive);
+    cache.target = 3;
+    // Larger than the pinned pool's stride, so only in-place locking fits it.
+    let src: Vec<u8> = (0..6000usize).map(|i| u8::try_from((i * 31 + 7) & 0xff).unwrap()).collect();
+    assert!(cache.admit((0, 0), &src));
+    assert!(cache.admit((0, 1), &src));
+    let (slot, other) = (cache.keys[&(0, 0)], cache.keys[&(0, 1)]);
+    assert!(!cache.lock_in_place(slot), "disabled until a budget is set");
+    cache.direct.in_place_cap = 8192;
+    assert!(cache.lock_in_place(slot));
+    assert!(!cache.can_lock_in_place(other), "budget is spent");
+    assert!(cache.has_direct_hit((0, 0)) && !cache.direct.is_pinned(slot));
+
+    let stream = CudaStream::with_priority(0).expect("stream");
+    let mut arena = inkwell_cuda::VramArena::with_capacity(0, 8192).expect("dev arena");
+    let dev = arena.alloc(6000).expect("dev alloc");
+    let lease = cache.lease_direct((0, 0)).expect("lease");
+    // SAFETY: `dev` is a live device allocation of `src.len()` bytes.
+    let tr = unsafe { lease.enqueue_finish_raw(dev.as_ptr(), 0, src.len(), stream.raw()).expect("dma") };
+    cache.retain_direct(tr);
+    cache.drop_exclusive((0, 0));
+    assert!(cache.has_hit((0, 0)), "an in-flight slot cannot be dropped");
+    stream.synchronize().expect("sync");
+    cache.reap_direct().expect("reap");
+    let mut got = vec![0u8; src.len()];
+    sys::memcpy(got.as_mut_ptr().cast(), dev.as_const_ptr().cast(), src.len(), sys::MEMCPY_D2H).expect("d2h");
+    assert_eq!(got, src);
+
+    cache.drop_exclusive((0, 0));
+    assert!(!cache.has_hit((0, 0)));
+    assert_eq!(cache.direct.in_place_bytes, 0);
+    assert_eq!(cache.slab.slice(slot, 8192), [0; 8192]);
+    // The slot is reusable and can be locked again with new contents.
+    assert!(cache.admit((0, 2), &[9; 6000]));
+    assert!(cache.lock_in_place(cache.keys[&(0, 2)]));
 }
 
 #[test]

@@ -60,7 +60,9 @@ pub struct InklingExpertPolicy {
     pub fused: bool,
     /// Enabled when `INKWELL_FUSED_RING` is set.
     pub fused_ring: bool,
-    /// Bounded direct-pinned `SmartMemory` backing cap in MiB for Inkling paged mode; `None` defaults to 2048 MiB, `Some(0)` disables direct pins.
+    /// Direct-pinned `SmartMemory` cap in MiB for Inkling paged mode (`INKWELL_INK_SMART_PINNED_MB`).
+    /// `None` pins 768 MiB and page-locks hot slab experts in place when RAM above the reserve
+    /// exceeds 4 GiB; `Some(n)` pins exactly up to `n` with no in-place tier; `Some(0)` disables both.
     pub smart_pinned_mib: Option<usize>,
 }
 

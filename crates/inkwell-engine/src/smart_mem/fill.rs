@@ -9,7 +9,7 @@ impl SmartMemory {
     pub(crate) fn touch_hit_deferred(&mut self, key: Key) -> Option<usize> {
         let slot = self.keys[&key];
         let was_touched = std::mem::replace(&mut self.slots[slot].as_mut().expect("resident slot").1, true);
-        (was_touched && !self.direct.is_pinned(slot)).then_some(slot)
+        (was_touched && !self.direct.is_direct(slot)).then_some(slot)
     }
 
     pub(crate) fn touch_hit(&mut self, key: Key) {

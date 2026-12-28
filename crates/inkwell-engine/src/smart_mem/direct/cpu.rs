@@ -14,6 +14,7 @@ impl Direct {
     pub(in crate::smart_mem) fn max_len(&self) -> usize { self.stride }
     pub(in crate::smart_mem) fn has_free(&self) -> bool { !self.free.is_empty() }
     pub(in crate::smart_mem) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
+    pub(in crate::smart_mem) fn is_direct(&self, slot: usize) -> bool { self.is_pinned(slot) }
 
     pub(in crate::smart_mem) fn configure(&mut self, slots: usize, stride: usize) {
         if slots == 0 { return; }
