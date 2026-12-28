@@ -157,33 +157,35 @@ extern "C" void inkwell_exl3_grouped(const float* x, const char* bank,
     const bool gu_k2 = pascal && geom->p[0].ka == 2 && geom->p[0].hk == 0
                               && geom->p[1].ka == 2 && geom->p[1].hk == 0;
     const bool down_k2 = pascal && geom->p[2].ka == 2 && geom->p[2].hk == 0;
+    // Every GEMM CTA covers 128 output columns: N = 512 for gate/up, 2048 for down.
+    const dim3 gu_grid(512 / 128, 2, tiles), down_grid(2048 / 128, 1, tiles);
     if (rows == 64) {
         grouped_had_in_q8<64><<<dim3(4,64,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
         if (gu_k2) {
-            grouped_moe_dp4a_wide_k2<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
+            grouped_moe_dp4a_wide_k2<false><<<gu_grid,128,0,st>>>(bank,desc,xh,gu,*geom);
         } else {
-            grouped_moe_dp4a_wide<false><<<dim3(8,2,tiles),256,0,st>>>(bank,desc,xh,gu,*geom);
+            grouped_moe_dp4a_wide<false><<<gu_grid,128,0,st>>>(bank,desc,xh,gu,*geom);
         }
         grouped_swiglu_q8<64><<<dim3(64,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
         if (down_k2) {
-            grouped_moe_dp4a_wide_k2<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
+            grouped_moe_dp4a_wide_k2<true><<<down_grid,128,0,st>>>(bank,desc,xh,raw,*geom);
         } else {
-            grouped_moe_dp4a_wide<true><<<dim3(32,1,tiles),256,0,st>>>(bank,desc,xh,raw,*geom);
+            grouped_moe_dp4a_wide<true><<<down_grid,128,0,st>>>(bank,desc,xh,raw,*geom);
         }
         grouped_had_out_scatter<64><<<dim3(4,64,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
         return;
     }
     grouped_had_in_q8<16><<<dim3(4,16,tiles*2),128,0,st>>>(x,bank,desc,xh,*geom,n_use);
     if (gu_k2) {
-        grouped_moe_dp4a_k2<false><<<dim3(8,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
+        grouped_moe_dp4a_k2<false><<<gu_grid,64,0,st>>>(bank,desc,xh,gu,*geom);
     } else {
-        grouped_moe_dp4a<false><<<dim3(4,2,tiles),128,0,st>>>(bank,desc,xh,gu,*geom);
+        grouped_moe_dp4a<false><<<gu_grid,64,0,st>>>(bank,desc,xh,gu,*geom);
     }
     grouped_swiglu_q8<16><<<dim3(16,tiles),128,0,st>>>(gu,bank,desc,xh,*geom);
     if (down_k2) {
-        grouped_moe_dp4a_k2<true><<<dim3(32,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
+        grouped_moe_dp4a_k2<true><<<down_grid,64,0,st>>>(bank,desc,xh,raw,*geom);
     } else {
-        grouped_moe_dp4a<true><<<dim3(16,1,tiles),128,0,st>>>(bank,desc,xh,raw,*geom);
+        grouped_moe_dp4a<true><<<down_grid,64,0,st>>>(bank,desc,xh,raw,*geom);
     }
     grouped_had_out_scatter<16><<<dim3(4,16,tiles),128,0,st>>>(raw,dn,bank,desc,*geom);
 }

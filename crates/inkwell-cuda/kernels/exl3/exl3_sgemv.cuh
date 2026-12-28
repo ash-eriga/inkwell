@@ -34,11 +34,337 @@ __device__ __forceinline__ uint32_t mul16(uint32_t U) {
     return mul16_low(U);
 }
 
+// High 16 bits * 0x83DCD12D mod 2^32; reads the .H1 half directly to avoid a
+// right shift before the two 16-bit multiplies.
+__device__ __forceinline__ uint32_t mul16_high(uint32_t u) {
+    uint32_t p;
+    asm("{\n\t.reg .u16 lo, w;\n\t.reg .u32 t, h;\n\t"
+        "mov.b32 {lo, w}, %1;\n\t"
+        "mul.wide.u16 t, w, 0xd12d;\n\t"
+        "mul.wide.u16 h, w, 0x83dc;\n\t"
+        "shf.l.wrap.b32 h, 0, h, 16;\n\t"
+        "add.u32 %0, h, t;\n\t}"
+        : "=r"(p) : "r"(u));
+    return p;
+}
+
 // Window j (16 bits, MSB-first) of the 64-bit stream hi:lo; D is compile-time.
+// Callers feed the result to mul16 (which ignores upper 16 bits), so D==16 and
+// D==48 need no shift and D>=32 reads lo only (breaking the hi dependency).
 template <int D>
 __device__ __forceinline__ uint32_t win(uint32_t hi, uint32_t lo) {
-    if constexpr (D <= 16) return hi >> (16 - D);
-    else return __funnelshift_r(lo, hi, 48 - D);
+    if constexpr (D == 0) return hi >> 16;
+    else if constexpr (D < 16) return hi >> (16 - D);
+    else if constexpr (D == 16) return hi;
+    else if constexpr (D < 32) return __funnelshift_r(lo, hi, 48 - D);
+    else if constexpr (D == 32) return lo >> 16;
+    else if constexpr (D < 48) return lo >> (48 - D);
+    else return lo;
+}
+
+template <int KA, int H>
+__host__ __device__ constexpr bool is_one_ldg_rate() {
+    return (KA == 1 && H == 1) || (KA == 2 && H == 0) || (KA == 2 && H == 1)
+        || (KA == 3 && H == 0) || (KA == 3 && H == 1) || (KA == 4 && H == 0);
+}
+
+template <int KA, int H>
+__host__ __device__ constexpr bool is_two_ldg_rate() {
+    return (KA == 5 && H == 0) || (KA == 6 && H == 0);
+}
+
+// Minimal per-lane geometry helpers: only w0 (1 register) is kept live across
+// loops; shifts, wraps, and warp-shuffle donor lanes are derived cheaply from
+// t / w0 to avoid register spills on sm_61 (32-reg cap at NC=1 8 blocks/SM).
+template <int KA, int H>
+__device__ __forceinline__ int lane_w0(int t) {
+    constexpr int NW = 8 * KA + 4 * H;
+    constexpr int R = 32 * NW;
+    if constexpr (KA == 4 && H == 0) {
+        return t;
+    } else if constexpr (KA == 2 && H == 0) {
+        return ((t + 31) & 31) >> 1;
+    } else if constexpr (KA == 1 && H == 1) {
+        int B = 12 * t - 15;
+        if (B < 0) B += 384;
+        return B >> 5;
+    } else if constexpr (KA == 2 && H == 1) {
+        int B = 20 * t - 14;
+        if (B < 0) B += 640;
+        return B >> 5;
+    } else if constexpr (KA == 3 && H == 0) {
+        int B = 24 * t - 13;
+        if (B < 0) B += 768;
+        return B >> 5;
+    } else if constexpr (KA == 3 && H == 1) {
+        int B = 28 * t - 13;
+        if (B < 0) B += 896;
+        return B >> 5;
+    } else if constexpr (KA == 5 && H == 0) {
+        int B = 40 * t - 11;
+        if (B < 0) B += 1280;
+        return B >> 5;
+    } else if constexpr (KA == 6 && H == 0) {
+        int B = 48 * t - 10;
+        if (B < 0) B += 1536;
+        return B >> 5;
+    } else {
+        int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
+        if (B < 0) B += R;
+        return B >> 5;
+    }
+}
+
+template <int KA, int H>
+__device__ __forceinline__ int lane_w_next(int w) {
+    constexpr int NW = 8 * KA + 4 * H;
+    return (w + 1 == NW) ? 0 : w + 1;
+}
+
+template <int KA, int H>
+__device__ __forceinline__ int lane_o(int t) {
+    constexpr int NW = 8 * KA + 4 * H;
+    constexpr int R = 32 * NW;
+    if constexpr (KA == 2 && H == 0) {
+        return (t & 1) ? 2 : 18;
+    } else if constexpr (KA == 1 && H == 1) {
+        int B = 12 * t - 15;
+        if (B < 0) B += 384;
+        return B & 31;
+    } else if constexpr (KA == 2 && H == 1) {
+        int B = 20 * t - 14;
+        if (B < 0) B += 640;
+        return B & 31;
+    } else if constexpr (KA == 3 && H == 0) {
+        int B = 24 * t - 13;
+        if (B < 0) B += 768;
+        return B & 31;
+    } else if constexpr (KA == 3 && H == 1) {
+        int B = 28 * t - 13;
+        if (B < 0) B += 896;
+        return B & 31;
+    } else if constexpr (KA == 5 && H == 0) {
+        return ((t & 3) * 8 + 21) & 31;
+    } else if constexpr (KA == 6 && H == 0) {
+        return (t & 1) ? 6 : 22;
+    } else {
+        int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
+        if (B < 0) B += R;
+        return B & 31;
+    }
+}
+
+template <int KA, int H>
+struct RawWords {
+    uint32_t r0, r1, r2;
+};
+
+template <int KA, int H>
+__device__ __forceinline__ RawWords<KA, H> load_raw(const uint32_t* __restrict__ qrow,
+                                                    int w0) {
+    RawWords<KA, H> rw;
+    rw.r0 = __ldg(qrow + w0);
+    if constexpr (is_one_ldg_rate<KA, H>()) {
+        rw.r1 = 0u;
+        rw.r2 = 0u;
+    } else if constexpr (is_two_ldg_rate<KA, H>()) {
+        rw.r1 = __ldg(qrow + lane_w_next<KA, H>(w0));
+        rw.r2 = 0u;
+    } else {
+        const int w1 = lane_w_next<KA, H>(w0);
+        const int w2 = lane_w_next<KA, H>(w1);
+        rw.r1 = __ldg(qrow + w1);
+        rw.r2 = __ldg(qrow + w2);
+    }
+    return rw;
+}
+
+template <int KA, int H>
+__device__ __forceinline__ void decode_pp(const RawWords<KA, H>& rw,
+                                          int t,
+                                          uint32_t (&pp)[8]) {
+    if constexpr (KA == 4 && H == 0) {
+        const uint32_t W0 = __shfl_sync(0xffffffffu, rw.r0, (t + 31) & 31);
+        const uint32_t u04 = __funnelshift_l(rw.r0, W0, 20);
+        const uint32_t u15 = __byte_perm(W0, rw.r0, 0x0765u);
+        const uint32_t u26 = __funnelshift_l(rw.r0, W0, 28);
+        pp[0] = mul16_high(u04);
+        pp[1] = mul16_high(u15);
+        pp[2] = mul16_high(u26);
+        pp[3] = mul16_high(rw.r0);
+        pp[4] = mul16(u04);
+        pp[5] = mul16(u15);
+        pp[6] = mul16(u26);
+        pp[7] = mul16(rw.r0);
+    } else if constexpr (KA == 2 && H == 0) {
+        const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + 2) & 31);
+        const uint32_t hi = __funnelshift_l(W1, rw.r0, (t & 1) ? 2 : 18);
+        const uint32_t p37 = __byte_perm(rw.r0, W1, (t & 1) ? 0x2110u : 0x0776u);
+        pp[0] = mul16_high(hi);
+        pp[1] = mul16_high(hi << 2);
+        pp[2] = mul16_high(hi << 4);
+        pp[3] = mul16_high(p37);
+        pp[4] = mul16_high(hi << 8);
+        pp[5] = mul16_high(hi << 10);
+        pp[6] = mul16_high(hi << 12);
+        pp[7] = mul16(p37);
+    } else if constexpr (KA == 1 && H == 1) {
+        const int r = t & 7;
+        const int d = (r == 0 || r == 2 || r == 5) ? 2 : ((r == 4 || r == 7) ? 3 : 1);
+        const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + d) & 31);
+        const uint32_t hi = __funnelshift_l(W1, rw.r0, lane_o<KA, H>(t));
+        pp[0] = mul16_high(hi);
+        pp[1] = mul16_high(hi << 2);
+        pp[2] = mul16_high(hi << 3);
+        pp[3] = mul16_high(hi << 5);
+        pp[4] = mul16_high(hi << 6);
+        pp[5] = mul16_high(hi << 8);
+        pp[6] = mul16_high(hi << 9);
+        pp[7] = mul16_high(hi << 11);
+    } else {
+        const int o = lane_o<KA, H>(t);
+        uint32_t hi, lo;
+        if constexpr (KA == 2 && H == 1) {
+            const int r = t & 7;
+            const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + 1 + ((r == 1) | (r == 4) | (r == 6))) & 31);
+            hi = __funnelshift_l(W1, rw.r0, o);
+            lo = W1 << o;
+        } else if constexpr (KA == 3 && H == 0) {
+            const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + 1 + ((t & 3) == 2)) & 31);
+            hi = __funnelshift_l(W1, rw.r0, o);
+            lo = W1 << o;
+        } else if constexpr (KA == 3 && H == 1) {
+            const int r = t & 7;
+            const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + 1 + (r == 4)) & 31);
+            const uint32_t W2 = __shfl_sync(0xffffffffu, rw.r0, (t + 2 + ((r == 3) | (r == 4))) & 31);
+            hi = __funnelshift_l(W1, rw.r0, o);
+            lo = __funnelshift_l(W2, W1, o);
+        } else if constexpr (KA == 5 && H == 0) {
+            const uint32_t W2 = __shfl_sync(0xffffffffu, ((t & 3) == 1) ? rw.r1 : rw.r0, (t + 1) & 31);
+            hi = __funnelshift_l(rw.r1, rw.r0, o);
+            lo = __funnelshift_l(W2, rw.r1, o);
+        } else if constexpr (KA == 6 && H == 0) {
+            const uint32_t W2 = __shfl_sync(0xffffffffu, rw.r0, t ^ 1);
+            hi = __funnelshift_l(rw.r1, rw.r0, o);
+            lo = __funnelshift_l(W2, rw.r1, o);
+        } else {
+            hi = __funnelshift_l(rw.r1, rw.r0, o);
+            lo = __funnelshift_l(rw.r2, rw.r1, o);
+        }
+#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
+        pp[0] = mul16_high(hi);
+        pp[1] = mul16(win<SG_D(1)>(hi, lo));
+        pp[2] = mul16(win<SG_D(2)>(hi, lo));
+        pp[3] = mul16(win<SG_D(3)>(hi, lo));
+        pp[4] = mul16(win<SG_D(4)>(hi, lo));
+        pp[5] = mul16(win<SG_D(5)>(hi, lo));
+        pp[6] = mul16(win<SG_D(6)>(hi, lo));
+        pp[7] = mul16(win<SG_D(7)>(hi, lo));
+#undef SG_D
+    }
+}
+
+__device__ __forceinline__ float bs_to_f32(uint32_t p) {
+    return static_cast<float>(static_cast<int>(bytesum_u32(p, 0u)));
+}
+
+template <int KA, int H>
+__device__ __forceinline__ void decode_mac_nc1(const RawWords<KA, H>& rw,
+                                               int t,
+                                               const float* __restrict__ xp0,
+                                               const float* __restrict__ xp1,
+                                               float& a0, float& a1) {
+    if constexpr (KA == 4 && H == 0) {
+        const float2 xa = *reinterpret_cast<const float2*>(xp0);
+        const uint32_t W0 = __shfl_sync(0xffffffffu, rw.r0, (t + 31) & 31);
+        const uint32_t u04 = __funnelshift_l(rw.r0, W0, 20);
+        a0 = fmaf(xa.x, bs_to_f32(mul16_high(u04)), a0);
+        a1 = fmaf(xa.x, bs_to_f32(mul16(u04)), a1);
+        const uint32_t u15 = __byte_perm(W0, rw.r0, 0x0765u);
+        a0 = fmaf(xa.y, bs_to_f32(mul16_high(u15)), a0);
+        a1 = fmaf(xa.y, bs_to_f32(mul16(u15)), a1);
+        const float2 xc = *reinterpret_cast<const float2*>(xp1);
+        const uint32_t u26 = __funnelshift_l(rw.r0, W0, 28);
+        a0 = fmaf(xc.x, bs_to_f32(mul16_high(u26)), a0);
+        a1 = fmaf(xc.x, bs_to_f32(mul16(u26)), a1);
+        a0 = fmaf(xc.y, bs_to_f32(mul16_high(rw.r0)), a0);
+        a1 = fmaf(xc.y, bs_to_f32(mul16(rw.r0)), a1);
+    } else if constexpr (KA == 2 && H == 0) {
+        const float2 xa = *reinterpret_cast<const float2*>(xp0);
+        const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + 2) & 31);
+        const uint32_t hi = __funnelshift_l(W1, rw.r0, (t & 1) ? 2 : 18);
+        const uint32_t p37 = __byte_perm(rw.r0, W1, (t & 1) ? 0x2110u : 0x0776u);
+        a0 = fmaf(xa.x, bs_to_f32(mul16_high(hi)), a0);
+        a1 = fmaf(xa.x, bs_to_f32(mul16_high(hi << 8)), a1);
+        a0 = fmaf(xa.y, bs_to_f32(mul16_high(hi << 2)), a0);
+        a1 = fmaf(xa.y, bs_to_f32(mul16_high(hi << 10)), a1);
+        const float2 xc = *reinterpret_cast<const float2*>(xp1);
+        a0 = fmaf(xc.x, bs_to_f32(mul16_high(hi << 4)), a0);
+        a1 = fmaf(xc.x, bs_to_f32(mul16_high(hi << 12)), a1);
+        a0 = fmaf(xc.y, bs_to_f32(mul16_high(p37)), a0);
+        a1 = fmaf(xc.y, bs_to_f32(mul16(p37)), a1);
+    } else if constexpr (KA == 1 && H == 1) {
+        const int r = t & 7;
+        const int d = (r == 0 || r == 2 || r == 5) ? 2 : ((r == 4 || r == 7) ? 3 : 1);
+        const float2 xa = *reinterpret_cast<const float2*>(xp0);
+        const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + d) & 31);
+        const uint32_t hi = __funnelshift_l(W1, rw.r0, lane_o<KA, H>(t));
+        a0 = fmaf(xa.x, bs_to_f32(mul16_high(hi)), a0);
+        a1 = fmaf(xa.x, bs_to_f32(mul16_high(hi << 6)), a1);
+        a0 = fmaf(xa.y, bs_to_f32(mul16_high(hi << 2)), a0);
+        a1 = fmaf(xa.y, bs_to_f32(mul16_high(hi << 8)), a1);
+        const float2 xc = *reinterpret_cast<const float2*>(xp1);
+        a0 = fmaf(xc.x, bs_to_f32(mul16_high(hi << 3)), a0);
+        a1 = fmaf(xc.x, bs_to_f32(mul16_high(hi << 9)), a1);
+        a0 = fmaf(xc.y, bs_to_f32(mul16_high(hi << 5)), a0);
+        a1 = fmaf(xc.y, bs_to_f32(mul16_high(hi << 11)), a1);
+    } else {
+        const int o = lane_o<KA, H>(t);
+        uint32_t hi, lo;
+        if constexpr (KA == 2 && H == 1) {
+            const int r = t & 7;
+            const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + 1 + ((r == 1) | (r == 4) | (r == 6))) & 31);
+            hi = __funnelshift_l(W1, rw.r0, o);
+            lo = W1 << o;
+        } else if constexpr (KA == 3 && H == 0) {
+            const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + 1 + ((t & 3) == 2)) & 31);
+            hi = __funnelshift_l(W1, rw.r0, o);
+            lo = W1 << o;
+        } else if constexpr (KA == 3 && H == 1) {
+            const int r = t & 7;
+            const uint32_t W1 = __shfl_sync(0xffffffffu, rw.r0, (t + 1 + (r == 4)) & 31);
+            const uint32_t W2 = __shfl_sync(0xffffffffu, rw.r0, (t + 2 + ((r == 3) | (r == 4))) & 31);
+            hi = __funnelshift_l(W1, rw.r0, o);
+            lo = __funnelshift_l(W2, W1, o);
+        } else if constexpr (KA == 5 && H == 0) {
+            const uint32_t W2 = __shfl_sync(0xffffffffu, ((t & 3) == 1) ? rw.r1 : rw.r0, (t + 1) & 31);
+            hi = __funnelshift_l(rw.r1, rw.r0, o);
+            lo = __funnelshift_l(W2, rw.r1, o);
+        } else if constexpr (KA == 6 && H == 0) {
+            const uint32_t W2 = __shfl_sync(0xffffffffu, rw.r0, t ^ 1);
+            hi = __funnelshift_l(rw.r1, rw.r0, o);
+            lo = __funnelshift_l(W2, rw.r1, o);
+        } else {
+            hi = __funnelshift_l(rw.r1, rw.r0, o);
+            lo = __funnelshift_l(rw.r2, rw.r1, o);
+        }
+#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
+        {
+            const float2 xa = *reinterpret_cast<const float2*>(xp0);
+            a0 = fmaf(xa.x, bs_to_f32(mul16_high(hi)), a0);
+            a1 = fmaf(xa.x, bs_to_f32(mul16(win<SG_D(4)>(hi, lo))), a1);
+            a0 = fmaf(xa.y, bs_to_f32(mul16(win<SG_D(1)>(hi, lo))), a0);
+            a1 = fmaf(xa.y, bs_to_f32(mul16(win<SG_D(5)>(hi, lo))), a1);
+        }
+        {
+            const float2 xc = *reinterpret_cast<const float2*>(xp1);
+            a0 = fmaf(xc.x, bs_to_f32(mul16(win<SG_D(2)>(hi, lo))), a0);
+            a1 = fmaf(xc.x, bs_to_f32(mul16(win<SG_D(6)>(hi, lo))), a1);
+            a0 = fmaf(xc.y, bs_to_f32(mul16(win<SG_D(3)>(hi, lo))), a0);
+            a1 = fmaf(xc.y, bs_to_f32(mul16(win<SG_D(7)>(hi, lo))), a1);
+        }
+#undef SG_D
+    }
 }
 
 // One k row for NC tokens: decode the lane's 8 windows once per tile row,
@@ -54,66 +380,55 @@ __device__ __forceinline__ void run(const uint32_t* __restrict__ tb, int tn, int
                                     int xstride, int x_off, float (&a0)[NC], float (&a1)[NC]) {
     constexpr int NW = 8 * KA + 4 * H;
     const int t = static_cast<int>(threadIdx.x) & 31;
-    constexpr int R = 32 * NW;
-    int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
-    if (B < 0) B += R;
-    const int w0 = B >> 5, o = B & 31;
-    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
-    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const int w0 = lane_w0<KA, H>(t);
     const int r0 = 2 * (t & 3);
     const size_t stride = static_cast<size_t>(tn) * NW;
-    const uint32_t* p = tb + static_cast<size_t>(tn_i) * NW;
-    // One k row: decode the lane's 8 windows, MAC against the NC staged x
-    // planes. Written as a lambda so the manual 2-row block below interleaves
-    // two independent rows' FFMA chains (the FMA latency chain per
-    // accumulator is otherwise the M=4 limiter; clang cannot #pragma-unroll
-    // this body at NC=4).
-    const auto row = [&](int a) {
-        const uint32_t* q = p + static_cast<size_t>(a) * stride;
-        const int kb = (a - tk_lo) * 16 + r0;
-        const uint32_t W0 = __ldg(q + w0), W1 = __ldg(q + w1), W2 = __ldg(q + w2);
-        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
-        uint32_t pp[8];
-#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
-        pp[0] = mul16(win<SG_D(0)>(hi, lo));
-        pp[1] = mul16(win<SG_D(1)>(hi, lo));
-        pp[2] = mul16(win<SG_D(2)>(hi, lo));
-        pp[3] = mul16(win<SG_D(3)>(hi, lo));
-        pp[4] = mul16(win<SG_D(4)>(hi, lo));
-        pp[5] = mul16(win<SG_D(5)>(hi, lo));
-        pp[6] = mul16(win<SG_D(6)>(hi, lo));
-        pp[7] = mul16(win<SG_D(7)>(hi, lo));
-#undef SG_D
-        float f[8];
+    const uint32_t* p = tb + static_cast<size_t>(tn_i) * NW
+                           + static_cast<size_t>(tk_lo) * stride;
+    const auto row_from_raw = [&](const RawWords<KA, H>& rw, int kb) {
+        if constexpr (NC == 1) {
+            decode_mac_nc1<KA, H>(rw, t, &xs[x_off + kb], &xs[x_off + kb + 8], a0[0], a1[0]);
+        } else {
+            uint32_t pp[8];
+            decode_pp<KA, H>(rw, t, pp);
+            float f[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) f[j] = static_cast<float>(static_cast<int>(bytesum_u32(pp[j], 0u)));
+            for (int j = 0; j < 8; ++j) f[j] = bs_to_f32(pp[j]);
 #pragma unroll
-        for (int tt = 0; tt < NC; ++tt) {
-            const float2 xa = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kb]);
-            const float2 xc = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kb + 8]);
-            a0[tt] = fmaf(xa.x, f[0], a0[tt]);
-            a0[tt] = fmaf(xa.y, f[1], a0[tt]);
-            a0[tt] = fmaf(xc.x, f[2], a0[tt]);
-            a0[tt] = fmaf(xc.y, f[3], a0[tt]);
-            a1[tt] = fmaf(xa.x, f[4], a1[tt]);
-            a1[tt] = fmaf(xa.y, f[5], a1[tt]);
-            a1[tt] = fmaf(xc.x, f[6], a1[tt]);
-            a1[tt] = fmaf(xc.y, f[7], a1[tt]);
+            for (int tt = 0; tt < NC; ++tt) {
+                const float2 xa = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kb]);
+                const float2 xc = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kb + 8]);
+                a0[tt] = fmaf(xa.x, f[0], a0[tt]);
+                a1[tt] = fmaf(xa.x, f[4], a1[tt]);
+                a0[tt] = fmaf(xa.y, f[1], a0[tt]);
+                a1[tt] = fmaf(xa.y, f[5], a1[tt]);
+                a0[tt] = fmaf(xc.x, f[2], a0[tt]);
+                a1[tt] = fmaf(xc.x, f[6], a1[tt]);
+                a0[tt] = fmaf(xc.y, f[3], a0[tt]);
+                a1[tt] = fmaf(xc.y, f[7], a1[tt]);
+            }
         }
     };
-    if constexpr (NC == 5) {
-#pragma unroll 2
-        for (int a = tk_lo; a < tk_hi; ++a) row(a);
-    } else if constexpr (NC == 1) {
-#pragma unroll 4
-        for (int a = tk_lo; a < tk_hi; ++a) row(a);
-    } else {
-        int a = tk_lo;
-        for (; a + 1 < tk_hi; a += 2) {
-            row(a);
-            row(a + 1);
+    const int nrows = tk_hi - tk_lo;
+    if constexpr (NC == 1 && !is_one_ldg_rate<KA, H>()) {
+        for (int r = 0, kb = r0; r < nrows; ++r, p += stride, kb += 16) {
+            row_from_raw(load_raw<KA, H>(p, w0), kb);
         }
-        if (a < tk_hi) row(a);
+    } else {
+        int r = 0;
+        int kb = r0;
+        if (nrows & 1) {
+            row_from_raw(load_raw<KA, H>(p, w0), kb);
+            p += stride;
+            kb += 16;
+            r = 1;
+        }
+        for (; r < nrows; r += 2, p += 2 * stride, kb += 32) {
+            const RawWords<KA, H> rw0 = load_raw<KA, H>(p, w0);
+            const RawWords<KA, H> rw1 = load_raw<KA, H>(p + stride, w0);
+            row_from_raw(rw0, kb);
+            row_from_raw(rw1, kb + 16);
+        }
     }
 }
 
@@ -128,64 +443,55 @@ __device__ __forceinline__ void run_ptr(const uint32_t* __restrict__ tb, int tn,
                                         int xstride, int x_off, float (&a0)[NC], float (&a1)[NC]) {
     constexpr int NW = 8 * KA + 4 * H;
     const int t = static_cast<int>(threadIdx.x) & 31;
-    constexpr int R = 32 * NW;
-    int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
-    if (B < 0) B += R;
-    const int w0 = B >> 5, o = B & 31;
-    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
-    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
+    const int w0 = lane_w0<KA, H>(t);
     const int r0 = 2 * (t & 3);
     const size_t stride = static_cast<size_t>(tn) * NW;
     const uint32_t* q = tb + static_cast<size_t>(tn_i) * NW
                            + static_cast<size_t>(tk_lo) * stride;
     int kb = r0;
-    const auto row = [&](const uint32_t* qrow, int kbo) {
-        const uint32_t W0 = __ldg(qrow + w0), W1 = __ldg(qrow + w1), W2 = __ldg(qrow + w2);
-        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
-        uint32_t pp[8];
-#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
-        pp[0] = mul16(win<SG_D(0)>(hi, lo));
-        pp[1] = mul16(win<SG_D(1)>(hi, lo));
-        pp[2] = mul16(win<SG_D(2)>(hi, lo));
-        pp[3] = mul16(win<SG_D(3)>(hi, lo));
-        pp[4] = mul16(win<SG_D(4)>(hi, lo));
-        pp[5] = mul16(win<SG_D(5)>(hi, lo));
-        pp[6] = mul16(win<SG_D(6)>(hi, lo));
-        pp[7] = mul16(win<SG_D(7)>(hi, lo));
-#undef SG_D
-        float f[8];
+    const auto row_from_raw = [&](const RawWords<KA, H>& rw, int kbo) {
+        if constexpr (NC == 1) {
+            decode_mac_nc1<KA, H>(rw, t, &xs[x_off + kbo], &xs[x_off + kbo + 8], a0[0], a1[0]);
+        } else {
+            uint32_t pp[8];
+            decode_pp<KA, H>(rw, t, pp);
+            float f[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) f[j] = static_cast<float>(static_cast<int>(bytesum_u32(pp[j], 0u)));
+            for (int j = 0; j < 8; ++j) f[j] = bs_to_f32(pp[j]);
 #pragma unroll
-        for (int tt = 0; tt < NC; ++tt) {
-            const float2 xa = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kbo]);
-            const float2 xc = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kbo + 8]);
-            a0[tt] = fmaf(xa.x, f[0], a0[tt]);
-            a0[tt] = fmaf(xa.y, f[1], a0[tt]);
-            a0[tt] = fmaf(xc.x, f[2], a0[tt]);
-            a0[tt] = fmaf(xc.y, f[3], a0[tt]);
-            a1[tt] = fmaf(xa.x, f[4], a1[tt]);
-            a1[tt] = fmaf(xa.y, f[5], a1[tt]);
-            a1[tt] = fmaf(xc.x, f[6], a1[tt]);
-            a1[tt] = fmaf(xc.y, f[7], a1[tt]);
+            for (int tt = 0; tt < NC; ++tt) {
+                const float2 xa = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kbo]);
+                const float2 xc = *reinterpret_cast<const float2*>(&xs[tt * xstride + x_off + kbo + 8]);
+                a0[tt] = fmaf(xa.x, f[0], a0[tt]);
+                a1[tt] = fmaf(xa.x, f[4], a1[tt]);
+                a0[tt] = fmaf(xa.y, f[1], a0[tt]);
+                a1[tt] = fmaf(xa.y, f[5], a1[tt]);
+                a0[tt] = fmaf(xc.x, f[2], a0[tt]);
+                a1[tt] = fmaf(xc.x, f[6], a1[tt]);
+                a0[tt] = fmaf(xc.y, f[3], a0[tt]);
+                a1[tt] = fmaf(xc.y, f[7], a1[tt]);
+            }
         }
     };
     const int nrows = tk_hi - tk_lo;
-    if constexpr (NC == 5) {
-#pragma unroll 2
-        for (int r = 0; r < nrows; ++r, q += stride, kb += 16) row(q, kb);
-    } else if constexpr (NC == 1) {
-#pragma unroll 4
-        for (int r = 0; r < nrows; ++r, q += stride, kb += 16) row(q, kb);
+    if constexpr (NC == 1 && !is_one_ldg_rate<KA, H>()) {
+        for (int r = 0; r < nrows; ++r, q += stride, kb += 16) {
+            row_from_raw(load_raw<KA, H>(q, w0), kb);
+        }
     } else {
         int r = 0;
-        for (; r + 1 < nrows; r += 2) {
-            row(q, kb);
-            row(q + stride, kb + 16);
-            q += 2 * stride;
-            kb += 32;
+        if (nrows & 1) {
+            row_from_raw(load_raw<KA, H>(q, w0), kb);
+            q += stride;
+            kb += 16;
+            r = 1;
         }
-        if (r < nrows) row(q, kb);
+        for (; r < nrows; r += 2, q += 2 * stride, kb += 32) {
+            const RawWords<KA, H> rw0 = load_raw<KA, H>(q, w0);
+            const RawWords<KA, H> rw1 = load_raw<KA, H>(q + stride, w0);
+            row_from_raw(rw0, kb);
+            row_from_raw(rw1, kb + 16);
+        }
     }
 }
 
@@ -208,66 +514,60 @@ __host__ __device__ constexpr int sgemv_xpad(int NC) { return NC == 4 ? 20 : NC 
 // the weight and x pointers advance by the row stride instead of remultiplying
 // the running row index, and each (row, m) block holds NC tokens' four x
 // values contiguously so a token's values land in one 16-byte shared load.
-template <int KA, int H, int NC>
+template <int KA, int H, int NC, bool PREFETCH = true>
 __device__ __forceinline__ void run_dense(const uint32_t* __restrict__ tb, int tn, int tn_i,
                                           int tk_lo, int tk_hi, const float* __restrict__ xs,
                                           int xstride, float (&a0)[NC], float (&a1)[NC]) {
     constexpr int NW = 8 * KA + 4 * H;
     const int t = static_cast<int>(threadIdx.x) & 31;
-    constexpr int R = 32 * NW;
-    int B = (H ? (8 * t + 1) * KA + ((8 * t + 1) >> 1) : (8 * t + 1) * KA) - 16;
-    if (B < 0) B += R;
-    const int w0 = B >> 5, o = B & 31;
-    const int w1 = (w0 + 1 == NW) ? 0 : w0 + 1;
-    const int w2 = (w1 + 1 == NW) ? 0 : w1 + 1;
-    const size_t stride = static_cast<size_t>(tn) * NW;
+    const int w0 = lane_w0<KA, H>(t);
+    const uint32_t stride = static_cast<uint32_t>(tn) * NW;
     const uint32_t* q = tb + static_cast<size_t>(tn_i) * NW
                            + static_cast<size_t>(tk_lo) * stride;
     constexpr int XP = sgemv_xpad(NC);
     constexpr int XROW = 4 * XP;
     const float* xp = xs + (t & 3) * XP;
-    const auto row = [&](const uint32_t* qrow, const float* xrow) {
-        const uint32_t W0 = __ldg(qrow + w0), W1 = __ldg(qrow + w1), W2 = __ldg(qrow + w2);
-        const uint32_t hi = __funnelshift_l(W1, W0, o), lo = __funnelshift_l(W2, W1, o);
-        uint32_t pp[8];
-#define SG_D(j) ((j) * KA + H * (((j) + 1) >> 1))
-        pp[0] = mul16(win<SG_D(0)>(hi, lo));
-        pp[1] = mul16(win<SG_D(1)>(hi, lo));
-        pp[2] = mul16(win<SG_D(2)>(hi, lo));
-        pp[3] = mul16(win<SG_D(3)>(hi, lo));
-        pp[4] = mul16(win<SG_D(4)>(hi, lo));
-        pp[5] = mul16(win<SG_D(5)>(hi, lo));
-        pp[6] = mul16(win<SG_D(6)>(hi, lo));
-        pp[7] = mul16(win<SG_D(7)>(hi, lo));
-#undef SG_D
-        float f[8];
+    const auto row_from_raw = [&](const RawWords<KA, H>& rw, const float* xrow) {
+        if constexpr (NC == 1) {
+            decode_mac_nc1<KA, H>(rw, t, xrow, xrow + 2, a0[0], a1[0]);
+        } else {
+            uint32_t pp[8];
+            decode_pp<KA, H>(rw, t, pp);
+            float f[8];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) f[j] = static_cast<float>(static_cast<int>(bytesum_u32(pp[j], 0u)));
+            for (int j = 0; j < 8; ++j) f[j] = bs_to_f32(pp[j]);
 #pragma unroll
-        for (int tt = 0; tt < NC; ++tt) {
-            const float4 xv = *reinterpret_cast<const float4*>(xrow + tt * 4);
-            a0[tt] = fmaf(xv.x, f[0], a0[tt]);
-            a0[tt] = fmaf(xv.y, f[1], a0[tt]);
-            a0[tt] = fmaf(xv.z, f[2], a0[tt]);
-            a0[tt] = fmaf(xv.w, f[3], a0[tt]);
-            a1[tt] = fmaf(xv.x, f[4], a1[tt]);
-            a1[tt] = fmaf(xv.y, f[5], a1[tt]);
-            a1[tt] = fmaf(xv.z, f[6], a1[tt]);
-            a1[tt] = fmaf(xv.w, f[7], a1[tt]);
+            for (int tt = 0; tt < NC; ++tt) {
+                const float4 xv = *reinterpret_cast<const float4*>(xrow + tt * 4);
+                a0[tt] = fmaf(xv.x, f[0], a0[tt]);
+                a1[tt] = fmaf(xv.x, f[4], a1[tt]);
+                a0[tt] = fmaf(xv.y, f[1], a0[tt]);
+                a1[tt] = fmaf(xv.y, f[5], a1[tt]);
+                a0[tt] = fmaf(xv.z, f[2], a0[tt]);
+                a1[tt] = fmaf(xv.z, f[6], a1[tt]);
+                a0[tt] = fmaf(xv.w, f[3], a0[tt]);
+                a1[tt] = fmaf(xv.w, f[7], a1[tt]);
+            }
         }
     };
     int nrows = tk_hi - tk_lo;
-    if (nrows & 1) {
-        row(q, xp);
-        q += stride;
-        xp += XROW;
-        --nrows;
-    }
-    for (int r = 0; r < nrows; r += 2) {
-        row(q, xp);
-        row(q + stride, xp + XROW);
-        q += 2 * stride;
-        xp += 2 * XROW;
+    if constexpr (!PREFETCH || (NC == 1 && !is_one_ldg_rate<KA, H>())) {
+        for (int r = 0; r < nrows; ++r, q += stride, xp += XROW) {
+            row_from_raw(load_raw<KA, H>(q, w0), xp);
+        }
+    } else {
+        if (nrows & 1) {
+            row_from_raw(load_raw<KA, H>(q, w0), xp);
+            q += stride;
+            xp += XROW;
+            --nrows;
+        }
+        for (int r = 0; r < nrows; r += 2, q += 2 * stride, xp += 2 * XROW) {
+            const RawWords<KA, H> rw0 = load_raw<KA, H>(q, w0);
+            const RawWords<KA, H> rw1 = load_raw<KA, H>(q + stride, w0);
+            row_from_raw(rw0, xp);
+            row_from_raw(rw1, xp + XROW);
+        }
     }
 }
 
@@ -293,19 +593,21 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
         const int tk_hi = min(tk_lo + tkc, tk);
         const int kk = ka * 2 + halfk;
         const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
-        const int span = e_hi - e_lo;
-        // prologue: stage this block's k range of every x row and reduce each
-        // row's sum(x) (the affine epilogue applies row tt's sum to row tt's
-        // columns once per z slice)
+        // prologue: stage this block's k range permuted into lane-group float4
+        // order (zero bank conflicts on both store and LDS.128 read) and reduce sum(x).
         float sx[NC];
     #pragma unroll
         for (int tt = 0; tt < NC; ++tt) {
             float s = 0.f;
-            float* dst = xs + tt * span;
+            float* dst = xs + tt * (e_hi - e_lo);
+            const float* src = xh + static_cast<size_t>(tt) * tk * 16;
             for (int e = e_lo + static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
-                const float v = xh[static_cast<size_t>(tt) * tk * 16 + e];
+                const float v = __ldg(src + e);
                 s += v;
-                dst[e - e_lo] = v;
+                const int rel = e - e_lo;
+                const int r = rel & 15;
+                const int slot = ((r & 7) >> 1) * 4 + (r & 1) + ((r & 8) ? 2 : 0);
+                dst[(rel & ~15) + slot] = v;
             }
     #pragma unroll
             for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
@@ -330,16 +632,16 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
         }
         if (tk_hi > tk_lo && live) {
             if constexpr (KA != 0) {
-                run<KA, H, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1);
+                run_dense<KA, H, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1);
             } else switch (kk) {
-                case 3: run<1, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-                case 4: run<2, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-                case 5: run<2, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-                case 6: run<3, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-                case 7: run<3, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-                case 8: run<4, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-                case 10: run<5, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
-                case 12: run<6, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, span, 0, a0, a1); break;
+                case 3: run_dense<1, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1); break;
+                case 4: run_dense<2, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1); break;
+                case 5: run_dense<2, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1); break;
+                case 6: run_dense<3, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1); break;
+                case 7: run_dense<3, 1, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1); break;
+                case 8: run_dense<4, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1); break;
+                case 10: run_dense<5, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1); break;
+                case 12: run_dense<6, 0, NC>(trel, tn, tn_i, tk_lo, tk_hi, xs, 0, a0, a1); break;
                 default: return;
             }
         }
@@ -351,7 +653,7 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
             a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 2);
         }
         const int lane = static_cast<int>(threadIdx.x) & 31;
-        if ((lane & 3) == 0) {
+        if (live && (lane & 3) == 0) {
             float kinv, koff;
             affine_consts(kinv, koff);
             float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n
@@ -386,6 +688,7 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
         }
         constexpr int CH = (KA == 6 ? 32 : 64);
         constexpr int NK = CH / 16;
+        const size_t x_plane_stride = static_cast<size_t>(tk) * 16;
         if (tk_hi > tk_lo) {
             for (int c = tk_lo; c < tk_hi; c += CH) {
                 const int rows = min(CH, tk_hi - c);
@@ -394,9 +697,10 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                     if (tid + k * 256 < rows * 16) {
                         const int e = c * 16 + tid + k * 256;
                         const int xo = xbase + k * 64 * XP;
+                        const float* xsrc = xh + e;
     #pragma unroll
                         for (int tt = 0; tt < NC; ++tt) {
-                            const float v = xh[static_cast<size_t>(tt) * tk * 16 + e];
+                            const float v = __ldg(xsrc + static_cast<size_t>(tt) * x_plane_stride);
                             sx[tt] += v;
                             xs[xo + tt * 4] = v;
                         }
@@ -415,16 +719,16 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                 __syncthreads();
                 if (live) {
                     if constexpr (KA != 0) {
-                        run_dense<KA, H, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1);
+                        run_dense<KA, H, NC, true>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1);
                     } else switch (kk) {
-                        case 3: run_dense<1, 1, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
-                        case 4: run_dense<2, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
-                        case 5: run_dense<2, 1, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
-                        case 6: run_dense<3, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
-                        case 7: run_dense<3, 1, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
-                        case 8: run_dense<4, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
-                        case 10: run_dense<5, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
-                        case 12: run_dense<6, 0, NC>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 3: run_dense<1, 1, NC, (NC < 5)>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 4: run_dense<2, 0, NC, (NC < 5)>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 5: run_dense<2, 1, NC, (NC < 5)>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 6: run_dense<3, 0, NC, (NC < 5)>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 7: run_dense<3, 1, NC, (NC < 5)>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 8: run_dense<4, 0, NC, (NC < 5)>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 10: run_dense<5, 0, NC, (NC < 5)>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
+                        case 12: run_dense<6, 0, NC, (NC < 5)>(trel, tn, tn_i, c, c + rows, xs, 0, a0, a1); break;
                         default: break;
                     }
                 }
@@ -452,7 +756,7 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
             a1[tt] += __shfl_xor_sync(0xffffffffu, a1[tt], 2);
         }
         const int lane = static_cast<int>(threadIdx.x) & 31;
-        if ((lane & 3) == 0) {
+        if (live && (lane & 3) == 0) {
             float kinv, koff;
             affine_consts(kinv, koff);
             float* dst = &t[static_cast<size_t>(blockIdx.y) * NC * n
@@ -505,13 +809,27 @@ inline void launch_strict(const uint32_t* trel, const float* xh, float* t,
                           int tk, int tn, int ka, int halfk, dim3 grid,
                           cudaStream_t st) {
     const size_t bytes = sgemv_dense_smem_bytes(NC, ka, halfk, tk, grid.y);
+    // Keep dense_rate_index() limited to 0..4 so cubin/exl3_q4_cubin.cu's
+    // fixed gemv_rate[5][5] table never indexes out of bounds; dispatch
+    // half-bit specializations here for the runtime-linked kernels.
     switch (dense_rate_index(ka, halfk)) {
         case 0: gemv_s_rate<NC, 2, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 1: gemv_s_rate<NC, 3, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 2: gemv_s_rate<NC, 4, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 3: gemv_s_rate<NC, 5, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
         case 4: gemv_s_rate<NC, 6, 0><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); break;
-        default: gemv_s<NC><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn, ka, halfk); break;
+        default:
+            if (halfk == 1) {
+                switch (ka) {
+                    case 1: gemv_s_rate<NC, 1, 1><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); return;
+                    case 2: gemv_s_rate<NC, 2, 1><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); return;
+                    case 3: gemv_s_rate<NC, 3, 1><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); return;
+                    case 4: gemv_s_rate<NC, 4, 1><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn); return;
+                    default: break;
+                }
+            }
+            gemv_s<NC><<<grid, 256, bytes, st>>>(trel, xh, t, tk, tn, ka, halfk);
+            break;
     }
 }
 

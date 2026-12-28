@@ -1,32 +1,39 @@
-// One descriptor per 16-row tile: bank slot, valid rows, then pair IDs.
+// One descriptor per R-row tile (R = 16 or 64): bank slot, valid rows, then pair IDs.
 namespace {
-constexpr int GR = 16;
-constexpr int GX = 81920;
 struct GroupedProj { size_t trel, suh, svh; int ka, hk; };
 struct GroupedGeom { GroupedProj p[3]; size_t slot_bytes; };
-__device__ const char* grouped_bank(const char* bank, const int* desc, GroupedGeom geom) {
+__device__ __forceinline__ const char* grouped_bank(
+    const char* bank, const int* desc, const GroupedGeom& geom) {
     return bank + static_cast<size_t>(desc[0]) * geom.slot_bytes;
+}
+// Four consecutive F16 scales through one 8-byte load (`p` is 8-byte aligned).
+__device__ __forceinline__ void grouped_scale4(const uint16_t* p, float (&f)[4]) {
+    const uint2 w = __ldg(reinterpret_cast<const uint2*>(p));
+    f[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(w.x & 0xffffu)));
+    f[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(w.x >> 16)));
+    f[2] = __half2float(__ushort_as_half(static_cast<uint16_t>(w.y & 0xffffu)));
+    f[3] = __half2float(__ushort_as_half(static_cast<uint16_t>(w.y >> 16)));
 }
 template<int R>
 __global__ void grouped_had_in_q8(const float* x, const char* bank,
     const int* descs, char* xh, GroupedGeom geom, int n_use) {
     const int p = blockIdx.z & 1, tile = blockIdx.z >> 1, k = 2048;
     const int* desc = descs + tile * (R + 2);
-    const auto* suh = reinterpret_cast<const uint16_t*>(grouped_bank(bank, desc, geom) + geom.p[p].suh);
-    auto* q = reinterpret_cast<int*>(xh + tile * (R * 5120) + p * (R * 2560));
-    auto* scales = reinterpret_cast<float2*>(q + R * 512);
     const int row = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const int seg = blockIdx.x * 4 + (threadIdx.x >> 5);
     if (row >= desc[1] || seg >= k / 128) return;
+    const auto* suh = reinterpret_cast<const uint16_t*>(
+        grouped_bank(bank, desc, geom) + (p ? geom.p[1].suh : geom.p[0].suh));
+    auto* q = reinterpret_cast<int*>(xh + tile * (R * 5120) + p * (R * 2560));
+    auto* scales = reinterpret_cast<float2*>(q + R * 512);
     const int e = seg * 128 + lane * 4;
     const size_t at = static_cast<size_t>(desc[2+row] / n_use) * k + e;
-    const float4 in = *reinterpret_cast<const float4*>(x + at);
-    const uint2 w = *reinterpret_cast<const uint2*>(suh + e);
-    float v[4] = {__fmul_rn(in.x, __half2float(__ushort_as_half(w.x & 0xffffu))),
-                  __fmul_rn(in.y, __half2float(__ushort_as_half(w.x >> 16))),
-                  __fmul_rn(in.z, __half2float(__ushort_as_half(w.y & 0xffffu))),
-                  __fmul_rn(in.w, __half2float(__ushort_as_half(w.y >> 16)))};
+    const float4 in = __ldg(reinterpret_cast<const float4*>(x + at));
+    float s[4];
+    grouped_scale4(suh + e, s);
+    float v[4] = {__fmul_rn(in.x, s[0]), __fmul_rn(in.y, s[1]),
+                  __fmul_rn(in.z, s[2]), __fmul_rn(in.w, s[3])};
     had128_warp(v, lane * 4);
     const size_t dst = (static_cast<size_t>(e / 32) * R + row) * 32 + e % 32;
     store_q8_warp(v, dst, lane, q, scales);
@@ -38,9 +45,6 @@ __global__ void grouped_swiglu_q8(const float* gu, const char* bank,
     const int* desc = descs + tile * (R + 2);
     if (row >= desc[1]) return;
     const char* base = grouped_bank(bank, desc, geom);
-    const auto* gs = reinterpret_cast<const uint16_t*>(base + geom.p[0].svh);
-    const auto* us = reinterpret_cast<const uint16_t*>(base + geom.p[1].svh);
-    const auto* ds = reinterpret_cast<const uint16_t*>(base + geom.p[2].suh);
     const float* gt = gu + tile * R * 1024;
     const float* ut = gt + R * 512;
     auto* q = reinterpret_cast<int*>(xh + tile * (R * 5120));
@@ -48,20 +52,22 @@ __global__ void grouped_swiglu_q8(const float* gu, const char* bank,
     const int lane = threadIdx.x & 31;
     const int col = (threadIdx.x >> 5) * 128 + lane * 4;
     const size_t at = static_cast<size_t>(row) * 512 + col;
-    const float4 gv = *reinterpret_cast<const float4*>(gt + at);
-    const float4 uv = *reinterpret_cast<const float4*>(ut + at);
+    const float4 gv = __ldg(reinterpret_cast<const float4*>(gt + at));
+    const float4 uv = __ldg(reinterpret_cast<const float4*>(ut + at));
+    float gs[4], us[4], ds[4];
+    grouped_scale4(reinterpret_cast<const uint16_t*>(base + geom.p[0].svh) + col, gs);
+    grouped_scale4(reinterpret_cast<const uint16_t*>(base + geom.p[1].svh) + col, us);
+    grouped_scale4(reinterpret_cast<const uint16_t*>(base + geom.p[2].suh) + col, ds);
     float g[4] = {gv.x, gv.y, gv.z, gv.w};
     float u[4] = {uv.x, uv.y, uv.z, uv.w};
     had128_warp(g, lane * 4);
     had128_warp(u, lane * 4);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float gate = __fmul_rn(__fmul_rn(g[i], PF_INV_SQRT128),
-                                     __half2float(__ushort_as_half(gs[col + i])));
-        const float up = __fmul_rn(__fmul_rn(u[i], PF_INV_SQRT128),
-                                   __half2float(__ushort_as_half(us[col + i])));
+        const float gate = __fmul_rn(__fmul_rn(g[i], PF_INV_SQRT128), gs[i]);
+        const float up = __fmul_rn(__fmul_rn(u[i], PF_INV_SQRT128), us[i]);
         const float act = __fmul_rn(gate / (1.f + expf(-gate)), up);
-        g[i] = __fmul_rn(act, __half2float(__ushort_as_half(ds[col + i])));
+        g[i] = __fmul_rn(act, ds[i]);
     }
     had128_warp(g, lane * 4);
     const size_t dst = (static_cast<size_t>(col / 32) * R + row) * 32 + col % 32;
@@ -73,219 +79,225 @@ __global__ void grouped_had_out_scatter(const float* raw, float* y, const char* 
     const int tile = blockIdx.z, n = 2048;
     const int* desc = descs + tile * (R + 2);
     const float* tmat = raw + tile * R * n;
-    const auto* svh = reinterpret_cast<const uint16_t*>(grouped_bank(bank, desc, geom) + geom.p[2].svh);
     const int row = blockIdx.y;
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
-    const int seg = blockIdx.x * (blockDim.x >> 5) + wid;
-    const int base = seg * 128;
+    const int seg = blockIdx.x * 4 + wid;
     if (row >= desc[1] || seg >= n / 128) return;
-    const int e0 = base + lane * 4;
-    const float4 tv = *reinterpret_cast<const float4*>(tmat + static_cast<size_t>(row) * n + e0);
+    const auto* svh = reinterpret_cast<const uint16_t*>(grouped_bank(bank, desc, geom) + geom.p[2].svh);
+    const int e0 = seg * 128 + lane * 4;
+    const float4 tv = __ldg(reinterpret_cast<const float4*>(tmat + static_cast<size_t>(row) * n + e0));
+    float s[4];
+    grouped_scale4(svh + e0, s);
     float v[4] = {tv.x, tv.y, tv.z, tv.w};
     had128_warp(v, lane * 4);
-    const uint2 sv = *reinterpret_cast<const uint2*>(svh + e0);
     *reinterpret_cast<float4*>(y + static_cast<size_t>(desc[2+row]) * n + e0) = make_float4(
-        __fmul_rn(__fmul_rn(v[0], PF_INV_SQRT128), __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu)))),
-        __fmul_rn(__fmul_rn(v[1], PF_INV_SQRT128), __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16)))),
-        __fmul_rn(__fmul_rn(v[2], PF_INV_SQRT128), __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu)))),
-        __fmul_rn(__fmul_rn(v[3], PF_INV_SQRT128), __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16)))));
+        __fmul_rn(__fmul_rn(v[0], PF_INV_SQRT128), s[0]),
+        __fmul_rn(__fmul_rn(v[1], PF_INV_SQRT128), s[1]),
+        __fmul_rn(__fmul_rn(v[2], PF_INV_SQRT128), s[2]),
+        __fmul_rn(__fmul_rn(v[3], PF_INV_SQRT128), s[3]));
 }
 
-template<bool Down>
-__global__ void __launch_bounds__(128) grouped_moe_dp4a(const char* bank, const int* descs,
-    const char* xh, float* out, GroupedGeom geom) {
 #if __CUDA_ARCH__ >= 610
-    constexpr int K = Down ? 512 : 2048, N = Down ? 2048 : 512;
-    const int tile = blockIdx.z, p = Down ? 2 : blockIdx.y;
-    const int* desc = descs + tile * 18;
-    const auto proj = geom.p[p];
-    const auto* trel = reinterpret_cast<const uint32_t*>(grouped_bank(bank, desc, geom) + proj.trel);
-    const int* q = reinterpret_cast<const int*>(xh + tile * GX + (Down ? 0 : p * 40960));
-    const auto* scales = reinterpret_cast<const float2*>(q + GR*K/4);
-    out += Down ? tile * GR * N : (tile * 2 + p) * GR * N;
-    const int tid = threadIdx.x, col = blockIdx.x * 128 + tid;
-    const int rm = (tid >> 5)*4, rn = (tid & 31)*4;
-    const int words = exl3::words_of(proj.ka, proj.hk);
-    const bool paired = exl3::pairable_ka(proj.ka, proj.hk);
-    __shared__ __align__(16) int w[2][8][132], x[2][8][20];
-    __shared__ float2 sx[2][GR];
-    const int m = desc[1];
-    float acc[4][4] = {}, input_sum[4] = {};
-    // Iteration -1 primes shared memory before the first dot product.
-    for (int b=-1; b<K/32; ++b) {
-        const int next = b+1, stage = next & 1;
-        if (next < K/32) {
-            #pragma unroll
-            for (int j=0; j<8; ++j) {
-                const int half = j / 4, pair = j & 1, chunk = (j & 3) / 2;
-                const auto* ring = trel + ((2*next+half)*(N/16) + col/16)*words;
-                unsigned packed = 0;
-                #pragma unroll
-                for (int g=0; g<2; ++g) {
-                    const auto geo = exl3::win_geo(col & 15, 2*pair+g, proj.ka, proj.hk);
-                    const unsigned a = __funnelshift_l(ring[geo.m1], ring[geo.m0], geo.d);
-                    const unsigned bb = paired ? a : __funnelshift_l(ring[geo.m1b], ring[geo.m0b], geo.d2);
-                    const unsigned v0 = chunk == 0 ? a >> 16 : paired ? a >> (16-geo.s2) : bb >> 16;
-                    const unsigned v1 = chunk == 0 ? a >> (16-geo.s1) : paired ? a >> (16-geo.s3) : bb >> (16-geo.s1);
-                    packed |= exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(v0),0u)) << (16*g);
-                    packed |= exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(v1),0u)) << (16*g+8);
+// Trellis decode for any shipped rate. T threads cover 128 columns x 2 rings
+// per 32-K block; thread `tid` owns column tid (and tid + 64 when T = 64), so
+// both columns share one window geometry.
+//
+// Each of the four extractions per column reads a single circular word pair.
+// Its last window ends at bit d + 3*ka + 2*hk + 16, which stays <= 64 for every
+// valid rate: paired rates have d <= 31 and a span <= 32, and K6 has
+// d in {6, 14, 22, 30} with a span of 34. No second pair fetch is needed.
+template<int T, int TN>
+struct GroupedRings {
+    static constexpr int C = 128 / T;
+    const uint32_t* base;
+    size_t row_words;       // words in one 16-K row of tiles
+    int col, half_cta;      // half_cta: word distance between columns c and c + 64
+    int s1, s2;             // window offsets below the extraction top
+    int m0[4], m1[4], d[4];
+    unsigned hi[C][2][4], lo[C][2][4];
+
+    __device__ __forceinline__ void init(const uint32_t* trel, int ka, int hk) {
+        const int h = hk ? 1 : 0, words = exl3::words_of(ka, hk), bits = words * 32;
+        col = threadIdx.x;
+        base = trel + (static_cast<int>(blockIdx.x) * 8 + (col >> 4)) * words;
+        row_words = static_cast<size_t>(TN) * words;
+        half_cta = 4 * words;
+        s1 = ka + h;
+        s2 = 2 * ka + h;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int b = exl3::bstart(
+                32 * (col & 7) + 8 * p + 4 * ((col >> 3) & 1), ka, hk, bits);
+            m0[p] = b >> 5;
+            m1[p] = m0[p] + 1 == words ? 0 : m0[p] + 1;
+            d[p] = b & 31;
+        }
+    }
+    __device__ __forceinline__ void load(int block) {
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const uint32_t* ring = base + static_cast<size_t>(2 * block + h) * row_words
+                    + c * half_cta;
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    hi[c][h][p] = __ldg(ring + m0[p]);
+                    lo[c][h][p] = __ldg(ring + m1[p]);
                 }
-                w[stage][j][tid] = static_cast<int>(packed);
             }
-            const int r = tid / 8, j = tid & 7;
-            x[stage][j][r] = r < m ? q[(next*GR+r)*8+j] : 0;
-            if (!j) sx[stage][r] = r < m ? scales[next*GR+r] : make_float2(0.f,0.f);
-        }
-        if (b >= 0) {
-            const int cur = b & 1;
-            int dot[4][4] = {};
-            #pragma unroll
-            for (int j=0; j<8; ++j) {
-                #pragma unroll
-                for (int r=0; r<4; ++r)
-                    #pragma unroll
-                    for (int c=0; c<4; ++c)
-                        dot[r][c] = __dp4a(x[cur][j][rm+r],w[cur][j][rn+c],dot[r][c]);
-            }
-            #pragma unroll
-            for (int r=0; r<4; ++r) {
-                const float2 scale = sx[cur][rm+r];
-                input_sum[r] += scale.y;
-                #pragma unroll
-                for (int c=0; c<4; ++c) acc[r][c] = fmaf(static_cast<float>(dot[r][c]),scale.x,acc[r][c]);
-            }
-        }
-        __syncthreads();
     }
-    float kinv,koff;
-    exl3::affine_consts(kinv,koff);
-    const float res = fmaf(510.f,kinv,koff);
-    #pragma unroll
-    for (int r=0; r<4; ++r) {
-        if (rm+r >= m) continue;
-        #pragma unroll
-        for (int c=0; c<4; ++c)
-            out[(rm+r)*N+blockIdx.x*128+rn+c] = fmaf(4.f*kinv,acc[r][c],res*input_sum[r]);
+    // Low half: windows 0,1. High half: windows 2,3.
+    __device__ __forceinline__ uint2 unpack(unsigned r0, unsigned r1, int shift) const {
+        const unsigned a = __funnelshift_l(r1, r0, shift);
+        const unsigned b = __funnelshift_l(r1 << shift, a, s2);
+        return make_uint2(exl3_pf::q8_fast(a >> 16) | (exl3_pf::q8_fast(a >> (16 - s1)) << 8),
+                          exl3_pf::q8_fast(b >> 16) | (exl3_pf::q8_fast(b >> (16 - s1)) << 8));
     }
-#endif
-}
-#if __CUDA_ARCH__ >= 610
-__device__ __forceinline__ uint4 grouped_fetch_windows(
-    const uint32_t* ring, const exl3::WinGeo& geo, bool paired) {
-    return make_uint4(__ldg(ring+geo.m0), __ldg(ring+geo.m1),
-        paired ? 0u : __ldg(ring+geo.m0b), paired ? 0u : __ldg(ring+geo.m1b));
-}
+    __device__ __forceinline__ void store(int (&w)[8][128]) const {
+#pragma unroll
+        for (int c = 0; c < C; ++c)
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int pair = 0; pair < 2; ++pair) {
+                    const int p = 2 * pair;
+                    const uint2 f = unpack(hi[c][h][p], lo[c][h][p], d[p]);
+                    const uint2 g = unpack(hi[c][h][p+1], lo[c][h][p+1], d[p+1]);
+                    w[h*4 + pair][col + c*64] = static_cast<int>(f.x | (g.x << 16));
+                    w[h*4 + pair + 2][col + c*64] = static_cast<int>(f.y | (g.y << 16));
+                }
+    }
+};
 
-__device__ __forceinline__ unsigned grouped_q8_window(unsigned state) {
-    return exl3::q8_weight(exl3::bytesum_u32(exl3::mul16_low(state), 0u));
-}
+// One R x 128 output tile. R = 64: 128 threads, 8x8 register tile. R = 16: 64
+// threads, 4x8 register tile. A warp is 4 row-lanes x 8 column-lanes; a lane
+// owns rows {rm..rm+3} (and {rm+16..rm+19} when R = 64) and columns
+// {rn..rn+3, rn+32..rn+35}. Every LDS.128 is then either broadcast or on
+// distinct banks: X spans 16 consecutive words per warp, W spans 32.
+//
+// Block b+1 is fetched into registers before the block-b dot products and is
+// decoded into the other shared stage after them.
+template<int R, bool Down, template<int, int> class Rings>
+__device__ __forceinline__ void grouped_moe_run(const char* bank, const int* descs,
+    const char* xh, float* out, const GroupedGeom& geom) {
+    static_assert(R == 16 || R == 64, "tile rows");
+    constexpr int K = Down ? 512 : 2048, N = Down ? 2048 : 512, BLOCKS = K / 32;
+    constexpr int T = R == 64 ? 128 : 64, RM = R == 64 ? 8 : 4;
+    // The 20-word stride keeps the two X store groups of one warp on distinct banks.
+    constexpr int XS = R == 64 ? 64 : 20;
+    __shared__ __align__(16) int wx[2][8][128];
+    __shared__ __align__(16) int xx[2][8][XS];
+    __shared__ __align__(16) float2 sx[2][R];
 
-__device__ __forceinline__ uint2 grouped_unpack_windows(
-    uint4 rw, const exl3::WinGeo& geo, bool paired) {
-    const unsigned a = __funnelshift_l(rw.y, rw.x, geo.d);
-    const unsigned b = paired ? a : __funnelshift_l(rw.w, rw.z, geo.d2);
-    return make_uint2(
-        grouped_q8_window(a >> 16) | (grouped_q8_window(a >> (16-geo.s1)) << 8),
-        grouped_q8_window(paired ? a >> (16-geo.s2) : b >> 16)
-            | (grouped_q8_window(paired ? a >> (16-geo.s3) : b >> (16-geo.s1)) << 8));
-}
-#endif
+    const int tile = blockIdx.z, p = Down ? 2 : static_cast<int>(blockIdx.y);
+    const int* desc = descs + tile * (R + 2);
+    const int m = desc[1];
+    // Constant member indices keep the by-value geometry out of local memory.
+    const size_t trel_off = Down ? geom.p[2].trel : p ? geom.p[1].trel : geom.p[0].trel;
+    const int ka = Down ? geom.p[2].ka : p ? geom.p[1].ka : geom.p[0].ka;
+    const int hk = Down ? geom.p[2].hk : p ? geom.p[1].hk : geom.p[0].hk;
+    const int* xq = reinterpret_cast<const int*>(
+        xh + static_cast<size_t>(tile) * (R * 5120) + (Down ? 0 : p * (R * 2560)));
+    const auto* xs = reinterpret_cast<const float2*>(xq + R * K / 4);
+    out += static_cast<size_t>(Down ? tile : tile * 2 + p) * (R * N) + blockIdx.x * 128;
 
-template<bool Down>
-__global__ void __launch_bounds__(256, 2) grouped_moe_dp4a_wide(
-    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
-#if __CUDA_ARCH__ >= 610
-    constexpr int K = Down ? 512 : 2048, N = Down ? 2048 : 512;
-    const int tile = blockIdx.z, p = Down ? 2 : blockIdx.y;
-    const int* desc = descs + tile * 66;
-    const auto proj = geom.p[p];
-    const auto* trel = reinterpret_cast<const uint32_t*>(grouped_bank(bank, desc, geom) + proj.trel);
-    const int* xq = reinterpret_cast<const int*>(xh + tile * 327680 + (Down ? 0 : p * 163840));
-    const auto* xs = reinterpret_cast<const float2*>(xq + 64*K/4);
-    out += Down ? tile * 64 * N : (tile * 2 + p) * 64 * N;
-    const int m = desc[1], tk = K/16, tn = N/16, ka = proj.ka, hk = proj.hk;
-    constexpr int BM = 64;
-    __shared__ __align__(16) int wx[2][8][68], xx[2][8][BM + 4];
-    __shared__ float2 sx[2][BM];
-    const int tid = threadIdx.x, col = tid & 63;
-    const int half = (tid >> 6) & 1, pair = tid >> 7;
-    const int row0 = 0, col0 = blockIdx.x * 64;
-    const int rm = (tid >> 4) * 4, rn = (tid & 15) * 4;
-    const int blocks = tk / 2, n = tn * 16;
-    const int words = exl3::words_of(ka, hk);
-    const bool paired = exl3::pairable_ka(ka, hk);
-    const auto geo0 = exl3::win_geo(col & 15, 2 * pair, ka, hk);
-    const auto geo1 = exl3::win_geo(col & 15, 2 * pair + 1, ka, hk);
-    float kinv, koff;
-    exl3::affine_consts(kinv, koff);
-    const float residual = fmaf(510.f, kinv, koff);
-    float acc[4][4] = {};
-    float input_sum[4] = {};
-    // Prefetch into registers before the dot, then commit to the other stage.
-    for (int b = -1; b < blocks; ++b) {
+    const int tid = threadIdx.x;
+    const int rm = (tid >> 6) * 32 + ((tid >> 3) & 3) * 4;
+    const int rn = ((tid >> 5) & 1) * 64 + (tid & 7) * 4;
+    const int xr = tid & (R - 1), xj = (tid / R) * 4;
+    Rings<T, N / 16> rings;
+    rings.init(reinterpret_cast<const uint32_t*>(grouped_bank(bank, desc, geom) + trel_off), ka, hk);
+
+    float acc[RM][8] = {};
+    float input_sum[RM] = {};
+    // Iteration -1 only primes the first stage.
+    for (int b = -1; b < BLOCKS; ++b) {
         const int cur = b & 1, next = b + 1;
-        uint4 rw0, rw1;
         int4 xreg;
         float2 scale_reg;
-        if (next < blocks) {
-            const auto* ring = trel + (static_cast<size_t>(2*next+half)*tn
-                + col0/16 + col/16)*words;
-            rw0 = grouped_fetch_windows(ring, geo0, paired);
-            rw1 = grouped_fetch_windows(ring, geo1, paired);
-            if (tid < 128) {
-                const int r = tid % BM;
-                const size_t at = static_cast<size_t>(next)*BM+r;
-                xreg = r < m ? __ldg(reinterpret_cast<const int4*>(xq + at*8 + (tid / BM)*4))
-                             : make_int4(0, 0, 0, 0);
-                if (tid < BM) scale_reg = r < m ? __ldg(xs+at) : make_float2(0.f, 0.f);
-            }
+        if (next < BLOCKS) {
+            rings.load(next);
+            const size_t at = static_cast<size_t>(next) * R + xr;
+            if (tid < 2 * R)
+                xreg = xr < m ? __ldg(reinterpret_cast<const int4*>(xq + at * 8 + xj))
+                              : make_int4(0, 0, 0, 0);
+            if (tid < R) scale_reg = xr < m ? __ldg(xs + at) : make_float2(0.f, 0.f);
         }
         if (b >= 0) {
-            int dot[4][4] = {};
+            int dot[RM][8] = {};
 #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                const int4 xv = *reinterpret_cast<const int4*>(&xx[cur][k][rm]);
-                const int4 wv = *reinterpret_cast<const int4*>(&wx[cur][k][rn]);
-                const int x[4] = {xv.x, xv.y, xv.z, xv.w};
-                const int w[4] = {wv.x, wv.y, wv.z, wv.w};
+                int x[RM];
 #pragma unroll
-                for (int i = 0; i < 4; ++i)
+                for (int i = 0; i < RM; i += 4) {
+                    const int4 v = *reinterpret_cast<const int4*>(&xx[cur][k][rm + i * 4]);
+                    x[i] = v.x; x[i+1] = v.y; x[i+2] = v.z; x[i+3] = v.w;
+                }
+                const int4 wa = *reinterpret_cast<const int4*>(&wx[cur][k][rn]);
+                const int4 wb = *reinterpret_cast<const int4*>(&wx[cur][k][rn + 32]);
+                const int w[8] = {wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w};
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) dot[i][j] = __dp4a(x[i], w[j], dot[i][j]);
+                for (int i = 0; i < RM; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) dot[i][j] = __dp4a(x[i], w[j], dot[i][j]);
             }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 scale = sx[cur][rm+i];
-                input_sum[i] += scale.y;
+            for (int i = 0; i < RM; i += 2) {
+                // Two (scale, scale * sum) pairs per load.
+                const float4 s = *reinterpret_cast<const float4*>(&sx[cur][rm + i + (i & 4) * 3]);
+                input_sum[i] += s.y;
+                input_sum[i+1] += s.w;
 #pragma unroll
-                for (int j = 0; j < 4; ++j)
-                    acc[i][j] = fmaf(static_cast<float>(dot[i][j]), scale.x, acc[i][j]);
+                for (int j = 0; j < 8; ++j) {
+                    acc[i][j] = fmaf(static_cast<float>(dot[i][j]), s.x, acc[i][j]);
+                    acc[i+1][j] = fmaf(static_cast<float>(dot[i+1][j]), s.z, acc[i+1][j]);
+                }
             }
         }
-        if (next < blocks) {
+        if (next < BLOCKS) {
             const int stage = next & 1;
-            const uint2 f = grouped_unpack_windows(rw0, geo0, paired);
-            const uint2 g = grouped_unpack_windows(rw1, geo1, paired);
-            wx[stage][half*4 + pair][col] = static_cast<int>(f.x | (g.x << 16));
-            wx[stage][half*4 + pair + 2][col] = static_cast<int>(f.y | (g.y << 16));
-            if (tid < 128) {
-                const int r = tid % BM, j = (tid / BM)*4;
-                xx[stage][j][r] = xreg.x; xx[stage][j+1][r] = xreg.y;
-                xx[stage][j+2][r] = xreg.z; xx[stage][j+3][r] = xreg.w;
-                if (tid < BM) sx[stage][r] = scale_reg;
+            rings.store(wx[stage]);
+            if (tid < 2 * R) {
+                xx[stage][xj][xr] = xreg.x; xx[stage][xj+1][xr] = xreg.y;
+                xx[stage][xj+2][xr] = xreg.z; xx[stage][xj+3][xr] = xreg.w;
             }
+            if (tid < R) sx[stage][xr] = scale_reg;
         }
         __syncthreads();
     }
+
+    float kinv, koff;
+    exl3::affine_consts(kinv, koff);
+    const float residual = fmaf(510.f, kinv, koff), gain = 4.f * kinv;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        if (row0+rm+i >= m) continue;
+    for (int i = 0; i < RM; ++i) {
+        const int row = rm + i + (i & 4) * 3;
+        if (row >= m) continue;
+        const float bias = residual * input_sum[i];
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            out[static_cast<size_t>(row0+rm+i)*n+col0+rn+j] =
-                fmaf(4.f * kinv, acc[i][j], residual * input_sum[i]);
+        for (int j = 0; j < 8; j += 4)
+            *reinterpret_cast<float4*>(out + row * N + rn + j * 8) = make_float4(
+                fmaf(gain, acc[i][j], bias), fmaf(gain, acc[i][j+1], bias),
+                fmaf(gain, acc[i][j+2], bias), fmaf(gain, acc[i][j+3], bias));
     }
+}
+#endif
+
+template<bool Down>
+__global__ void __launch_bounds__(64, 4) grouped_moe_dp4a(const char* bank, const int* descs,
+    const char* xh, float* out, GroupedGeom geom) {
+#if __CUDA_ARCH__ >= 610
+    grouped_moe_run<16, Down, GroupedRings>(bank, descs, xh, out, geom);
+#endif
+}
+
+template<bool Down>
+__global__ void __launch_bounds__(128, 2) grouped_moe_dp4a_wide(
+    const char* bank, const int* descs, const char* xh, float* out, GroupedGeom geom) {
+#if __CUDA_ARCH__ >= 610
+    grouped_moe_run<64, Down, GroupedRings>(bank, descs, xh, out, geom);
 #endif
 }
 }
