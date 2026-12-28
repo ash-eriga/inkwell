@@ -42,6 +42,7 @@ pub struct InklingCh2Policy {
 
 /// Attention switches.
 #[derive(Debug, Clone, Copy, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "attention policy flags map directly to runtime env toggles")]
 pub struct InklingAttentionPolicy {
     /// Enabled when `INKWELL_ATTN_SPLIT` is set.
     pub attn_split: bool,
@@ -49,6 +50,8 @@ pub struct InklingAttentionPolicy {
     pub swa_dnk: bool,
     /// Bounded sliding-window KV, enabled by default (`INKWELL_INK_SWA_BOUNDED=0` opts out).
     pub swa_bounded: bool,
+    /// `PascalAttention` v8 `__dp4a` prefill attention (`INKWELL_INK_ATTN_DP4A=0` opts out).
+    pub attn_dp4a: bool,
 }
 
 /// Expert switches.
@@ -125,6 +128,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                     attn_split: present("INKWELL_ATTN_SPLIT"),
                     swa_dnk: present("INKWELL_SWA_DNK"),
                     swa_bounded: input.switch_default_on("INKWELL_INK_SWA_BOUNDED")?,
+                    attn_dp4a: input.switch_default_on("INKWELL_INK_ATTN_DP4A")?,
                 },
                 ch2_policy: InklingCh2Policy {
                     ch2_nodn: present("INKWELL_CH2_NODN"),

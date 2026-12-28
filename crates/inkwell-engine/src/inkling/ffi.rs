@@ -103,6 +103,7 @@ unsafe extern "C" {
     ) -> i32;
     pub(super) fn inkwell_moe_ch2_init() -> i32;
     pub(super) fn inkwell_aux_init() -> i32;
+    pub(super) fn inkwell_attn_v8_init() -> i32;
     pub(super) fn inkwell_inkling_moe_gemv(
         trel_rows: *const u64,
         xh: *const f32,

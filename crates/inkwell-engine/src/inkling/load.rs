@@ -3,7 +3,7 @@ use inkwell_core::{Error, InklingConfig, Result};
 use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
 use inkwell_st::ModelDir;
 use super::{InklingEngine, LoopCd};
-use super::ffi::{inkwell_moe_ch2_init, inkwell_aux_init};
+use super::ffi::{inkwell_moe_ch2_init, inkwell_aux_init, inkwell_attn_v8_init};
 use super::profile::{PROF, PROF_GPU};
 use super::weights::{bf16_to_f32, f32_bytes, Exl3W, drop_shard_cache, Up, LayerGlue, Ws, GLUE_TAIL, rd_bf16, rd_f32, rd_packed, transpose_taps};
 use super::tokenizer::load_tokenizer;
@@ -61,6 +61,7 @@ impl InklingEngine {
         // expert pool sizing and CUDA graph capture.
         CH2_MOE.store(unsafe { inkwell_moe_ch2_init() } == 1, std::sync::atomic::Ordering::Relaxed);
         unsafe { inkwell_aux_init() };
+        unsafe { inkwell_attn_v8_init() };
         let spec_cubin = inkwell_cuda::inkling::spec::spec_cubin_init();
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;

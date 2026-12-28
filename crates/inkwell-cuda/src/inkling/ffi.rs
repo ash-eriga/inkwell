@@ -69,6 +69,53 @@ unsafe extern "C" {
         scale: f32,
         stream: crate::sys::cudaStream_t,
     );
+    pub(super) fn inkwell_attn_v8_init() -> i32;
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+    pub(super) fn inkwell_attn_v8_launch_ex(
+        k: *const u8,
+        v: *const u8,
+        q: *const f32,
+        bias: *const f32,
+        out: *mut f32,
+        count: i32,
+        pos0: i32,
+        nh: i32,
+        kv_cap: i32,
+        swa_win: i32,
+        scale: f32,
+        ignore_env: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+    pub(super) fn inkwell_prefill_attn_wide_fp32(
+        k: *const u8,
+        v: *const u8,
+        q: *const f32,
+        bias: *const f32,
+        out: *mut f32,
+        count: i32,
+        pos0: i32,
+        nh: i32,
+        kv_cap: i32,
+        swa_win: i32,
+        scale: f32,
+        stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+    pub(super) fn inkwell_prefill_attn_wide(
+        k: *const u8,
+        v: *const u8,
+        q: *const f32,
+        bias: *const f32,
+        out: *mut f32,
+        count: i32,
+        pos0: i32,
+        nh: i32,
+        kv_cap: i32,
+        swa_win: i32,
+        scale: f32,
+        stream: crate::sys::cudaStream_t,
+    );
     pub(super) fn inkwell_kv_append_f16(
         kcur: *const f32,
         vcur: *const f32,

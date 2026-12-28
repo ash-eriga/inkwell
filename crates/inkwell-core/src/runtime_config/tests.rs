@@ -147,3 +147,16 @@ fn inkling_pf_moe_dp4a_defaults_on_and_allows_opt_out() {
     assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
     assert!(unknown_env_warnings_from([key]).is_empty());
 }
+
+#[test]
+fn inkling_attn_dp4a_defaults_on_and_allows_opt_out() {
+    let key = "INKWELL_INK_ATTN_DP4A";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(defaults.inkling().attention_policy.attn_dp4a);
+    for (value, enabled) in [("0", false), ("1", true)] {
+        let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+        assert_eq!(cfg.inkling().attention_policy.attn_dp4a, enabled);
+    }
+    assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
+    assert!(unknown_env_warnings_from([key]).is_empty());
+}

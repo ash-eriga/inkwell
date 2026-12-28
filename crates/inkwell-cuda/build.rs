@@ -331,6 +331,18 @@ fn main() {
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "q4c", &payload, tools));
         }
+
+        let ink_v8_src = cubin.join("ink_attn_v8_cubin.cu");
+        if ink_v8_src.is_file() {
+            let payload = modules.join("ink_attn_v8.fatbin");
+            let host = modules.join("ink_attn_v8_host.o");
+            let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
+            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
+                nvcc_compile(&cache, &nvcc, &gxx, &ink_v8_src, mode, out, &includes, tools, &arches);
+            }
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "inkattnv8", &payload, tools));
+        }
     }
 
     objects.extend(extra_objects);

@@ -263,14 +263,31 @@ __global__ void __launch_bounds__(128, 2) pf_attn_wide_kernel(
 
 }  // namespace
 
+extern "C" int inkwell_attn_v8_launch(const void* k, const void* v, const float* q,
+                                      const float* bias, float* out, int C, int pos0,
+                                      int nh, int kv_cap, int swa_win, float scale,
+                                      void* stream);
+
+// Exact FP32 64x64-tiled baseline for wide chunks (also used as fail-closed
+// fallback when ink_attn_v8_cubin is unavailable or INKWELL_INK_ATTN_DP4A=0).
+extern "C" void inkwell_prefill_attn_wide_fp32(const void* k, const void* v, const float* q,
+                                               const float* bias, float* out, int C, int pos0,
+                                               int nh, int kv_cap, int swa_win, float scale,
+                                               void* stream) {
+    const dim3 grid(static_cast<unsigned>(nh), static_cast<unsigned>((C + BQ - 1) / BQ));
+    pf_attn_wide_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const __half*>(k), static_cast<const __half*>(v), q, bias, out, C, pos0,
+        nh, kv_cap, swa_win, scale);
+}
+
 // Same contract as inkwell_prefill_attn, which routes C > 32 here. `q` and
 // `out` must be 16-byte aligned.
 extern "C" void inkwell_prefill_attn_wide(const void* k, const void* v, const float* q,
                                           const float* bias, float* out, int C, int pos0,
                                           int nh, int kv_cap, int swa_win, float scale,
                                           void* stream) {
-    const dim3 grid(static_cast<unsigned>(nh), static_cast<unsigned>((C + BQ - 1) / BQ));
-    pf_attn_wide_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const __half*>(k), static_cast<const __half*>(v), q, bias, out, C, pos0,
-        nh, kv_cap, swa_win, scale);
+    if (inkwell_attn_v8_launch(k, v, q, bias, out, C, pos0, nh, kv_cap, swa_win, scale, stream)) {
+        return;
+    }
+    inkwell_prefill_attn_wide_fp32(k, v, q, bias, out, C, pos0, nh, kv_cap, swa_win, scale, stream);
 }
