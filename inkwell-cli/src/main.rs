@@ -12,6 +12,7 @@ mod config;
 mod hardware;
 #[cfg(all(feature = "server", unix))]
 mod harness;
+mod loras;
 mod models;
 mod onboarding;
 mod prepared;
@@ -26,7 +27,7 @@ use std::process::ExitCode;
 use backend::{Backend, EngineError, GenParams};
 
 /// Subcommands, for `--help` and for flag/command suggestions.
-const SUBCOMMANDS: &[&str] = &["serve", "open", "run", "chat", "bench", "info", "models", "setup", "profile", "update", "help"];
+const SUBCOMMANDS: &[&str] = &["serve", "open", "run", "chat", "bench", "info", "models", "loras", "setup", "profile", "update", "help"];
 
 /// Flags `run` and `chat` accept, for the nearest-flag suggestion.
 const FLAGS: &[&str] = &[
@@ -38,6 +39,7 @@ const FLAGS: &[&str] = &[
     "--loopcd-ref",
     "--lora",
     "--lora-scale",
+    "--no-lora",
     "--model",
     "--ctx",
     "--effort",
@@ -155,6 +157,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             models::print_catalog();
             Ok(())
         }
+        "loras" => loras::cmd_loras(rest),
         "chat" => chat(rest),
         "update" => update::run_update(rest.iter().cloned()).map_err(CliError::Update),
         other if other.starts_with('-') => chat(args),
@@ -187,9 +190,10 @@ fn info(args: &[String]) -> Result<(), CliError> {
         Some(path) => {
             let (kind, label) = models::detect_model(Path::new(&path))?;
             println!("{label}\n  kind: {kind:?}\n  path: {path}");
+            let cfg = load_config().unwrap_or_default();
             // Load the engine so `info` reports what a real run would hold; a
             // build without the engine (or a load failure) stays informational.
-            match load_backend(Some(&path), 4096) {
+            match load_backend(Some(&path), 4096, &cfg, &cmd::args::LoraSelection::default()) {
                 Ok(backend) => {
                     if let Some((device, pinned)) = backend.memory_bytes() {
                         println!(
@@ -221,6 +225,7 @@ COMMANDS:
     run <prompt>   answer one prompt, then exit
     bench          throughput passes (8 x 256 tokens) on a fixed prompt
     models         list local EXL3 checkpoints
+    loras          manage family-isolated LoRA adapters (list, install, use, remove)
     update         check, install, or roll back an Inkwell release
     info           classify one checkpoint (--model <dir>)
     serve          OpenAI-compatible HTTP + SSE server
@@ -248,8 +253,9 @@ OPTIONS:
     --no-loopcd        disable LoopCD (same as --loopcd off)
     --loopcd-omega <f> correction weight
     --loopcd-ref <n>   reference pass index
-    --lora <path>      unmerged LoRA adapter: directory or .safetensors file
+    --lora <spec>      unmerged LoRA adapter: library slug, directory, or .safetensors
     --lora-scale <f>   multiplier on the adapter's own scale (default 1)
+    --no-lora          disable any active LoRA adapter for this run
 
 SERVE OPTIONS:
     --host <addr>      bind address (default 127.0.0.1)

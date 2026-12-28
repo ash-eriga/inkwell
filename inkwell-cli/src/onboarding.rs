@@ -205,9 +205,14 @@ fn hub(cfg: &mut UserConfig) -> io::Result<Option<PathBuf>> {
             let (kind, label) = models::detect_model(p).ok()?;
             let size = models::size_gib(p);
             let fit = crate::hardware::assess_fit(&hw, kind, f64::from(size), &cfg.resources);
-            Some((format!("{label} | {fit}"), format!("{size:.2} GiB · {}", p.display())))
+            let title = match cfg.active_lora(kind) {
+                Some(lora) => format!("{label} · LoRA: {} | {fit}", lora.slug),
+                None => format!("{label} | {fit}"),
+            };
+            Some((title, format!("{size:.2} GiB · {}", p.display())))
         }).collect();
         items.push(("──── Manage\nManage My Models…".into(), "Add, remove, or download checkpoints in your list".into()));
+        items.push(("LoRA Library…".into(), "Install, activate, or remove family-isolated LoRA adapters".into()));
         items.push(("Machine profile & context…".into(), "Change Main desktop / Dedicated / Custom or context window".into()));
         let default = cfg.defaults.model_path.as_ref().and_then(|p| paths.iter().position(|v| v == p)).unwrap_or(0);
         let summary = format!("{} · {} MiB VRAM reserve · {}K context", cfg.machine_profile.label(),
@@ -221,8 +226,11 @@ fn hub(cfg: &mut UserConfig) -> io::Result<Option<PathBuf>> {
             return Ok(Some(path.clone()));
         }
         let mut next = cfg.clone();
-        let changed = if index == paths.len() { manage_my_models(&mut next, &hw)? }
-            else { choose_profile("Machine profile", &mut next, &hw)? && choose_context(&mut next, "Context window")? };
+        let changed = match index - paths.len() {
+            0 => manage_my_models(&mut next, &hw)?,
+            1 => crate::loras::manage_lora_library(&mut next)?,
+            _ => choose_profile("Machine profile", &mut next, &hw)? && choose_context(&mut next, "Context window")?,
+        };
         if changed {
             next.save()?;
             *cfg = next;

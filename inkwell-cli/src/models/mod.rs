@@ -8,7 +8,7 @@ use inkwell_core::ModelKind;
 use crate::backend::EngineError;
 
 mod download;
-pub(crate) use download::{download, index_hash, Preset, PRESETS};
+pub(crate) use download::{download, index_hash, sha256_hex, Preset, PRESETS};
 
 /// Directory searched for local checkpoints: `INKWELL_MODELS_DIR`, else
 /// `~/models`.

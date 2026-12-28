@@ -163,32 +163,64 @@ pub(crate) fn apply_loopcd(args: &[String], index: &mut usize) -> Result<bool, C
     Ok(true)
 }
 
-/// Apply one `LoRA` adapter flag; `false` when the argument is not one. The
-/// engine reads the settings from the environment once, when it loads.
-pub(crate) fn apply_lora(args: &[String], index: &mut usize) -> Result<bool, CliError> {
+/// Resolved CLI intent for `LoRA` loading, validated against the selected model family later.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum LoraMode {
+    #[default]
+    Auto,
+    Disabled,
+    Explicit(String),
+}
+
+/// Structured `LoRA` flags captured from `--lora`, `--lora-scale`, and `--no-lora`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct LoraSelection {
+    pub(crate) mode: LoraMode,
+    pub(crate) scale: Option<f32>,
+}
+
+/// Parse one `LoRA` adapter flag into `sel`; `false` when the argument is not one.
+pub(crate) fn apply_lora(
+    args: &[String],
+    index: &mut usize,
+    sel: &mut LoraSelection,
+) -> Result<bool, CliError> {
     let flag = args[*index].as_str();
-    let (key, value) = match flag {
+    match flag {
+        "--no-lora" => {
+            sel.mode = LoraMode::Disabled;
+            Ok(true)
+        }
         "--lora" => {
-            let path = next_val(args, index, flag)?;
-            if path.trim().is_empty() {
-                return Err(CliError::Usage("--lora needs a non-empty adapter path".into()));
+            let spec = next_val(args, index, flag)?;
+            if spec.trim().is_empty() {
+                return Err(CliError::Usage("--lora needs a non-empty adapter path or slug".into()));
             }
-            ("INKWELL_LORA", path)
+            sel.mode = LoraMode::Explicit(spec);
+            Ok(true)
         }
         "--lora-scale" => {
             let value = next_val(args, index, flag)?;
-            parse_float(flag, &value)?;
-            ("INKWELL_LORA_SCALE", value)
+            sel.scale = Some(parse_float(flag, &value)?);
+            Ok(true)
         }
-        _ => return Ok(false),
-    };
-    std::env::set_var(key, value);
-    Ok(true)
+        _ => Ok(false),
+    }
 }
 
 /// Flags shared by `run` and `chat`.
+#[cfg(test)]
 pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Result<CliRunOpts, CliError> {
+    parse_run_opts_with_lora(args, prompt).map(|(opts, _)| opts)
+}
+
+/// Flags shared by `run` and `chat`, returning both [`CliRunOpts`] and [`LoraSelection`].
+pub(crate) fn parse_run_opts_with_lora(
+    args: &[String],
+    prompt: &mut Option<String>,
+) -> Result<(CliRunOpts, LoraSelection), CliError> {
     let mut opts = CliRunOpts::default();
+    let mut lora = LoraSelection::default();
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -206,7 +238,7 @@ pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Re
             "--stdin" => opts.read_stdin = true,
             "--strict-eval" => opts.strict_eval = true,
             "--no-stats" => opts.show_stats = false,
-            _ if apply_loopcd(args, &mut index)? || apply_lora(args, &mut index)? => {}
+            _ if apply_loopcd(args, &mut index)? || apply_lora(args, &mut index, &mut lora)? => {}
             other => {
                 if is_sampling_flag(other) {
                     let value = next_val(args, &mut index, other)?;
@@ -231,5 +263,5 @@ pub(crate) fn parse_run_opts(args: &[String], prompt: &mut Option<String>) -> Re
             "use one prompt source: positional/-p, --prompt-file, or --stdin".to_owned(),
         ));
     }
-    Ok(opts)
+    Ok((opts, lora))
 }

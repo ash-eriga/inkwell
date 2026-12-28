@@ -2,7 +2,7 @@ use crate::CliError;
 #[cfg(feature = "server")]
 use crate::{chat_template, server, FLAGS};
 #[cfg(feature = "server")]
-use super::args::{suggest, next_val, parse_port, parse_ctx, apply_loopcd, apply_lora};
+use super::args::{suggest, next_val, parse_port, parse_ctx, apply_loopcd, apply_lora, LoraSelection};
 #[cfg(feature = "server")]
 use super::run::{load_config, configured_args, load_backend};
 
@@ -11,13 +11,14 @@ use super::run::{load_config, configured_args, load_backend};
 pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
     let (args, cfg) = configured_args(args, load_config()?)?;
     let args = args.as_slice();
-    let mut model = cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned());
+    let mut model = cfg.defaults.model_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     let mut host = "127.0.0.1".to_owned();
     let mut port = 8080u16;
     let mut ctx = cfg.defaults.ctx;
-    let mut effort = cfg.defaults.effort;
+    let mut effort = cfg.defaults.effort.clone();
     let mut strict_eval = false;
     let mut announce_port = false;
+    let mut lora = LoraSelection::default();
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -29,7 +30,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
             "--effort" => effort = next_val(args, &mut index, arg)?,
             "--strict-eval" => strict_eval = true,
             "--announce-port" => announce_port = true,
-            _ if apply_loopcd(args, &mut index)? || apply_lora(args, &mut index)? => {}
+            _ if apply_loopcd(args, &mut index)? || apply_lora(args, &mut index, &mut lora)? => {}
             other => {
                 return Err(CliError::Usage(format!(
                     "unknown flag {other}{}",
@@ -40,7 +41,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
         index += 1;
     }
     chat_template::parse_effort(Some(&effort)).map_err(|error| CliError::Usage(error.to_string()))?;
-    let backend = load_backend(model.as_deref(), ctx)?;
+    let backend = load_backend(model.as_deref(), ctx, &cfg, &lora)?;
     let opts = server::ServeOpts {
         model: model.unwrap_or_else(|| backend.model_id().to_owned()),
         host,

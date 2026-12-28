@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool};
 use crate::{chat_template, FLAGS, CliError, GenParams, Backend};
 use crate::chat_template::{encode_parts, render_parts, ChatMessage};
-use super::args::{suggest, next_val, parse_ctx, parse_count, is_sampling_flag, apply_sampling, apply_lora};
+use super::args::{suggest, next_val, parse_ctx, parse_count, is_sampling_flag, apply_sampling, apply_lora, LoraSelection};
 use super::run::{load_config, configured_args, load_backend};
 
 pub(super) struct BenchOpts {
@@ -14,6 +14,7 @@ pub(super) struct BenchOpts {
     prompt_file: Option<String>,
     prompt_tokens: Option<Vec<u32>>,
     pub(super) params: GenParams,
+    pub(super) lora: LoraSelection,
 }
 
 pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
@@ -26,6 +27,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     let mut prompt_file = None;
     let mut prompt_tokens = None;
     let mut params = GenParams { max_tokens: 256, ..GenParams::default() };
+    let mut lora = LoraSelection::default();
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -43,7 +45,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| CliError::Usage("--prompt-tokens expects comma-separated token IDs".into()))?);
             }
-            _ if apply_lora(args, &mut index)? => {}
+            _ if apply_lora(args, &mut index, &mut lora)? => {}
             other if is_sampling_flag(other) => apply_sampling(other, &next_val(args, &mut index, other)?, &mut params)?,
             other => {
                 return Err(CliError::Usage(format!(
@@ -57,7 +59,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     if prompt_file.is_some() && prompt_tokens.is_some() {
         return Err(CliError::Usage("--prompt-file and --prompt-tokens are mutually exclusive".into()));
     }
-    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, params })
+    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, params, lora })
 }
 
 pub(crate) fn resize_prompt(prefix: Vec<u32>, body: &[u32], suffix: Vec<u32>, n: usize) -> Result<Vec<u32>, CliError> {
@@ -93,10 +95,10 @@ fn check_bench_ram(backend: &dyn Backend, require: bool) -> Result<(), CliError>
 /// \`inkwell bench\`: repeated generation passes with min/median/max throughput.
 pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     let (args, cfg) = configured_args(args, load_config()?)?;
-    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, params } = parse_bench(&args)?;
-    let model = model.or_else(|| cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned()));
+    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, params, lora } = parse_bench(&args)?;
+    let model = model.or_else(|| cfg.defaults.model_path.as_ref().map(|p| p.to_string_lossy().into_owned()));
     let ctx = if args.iter().any(|v| v == "--ctx") { ctx } else { cfg.defaults.ctx };
-    let mut backend = load_backend(model.as_deref(), ctx)?;
+    let mut backend = load_backend(model.as_deref(), ctx, &cfg, &lora)?;
     check_bench_ram(backend.as_ref(), require_ram)?;
     let mut params = params.with_model_defaults(&backend.sampling_defaults());
     let parity = if params.temperature == 0.0 && args.windows(2).any(|pair| pair[0] == "--temperature") {
