@@ -71,6 +71,8 @@ pub(super) struct PagedHost {
     pub(super) cold_pool: ColdReadPool,
     promote_ticks: u64,
     pending_promote: Vec<usize>,
+    /// `B = 1` upkeep postponed until the next visit's router is in flight.
+    pub(super) deferred: super::moe_paged::deferred::Deferred,
 }
 
 impl PagedHost {
@@ -133,6 +135,7 @@ impl PagedHost {
             cold_pool: ColdReadPool::new(3),
             promote_ticks: 0,
             pending_promote: Vec::new(),
+            deferred: super::moe_paged::deferred::Deferred::default(),
         }))
     }
 
@@ -152,6 +155,8 @@ impl PagedHost {
         if need > cap {
             return Err(Error::Invalid(format!("expert size {bytes} exceeds staging ring {cap}")));
         }
+        // Normally empty here; a leftover must never admit overwritten bytes.
+        self.deferred.discard_cold();
         if self.ring_head + need > cap {
             self.ring_head = 0;
         }

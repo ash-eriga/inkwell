@@ -244,6 +244,47 @@ __global__ void pf_kv_sconv_kernel(const unsigned short* __restrict__ wk,
     }
 }
 
+// ---- causal 4-tap conv helpers ---------------------------------------------
+
+// The convs keep only their last three inputs as state, so a chunk splits into
+// time segments that run as independent blocks: a later segment reads its
+// history from the chunk's own rows. Must be at least 3.
+constexpr int kConvSeg = 16;
+
+__host__ __device__ __forceinline__ int pf_conv_segs(int C) {
+    return (C + kConvSeg - 1) / kConvSeg;
+}
+
+// The three inputs before row `t0` of one channel. `x` points at the channel in
+// row 0, `st` at its carried state. Segment 0 is the only reader and the only
+// writer of the state, so it also stores the state the next chunk starts from.
+__device__ __forceinline__ void pf_conv_history(
+        const float* __restrict__ x, float* __restrict__ st, int t0, int C, int stride,
+        float& s0, float& s1, float& s2) {
+    if (t0 > 0) {
+        s0 = x[(size_t)(t0 - 3) * stride];
+        s1 = x[(size_t)(t0 - 2) * stride];
+        s2 = x[(size_t)(t0 - 1) * stride];
+        return;
+    }
+    s0 = st[0];
+    s1 = st[1];
+    s2 = st[2];
+    if (C >= 3) {
+        st[0] = x[(size_t)(C - 3) * stride];
+        st[1] = x[(size_t)(C - 2) * stride];
+        st[2] = x[(size_t)(C - 1) * stride];
+    } else if (C == 2) {
+        st[0] = s2;
+        st[1] = x[0];
+        st[2] = x[stride];
+    } else if (C == 1) {
+        st[0] = s1;
+        st[1] = s2;
+        st[2] = x[0];
+    }
+}
+
 // ---- causal 4-tap K/V conv over a chunk + clip/rms + FP16 cache append -----
 
 __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
@@ -263,13 +304,13 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
     const float* w = is_v ? vw : kw;
     float* st = state + 3 * (size_t)region;
     const int c = h * hd + i;
+    const int t0 = static_cast<int>(blockIdx.z) * kConvSeg;
+    const int t1 = min(t0 + kConvSeg, C);
     float s0 = 0.f, s1 = 0.f, s2 = 0.f;
     if (i < hd) {
-        s0 = st[3 * c];
-        s1 = st[3 * c + 1];
-        s2 = st[3 * c + 2];
+        pf_conv_history((is_v ? vproj : kproj) + c, st + 3 * c, t0, C, 1024, s0, s1, s2);
     }
-    for (int t = 0; t < C; ++t) {
+    for (int t = t0; t < t1; ++t) {
         if (i < hd) {
             const float x3 = (is_v ? vproj : kproj)[(size_t)t * 1024 + c];
             const float x0 = s0, x1 = s1, x2 = s2;
@@ -322,11 +363,6 @@ __global__ void __launch_bounds__(256) pf_kv_conv_kernel(
             }
         }
         __syncthreads();
-    }
-    if (i < hd) {
-        st[3 * c] = s0;
-        st[3 * c + 1] = s1;
-        st[3 * c + 2] = s2;
     }
 }
 
@@ -661,8 +697,9 @@ __global__ void pf_gate_mul_kernel(const float* __restrict__ a,
     out[i] = __fmul_rn(a[i], sig);
 }
 
-// ---- post-conv over a token chunk (per-channel sequential state) -----------
+// ---- post-conv over a token chunk (one block per channel group x segment) --
 
+// `out` may alias `res` but not `x_in`: other segments still read `x_in`.
 __global__ void pf_conv_post_kernel(const float* __restrict__ x_in,
                                     float* __restrict__ state,
                                     const float* __restrict__ w,
@@ -670,9 +707,11 @@ __global__ void pf_conv_post_kernel(const float* __restrict__ x_in,
                                     float* __restrict__ out, int C, int n) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
-    float* st = state + 3 * (size_t)c;
-    float x0 = st[0], x1 = st[1], x2 = st[2];
-    for (int t = 0; t < C; ++t) {
+    const int t0 = static_cast<int>(blockIdx.y) * kConvSeg;
+    const int t1 = min(t0 + kConvSeg, C);
+    float x0, x1, x2;
+    pf_conv_history(x_in + c, state + 3 * (size_t)c, t0, C, n, x0, x1, x2);
+    for (int t = t0; t < t1; ++t) {
         const size_t at = (size_t)t * n + c;
         const float x3 = x_in[at];
         const float acc = w[4 * c] * x0 + w[4 * c + 1] * x1 + w[4 * c + 2] * x2
@@ -682,9 +721,6 @@ __global__ void pf_conv_post_kernel(const float* __restrict__ x_in,
         out[at] = v;
         x0 = x1; x1 = x2; x2 = x3;
     }
-    st[0] = x0;
-    st[1] = x1;
-    st[2] = x2;
 }
 
 // ---- batched loop controllers ----------------------------------------------
@@ -1565,7 +1601,8 @@ void inkwell_prefill_kv_conv(const float* kproj, const float* vproj,
                              float* state, void* kdst, void* vdst, int cap, int pos0,
                              int C, float conv_scale, float qk_thr, int hd, int hkv,
                              void* stream) {
-    pf_kv_conv_kernel<<<dim3((unsigned)hkv, 2), 256, 0, (cudaStream_t)stream>>>(
+    pf_kv_conv_kernel<<<dim3((unsigned)hkv, 2, (unsigned)pf_conv_segs(C)), 256, 0,
+                        (cudaStream_t)stream>>>(
         kproj, vproj, dynkv, kw, vw, state, (__half*)kdst, (__half*)vdst,
         cap, pos0, C, conv_scale, qk_thr, hd, hkv);
 }
@@ -1618,7 +1655,7 @@ void inkwell_prefill_gate_mul(const float* a, const float* gate, float* out,
 void inkwell_prefill_conv_post(const float* x_in, float* state, const float* w,
                                const float* res, float scale, float* out,
                                int C, int n, void* stream) {
-    const unsigned grid = (unsigned)((n + 255) / 256);
+    const dim3 grid((unsigned)((n + 255) / 256), (unsigned)pf_conv_segs(C));
     pf_conv_post_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
         x_in, state, w, res, scale, out, C, n);
 }

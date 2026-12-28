@@ -3,15 +3,253 @@ use inkwell_core::Result;
 use inkwell_cuda::{inkling as ink, kernels, sys, CudaEvent};
 use super::InklingEngine;
 use super::ffi::inkwell_conv_post;
+use super::moe_paged::prelaunch_visit;
 use super::profile::{T_MIX, T_CTRL, T_ATTN, T_FFN, T_ROUTE, T_MOE, PROF_GPU, G_CTRL, G_ATTN, G_ROUTE, G_MOE, G_MOE_GU, G_MOE_DN, G_MOE_WS, ms_us, acc};
 use super::weights::erng;
 use super::scratch::swa_window_start;
 use super::helpers::{FUSED_MOE, shared_swa_input};
 
+/// First key of the merged pre-`MoE` graphs, clear of the per-segment keys
+/// (`kv_slot * 4 + n`) and the full-visit keys (`10_000 + kv_slot`).
+const MERGED_KEY: u32 = 20_000;
+
+/// What the device work ahead of the experts depends on. Everything a graph
+/// bakes is a pure function of the visit index; `n_kv` only reaches launch
+/// parameters outside captures.
+#[derive(Clone, Copy)]
+struct PreMoe {
+    layer_ix: usize,
+    kv_slot: usize,
+    msgs: bool,
+    push_slot: Option<usize>,
+    is_swa: bool,
+    shared_swa: bool,
+    weights: [usize; 3],
+    /// Offset of this visit's mix tables inside `mix_dev`, in f32.
+    mbase: usize,
+    n_kv: usize,
+}
+
+impl PreMoe {
+    fn seg_key(&self) -> u32 {
+        u32::try_from(self.kv_slot).unwrap_or(0) * 4
+    }
+}
+
+fn mix_scale() -> f32 {
+    1.0 / 2304f32.sqrt()
+}
+
+fn swa_dnk() -> bool {
+    inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.swa_dnk)
+}
+
 impl InklingEngine {
 
+    /// GPU event marks are wanted and legal: an event recorded into a graph is
+    /// unmeasurable, and reusing it afterwards fails.
+    fn gpu_marks(&self) -> bool {
+        PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) && !self.capturing_visit
+    }
+
+    /// Boundary push, attention input mix, wide loop controllers, input norms.
+    fn visit_inputs(&mut self, p: PreMoe) -> Result<()> {
+        let gpu = self.gpu_marks();
+        let tp = Instant::now();
+        if let Some(slot) = p.push_slot {
+            self.d2d(
+                &erng(&self.sc.bank, slot * 2304, 2304),
+                &self.sc.cur,
+                2304,
+            )?;
+        }
+
+        // 1. attention input mix (layers >= 1 mix the residual stack)
+        if p.layer_ix >= 1 {
+            let (qoff, _) = self.ws.g_attn_query(p.layer_ix);
+            // row table + count live in device memory; token mode reads this
+            // visit's slice of the once-per-token bulk upload
+            let attn_tab = erng(&self.mix_dev, p.mbase, 18);
+            let attn_cnt = erng(&self.mix_dev, p.mbase + 40, 1);
+            let dsts = [&self.sc.in0, &self.sc.in1, &self.sc.in2];
+            let n_mix = if p.is_swa { 1 } else { 3 };
+            for (j, dst) in dsts.into_iter().enumerate().take(n_mix) {
+                ink::mix_ptrs_dev(
+                    &attn_tab,
+                    &attn_cnt,
+                    &erng(&self.ws.glue_dev, qoff + j * 2304, 2304),
+                    dst,
+                    2304,
+                    1,
+                    mix_scale(),
+                    &self.stream,
+                )?;
+            }
+            if p.is_swa && !p.shared_swa {
+                self.d2d(&self.sc.in1, &self.sc.in0, 2304)?;
+                self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
+            }
+        } else {
+            self.d2d(&self.sc.in0, &self.sc.cur, 2304)?;
+            if !p.shared_swa {
+                self.d2d(&self.sc.in1, &self.sc.cur, 2304)?;
+                self.d2d(&self.sc.in2, &self.sc.cur, 2304)?;
+            }
+        }
+        acc(&T_MIX, tp);
+
+        // 2. loop controllers q/k/v (segment graph + device apply)
+        let tp = Instant::now();
+        if p.msgs {
+            if gpu {
+                self.ev_c0.record(&self.stream)?;
+            }
+            self.run_seg(p.seg_key(), |s| s.seg_ctrl_build(p.layer_ix, true))?;
+            if gpu {
+                self.ev_c1.record(&self.stream)?;
+            }
+        }
+        acc(&T_CTRL, tp);
+
+        // 3. input norms (device)
+        let legacy_norm = !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().rms_mul3);
+        if p.shared_swa && !legacy_norm {
+            let row = &self.sc.in0;
+            ink::rmsnorm_mul1(row, &erng(&self.ws.glue_dev, p.weights[0], 2304), row, 2304, &self.stream)?;
+        } else if p.is_swa && legacy_norm {
+            let w = erng(&self.ws.glue_dev, p.weights[0], 2304);
+            let rows = [&self.sc.in0, &self.sc.in1, &self.sc.in2];
+            for dev in &rows[..if p.shared_swa { 1 } else { 3 }] {
+                kernels::rmsnorm_f32(dev, &w, dev, 1, 2304, 1e-6, &self.stream)?;
+            }
+        } else {
+            let refs = [
+                erng(&self.ws.glue_dev, p.weights[0], 2304),
+                erng(&self.ws.glue_dev, p.weights[1], 2304),
+                erng(&self.ws.glue_dev, p.weights[2], 2304),
+            ];
+            let d0 = &self.sc.in0;
+            let d1 = &self.sc.in1;
+            let d2 = &self.sc.in2;
+            ink::rmsnorm_mul3(&[d0, d1, d2], &[&refs[0], &refs[1], &refs[2]], &[d0, d1, d2], 2304, &self.stream)?;
+        }
+        Ok(())
+    }
+
+    /// Attention segment: five projections, dynamic taps, fused prep (live
+    /// `n_kv` through the device scalar), split attention, wo projection,
+    /// post-conv into the device residual.
+    fn visit_attn(&mut self, p: PreMoe) -> Result<()> {
+        let gpu = self.gpu_marks();
+        let tp = Instant::now();
+        let cap = self.kv_cap[p.kv_slot];
+        let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
+        if gpu {
+            self.ev_a0.record(&self.stream)?;
+        }
+        if p.is_swa {
+            // the graph-stable SWA form: capacity grid, live n_kv and the
+            // window base row through device scalars. A captured launch
+            // cannot take the legacy row-offset view: its base pointer is a
+            // launch parameter and the offset changes per token.
+            let use_dnk = self.capturing_visit || swa_dnk();
+            let kv_off = if use_dnk {
+                0
+            } else {
+                swa_window_start(self.swa_row(), p.n_kv) * 256
+            };
+            self.seg_attn_build(p.kv_slot, p.layer_ix, true, p.shared_swa, cap, bstride, p.n_kv, use_dnk, kv_off)?;
+        } else {
+            self.run_seg(p.seg_key() + 1, |s| {
+                s.seg_attn_build(p.kv_slot, p.layer_ix, false, false, cap, bstride, p.n_kv, true, 0)
+            })?;
+        }
+        if gpu {
+            self.ev_a1.record(&self.stream)?;
+        }
+        acc(&T_ATTN, tp);
+        Ok(())
+    }
+
+    /// FFN input mix, narrow loop controller, and the fused router segment:
+    /// FFN norm, gate GEMV + sigmoid/bias top-k + weight normalization in one
+    /// launch, then one 64 B readback when the host pager needs the 8 ids.
+    fn visit_route(&mut self, p: PreMoe) -> Result<()> {
+        let gpu = self.gpu_marks();
+        let tp = Instant::now();
+        let (fq_off, _) = self.ws.g_ffn_query(p.layer_ix);
+        let ffn_tab = erng(&self.mix_dev, p.mbase + 20, 18);
+        let ffn_cnt = erng(&self.mix_dev, p.mbase + 41, 1);
+        ink::mix_ptrs_dev(
+            &ffn_tab,
+            &ffn_cnt,
+            &erng(&self.ws.glue_dev, fq_off, 2304),
+            &self.sc.fcur,
+            2304,
+            1,
+            mix_scale(),
+            &self.stream,
+        )?;
+        if p.msgs {
+            if gpu {
+                self.ev_c2.record(&self.stream)?;
+            }
+            self.run_seg(p.seg_key() + 2, |s| s.seg_ctrl_build(p.layer_ix, false))?;
+            if gpu {
+                self.ev_c3.record(&self.stream)?;
+            }
+        }
+        acc(&T_FFN, tp);
+        if gpu {
+            self.ev_r0.record(&self.stream)?;
+        }
+        let need_route_d2h = !self.pool.uses_dev_pager();
+        self.run_seg(p.seg_key() + 3, |s| {
+            s.seg_route_build(
+                p.layer_ix,
+                s.cfg.n_expert_used as usize,
+                s.cfg.expert_weights_scale,
+                p.kv_slot % 128,
+                need_route_d2h,
+            )
+        })?;
+        if gpu {
+            self.ev_r1.record(&self.stream)?;
+        }
+        Ok(())
+    }
+
+    /// Everything up to the router readback, in as few submissions as the
+    /// attention form allows. Full attention is graph-stable, so its visits
+    /// replay as one graph. SWA launches its live-window attention directly
+    /// between two graphs, unless `swa_dnk` selects the graph-stable form.
+    fn decode_pre_moe(&mut self, p: PreMoe) -> Result<()> {
+        if self.gpu_marks() {
+            // per-stage events must stay outside captures
+            self.visit_inputs(p)?;
+            self.visit_attn(p)?;
+            return self.visit_route(p);
+        }
+        let key = MERGED_KEY + p.seg_key();
+        if !p.is_swa || swa_dnk() {
+            return self.run_merged_seg(key + 1, |s| {
+                s.visit_inputs(p)?;
+                s.visit_attn(p)?;
+                s.visit_route(p)
+            });
+        }
+        if p.msgs {
+            self.run_merged_seg(key, |s| s.visit_inputs(p))?;
+        } else {
+            // two or three launches: not worth a graph of their own
+            self.visit_inputs(p)?;
+        }
+        self.visit_attn(p)?;
+        self.run_merged_seg(key + 3, |s| s.visit_route(p))
+    }
+
     /// The visit pipeline's device work, from the input mix to the FFN
-    /// post-conv. Called either directly (legacy, sub-segment graphs) or
+    /// post-conv. Called either directly (merged sub-visit graphs) or
     /// inside a full-visit capture. The mix row tables and the boundary slot
     /// are resolved by the caller: a capture bakes them, so they must be
     /// pure functions of the visit index.
@@ -28,18 +266,11 @@ impl InklingEngine {
         let layer_ix = usize::try_from(layer).unwrap_or(0);
         let is_swa = !self.cfg.is_full_attn(layer);
         let pos = self.pos;
-        let dim = 2304usize;
-        #[expect(clippy::cast_precision_loss, reason = "fixed 2304 lanes, exact in f32")]
-        let mix_scale = 1.0 / (dim as f32).sqrt();
         let n_kv: usize = if is_swa {
             ((pos as usize) + 1).min(self.cfg.swa as usize)
         } else {
             pos as usize + 1
         };
-        let cap = self.kv_cap[kv_slot];
-        let bstride = (self.sc.qkvr_out.len() / 4 - 5504) / 24;
-        // token mode reads this visit's slice of the once-per-token bulk
-        // upload (42 f32 = 168 B per visit)
         let (aw_off, _) = self.ws.g_attn_norm(layer_ix);
         let weights = if is_swa {
             [aw_off; 3]
@@ -51,190 +282,25 @@ impl InklingEngine {
             ]
         };
         let shared_swa = shared_swa_input((is_swa && !msgs).then_some(weights));
+        // token mode reads this visit's slice of the once-per-token bulk
+        // upload (42 f32 = 168 B per visit)
         let mbase = if self.token_mode { kv_slot * 42 } else { 0 };
-        // event timing inside a full-visit capture would record into the
-        // graph (unmeasurable, and reusing the events afterwards fails)
-        let gpu =
-            PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
-                && !self.capturing_visit;
+        self.decode_pre_moe(PreMoe {
+            layer_ix, kv_slot, msgs, push_slot, is_swa, shared_swa, weights, mbase, n_kv,
+        })?;
+
+        let gpu = self.gpu_marks();
         let tp = Instant::now();
-        if let Some(slot) = push_slot {
-            self.d2d(
-                &erng(&self.sc.bank, slot * 2304, 2304),
-                &self.sc.cur,
-                2304,
-            )?;
-        }
-
-        // 1. attention input mix (layers >= 1 mix the residual stack)
-        if layer_ix >= 1 {
-            let (qoff, _) = self.ws.g_attn_query(layer_ix);
-            // row table + count live in device memory; token mode reads this
-            // visit's slice of the once-per-token bulk upload
-            let attn_tab = erng(&self.mix_dev, mbase, 18);
-            let attn_cnt = erng(&self.mix_dev, mbase + 40, 1);
-            if is_swa {
-                ink::mix_ptrs_dev(
-                    &attn_tab,
-                    &attn_cnt,
-                    &erng(&self.ws.glue_dev, qoff, 2304),
-                    &self.sc.in0,
-                    dim,
-                    1,
-                    mix_scale,
-                    &self.stream,
-                )?;
-                if !shared_swa {
-                    self.d2d(&self.sc.in1, &self.sc.in0, 2304)?;
-                    self.d2d(&self.sc.in2, &self.sc.in0, 2304)?;
-                }
-            } else {
-                for (j, dst) in [&self.sc.in0, &self.sc.in1, &self.sc.in2].into_iter().enumerate() {
-                    ink::mix_ptrs_dev(
-                        &attn_tab,
-                        &attn_cnt,
-                        &erng(&self.ws.glue_dev, qoff + j * 2304, 2304),
-                        dst,
-                        dim,
-                        1,
-                        mix_scale,
-                        &self.stream,
-                    )?;
-                }
-            }
-        } else {
-            self.d2d(&self.sc.in0, &self.sc.cur, 2304)?;
-            if !shared_swa {
-                self.d2d(&self.sc.in1, &self.sc.cur, 2304)?;
-                self.d2d(&self.sc.in2, &self.sc.cur, 2304)?;
-            }
-        }
-
-        acc(&T_MIX, tp);
-        // 2. loop controllers q/k/v (segment graph + device apply)
-        let tp = Instant::now();
-        if msgs {
-            if gpu {
-                self.ev_c0.record(&self.stream)?;
-            }
-            self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4, |s| {
-                s.seg_ctrl_build(layer_ix, true)
-            })?;
-            if gpu {
-                self.ev_c1.record(&self.stream)?;
-            }
-        }
-
-        acc(&T_CTRL, tp);
-        let tp = Instant::now();
-        // 3. input norms (device)
-        let legacy_norm = !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().rms_mul3);
-        if shared_swa && !legacy_norm {
-            let row = &self.sc.in0;
-            ink::rmsnorm_mul1(row, &erng(&self.ws.glue_dev, aw_off, 2304), row, 2304, &self.stream)?;
-        } else if is_swa && legacy_norm {
-            let w = erng(&self.ws.glue_dev, aw_off, 2304);
-            let rows = [&self.sc.in0, &self.sc.in1, &self.sc.in2];
-            for dev in &rows[..if shared_swa { 1 } else { 3 }] {
-                kernels::rmsnorm_f32(dev, &w, dev, 1, 2304, 1e-6, &self.stream)?;
-            }
-        } else {
-            let refs = [
-                erng(&self.ws.glue_dev, weights[0], 2304),
-                erng(&self.ws.glue_dev, weights[1], 2304),
-                erng(&self.ws.glue_dev, weights[2], 2304),
-            ];
-            let d0 = &self.sc.in0;
-            let d1 = &self.sc.in1;
-            let d2 = &self.sc.in2;
-            ink::rmsnorm_mul3(&[d0, d1, d2], &[&refs[0], &refs[1], &refs[2]], &[d0, d1, d2], 2304, &self.stream)?;
-        }
-
-        // 4. attention segment graph: five projections, dynamic taps, fused
-        // prep (live n_kv through the device scalar), split attention, wo
-        // projection, post-conv into the device residual
-        if gpu {
-            self.ev_a0.record(&self.stream)?;
-        }
-        if is_swa {
-            // the graph-stable SWA form: capacity grid, live n_kv and the
-            // window base row through device scalars
-            // the graph-stable SWA form: capacity grid, live n_kv and the
-            // window base row through device scalars. A captured launch
-            // cannot take the legacy row-offset view: its base pointer is a
-            // launch parameter and the offset changes per token.
-            let use_dnk = self.capturing_visit
-                || inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().attention_policy.swa_dnk);
-            let kv_off = if use_dnk {
-                0
-            } else {
-                swa_window_start(self.swa_row(), n_kv) * 256
-            };
-            self.seg_attn_build(kv_slot, layer_ix, true, shared_swa, cap, bstride, n_kv, use_dnk, kv_off)?;
-        } else {
-            self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 1, |s| {
-                s.seg_attn_build(kv_slot, layer_ix, false, false, cap, bstride, n_kv, true, 0)
-            })?;
-        }
-        if gpu {
-            self.ev_a1.record(&self.stream)?;
-        }
-        acc(&T_ATTN, tp);
-
-        // 5. FFN: mix, ctrl, norm, router, experts, post-conv
-        let (fq_off, _) = self.ws.g_ffn_query(layer_ix);
-        let ffn_tab = erng(&self.mix_dev, mbase + 20, 18);
-        let ffn_cnt = erng(&self.mix_dev, mbase + 41, 1);
-        ink::mix_ptrs_dev(
-            &ffn_tab,
-            &ffn_cnt,
-            &erng(&self.ws.glue_dev, fq_off, 2304),
-            &self.sc.fcur,
-            dim,
-            1,
-            mix_scale,
-            &self.stream,
-        )?;
-
-        if msgs {
-            if gpu {
-                self.ev_c2.record(&self.stream)?;
-            }
-            self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 2, |s| {
-                s.seg_ctrl_build(layer_ix, false)
-            })?;
-            if gpu {
-                self.ev_c3.record(&self.stream)?;
-            }
-        }
-        acc(&T_FFN, tp);
-        let tp = Instant::now();
-        // fused router segment: FFN norm, gate GEMV + sigmoid/bias top-k +
-        // weight normalization in one launch; the pager needs the 8 ids on
-        // the host, so one 64 B readback (weights stay on device)
-        if gpu {
-            self.ev_r0.record(&self.stream)?;
-        }
         let ring_ix = kv_slot % 128;
         let fused = FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed);
         let paged = self.pool.is_paged();
-        let need_route_d2h = !self.pool.uses_dev_pager();
-        self.run_seg(u32::try_from(kv_slot).unwrap_or(0) * 4 + 3, |s| {
-            s.seg_route_build(
-                layer_ix,
-                s.cfg.n_expert_used as usize,
-                s.cfg.expert_weights_scale,
-                ring_ix,
-                need_route_d2h,
-            )
-        })?;
-        if gpu {
-            self.ev_r1.record(&self.stream)?;
-        }
         // Paged mode waits only for the 64 B router D2H before resolving
         // experts on the host; legacy non-fused mode synchronizes the stream.
         if paged {
             self.route_ev[ring_ix].record(&self.stream)?;
+            if fused {
+                prelaunch_visit(&mut self.pool, &self.sc, layer_ix, &self.stream)?;
+            }
             self.route_ev[ring_ix].synchronize()?;
         } else if !fused {
             self.stream.synchronize()?;

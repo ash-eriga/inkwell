@@ -152,9 +152,11 @@ impl PoolCache {
     }
 
     /// Promote the layer's hottest active experts into its pool slots. Any
-    /// expert needing a new slot is copied from its pinned host blob on the
-    /// compute stream; the caller launches the visit's kernels afterwards, so
-    /// stream order makes the copy visible before the grouped GEMV reads it.
+    /// expert needing a new slot is copied from its pinned host blob on
+    /// `stream`. With the compute stream, stream order makes the copy visible
+    /// to the visit's kernels; with any other stream the caller must have
+    /// drained the readers of evicted slots and must wait before using the
+    /// returned experts.
     /// The LFU counters and pager hit/miss/H2D-byte stats are mirrored with
     /// the serial pager's semantics over the chunk's routed pairs.
     pub(super) fn plan_layer(

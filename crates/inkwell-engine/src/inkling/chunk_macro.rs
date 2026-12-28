@@ -13,7 +13,8 @@ use inkwell_cuda::{sys, DeviceSlice};
 
 use super::chunk::{cp_add, i32_of, moe_nc, slab, ChunkScratch, PoolCache, BANK_SLOTS, CS, EMB, MOE_STAGE_SLOTS};
 use super::chunk_macro_dp4a::{
-    moe_vram_slabs, partition_wave_dp4a, pf_moe_dp4a_active, row_kernels_ready, MAX_VRAM_MOE_SLABS,
+    moe_vram_slabs, partition_wave_dp4a, pf_moe_dp4a_active, row_kernels_ready, HotFiller,
+    MAX_VRAM_MOE_SLABS,
 };
 use super::chunk_macro_io::{
     choose_macro_chunks, d2h_f32_chunked, h2d_f32_chunked, needed_bank_slots, vram_sets,
@@ -175,10 +176,17 @@ impl InklingEngine {
         }
         // In paged macro-block prefill, promote VRAM slots only on each layer's
         // final visit so mid-prompt passes do not churn 600-1900 MiB/chunk.
-        if !self.pool.is_paged() || is_last_layer_visit {
-            let _ = cache.plan_layer(&mut self.pool, self.stream.raw(), layer_ix, &pair_counts)?;
+        // Phase A drained the compute stream, so no kernel still reads a slot
+        // the copy stream overwrites here.
+        let promoted = if !self.pool.is_paged() || is_last_layer_visit {
+            let h2d = self.pool.h2d.raw();
+            cache.plan_layer(&mut self.pool, h2d, layer_ix, &pair_counts)?
         } else {
             cache.account_layer(layer_ix, &pair_counts);
+            Vec::new()
+        };
+        if !promoted.is_empty() {
+            self.chunk_ev_copy[1].record(&self.pool.h2d)?;
         }
         let use_vram_slabs = states.len() <= MAX_VRAM_MOE_SLABS;
         let use_dp4a = use_vram_slabs && pf_moe_dp4a_active();
@@ -193,19 +201,22 @@ impl InklingEngine {
         let stride_l = self.pool.strides[layer_ix];
         let buf_bytes = ch.stage_buf_bytes;
         let cache_base = self.pool.cache.as_ptr();
-        let mut resident = [None; 128];
-        for e in 0..128usize {
-            if let Some(local) = cache.map[layer_ix][e] {
-                // SAFETY: local slot lies inside the pool cache allocation.
-                resident[e] = Some(unsafe { cache_base.add(cache.slot_off(layer_ix, local)) as usize });
-            }
+        let mut bases = [0usize; 128];
+        // Heaviest experts first: the one-time kernel probe needs a tall one,
+        // and the last staged wave, which no transfer overlaps, is the lightest.
+        let mut active: Vec<usize> = (0..128).filter(|&e| pair_counts[e] > 0).collect();
+        active.sort_by_key(|&e| (std::cmp::Reverse(pair_counts[e]), e));
+        let (mut hot, mut fresh, mut cold) = (Vec::new(), Vec::new(), Vec::new());
+        for e in active {
+            let Some(local) = cache.map[layer_ix][e] else {
+                cold.push(e);
+                continue;
+            };
+            // SAFETY: local slot lies inside the pool cache allocation.
+            bases[e] = unsafe { cache_base.add(cache.slot_off(layer_ix, local)) } as usize;
+            if use_dp4a && promoted.contains(&e) { fresh.push(e); } else { hot.push(e); }
         }
-        let (mut hot, mut cold) = (Vec::new(), Vec::new());
-        for (e, &cnt) in pair_counts.iter().enumerate() {
-            if cnt == 0 { continue; }
-            if resident[e].is_some() { hot.push(e); } else { cold.push(e); }
-        }
-        CS[4].fetch_add(hot.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        CS[4].fetch_add((hot.len() + fresh.len()) as u64, std::sync::atomic::Ordering::Relaxed);
         CS[5].fetch_add(cold.len() as u64, std::sync::atomic::Ordering::Relaxed);
         let cold_waves: Vec<Vec<usize>> = cold.chunks(per_buf).map(<[usize]>::to_vec).collect();
         self.prefetch_next_layer_experts(layer_ix, next_layer);
@@ -213,12 +224,17 @@ impl InklingEngine {
             self.prefetch_wave(ch, layer_ix, w0, 0, stride_l, cache)?;
             self.chunk_ev_copy[0].record(&self.pool.h2d)?;
         }
-        let mut bases = [0usize; 128];
-        if !hot.is_empty() {
-            for &e in &hot {
-                if let Some(p) = resident[e] { bases[e] = p; }
+        let steps = cold_waves.len() + usize::from(!fresh.is_empty());
+        let mut filler = HotFiller::new(hot, &pair_counts, steps, use_dp4a);
+        if !promoted.is_empty() {
+            if use_dp4a {
+                let lead = filler.before_step(&fresh, &pair_counts);
+                self.dispatch_macro_wave(ch, layer_ix, &lead, &bases, &pair_counts, states, &all_groups, &vram_slabs, &slab_ptrs, use_dp4a, &mut up_used)?;
             }
-            self.dispatch_macro_wave(ch, layer_ix, &hot, &bases, &pair_counts, states, &all_groups, &vram_slabs, &slab_ptrs, use_dp4a, &mut up_used)?;
+            // Waits for the promotions only: the loop records this event again
+            // for the second staged wave, which does not move this wait.
+            self.stream.wait_event(&self.chunk_ev_copy[1])?;
+            self.dispatch_macro_wave(ch, layer_ix, &fresh, &bases, &pair_counts, states, &all_groups, &vram_slabs, &slab_ptrs, use_dp4a, &mut up_used)?;
         }
         for (ci, wave) in cold_waves.iter().enumerate() {
             let b = ci % 2;
@@ -230,6 +246,8 @@ impl InklingEngine {
                 self.prefetch_wave(ch, layer_ix, next, nb, stride_l, cache)?;
                 self.chunk_ev_copy[nb].record(&self.pool.h2d)?;
             }
+            let lead = filler.before_step(wave, &pair_counts);
+            self.dispatch_macro_wave(ch, layer_ix, &lead, &bases, &pair_counts, states, &all_groups, &vram_slabs, &slab_ptrs, use_dp4a, &mut up_used)?;
             self.stream.wait_event(&self.chunk_ev_copy[b])?;
             let stage_ptr = ch.stage.as_ref().expect("stage").as_ptr();
             for (j, &e) in wave.iter().enumerate() {
@@ -239,6 +257,7 @@ impl InklingEngine {
             self.dispatch_macro_wave(ch, layer_ix, wave, &bases, &pair_counts, states, &all_groups, &vram_slabs, &slab_ptrs, use_dp4a, &mut up_used)?;
             self.chunk_ev_done[b].record(&self.stream)?;
         }
+        self.dispatch_macro_wave(ch, layer_ix, filler.rest(), &bases, &pair_counts, states, &all_groups, &vram_slabs, &slab_ptrs, use_dp4a, &mut up_used)?;
         cp_add(3, t1);
         if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().profiler_policy.host_prof) {
             let ts = Instant::now();
@@ -263,21 +282,25 @@ impl InklingEngine {
         use_dp4a: bool,
         up_used: &mut usize,
     ) -> Result<()> {
+        if wave.is_empty() {
+            return Ok(());
+        }
         if vram_slabs.is_empty() {
             return self.run_wave_across_chunks(ch, layer_ix, wave, bases, states, all_groups);
         }
         let (dp4a_e, fp32_e) = partition_wave_dp4a(wave, pair_counts, use_dp4a);
         // Experts run one by one until the fused GEMM has proved itself on this
-        // device; from then on the rest of every wave goes out as row tables.
-        // Both paths add experts in wave order.
+        // device; from then on the rest of every wave goes out as row tables,
+        // short experts included. Waves are sorted by row count, so the wave
+        // that holds the probe adds its experts in the same order as later ones.
         let mut rest = dp4a_e.as_slice();
-        while let Some((&e, tail)) = rest.split_first() {
-            if row_kernels_ready() {
-                self.run_rows_wave_to_slabs(ch, layer_ix, rest, bases, states, all_groups, slab_ptrs, up_used)?;
-                break;
-            }
+        while let (false, Some((&e, tail))) = (row_kernels_ready(), rest.split_first()) {
             self.run_dp4a_expert_to_slabs(ch, layer_ix, e, bases[e], states, all_groups, slab_ptrs, up_used)?;
             rest = tail;
+        }
+        if use_dp4a && row_kernels_ready() {
+            let rows_e = [rest, fp32_e.as_slice()].concat();
+            return self.run_rows_wave_to_slabs(ch, layer_ix, &rows_e, bases, states, all_groups, slab_ptrs, up_used);
         }
         if !fp32_e.is_empty() {
             self.run_fp32_wave_to_slabs(ch, layer_ix, &fp32_e, bases, states, all_groups, vram_slabs, up_used)?;

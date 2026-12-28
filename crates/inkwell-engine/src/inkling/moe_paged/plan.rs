@@ -1,7 +1,6 @@
 //! Per-visit placement for the `B = 1` host-paged `MoE` path, decided before
 //! any DMA is queued.
 
-use inkwell_core::Result;
 use inkwell_cuda::DeviceSlice;
 
 use super::super::paged_host::{AdmitPolicy, PagedHost};
@@ -49,11 +48,7 @@ pub(super) fn plan_visit(
     kv_slot: usize,
     vram_stage: Option<(DeviceSlice, usize)>,
     ids: &[usize],
-) -> Result<VisitPlan> {
-    if let Some(smart) = ph.smart.as_mut() {
-        smart.reap_direct()?;
-        smart.sample(crate::smart_mem::Sample::Throttled);
-    }
+) -> VisitPlan {
     let placements = if vram_stage.is_some() {
         ph.pager.resolve_visit_gated(layer_ix, ids, &[1u8; 8], |e| lgeom[e].bytes)
     } else {
@@ -118,5 +113,5 @@ pub(super) fn plan_visit(
             ph.ensure_contiguous_for_visit(total);
         }
     }
-    Ok(plan)
+    plan
 }

@@ -220,6 +220,17 @@ pub(in crate::inkling) struct ColdAdmits {
     n: usize,
 }
 
+impl ColdAdmits {
+    /// Postpone [`finish_down_group`]'s work to `PagedHost::finish_deferred`,
+    /// so it cannot delay submitting the next visit.
+    pub(in crate::inkling) fn defer(&self, ph: &mut PagedHost, layer_ix: usize, lgeom: &[ExpertGeom]) {
+        for &(expert, slot, admit) in &self.jobs[..self.n] {
+            ph.deferred.push_cold(layer_ix, expert, slot, lgeom[expert].bytes, admit);
+        }
+        ph.deferred.request_promote();
+    }
+}
+
 /// Queue every job's `down` half on `pool.h2d` and record `pool.ev_dn`.
 /// On error the copy stream is drained while the jobs still hold their leases.
 pub(in crate::inkling) fn stage_down_group(

@@ -7,6 +7,7 @@ use super::weights::{bf16_to_f32, erng, f32_bytes};
 use super::staging::{ST_ARG, ST_MIX, ST_MIX_SLICE, ST_VSCALAR, ST_VSLICE};
 use super::scratch::{position_fits_context, swa_window_start};
 use super::helpers::{FUSED_MOE, f32s, rms_ng};
+use super::residency::HostBacking;
 
 impl InklingEngine {
 
@@ -56,6 +57,8 @@ impl InklingEngine {
 
         self.visit_loop(head)?;
 
+        // each head overlaps the last visit's deferred upkeep with its own
+        // GPU work; a headless token has nothing left to overlap
         let logits = match head {
             Head::Yes => Some(self.head()?),
             Head::Greedy => {
@@ -66,6 +69,7 @@ impl InklingEngine {
                 if self.mtp.is_some() {
                     self.head_mix_norm()?;
                 }
+                self.finish_deferred_experts();
                 None
             }
         };
@@ -330,8 +334,17 @@ impl InklingEngine {
     /// Output head: output mix, final norm, unembed gemv, softcap, D2H.
     pub(super) fn head(&mut self) -> Result<Vec<f32>> {
         self.head_logits()?;
+        self.finish_deferred_experts();
         let pin = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.logits, 200_058)])?;
         Ok(f32s(&pin.as_slice()[..200_058 * 4]))
+    }
+
+    /// Admit and promote the last paged visit's experts now, before a prefill
+    /// or verify pass can reuse the staging ring that still holds them.
+    fn finish_deferred_experts(&mut self) {
+        if let HostBacking::Paged(ph) = &mut self.pool.host {
+            ph.finish_deferred();
+        }
     }
 
     /// Output head up to the softcapped logits on device.
@@ -435,6 +448,7 @@ impl InklingEngine {
             self.head_mix_norm()?;
             self.run_seg(u32::MAX, |s| s.seg_head_build(200_058))?;
         }
+        self.finish_deferred_experts();
         self.stream.synchronize()?;
         let arg = self.stage.read_f32(ST_ARG, 1);
         acc(&T_HEAD, tp);

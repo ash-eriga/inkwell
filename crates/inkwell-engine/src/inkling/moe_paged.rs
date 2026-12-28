@@ -6,6 +6,7 @@
 //! verifier (`spec::paged_stage`): gate/up launches as soon as its halves are
 //! queued, and the host stages `down` while the GPU computes.
 
+pub(super) mod deferred;
 mod plan;
 
 use inkwell_core::{Error, Result};
@@ -116,6 +117,24 @@ fn gather_rows(pool: &ExpertPool, sc: &Scratch, layer_ix: usize, stream: &CudaSt
     }
 }
 
+/// Work that needs no host copy of the expert ids, run between queuing the
+/// router readback and waiting for it: the descriptor gather (final unless the
+/// visit misses) and the previous visit's host upkeep. The caller must wait
+/// for that readback before calling [`InklingEngine::moe_forward_paged`].
+pub(super) fn prelaunch_visit(
+    pool: &mut ExpertPool,
+    sc: &Scratch,
+    layer_ix: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    gather_rows(pool, sc, layer_ix, stream);
+    if let HostBacking::Paged(ph) = &mut pool.host {
+        ph.housekeep()?;
+        ph.deferred.prelaunched = true;
+    }
+    Ok(())
+}
+
 impl InklingEngine {
     /// Host-paged (`SmartMemory` / SSD) fused expert pipeline for `B = 1`.
     #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
@@ -143,15 +162,35 @@ impl InklingEngine {
             return Err(Error::Invalid("moe_forward_paged called without paged host backing".into()));
         };
         G_FUSED_VISITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let lgeom = &pool.geom[layer_ix];
-        let mut plan = plan_visit(ph, lgeom, pool.cache.as_ptr(), layer_ix, kv_slot, vram_stage, &ids_us[..n_ids])?;
+        let prelaunched = std::mem::take(&mut ph.deferred.prelaunched);
+        if !prelaunched {
+            ph.housekeep()?;
+        }
+        let mut plan = plan_visit(
+            ph, &pool.geom[layer_ix], pool.cache.as_ptr(), layer_ix, kv_slot, vram_stage, &ids_us[..n_ids],
+        );
         let has_fills = plan.n_jobs > 0;
+        // Fill destinations are already known, so the GPU can gather pointers
+        // while the host stages bytes. Overflow rows need their ring address.
+        if plan.n_host_ov == 0 && (plan.n_desc > 0 || !prelaunched) {
+            upload_desc_updates(pool, &plan.desc[..plan.n_desc], stream)?;
+            gather_rows(pool, sc, layer_ix, stream);
+        }
         let mut down: [DownJob; MAX_U] = std::array::from_fn(|_| DownJob::default());
         let mut n_down = 0usize;
         if has_fills {
-            pool.h2d.wait_event(&pool.ev_cd)?;
+            // A prelaunched visit has waited for its router, which `stream` ran
+            // after the previous `down`: no queued kernel reads these slots.
+            if !prelaunched {
+                pool.h2d.wait_event(&pool.ev_cd)?;
+            }
             if plan.fits_ring {
-                stage_gu_group(ph, layer_ix, lgeom, pool.h2d.raw(), &plan.jobs[..plan.n_jobs], &mut down, &mut n_down)?;
+                if let HostBacking::Paged(ph) = &mut pool.host {
+                    stage_gu_group(
+                        ph, layer_ix, &pool.geom[layer_ix], pool.h2d.raw(),
+                        &plan.jobs[..plan.n_jobs], &mut down, &mut n_down,
+                    )?;
+                }
             } else {
                 stage_whole(pool, layer_ix, &plan.jobs[..plan.n_jobs])?;
             }
@@ -169,8 +208,10 @@ impl InklingEngine {
                 down_due = false;
             }
             let host_slots = fetch_host_overflow(pool, layer_ix, &mut plan)?;
-            upload_desc_updates(pool, &plan.desc[..plan.n_desc], stream)?;
-            gather_rows(pool, sc, layer_ix, stream);
+            if plan.n_host_ov > 0 {
+                upload_desc_updates(pool, &plan.desc[..plan.n_desc], stream)?;
+                gather_rows(pool, sc, layer_ix, stream);
+            }
             if has_fills {
                 stream.wait_event(&pool.ev_gu)?;
             }
@@ -187,9 +228,9 @@ impl InklingEngine {
                 for &slot in &host_slots[..plan.n_host_ov] {
                     ph.record_staging_event(slot, stream.raw())?;
                 }
-            }
-            if let Some(cold) = cold {
-                finish_down_group(pool, layer_ix, &cold);
+                if let Some(cold) = cold {
+                    cold.defer(ph, layer_ix, &pool.geom[layer_ix]);
+                }
             }
             Ok(())
         })();

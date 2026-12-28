@@ -73,17 +73,71 @@ pub(super) fn moe_vram_slabs(ch: &ChunkScratch, count: usize) -> Vec<DeviceSlice
     out
 }
 
-/// Partition a wave into pooled `dp4a` experts (`pair_counts[e] >= 16`) and
-/// exact FP32 grouped-GEMV fallback experts.
+/// GEMM work of an expert with `rows` routed rows, in 64-row tiles.
+fn tile_work(rows: usize) -> usize {
+    rows.div_ceil(64)
+}
+
+/// Spreads the experts that already sit in VRAM over the DMA steps of a visit.
+///
+/// A staged wave can only be overwritten once its kernels are done, so running
+/// all resident experts first leaves the copy engine idle as soon as both stage
+/// buffers are full. Instead, enough resident work runs ahead of each step to
+/// keep the compute stream busy for that step's share of the transfers.
+pub(super) struct HotFiller {
+    queue: Vec<usize>,
+    next: usize,
+    done: usize,
+    total: usize,
+    step: usize,
+    steps: usize,
+}
+
+impl HotFiller {
+    /// `queue` holds the resident experts and `steps` the number of DMA steps.
+    /// With `spread` unset everything runs before the first step.
+    pub(super) fn new(queue: Vec<usize>, pair_counts: &[usize; 128], steps: usize, spread: bool) -> Self {
+        let total = if spread { pair_counts.iter().map(|&n| tile_work(n)).sum() } else { usize::MAX };
+        Self { queue, next: 0, done: 0, total, step: 0, steps }
+    }
+
+    /// Resident experts to run before the step that computes `wave`.
+    pub(super) fn before_step(&mut self, wave: &[usize], pair_counts: &[usize; 128]) -> Vec<usize> {
+        self.step += 1;
+        let target = if self.total == usize::MAX {
+            usize::MAX
+        } else {
+            self.total * self.step / (self.steps + 1)
+        };
+        let first = self.next;
+        while self.next < self.queue.len() && self.done < target {
+            self.done += tile_work(pair_counts[self.queue[self.next]]);
+            self.next += 1;
+        }
+        self.done += wave.iter().map(|&e| tile_work(pair_counts[e])).sum::<usize>();
+        self.queue[first..self.next].to_vec()
+    }
+
+    /// Resident experts no step has taken.
+    pub(super) fn rest(&self) -> &[usize] {
+        &self.queue[self.next..]
+    }
+}
+
+/// Partition a wave into pooled `dp4a` experts and exact FP32 grouped-GEMV
+/// fallback experts. The fallback costs several launches and uploads per chunk
+/// while an extra tile in a row-table wave costs neither, so once the row
+/// kernels are up every expert is pooled. The per-expert path needs 16 rows.
 pub(super) fn partition_wave_dp4a(
     wave: &[usize],
     pair_counts: &[usize; 128],
     use_dp4a: bool,
 ) -> (Vec<usize>, Vec<usize>) {
+    let min_rows = if row_kernels_ready() { 1 } else { 16 };
     let mut dp4a = Vec::new();
     let mut fp32 = Vec::new();
     for &e in wave {
-        if use_dp4a && pair_counts[e] >= 16 {
+        if use_dp4a && pair_counts[e] >= min_rows {
             dp4a.push(e);
         } else {
             fp32.push(e);
@@ -147,7 +201,9 @@ pub(super) fn h2d_bytes_ring(
     Ok(())
 }
 
-/// Upload the host `fcur_n` rows of `slice` to consecutive rows of `dst`.
+/// Upload the host `fcur_n` rows of `slice` to consecutive rows of `dst`,
+/// chunked to at most 4 MiB per `up.ring` allocation so `PinnedRing` never
+/// needs a chunk larger than its 4 MiB slab size.
 pub(super) fn gather_expert_x_h2d(
     up: &mut Up,
     stream: &CudaStream,
@@ -157,27 +213,33 @@ pub(super) fn gather_expert_x_h2d(
     slice: &[PooledPair],
 ) -> Result<()> {
     const ROW_BYTES: usize = EMB * 4;
-    let bytes = slice.len() * ROW_BYTES;
-    ensure_up_ring(up, stream, up_used, bytes)?;
-    let pin = match up.ring.alloc(bytes) {
-        Ok(p) => p,
-        Err(_) => {
-            stream.synchronize()?;
-            up.ring.reset();
-            *up_used = 0;
-            up.ring.alloc(bytes)?
+    const MAX_SLICE_ROWS: usize = (4 << 20) / ROW_BYTES;
+    for (chunk_idx, sub) in slice.chunks(MAX_SLICE_ROWS).enumerate() {
+        let off_bytes = chunk_idx * MAX_SLICE_ROWS * ROW_BYTES;
+        let bytes = sub.len() * ROW_BYTES;
+        ensure_up_ring(up, stream, up_used, bytes)?;
+        let pin = match up.ring.alloc(bytes) {
+            Ok(p) => p,
+            Err(_) => {
+                stream.synchronize()?;
+                up.ring.reset();
+                *up_used = 0;
+                up.ring.alloc(bytes)?
+            }
+        };
+        let dst_base = pin.ptr();
+        for (r, p) in sub.iter().enumerate() {
+            let src = &states[p.chunk].fcur_n[p.tok * EMB..(p.tok + 1) * EMB];
+            // SAFETY: `pin` covers `sub.len() * ROW_BYTES`; `src` covers `ROW_BYTES`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst_base.add(r * ROW_BYTES), ROW_BYTES);
+            }
         }
-    };
-    let dst_base = pin.ptr();
-    for (r, p) in slice.iter().enumerate() {
-        let src = &states[p.chunk].fcur_n[p.tok * EMB..(p.tok + 1) * EMB];
-        // SAFETY: `pin` covers `slice.len() * ROW_BYTES`; `src` covers `ROW_BYTES`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(src.as_ptr().cast::<u8>(), dst_base.add(r * ROW_BYTES), ROW_BYTES);
-        }
+        // SAFETY: `dst` covers `slice.len() * ROW_BYTES`, so `off_bytes + bytes` stays in bounds.
+        let dev_dst = unsafe { dst.as_ptr().add(off_bytes) };
+        sys::memcpy_async(dev_dst.cast(), dst_base.cast(), bytes, sys::MEMCPY_H2D, stream.raw())?;
+        *up_used = up_used.saturating_add(pin.len());
     }
-    sys::memcpy_async(dst.as_ptr().cast(), dst_base.cast(), bytes, sys::MEMCPY_H2D, stream.raw())?;
-    *up_used = up_used.saturating_add(pin.len());
     Ok(())
 }
 
@@ -372,7 +434,7 @@ impl InklingEngine {
         Ok(())
     }
 
-    /// Run rare `< 16`-row (or `dp4a`-disabled) experts with the exact FP32
+    /// Run experts the pooled `dp4a` paths cannot take with the exact FP32
     /// grouped-GEMV kernel and accumulate directly into VRAM `moe_out` slabs.
     #[expect(clippy::too_many_arguments, reason = "FP32 fallback wave accumulating into VRAM slabs")]
     pub(super) fn run_fp32_wave_to_slabs(

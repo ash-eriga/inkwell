@@ -11,9 +11,11 @@ pub(super) struct Resident {
     bytes: PinnedBlock,
 }
 
-/// Spare host RAM above the reserve that must stay swappable before any slab
-/// slot is page-locked in place. A 7 GiB desktop therefore locks none.
+/// Spare host RAM above the reserve needed before any slab slot is page-locked
+/// in place. A 7 GiB desktop therefore locks none.
 const IN_PLACE_HEADROOM: usize = 4096 * MIB;
+/// Spare host RAM above the reserve that in-place locking never touches.
+const IN_PLACE_MARGIN: usize = 2048 * MIB;
 
 #[derive(Debug, Default)]
 pub(in crate::smart_mem) struct Direct {
@@ -277,14 +279,18 @@ fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: 
     total.min(cap.min(spare) / stride)
 }
 
+/// Nothing until [`IN_PLACE_HEADROOM`] is spare, then 2 bytes per further spare
+/// byte, always leaving [`IN_PLACE_MARGIN`] above the reserve unlocked.
 fn in_place_budget(available: usize, reserve: usize) -> usize {
-    available.saturating_sub(reserve).saturating_sub(IN_PLACE_HEADROOM)
+    let spare = available.saturating_sub(reserve);
+    let ramp = spare.saturating_sub(IN_PLACE_HEADROOM).saturating_mul(2);
+    ramp.min(spare.saturating_sub(IN_PLACE_MARGIN))
 }
 
 #[test]
 fn in_place_budget_is_zero_on_a_tight_desktop_and_grows_with_headroom() {
     let budget = |available_gib: usize| in_place_budget(available_gib * 1024 * MIB, 3072 * MIB) / MIB;
-    assert_eq!([0, 3, 7, 10, 11].map(budget), [0, 0, 0, 3072, 4096]);
+    assert_eq!([0, 3, 7, 8, 10, 11].map(budget), [0, 0, 0, 2048, 5120, 6144]);
 }
 
 #[test]

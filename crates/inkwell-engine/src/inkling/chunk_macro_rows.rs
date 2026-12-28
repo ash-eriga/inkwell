@@ -2,8 +2,9 @@
 //!
 //! The routed rows of all pooled `dp4a` experts of a wave sit back to back in
 //! one batch and every kernel finds its weights through per-row pointer tables,
-//! so a batch costs five launches however many experts it holds. A wave with
-//! more rows than the chunk scratch holds runs as several batches.
+//! so a batch costs three launches plus one per GEMM kernel variant in use,
+//! however many experts it holds. A wave with more rows than the chunk scratch
+//! holds runs as several batches.
 
 use inkwell_core::{Error, Result};
 
@@ -21,7 +22,15 @@ use super::InklingEngine;
 
 /// Rows per GEMM tile, the widest tile the kernels have.
 const TILE_ROWS: usize = 128;
+/// Rows of the narrow GEMM tile.
+const NARROW_ROWS: usize = 64;
 const ROW_BYTES: usize = EMB * 4;
+/// Metadata bytes per batch row: eight pointers, a row index and a weight.
+const META_ROW_BYTES: usize = 8 * 8 + 4 + 4;
+/// Metadata bytes per distinct token (`TokenSpan`).
+const META_TOKEN_BYTES: usize = 16;
+/// Metadata bytes per tile of a run: gate, up and down descriptors.
+const META_TILE_BYTES: usize = 3 * 48;
 /// Distinct activation rows a host-backed batch uploads: 12 MiB, half of the
 /// `up.ring` flush watermark.
 const MAX_UPLOAD_ROWS: usize = (12 << 20) / ROW_BYTES;
@@ -38,9 +47,11 @@ struct Run {
     rows: usize,
 }
 
-/// Routed rows of one five-launch batch, in expert order.
+/// Routed rows of one batch, in expert order.
 struct RowBatch {
     c: usize,
+    /// bytes `build_wave_meta` will need for the rows pushed so far
+    meta_bytes: usize,
     runs: Vec<Run>,
     pairs: Vec<PooledPair>,
     /// index into `tokens` per row
@@ -57,6 +68,7 @@ impl RowBatch {
     fn new(n_chunks: usize, c: usize) -> Self {
         Self {
             c,
+            meta_bytes: 0,
             runs: Vec::new(),
             pairs: Vec::new(),
             row_token: Vec::new(),
@@ -68,13 +80,23 @@ impl RowBatch {
 
     fn push(&mut self, expert: usize, pair: PooledPair) {
         let row = self.pairs.len();
+        self.meta_bytes += META_ROW_BYTES;
         match self.runs.last_mut() {
-            Some(run) if run.expert == expert => run.rows += 1,
-            _ => self.runs.push(Run { expert, first: row, rows: 1 }),
+            Some(run) if run.expert == expert => {
+                if run.rows % TILE_ROWS == 0 {
+                    self.meta_bytes += META_TILE_BYTES;
+                }
+                run.rows += 1;
+            }
+            _ => {
+                self.meta_bytes += META_TILE_BYTES;
+                self.runs.push(Run { expert, first: row, rows: 1 });
+            }
         }
         let key = pair.chunk * self.c + pair.tok;
         let token = self.seen[key].unwrap_or(self.tokens.len());
         if token == self.tokens.len() {
+            self.meta_bytes += META_TOKEN_BYTES;
             self.seen[key] = Some(token);
             self.tokens.push(pair);
             self.token_rows.push(Vec::with_capacity(8));
@@ -86,42 +108,64 @@ impl RowBatch {
 }
 
 /// Descriptors of one grouped GEMM launch (`TileDesc` in `exl3_pf_fused.cuh`).
+struct TileBin {
+    /// tile height of the kernel, 64 or 128
+    bm: i32,
+    /// rate of the specialized kernel, or 0 to read rates from the descriptors
+    ka: i32,
+    count: i32,
+    blob: Vec<u8>,
+}
+
+/// One grouped GEMM launch whose descriptors start at `off` in the metadata.
+struct TileLaunch {
+    off: usize,
+    bm: i32,
+    ka: i32,
+    count: i32,
+}
+
+/// Tiles of one GEMM stage, binned by the cheapest kernel that can run them, so
+/// one tall expert or odd rate does not put the whole batch on the 128-row or
+/// the dynamic-rate kernel. Tiles write disjoint rows: bin order is irrelevant.
 #[derive(Default)]
 struct Tiles {
-    blob: Vec<u8>,
-    count: usize,
-    max_rows: usize,
-    rates: Vec<(u32, u32)>,
+    bins: Vec<TileBin>,
 }
 
 impl Tiles {
     /// `ptrs` is `trel, xq, xs, out`; `rate` is `(ka, halfk)`.
     fn push(&mut self, ptrs: [u64; 4], rows: usize, rate: (u32, u32)) -> Result<()> {
+        let bm = if rows > NARROW_ROWS { 128 } else { 64 };
+        let ka = match rate {
+            (2, 0) => 2,
+            (3, 0) => 3,
+            (4, 0) => 4,
+            (5, 0) => 5,
+            _ => 0,
+        };
+        let ix = self.bins.iter().position(|b| (b.bm, b.ka) == (bm, ka)).unwrap_or(self.bins.len());
+        if ix == self.bins.len() {
+            self.bins.push(TileBin { bm, ka, count: 0, blob: Vec::new() });
+        }
+        let bin = &mut self.bins[ix];
         for p in ptrs {
-            self.blob.extend_from_slice(&p.to_le_bytes());
+            bin.blob.extend_from_slice(&p.to_le_bytes());
         }
-        self.blob.extend_from_slice(&i32_of(rows)?.to_le_bytes());
+        bin.blob.extend_from_slice(&i32_of(rows)?.to_le_bytes());
         for v in [rate.0, rate.1, 0] {
-            self.blob.extend_from_slice(&v.to_le_bytes());
+            bin.blob.extend_from_slice(&v.to_le_bytes());
         }
-        self.count += 1;
-        self.max_rows = self.max_rows.max(rows);
-        self.rates.push(rate);
+        bin.count += 1;
         Ok(())
     }
 
-    /// Tile height of the launch: the narrow kernel when every tile fits it.
-    fn bm(&self) -> i32 {
-        if self.max_rows > 64 { 128 } else { 64 }
-    }
-
-    /// Rate of the specialized kernel, or 0 to read rates from the descriptors.
-    fn ka(&self) -> i32 {
-        let uniform = |ka: u32| self.rates.iter().all(|&r| r == (ka, 0));
-        [(2u32, 2i32), (3, 3), (4, 4), (5, 5)]
-            .into_iter()
-            .find(|&(ka, _)| uniform(ka))
-            .map_or(0, |(_, ka)| ka)
+    /// Append every bin's descriptors to `blob`.
+    fn place(&self, blob: &mut Vec<u8>) -> Vec<TileLaunch> {
+        self.bins
+            .iter()
+            .map(|b| TileLaunch { off: put_bytes(blob, &b.blob), bm: b.bm, ka: b.ka, count: b.count })
+            .collect()
     }
 }
 
@@ -135,12 +179,10 @@ struct WaveMeta {
     suh_d: usize,
     svh_d: usize,
     spans: usize,
-    tiles_gu: usize,
-    tiles_dn: usize,
     rows: usize,
     weights: usize,
-    gu: Tiles,
-    dn: Tiles,
+    tiles_gu: Vec<TileLaunch>,
+    tiles_dn: Vec<TileLaunch>,
 }
 
 fn put_u64s(blob: &mut Vec<u8>, vals: impl Iterator<Item = u64>) -> usize {
@@ -208,9 +250,9 @@ fn build_wave_meta(
     bases: &[usize; 128],
     x_ptrs: &[u64],
     slab_ptrs: &[u64],
-    (gu, dn): (Tiles, Tiles),
+    (gu, dn): &(Tiles, Tiles),
 ) -> Result<WaveMeta> {
-    let mut blob = Vec::new();
+    let mut blob = Vec::with_capacity(batch.meta_bytes);
     let x_rows = || batch.row_token.iter().map(|&token| x_ptrs[token]);
     let vec_rows = |ix: usize| {
         batch.runs.iter().flat_map(move |run| {
@@ -224,8 +266,8 @@ fn build_wave_meta(
     let svh_u = put_u64s(&mut blob, vec_rows(5));
     let suh_d = put_u64s(&mut blob, vec_rows(7));
     let svh_d = put_u64s(&mut blob, vec_rows(8));
-    let tiles_gu = put_bytes(&mut blob, &gu.blob);
-    let tiles_dn = put_bytes(&mut blob, &dn.blob);
+    let tiles_gu = gu.place(&mut blob);
+    let tiles_dn = dn.place(&mut blob);
     let spans = blob.len();
     let (mut rows_b, mut weights_b) = (Vec::new(), Vec::new());
     let mut first = 0usize;
@@ -242,7 +284,7 @@ fn build_wave_meta(
     }
     let rows = put_bytes(&mut blob, &rows_b);
     let weights = put_bytes(&mut blob, &weights_b);
-    Ok(WaveMeta { blob, x, suh_gu, svh_g, svh_u, suh_d, svh_d, spans, tiles_gu, tiles_dn, rows, weights, gu, dn })
+    Ok(WaveMeta { blob, x, suh_gu, svh_g, svh_u, suh_d, svh_d, spans, rows, weights, tiles_gu, tiles_dn })
 }
 
 impl InklingEngine {
@@ -262,10 +304,16 @@ impl InklingEngine {
         up_used: &mut usize,
     ) -> Result<()> {
         let max_tokens = if vram_sets(states.len()) { usize::MAX } else { MAX_UPLOAD_ROWS };
+        // Experts with a handful of rows need more descriptors per row than the
+        // scratch was sized for, so the metadata bounds a batch as well.
+        let max_meta = ch.meta.len().saturating_sub(META_ROW_BYTES + META_TOKEN_BYTES + META_TILE_BYTES);
         let mut batch = RowBatch::new(states.len(), ch.c);
         for &e in experts {
             for pair in build_pooled_pairs(e, states, all_groups) {
-                if batch.pairs.len() >= ch.max_pad_rows || batch.tokens.len() >= max_tokens {
+                if batch.pairs.len() >= ch.max_pad_rows
+                    || batch.tokens.len() >= max_tokens
+                    || batch.meta_bytes > max_meta
+                {
                     self.launch_row_batch(ch, layer_ix, &batch, bases, states, slab_ptrs, up_used)?;
                     batch = RowBatch::new(states.len(), ch.c);
                 }
@@ -314,7 +362,7 @@ impl InklingEngine {
         };
         let (xh, t) = (ch.xh_rows.as_const_ptr() as u64, ch.t_rows.as_const_ptr() as u64);
         let tiles = build_tiles(geom, batch, bases, xh, t, n_mid)?;
-        let meta = build_wave_meta(geom, batch, bases, &x_ptrs, slab_ptrs, tiles)?;
+        let meta = build_wave_meta(geom, batch, bases, &x_ptrs, slab_ptrs, &tiles)?;
         if meta.blob.len() > ch.meta.len() {
             return Err(Error::Invalid("row-table MoE metadata exceeds chunk scratch".into()));
         }
@@ -323,7 +371,6 @@ impl InklingEngine {
 
         let (r_i, n_i, emb_i) = (i32_of(r)?, i32_of(n_mid)?, i32_of(EMB)?);
         let (tk_mid, tk_emb) = (i32_of(n_mid / 16)?, i32_of(EMB / 16)?);
-        let (gu_count, dn_count) = (i32_of(meta.gu.count)?, i32_of(meta.dn.count)?);
         let n_spans = i32_of(batch.tokens.len())?;
         let st = self.stream.raw();
         let tab = meta_dst.as_const_ptr();
@@ -339,17 +386,17 @@ impl InklingEngine {
                 u64s(meta.x), u64s(meta.suh_gu), q.cast::<i32>(),
                 q.add(2 * r * EMB).cast::<f32>(), i32_of(2 * r)?, emb_i, st,
             );
-            inkwell_prefill_tiles_q8(
-                tab.add(meta.tiles_gu), gu_count, tk_emb, tk_mid, meta.gu.bm(), meta.gu.ka(), st,
-            );
+            for l in &meta.tiles_gu {
+                inkwell_prefill_tiles_q8(tab.add(l.off), l.count, tk_emb, tk_mid, l.bm, l.ka, st);
+            }
             inkwell_prefill_rows_epilogue_q8(
                 t, t.add(r * n_mid), u64s(meta.svh_g), u64s(meta.svh_u), u64s(meta.suh_d),
                 q.cast::<i32>(), q.add(r * n_mid).cast::<f32>(), r_i, n_i,
                 self.cfg.situ_beta, self.cfg.situ_linear_beta, st,
             );
-            inkwell_prefill_tiles_q8(
-                tab.add(meta.tiles_dn), dn_count, tk_mid, tk_emb, meta.dn.bm(), meta.dn.ka(), st,
-            );
+            for l in &meta.tiles_dn {
+                inkwell_prefill_tiles_q8(tab.add(l.off), l.count, tk_mid, tk_emb, l.bm, l.ka, st);
+            }
             inkwell_prefill_rows_had_out_wsum(
                 t, u64s(meta.svh_d), tab.add(meta.spans), tab.add(meta.rows).cast::<i32>(),
                 tab.add(meta.weights).cast::<f32>(), n_spans, emb_i, st,
@@ -377,14 +424,19 @@ mod tests {
         assert_eq!(runs, [(7, 0, 2), (3, 2, 2)]);
         assert_eq!(b.row_token, [0, 1, 0, 2]);
         assert_eq!(b.token_rows, [vec![0, 2], vec![1], vec![3]]);
+        assert_eq!(b.meta_bytes, 4 * 72 + 3 * 16 + 2 * 144);
     }
 
     #[test]
-    fn tiles_match_the_kernel_descriptor() {
+    fn tiles_are_binned_by_kernel() {
         let mut t = Tiles::default();
-        t.push([1, 2, 3, 4], 64, (3, 0)).expect("tile");
-        assert_eq!((t.blob.len(), t.bm(), t.ka()), (48, 64, 3));
-        t.push([1, 2, 3, 4], 65, (3, 1)).expect("tile");
-        assert_eq!((t.blob.len(), t.bm(), t.ka()), (96, 128, 0));
+        for (rows, rate) in [(64, (3, 0)), (65, (3, 0)), (1, (3, 0)), (26, (3, 1))] {
+            t.push([1, 2, 3, 4], rows, rate).expect("tile");
+        }
+        let mut blob = vec![0u8; 64];
+        let launches: Vec<_> =
+            t.place(&mut blob).iter().map(|l| (l.off, l.bm, l.ka, l.count)).collect();
+        assert_eq!(launches, [(64, 64, 3, 2), (160, 128, 3, 1), (208, 64, 0, 1)]);
+        assert_eq!(blob.len(), 64 + 4 * 48);
     }
 }
