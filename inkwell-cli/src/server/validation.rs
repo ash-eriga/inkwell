@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use crate::chat_template::{parse_effort, ToolCall, ToolSpec};
 use super::MAX_STOP_SEQUENCES;
 use super::types::ApiToolCall;
@@ -128,23 +128,81 @@ pub(super) fn validate_model(requested: Option<&str>, available: &str) -> Result
     }
 }
 
-/// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
+/// Accepted `tool_choice` values, quoted in validation messages.
+const TOOL_CHOICE_FORMS: &str =
+    r#""auto", "none", "required", or {"type":"function","function":{"name":"..."}}"#;
+
+/// Read the function name out of an object-form `tool_choice`.
+///
+/// Unknown fields are rejected rather than ignored, so a constraint this server
+/// does not implement is never dropped silently.
+fn parse_named_tool_choice(choice: &Map<String, Value>) -> Result<&str, String> {
+    match choice.get("type") {
+        Some(Value::String(kind)) if kind == "function" => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported tool_choice.type: {other}; supported tool_choice values are {TOOL_CHOICE_FORMS}"
+            ))
+        }
+        None => {
+            return Err(format!(
+                "tool_choice.type is required; supported tool_choice values are {TOOL_CHOICE_FORMS}"
+            ))
+        }
+    }
+    if let Some(key) = choice.keys().find(|key| !matches!(key.as_str(), "type" | "function")) {
+        return Err(format!("tool_choice has an unknown field '{key}'"));
+    }
+    let function = choice
+        .get("function")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "tool_choice.function must be an object".to_owned())?;
+    if let Some(key) = function.keys().find(|key| key.as_str() != "name") {
+        return Err(format!("tool_choice.function has an unknown field '{key}'"));
+    }
+    function
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "tool_choice.function.name must be a non-empty string".to_owned())
+}
+
+/// Resolve `tools` and `tool_choice` into the tools offered to the model.
+///
+/// An object-form `tool_choice` narrows the result to the one function it names.
+/// Like `"required"`, it does not force the model to emit a call.
 pub(super) fn parse_chat_tools(
     tools: Option<&Value>,
     tool_choice: Option<&Value>,
 ) -> Result<Vec<ToolSpec>, String> {
-    if let Some(choice) = tool_choice {
-        match choice {
-            Value::Null => {}
-            Value::String(s) if s == "none" => return Ok(Vec::new()),
-            Value::String(s) if s == "auto" || s == "required" => {}
-            other => {
-                return Err(format!(
-                    "unsupported tool_choice: {other}; supported values are \"auto\", \"none\", or \"required\""
-                ))
-            }
+    let named = match tool_choice {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "none" => return Ok(Vec::new()),
+        Some(Value::String(s)) if s == "auto" || s == "required" => None,
+        Some(Value::Object(choice)) => Some(parse_named_tool_choice(choice)?),
+        Some(other) => {
+            return Err(format!(
+                "unsupported tool_choice: {other}; supported values are {TOOL_CHOICE_FORMS}"
+            ))
         }
+    };
+    let specs = parse_tool_specs(tools)?;
+    let Some(name) = named else { return Ok(specs) };
+    if specs.is_empty() {
+        return Err(format!(
+            "tool_choice names function '{name}', but tools is missing or empty"
+        ));
     }
+    specs
+        .into_iter()
+        .find(|spec| spec.name == name)
+        .map(|spec| vec![spec])
+        .ok_or_else(|| format!("tool_choice names function '{name}', which is not defined in tools"))
+}
+
+/// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
+fn parse_tool_specs(tools: Option<&Value>) -> Result<Vec<ToolSpec>, String> {
     let defs = match tools {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(defs)) => defs,
