@@ -93,6 +93,34 @@ def write(path, data, create=False):
         Path(temp).unlink(missing_ok=True)
 
 
+def single_test_inventory(log, required, *, label, not_passed):
+    statuses = re.findall(
+        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;(?: \d+ measured;)? (\d+) filtered out;", log, re.M
+    )
+    counts = {k: sum(int(row[i]) for row in statuses)
+              for i, k in enumerate(("passed", "failed", "ignored"), 1)}
+    ok = counts["passed"] > 0 and counts["failed"] == 0 and all(row[0] == "ok" for row in statuses)
+    passed_ids = re.findall(r"^test ([\w:]+) \.\.\. ok$", log, re.M)
+    ignored_ids = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", log, re.M)
+    missing = sorted(set(required).difference(passed_ids))
+    unexpected_ignored = sorted(ignored_ids)
+    foreign = sorted(name for name in [*passed_ids, *ignored_ids] if name not in required)
+    reasons = []
+    if not ok:
+        reasons.append(f"{not_passed} ({counts['passed']} passed, {counts['failed']} failed)")
+    if missing:
+        reasons.append(f"missing required {label} ID: {', '.join(missing)}")
+    if len(passed_ids) != counts["passed"]:
+        reasons.append(f"{label} passed inventory mismatch: {len(passed_ids)} listed vs {counts['passed']} reported")
+    if len(ignored_ids) != counts["ignored"]:
+        reasons.append(f"{label} ignored inventory mismatch: {len(ignored_ids)} listed vs {counts['ignored']} reported")
+    if unexpected_ignored:
+        reasons.append(f"unexpected ignored {label} tests: {', '.join(unexpected_ignored)}")
+    if foreign:
+        reasons.append(f"unexpected tests in {label} inventory: {', '.join(foreign)}")
+    return counts, bool(reasons), reasons
+
+
 def gpu_receipt(a):
     read = lambda name: (a.work / name).read_text() if (a.work / name).exists() else ""
     cuda_log = read("cuda")
@@ -134,44 +162,14 @@ def gpu_receipt(a):
         or len(sm_ignored_ids) != sm_counts["ignored"]
     )
     kv_log = read("kv_backing")
-    kv_statuses = re.findall(
-        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;(?: \d+ measured;)? (\d+) filtered out;", kv_log, re.M
-    )
-    kv_counts = {k: sum(int(row[i]) for row in kv_statuses)
-                 for i, k in enumerate(("passed", "failed", "ignored"), 1)}
-    kv_ok = kv_counts["passed"] > 0 and kv_counts["failed"] == 0 and all(row[0] == "ok" for row in kv_statuses)
-    kv_passed_ids = re.findall(r"^test ([\w:]+) \.\.\. ok$", kv_log, re.M)
-    kv_ignored_ids = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", kv_log, re.M)
-    kv_missing = sorted(REQUIRED_KV_BACKING_TESTS.difference(kv_passed_ids))
-    kv_unexpected_ignored = sorted(kv_ignored_ids)
-    kv_foreign = sorted(name for name in [*kv_passed_ids, *kv_ignored_ids] if name not in REQUIRED_KV_BACKING_TESTS)
-    kv_incomplete = (
-        not kv_ok
-        or bool(kv_missing)
-        or bool(kv_unexpected_ignored)
-        or bool(kv_foreign)
-        or len(kv_passed_ids) != kv_counts["passed"]
-        or len(kv_ignored_ids) != kv_counts["ignored"]
+    kv_counts, kv_incomplete, kv_reasons = single_test_inventory(
+        kv_log, REQUIRED_KV_BACKING_TESTS,
+        label="host KV backing", not_passed="host KV backing leak test did not pass",
     )
     lfu_log = read("lfu_decay")
-    lfu_statuses = re.findall(
-        r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;(?: \d+ measured;)? (\d+) filtered out;", lfu_log, re.M
-    )
-    lfu_counts = {k: sum(int(row[i]) for row in lfu_statuses)
-                  for i, k in enumerate(("passed", "failed", "ignored"), 1)}
-    lfu_ok = lfu_counts["passed"] > 0 and lfu_counts["failed"] == 0 and all(row[0] == "ok" for row in lfu_statuses)
-    lfu_passed_ids = re.findall(r"^test ([\w:]+) \.\.\. ok$", lfu_log, re.M)
-    lfu_ignored_ids = re.findall(r"^test ([\w:]+) \.\.\. ignored(?:, .*)?$", lfu_log, re.M)
-    lfu_missing = sorted(REQUIRED_LFU_DECAY_TESTS.difference(lfu_passed_ids))
-    lfu_unexpected_ignored = sorted(lfu_ignored_ids)
-    lfu_foreign = sorted(name for name in [*lfu_passed_ids, *lfu_ignored_ids] if name not in REQUIRED_LFU_DECAY_TESTS)
-    lfu_incomplete = (
-        not lfu_ok
-        or bool(lfu_missing)
-        or bool(lfu_unexpected_ignored)
-        or bool(lfu_foreign)
-        or len(lfu_passed_ids) != lfu_counts["passed"]
-        or len(lfu_ignored_ids) != lfu_counts["ignored"]
+    lfu_counts, lfu_incomplete, lfu_reasons = single_test_inventory(
+        lfu_log, REQUIRED_LFU_DECAY_TESTS,
+        label="LFU decay", not_passed="LFU decay boundary test did not pass",
     )
     devices = []
     for line in read("gpu").splitlines():
@@ -219,34 +217,8 @@ def gpu_receipt(a):
                 sm_reasons.append(f"non-SmartMemory tests in inventory: {', '.join(sm_foreign)}")
             reasons.append("incomplete SmartMemory leak test inventory; " + "; ".join(sm_reasons))
         if kv_incomplete:
-            kv_reasons = []
-            if not kv_ok:
-                kv_reasons.append(f"host KV backing leak test did not pass ({kv_counts['passed']} passed, {kv_counts['failed']} failed)")
-            if kv_missing:
-                kv_reasons.append(f"missing required host KV backing ID: {', '.join(kv_missing)}")
-            if len(kv_passed_ids) != kv_counts["passed"]:
-                kv_reasons.append(f"host KV backing passed inventory mismatch: {len(kv_passed_ids)} listed vs {kv_counts['passed']} reported")
-            if len(kv_ignored_ids) != kv_counts["ignored"]:
-                kv_reasons.append(f"host KV backing ignored inventory mismatch: {len(kv_ignored_ids)} listed vs {kv_counts['ignored']} reported")
-            if kv_unexpected_ignored:
-                kv_reasons.append(f"unexpected ignored host KV backing tests: {', '.join(kv_unexpected_ignored)}")
-            if kv_foreign:
-                kv_reasons.append(f"unexpected tests in host KV backing inventory: {', '.join(kv_foreign)}")
             reasons.append("incomplete host KV backing leak test inventory; " + "; ".join(kv_reasons))
         if lfu_incomplete:
-            lfu_reasons = []
-            if not lfu_ok:
-                lfu_reasons.append(f"LFU decay boundary test did not pass ({lfu_counts['passed']} passed, {lfu_counts['failed']} failed)")
-            if lfu_missing:
-                lfu_reasons.append(f"missing required LFU decay ID: {', '.join(lfu_missing)}")
-            if len(lfu_passed_ids) != lfu_counts["passed"]:
-                lfu_reasons.append(f"LFU decay passed inventory mismatch: {len(lfu_passed_ids)} listed vs {lfu_counts['passed']} reported")
-            if len(lfu_ignored_ids) != lfu_counts["ignored"]:
-                lfu_reasons.append(f"LFU decay ignored inventory mismatch: {len(lfu_ignored_ids)} listed vs {lfu_counts['ignored']} reported")
-            if lfu_unexpected_ignored:
-                lfu_reasons.append(f"unexpected ignored LFU decay tests: {', '.join(lfu_unexpected_ignored)}")
-            if lfu_foreign:
-                lfu_reasons.append(f"unexpected tests in LFU decay inventory: {', '.join(lfu_foreign)}")
             reasons.append("incomplete LFU decay boundary test inventory; " + "; ".join(lfu_reasons))
         result["reason"] = "; ".join(reasons) if reasons else "missing GPU metadata or no passing native CUDA tests"
     write(a.out, result)
