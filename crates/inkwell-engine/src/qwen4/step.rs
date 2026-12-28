@@ -433,12 +433,7 @@ fn exl3_proj_pf_raw(
     w: &Exl3W, x: &DeviceSlice, xh: &DeviceSlice, t: &DeviceSlice, rows: usize,
     w_q8: Option<&DeviceSlice>, stream: &CudaStream,
 ) -> Result<()> {
-    if !exl3::try_pf_fused(exl3::PfInput::Had(x, &w.suh), &w.trel, xh, t, w_q8,
-        rows, w.k, w.n, w.rate, stream)? {
-        exl3::had_in_pf(x, &w.suh, xh, rows, w.k, stream)?;
-        exl3::gemm_pf(&w.trel, xh, t, rows, w.k, w.n, w.rate, stream)?;
-    }
-    Ok(())
+    exl3::had_in_gemm_pf(x, &w.suh, &w.trel, xh, t, w_q8, rows, w.k, w.n, w.rate, stream)
 }
 
 mod recurrent;

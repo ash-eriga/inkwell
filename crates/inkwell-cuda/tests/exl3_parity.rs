@@ -321,6 +321,20 @@ fn prefill_gemm_matches_f64_all_rates() {
                 exl3::had_in_pf(&d_x, &d_suh, &d_xh, m, k, &c.gpu.streams.compute).expect("had_in_pf");
                 let d_t = c.arena.alloc(m * n * 4).expect("t");
                 exl3::gemm_pf(&d_trel, &d_xh, &d_t, m, k, n, rate, &c.gpu.streams.compute).expect("gemm_pf");
+                // With Q8 scratch behind the fp32 plane, the fused producer
+                // must match the had_in_pf + gemm_pf quantizer path.
+                let d_xq = c.arena.alloc(m * k * 5 + m * k / 4).expect("xq");
+                let d_split = c.arena.alloc(m * n * 4).expect("split");
+                let d_fused = c.arena.alloc(m * n * 4).expect("fused");
+                exl3::had_in_pf(&d_x, &d_suh, &d_xq, m, k, &c.gpu.streams.compute).expect("split had");
+                exl3::gemm_pf(&d_trel, &d_xq, &d_split, m, k, n, rate, &c.gpu.streams.compute).expect("split gemm");
+                exl3::had_in_gemm_pf(&d_x, &d_suh, &d_trel, &d_xq, &d_fused, None, m, k, n, rate,
+                    &c.gpu.streams.compute).expect("had_in_gemm_pf");
+                c.gpu.streams.compute.synchronize().expect("sync");
+                let split = c.download_f32(d_split, m * n, &c.gpu.streams.compute);
+                let fused = c.download_f32(d_fused, m * n, &c.gpu.streams.compute);
+                let md = maxdiff(&split, &fused);
+                assert!(md <= 1.0e-5, "fused prefill {} m={m} tk={tk} tn={tn}: maxdiff {md:.3e}", rate_name(rate));
                 let d_y = c.arena.alloc(m * n * 4).expect("y");
                 exl3::had_out_pf(&d_t, &d_svh, &d_y, m, n, &c.gpu.streams.compute).expect("had_out_pf");
                 c.gpu.streams.compute.synchronize().expect("sync");

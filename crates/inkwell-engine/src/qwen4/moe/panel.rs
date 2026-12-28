@@ -110,11 +110,8 @@ pub(super) fn run_panel(
         for (p, out) in [(gate, &gt), (up, &ut)] {
             let suh = at(p.suh_off, p.k * 2);
             let trel = at(p.trel_off, p.trel_b);
-            if !exl3::try_pf_fused(exl3::PfInput::Had(&io, &suh), &trel, &xh, out, scratch.w_q8(),
-                rows, p.k, p.n, p.rate, compute)? {
-                exl3::had_in_pf(&io, &suh, &xh, rows, p.k, compute)?;
-                exl3::gemm_pf(&trel, &xh, out, rows, p.k, p.n, p.rate, compute)?;
-            }
+            exl3::had_in_gemm_pf(&io, &suh, &trel, &xh, out, scratch.w_q8(),
+                rows, p.k, p.n, p.rate, compute)?;
         }
         let scales = [&at(gate.svh_off, 1024), &at(up.svh_off, 1024), &at(down.suh_off, 1024)];
         if !exl3::try_pf_fused(exl3::PfInput::SwiGlu(&gt, &ut, scales),
@@ -130,11 +127,8 @@ pub(super) fn run_panel(
     let proj = |p: &crate::qwen4::weights::ProjGeom, src: &DeviceSlice, dst: &DeviceSlice| {
         let suh = at(p.suh_off, p.k * 2);
         let trel = at(p.trel_off, p.trel_b);
-        if !exl3::try_pf_fused(exl3::PfInput::Had(src, &suh), &trel, &xh, &tmp, scratch.w_q8(),
-            rows, p.k, p.n, p.rate, compute)? {
-            exl3::had_in_pf(src, &suh, &xh, rows, p.k, compute)?;
-            exl3::gemm_pf(&trel, &xh, &tmp, rows, p.k, p.n, p.rate, compute)?;
-        }
+        exl3::had_in_gemm_pf(src, &suh, &trel, &xh, &tmp, scratch.w_q8(),
+            rows, p.k, p.n, p.rate, compute)?;
         exl3::had_out_pf(&tmp, &at(p.svh_off, p.n * 2), dst, rows, p.n, compute)
     };
     proj(gate, &io, &gu.range(0, narrow))?;

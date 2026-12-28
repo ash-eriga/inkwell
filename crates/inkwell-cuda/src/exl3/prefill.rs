@@ -1,4 +1,4 @@
-use super::{CudaStream, DeviceSlice, Error, Rate, Result, dim, inkwell_exl3_gemm_pf, inkwell_exl3_had_in_pf, inkwell_exl3_had_out_pf, inkwell_exl3_pf_swiglu, inkwell_exl3_try_gemm_pf_dp4a, inkwell_exl3_try_pf_fused, shape};
+use super::{CudaStream, DeviceSlice, Error, Rate, Result, dim, inkwell_exl3_gemm_pf, inkwell_exl3_had_in_pf, inkwell_exl3_had_out_pf, inkwell_exl3_pf_swiglu, inkwell_exl3_try_gemm_pf_dp4a, inkwell_exl3_try_had_in_gemm_pf_dp4a, inkwell_exl3_try_pf_fused, shape};
 
 /// Prefill input Hadamard over `m` rows (k multiple of 128).
 ///
@@ -227,20 +227,50 @@ pub fn try_pf_fused(
              us.as_const_ptr().cast(), ds.as_const_ptr().cast()),
         _ => return Ok(false),
     };
-    let staged = w_q8.filter(|staged| pf_dp4a_mode() == 2 && m >= *STAGED_MIN.get_or_init(|| {
+    let staged: *mut u32 = w_q8.filter(|staged| pf_dp4a_mode() == 2 && m >= *STAGED_MIN.get_or_init(|| {
         inkwell_core::runtime_config::startup_var("INKWELL_EXL3_PF_DP4A_STAGED_MIN").ok()
             .and_then(|v| v.parse().ok()).filter(|v| (16..=129).contains(v)).unwrap_or(129)
     })
         && k.checked_mul(n).is_some_and(|bytes| bytes <= staged.len())
         && (staged.as_ptr() as usize).is_multiple_of(16))
         .map_or(core::ptr::null_mut(), |staged| staged.as_ptr().cast());
+    let rows = dim(ctx, "m", m)?;
+    let (ka, hk) = (i32::from(rate.ka), i32::from(rate.halfk));
     // SAFETY: checked producer planes and disjoint Q8 scratch; GEMM uses the
     // same trellis/output contract as gemm_pf. Both launches share a stream.
     let launched = unsafe {
-        inkwell_exl3_try_pf_fused(trel.as_const_ptr().cast(), input, up, s0, s1, s2,
-            quantized.as_ptr().cast(), scales.as_f32(), output.as_f32(), dim(ctx, "m", m)?,
-            shape.tk, shape.tn, i32::from(rate.ka), i32::from(rate.halfk), staged, stream.raw())
+        if up.is_null() && staged.is_null() {
+            inkwell_exl3_try_had_in_gemm_pf_dp4a(trel.as_const_ptr().cast(), input, s0,
+                output.as_f32(), quantized.as_ptr().cast(), scales.as_f32(), rows,
+                shape.tk, shape.tn, ka, hk, stream.raw())
+        } else {
+            inkwell_exl3_try_pf_fused(trel.as_const_ptr().cast(), input, up, s0, s1, s2,
+                quantized.as_ptr().cast(), scales.as_f32(), output.as_f32(), rows,
+                shape.tk, shape.tn, ka, hk, staged, stream.raw())
+        }
     };
     if launched != 0 { crate::sys::check_launch(ctx)?; }
     Ok(launched != 0)
+}
+
+/// Input Hadamard plus prefill GEMM: `t = had_in(x) @ dec(W)`.
+///
+/// Writes the Hadamard output directly as Q8 when DP4A applies; otherwise runs
+/// [`had_in_pf`] then [`gemm_pf`] through the fp32 plane at the head of `xh`.
+/// The fused path needs `m * k * 5.25` bytes in `xh`.
+///
+/// # Errors
+/// Invalid shape or a CUDA launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+#[allow(clippy::many_single_char_names, reason = "x/t/m/k/n are the GEMM's own dimension names")]
+pub fn had_in_gemm_pf(
+    x: &DeviceSlice, suh: &DeviceSlice, trel: &DeviceSlice, xh: &DeviceSlice, t: &DeviceSlice,
+    w_q8: Option<&DeviceSlice>,
+    m: usize, k: usize, n: usize, rate: Rate, stream: &CudaStream,
+) -> Result<()> {
+    if try_pf_fused(PfInput::Had(x, suh), trel, xh, t, w_q8, m, k, n, rate, stream)? {
+        return Ok(());
+    }
+    had_in_pf(x, suh, xh, m, k, stream)?;
+    gemm_pf(trel, xh, t, m, k, n, rate, stream)
 }

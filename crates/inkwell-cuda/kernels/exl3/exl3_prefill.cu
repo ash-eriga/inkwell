@@ -90,6 +90,19 @@ extern "C" int inkwell_exl3_try_gemm_pf_dp4a(const uint32_t* trel, const float* 
     return 1;
 }
 
+// Input Hadamard straight to row-major Q8 (k a multiple of 128), then the DP4A
+// GEMM: no fp32 xh plane and no separate quantizer launch.
+extern "C" int inkwell_exl3_try_had_in_gemm_pf_dp4a(const uint32_t* trel, const float* x,
+    const uint16_t* suh, float* t, int* q, float* scales, int m, int tk, int tn, int ka, int hk,
+    void* stream) {
+    if (!pf_dp4a_supported()) return 0;
+    const auto st = static_cast<cudaStream_t>(stream);
+    had_in_pf_kernel_q8<<<dim3((tk + 31) / 32, m), 128, 0, st>>>(
+        x, suh, q, reinterpret_cast<float2*>(scales), m, tk * 16, false);
+    launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, st);
+    return 1;
+}
+
 extern "C" int inkwell_exl3_try_pf_fused(const uint32_t* trel, const float* x,
     const float* up, const uint16_t* s0, const uint16_t* s1, const uint16_t* s2,
     int* q, float* scales, float* t, int m, int tk, int tn, int ka, int hk, uint4* w, void* stream) {

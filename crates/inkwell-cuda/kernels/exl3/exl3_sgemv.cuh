@@ -510,6 +510,56 @@ __device__ __forceinline__ void run_selected(const uint32_t* __restrict__ tb, in
 // gets one extra 16-byte slot.
 __host__ __device__ constexpr int sgemv_xpad(int NC) { return NC == 4 ? 20 : NC * 4; }
 
+// M=1 dense loop for the two-load rates (KA = 5, 6) under gemv_s_rate's
+// 32-register budget. Same windows and FFMA order as decode_mac_nc1, with a
+// smaller loop-carried set: w0 folds into the row pointer, one x offset doubles
+// as the loop counter, and the donor shuffles take immediate lane distances.
+// Only lane 0 starts on the last ring word, so only its second word wraps.
+// KA=5's lane 31 gets its own word from shfl_down; its shift is 13, so its
+// windows end inside the first two words and never read the third.
+template <int KA>
+__device__ __forceinline__ void run_dense_nc1_two_ldg(const uint32_t* __restrict__ tb, int tn, int tn_i,
+                                                      int tk_lo, int tk_hi, const float* __restrict__ xs,
+                                                      float& a0, float& a1) {
+    static_assert(is_two_ldg_rate<KA, 0>(), "KA = 5 or 6 only");
+    constexpr int NW = 8 * KA;
+    constexpr int XROW = 4 * sgemv_xpad(1);
+    const int t = static_cast<int>(threadIdx.x) & 31;
+    const uint32_t stride = static_cast<uint32_t>(tn) * NW;
+    const uint32_t* q = tb + static_cast<size_t>(tn_i) * NW
+                           + static_cast<size_t>(tk_lo) * stride + lane_w0<KA, 0>(t);
+    const int next = t == 0 ? 1 - NW : 1;
+    const int o = lane_o<KA, 0>(t);
+    const int end = (tk_hi - tk_lo) * XROW;
+#pragma unroll 1
+    for (int kb = (t & 3) * 4; kb < end; kb += XROW, q += stride) {
+        uint32_t hi, lo;
+        {
+            const uint32_t r0 = __ldg(q);
+            const uint32_t r1 = __ldg(q + next);
+            uint32_t r2;
+            if constexpr (KA == 5) r2 = __shfl_down_sync(0xffffffffu, (t & 3) == 1 ? r1 : r0, 1);
+            else r2 = __shfl_xor_sync(0xffffffffu, r0, 1);
+            hi = __funnelshift_l(r1, r0, o);
+            lo = __funnelshift_l(r2, r1, o);
+        }
+        {
+            const float2 xa = *reinterpret_cast<const float2*>(xs + kb);
+            a0 = fmaf(xa.x, bs_to_f32(mul16_high(hi)), a0);
+            a1 = fmaf(xa.x, bs_to_f32(mul16(win<4 * KA>(hi, lo))), a1);
+            a0 = fmaf(xa.y, bs_to_f32(mul16(win<KA>(hi, lo))), a0);
+            a1 = fmaf(xa.y, bs_to_f32(mul16(win<5 * KA>(hi, lo))), a1);
+        }
+        {
+            const float2 xc = *reinterpret_cast<const float2*>(xs + kb + 2);
+            a0 = fmaf(xc.x, bs_to_f32(mul16(win<2 * KA>(hi, lo))), a0);
+            a1 = fmaf(xc.x, bs_to_f32(mul16(win<6 * KA>(hi, lo))), a1);
+            a0 = fmaf(xc.y, bs_to_f32(mul16(win<3 * KA>(hi, lo))), a0);
+            a1 = fmaf(xc.y, bs_to_f32(mul16(win<7 * KA>(hi, lo))), a1);
+        }
+    }
+}
+
 // Dense variant of the stream core: same decode and per-row FFMA order, but
 // the weight and x pointers advance by the row stride instead of remultiplying
 // the running row index, and each (row, m) block holds NC tokens' four x
@@ -518,6 +568,10 @@ template <int KA, int H, int NC, bool PREFETCH = true>
 __device__ __forceinline__ void run_dense(const uint32_t* __restrict__ tb, int tn, int tn_i,
                                           int tk_lo, int tk_hi, const float* __restrict__ xs,
                                           int xstride, float (&a0)[NC], float (&a1)[NC]) {
+    if constexpr (NC == 1 && is_two_ldg_rate<KA, H>()) {
+        run_dense_nc1_two_ldg<KA>(tb, tn, tn_i, tk_lo, tk_hi, xs, a0[0], a1[0]);
+        return;
+    }
     constexpr int NW = 8 * KA + 4 * H;
     const int t = static_cast<int>(threadIdx.x) & 31;
     const int w0 = lane_w0<KA, H>(t);
@@ -595,7 +649,6 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
         const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
         // prologue: stage this block's k range permuted into lane-group float4
         // order (zero bank conflicts on both store and LDS.128 read) and reduce sum(x).
-        float sx[NC];
     #pragma unroll
         for (int tt = 0; tt < NC; ++tt) {
             float s = 0.f;
@@ -612,16 +665,8 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
     #pragma unroll
             for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
             if ((threadIdx.x & 31) == 0) red[(threadIdx.x >> 5) * NC + tt] = s;
-            sx[tt] = 0.f;  // block-wide value assembled after the barrier
         }
         __syncthreads();
-    #pragma unroll
-        for (int tt = 0; tt < NC; ++tt) {
-            float a = 0.f;
-    #pragma unroll
-            for (int i = 0; i < 8; ++i) a += red[i * NC + tt];
-            sx[tt] = a;
-        }
         const int tn_i = blockIdx.x * 8 + static_cast<int>(threadIdx.x >> 5);
         const bool live = tn_i < tn;
         float a0[NC], a1[NC];
@@ -660,8 +705,13 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
                             + static_cast<size_t>(tn_i) * 16 + static_cast<size_t>(lane >> 2)];
     #pragma unroll
             for (int tt = 0; tt < NC; ++tt) {
-                dst[static_cast<size_t>(tt) * n] = fmaf(kinv, a0[tt], koff * sx[tt]);
-                dst[static_cast<size_t>(tt) * n + 8] = fmaf(kinv, a1[tt], koff * sx[tt]);
+                // red[] is final after the prologue barrier; summing it here
+                // keeps the block sum out of the decode loop's live set.
+                float sx = 0.f;
+    #pragma unroll
+                for (int i = 0; i < 8; ++i) sx += red[i * NC + tt];
+                dst[static_cast<size_t>(tt) * n] = fmaf(kinv, a0[tt], koff * sx);
+                dst[static_cast<size_t>(tt) * n + 8] = fmaf(kinv, a1[tt], koff * sx);
             }
         }
     } else {
