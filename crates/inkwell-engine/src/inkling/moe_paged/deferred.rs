@@ -1,5 +1,5 @@
-//! Host-only upkeep of the `B = 1` paged path (cold admission, zero-copy
-//! promotion, lease reaping, pressure sampling).
+//! Host-only upkeep of the paged decode and verify paths (cold admission,
+//! zero-copy promotion, lease reaping, pressure sampling).
 //!
 //! None of it feeds the current visit, but it takes long enough (blob copies,
 //! page-locking) to leave the GPU idle when it runs before the next visit is

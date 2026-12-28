@@ -75,6 +75,33 @@ pub struct MoeRaggedBuckets<'a> {
     pub h_m_cnt: Option<[usize; 4]>,
 }
 
+/// Optional residency split of the multiplicity buckets, so experts already
+/// in VRAM can launch before the missing ones finish their H2D copy.
+#[derive(Debug, Clone, Copy)]
+pub struct MoeRaggedSplit<'a> {
+    /// Experts awaiting H2D: bit `e` of `.0`, or bit `e - 64` of `.1`.
+    pub miss_mask: (u64, u64),
+    /// `[4]` i32: resident expert count per multiplicity.
+    pub d_hit_cnt: &'a DeviceSlice,
+    /// `[4 * max_u]` i32: resident union indices per multiplicity bucket.
+    pub u_hit_list: &'a DeviceSlice,
+    /// `[4]` i32: missing expert count per multiplicity.
+    pub d_miss_cnt: &'a DeviceSlice,
+    /// `[4 * max_u]` i32: missing union indices per multiplicity bucket.
+    pub u_miss_list: &'a DeviceSlice,
+    /// `[max_u]` u8: 1 when the union entry awaits H2D.
+    pub u_is_miss: &'a DeviceSlice,
+}
+
+/// Side of a [`MoeRaggedSplit`] a launch is restricted to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoeResidency {
+    /// Experts whose weights the GPU can already read.
+    Hit,
+    /// Experts awaiting H2D.
+    Miss,
+}
+
 /// Build the deduplicated MoE expert union (and optionally resolve device pager
 /// slots and issue single-copy fills for unique missing experts).
 ///
@@ -92,10 +119,11 @@ pub fn moe_ragged_build(
     fill_bytes: Option<&DeviceSlice>,
     stream: &CudaStream,
 ) -> Result<()> {
-    moe_ragged_build_bucketed(ids, bsz, max_u, rtab, ttab, meta, None, pager, fill_bytes, stream)
+    moe_ragged_build_bucketed(ids, bsz, max_u, rtab, ttab, meta, None, None, pager, fill_bytes, stream)
 }
 
-/// Build the deduplicated MoE expert union with optional multiplicity buckets.
+/// Build the deduplicated MoE expert union with optional multiplicity buckets
+/// and an optional hit/miss split of those buckets.
 ///
 /// # Errors
 /// Invalid shape or CUDA launch failure.
@@ -108,6 +136,7 @@ pub fn moe_ragged_build_bucketed(
     ttab: &DeviceSlice,
     meta: MoeRaggedMeta<'_>,
     buckets: Option<MoeRaggedBuckets<'_>>,
+    split: Option<MoeRaggedSplit<'_>>,
     pager: Option<MoeRaggedPager<'_>>,
     fill_bytes: Option<&DeviceSlice>,
     stream: &CudaStream,
@@ -117,7 +146,13 @@ pub fn moe_ragged_build_bucketed(
     let max_u_i = dim(ctx, "max_u", max_u)?;
     let d_m_cnt = buckets.map_or(std::ptr::null_mut(), |b| b.d_m_cnt.as_ptr().cast());
     let u_m_list = buckets.map_or(std::ptr::null_mut(), |b| b.u_m_list.as_ptr().cast());
-    // SAFETY: caller sizes every meta buffer for `max_u >= 8 * bsz`.
+    let (miss_lo, miss_hi) = split.map_or((0, 0), |s| s.miss_mask);
+    let hit_cnt = split.map_or(std::ptr::null_mut(), |s| s.d_hit_cnt.as_ptr().cast());
+    let hit_list = split.map_or(std::ptr::null_mut(), |s| s.u_hit_list.as_ptr().cast());
+    let miss_cnt = split.map_or(std::ptr::null_mut(), |s| s.d_miss_cnt.as_ptr().cast());
+    let miss_list = split.map_or(std::ptr::null_mut(), |s| s.u_miss_list.as_ptr().cast());
+    let is_miss = split.map_or(std::ptr::null_mut(), |s| s.u_is_miss.as_ptr());
+    // SAFETY: caller sizes every meta and split buffer for `max_u >= 8 * bsz`.
     unsafe {
         if let Some(p) = pager {
             let n_small_i = dim(ctx, "n_small", p.n_small)?;
@@ -134,7 +169,8 @@ pub fn moe_ragged_build_bucketed(
                 p.tag.as_ptr().cast(), p.cnt.as_ptr().cast(), p.mm_u.as_ptr().cast(),
                 p.cache.as_ptr(), p.region_off, p.small_stride, p.slot_stride, n_small_i, nslots_i,
                 slot_base_i, key_base_i, ring_i, max_u_i, p.pctl.as_ptr().cast(), p.hm.as_ptr().cast(),
-                p.bytes_tab.as_const_ptr().cast(), stream.raw(),
+                p.bytes_tab.as_const_ptr().cast(),
+                miss_lo, miss_hi, hit_cnt, hit_list, miss_cnt, miss_list, is_miss, stream.raw(),
             );
             check(ctx)?;
             if let Some(fb) = fill_bytes {
@@ -155,7 +191,8 @@ pub fn moe_ragged_build_bucketed(
                 meta.u_rows.as_ptr().cast(), meta.u_rates.as_ptr(),
                 std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
                 std::ptr::null_mut(), 0, 0, 0, 0, 0, 0, 0, 0, max_u_i,
-                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), stream.raw(),
+                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(),
+                miss_lo, miss_hi, hit_cnt, hit_list, miss_cnt, miss_list, is_miss, stream.raw(),
             );
             check(ctx)?;
         }
@@ -192,6 +229,8 @@ pub fn moe_ragged_had_in(
 
 /// Ragged MoE gate/up `had_in` filtered to consumers whose expert multiplicity
 /// lies in `m_lo..=m_hi` (enabling `m >= 2` early overlap with `m == 1` H2D).
+/// `only` further restricts it to one side of a [`MoeRaggedSplit`], given that
+/// split's `u_is_miss` flags.
 ///
 /// # Errors
 /// Invalid shape or CUDA launch failure.
@@ -205,10 +244,16 @@ pub fn moe_ragged_had_in_range(
     bsz: usize,
     m_lo: usize,
     m_hi: usize,
+    only: Option<(&DeviceSlice, MoeResidency)>,
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "spec_moe_ragged_had_in_range";
     let b_i = check_b(ctx, bsz)?;
+    let (is_miss, filter) = match only {
+        None => (std::ptr::null(), 0),
+        Some((flags, MoeResidency::Hit)) => (flags.as_const_ptr(), 1),
+        Some((flags, MoeResidency::Miss)) => (flags.as_const_ptr(), 2),
+    };
     if m_lo < 1 || m_hi > 4 || m_lo > m_hi {
         return Err(invalid(ctx, "m range must lie in 1..=4"));
     }
@@ -218,7 +263,7 @@ pub fn moe_ragged_had_in_range(
             fcur_n.as_f32(), meta.u_tok.as_const_ptr().cast(), meta.u_of_c.as_const_ptr().cast(),
             meta.u_off.as_const_ptr().cast(), meta.u_rows.as_const_ptr().cast(),
             xh_g.as_f32(), xh_u.as_f32(), dim(ctx, "k", k)?, b_i,
-            dim(ctx, "m_lo", m_lo)?, dim(ctx, "m_hi", m_hi)?, stream.raw(),
+            dim(ctx, "m_lo", m_lo)?, dim(ctx, "m_hi", m_hi)?, is_miss, filter, stream.raw(),
         );
     }
     check(ctx)

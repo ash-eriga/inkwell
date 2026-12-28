@@ -89,13 +89,14 @@ pub struct InklingEngine {
     sc: Box<Scratch>,
     /// chunked prefill scratch (None when disabled or serial fallback)
     chunk: Option<chunk::ChunkScratch>,
-    /// lazy speculative verifier scratch (None when spec is disabled; 0 VRAM)
+    /// speculative verifier scratch (None when spec is disabled; 0 VRAM)
     spec: Option<Box<spec::SpecState>>,
     /// Speculative decoding runtime configuration (`INKWELL_INK_SPEC*`).
     spec_cfg: mtp::InkSpecConfig,
     /// Host-side prompt-lookup n-gram drafter (`0 MiB` VRAM).
     ngram: ngram::NgramDrafter,
-    /// Optional DSpark MTP drafter (`None` unless `INKWELL_INK_SPEC=mtp|hybrid`).
+    /// Optional DSpark MTP drafter: `INKWELL_INK_SPEC=mtp|hybrid`, or unset
+    /// with `mtp.safetensors` in the checkpoint directory.
     mtp: Option<Box<mtp::MtpDrafter>>,
     /// Checkpoint directory (used for lazy MTP loading).
     #[allow(dead_code, reason = "used by lazy MTP load in tests and runtime")]
@@ -316,6 +317,9 @@ impl InklingEngine {
         self.ngram.clear();
         if let Some(m) = &mut self.mtp {
             m.reset();
+        }
+        if let Some(sp) = &mut self.spec {
+            sp.reset_adaptive();
         }
         self.pos = 0;
         self.swa_base = 0;

@@ -198,8 +198,8 @@ pub(in crate::inkling) fn stage_gu_group(
 }
 
 /// Stage `down` halves for all jobs (`m >= 2` and `m == 1`) while the GPU runs
-/// `sc_moe_t72_m1`, record `pool.ev_dn`, then run deferred `SmartMemory::admit`
-/// and `flush_deferred_promote`.
+/// `gate+up`, and record `pool.ev_dn`. Admissions and promotions are left to
+/// the next `PagedHost::housekeep`, or `finish_deferred` at the end of a round.
 pub(super) fn stage_ragged_paged_down(
     pool: &mut ExpertPool,
     prep: &mut PagedPrep,
@@ -209,7 +209,9 @@ pub(super) fn stage_ragged_paged_down(
         return Ok(());
     }
     let cold = stage_down_group(pool, layer_ix, &mut prep.dn_jobs[..prep.n_dn])?;
-    finish_down_group(pool, layer_ix, &cold);
+    if let HostBacking::Paged(ph) = &mut pool.host {
+        cold.defer(ph, layer_ix, &pool.geom[layer_ix]);
+    }
     Ok(())
 }
 

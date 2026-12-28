@@ -8,18 +8,32 @@ use super::super::InklingEngine;
 use super::{EMB, VOCAB};
 
 impl InklingEngine {
-    /// Propose up to `max_k` draft tokens according to `self.spec_cfg`.
-    /// `seed` has NOT yet been pushed into `self.ngram`.
-    pub(super) fn propose_drafts(&mut self, seed: u32, max_k: usize) -> Result<Vec<u32>> {
-        let cap = max_k.min(self.spec_cfg.max_k).min(SPEC_MAX_B - 1);
-        if cap == 0 || self.spec_cfg.mode == super::super::mtp::SpecMode::Off {
-            return Ok(Vec::new());
+    /// Effective draft cap for the next round, adapting depth on paged mode
+    /// from past-round acceptance unless `INKWELL_INK_SPEC_K` pinned it.
+    fn effective_draft_cap(&self, max_k: usize) -> usize {
+        if self.spec_cfg.mode == super::super::mtp::SpecMode::Off {
+            return 0;
+        }
+        let mut cap = max_k.min(self.spec_cfg.max_k).min(SPEC_MAX_B - 1);
+        if self.pool.is_paged() && !self.spec_cfg.k_explicit {
+            if let Some(sp) = self.spec.as_ref() {
+                cap = cap.min(sp.adaptive_k(cap));
+            }
         }
         let max_ctx_rem = self
             .max_ctx
             .min(self.cfg.ctx_train as usize)
             .saturating_sub(self.pos as usize + 1);
-        let cap = cap.min(max_ctx_rem);
+        cap.min(max_ctx_rem)
+    }
+
+    /// Propose up to `max_k` draft tokens according to `self.spec_cfg`.
+    /// `seed` has NOT yet been pushed into `self.ngram`.
+    pub(super) fn propose_drafts(&mut self, seed: u32, max_k: usize) -> Result<Vec<u32>> {
+        let cap = self.effective_draft_cap(max_k);
+        if cap == 0 {
+            return Ok(Vec::new());
+        }
         if cap == 0 {
             return Ok(Vec::new());
         }
@@ -47,7 +61,7 @@ impl InklingEngine {
         }
         let conf_ths = match self.spec_cfg.mtp_th {
             Some(th) => [th, th, th],
-            None if self.pool.is_paged() => [0.65, 0.75, 0.85],
+            None if self.pool.is_paged() => [0.40, 0.50, 0.60],
             None => [0.0, 0.0, 0.0],
         };
         mtp.propose(
@@ -88,6 +102,9 @@ impl InklingEngine {
         while accepted < drafts.len() && verdicts[accepted] == drafts[accepted] {
             accepted += 1;
         }
+        if let Some(sp) = self.spec.as_mut() {
+            sp.record_acceptance(drafts.len(), accepted);
+        }
         let emit = accepted + 1;
         self.rollback_spec(emit)?;
         self.ngram.extend(&block[..emit]);
@@ -104,9 +121,90 @@ impl InklingEngine {
         Ok(out)
     }
 
-    /// Lossless sampled speculative step: verifies deterministic drafts
-    /// (MTP greedy or n-gram) against the exact target distribution via
-    /// [`inkwell_sampler::SampleDist::one_hot`] + `SampleDist::verify`.
+    /// Propose up to `max_k` sampled drafts together with their exact proposal
+    /// distributions (`SampleDist::one_hot` for deterministic n-gram drafts;
+    /// full `SampleDist` from MTP logits for `SpecMode::Mtp` / `Hybrid`).
+    #[expect(clippy::too_many_arguments, reason = "forwards sampler state to MTP drafter")]
+    fn propose_drafts_sampled(
+        &mut self,
+        seed: u32,
+        max_k: usize,
+        sampler: &inkwell_sampler::Sampler,
+        penalties: &inkwell_sampler::Penalties,
+        recent: &[u32],
+        rng: &mut inkwell_sampler::Rng,
+        scratch: &mut inkwell_sampler::SamplerScratch,
+    ) -> Result<(Vec<u32>, Vec<inkwell_sampler::SampleDist>)> {
+        let cap = self.effective_draft_cap(max_k);
+        if cap == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let one_hot_pair = |ds: Vec<u32>| {
+            let qs = ds.iter().map(|&d| inkwell_sampler::SampleDist::one_hot(d)).collect();
+            (ds, qs)
+        };
+        match self.spec_cfg.mode {
+            super::super::mtp::SpecMode::Off => Ok((Vec::new(), Vec::new())),
+            super::super::mtp::SpecMode::Ngram => Ok(one_hot_pair(self.ngram.propose(seed, cap, false))),
+            super::super::mtp::SpecMode::Mtp => {
+                self.propose_mtp_sampled(seed, cap, sampler, penalties, recent, rng, scratch)
+            }
+            super::super::mtp::SpecMode::Hybrid => {
+                let ng = self.ngram.propose(seed, cap, false);
+                if !ng.is_empty() {
+                    Ok(one_hot_pair(ng))
+                } else {
+                    self.propose_mtp_sampled(seed, cap, sampler, penalties, recent, rng, scratch)
+                }
+            }
+        }
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "forwards sampler state to MTP drafter")]
+    fn propose_mtp_sampled(
+        &mut self,
+        seed: u32,
+        max_k: usize,
+        sampler: &inkwell_sampler::Sampler,
+        penalties: &inkwell_sampler::Penalties,
+        recent: &[u32],
+        rng: &mut inkwell_sampler::Rng,
+        scratch: &mut inkwell_sampler::SamplerScratch,
+    ) -> Result<(Vec<u32>, Vec<inkwell_sampler::SampleDist>)> {
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        if mtp.ctx_pos != self.pos as usize || self.pos == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let conf_ths = match self.spec_cfg.mtp_th {
+            Some(th) => [th, th, th],
+            None => [0.0, 0.0, 0.0],
+        };
+        mtp.propose_sampled(
+            seed,
+            max_k,
+            self.spec_cfg.mtp_nb,
+            conf_ths,
+            &self.ws.embed,
+            self.ws.embed_off,
+            &self.ws.tok_norm,
+            &self.ws.unembed,
+            self.cfg.softcap,
+            sampler,
+            penalties,
+            recent,
+            rng,
+            scratch,
+            &mut self.up,
+            &mut self.down,
+            &self.stream,
+        )
+    }
+
+    /// Lossless sampled speculative step: verifies full-distribution MTP
+    /// drafts (or one-hot n-gram drafts) against the exact target distribution
+    /// via `SampleDist::verify`.
     ///
     /// # Errors
     /// Context exhaustion or CUDA failures.
@@ -124,7 +222,15 @@ impl InklingEngine {
         if max_emit == 0 {
             return Ok(Vec::new());
         }
-        let drafts = self.propose_drafts(seed, max_emit.saturating_sub(1))?;
+        let (drafts, proposals) = self.propose_drafts_sampled(
+            seed,
+            max_emit.saturating_sub(1),
+            sampler,
+            penalties,
+            recent,
+            rng,
+            scratch,
+        )?;
         if drafts.is_empty() {
             let mut logits = self.step_logits(seed)?;
             inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
@@ -133,7 +239,6 @@ impl InklingEngine {
         let mut block = Vec::with_capacity(1 + drafts.len());
         block.push(seed);
         block.extend_from_slice(&drafts);
-        let all_logits = self.verify_block_logits(&block)?;
         let repeat_on = penalties.repeat > 0.0 && (penalties.repeat - 1.0).abs() > f32::EPSILON;
         let use_pen = penalties.last_n != 0
             && (repeat_on || penalties.frequency != 0.0 || penalties.presence != 0.0);
@@ -143,34 +248,39 @@ impl InklingEngine {
             Vec::new()
         };
         let mut row_buf = if use_pen { Vec::with_capacity(VOCAB) } else { Vec::new() };
-        let mut emitted = Vec::with_capacity(block.len());
-        let mut accepted = 0usize;
-        let bonus_or_fix = loop {
-            let row_slice = &all_logits[accepted * VOCAB..(accepted + 1) * VOCAB];
-            let p = if use_pen {
-                row_buf.clear();
-                row_buf.extend_from_slice(row_slice);
-                inkwell_sampler::apply_penalties(&mut row_buf, &hist, penalties);
-                sampler.distribution(&row_buf, scratch)
-            } else {
-                sampler.distribution(row_slice, scratch)
-            };
-            if accepted == drafts.len() {
-                break p.sample(rng);
-            }
-            let d = drafts[accepted];
-            let q = inkwell_sampler::SampleDist::one_hot(d);
-            match p.verify(&q, d, rng) {
-                Ok(()) => {
-                    emitted.push(d);
-                    if use_pen {
-                        hist.push(d);
-                    }
-                    accepted += 1;
+        let (mut emitted, accepted, bonus_or_fix) = self.with_verify_block_logits(&block, |all_logits| {
+            let mut emitted = Vec::with_capacity(block.len());
+            let mut accepted = 0usize;
+            let bonus_or_fix = loop {
+                let row_slice = &all_logits[accepted * VOCAB..(accepted + 1) * VOCAB];
+                let p = if use_pen {
+                    row_buf.clear();
+                    row_buf.extend_from_slice(row_slice);
+                    inkwell_sampler::apply_penalties(&mut row_buf, &hist, penalties);
+                    sampler.distribution(&row_buf, scratch)
+                } else {
+                    sampler.distribution(row_slice, scratch)
+                };
+                if accepted == drafts.len() {
+                    break p.sample(rng);
                 }
-                Err(fix) => break fix,
-            }
-        };
+                let d = drafts[accepted];
+                match p.verify(&proposals[accepted], d, rng) {
+                    Ok(()) => {
+                        emitted.push(d);
+                        if use_pen {
+                            hist.push(d);
+                        }
+                        accepted += 1;
+                    }
+                    Err(fix) => break fix,
+                }
+            };
+            (emitted, accepted, bonus_or_fix)
+        })?;
+        if let Some(sp) = self.spec.as_mut() {
+            sp.record_acceptance(drafts.len(), accepted);
+        }
         let emit = accepted + 1;
         emitted.push(bonus_or_fix);
         self.rollback_spec(emit)?;
@@ -193,6 +303,7 @@ impl InklingEngine {
     ) -> Result<()> {
         let _ = self.stream.synchronize();
         self.spec_cfg.mode = mode;
+        self.spec_cfg.k_explicit = true;
         self.spec_cfg.max_k = max_k.clamp(1, SPEC_MAX_B - 1);
         if matches!(mode, super::super::mtp::SpecMode::Mtp | super::super::mtp::SpecMode::Hybrid)
             && self.mtp.is_none()

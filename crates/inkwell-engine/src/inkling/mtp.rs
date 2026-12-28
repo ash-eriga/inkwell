@@ -15,6 +15,7 @@ mod config;
 mod forward;
 mod load;
 mod safetensors;
+mod sample;
 
 pub(super) use config::{InkSpecConfig, SpecMode};
 pub(super) use load::MtpDrafter;

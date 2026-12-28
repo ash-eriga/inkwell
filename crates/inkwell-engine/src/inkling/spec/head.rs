@@ -47,17 +47,41 @@ impl InklingEngine {
         if bsz == 1 {
             return self.step_logits(tokens[0]);
         }
+        self.with_verify_block_logits(tokens, <[f32]>::to_vec)
+    }
+
+    /// Run `verify_block_inner(tokens, Head::Yes)` and borrow all `bsz * VOCAB`
+    /// softcapped logits directly from the pinned download ring in a single
+    /// stream sync (zero 3.2 MiB host `Vec<f32>` copy).
+    pub(super) fn with_verify_block_logits<T>(
+        &mut self,
+        tokens: &[u32],
+        f: impl FnOnce(&[f32]) -> T,
+    ) -> Result<T> {
+        let bsz = tokens.len();
         self.verify_block_inner(tokens, Head::Yes)?;
         let sp = self.spec.as_ref().expect("spec initialized");
-        let mut out = Vec::with_capacity(bsz * VOCAB);
-        for b in 0..bsz {
-            let row = erng(&sp.logits, b * LOGITS_PAD, VOCAB);
-            let pin = Self::d2h(&mut self.down, &self.stream, &[(&row, VOCAB)])?;
-            out.extend_from_slice(&f32s(&pin.as_slice()[..VOCAB * 4]));
-            self.down.reset();
-        }
+        let rows: Vec<DeviceSlice> = (0..bsz)
+            .map(|b| erng(&sp.logits, b * LOGITS_PAD, VOCAB))
+            .collect();
+        let parts: Vec<(&DeviceSlice, usize)> = rows.iter().map(|r| (r, VOCAB)).collect();
+        let pin = Self::d2h(&mut self.down, &self.stream, &parts)?;
+        let raw = &pin.as_slice()[..bsz * VOCAB * 4];
+        let val = {
+            // SAFETY: pinned CUDA host allocations are >= 256-byte aligned and
+            // every 4-byte pattern produced by the kernel is a valid f32.
+            let (pre, aligned, suf) = unsafe { raw.align_to::<f32>() };
+            if cfg!(target_endian = "little") && pre.is_empty() && suf.is_empty() {
+                f(aligned)
+            } else {
+                let owned = f32s(raw);
+                f(&owned)
+            }
+        };
+        drop(pin);
+        self.down.reset();
         self.up.ring.reset();
-        Ok(out)
+        Ok(val)
     }
     /// Roll back conv states and session position after a verify block of `bsz`
     /// tokens accepted `emit` tokens (`1 <= emit <= bsz`).

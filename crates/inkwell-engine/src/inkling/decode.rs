@@ -341,7 +341,7 @@ impl InklingEngine {
 
     /// Admit and promote the last paged visit's experts now, before a prefill
     /// or verify pass can reuse the staging ring that still holds them.
-    fn finish_deferred_experts(&mut self) {
+    pub(super) fn finish_deferred_experts(&mut self) {
         if let HostBacking::Paged(ph) = &mut self.pool.host {
             ph.finish_deferred();
         }

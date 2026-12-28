@@ -184,6 +184,24 @@ impl Up {
         }
         Ok(slice)
     }
+
+    /// Snapshot the current allocation watermark so a speculative upload batch
+    /// can release its device memory on fallback.
+    pub(super) fn mark(&self) -> usize {
+        self.owned.len()
+    }
+
+    /// Free every device buffer uploaded since `mark`.
+    pub(super) fn rollback(&mut self, mark: usize) {
+        if mark >= self.owned.len() {
+            return;
+        }
+        let _ = self.stream.synchronize();
+        for slice in self.owned.drain(mark..) {
+            // SAFETY: each slice came from `sys::malloc` in `upload`.
+            unsafe { sys::free(slice.as_ptr().cast()) };
+        }
+    }
 }
 
 impl Drop for Up {

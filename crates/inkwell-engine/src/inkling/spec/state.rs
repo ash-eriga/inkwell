@@ -1,7 +1,7 @@
-//! Lazy device workspace (`SpecState`) and setup helpers for `B = 2..=4` verify.
+//! Device workspace (`SpecState`) and setup helpers for `B = 2..=4` verify.
 
 use inkwell_core::{Error, Result};
-use inkwell_cuda::inkling::spec::{MoeRaggedBuckets, MoeRaggedMeta, SPEC_MAX_B};
+use inkwell_cuda::inkling::spec::{MoeRaggedBuckets, MoeRaggedMeta, MoeRaggedSplit, SPEC_MAX_B};
 use inkwell_cuda::{sys, DeviceSlice};
 
 use super::super::scratch::OwnedAllocs;
@@ -9,7 +9,7 @@ use super::super::weights::erng;
 use super::super::InklingEngine;
 use super::{EMB, LOGITS_PAD};
 
-/// Lazy device workspace for bit-exact `B = 2..=4` speculative verification.
+/// Device workspace for bit-exact `B = 2..=4` speculative verification.
 pub(in crate::inkling) struct SpecState {
     pub(super) max_b: usize,
     pub(super) max_u: usize,
@@ -69,6 +69,12 @@ pub(in crate::inkling) struct SpecState {
     pub(super) bs_to_u: DeviceSlice,
     pub(super) d_m_cnt: DeviceSlice,
     pub(super) u_m_list: DeviceSlice,
+    // The same buckets split by residency (`Paged` mode)
+    pub(super) hit_m_cnt: DeviceSlice,
+    pub(super) hit_m_list: DeviceSlice,
+    pub(super) miss_m_cnt: DeviceSlice,
+    pub(super) miss_m_list: DeviceSlice,
+    pub(super) u_is_miss: DeviceSlice,
     pub(super) desc_stage: DeviceSlice,
     pub(super) u_rows: DeviceSlice,
     pub(super) u_rates: DeviceSlice,
@@ -87,12 +93,14 @@ pub(in crate::inkling) struct SpecState {
     pub(super) last_pos0: u32,
     pub(super) last_swa_row0: usize,
     pub(super) last_bsz: usize,
+    /// Per-draft acceptance EMA for paged adaptive depth selection.
+    pub(super) acc_ema: f32,
     pub(super) bytes: usize,
     _allocs: OwnedAllocs,
 }
 
 impl SpecState {
-    fn alloc(
+    pub(super) fn alloc(
         max_b: usize,
         max_ctx: usize,
         n_visits: usize,
@@ -191,6 +199,11 @@ impl SpecState {
             bs_to_u: mem.alloc_i32(max_c)?,
             d_m_cnt: mem.alloc_i32(4)?,
             u_m_list: mem.alloc_i32(4 * max_u)?,
+            hit_m_cnt: mem.alloc_i32(4)?,
+            hit_m_list: mem.alloc_i32(4 * max_u)?,
+            miss_m_cnt: mem.alloc_i32(4)?,
+            miss_m_list: mem.alloc_i32(4 * max_u)?,
+            u_is_miss: mem.alloc_bytes(max_u)?,
             desc_stage: mem.alloc_bytes(max_u * 80)?,
             u_rows: mem.alloc_bytes(max_u * 9 * 8)?,
             u_rates: mem.alloc_bytes(max_u * 6)?,
@@ -202,7 +215,7 @@ impl SpecState {
             xh_d: mem.alloc_f32(max_c * 1152)?,
             t_d: mem.alloc_f32(max_c * EMB)?,
             conv_a_snap, conv_f_snap, conv_kv_snap,
-            last_pos0: 0, last_swa_row0: 0, last_bsz: 0, bytes: 0,
+            last_pos0: 0, last_swa_row0: 0, last_bsz: 0, acc_ema: 0.65, bytes: 0,
             _allocs: mem,
         };
         let bytes = st.total_bytes();
@@ -222,7 +235,9 @@ impl SpecState {
             + self.bs_to_c.len() + self.bs_to_u.len() + self.d_m_cnt.len() + self.u_m_list.len()
             + self.desc_stage.len() + self.u_rows.len() + self.u_rates.len()
             + self.mm_u.len() + self.xh_g.len() + self.xh_u.len() + self.t_g.len() + self.t_u.len()
-            + self.xh_d.len() + self.t_d.len() + self.ids_compact.len();
+            + self.xh_d.len() + self.t_d.len() + self.ids_compact.len()
+            + self.hit_m_cnt.len() + self.hit_m_list.len() + self.miss_m_cnt.len()
+            + self.miss_m_list.len() + self.u_is_miss.len();
         s += self.ref_logits.as_ref().map_or(0, DeviceSlice::len);
         s += self.loopcd_snap.as_ref().map_or(0, DeviceSlice::len);
         s += self.loopcd_weight.as_ref().map_or(0, DeviceSlice::len);
@@ -260,6 +275,34 @@ impl SpecState {
         }
     }
 
+    /// Residency split of [`Self::buckets`] for the experts in `miss_mask`.
+    pub(super) fn split(&self, miss_mask: (u64, u64)) -> MoeRaggedSplit<'_> {
+        MoeRaggedSplit {
+            miss_mask,
+            d_hit_cnt: &self.hit_m_cnt,
+            u_hit_list: &self.hit_m_list,
+            d_miss_cnt: &self.miss_m_cnt,
+            u_miss_list: &self.miss_m_list,
+            u_is_miss: &self.u_is_miss,
+        }
+    }
+
+    pub(super) fn hit_buckets(&self, h_m_cnt: [usize; 4]) -> MoeRaggedBuckets<'_> {
+        MoeRaggedBuckets {
+            d_m_cnt: &self.hit_m_cnt,
+            u_m_list: &self.hit_m_list,
+            h_m_cnt: Some(h_m_cnt),
+        }
+    }
+
+    pub(super) fn miss_buckets(&self, h_m_cnt: [usize; 4]) -> MoeRaggedBuckets<'_> {
+        MoeRaggedBuckets {
+            d_m_cnt: &self.miss_m_cnt,
+            u_m_list: &self.miss_m_list,
+            h_m_cnt: Some(h_m_cnt),
+        }
+    }
+
     pub(super) fn meta(&self) -> MoeRaggedMeta<'_> {
         MoeRaggedMeta {
             d_n_union: &self.d_n_union,
@@ -287,6 +330,68 @@ impl SpecState {
             off += t_len + ctr_len;
         }
         unreachable!("dense slot index 0..6")
+    }
+
+    /// Reset adaptive draft-depth state at the start of a fresh generation.
+    /// Starts at `0.65` (`k = 2`): one clean `2/2` round promotes to `k = 3`
+    /// (`0.776 >= 0.72`) while one rejection drops to `k = 1` (`0.52 < 0.58`).
+    pub(in crate::inkling) fn reset_adaptive(&mut self) {
+        self.acc_ema = 0.65;
+    }
+
+    /// Optimal draft depth `1..=max_k` for paged verification under the
+    /// measured `B = 2..4` cost ratio (`1.00 : 1.24 : 1.39`).
+    pub(super) fn adaptive_k(&self, max_k: usize) -> usize {
+        adaptive_k_from_ema(self.acc_ema, max_k)
+    }
+
+    /// Update per-draft acceptance EMA from a finished round's Bernoulli
+    /// outcomes (`accepted` hits plus 1 miss when `accepted < drafted`).
+    pub(super) fn record_acceptance(&mut self, drafted: usize, accepted: usize) {
+        self.acc_ema = update_acc_ema(self.acc_ema, drafted, accepted);
+    }
+}
+
+pub(super) fn adaptive_k_from_ema(acc_ema: f32, max_k: usize) -> usize {
+    let k = if acc_ema < 0.58 {
+        1
+    } else if acc_ema < 0.72 {
+        2
+    } else {
+        3
+    };
+    k.min(max_k).max(1)
+}
+
+pub(super) fn update_acc_ema(mut acc_ema: f32, drafted: usize, accepted: usize) -> f32 {
+    for _ in 0..accepted {
+        acc_ema = 0.80 * acc_ema + 0.20;
+    }
+    if accepted < drafted {
+        acc_ema *= 0.80;
+    }
+    acc_ema
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::{adaptive_k_from_ema, update_acc_ema};
+
+    #[test]
+    fn adaptive_depth_tracks_acceptance_regimes() {
+        let mut ema = 0.65f32;
+        assert_eq!(adaptive_k_from_ema(ema, 3), 2);
+        // One clean 2/2 round promotes immediately to k = 3.
+        assert_eq!(adaptive_k_from_ema(update_acc_ema(ema, 2, 2), 3), 3);
+        // One rejection drops immediately to k = 1.
+        ema = update_acc_ema(ema, 2, 0);
+        assert_eq!(adaptive_k_from_ema(ema, 3), 1);
+        // High-acceptance structured code climbs back to 3.
+        for _ in 0..4 {
+            ema = update_acc_ema(ema, 2, 2);
+        }
+        assert_eq!(adaptive_k_from_ema(ema, 3), 3);
+        assert_eq!(adaptive_k_from_ema(ema, 2), 2);
     }
 }
 

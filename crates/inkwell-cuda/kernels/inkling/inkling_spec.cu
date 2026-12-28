@@ -597,7 +597,14 @@ __global__ void __launch_bounds__(32) spec_moe_ragged_build(
         int max_u,
         int* __restrict__ pctl,
         unsigned long long* __restrict__ hm,
-        const unsigned long long* __restrict__ bytes_tab) {
+        const unsigned long long* __restrict__ bytes_tab,
+        unsigned long long miss_lo,        // experts 0..63 awaiting H2D
+        unsigned long long miss_hi,        // experts 64..127 awaiting H2D
+        int* __restrict__ d_hit_cnt,       // [4] optional; enables the split
+        int* __restrict__ u_hit_list,      // [4 * max_u]
+        int* __restrict__ d_miss_cnt,      // [4]
+        int* __restrict__ u_miss_list,     // [4 * max_u]
+        unsigned char* __restrict__ u_is_miss) {  // [max_u]
     const int lane = static_cast<int>(threadIdx.x) & 31;
     __shared__ int s_uid[32];
     __shared__ int s_map[32];
@@ -659,6 +666,29 @@ __global__ void __launch_bounds__(32) spec_moe_ragged_build(
                 u_m_list[(m - 1) * max_u + idx] = lane;
             }
             if (lane == 0) d_m_cnt[m - 1] = cnt_m;
+        }
+        __syncwarp();
+    }
+    // Same buckets split by residency, so hits can launch before misses land.
+    if (d_hit_cnt != nullptr) {
+        bool miss = false;
+        if (lane < nu) {
+            const int e = s_uid[lane];
+            miss = (((e < 64 ? miss_lo : miss_hi) >> (e & 63)) & 1ull) != 0ull;
+            u_is_miss[lane] = miss ? 1 : 0;
+        }
+        const unsigned below = (1u << lane) - 1u;
+#pragma unroll
+        for (int m = 1; m <= 4; ++m) {
+            const bool is_m = (lane < nu) && ((m < 4) ? (s_cnt[lane] == m) : (s_cnt[lane] >= 4));
+            const unsigned hit_m = __ballot_sync(0xffffffffu, is_m && !miss);
+            const unsigned miss_m = __ballot_sync(0xffffffffu, is_m && miss);
+            if (is_m && miss) u_miss_list[(m - 1) * max_u + __popc(miss_m & below)] = lane;
+            if (is_m && !miss) u_hit_list[(m - 1) * max_u + __popc(hit_m & below)] = lane;
+            if (lane == 0) {
+                d_hit_cnt[m - 1] = __popc(hit_m);
+                d_miss_cnt[m - 1] = __popc(miss_m);
+            }
         }
         __syncwarp();
     }
@@ -890,7 +920,8 @@ __global__ void spec_moe_ragged_had_in(
     }
 }
 
-// Gate + up had_in filtered by expert multiplicity [m_lo, m_hi].
+// Gate + up had_in filtered by expert multiplicity [m_lo, m_hi] and, when
+// `u_is_miss` is given, by residency (`filter`: 0 = all, 1 = hits, 2 = misses).
 __global__ void spec_moe_ragged_had_in_range(
         const float* __restrict__ fcur_n,    // [B][k]
         const int* __restrict__ u_tok,       // [B*8]
@@ -899,7 +930,8 @@ __global__ void spec_moe_ragged_had_in_range(
         const unsigned long long* __restrict__ u_rows,
         float* __restrict__ xh_g,            // [B*8][k]
         float* __restrict__ xh_u,            // [B*8][k]
-        int k, int m_lo, int m_hi) {
+        int k, int m_lo, int m_hi,
+        const unsigned char* __restrict__ u_is_miss, int filter) {
     const int seg = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (static_cast<int>(threadIdx.x) >> 5);
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int c = static_cast<int>(blockIdx.y);
@@ -909,6 +941,7 @@ __global__ void spec_moe_ragged_had_in_range(
     const int u = u_of_c[c];
     const int m = u_off[u + 1] - u_off[u];
     if (m < m_lo || m > m_hi) return;
+    if (u_is_miss != nullptr && filter != 0 && (u_is_miss[u] != 0) != (filter == 2)) return;
     const int tok = u_tok[c];
     const auto* suh = reinterpret_cast<const uint16_t*>(
         static_cast<uintptr_t>(u_rows[static_cast<size_t>(u) * 9 + (proj ? 4 : 1)]));
@@ -2392,12 +2425,16 @@ void inkwell_spec_moe_ragged_build(
         unsigned long long slot_stride,
         int n_small, int nslots, int slot_base, int key_base, int ring,
         int max_u, int* pctl, unsigned long long* hm,
-        const unsigned long long* bytes_tab, void* stream) {
+        const unsigned long long* bytes_tab,
+        unsigned long long miss_lo, unsigned long long miss_hi,
+        int* d_hit_cnt, int* u_hit_list, int* d_miss_cnt, int* u_miss_list,
+        unsigned char* u_is_miss, void* stream) {
     spec_moe_ragged_build<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
         ids, bsz, rtab, ttab, d_n_union, u_ids, u_off, u_tok, u_slot, u_of_c,
         bs_to_c, bs_to_u, d_m_cnt, u_m_list, u_rows, u_rates, tag, cnt, mm_u, cache,
         region_off, small_stride, slot_stride, n_small, nslots, slot_base,
-        key_base, ring, max_u, pctl, hm, bytes_tab);
+        key_base, ring, max_u, pctl, hm, bytes_tab,
+        miss_lo, miss_hi, d_hit_cnt, u_hit_list, d_miss_cnt, u_miss_list, u_is_miss);
 }
 
 void inkwell_spec_moe_ragged_dp_fill(
@@ -2428,10 +2465,11 @@ void inkwell_spec_moe_ragged_had_in(
 void inkwell_spec_moe_ragged_had_in_range(
         const float* fcur_n, const int* u_tok, const int* u_of_c, const int* u_off,
         const unsigned long long* u_rows, float* xh_g, float* xh_u,
-        int k, int bsz, int m_lo, int m_hi, void* stream) {
+        int k, int bsz, int m_lo, int m_hi,
+        const unsigned char* u_is_miss, int filter, void* stream) {
     const dim3 g(static_cast<unsigned>((k + 511) / 512), static_cast<unsigned>(bsz * 8), 2);
     spec_moe_ragged_had_in_range<<<g, 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        fcur_n, u_tok, u_of_c, u_off, u_rows, xh_g, xh_u, k, m_lo, m_hi);
+        fcur_n, u_tok, u_of_c, u_off, u_rows, xh_g, xh_u, k, m_lo, m_hi, u_is_miss, filter);
 }
 
 void inkwell_spec_moe_ragged_gemv_s(
@@ -2922,6 +2960,11 @@ __global__ void mtp_add_bias_res_k(
     if (i < n) out[i] = ho[i] + bias[i] + res[i];
 }
 
+// Same expression as `ink_softcap`; `cap <= 0` leaves the logit unchanged.
+__device__ __forceinline__ float mtp_softcap(float v, float cap) {
+    return (cap > 0.f) ? cap * tanhf(v / cap) : v;
+}
+
 __device__ __forceinline__ void mtp_online_merge(
         float& m1, int& i1, float& d1, float m2, int i2, float d2) {
     if (d2 == 0.f) return;
@@ -2943,7 +2986,7 @@ __device__ __forceinline__ void mtp_online_merge(
 
 __global__ void __launch_bounds__(256) mtp_argmax_prob_part_k(
         const float* __restrict__ logits,
-        int n,
+        int n, float softcap,
         float* __restrict__ part_val,
         int* __restrict__ part_idx,
         float* __restrict__ part_sum) {
@@ -2970,15 +3013,15 @@ __global__ void __launch_bounds__(256) mtp_argmax_prob_part_k(
             const float vals[4] = {v4.x, v4.y, v4.z, v4.w};
 #pragma unroll
             for (int c = 0; c < 4; ++c) {
-                mtp_online_merge(best, bi, den, vals[c], base + c, 1.f);
+                mtp_online_merge(best, bi, den, mtp_softcap(vals[c], softcap), base + c, 1.f);
             }
         }
         for (int i = (n4 << 2) + gtid; i < n; i += stride) {
-            mtp_online_merge(best, bi, den, __ldg(&logits[i]), i, 1.f);
+            mtp_online_merge(best, bi, den, mtp_softcap(__ldg(&logits[i]), softcap), i, 1.f);
         }
     } else {
         for (int i = gtid; i < n; i += stride) {
-            mtp_online_merge(best, bi, den, __ldg(&logits[i]), i, 1.f);
+            mtp_online_merge(best, bi, den, mtp_softcap(__ldg(&logits[i]), softcap), i, 1.f);
         }
     }
 
@@ -3055,7 +3098,7 @@ __global__ void __launch_bounds__(64) mtp_argmax_prob_merge_k(
 
 __global__ void mtp_argmax_prob_k(
         const float* __restrict__ logits,
-        int n,
+        int n, float softcap,
         int* __restrict__ out_id,
         float* __restrict__ out_prob) {
     __shared__ float s_val[8];
@@ -3067,7 +3110,7 @@ __global__ void mtp_argmax_prob_k(
     float best = -1e30f;
     int bi = 0;
     for (int i = tid; i < n; i += blockDim.x) {
-        const float v = logits[i];
+        const float v = mtp_softcap(logits[i], softcap);
         if (v > best) { best = v; bi = i; }
     }
     for (int o = 16; o > 0; o >>= 1) {
@@ -3090,7 +3133,7 @@ __global__ void mtp_argmax_prob_k(
     __syncthreads();
     const float mx = s_val[0];
     float den = 0.f;
-    for (int i = tid; i < n; i += blockDim.x) den += expf(logits[i] - mx);
+    for (int i = tid; i < n; i += blockDim.x) den += expf(mtp_softcap(logits[i], softcap) - mx);
     for (int o = 16; o > 0; o >>= 1) den += __shfl_xor_sync(0xffffffffu, den, o);
     if (lane == 0) s_sum[wid] = den;
     __syncthreads();
@@ -3175,16 +3218,16 @@ void inkwell_mtp_add_bias_res(
 }
 
 void inkwell_mtp_argmax_prob(
-        const float* logits, int n,
+        const float* logits, int n, float softcap,
         float* part_val, int* part_idx, float* part_sum,
         int* out_id, float* out_prob, void* stream) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     if (part_val != nullptr && part_idx != nullptr && part_sum != nullptr && n >= 1024) {
         constexpr int kParts = 64;
-        mtp_argmax_prob_part_k<<<kParts, 256, 0, st>>>(logits, n, part_val, part_idx, part_sum);
+        mtp_argmax_prob_part_k<<<kParts, 256, 0, st>>>(logits, n, softcap, part_val, part_idx, part_sum);
         mtp_argmax_prob_merge_k<<<1, 64, 0, st>>>(part_val, part_idx, part_sum, kParts, out_id, out_prob);
     } else {
-        mtp_argmax_prob_k<<<1, 256, 0, st>>>(logits, n, out_id, out_prob);
+        mtp_argmax_prob_k<<<1, 256, 0, st>>>(logits, n, softcap, out_id, out_prob);
     }
 }
 

@@ -50,6 +50,9 @@ unsafe extern "C" {
         region_off: u64, small_stride: u64, slot_stride: u64,
         n_small: i32, nslots: i32, slot_base: i32, key_base: i32, ring: i32,
         max_u: i32, pctl: *mut i32, hm: *mut u64, bytes_tab: *const u64,
+        miss_lo: u64, miss_hi: u64,
+        d_hit_cnt: *mut i32, u_hit_list: *mut i32,
+        d_miss_cnt: *mut i32, u_miss_list: *mut i32, u_is_miss: *mut u8,
         stream: crate::sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments)]
@@ -72,7 +75,8 @@ unsafe extern "C" {
     pub(super) fn inkwell_spec_moe_ragged_had_in_range(
         fcur_n: *const f32, u_tok: *const i32, u_of_c: *const i32, u_off: *const i32,
         u_rows: *const u64, xh_g: *mut f32, xh_u: *mut f32,
-        k: i32, bsz: i32, m_lo: i32, m_hi: i32, stream: crate::sys::cudaStream_t,
+        k: i32, bsz: i32, m_lo: i32, m_hi: i32,
+        u_is_miss: *const u8, filter: i32, stream: crate::sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_spec_moe_ragged_gemv_s(
@@ -281,7 +285,7 @@ unsafe extern "C" {
     );
     #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_mtp_argmax_prob(
-        logits: *const f32, n: i32,
+        logits: *const f32, n: i32, softcap: f32,
         part_val: *mut f32, part_idx: *mut i32, part_sum: *mut f32,
         out_id: *mut i32, out_prob: *mut f32,
         stream: crate::sys::cudaStream_t,

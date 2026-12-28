@@ -61,7 +61,7 @@ impl InklingEngine {
         // expert pool sizing and CUDA graph capture.
         CH2_MOE.store(unsafe { inkwell_moe_ch2_init() } == 1, std::sync::atomic::Ordering::Relaxed);
         unsafe { inkwell_aux_init() };
-        let _ = inkwell_cuda::inkling::spec::spec_cubin_init();
+        let spec_cubin = inkwell_cuda::inkling::spec::spec_cubin_init();
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;
         if md.experts.is_empty() {
@@ -357,12 +357,14 @@ impl InklingEngine {
         };
         // Reserved before the pool is sized. ChunkScratch frees its buffers in
         // its own Drop, so they are deliberately not tracked in `mem`.
-        let spec_cfg = super::mtp::InkSpecConfig::from_env();
-        let mtp = if matches!(spec_cfg.mode, super::mtp::SpecMode::Mtp | super::mtp::SpecMode::Hybrid) {
-            let m = super::mtp::MtpDrafter::load(dir, max_ctx, inkwell_cuda::inkling::spec::SPEC_MAX_B, spec_cfg.mtp_nb, &mut up)?;
-            Some(Box::new(m))
-        } else { None };
-        let mtp_bytes = mtp.as_ref().map_or(0, |m| m.vram_bytes);
+        let spec_shape = super::spec::SpecShape {
+            max_ctx,
+            n_visits: cfg.n_visits() as usize,
+            has_loopcd: loopcd.is_some(),
+            has_ref_logits: loopcd.is_some() && !hidden_loopcd,
+        };
+        let super::spec::SpecReserve { cfg: spec_cfg, mtp, spec, bytes: spec_bytes } =
+            super::spec::reserve_spec(dir, spec_shape, spec_cubin, &mut up)?;
         let chunk = if prefill_chunk > 0 { super::chunk_reserve::reserve(&md, prefill_chunk, hidden_loopcd)? } else { None };
         let required_host = required_host_bytes(&md)?;
         let shard_bytes = md.shard_bytes();
@@ -420,7 +422,7 @@ impl InklingEngine {
             kv_conv,
             sc,
             chunk,
-            spec: None,
+            spec,
             spec_cfg,
             ngram: super::ngram::NgramDrafter::new(),
             mtp,
@@ -446,7 +448,7 @@ impl InklingEngine {
             bank_out_active: None,
             bank_next: 0,
             visits: visits_vec,
-            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes + chunk_bytes + mtp_bytes,
+            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes + chunk_bytes + spec_bytes,
             pinned_bytes: pool_host_bytes,
             ev_t0: CudaEvent::timing()?,
             ev_t1: CudaEvent::timing()?,

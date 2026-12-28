@@ -1,9 +1,10 @@
 //! Host-paged (`SmartMemory` desktop mode) expert resolution with:
 //! - Byte-packed 48 MiB circular staging ring (~28 concurrent experts).
 //! - LFU admission gate (`resolve_visit_gated`) weighted by multiplicity.
-//! - Two-stage `m >= 2` early overlap (`ev_gu_hi` -> `had_in(2..4)` +
-//!   `sc_moe_t72_m2/3/4` while `m == 1` misses copy and DMA).
-//! - Deferred `SmartMemory::admit` in `stage_ragged_paged_down`.
+//! - Residency split (`miss_mask`): resident experts launch without waiting for
+//!   any copy, then `m >= 2` misses (`ev_gu_hi`), then `m == 1` misses (`ev_gu`).
+//! - Host upkeep (`PagedHost::housekeep`) overlapped with the pre-MoE graph,
+//!   including the `SmartMemory` admissions the previous visit deferred.
 
 use inkwell_core::{Error, Result};
 use inkwell_cuda::inkling::spec::SpecDescUpdate;
@@ -13,8 +14,6 @@ use super::super::paged_host::{AdmitPolicy, OverflowSlot};
 use super::super::residency::{ExpertPool, HostBacking};
 use super::paged_stage::{desc_entry, stage_gu_group, upload_desc_updates_coalesced, DownJob, H2dJob, MAX_U};
 use crate::inkling_host_pager::SlotPlacement;
-
-pub(super) use super::paged_stage::stage_ragged_paged_down;
 
 /// Zero-heap-alloc preparation result for one paged ragged MoE visit.
 pub(super) struct PagedPrep {
@@ -29,7 +28,13 @@ pub(super) struct PagedPrep {
     pub(super) dn_jobs: [DownJob; MAX_U],
     pub(super) n_ov: usize,
     pub(super) overflows: [OverflowSlot; MAX_U],
+    /// Unique experts per multiplicity `1, 2, 3, >=4`, and the same counts for
+    /// experts readable now (`hit`) or awaiting `pool.h2d` (`miss`).
     pub(super) m_cnt: [usize; 4],
+    pub(super) hit_m_cnt: [usize; 4],
+    pub(super) miss_m_cnt: [usize; 4],
+    /// Experts awaiting `pool.h2d`: bit `e` of `.0`, or bit `e - 64` of `.1`.
+    pub(super) miss_mask: (u64, u64),
 }
 
 /// Resolve routed experts via `resolve_visit_gated`, upload all `desc_updates`
@@ -57,6 +62,10 @@ pub(super) fn prepare_ragged_paged(
         stream.raw(),
     )?;
     route_ev.record(stream)?;
+    // Upkeep needs no expert ids, so it runs while the GPU reaches the router.
+    if let HostBacking::Paged(ph) = &mut pool.host {
+        ph.housekeep()?;
+    }
     route_ev.synchronize()?;
 
     let mut id_freq = [0u8; 128];
@@ -101,16 +110,14 @@ pub(super) fn prepare_ragged_paged(
     let has_any_h2d;
     let mut m1_pending = false;
     let mut dn_pending = false;
+    let mut miss_mask = (0u64, 0u64);
+    let mut miss_m_cnt = [0usize; 4];
 
     {
         let HostBacking::Paged(ph) = &mut pool.host else {
             return Err(Error::Invalid("prepare_ragged_paged called without paged host backing".into()));
         };
         let lgeom = &pool.geom[layer_ix];
-        if let Some(smart) = ph.smart.as_mut() {
-            smart.reap_direct()?;
-            smart.sample(crate::smart_mem::Sample::Throttled);
-        }
 
         // Order: anchor -> shared (m>=2) -> draft_1 -> draft_2+, weighted by multiplicity.
         let mut admit_ids = [0usize; MAX_U];
@@ -220,6 +227,13 @@ pub(super) fn prepare_ragged_paged(
         let mut total_aligned = 0usize;
         let mut n_staged_h2d = 0usize;
         for j in hi_jobs[..n_hi].iter().chain(m1_jobs[..n_m1].iter()) {
+            // `push_h2d` only ever sees `expert < 128`, each at most once.
+            if j.expert < 64 {
+                miss_mask.0 |= 1 << j.expert;
+            } else {
+                miss_mask.1 |= 1 << (j.expert - 64);
+            }
+            miss_m_cnt[usize::from(id_freq[j.expert].clamp(1, 4)) - 1] += 1;
             if !is_direct(j.expert) {
                 total_aligned = total_aligned.saturating_add(lgeom[j.expert].bytes.next_multiple_of(256).max(256));
                 n_staged_h2d += 1;
@@ -293,11 +307,14 @@ pub(super) fn prepare_ragged_paged(
         n_ov,
         overflows,
         m_cnt,
+        hit_m_cnt: std::array::from_fn(|i| m_cnt[i] - miss_m_cnt[i]),
+        miss_m_cnt,
+        miss_mask,
     })
 }
 
 /// Phase 2: stage `gate+up` for Group B (`m == 1` misses) while the GPU runs
-/// `had_in(2..4)` + `sc_moe_t72_m2/m3/m4`, then record `pool.ev_gu`.
+/// the resident experts, then record `pool.ev_gu`.
 pub(super) fn stage_ragged_paged_m1_gu(
     pool: &mut ExpertPool,
     prep: &mut PagedPrep,

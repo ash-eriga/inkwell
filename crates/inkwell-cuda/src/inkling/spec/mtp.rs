@@ -246,12 +246,16 @@ pub fn mtp_add_bias_res(
 /// provided, uses a 64-block `float4` 1-pass online-softmax kernel across all
 /// SMs (~22x faster than single-block fallback).
 ///
+/// `softcap > 0` applies `softcap * tanh(v / softcap)` to each logit as it is
+/// read; `logits` itself is left unchanged.
+///
 /// # Errors
 /// Invalid shape or CUDA launch failure.
 #[allow(clippy::too_many_arguments)]
 pub fn mtp_argmax_prob(
     logits: &DeviceSlice,
     n: usize,
+    softcap: f32,
     parts: Option<(&DeviceSlice, &DeviceSlice, &DeviceSlice)>,
     out_id: &DeviceSlice,
     out_prob: &DeviceSlice,
@@ -266,7 +270,7 @@ pub fn mtp_argmax_prob(
     // and scalar outputs for 1 element each.
     unsafe {
         ffi::inkwell_mtp_argmax_prob(
-            logits.as_f32(), dim(ctx, "n", n)?, pv, pi, ps,
+            logits.as_f32(), dim(ctx, "n", n)?, softcap, pv, pi, ps,
             out_id.as_ptr().cast(), out_prob.as_f32(), stream.raw(),
         );
     }

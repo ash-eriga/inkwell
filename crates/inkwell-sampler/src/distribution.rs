@@ -21,6 +21,12 @@ impl SampleDist {
         self.0.binary_search_by_key(&token, |c| c.0).map_or(0.0, |i| self.0[i].1)
     }
 
+    /// Peak probability mass across the distribution's support.
+    #[must_use]
+    pub fn max_prob(&self) -> f64 {
+        self.0.iter().map(|c| c.1).fold(0.0_f64, f64::max)
+    }
+
     /// Draw a token from this distribution.
     pub fn sample(&self, rng: &mut Rng) -> u32 {
         draw_mass(self.0.iter().copied(), 1.0, rng)
@@ -82,6 +88,33 @@ fn confidence_gate_preserves_two_token_joint() {
     }
     let tvd = observed[0].into_iter().zip(observed[1]).map(|(a,b)| (a-b).abs()).sum::<f64>() / 2.0;
     assert!(tvd < 0.007);
+}
+
+#[test]
+fn pre_draw_confidence_gate_preserves_target_distribution() {
+    let p = SampleDist(vec![(0, 0.30), (1, 0.50), (2, 0.20)]);
+    let q = SampleDist(vec![(0, 0.45), (1, 0.40), (2, 0.15)]);
+    assert!((q.max_prob() - 0.45).abs() < f64::EPSILON);
+    for tau in [0.0, 0.40, 0.50] {
+        let mut rng = Rng::new(77);
+        let mut counts = [0.0_f64; 3];
+        let n = 150_000usize;
+        for _ in 0..n {
+            let tok = if q.max_prob() < tau {
+                p.sample(&mut rng)
+            } else {
+                let d = q.sample(&mut rng);
+                match p.verify(&q, d, &mut rng) {
+                    Ok(()) => d,
+                    Err(fix) => fix,
+                }
+            };
+            counts[tok as usize] += 1.0 / n as f64;
+        }
+        for (got, want) in counts.into_iter().zip([0.30, 0.50, 0.20]) {
+            assert!((got - want).abs() < 0.005, "tau={tau}: got {got}, want {want}");
+        }
+    }
 }
 
 pub(super) fn draw_mass(weights: impl Iterator<Item = (u32, f64)>, sum: f64, rng: &mut Rng) -> u32 {

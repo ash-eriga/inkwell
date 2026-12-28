@@ -9,9 +9,8 @@ use super::super::helpers::{rms_ng, shared_swa_input, ATTN_SCALE};
 use super::super::scratch::position_fits_context;
 use super::super::weights::{bf16_to_f32, erng, f32_bytes};
 use super::super::{Head, InklingEngine};
-use super::paged::{
-    finish_ragged_paged, prepare_ragged_paged, stage_ragged_paged_down, stage_ragged_paged_m1_gu,
-};
+use super::paged::{finish_ragged_paged, prepare_ragged_paged};
+use super::paged_gu::run_paged_gate_up;
 use super::{SpecState, EMB, LOGITS_PAD, VOCAB};
 
 impl InklingEngine {
@@ -121,6 +120,9 @@ impl InklingEngine {
                             &erng(&sp.arg_id, b, 1), &erng(&sp.arg_val, b, 1), VOCAB, 1, &eng.stream)?;
                     }
                 }
+                // The last visit's upkeep overlaps the head, before anything
+                // else can reuse the staging ring.
+                eng.finish_deferred_experts();
                 Ok(())
             };
             if graph_ok {
@@ -406,7 +408,7 @@ impl InklingEngine {
         }
         if let Some(slot) = push_slot { self.block_slots.push(slot); }
 
-        // 6. Ragged deduplicated MoE (byte-packed ring + LFU gate + 2-stage m>=2 early overlap)
+        // 6. Ragged deduplicated MoE (byte-packed ring + LFU gate + resident experts first)
         let vram_stage = self.chunk.as_ref().and_then(|c| c.stage.map(|s| (s, c.stage_slots)));
         let mut paged_prep = if self.pool.is_paged() {
             Some(prepare_ragged_paged(&mut self.pool, &sp.ids_compact, &sp.desc_stage, vram_stage, &self.route_pin, &self.route_ev[0], layer_ix, kv_slot, bsz, &self.stream)?)
@@ -431,24 +433,11 @@ impl InklingEngine {
         });
         let meta = sp.meta();
         let buckets = sp.buckets(paged_prep.as_ref().map(|p| p.m_cnt));
-        sk::moe_ragged_build_bucketed(&sp.ids_compact, bsz, sp.max_u, &rtab, &ttab, meta, Some(buckets), pager,
+        let split = paged_prep.as_ref().map(|p| sp.split(p.miss_mask));
+        sk::moe_ragged_build_bucketed(&sp.ids_compact, bsz, sp.max_u, &rtab, &ttab, meta, Some(buckets), split, pager,
             pager.is_some().then_some(&self.pool.fill_bytes), &self.stream)?;
         let has_any_h2d = if let Some(ref mut prep) = paged_prep {
-            if prep.has_hi_h2d { self.stream.wait_event(&self.pool.ev_gu_hi)?; }
-            let hi_cnt = prep.m_cnt[1] + prep.m_cnt[2] + prep.m_cnt[3];
-            if hi_cnt > 0 {
-                sk::moe_ragged_had_in_range(&sp.fcur_n, meta, &sp.xh_g, &sp.xh_u, EMB, bsz, 2, 4, &self.stream)?;
-                sk::moe_ragged_gemv_s_bucketed_range(meta, Some(buckets), &sp.xh_g, Some(&sp.xh_u), &sp.t_g, Some(&sp.t_u), 144, 72, true, sp.max_u, 2, 4, &self.stream)?;
-            }
-            // Stage `m == 1` gate+up while GPU executes `m >= 2` gate+up.
-            stage_ragged_paged_m1_gu(&mut self.pool, prep, layer_ix)?;
-            if prep.has_m1_h2d { self.stream.wait_event(&self.pool.ev_gu)?; }
-            if prep.m_cnt[0] > 0 {
-                sk::moe_ragged_had_in_range(&sp.fcur_n, meta, &sp.xh_g, &sp.xh_u, EMB, bsz, 1, 1, &self.stream)?;
-                sk::moe_ragged_gemv_s_bucketed_range(meta, Some(buckets), &sp.xh_g, Some(&sp.xh_u), &sp.t_g, Some(&sp.t_u), 144, 72, true, sp.max_u, 1, 1, &self.stream)?;
-            }
-            // Stage `down` halves (plus deferred SmartMemory::admit) while GPU runs `m == 1` gate+up.
-            stage_ragged_paged_down(&mut self.pool, prep, layer_ix)?;
+            run_paged_gate_up(&mut self.pool, prep, sp, layer_ix, bsz, &self.stream)?;
             prep.has_any_h2d
         } else {
             sk::moe_ragged_had_in(&sp.fcur_n, meta, &sp.xh_g, &sp.xh_u, EMB, bsz, &self.stream)?;
