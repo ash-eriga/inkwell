@@ -326,6 +326,15 @@ fn prefill_gemm_matches_f64_all_rates() {
                 let d_xq = c.arena.alloc(m * k * 5 + m * k / 4).expect("xq");
                 let d_split = c.arena.alloc(m * n * 4).expect("split");
                 let d_fused = c.arena.alloc(m * n * 4).expect("fused");
+                let launched = exl3::try_pf_fused(
+                    exl3::PfInput::Had(&d_x, &d_suh), &d_trel, &d_xq, &d_fused, None, m, k, n, rate,
+                    &c.gpu.streams.compute,
+                ).expect("try_pf_fused");
+                assert!(
+                    launched,
+                    "fused prefill fast path did not launch for supported shape {} m={m} tk={tk} tn={tn}",
+                    rate_name(rate)
+                );
                 exl3::had_in_pf(&d_x, &d_suh, &d_xq, m, k, &c.gpu.streams.compute).expect("split had");
                 exl3::gemm_pf(&d_trel, &d_xq, &d_split, m, k, n, rate, &c.gpu.streams.compute).expect("split gemm");
                 exl3::had_in_gemm_pf(&d_x, &d_suh, &d_trel, &d_xq, &d_fused, None, m, k, n, rate,
@@ -353,6 +362,60 @@ fn prefill_gemm_matches_f64_all_rates() {
                     );
                     assert_parity(&want, yr, &format!("prefill {} m={m} tk={tk} tn={tn} row {r}", rate_name(rate)));
                 }
+            }
+        }
+    });
+}
+
+#[test]
+fn had_in_gemm_pf_fallback_matches_f64() {
+    common::with_ctx(|c: &mut Ctx| {
+        let rate = Rate { ka: 4, halfk: false };
+        // m < 16 rejects the fused path; the fp32-only scratch rejects it for a
+        // supported m as well, exercising both fallback triggers.
+        for &(m, tk, tn, with_q8) in &[
+            (8usize, 8usize, 8usize, true),
+            (16usize, 8usize, 8usize, false),
+        ] {
+            let (k, n) = (tk * 16, tn * 16);
+            let trel = trellis(0xFA11 + m as u64, tk, tn, rate);
+            let suh = scales(11, k);
+            let svh = scales(13, n);
+            let d_trel = c.upload_bytes(&by(&trel));
+            let d_suh = c.upload_bytes(&by(&suh));
+            let d_svh = c.upload_bytes(&by(&svh));
+            let mut x = vec![0f32; m * k];
+            for (r, row) in x.chunks_mut(k).enumerate() {
+                row.copy_from_slice(&refops::lcg_f32(0xF00D + r as u64, k));
+            }
+            let d_x = c.upload_f32(&x);
+            let scratch_bytes = if with_q8 { m * k * 5 + m * k / 4 } else { m * k * 4 };
+            let d_xh = c.arena.alloc(scratch_bytes).expect("xh");
+            let d_t = c.arena.alloc(m * n * 4).expect("t");
+            let fused = exl3::try_pf_fused(
+                exl3::PfInput::Had(&d_x, &d_suh), &d_trel, &d_xh, &d_t, None, m, k, n, rate,
+                &c.gpu.streams.compute,
+            ).expect("try_pf_fused");
+            assert!(!fused, "fused path must reject fallback shape m={m} with_q8={with_q8}");
+            exl3::had_in_gemm_pf(
+                &d_x, &d_suh, &d_trel, &d_xh, &d_t, None, m, k, n, rate, &c.gpu.streams.compute,
+            ).expect("had_in_gemm_pf fallback");
+            let d_y = c.arena.alloc(m * n * 4).expect("y");
+            exl3::had_out_pf(&d_t, &d_svh, &d_y, m, n, &c.gpu.streams.compute).expect("had_out_pf");
+            c.gpu.streams.compute.synchronize().expect("sync");
+            let got = c.download_f32(d_y, m * n, &c.gpu.streams.compute);
+            for r in 0..m {
+                let xr = &x[r * k..(r + 1) * k];
+                let want = refops::exl3_mul1_reference(
+                    &trel, tk, tn, usize::from(rate.ka), rate.halfk, xr, &suh, &svh, true,
+                );
+                let yr = &got[r * n..(r + 1) * n];
+                let md = maxdiff(&want, yr);
+                assert!(
+                    md <= 5.0e-4,
+                    "fallback prefill m={m} with_q8={with_q8} row {r}: maxdiff {md:.3e}"
+                );
+                assert_parity(&want, yr, &format!("fallback prefill m={m} with_q8={with_q8} row {r}"));
             }
         }
     });
