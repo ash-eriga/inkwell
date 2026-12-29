@@ -99,6 +99,7 @@ fn pre_draw_confidence_gate_preserves_target_distribution() {
         let mut rng = Rng::new(77);
         let mut counts = [0.0_f64; 3];
         let n = 150_000usize;
+        let inv_n = 1.0 / f64::from(u32::try_from(n).expect("sample count fits u32"));
         for _ in 0..n {
             let tok = if q.max_prob() < tau {
                 p.sample(&mut rng)
@@ -109,7 +110,7 @@ fn pre_draw_confidence_gate_preserves_target_distribution() {
                     Err(fix) => fix,
                 }
             };
-            counts[tok as usize] += 1.0 / n as f64;
+            counts[tok as usize] += inv_n;
         }
         for (got, want) in counts.into_iter().zip([0.30, 0.50, 0.20]) {
             assert!((got - want).abs() < 0.005, "tau={tau}: got {got}, want {want}");

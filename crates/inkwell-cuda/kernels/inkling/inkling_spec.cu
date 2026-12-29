@@ -3528,7 +3528,7 @@ __global__ void __launch_bounds__(256) dflash_q4_g128_gate_up_k(
     for (int r = 0; r < R; ++r) {
         const float g = dflash_sum_pair(yg[r], yu[r], lane);
         const float u = __shfl_xor_sync(0xffffffffu, g, 16);
-        if (lane == 0) act[static_cast<size_t>(r) * n + out] = (g / (1.f + __expf(-g))) * u;
+        if (lane == 0) act[static_cast<size_t>(r) * n + out] = (g / (1.f + expf(-g))) * u;
     }
 }
 
@@ -3702,7 +3702,7 @@ __global__ void __launch_bounds__(128) dflash_gqa_attn_f16_k(
                 // A masked key gets zero weight and leaves the maximum alone.
                 dot = masked ? -INFINITY : dot * INV_SQRT128;
                 const bool up = dot > m_run[r][g];
-                const float e = __expf(-fabsf(dot - m_run[r][g]));
+                const float e = expf(-fabsf(dot - m_run[r][g]));
                 const float keep = up ? e : 1.f;
                 const float add = up ? 1.f : e;
                 m_run[r][g] = up ? dot : m_run[r][g];
@@ -3740,7 +3740,7 @@ __global__ void __launch_bounds__(128) dflash_gqa_attn_f16_k(
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 const float l = s_l[w][r][g];
-                const float e = (l > 0.f) ? __expf(s_m[w][r][g] - mx) : 0.f;
+                const float e = (l > 0.f) ? expf(s_m[w][r][g] - mx) : 0.f;
                 const float4 a = s_acc[w][r][g][lane];
                 den += e * l;
                 s.x += e * a.x;

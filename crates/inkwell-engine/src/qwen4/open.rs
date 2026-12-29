@@ -1,33 +1,42 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, mtp, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent, dfly2};
 
 /// Resolve the DFly2 drafter weights: explicit `INKWELL_Q4_DFLY2_PATH`
 /// (file or directory), else auto-discovery beside the target checkpoint.
+/// Weights outside the selected model tree require an explicit path.
 fn resolve_dfly_path(dir: &std::ffi::OsStr) -> Result<Option<PathBuf>> {
-    if inkwell_core::runtime_config::startup_var("INKWELL_Q4_DFLY2")
-        .is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "none" | "false"))
-    {
-        return Ok(None);
-    }
+    let disabled = inkwell_core::runtime_config::startup_var("INKWELL_Q4_DFLY2")
+        .is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "none" | "false"));
     let env_path = inkwell_core::runtime_config::startup_var("INKWELL_Q4_DFLY2_PATH").ok();
-    if let Some(v) = env_path {
-        if matches!(v.as_str(), "0" | "off" | "none" | "") {
-            return Ok(None);
+    Ok(resolve_dfly_path_from(disabled, env_path.as_deref(), Path::new(dir)))
+}
+
+fn resolve_dfly_path_from(disabled: bool, explicit: Option<&str>, model: &Path) -> Option<PathBuf> {
+    if disabled {
+        return None;
+    }
+    if let Some(v) = explicit {
+        if matches!(v, "0" | "off" | "none" | "") {
+            return None;
         }
         let p = PathBuf::from(v);
         if p.is_dir() {
-            return Ok(Some(p.join("dfly2_qsa_q4.safetensors")));
+            return Some(p.join("dfly2_qsa_q4.safetensors"));
         }
-        return Ok(Some(p));
+        return Some(p);
     }
-    let model = std::path::Path::new(dir);
+    adjacent_dfly_path(model)
+}
+
+/// Auto-discovered drafter weights must live in the selected model tree: the
+/// checkpoint directory itself, or a sibling `qwen4-dfly2-qsa` directory.
+fn adjacent_dfly_path(model: &Path) -> Option<PathBuf> {
     let mut candidates = vec![model.join("dfly2_qsa_q4.safetensors")];
     if let Some(parent) = model.parent() {
         candidates.push(parent.join("qwen4-dfly2-qsa").join("dfly2_qsa_q4.safetensors"));
     }
-    candidates.push(PathBuf::from("/home/ash/models/qwen4-dfly2-qsa/dfly2_qsa_q4.safetensors"));
-    Ok(candidates.into_iter().find(|p| p.is_file()))
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 
@@ -349,5 +358,44 @@ impl Engine {
         engine.gpu.streams.h2d.synchronize()?;
         engine.clear_recurrent_state()?;
         Ok(engine)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_without_adjacent_dfly2_keeps_native_mtp() {
+        let root = std::env::temp_dir().join(format!(
+            "inkwell-dfly2-discovery-{}",
+            std::process::id()
+        ));
+        let model = root.join("checkpoint");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&model).expect("create temp model dir");
+
+        // Neither the checkpoint directory nor its parent has drafter weights:
+        // auto-discovery yields none, so open() leaves DFly2 unloaded and the
+        // engine keeps its native MTP drafter.
+        let discovered = resolve_dfly_path_from(false, None, &model);
+        assert_eq!(discovered, None);
+
+        // An explicit path is still honored for weights outside the model tree.
+        let external = root.join("elsewhere.safetensors");
+        std::fs::write(&external, b"").expect("create dummy weights file");
+        assert_eq!(
+            resolve_dfly_path_from(false, external.to_str(), &model),
+            Some(external.clone())
+        );
+        // Explicit disable wins over any discovery.
+        assert_eq!(resolve_dfly_path_from(true, external.to_str(), &model), None);
+
+        // Adjacent weights inside the checkpoint directory are discovered.
+        let adjacent = model.join("dfly2_qsa_q4.safetensors");
+        std::fs::write(&adjacent, b"").expect("create adjacent dummy weights");
+        assert_eq!(resolve_dfly_path_from(false, None, &model), Some(adjacent));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
