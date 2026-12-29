@@ -110,4 +110,105 @@ unsafe extern "C" {
         pair_stride: i32,
         stream: cudaStream_t,
     );
+    pub(super) fn inkwell_dfly2_rmsnorm_f16g(
+        x: *const f32,
+        gamma: *const f32,
+        y: *mut f32,
+        rows: i32,
+        n: i32,
+        eps: f32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_add_inplace(
+        dst: *mut f32,
+        src: *const f32,
+        n: i32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_add3(
+        out: *mut f32,
+        a: *const f32,
+        b: *const f32,
+        c: *const f32,
+        n: i32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_mtp_slot0(
+        emb: *const f32,
+        fused: *const f32,
+        gate: *const f32,
+        mask: *const f32,
+        x: *mut f32,
+        n: i32,
+        slots: i32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_norm_rope(
+        x: *const f32,
+        gamma: *const f32,
+        freq: *const f64,
+        y: *mut f32,
+        rows: i32,
+        heads: i32,
+        dh: i32,
+        n_rot: i32,
+        pos0: i64,
+        eps: f32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_conf_sigmoid(
+        x: *const f32,
+        w: *const f32,
+        b: *const f32,
+        n: i32,
+        out_prob: *mut f32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_capture_fp16(
+        src: *const core::ffi::c_void,
+        ids: *const i32,
+        dst: *mut core::ffi::c_void,
+        n_ids: i32,
+        src_cells: i32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_capture_nvfp4(
+        src: *const core::ffi::c_void,
+        ids: *const i32,
+        dst: *mut core::ffi::c_void,
+        n_ids: i32,
+        src_cells: i32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_split_qgate(
+        qraw: *const f32,
+        q: *mut f32,
+        gate: *mut f32,
+        rows: i32,
+        heads: i32,
+        dh: i32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_sigmoid(x: *mut f32, n: i32, stream: cudaStream_t);
+    pub(super) fn inkwell_dfly2_cat2(
+        out: *mut f32,
+        a: *const f32,
+        b: *const f32,
+        n: i32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_attn_batch(
+        kv: *const core::ffi::c_void,
+        q: *const f32,
+        total: i32,
+        partial: *mut f32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_attn_combine(
+        partial: *const f32,
+        gate: *const f32,
+        out: *mut f32,
+        rows: i32,
+        stream: cudaStream_t,
+    );
 }

@@ -69,6 +69,10 @@ impl Seats {
         self.free_list.len() == self.slot_owner.len() - self.identity_len
     }
 
+    pub(super) fn identity_through(&self, end: usize) -> bool {
+        self.identity_len >= end && self.is_identity_prefix()
+    }
+
     pub(super) fn is_identity(&self, pos: usize, rows: usize) -> bool {
         let end = pos + rows;
         let ok = end <= self.slot_owner.len()

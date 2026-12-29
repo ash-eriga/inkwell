@@ -57,6 +57,23 @@ pub(crate) fn configured_args(args: &[String], mut cfg: config::UserConfig) -> R
                 }
                 std::env::set_var("INKWELL_Q4_KV_MODE", value);
             }
+            "--dfly2" => {
+                let value = next_val(args, &mut index, "--dfly2")?;
+                match value.as_str() {
+                    "off" | "0" | "none" => {
+                        std::env::set_var("INKWELL_Q4_DFLY2", "0");
+                        std::env::remove_var("INKWELL_Q4_DFLY2_PATH");
+                    }
+                    "auto" | "on" | "1" => {
+                        std::env::remove_var("INKWELL_Q4_DFLY2");
+                        std::env::remove_var("INKWELL_Q4_DFLY2_PATH");
+                    }
+                    _ => {
+                        std::env::remove_var("INKWELL_Q4_DFLY2");
+                        std::env::set_var("INKWELL_Q4_DFLY2_PATH", value);
+                    }
+                }
+            }
             _ => filtered.push(args[index].clone()),
         }
         index += 1;

@@ -103,10 +103,10 @@ __global__ void q4_attn_qk_prep_rows_kernel(const float* __restrict__ qfull,
         double s;
         double c;
         sincos(angle, &s, &c);
-        const float x0 = dst[2 * j];
-        const float x1 = dst[2 * j + 1];
-        dst[2 * j] = (float)((double)x0 * c - (double)x1 * s);
-        dst[2 * j + 1] = (float)((double)x0 * s + (double)x1 * c);
+        const float x0 = dst[j];
+        const float x1 = dst[j + pairs];
+        dst[j] = (float)((double)x0 * c - (double)x1 * s);
+        dst[j + pairs] = (float)((double)x0 * s + (double)x1 * c);
     }
 }
 

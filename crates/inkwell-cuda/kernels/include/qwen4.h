@@ -216,4 +216,31 @@ void inkwell_qwen4_attn_nvfp4_rows(const void*, const int*, const int*, const fl
 void inkwell_qwen4_attn_online_nvfp4_rows(const void*, const int*, const int*, const float*, const float*,
                                         float*, int, int, void*);
 
+// ---- DFly2-QSA drafter primitives (kernels/qwen4/dfly2_qsa.cu) ----
+
+void inkwell_dfly2_rmsnorm_f16g(const float* x, const float* gamma, float* y, int rows,
+                                int n, float eps, void* stream);
+void inkwell_dfly2_add_inplace(float* dst, const float* src, int n, void* stream);
+void inkwell_dfly2_add3(float* out, const float* a, const float* b, const float* c,
+                        int n, void* stream);
+void inkwell_dfly2_mtp_slot0(const float* emb, const float* fused, const float* gate,
+                             const float* mask, float* x, int n, int slots, void* stream);
+void inkwell_dfly2_norm_rope(const float* x, const float* gamma, const double* freq,
+                             float* y, int rows, int heads, int dh, int n_rot,
+                             long long pos0, float eps, void* stream);
+void inkwell_dfly2_conf_sigmoid(const float* x, const float* w, const float* b, int n,
+                                float* out_prob, void* stream);
+void inkwell_dfly2_capture_fp16(const void* src, const int* ids, void* dst, int n_ids,
+                                int src_cells, void* stream);
+void inkwell_dfly2_capture_nvfp4(const void* src, const int* ids, void* dst, int n_ids,
+                                 int src_cells, void* stream);
+void inkwell_dfly2_split_qgate(const float* qraw, float* q, float* gate,
+                               int rows, int heads, int dh, void* stream);
+void inkwell_dfly2_sigmoid(float* x, int n, void* stream);
+void inkwell_dfly2_cat2(float* out, const float* a, const float* b, int n, void* stream);
+void inkwell_dfly2_attn_batch(const void* kv, const float* q, int total,
+                              float* partial, void* stream);
+void inkwell_dfly2_attn_combine(const float* partial, const float* gate,
+                                float* out, int rows, void* stream);
+
 }  // extern "C"

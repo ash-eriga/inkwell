@@ -32,6 +32,7 @@ const SUBCOMMANDS: &[&str] = &["serve", "open", "run", "chat", "bench", "info", 
 const FLAGS: &[&str] = &[
     "--profile",
     "--kv-mode",
+    "--dfly2",
     "--loopcd",
     "--no-loopcd",
     "--loopcd-omega",

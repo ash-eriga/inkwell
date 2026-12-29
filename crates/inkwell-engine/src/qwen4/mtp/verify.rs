@@ -115,14 +115,19 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     crate::qwen4::check_context(e.plan.ctx_cap, pos, 1)?;
     let sampled = sampling.is_some();
     let cap = e.drafts.min(max_drafts).min(e.plan.ctx_cap - pos - 1);
-    let kd = if sampled && e.force_reject {
+    let use_dfly = e.dfly2.is_some();
+    let mut kd = if sampled && e.force_reject {
         0
     } else {
         e.mtp_adaptive.as_ref().map_or(cap, |policy| policy.choose(cap))
     };
-    if e.reclaim_mtp && kd > 0 {
+    if use_dfly && !e.dfly2.as_ref().is_some_and(|d| d.tap_ready) {
+        kd = 0;
+    }
+    if e.reclaim_mtp && kd > 0 && !use_dfly {
         return Err(Error::Invalid("MTP bank was reclaimed at engine startup".to_owned()));
     }
+    let native = !use_dfly;
     let mut proposals = Vec::new();
     let mut drafts: Vec<u32> = Vec::with_capacity(kd);
     let original = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
@@ -130,7 +135,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let (anchored, skip_victims) = after_anchor(original, pos, MTP_KV_POS);
     let backup = e.scratch.all("m_victims");
     let cell = crate::qwen4::state::MTP_CELL;
-    if kd > 0 {
+    if native && kd > 0 {
         crate::qwen4::ple::prefetch_token(&e.w, &e.plan, &e.sess.tokens, &[], t0);
         for j in skip_victims..victims {
             let slot = (original.1 + j) % MTP_KV_POS;
@@ -202,6 +207,12 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         } else {
             draft_chain(e, t0, pos, kd, &mut drafts)?;
         }
+    } else if use_dfly && kd > 0 {
+        crate::qwen4::dfly2::draft_forward(
+            e.dfly2.as_mut().expect("dfly2 drafter"), &e.w, &e.scratch, &e.plan,
+            &mut e.ring, &e.gpu.streams.compute, &e.sess.tokens, t0, pos, kd,
+            e.min_draft_prob, sampling.as_mut(), &mut proposals, &mut drafts,
+        )?;
     }
     let mut rows_tokens = vec![t0];
     rows_tokens.extend_from_slice(&drafts);
@@ -210,7 +221,15 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let mut marks = RowMarks::new(rows);
     let head_mode = if sampling.is_some() { crate::qwen4::step::HeadMode::Logits }
         else { crate::qwen4::step::HeadMode::Argmax };
+    if use_dfly {
+        e.plan.dfly_capture_abs = None;
+        e.plan.dfly_capture_all = true;
+        e.plan.dfly_sel_mask.set(0);
+    }
     e.pass_marked_async(&rows_tokens, pos, &mut marks, head_mode)?;
+    if use_dfly {
+        e.plan.dfly_capture_all = false;
+    }
     let (hits, a, next) = if let Some(mut s) = sampling {
         let n = e.scratch.width("logits");
         let plane = e.scratch.all("logits");
@@ -267,6 +286,11 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         let accepted = if e.force_reject { 0 } else { hits };
         (hits, accepted, verdict[accepted])
     };
+    if let Some(d) = e.dfly2.as_mut() {
+        crate::qwen4::dfly2::capture_tap(
+            d, &e.plan, &e.scratch, &e.gpu.streams.compute, pos + a, a, a,
+        )?;
+    }
     profile::count("groups", 1);
     profile::count("drafts_proposed", actual_kd as u64);
     profile::count("tokens_emitted", (a + 1) as u64);
@@ -285,7 +309,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     }
     defer_fold(e, a);
     e.sess.tokens.extend_from_slice(&rows_tokens[..=a]);
-    if actual_kd > 0 {
+    if native && actual_kd > 0 {
         // Link zero already used the trunk residual. Later links write
         // distinct cells, so rewind around it rather than rebuilding it.
         for j in skip_victims..victim_count(original.2, actual_kd) {
@@ -300,8 +324,10 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             push_cell_impl(e, *d, pos + 1 + j, CellInput::Chain)?;
         }
     }
-    let res = e.scratch.row("res", a);
-    set_res_in(e, &res)?;
+    if native {
+        let res = e.scratch.row("res", a);
+        set_res_in(e, &res)?;
+    }
     let mut emitted = vec![t0];
     emitted.extend_from_slice(&drafts[..a]);
     if kd > 0 {

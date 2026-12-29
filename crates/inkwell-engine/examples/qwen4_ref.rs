@@ -696,17 +696,18 @@ fn softmax(v: &mut [f32]) {
     }
 }
 
-/// Partial rope: adjacent pairs over the first `n_rot` dims of each head,
-/// `freq = base^(-2i / n_rot)`.
+/// Partial NEOX rope: half-split pairs `(i, i + n_rot/2)` over the first `n_rot`
+/// dims of each head, `freq = base^(-2i / n_rot)`.
 fn rope(x: &mut [f32], heads: usize, pos: usize) {
+    let half = N_ROT / 2;
     for h in 0..heads {
         let row = &mut x[h * DH..(h + 1) * DH];
-        for j in 0..N_ROT / 2 {
+        for j in 0..half {
             let angle = (pos as f64) * FREQ_BASE.powf(-2.0 * j as f64 / N_ROT as f64);
             let (s, c) = angle.sin_cos();
-            let (x0, x1) = (f64::from(row[2 * j]), f64::from(row[2 * j + 1]));
-            row[2 * j] = (x0 * c - x1 * s) as f32;
-            row[2 * j + 1] = (x0 * s + x1 * c) as f32;
+            let (x0, x1) = (f64::from(row[j]), f64::from(row[j + half]));
+            row[j] = (x0 * c - x1 * s) as f32;
+            row[j + half] = (x0 * s + x1 * c) as f32;
         }
     }
 }

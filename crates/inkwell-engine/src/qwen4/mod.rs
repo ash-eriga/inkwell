@@ -8,6 +8,7 @@
 //! the drafter and the verify group; [`glue`] holds the fused-glue call
 //! sites.
 
+mod dfly2;
 pub mod glue;
 pub mod moe;
 pub mod mtp;
@@ -138,6 +139,8 @@ pub struct Engine {
     pub h2d_ev: CudaEvent,
     /// per-chunk fill completion events for overlapped `MoE` decode
     pub h2d_evs: Vec<CudaEvent>,
+    /// optional DFly2-QSA INT4 block drafter (replaces the native MTP node)
+    pub(crate) dfly2: Option<dfly2::Dfly2>,
     /// host-pager fills accumulated during the current verify group
     pub(crate) group_fills: std::sync::atomic::AtomicU64,
 }
@@ -210,6 +213,14 @@ pub struct Plan {
     pub graphs: step::GraphCache,
     /// completion event for prefill H2D/compute ordering
     pub(crate) pred_ev: CudaEvent,
+    /// target QSA selection rows captured for the DFly2 tap (one per QSA layer)
+    pub dfly_sel: [DeviceSlice; 5],
+    /// absolute committed row whose QSA selection the next prefill pass captures
+    pub dfly_capture_abs: Option<usize>,
+    /// capture every sparse row of the next pass (true for verify batches)
+    pub dfly_capture_all: bool,
+    /// bitmask of QSA layers whose sparse selection was captured
+    pub dfly_sel_mask: std::cell::Cell<u32>,
 }
 
 /// Session state.

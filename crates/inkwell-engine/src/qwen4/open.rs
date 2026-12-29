@@ -1,4 +1,35 @@
-use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, mtp, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent};
+use std::path::PathBuf;
+
+use super::{Engine, ModelConfig, Result, Error, check_geometry, GpuContext, prefill, vram_ceiling, SCRATCH_CAP, VRAM_RESERVE_MB, perm_budget, mib, PinnedRing, VramArena, Weights, ctx_capacity, build_plan, ExpertSources, MTP_KV_POS, MTP_CELL, MAX_DRAFTS, dp, kv_ram, k, mtp, Pager, moe, Scratch, MAX_ROWS, Sess, Sampler, Penalties, Rng, SamplerScratch, CudaEvent, dfly2};
+
+/// Resolve the DFly2 drafter weights: explicit `INKWELL_Q4_DFLY2_PATH`
+/// (file or directory), else auto-discovery beside the target checkpoint.
+fn resolve_dfly_path(dir: &std::ffi::OsStr) -> Result<Option<PathBuf>> {
+    if inkwell_core::runtime_config::startup_var("INKWELL_Q4_DFLY2")
+        .is_ok_and(|v| matches!(v.as_str(), "0" | "off" | "none" | "false"))
+    {
+        return Ok(None);
+    }
+    let env_path = inkwell_core::runtime_config::startup_var("INKWELL_Q4_DFLY2_PATH").ok();
+    if let Some(v) = env_path {
+        if matches!(v.as_str(), "0" | "off" | "none" | "") {
+            return Ok(None);
+        }
+        let p = PathBuf::from(v);
+        if p.is_dir() {
+            return Ok(Some(p.join("dfly2_qsa_q4.safetensors")));
+        }
+        return Ok(Some(p));
+    }
+    let model = std::path::Path::new(dir);
+    let mut candidates = vec![model.join("dfly2_qsa_q4.safetensors")];
+    if let Some(parent) = model.parent() {
+        candidates.push(parent.join("qwen4-dfly2-qsa").join("dfly2_qsa_q4.safetensors"));
+    }
+    candidates.push(PathBuf::from("/home/ash/models/qwen4-dfly2-qsa/dfly2_qsa_q4.safetensors"));
+    Ok(candidates.into_iter().find(|p| p.is_file()))
+}
+
 
 impl Engine {
     /// Open the Qwen4 checkpoint named by `INKWELL_MODEL` (a directory).
@@ -31,8 +62,10 @@ impl Engine {
         check_geometry(cfg)?;
         let drafts = runtime.qwen4().mtp_drafts;
         let adaptive_mtp = runtime.qwen4().adaptive_mtp && drafts > 0;
-        let reclaim_mtp = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.reclaim_mtp);
-        if reclaim_mtp && drafts > 0 {
+        let policy_reclaim = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.reclaim_mtp);
+        let dfly_path = resolve_dfly_path(dir)?;
+        let reclaim_mtp = policy_reclaim || dfly_path.is_some();
+        if policy_reclaim && dfly_path.is_none() && drafts > 0 {
             return Err(Error::Invalid(
                 "INKWELL_Q4_RECLAIM_MTP requires INKWELL_MTP_DRAFTS=0".to_owned(),
             ));
@@ -97,6 +130,13 @@ impl Engine {
         )?;
         let cap = ctx_capacity();
         let mut plan = build_plan(&w, &mut perm, &mut ring, &gpu, cap, nvfp4, prefill_rows)?;
+        let dfly = if let Some(path) = dfly_path {
+            let d = dfly2::Dfly2::load(&path, &w, &mut perm, &mut ring, &gpu)?;
+            plan.alloc_dfly_sel(&mut perm)?;
+            Some(d)
+        } else {
+            None
+        };
         let mut sources = ExpertSources::build(&w.dir, w.config.n_layer, w.config.n_expert as usize)?;
         let mtp_sources = ExpertSources::build_mtp(&w.dir, w.config.n_expert as usize)?;
         let mtp_geom = w.mtp_expert_geom.clone();
@@ -109,14 +149,21 @@ impl Engine {
         if !reclaim_mtp {
             plan.mtp_bank = perm.alloc(mtp_pool)?;
         }
-        plan.mtp_kv = perm.alloc(MTP_KV_POS * MTP_CELL)?;
+        plan.mtp_kv = if reclaim_mtp {
+            super::plan::empty()
+        } else {
+            perm.alloc(MTP_KV_POS * MTP_CELL)?
+        };
         // The trunk device pager: its device tables come out of `perm`
         // first (the bank takes what remains), then the pinned expert pool
         // is filled so every miss fills in-stream from pinned memory.
         let bank_budget = if nvfp4 {
-            perm.free().saturating_sub(shared_bytes + perm.used().next_multiple_of(256) - perm.used())
+            perm.free().saturating_sub(shared_bytes + perm.used().next_multiple_of(256) - perm.used()
+                + inkwell_cuda::arena::ARENA_ALIGN)
         } else {
-            perm.free().min(1960 * 1024 * 1024 + if reclaim_mtp { mtp_pool } else { 0 })
+            perm.free()
+                .saturating_sub(inkwell_cuda::arena::ARENA_ALIGN)
+                .min(1960 * 1024 * 1024 + if reclaim_mtp { mtp_pool } else { 0 })
         };
         // Five verify rows use the host pager's NP4 + NP1 split.
         // Do not switch pager owners between groups as context trims drafts.
@@ -241,7 +288,7 @@ impl Engine {
             let (free, total) = inkwell_cuda::sys::mem_info()?;
             eprintln!(
                 "memdbg: perm cap {} MiB used {} free {}, bank {} MiB ({} slots x {} KiB), \
-                 mtp_bank {} MiB, scratch {} MiB, device free {} of {} MiB",
+                 mtp_bank {} MiB, dfly2 {} MiB, scratch {} MiB, device free {} of {} MiB",
                 perm_cap / mib(1),
                 perm.used() / mib(1),
                 perm.free() / mib(1),
@@ -249,6 +296,7 @@ impl Engine {
                 plan.bank.len() / plan.slot_bytes.max(1),
                 plan.slot_bytes / 1024,
                 plan.mtp_bank.len() / mib(1),
+                dfly.as_ref().map_or(0, dfly2::Dfly2::bytes) / mib(1),
                 SCRATCH_CAP / mib(1),
                 free / mib(1),
                 total / mib(1),
@@ -291,6 +339,7 @@ impl Engine {
             h2d_evs: (0..moe::MAX_FILL_CHUNKS)
                 .map(|_| CudaEvent::dependency())
                 .collect::<Result<Vec<_>>>()?,
+            dfly2: dfly,
             group_fills: std::sync::atomic::AtomicU64::new(0),
         };
         // The staging stream must be quiet before the event sees first use.

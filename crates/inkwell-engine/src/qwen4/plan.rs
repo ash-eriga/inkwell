@@ -125,10 +125,24 @@ pub(super) fn build_plan(
         shared_bank: None,
         graphs: step::GraphCache::from_env(),
         pred_ev: inkwell_cuda::stream::CudaEvent::dependency()?,
+        dfly_sel: [empty(); 5],
+        dfly_capture_abs: None,
+        dfly_capture_all: false,
+        dfly_sel_mask: std::cell::Cell::new(0),
     })
 }
 
 impl Plan {
+    /// Allocate the persistent per-QSA-layer selection rows used by the
+    /// DFly2 tap when the context is past the dense boundary.
+    pub(super) fn alloc_dfly_sel(&mut self, perm: &mut VramArena) -> Result<()> {
+        let rows = MAX_ROWS + 1;
+        for slot in &mut self.dfly_sel {
+            *slot = perm.alloc(rows * 2056 * 4)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn flush_deltanet_pending(&mut self, stream: &inkwell_cuda::stream::CudaStream) -> Result<()> {
         let mut by_slots: [Vec<(DeviceSlice, DeviceSlice)>; MAX_DRAFTS] = Default::default();
         for st in self.rec.iter_mut().flatten() {
