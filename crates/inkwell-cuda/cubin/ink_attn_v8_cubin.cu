@@ -972,12 +972,22 @@ struct AttnV8State {
     CUfunction prepack = nullptr;
     CUfunction attn_bias = nullptr;
     CUfunction attn_nobias = nullptr;
-    int* work = nullptr;
-    size_t work_words = 0;
     int state = 0;  // 0 uninit, 1 enabled, 2 unavailable
 };
 static AttnV8State g_v8;
 static pthread_mutex_t g_v8_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// Packing scratch is owned per (device, stream) so concurrent launches on
+// different streams never overwrite each other's packed KV. Entries are
+// created on demand and never released (bounded by the stream count).
+constexpr int kMaxWorkspaces = 64;
+struct AttnV8Workspace {
+    int device = -1;
+    cudaStream_t stream = nullptr;
+    int* ptr = nullptr;
+    size_t words = 0;
+};
+static AttnV8Workspace g_v8_workspaces[kMaxWorkspaces];
 
 static int init_locked(bool verbose) {
     if (g_v8.state != 0) return g_v8.state == 1;
@@ -1018,19 +1028,39 @@ static bool env_dp4a_disabled() {
     return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
-static int* ensure_workspace(size_t need_words, cudaStream_t stream) {
-    if (g_v8.work_words >= need_words && g_v8.work != nullptr) return g_v8.work;
-    if (g_v8.work != nullptr) {
-        (void)cudaStreamSynchronize(stream);
-        (void)cudaFree(g_v8.work);
-        g_v8.work = nullptr;
-        g_v8.work_words = 0;
+// Caller holds g_v8_mu, which stays held until both kernels for this launch
+// are enqueued: a concurrent resize then cannot free a buffer before its
+// first launch is submitted. Resizing drains only the owning stream.
+static int* ensure_workspace_locked(size_t need_words, cudaStream_t stream, int device) {
+    AttnV8Workspace* free_slot = nullptr;
+    for (int i = 0; i < kMaxWorkspaces; ++i) {
+        AttnV8Workspace& w = g_v8_workspaces[i];
+        if (w.ptr == nullptr) {
+            if (free_slot == nullptr) free_slot = &w;
+            continue;
+        }
+        if (w.device != device || w.stream != stream) continue;
+        if (w.words >= need_words) return w.ptr;
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return nullptr;
+        int* old = w.ptr;
+        w.ptr = nullptr;
+        w.words = 0;
+        (void)cudaFree(old);
+        int* p = nullptr;
+        if (cudaMalloc(&p, need_words * sizeof(int)) != cudaSuccess) return nullptr;
+        w.device = device;
+        w.stream = stream;
+        w.ptr = p;
+        w.words = need_words;
+        return p;
     }
+    if (free_slot == nullptr) return nullptr;
     int* p = nullptr;
-    const size_t bytes = need_words * sizeof(int);
-    if (cudaMalloc(&p, bytes) != cudaSuccess) return nullptr;
-    g_v8.work = p;
-    g_v8.work_words = need_words;
+    if (cudaMalloc(&p, need_words * sizeof(int)) != cudaSuccess) return nullptr;
+    free_slot->device = device;
+    free_slot->stream = stream;
+    free_slot->ptr = p;
+    free_slot->words = need_words;
     return p;
 }
 
@@ -1064,11 +1094,15 @@ extern "C" int inkwell_attn_v8_launch_ex(
     int n_tiles = (k_end - tile_start * kBn + kBn - 1) / kBn;
     if (n_tiles <= 0) return 0;
 
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
     const size_t need_words = static_cast<size_t>(n_kv_head) * n_tiles * kTileWords;
     pthread_mutex_lock(&g_v8_mu);
-    int* pack = ensure_workspace(need_words, static_cast<cudaStream_t>(stream));
-    pthread_mutex_unlock(&g_v8_mu);
-    if (pack == nullptr) return 0;
+    int* pack = ensure_workspace_locked(need_words, static_cast<cudaStream_t>(stream), dev);
+    if (pack == nullptr) {
+        pthread_mutex_unlock(&g_v8_mu);
+        return 0;
+    }
 
     const __half* kh = static_cast<const __half*>(k);
     const __half* vh = static_cast<const __half*>(v);
@@ -1080,7 +1114,10 @@ extern "C" int inkwell_attn_v8_launch_ex(
         1u,
         128u, 1u, 1u,
         0u, static_cast<CUstream>(stream), kp_pack, nullptr);
-    if (r != CUDA_SUCCESS) return 0;
+    if (r != CUDA_SUCCESS) {
+        pthread_mutex_unlock(&g_v8_mu);
+        return 0;
+    }
 
     const unsigned int gy = static_cast<unsigned int>((C * kGqa + kBm - 1) / kBm);
     void* kp_attn[12] = {
@@ -1095,6 +1132,7 @@ extern "C" int inkwell_attn_v8_launch_ex(
         1u,
         128u, 1u, 1u,
         0u, static_cast<CUstream>(stream), kp_attn, nullptr);
+    pthread_mutex_unlock(&g_v8_mu);
     return (r == CUDA_SUCCESS) ? 1 : 0;
 }
 

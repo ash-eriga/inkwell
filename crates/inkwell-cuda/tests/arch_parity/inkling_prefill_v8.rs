@@ -4,7 +4,7 @@
 use crate::common::{cosine_sqnr, Ctx};
 use crate::refops::{self, f16_to_f64, f64_to_f16};
 use inkwell_cuda::inkling::{self, HEAD_DIM};
-use inkwell_cuda::{sys, CudaEvent};
+use inkwell_cuda::{sys, CudaEvent, CudaStream};
 
 const NH: usize = 24;
 const HKV: usize = 8;
@@ -257,6 +257,77 @@ fn inkling_prefill_v8_extreme_sinks_match_fp64() {
     let v16_const = halves(&v_const);
     run_v8_case("sink 50x K[0] + Const-V=2.0 swa=0", &k16, &v16_const, &q, Some(&bias), c, 0, NH, HKV, cap, 0, &rows, 0.99999, 55.0);
     run_v8_case("sink 50x K[0] + Const-V=2.0 swa=1024", &k16, &v16_const, &q, Some(&bias), c, 0, NH, HKV, cap, 1024, &rows, 0.99999, 55.0);
+}
+
+#[test]
+fn inkling_prefill_v8_concurrent_streams_are_isolated() {
+    crate::common::with_ctx(|c: &mut Ctx| {
+        // Input A needs a smaller packing workspace than input B, so stream B's
+        // first launch exercises a workspace resize while stream A is live.
+        let (ca, posa, capa) = (96usize, 64usize, 512usize);
+        let (cb, posb, capb) = (128usize, 1280usize, 1408usize);
+        let qa = refops::lcg_f32(501, ca * NH * HEAD_DIM);
+        let ka = halves(&refops::lcg_f32(502, HKV * capa * HEAD_DIM));
+        let va = halves(&refops::lcg_f32(503, HKV * capa * HEAD_DIM));
+        let ba = make_bias(504, ca, NH, 0.25);
+        let qb = refops::lcg_f32(511, cb * NH * HEAD_DIM);
+        let kb = halves(&refops::lcg_f32(512, HKV * capb * HEAD_DIM));
+        let vb = halves(&refops::lcg_f32(513, HKV * capb * HEAD_DIM));
+        let bb = make_bias(514, cb, NH, 0.25);
+
+        let kda = c.upload_bytes(&bits_bytes(&ka));
+        let vda = c.upload_bytes(&bits_bytes(&va));
+        let qda = c.upload_f32(&qa);
+        let bda = c.upload_f32(&ba);
+        let kdb = c.upload_bytes(&bits_bytes(&kb));
+        let vdb = c.upload_bytes(&bits_bytes(&vb));
+        let qdb = c.upload_f32(&qb);
+        let bdb = c.upload_f32(&bb);
+        c.gpu.streams.compute.synchronize().expect("uploads");
+
+        let outa_s = c.arena.alloc(ca * NH * HEAD_DIM * 4).expect("alloc outa_s");
+        let outb_s = c.arena.alloc(cb * NH * HEAD_DIM * 4).expect("alloc outb_s");
+        let outa = c.arena.alloc(ca * NH * HEAD_DIM * 4).expect("alloc outa");
+        let outb = c.arena.alloc(cb * NH * HEAD_DIM * 4).expect("alloc outb");
+
+        let serial = |out: &inkwell_cuda::DeviceSlice, kd, vd, qd, bd, count, pos0, cap| {
+            let ok = inkling::prefill_attn_wide_v8(
+                kd, vd, qd, Some(bd), out, count, pos0, NH, cap, 0, SCALE,
+                &c.gpu.streams.compute,
+            )
+            .expect("serial v8 launch");
+            assert!(ok, "ink_attn_v8_cubin must be active");
+        };
+        serial(&outa_s, &kda, &vda, &qda, &bda, ca, posa, capa);
+        serial(&outb_s, &kdb, &vdb, &qdb, &bdb, cb, posb, capb);
+        c.gpu.streams.compute.synchronize().expect("serial sync");
+        let want_a = c.download_f32(outa_s, ca * NH * HEAD_DIM, &c.gpu.streams.compute);
+        let want_b = c.download_f32(outb_s, cb * NH * HEAD_DIM, &c.gpu.streams.compute);
+
+        let s0 = CudaStream::new().expect("stream 0");
+        let s1 = CudaStream::new().expect("stream 1");
+        // Launch both distinct inputs on separate streams without ordering
+        // them, repeating so the kernels overlap on the device.
+        for _ in 0..4 {
+            let ok = inkling::prefill_attn_wide_v8(
+                &kda, &vda, &qda, Some(&bda), &outa, ca, posa, NH, capa, 0, SCALE, &s0,
+            )
+            .expect("concurrent A launch");
+            assert!(ok);
+            let ok = inkling::prefill_attn_wide_v8(
+                &kdb, &vdb, &qdb, Some(&bdb), &outb, cb, posb, NH, capb, 0, SCALE, &s1,
+            )
+            .expect("concurrent B launch");
+            assert!(ok);
+        }
+        s0.synchronize().expect("sync s0");
+        s1.synchronize().expect("sync s1");
+        let got_a = c.download_f32(outa, ca * NH * HEAD_DIM, &s0);
+        let got_b = c.download_f32(outb, cb * NH * HEAD_DIM, &s1);
+
+        assert_eq!(got_a, want_a, "stream A output diverged from its serial reference");
+        assert_eq!(got_b, want_b, "stream B output diverged from its serial reference");
+    });
 }
 
 #[allow(clippy::cast_precision_loss)]

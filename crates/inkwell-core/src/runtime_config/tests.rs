@@ -118,7 +118,7 @@ fn inkling_prefill_macro_is_bounded() {
     assert_eq!(max.inkling().prefill_macro, 64);
     assert!(RuntimeConfig::from_pairs([(key, "0")]).expect_err("below min").to_string().contains(key));
     assert!(RuntimeConfig::from_pairs([(key, "65")]).expect_err("over max").to_string().contains(key));
-    assert!(unknown_env_warnings_from([key]).is_empty());
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }
 
 #[test]
@@ -132,7 +132,7 @@ fn inkling_bounded_swa_defaults_on_and_allows_opt_out() {
     }
     let err = RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch value");
     assert!(err.to_string().contains(key));
-    assert!(unknown_env_warnings_from([key]).is_empty());
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn inkling_pf_moe_dp4a_defaults_on_and_allows_opt_out() {
         assert_eq!(cfg.inkling().pf_moe_dp4a, enabled);
     }
     assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
-    assert!(unknown_env_warnings_from([key]).is_empty());
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }
 
 #[test]
@@ -158,5 +158,5 @@ fn inkling_attn_dp4a_defaults_on_and_allows_opt_out() {
         assert_eq!(cfg.inkling().attention_policy.attn_dp4a, enabled);
     }
     assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
-    assert!(unknown_env_warnings_from([key]).is_empty());
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }
