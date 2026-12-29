@@ -91,7 +91,7 @@ impl LoraAdapter {
         if !user_scale.is_finite() {
             return Err(Error::Invalid(format!("LoRA scale {user_scale} must be finite")));
         }
-        let (weights, source_scale) = resolve_source(path)?;
+        let (weights, source_scale, declared_rank) = resolve_source(path)?;
         let scale = source_scale * user_scale;
         if !scale.is_finite() {
             return Err(Error::Invalid(format!(
@@ -110,6 +110,14 @@ impl LoraAdapter {
                     &weights,
                     &format!("{key} has rank {} in lora_A but {} in lora_B", a.rows, b.cols),
                 ));
+            }
+            if let Some(r) = declared_rank {
+                if a.rows != r {
+                    return Err(bad_file(
+                        &weights,
+                        &format!("{key} has rank {} in the tensors but the config declares r={r}", a.rows),
+                    ));
+                }
             }
             if let Some(pair) = compact(&a, &b, scale) {
                 pairs.insert(key, pair);
@@ -213,16 +221,18 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     })
 }
 
-/// Locate the weights file of `path` and the scale its config declares.
-fn resolve_source(path: &Path) -> Result<(PathBuf, f32)> {
+/// Locate the weights file of `path`, the scale its config declares, and the
+/// PEFT rank when the config states one.
+fn resolve_source(path: &Path) -> Result<(PathBuf, f32, Option<usize>)> {
     if path.is_dir() {
         let (config, weights) = (path.join(PEFT_CONFIG), path.join(PEFT_WEIGHTS));
         if config.is_file() && weights.is_file() {
-            return Ok((weights, peft_scale(&config)?));
+            let (scale, rank) = peft_scale(&config)?;
+            return Ok((weights, scale, Some(rank)));
         }
         let meta = path.join(INKLING_META);
         if meta.is_file() {
-            return Ok((inkling_weights(path)?, meta_scale(&meta)?));
+            return Ok((inkling_weights(path)?, meta_scale(&meta)?, None));
         }
         return Err(bad_file(
             path,
@@ -233,14 +243,15 @@ fn resolve_source(path: &Path) -> Result<(PathBuf, f32)> {
         return Err(bad_file(path, "expected an adapter directory or a .safetensors file"));
     }
     let (config, meta) = (path.with_file_name(PEFT_CONFIG), path.with_file_name(INKLING_META));
-    let scale = if config.is_file() {
-        peft_scale(&config)?
+    let (scale, rank) = if config.is_file() {
+        let (scale, rank) = peft_scale(&config)?;
+        (scale, Some(rank))
     } else if meta.is_file() {
-        meta_scale(&meta)?
+        (meta_scale(&meta)?, None)
     } else {
-        1.0
+        (1.0, None)
     };
-    Ok((path.to_owned(), scale))
+    Ok((path.to_owned(), scale, rank))
 }
 
 /// The weights of an Inkling adapter directory. Control vectors ship in the
@@ -295,7 +306,7 @@ fn meta_scale(path: &Path) -> Result<f32> {
     Ok(number(&read_json(path)?, "scale", path)?.unwrap_or(1.0))
 }
 
-fn peft_scale(path: &Path) -> Result<f32> {
+fn peft_scale(path: &Path) -> Result<(f32, usize)> {
     let config = read_json(path)?;
     if switch(&config, "use_dora", path)? {
         return Err(bad_file(path, "DoRA adapters are not supported"));
@@ -310,11 +321,14 @@ fn peft_scale(path: &Path) -> Result<f32> {
         .and_then(Value::as_u64)
         .and_then(|r| u16::try_from(r).ok())
         .filter(|&r| r > 0)
-        .map(f32::from)
         .ok_or_else(|| bad_file(path, "r must be an integer from 1 to 65535"))?;
+    let rank = usize::from(rank);
+    let rank_f32 = rank as f32;
     let alpha = number(&config, "lora_alpha", path)?
         .ok_or_else(|| bad_file(path, "missing lora_alpha"))?;
-    Ok(if switch(&config, "use_rslora", path)? { alpha / rank.sqrt() } else { alpha / rank })
+    let scale =
+        if switch(&config, "use_rslora", path)? { alpha / rank_f32.sqrt() } else { alpha / rank_f32 };
+    Ok((scale, rank))
 }
 
 /// Which side of a pair a tensor holds.

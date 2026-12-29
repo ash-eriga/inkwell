@@ -71,6 +71,18 @@ fn simple(module: &str) -> Vec<u8> {
     ])
 }
 
+/// A rank-`rank` F32 pair mapping 2 -> 1 for `module`.
+fn simple_rank(module: &str, rank: usize) -> Vec<u8> {
+    let down = format!("{module}.lora_A.weight");
+    let up = format!("{module}.lora_B.weight");
+    let a = f32s(&vec![1.0; rank * 2]);
+    let b = f32s(&vec![1.0; rank]);
+    safetensors(&[
+        (down.as_str(), "F32", vec![rank, 2], a),
+        (up.as_str(), "F32", vec![1, rank], b),
+    ])
+}
+
 fn load_error(path: &Path) -> String {
     LoraAdapter::load(path, 1.0).expect_err("adapter must be rejected").to_string()
 }
@@ -78,7 +90,10 @@ fn load_error(path: &Path) -> String {
 #[test]
 fn peft_directory_applies_plain_and_rslora_scales() {
     let dir = TempDir::new("peft");
-    dir.write("adapter_model.safetensors", simple("base_model.model.model.llm.layers.0.attn.wq_du"));
+    dir.write(
+        "adapter_model.safetensors",
+        simple_rank("base_model.model.model.llm.layers.0.attn.wq_du", 4),
+    );
     for (config, expected) in [
         (json!({"r": 4, "lora_alpha": 8}), 2.0_f32),
         (json!({"r": 4, "lora_alpha": 8, "use_rslora": true}), 4.0),
@@ -142,8 +157,17 @@ fn direct_file_uses_an_optional_sibling_config() {
     assert_eq!(scale(), 1.0_f32.to_bits());
     dir.write("meta.json", r#"{"scale": 3}"#);
     assert_eq!(scale(), 3.0_f32.to_bits());
+    dir.write("adapter_config.json", r#"{"r": 1, "lora_alpha": 2}"#);
+    assert_eq!(scale(), 2.0_f32.to_bits());
+}
+
+#[test]
+fn peft_rank_must_match_the_tensor_rank() {
+    let dir = TempDir::new("rank-mismatch");
+    dir.write("adapter_model.safetensors", simple_rank("layers.0.q", 1));
     dir.write("adapter_config.json", r#"{"r": 2, "lora_alpha": 1}"#);
-    assert_eq!(scale(), 0.5_f32.to_bits());
+    let error = load_error(&dir.0);
+    assert!(error.contains("rank 1") && error.contains("r=2"), "{error}");
 }
 
 #[test]
