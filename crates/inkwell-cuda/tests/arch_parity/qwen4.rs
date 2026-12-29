@@ -2060,11 +2060,22 @@ fn v8_ring_parity(format: KvFormat, label: &str) {
     }
 }
 
+/// Whether the visible device is Pascal (`sm_61`), where the v8 cubin exists.
+/// Off Pascal the v8 module is deliberately disabled and tests exercise the
+/// fallback kernels instead.
+fn v8_pascal_device() -> bool {
+    with_ctx(|ctx| ctx.gpu.info.compute_capability.0 == 6)
+}
+
 #[test]
 #[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
 fn attn_v8_ring_fp16_parity() {
-    if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
-        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    if v8_pascal_device() {
+        if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
+            assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+        }
+    } else {
+        assert!(!q::attn_v8_init(), "v8 cubin must stay disabled off Pascal");
     }
     v8_ring_parity(KvFormat::Fp16, "v8-ring-fp16");
 }
@@ -2072,8 +2083,12 @@ fn attn_v8_ring_fp16_parity() {
 #[test]
 #[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
 fn attn_v8_ring_nvfp4_parity() {
-    if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
-        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    if v8_pascal_device() {
+        if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
+            assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+        }
+    } else {
+        assert!(!q::attn_v8_init(), "v8 cubin must stay disabled off Pascal");
     }
     v8_ring_parity(KvFormat::Nvfp4, "v8-ring-nvfp4");
 }
@@ -2082,8 +2097,12 @@ fn attn_v8_ring_nvfp4_parity() {
 #[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
 fn attn_v8_decode_nvfp4_parity() {
     const SLOTS: usize = 2048;
-    if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
-        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    if v8_pascal_device() {
+        if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
+            assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+        }
+    } else {
+        assert!(!q::attn_v8_init(), "v8 cubin must stay disabled off Pascal");
     }
     let q = lcg_f32(503, 8 * DP4A_ROW);
     let gate: Vec<f32> = lcg_f32(509, 8 * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
@@ -2181,6 +2200,61 @@ fn attn_v8_decode_nvfp4_parity() {
                 });
             }
         }
+    }
+}
+
+#[test]
+fn attn_v8_concurrent_streams_keep_distinct_kv_workspaces() {
+    const SLOTS: usize = 2048;
+    const ROWS: usize = 64;
+    const POS0: usize = 1984;
+    let q_host = lcg_f32(601, ROWS * DP4A_ROW);
+    let gate_host: Vec<f32> =
+        lcg_f32(607, ROWS * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    for (format, label) in [(KvFormat::Fp16, "fp16"), (KvFormat::Nvfp4, "nvfp4")] {
+        let (ka, va) = v8_content(SLOTS, KvContent::Plain);
+        let (kb, vb) = v8_content(SLOTS, KvContent::Sink);
+        let (pack_a, _) = dp4a_cache(format, &ka, &va);
+        let (pack_b, _) = dp4a_cache(format, &kb, &vb);
+        with_ctx(|ctx| {
+            let kva = ctx.upload_bytes(&pack_a);
+            let kvb = ctx.upload_bytes(&pack_b);
+            let qd = upload(ctx, &q_host);
+            let gd = upload(ctx, &gate_host);
+            let idd = ctx.arena.alloc(ROWS * DP4A_STRIDE * 4).expect("ids");
+            let cd = ctx.arena.alloc(ROWS * 4).expect("counts");
+            let out_a = ctx.arena.alloc(ROWS * DP4A_ROW * 4).expect("out a");
+            let out_b = ctx.arena.alloc(ROWS * DP4A_ROW * 4).expect("out b");
+            let launch = |kv: &DeviceSlice,
+                          out: &DeviceSlice,
+                          st: &inkwell_cuda::CudaStream| {
+                match format {
+                    KvFormat::Fp16 => q::attn_dp4a_fp16_rows(
+                        kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st,
+                    ),
+                    KvFormat::Nvfp4 => q::attn_dp4a_nvfp4_rows(
+                        kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st,
+                    ),
+                }
+                .expect("attn_dp4a launch");
+            };
+            let compute = &ctx.gpu.streams.compute;
+            launch(&kva, &out_a, compute);
+            let serial_a = ctx.download_f32(out_a, ROWS * DP4A_ROW, compute);
+            launch(&kvb, &out_b, compute);
+            let serial_b = ctx.download_f32(out_b, ROWS * DP4A_ROW, compute);
+            compute.synchronize().expect("upload sync");
+            let stream_a = inkwell_cuda::CudaStream::new().expect("stream a");
+            let stream_b = inkwell_cuda::CudaStream::new().expect("stream b");
+            for iter in 0..3 {
+                launch(&kva, &out_a, &stream_a);
+                launch(&kvb, &out_b, &stream_b);
+                let got_a = ctx.download_f32(out_a, ROWS * DP4A_ROW, &stream_a);
+                let got_b = ctx.download_f32(out_b, ROWS * DP4A_ROW, &stream_b);
+                assert_close_bits(&serial_a, &got_a, &format!("{label} stream A iter {iter}"));
+                assert_close_bits(&serial_b, &got_b, &format!("{label} stream B iter {iter}"));
+            }
+        });
     }
 }
 

@@ -1672,6 +1672,16 @@ extern const unsigned char ink_q4attnv8_cubin_start[];
 extern const unsigned char ink_q4attnv8_cubin_end[];
 }
 
+static const int Q4V8_MAX_WS = 32;
+
+struct Q4V8Workspace {
+    bool used;
+    int dev;
+    cudaStream_t stream;
+    int* ptr;
+    size_t bytes;
+};
+
 struct Q4V8State {
     CUmodule mod = nullptr;
     CUfunction prepack_fp16 = nullptr;
@@ -1681,8 +1691,7 @@ struct Q4V8State {
     CUfunction decode_nvfp4 = nullptr;
     CUfunction combine_nvfp4 = nullptr;
     int state = 0; // 0 uninit, 1 enabled, 2 disabled
-    int* ws[16] = {};
-    size_t ws_bytes[16] = {};
+    Q4V8Workspace ws[Q4V8_MAX_WS] = {};
 };
 
 static Q4V8State g_v8;
@@ -1754,27 +1763,46 @@ extern "C" int inkwell_q4_attn_v8_init() {
 }
 
 static int* get_workspace_locked(int dev, size_t need, cudaStream_t st) {
-    if (g_v8.ws_bytes[dev] >= need) return g_v8.ws[dev];
+    Q4V8Workspace* slot = nullptr;
+    for (int i = 0; i < Q4V8_MAX_WS; ++i) {
+        Q4V8Workspace& w = g_v8.ws[i];
+        if (w.used && w.dev == dev && w.stream == st) {
+            slot = &w;
+            if (w.bytes >= need) return w.ptr;
+            break;
+        }
+    }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone)
         return nullptr;
     int* fresh = nullptr;
     if (cudaMalloc(&fresh, need) != cudaSuccess || fresh == nullptr) return nullptr;
-    if (g_v8.ws[dev] != nullptr) cudaFree(g_v8.ws[dev]);
-    g_v8.ws[dev] = fresh;
-    g_v8.ws_bytes[dev] = need;
+    if (slot == nullptr) {
+        for (int i = 0; i < Q4V8_MAX_WS; ++i) {
+            if (!g_v8.ws[i].used) {
+                slot = &g_v8.ws[i];
+                break;
+            }
+        }
+        if (slot == nullptr) {
+            cudaFree(fresh);
+            return nullptr;
+        }
+        slot->used = true;
+        slot->dev = dev;
+        slot->stream = st;
+        slot->ptr = fresh;
+        slot->bytes = need;
+        return fresh;
+    }
+    if (slot->ptr != nullptr) {
+        // The previous launch on this stream may still read the old scratch.
+        cudaStreamSynchronize(st);
+        cudaFree(slot->ptr);
+    }
+    slot->ptr = fresh;
+    slot->bytes = need;
     return fresh;
-}
-
-static int* get_workspace(int T_kv, cudaStream_t st) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return nullptr;
-    const size_t n_tiles = static_cast<size_t>((T_kv + 255) / 256);
-    const size_t need = static_cast<size_t>(q4v8::N_HEAD_KV) * n_tiles * q4v8::PackV5_256::TILE_WORDS * sizeof(int);
-    pthread_mutex_lock(&g_ws_mu);
-    int* ptr = get_workspace_locked(dev, need, st);
-    pthread_mutex_unlock(&g_ws_mu);
-    return ptr;
 }
 
 static int launch_ring(bool nvfp4, const void* kv, const float* q, const float* gate,
@@ -1783,26 +1811,37 @@ static int launch_ring(bool nvfp4, const void* kv, const float* q, const float* 
     if (dense < 1 || pos0 < 0 || slots < 1) return 0;
     const int T_kv = (pos0 + dense < slots) ? (pos0 + dense) : slots;
     if (T_kv <= 0) return 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return 0;
+    const size_t n_tiles = static_cast<size_t>((T_kv + 255) / 256);
+    const size_t need = static_cast<size_t>(q4v8::N_HEAD_KV) * n_tiles
+        * q4v8::PackV5_256::TILE_WORDS * sizeof(int);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    int* pack = get_workspace(T_kv, st);
-    if (pack == nullptr) return 0;
+    // Hold the cache lock across both launches so neither a same-stream grow
+    // nor a concurrent stream can free or alias the pack scratch in flight.
+    pthread_mutex_lock(&g_ws_mu);
+    int* pack = get_workspace_locked(dev, need, st);
+    if (pack == nullptr) {
+        pthread_mutex_unlock(&g_ws_mu);
+        return 0;
+    }
 
-    const unsigned int n_tiles = static_cast<unsigned int>((T_kv + 255) / 256);
+    const unsigned int n_tiles_u = static_cast<unsigned int>(n_tiles);
     const unsigned int n_m_blocks = static_cast<unsigned int>((dense + 3) / 4);
 
     CUfunction f_pack = nvfp4 ? g_v8.prepack_nvfp4 : g_v8.prepack_fp16;
     CUfunction f_ring = nvfp4 ? g_v8.ring_nvfp4 : g_v8.ring_fp16;
     int t_arg = T_kv;
     void* kp_pack[3] = {&kv, &pack, &t_arg};
-    if (cuLaunchKernel(f_pack, n_tiles, q4v8::N_HEAD_KV, 1, 128, 1, 1, 0,
-                       reinterpret_cast<CUstream>(st), kp_pack, nullptr) != CUDA_SUCCESS)
-        return 0;
-
-    void* kp_ring[7] = {&q, &gate, &pack, &out, &pos0, &dense, &t_arg};
-    if (cuLaunchKernel(f_ring, n_m_blocks, q4v8::N_HEAD_KV, 1, 128, 1, 1, 0,
-                       reinterpret_cast<CUstream>(st), kp_ring, nullptr) != CUDA_SUCCESS)
-        return 0;
-    return 1;
+    int ok = cuLaunchKernel(f_pack, n_tiles_u, q4v8::N_HEAD_KV, 1, 128, 1, 1, 0,
+                            reinterpret_cast<CUstream>(st), kp_pack, nullptr) == CUDA_SUCCESS;
+    if (ok) {
+        void* kp_ring[7] = {&q, &gate, &pack, &out, &pos0, &dense, &t_arg};
+        ok = cuLaunchKernel(f_ring, n_m_blocks, q4v8::N_HEAD_KV, 1, 128, 1, 1, 0,
+                            reinterpret_cast<CUstream>(st), kp_ring, nullptr) == CUDA_SUCCESS;
+    }
+    pthread_mutex_unlock(&g_ws_mu);
+    return ok ? 1 : 0;
 }
 
 extern "C" int inkwell_q4_attn_v8_dense_fp16(const void* kv, const float* q, const float* gate,
