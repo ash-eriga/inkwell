@@ -1271,21 +1271,29 @@ fn weather_and_time_tools() -> Value {
 }
 
 #[test]
-fn object_tool_choice_keeps_only_the_named_tool() {
+fn object_tool_choice_is_rejected_until_generation_can_force_it() {
     let defs = weather_and_time_tools();
-    let tools = parse_chat_tools(
+    let error = parse_chat_tools(
         Some(&defs),
         Some(&json!({"type":"function","function":{"name":"get_weather"}})),
     )
-    .expect("named tool_choice");
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].tool_type, "function");
-    assert_eq!(tools[0].name, "get_weather");
-    assert_eq!(tools[0].description, "Current weather");
-    assert_eq!(
-        tools[0].parameters,
-        json!({"type":"object","properties":{"city":{"type":"string"}}})
-    );
+    .expect_err("forced named tool_choice");
+    assert!(error.contains("get_weather"), "{error}");
+    assert!(error.contains("not supported"), "{error}");
+}
+
+#[test]
+fn forced_named_tool_choice_is_rejected_before_a_plain_text_completion() {
+    let server = start_server(parsed_chunks(ModelKind::Inkling2Mini, INKLING_VISIBLE_TEXT_FRAGMENTS));
+    for stream in ["", r#","stream":true"#] {
+        let body = chat_body(&format!(
+            r#","tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{"type":"object"}}}}}}],"tool_choice":{{"type":"function","function":{{"name":"get_weather"}}}}{stream}"#
+        ));
+        let (status, _, response) =
+            exchange(server.addr, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, 400, "{response}");
+        assert!(response.contains("forced tool_choice is not supported"), "{response}");
+    }
 }
 
 #[test]

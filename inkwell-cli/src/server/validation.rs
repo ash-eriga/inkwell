@@ -170,8 +170,9 @@ fn parse_named_tool_choice(choice: &Map<String, Value>) -> Result<&str, String> 
 
 /// Resolve `tools` and `tool_choice` into the tools offered to the model.
 ///
-/// An object-form `tool_choice` narrows the result to the one function it names.
-/// Like `"required"`, it does not force the model to emit a call.
+/// An object-form `tool_choice` forces a named call, which generation cannot
+/// enforce: narrowing the offered list still lets plain text succeed. Reject
+/// it rather than silently behave like `"auto"`.
 pub(super) fn parse_chat_tools(
     tools: Option<&Value>,
     tool_choice: Option<&Value>,
@@ -194,11 +195,12 @@ pub(super) fn parse_chat_tools(
             "tool_choice names function '{name}', but tools is missing or empty"
         ));
     }
-    specs
-        .into_iter()
-        .find(|spec| spec.name == name)
-        .map(|spec| vec![spec])
-        .ok_or_else(|| format!("tool_choice names function '{name}', which is not defined in tools"))
+    if !specs.iter().any(|spec| spec.name == name) {
+        return Err(format!("tool_choice names function '{name}', which is not defined in tools"));
+    }
+    Err(format!(
+        "tool_choice names function '{name}', but forced tool_choice is not supported; use \"auto\" or \"none\""
+    ))
 }
 
 /// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
