@@ -307,6 +307,9 @@ impl Engine {
         } else {
             w.config.n_layer as usize * w.config.n_expert_used as usize
         };
+        // DFly2 always runs its full 8-slot trunk pass; its fixed depth policy
+        // lives in `mtp::group_impl` rather than the native MTP fill model.
+        let adaptive_dfly = adaptive_mtp && dfly.is_none();
         let mut engine = Self {
             w,
             gpu,
@@ -330,7 +333,7 @@ impl Engine {
             mtp_embed_cache: vec![None; 8192],
             samp_scratch: SamplerScratch::new(64),
             drafts,
-            mtp_adaptive: adaptive_mtp.then(|| mtp::Adaptive::new(drafts, fill_draws_per_row)),
+            mtp_adaptive: adaptive_dfly.then(|| mtp::Adaptive::new(drafts, fill_draws_per_row)),
             min_draft_prob: runtime.qwen4().mtp_policy.min_draft_prob,
             reclaim_mtp,
             prefill_rows,

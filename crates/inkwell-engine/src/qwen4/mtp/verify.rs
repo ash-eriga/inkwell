@@ -118,6 +118,11 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let use_dfly = e.dfly2.is_some();
     let mut kd = if sampled && e.force_reject {
         0
+    } else if use_dfly {
+        // DFly2's 8-slot trunk pass is fixed-cost and its correction cost is
+        // per slot; live sweeps of depths 1..4 peak at 3 on this target (the
+        // fourth verify row costs more than its acceptance returns).
+        cap.min(3)
     } else {
         e.mtp_adaptive.as_ref().map_or(cap, |policy| policy.choose(cap))
     };
@@ -211,7 +216,9 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         crate::qwen4::dfly2::draft_forward(
             e.dfly2.as_mut().expect("dfly2 drafter"), &e.w, &e.scratch, &e.plan,
             &mut e.ring, &e.gpu.streams.compute, &e.sess.tokens, t0, pos, kd,
-            e.min_draft_prob, sampling.as_mut(), &mut proposals, &mut drafts,
+            // The DFly2 trunk already paid for every slot, so a low-probability
+            // early stop only drops useful verify rows.
+            0.0, sampling.as_mut(), &mut proposals, &mut drafts,
         )?;
     }
     let mut rows_tokens = vec![t0];
