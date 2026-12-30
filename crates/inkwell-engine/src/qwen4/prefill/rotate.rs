@@ -75,6 +75,12 @@ pub(super) fn try_run_rotating_layer(
     let Some(split_tile) = split_plan(e, &tile_list, block.end, pos0, rows, layer, slab.len()) else {
         return Ok(false);
     };
+    // If a prefix checkpoint falls inside the rotating slice before the block's
+    // end, bypass rotation so attention state is never advanced past `at` before
+    // `capture_layer` snapshots it.
+    if capture.as_deref().is_some_and(|&(_, at)| at > pos0 + tile_list[split_tile].1 && at < pos0 + block.end) {
+        return Ok(false);
+    }
     let scan = block.len() > rows;
     for &(tile, i) in &tile_list[..split_tile] {
         check_cancelled(e, cancelled)?;
