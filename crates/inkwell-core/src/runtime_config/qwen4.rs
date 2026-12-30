@@ -87,6 +87,20 @@ fn prefix_slots_default_to_one_and_are_bounded() {
 }
 
 #[test]
+fn rotating_kv_slab_is_on_by_default_and_can_be_disabled() {
+    use super::RuntimeConfig;
+    let key = "INKWELL_Q4_KV_ROTATE_SLAB";
+    let defaults = RuntimeConfig::from_pairs([] as [(&str, &str); 0]).unwrap();
+    assert!(defaults.qwen4().kv_rotate_slab);
+    let disabled = RuntimeConfig::from_pairs([(key, "0")]).unwrap();
+    assert!(!disabled.qwen4().kv_rotate_slab);
+    let enabled = RuntimeConfig::from_pairs([(key, "1")]).unwrap();
+    assert!(enabled.qwen4().kv_rotate_slab);
+    let err = RuntimeConfig::from_pairs([(key, "off")]).expect_err("malformed switch").to_string();
+    assert!(err.contains(key));
+}
+
+#[test]
 fn draft_probability_bounds() {
     use super::RuntimeConfig;
     let key = "INKWELL_Q4_MTP_MIN_PROB";
@@ -188,6 +202,10 @@ pub struct Qwen4ConfigPolicy {
     /// Int8 DP4A kernels for online prefill attention (default on; set
     /// `INKWELL_Q4_ATTN_DP4A=0` to use the FP32 online kernels).
     pub attn_dp4a: bool,
+    /// Rotate one full NVFP4 KV layer through dead FFN scratch during tiled
+    /// prefill once seats overflow (default on; set `INKWELL_Q4_KV_ROTATE_SLAB=0`
+    /// to force wave-by-wave seat paging).
+    pub kv_rotate_slab: bool,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
@@ -242,5 +260,7 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                 hc_norm_f32: input.switch("INKWELL_Q4_HC_NORM_F32")?,
                 attn_dp4a: !present("INKWELL_Q4_ATTN_DP4A")
                     || input.switch("INKWELL_Q4_ATTN_DP4A")?,
+                kv_rotate_slab: !present("INKWELL_Q4_KV_ROTATE_SLAB")
+                    || input.switch("INKWELL_Q4_KV_ROTATE_SLAB")?,
             })
 }

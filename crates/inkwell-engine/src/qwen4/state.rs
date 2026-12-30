@@ -101,6 +101,7 @@ impl Plane {
 #[derive(Debug)]
 pub struct Scratch {
     planes: Vec<(&'static str, Plane)>,
+    dead_ffn_slab: Option<DeviceSlice>,
 }
 
 /// `(plane, row elements, element bytes)` triples for the decode scratch.
@@ -229,6 +230,8 @@ impl Scratch {
         omit_moe_dn: bool,
     ) -> Result<(Self, usize)> {
         let mut offset = 0usize;
+        let mut ffn_start = None;
+        let mut ffn_end = None;
         let specs = Self::tiled_specs(rows)
             .filter(|(name, _, _)| !(omit_moe_dn && *name == "moe_dn"))
             .map(|(name, elems, eb)| {
@@ -249,12 +252,29 @@ impl Scratch {
                 };
                 (name, elems, eb)
             });
-        let scratch = Self::from_specs(rows, specs, |bytes| {
+        let mut scratch = Self::from_specs(rows, specs, |name, bytes| {
             let start = offset.next_multiple_of(inkwell_cuda::arena::ARENA_ALIGN);
+            if name == "router" {
+                ffn_start = Some(start);
+            }
             offset = start + bytes;
+            if name == "xd" {
+                ffn_end = Some(offset);
+            }
             Ok(slice.range(start, bytes))
         })?;
+        scratch.dead_ffn_slab = ffn_start.zip(ffn_end).and_then(|(start, end)| {
+            let cells = (end.saturating_sub(start)) / k::KV_NVFP4_CELL_BYTES;
+            (cells > 0).then(|| slice.range(start, cells * k::KV_NVFP4_CELL_BYTES))
+        });
         Ok((scratch, offset))
+    }
+
+    /// Contiguous range spanning the FFN-only planes (`router..=xd`), idle
+    /// throughout the attention half of a tiled prefill layer and aligned to
+    /// exact NVFP4 KV cell boundaries.
+    pub(super) fn dead_ffn_slab(&self) -> Option<DeviceSlice> {
+        self.dead_ffn_slab
     }
 
     pub(super) fn set_res(&mut self, res: DeviceSlice) {
@@ -271,17 +291,17 @@ impl Scratch {
     /// # Errors
     /// [`Error::Invalid`] when the arena is full.
     pub fn new(arena: &mut inkwell_cuda::arena::VramArena, rows: usize) -> Result<Self> {
-        Self::from_specs(rows, plane_specs(rows), |bytes| arena.alloc(bytes))
+        Self::from_specs(rows, plane_specs(rows), |_name, bytes| arena.alloc(bytes))
     }
 
     fn from_specs(
         rows: usize,
         specs: impl IntoIterator<Item = (&'static str, usize, usize)>,
-        mut alloc: impl FnMut(usize) -> Result<DeviceSlice>,
+        mut alloc: impl FnMut(&'static str, usize) -> Result<DeviceSlice>,
     ) -> Result<Self> {
         let mut planes = Vec::new();
         for (name, elems, eb) in specs {
-            let s = alloc(elems * eb)?;
+            let s = alloc(name, elems * eb)?;
             planes.push((
                 name,
                 Plane {
@@ -292,7 +312,7 @@ impl Scratch {
                 },
             ));
         }
-        Ok(Self { planes })
+        Ok(Self { planes, dead_ffn_slab: None })
     }
 
     fn find(&self, name: &str) -> &Plane {
@@ -450,35 +470,4 @@ impl RowMarks {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{nky_for_shape, nky_scratch_cap};
-
-    #[test]
-    fn nky_preserves_pascal_baseline_and_respects_scratch_caps() {
-        let shapes = [
-            (2048, 248_320, 1),
-            (2048, 32_768, 1),
-            (2048, 8192, 2),
-            (2048, 4096, 2),
-            (4096, 2048, 2),
-            (2048, 2048, 2),
-            (512, 2048, 2),
-            (2048, 640, 8),
-            (2048, 512, 8),
-        ];
-        for (k, n, expected_10) in shapes {
-            assert_eq!(nky_for_shape(k, n, 10), expected_10, "k={k} n={n} sm=10");
-            for sm in [28, 68, 128] {
-                let got = nky_for_shape(k, n, sm);
-                assert!((1..=nky_scratch_cap(n)).contains(&got), "k={k} n={n} sm={sm} got={got}");
-                assert!(got <= (k / 16).max(1), "k={k} n={n} sm={sm} got={got}");
-            }
-        }
-        assert_eq!(nky_for_shape(1024, 512, 10), 1);
-        assert_eq!(nky_for_shape(1024, 512, 28), 8);
-        assert_eq!(nky_for_shape(1024, 2048, 10), 1);
-        assert_eq!(nky_for_shape(1024, 2048, 68), 2);
-        assert_eq!(nky_for_shape(32, 512, 128), 2);
-        assert_eq!(nky_for_shape(16, 512, 128), 1);
-    }
-}
+mod tests;

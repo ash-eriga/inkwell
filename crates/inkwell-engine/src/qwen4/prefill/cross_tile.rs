@@ -229,13 +229,14 @@ fn d2d_copy(
 
 /// Run one multi-tile block of up to `block_tiles` tiles, pooling routed `MoE`
 /// inside each balanced sub-group of up to `pool_tiles` tiles per layer.
-#[expect(clippy::too_many_lines, reason = "mirrors run_tiled_block inputs plus pooled buffers")]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines, reason = "mirrors run_tiled_block inputs plus pooled and rotating KV buffers")]
 pub(super) fn run_block(
     e: &mut Engine,
     scratch: &mut Scratch,
     bufs: &CrossTileBuffers,
     tokens: &[u32],
     block: std::ops::Range<usize>,
+    rotate_slab: Option<DeviceSlice>,
     mut capture: Option<(&mut Checkpoint, usize)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -265,6 +266,12 @@ pub(super) fn run_block(
     let mut pooled_ids = Vec::with_capacity(lay.pool_tiles * rows * k::N_EXPERT_USE);
 
     for layer in 0..e.w.config.n_layer {
+        if super::rotate::try_run_rotating_layer(
+            e, scratch, &bufs.residuals, tokens, block.clone(), layer, rotate_slab,
+            capture.as_mut(), cancelled,
+        )? {
+            continue;
+        }
         let fused = moe::fused_enabled(&e.w.expert_geom[layer as usize]);
 
         for (g_idx, g_range) in groups.iter().enumerate() {

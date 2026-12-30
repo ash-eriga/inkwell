@@ -85,11 +85,6 @@ pub(super) fn attn_proj(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, ro
 /// The indexer's pooled keys are quantized on the host (the `Q8_0` block math
 /// is host-exact by construction, and the device scores read that store), so
 /// this half is the one place a pass stops for the compute stream.
-#[expect(
-    clippy::too_many_lines,
-    clippy::similar_names,
-    reason = "one per-row attention pipeline; `idx_qn`/`idx_kn` are the checkpoint's norm names"
-)]
 pub(super) fn full_attn_rows(
     ctx: &mut Ctx<'_>,
     plan: &mut crate::qwen4::Plan,
@@ -97,7 +92,25 @@ pub(super) fn full_attn_rows(
     il: u32,
     rows: usize,
     pos0: usize,
+    marks: Option<&mut crate::qwen4::state::RowMarks>,
+) -> Result<()> {
+    full_attn_rows_in_slab(ctx, plan, l, il, rows, pos0, marks, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "one per-row attention pipeline shared by flat and rotating KV slabs"
+)]
+pub(super) fn full_attn_rows_in_slab(
+    ctx: &mut Ctx<'_>,
+    plan: &mut crate::qwen4::Plan,
+    l: &crate::qwen4::weights::LayerW,
+    il: u32,
+    rows: usize,
+    pos0: usize,
     mut marks: Option<&mut crate::qwen4::state::RowMarks>,
+    rotating_slab: Option<inkwell_cuda::arena::DeviceSlice>,
 ) -> Result<()> {
     let q_norm = need(&l.q_norm, "q_norm")?;
     let k_norm = need(&l.k_norm, "k_norm")?;
@@ -182,6 +195,13 @@ pub(super) fn full_attn_rows(
         let counts_dev = ctx.scratch.all("attn_counts");
         let ids = ctx.scratch.all("sel_ids");
         if let (Some(work), Some(ram)) = (&plan.kv_ram_work, &mut layer.kv_ram) {
+            if let Some(rot_slab) = rotating_slab.filter(|_| rows > crate::qwen4::MAX_ROWS) {
+                return work.attend_rotating(
+                    ram, &rot_slab, pos0, rows, dense, &kk, &vv, &q, &gsig, &attn_out,
+                    &ids, &counts_dev, &ctx.scratch.all("attn_batch"),
+                    crate::qwen4::kv_ram::Attention::Online, ctx.ring, ctx.compute,
+                );
+            }
             if rows > crate::qwen4::MAX_ROWS
                 && work.attend_identity(ram, &layer.kv, pos0, rows, dense, &kk, &vv,
                     &q, &gsig, &attn_out, &ids, &counts_dev, &ctx.scratch.all("attn_batch"),

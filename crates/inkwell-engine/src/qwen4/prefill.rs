@@ -20,6 +20,7 @@ use super::state::Scratch;
 use super::{Engine, MAX_ROWS};
 mod cross_tile;
 mod draft_batch;
+mod rotate;
 
 /// Prefill sub-batch rows (`INKWELL_Q4_PF_ROWS`; `<= 4` restores the legacy
 /// 4-row decode-kernel pass).
@@ -189,11 +190,18 @@ fn run_tiled(
     let can_multitile = tokens.len().div_ceil(rows) >= 2
         && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT;
     let total_tiles = tokens.len().div_ceil(rows);
-    let (mut scratch, start, cross_bufs) = if cross_tile_on && can_multitile {
+    let rotate_on = e.plan.kv_ram_work.as_ref()
+        .is_some_and(super::kv_ram::Work::rotate_enabled);
+    let end_pos = e.sess.tokens.len() + tokens.len();
+    let need_kv_bytes = end_pos.checked_mul(k::KV_NVFP4_CELL_BYTES);
+    let (mut scratch, start, cross_bufs, rotate_slab) = if cross_tile_on && can_multitile {
         // Omit the unused single-tile moe_dn plane (16 MiB at rows=256) so
         // cross-tile pooling keeps baseline block counts with zero extra VRAM.
         let (scratch_ct, used_ct) = Scratch::new_tiled_in(&storage, rows, compact, true)?;
-        let start_ct = used_ct.next_multiple_of(alignment);
+        let mut start_ct = used_ct.next_multiple_of(alignment);
+        let rotate_ct = rotate::carve_slab(
+            &scratch_ct, &storage, &mut start_ct, alignment, rotate_on, need_kv_bytes,
+        );
         let spare_ct = storage.len().saturating_sub(start_ct);
         if let Some(layout) = cross_tile::CrossTileLayout::plan(
             spare_ct,
@@ -208,14 +216,22 @@ fn run_tiled(
                 storage.range(start_ct, spare_ct),
                 layout,
             );
-            (scratch_ct, start_ct, Some(bufs))
+            (scratch_ct, start_ct, Some(bufs), rotate_ct)
         } else {
             let (scratch_fb, used_fb) = Scratch::new_tiled_in(&storage, rows, compact, false)?;
-            (scratch_fb, used_fb.next_multiple_of(alignment), None)
+            let mut start_fb = used_fb.next_multiple_of(alignment);
+            let rotate_fb = rotate::carve_slab(
+                &scratch_fb, &storage, &mut start_fb, alignment, rotate_on, need_kv_bytes,
+            );
+            (scratch_fb, start_fb, None, rotate_fb)
         }
     } else {
         let (scratch_fb, used_fb) = Scratch::new_tiled_in(&storage, rows, compact, false)?;
-        (scratch_fb, used_fb.next_multiple_of(alignment), None)
+        let mut start_fb = used_fb.next_multiple_of(alignment);
+        let rotate_fb = rotate::carve_slab(
+            &scratch_fb, &storage, &mut start_fb, alignment, rotate_on, need_kv_bytes,
+        );
+        (scratch_fb, start_fb, None, rotate_fb)
     };
     let mut i = 0;
     e.plan.flush_deltanet_pending(&e.gpu.streams.compute)?;
@@ -227,14 +243,16 @@ fn run_tiled(
         while i < tokens.len() {
             let end = (i + bufs.layout.block_tiles * rows).min(tokens.len());
             let block_capture = capture.as_mut().map(|(slot, at)| (&mut **slot, *at));
-            cross_tile::run_block(e, &mut scratch, &bufs, tokens, i..end, block_capture, cancelled)?;
+            cross_tile::run_block(
+                e, &mut scratch, &bufs, tokens, i..end, rotate_slab, block_capture, cancelled,
+            )?;
             i = end;
         }
     } else {
         let first_res = scratch.all("res");
         let spare_bytes = storage.len().saturating_sub(start);
         let extra_chunks = if can_multitile && tokens.len() / rows >= 2 {
-            (spare_bytes / first_res.len()).min(total_tiles - 1)
+            (spare_bytes / first_res.len()).min(total_tiles.saturating_sub(1))
         } else {
             0
         };
@@ -247,7 +265,9 @@ fn run_tiled(
             let end = (i + residuals.len() * rows).min(tokens.len());
             let block_capture = capture.as_mut()
                 .map(|(slot, at)| (&mut **slot, *at));
-            run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
+            run_tiled_block(
+                e, &mut scratch, &residuals, tokens, i..end, rotate_slab, block_capture, cancelled,
+            )?;
             i = end;
         }
     }
@@ -261,12 +281,14 @@ fn run_tiled(
     finish_head(e, tokens)
 }
 
+#[expect(clippy::too_many_arguments, reason = "macro-block execution shares prefill buffers and checkpoint slot")]
 fn run_tiled_block(
     e: &mut Engine,
     scratch: &mut Scratch,
     residuals: &[DeviceSlice],
     tokens: &[u32],
     block: std::ops::Range<usize>,
+    rotate_slab: Option<DeviceSlice>,
     mut capture: Option<(&mut Checkpoint, usize)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -287,6 +309,11 @@ fn run_tiled_block(
     let scan = block.len() > rows;
     let lookahead_on = e.sources.lookahead_has_headroom();
     for layer in 0..e.w.config.n_layer {
+        if rotate::try_run_rotating_layer(
+            e, scratch, residuals, tokens, block.clone(), layer, rotate_slab, capture.as_mut(), cancelled,
+        )? {
+            continue;
+        }
         // Overlap SATA NCQ readahead for the next layer's non-resident experts
         // with GPU compute only when >= 2 GiB headroom remains above reserve.
         if lookahead_on && layer + 1 < e.w.config.n_layer {
