@@ -1,10 +1,13 @@
 """Tests for scripts/gpu_preflight.py with a fake binary and fake memory readings."""
 
 import importlib.util
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PATH = Path(__file__).resolve().parents[2] / "scripts" / "gpu_preflight.py"
 spec = importlib.util.spec_from_file_location("inkwell_gpu_preflight", PATH)
@@ -69,6 +72,67 @@ class GpuPreflightTests(unittest.TestCase):
             raise OSError("nvidia-smi is gone")
         with self.assertRaises(OSError):
             trial("pass", broken)
+
+    def test_sample_bounds_nvidia_smi_with_timeout(self):
+        result = mock.Mock(stdout="2048\n1536\n")
+        with mock.patch.object(preflight.subprocess, "run", return_value=result) as run:
+            reading = preflight.sample(os.getpid())
+        self.assertEqual(reading["vram"], 1536)
+        self.assertEqual(run.call_args.kwargs["timeout"], preflight.TELEMETRY_TIMEOUT)
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
+
+    def test_stalled_telemetry_before_launch_refuses_without_starting_trial(self):
+        def stalled(_pid):
+            raise subprocess.TimeoutExpired("nvidia-smi", preflight.TELEMETRY_TIMEOUT)
+        with tempfile.TemporaryDirectory() as temp:
+            marker = Path(temp) / "started"
+            code, reason = trial(f"open({str(marker)!r}, 'w')", stalled)
+            self.assertEqual((code, marker.exists()), (70, False))
+            self.assertIn("before the trial", reason)
+            self.assertIn("timed out", reason)
+
+    def test_stalled_telemetry_during_trial_stops_child(self):
+        seen_pids = []
+        def stall_during_trial(pid):
+            seen_pids.append(pid)
+            if len(seen_pids) == 1:
+                return GOOD
+            raise subprocess.TimeoutExpired("nvidia-smi", preflight.TELEMETRY_TIMEOUT)
+        code, reason = trial("import time; time.sleep(60)", stall_during_trial)
+        self.assertEqual(code, 70)
+        self.assertIn("timed out", reason)
+        self.assertGreaterEqual(len(seen_pids), 2)
+        child_pid = seen_pids[1]
+        self.assertNotEqual(child_pid, os.getpid())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
+
+    def test_stalled_telemetry_after_child_exit_is_refused(self):
+        calls = []
+        def stall_after_exit(pid):
+            calls.append(pid)
+            if len(calls) > 1 and pid == os.getpid():
+                raise subprocess.TimeoutExpired("nvidia-smi", preflight.TELEMETRY_TIMEOUT)
+            return GOOD
+        code, reason = trial("pass", stall_after_exit)
+        self.assertEqual(code, 70)
+        self.assertIn("after the trial", reason)
+        self.assertIn("timed out", reason)
+        self.assertEqual(calls[0], os.getpid())
+        self.assertEqual(calls[-1], os.getpid())
+
+    def test_pswpout_increment_after_child_exit_is_refused(self):
+        calls = []
+        def swap_after_exit(pid):
+            calls.append(pid)
+            if len(calls) > 1 and pid == os.getpid():
+                return {**GOOD, "pswpout": GOOD["pswpout"] + 1}
+            return GOOD
+        code, reason = trial("pass", swap_after_exit)
+        self.assertEqual(code, 70)
+        self.assertIn("swapped memory out", reason)
+        self.assertEqual(calls[0], os.getpid())
+        self.assertEqual(calls[-1], os.getpid())
 
     def test_unreadable_inputs_are_found_without_a_trial(self):
         self.assertEqual(preflight.missing_inputs(["inkwell", "bench", "--model", "/no", "--prompt-file", "/nope"]),

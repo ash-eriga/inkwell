@@ -9,7 +9,7 @@ the no-swap rule. A pass means "worth starting", never a result: the trial
 prints no speed, and the long run still needs its own guard, because a long
 prompt can use more memory than the trial did.
 
-Exit codes: 0 pass, 1 trial command failed, 2 usage, 70 reserve or swap breach.
+Exit codes: 0 pass, 1 trial command failed, 2 usage, 70 reserve, swap, or telemetry timeout.
 """
 import argparse
 import os
@@ -21,6 +21,7 @@ import time
 from pathlib import Path
 
 REPLACED = {"--prompt-file", "--prompt-tokens", "--prompt-len", "--warmup", "--passes", "--max-tokens"}
+TELEMETRY_TIMEOUT = 5.0
 
 
 def trial_command(command, prompt_len):
@@ -54,7 +55,7 @@ def _fields(path):
     return out
 
 
-def sample(pid):
+def sample(pid, timeout=TELEMETRY_TIMEOUT):
     """MiB of RAM and VRAM left, KiB swapped by the trial, pages swapped out by the host."""
     try:
         swapped = _fields(f"/proc/{pid}/status").get("VmSwap", 0)
@@ -62,7 +63,7 @@ def sample(pid):
         swapped = 0
     vram = subprocess.run(
         ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
-        check=True, capture_output=True, text=True).stdout.split()
+        check=True, capture_output=True, text=True, timeout=timeout).stdout.split()
     return {
         "ram": _fields("/proc/meminfo")["MemAvailable"] // 1024,
         "vram": min(int(value) for value in vram),
@@ -95,7 +96,10 @@ def stop(child):
 
 def run_trial(command, min_ram, min_vram, timeout, sampler=sample, interval=0.25):
     """Return (exit code, reason)."""
-    start = sampler(os.getpid())
+    try:
+        start = sampler(os.getpid())
+    except subprocess.TimeoutExpired:
+        return 70, "before the trial: telemetry timed out"
     reason = breach(start, start, min_ram, min_vram)
     if reason:
         return 70, f"before the trial: {reason}"
@@ -104,7 +108,11 @@ def run_trial(command, min_ram, min_vram, timeout, sampler=sample, interval=0.25
         try:
             deadline = time.monotonic() + timeout
             while child.poll() is None:
-                reason = breach(sampler(child.pid), start, min_ram, min_vram)
+                try:
+                    now = sampler(child.pid)
+                except subprocess.TimeoutExpired:
+                    return 70, "telemetry timed out"
+                reason = breach(now, start, min_ram, min_vram)
                 if reason:
                     return 70, reason
                 if time.monotonic() > deadline:
@@ -116,6 +124,13 @@ def run_trial(command, min_ram, min_vram, timeout, sampler=sample, interval=0.25
             log.seek(0)
             tail = log.read().decode(errors="replace").strip().splitlines()[-5:]
             return 1, "\n  ".join([f"the trial exited with {child.returncode}", *tail])
+        try:
+            end = sampler(os.getpid())
+        except subprocess.TimeoutExpired:
+            return 70, "after the trial: telemetry timed out"
+        reason = breach(end, start, min_ram, min_vram)
+        if reason:
+            return 70, f"after the trial: {reason}"
     return 0, "ok"
 
 
