@@ -206,7 +206,8 @@ impl InklingEngine {
 
     /// Lossless sampled speculative step: verifies full-distribution MTP
     /// drafts (or one-hot n-gram drafts) against the exact target distribution
-    /// via `SampleDist::verify`.
+    /// via exact block verification (or tokenwise `SampleDist::verify` when
+    /// `INKWELL_BLOCK_VERIFY=0`).
     ///
     /// # Errors
     /// Context exhaustion or CUDA failures.
@@ -249,35 +250,60 @@ impl InklingEngine {
         } else {
             Vec::new()
         };
+        let base_len = hist.len();
+        let block_verify = self.block_verify;
         let mut row_buf = if use_pen { Vec::with_capacity(VOCAB) } else { Vec::new() };
         let (mut emitted, accepted, bonus_or_fix) = self.with_verify_block_logits(&block, |all_logits| {
-            let mut emitted = Vec::with_capacity(block.len());
-            let mut accepted = 0usize;
-            let bonus_or_fix = loop {
-                let row_slice = &all_logits[accepted * VOCAB..(accepted + 1) * VOCAB];
-                let p = if use_pen {
-                    row_buf.clear();
-                    row_buf.extend_from_slice(row_slice);
-                    inkwell_sampler::apply_penalties(&mut row_buf, &hist, penalties);
-                    sampler.distribution(&row_buf, scratch)
-                } else {
-                    sampler.distribution(row_slice, scratch)
-                };
-                if accepted == drafts.len() {
-                    break p.sample(rng);
-                }
-                let d = drafts[accepted];
-                match p.verify(&proposals[accepted], d, rng) {
-                    Ok(()) => {
-                        emitted.push(d);
+            let (accepted, bonus_or_fix) = if block_verify {
+                inkwell_sampler::verify_block_with(
+                    &drafts,
+                    &proposals,
+                    |j| {
+                        let row_slice = &all_logits[j * VOCAB..(j + 1) * VOCAB];
                         if use_pen {
-                            hist.push(d);
+                            while hist.len() < base_len + j {
+                                hist.push(drafts[hist.len() - base_len]);
+                            }
+                            row_buf.clear();
+                            row_buf.extend_from_slice(row_slice);
+                            inkwell_sampler::apply_penalties(&mut row_buf, &hist, penalties);
+                            sampler.distribution(&row_buf, scratch)
+                        } else {
+                            sampler.distribution(row_slice, scratch)
                         }
-                        accepted += 1;
+                    },
+                    rng,
+                )
+            } else {
+                let mut accepted = 0usize;
+                let bonus_or_fix = loop {
+                    let row_slice = &all_logits[accepted * VOCAB..(accepted + 1) * VOCAB];
+                    let p = if use_pen {
+                        row_buf.clear();
+                        row_buf.extend_from_slice(row_slice);
+                        inkwell_sampler::apply_penalties(&mut row_buf, &hist, penalties);
+                        sampler.distribution(&row_buf, scratch)
+                    } else {
+                        sampler.distribution(row_slice, scratch)
+                    };
+                    if accepted == drafts.len() {
+                        break p.sample(rng);
                     }
-                    Err(fix) => break fix,
-                }
+                    let d = drafts[accepted];
+                    match p.verify(&proposals[accepted], d, rng) {
+                        Ok(()) => {
+                            if use_pen {
+                                hist.push(d);
+                            }
+                            accepted += 1;
+                        }
+                        Err(fix) => break fix,
+                    }
+                };
+                (accepted, bonus_or_fix)
             };
+            let mut emitted = Vec::with_capacity(accepted + 1);
+            emitted.extend_from_slice(&drafts[..accepted]);
             (emitted, accepted, bonus_or_fix)
         })?;
         if let Some(sp) = self.spec.as_mut() {

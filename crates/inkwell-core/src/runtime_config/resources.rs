@@ -39,6 +39,10 @@ pub struct ResourceConfig {
     pub host_ram_mb: HostRam,
     /// Memory to leave available for other processes, in MiB.
     pub host_ram_reserve_mib: usize,
+    /// Enable exact block verification (Sun et al., Algorithm 2) for sampled
+    /// speculative decoding; defaults on (`INKWELL_BLOCK_VERIFY=0` selects
+    /// tokenwise rejection sampling).
+    pub block_verify: bool,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<ResourceConfig> {
@@ -70,5 +74,6 @@ pub(super) fn parse(input: &Inputs) -> Result<ResourceConfig> {
                 vram_reserve_mib: optional_mib("INKWELL_Q4_VRAM_RESERVE_MB")?,
                 pool_mb: optional_mib("INKWELL_POOL_MB")?,
                 pool_reserve_mib: optional_mib("INKWELL_POOL_RESERVE_MB")?,
+                block_verify: input.switch_default_on("INKWELL_BLOCK_VERIFY")?,
             })
 }

@@ -1,6 +1,8 @@
 use std::time::Instant;
 
 use super::adaptive::Observation;
+pub(crate) use super::sample_verify::Sampling;
+use super::sample_verify::{can_gpu_topk, penalty_history, read_topk_candidates, sample_row, verify_rows, verify_topk};
 use super::{Engine, Result, GroupOut, Error, victim_count, k, MTP_KV_POS, draft_node, HeadOut, draft_chain, draft_vocab_rows, RowMarks, sys, profile, ALPHA, undo, defer_fold, set_res_in, push_cell_impl, CellInput};
 
 /// One verify group at the session's next position: draft, verify in one
@@ -16,39 +18,6 @@ pub(crate) fn group_bounded(e: &mut Engine, t0: u32, max_drafts: usize) -> Resul
     group_impl(e, t0, max_drafts, None)
 }
 
-pub(crate) struct Sampling<'a> {
-    pub sampler: &'a inkwell_sampler::Sampler,
-    pub penalties: &'a inkwell_sampler::Penalties,
-    pub rng: &'a mut inkwell_sampler::Rng,
-    pub scratch: &'a mut inkwell_sampler::SamplerScratch,
-    pub recent: &'a [u32],
-}
-
-fn penalty_history(s: &Sampling<'_>) -> Option<Vec<u32>> {
-    let p = s.penalties;
-    let repeat_on = p.repeat > 0.0 && (p.repeat - 1.0).abs() > f32::EPSILON;
-    (p.last_n != 0 && (repeat_on || p.frequency != 0.0 || p.presence != 0.0))
-        .then(|| s.recent[s.recent.len().saturating_sub(p.last_n)..].to_vec())
-}
-
-fn sample_row(
-    s: &mut Sampling<'_>, bytes: &[u8], scratch: &mut Vec<f32>, history: Option<&[u32]>,
-) -> inkwell_sampler::SampleDist {
-    if history.is_none() && cfg!(target_endian = "little") {
-        // SAFETY: every initialized four-byte pattern is a valid f32.
-        let (prefix, row, suffix) = unsafe { bytes.align_to::<f32>() };
-        if prefix.is_empty() && suffix.is_empty() {
-            return s.sampler.distribution(row, s.scratch);
-        }
-    }
-    scratch.clear();
-    scratch.extend(bytes.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)));
-    if let Some(recent) = history {
-        inkwell_sampler::apply_penalties(scratch, recent, s.penalties);
-    }
-    s.sampler.distribution(scratch, s.scratch)
-}
-
 fn after_anchor(
     (base, head, len): (usize, usize, usize), pos: usize, cap: usize,
 ) -> ((usize, usize, usize), usize) {
@@ -57,55 +26,6 @@ fn after_anchor(
     } else {
         ((if len == 0 { pos } else { base }, head, len + 1), 0)
     }
-}
-
-fn can_gpu_topk(sampler: &inkwell_sampler::Sampler, vocab: usize) -> bool {
-    cfg!(not(feature = "host-glue"))
-        && sampler.top_k >= 1
-        && sampler.top_k <= 64
-        && sampler.top_k < vocab
-        && sampler.temperature.is_finite()
-        && sampler.temperature > 0.0
-}
-
-fn read_topk_candidates(
-    e: &mut Engine,
-    plane: &inkwell_cuda::DeviceSlice,
-    vocab: usize,
-    rows: usize,
-    k: usize,
-) -> Result<(Vec<u32>, Vec<f32>, usize)> {
-    let per_row = crate::qwen4::glue::topk_blocks(vocab) * k;
-    let total = rows * per_row;
-    let half = total * 4;
-    let t_head = e.scratch.all("t_head");
-    let out_id = t_head.range(0, half);
-    let out_val = t_head.range(half, half);
-    crate::qwen4::glue::topk_rows(plane, &out_id, &out_val, vocab, rows, k, &e.gpu.streams.compute)?;
-    let block = e.chain_ring.alloc(half * 2)?;
-    sys::memcpy_async(
-        block.ptr().cast(),
-        t_head.as_const_ptr().cast(),
-        half * 2,
-        sys::MEMCPY_D2H,
-        e.gpu.streams.compute.raw(),
-    )?;
-    e.gpu.streams.compute.synchronize()?;
-    let raw = &block.as_slice()[..half * 2];
-    let ids: Vec<u32> = raw[..half]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
-    let vals: Vec<f32> = raw[half..]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect();
-    e.chain_ring.reset();
-    Ok((ids, vals, per_row))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -243,27 +163,11 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         let mut recent = penalty_history(&s);
         let (accepted, next) = if recent.is_none() && can_gpu_topk(s.sampler, n) {
             let (ids, vals, per_row) = read_topk_candidates(e, &plane, n, rows, s.sampler.top_k)?;
-            let mut out = None;
-            for j in 0..rows {
-                let at = j * per_row;
-                let p = s.sampler.distribution_from_candidates(
-                    &ids[at..at + per_row],
-                    &vals[at..at + per_row],
-                    s.scratch,
-                );
-                if j == drafts.len() {
-                    out = Some((j, p.sample(s.rng)));
-                    break;
-                }
-                if let Err(token) = p.verify(&proposals[j], drafts[j], s.rng) {
-                    out = Some((j, token));
-                    break;
-                }
-            }
-            out.expect("verify readback includes a bonus row")
+            verify_topk(&mut s, &ids, &vals, per_row, &proposals, &drafts, e.block_verify)
         } else {
+            let block_verify = e.block_verify;
             let res = e.with_host_logits(&plane, rows * n * 4, |bytes, scratch| {
-                verify_rows(&mut s, bytes, n * 4, scratch, &mut recent, &proposals, &drafts)
+                verify_rows(&mut s, bytes, n * 4, scratch, &mut recent, &proposals, &drafts, block_verify)
             })?;
             e.chain_ring.reset();
             res
@@ -353,21 +257,6 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     })
 }
 
-fn verify_rows(
-    s: &mut Sampling<'_>, bytes: &[u8], row_bytes: usize, scratch: &mut Vec<f32>,
-    recent: &mut Option<Vec<u32>>, proposals: &[inkwell_sampler::SampleDist], drafts: &[u32],
-) -> (usize, u32) {
-    for (j, row) in bytes.chunks_exact(row_bytes).enumerate() {
-        let p = sample_row(s, row, scratch, recent.as_deref());
-        if j == drafts.len() { return (j, p.sample(s.rng)); }
-        match p.verify(&proposals[j], drafts[j], s.rng) {
-            Ok(()) => { if let Some(recent) = recent { recent.push(drafts[j]); } }
-            Err(token) => return (j, token),
-        }
-    }
-    unreachable!("verify readback includes a bonus row")
-}
-
 #[test]
 fn readback_matches_owned_distributions_and_verdicts() {
     use inkwell_sampler::{Penalties, Rng, Sampler, SamplerScratch, apply_penalties};
@@ -417,13 +306,20 @@ fn readback_matches_owned_distributions_and_verdicts() {
         apply_penalties(&mut bonus, &recent, penalties);
         let expected = sampler.distribution(&bonus, &mut oracle_scratch).sample(&mut oracle_rng);
         assert_eq!(verify_rows(&mut s, &batch, bytes.len(), &mut host,
-            &mut history.clone(), &[first], &[token]), (1, expected));
+            &mut history.clone(), &[first], &[token], false), (1, expected));
         let mut rejected = vec![-32.0; row.len()];
         rejected[7] = 10.0;
         let q = sampler.distribution(&rejected, &mut oracle_scratch);
+        let q_copy = q.clone();
         assert_eq!(oracle.verify(&q, 7, &mut oracle_rng).err().map(|next| (0, next)),
-            Some(verify_rows(&mut s, bytes, bytes.len(), &mut host, &mut history.clone(), &[q], &[7])));
+            Some(verify_rows(&mut s, bytes, bytes.len(), &mut host, &mut history.clone(), &[q.clone()], &[7], false)));
         assert_eq!(s.rng.uniform().to_bits(), oracle_rng.uniform().to_bits());
+        let mut blk_rng = Rng::new(4242);
+        let mut tok_rng = Rng::new(4242);
+        let mut blk_s = Sampling { sampler: &sampler, penalties, rng: &mut blk_rng, scratch: &mut scratch, recent: &[0, 0, 2] };
+        let blk_out = verify_rows(&mut blk_s, bytes, bytes.len(), &mut host, &mut history.clone(), &[q], &[7], true);
+        let tok_out = oracle.verify(&q_copy, 7, &mut tok_rng).err().map_or((1, 0), |next| (0, next));
+        assert_eq!(blk_out, tok_out);
     }
 }
 

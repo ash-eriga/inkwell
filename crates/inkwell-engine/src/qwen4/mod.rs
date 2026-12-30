@@ -131,6 +131,7 @@ pub struct Engine {
     /// live draft-depth policy; `None` when `INKWELL_MTP_DRAFTS` fixes the depth
     pub(crate) mtp_adaptive: Option<mtp::Adaptive>,
     min_draft_prob: f64,
+    block_verify: bool,
     reclaim_mtp: bool,
     prefill_rows: usize,
     /// force every draft to be rejected (the exactness gate)

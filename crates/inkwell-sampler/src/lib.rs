@@ -12,7 +12,7 @@ mod simd;
 mod tests;
 
 use full::draw_full;
-pub use distribution::{SampleDist};
+pub use distribution::{SampleDist, verify_block, verify_block_with};
 use distribution::{apply_thresholds, draw, softmax_weights};
 pub use scratch::{SamplerScratch};
 pub use penalties::{apply_penalties};

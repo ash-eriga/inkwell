@@ -418,3 +418,512 @@ fn thresholds_apply_to_unlimited_top_k() {
         assert_eq!(s.sample_into(&[1., 0., -1.], &mut Rng::new(seed), &mut SamplerScratch::new(3)), 0);
     }
 }
+
+mod block_verify_exact {
+    use super::super::{Rng, SampleDist, Sampler, SamplerScratch, verify_block, verify_block_with};
+    use super::super::distribution::residual_sums;
+
+    fn dist(probs: &[f64]) -> SampleDist {
+        let sum: f64 = probs.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-12, "probabilities must sum to 1, got {sum}");
+        let entries = probs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| **p > 0.0)
+            .map(|(i, p)| (u32::try_from(i).expect("tiny vocab"), *p))
+            .collect();
+        SampleDist(entries)
+    }
+
+    fn seq_index(seq: &[u32], vocab: usize) -> usize {
+        seq.iter().fold(0usize, |acc, &tok| acc * vocab + tok as usize)
+    }
+
+    fn total_outcomes(vocab: usize, len: usize) -> usize {
+        (0..len).fold(1usize, |acc, _| acc * vocab)
+    }
+
+    /// Recursively enumerate exact autoregressive joint distribution under `p_fn`.
+    fn exact_target_joint(
+        p_fn: &impl Fn(&[u32]) -> SampleDist,
+        vocab: usize,
+        len: usize,
+        prefix: &mut Vec<u32>,
+        prob: f64,
+        out: &mut [f64],
+    ) {
+        if prefix.len() == len {
+            out[seq_index(prefix, vocab)] += prob;
+            return;
+        }
+        let p = p_fn(prefix);
+        for tok in 0..u32::try_from(vocab).expect("tiny vocab") {
+            let pt = p.prob(tok);
+            if pt > 0.0 {
+                prefix.push(tok);
+                exact_target_joint(p_fn, vocab, len, prefix, prob * pt, out);
+                prefix.pop();
+            }
+        }
+    }
+
+    /// Add `mass` to all full trajectories of length `len` extending `prefix` via `p_fn`.
+    fn complete_with_target(
+        p_fn: &impl Fn(&[u32]) -> SampleDist,
+        vocab: usize,
+        len: usize,
+        prefix: &[u32],
+        mass: f64,
+        out: &mut [f64],
+    ) {
+        if mass == 0.0 {
+            return;
+        }
+        let mut buf = prefix.to_vec();
+        exact_target_joint(p_fn, vocab, len, &mut buf, mass, out);
+    }
+
+    /// Exact analytical output distribution and expected accepted drafts for
+    /// Algorithm 2 (`verify_block_with`) with optional adaptive draft stopping.
+    #[allow(clippy::too_many_arguments)]
+    fn exact_block_verify_enum(
+        p_fn: &impl Fn(&[u32]) -> SampleDist,
+        q_fn: &impl Fn(&[u32]) -> SampleDist,
+        stop_after: &impl Fn(usize, &SampleDist, u32) -> bool,
+        vocab: usize,
+        max_k: usize,
+        out_len: usize,
+        drafts: &mut Vec<u32>,
+        q_dists: &mut Vec<SampleDist>,
+        p_dists: &mut Vec<SampleDist>,
+        c_vals: &mut Vec<f64>,
+        draft_prob: f64,
+        joint: &mut [f64],
+        exp_accepted: &mut f64,
+    ) {
+        let j = drafts.len();
+        let can_stop_here = j == max_k || (j > 0 && stop_after(j - 1, &q_dists[j - 1], drafts[j - 1]));
+        if can_stop_here {
+            let k = j;
+            let c_last = c_vals[k];
+            // Full-block acceptance branch.
+            if c_last > 0.0 {
+                let acc_prob = draft_prob * c_last;
+                *exp_accepted += acc_prob * f64::from(u32::try_from(k).expect("small k"));
+                complete_with_target(p_fn, vocab, out_len, drafts, acc_prob, joint);
+            }
+            // Backward rejection / intermediate-stop branches.
+            let mut reach = draft_prob * (1.0 - c_last);
+            for i in (1..=k).rev() {
+                let prev_c = c_vals[i - 1];
+                if prev_c == 0.0 || reach == 0.0 {
+                    continue;
+                }
+                let p_d = &p_dists[i - 1];
+                let q_d = &q_dists[i - 1];
+                let (p_plus, q_minus) = residual_sums(p_d, q_d, prev_c);
+                // Exact algebraic identity: Q_i^- - P_i^+ == 1 - c_{i-1}.
+                assert!(
+                    ((q_minus - p_plus) - (1.0 - prev_c)).abs() < 1e-12,
+                    "residual identity violated at i={i}: q_minus={q_minus}, p_plus={p_plus}, c={prev_c}"
+                );
+                assert!(p_plus <= q_minus + 1e-12, "lambda_i > 1 at i={i}");
+                let stop_prob = if i == 1 {
+                    1.0
+                } else if q_minus > 0.0 {
+                    (p_plus / q_minus).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let branch_mass = reach * stop_prob;
+                if branch_mass > 0.0 {
+                    *exp_accepted += branch_mass * f64::from(u32::try_from(i - 1).expect("small k"));
+                    if p_plus > 0.0 {
+                        let mut emitted = drafts[..i - 1].to_vec();
+                        for tok in 0..u32::try_from(vocab).expect("tiny vocab") {
+                            let w = (prev_c * p_d.prob(tok) - q_d.prob(tok)).max(0.0);
+                            if w > 0.0 {
+                                emitted.push(tok);
+                                complete_with_target(
+                                    p_fn,
+                                    vocab,
+                                    out_len,
+                                    &emitted,
+                                    branch_mass * (w / p_plus),
+                                    joint,
+                                );
+                                emitted.pop();
+                            }
+                        }
+                    } else {
+                        complete_with_target(p_fn, vocab, out_len, &drafts[..i - 1], branch_mass, joint);
+                    }
+                }
+                reach *= 1.0 - stop_prob;
+            }
+            return;
+        }
+
+        let p_d = p_fn(drafts);
+        let q_d = q_fn(drafts);
+        let prev_c = c_vals[j];
+        for tok in 0..u32::try_from(vocab).expect("tiny vocab") {
+            let qt = q_d.prob(tok);
+            if qt <= 0.0 {
+                continue;
+            }
+            let pt = p_d.prob(tok);
+            let next_c = if prev_c == 0.0 || pt == 0.0 {
+                0.0
+            } else if prev_c * pt >= qt {
+                1.0
+            } else {
+                (prev_c * pt) / qt
+            };
+            drafts.push(tok);
+            q_dists.push(q_d.clone());
+            p_dists.push(p_d.clone());
+            c_vals.push(next_c);
+            exact_block_verify_enum(
+                p_fn,
+                q_fn,
+                stop_after,
+                vocab,
+                max_k,
+                out_len,
+                drafts,
+                q_dists,
+                p_dists,
+                c_vals,
+                draft_prob * qt,
+                joint,
+                exp_accepted,
+            );
+            c_vals.pop();
+            p_dists.pop();
+            q_dists.pop();
+            drafts.pop();
+        }
+    }
+
+    /// Exact expected accepted drafts under standard tokenwise rejection sampling.
+    fn exact_tokenwise_expected_accepted(
+        p_fn: &impl Fn(&[u32]) -> SampleDist,
+        q_fn: &impl Fn(&[u32]) -> SampleDist,
+        stop_after: &impl Fn(usize, &SampleDist, u32) -> bool,
+        vocab: usize,
+        max_k: usize,
+        prefix: &mut Vec<u32>,
+        reach_prob: f64,
+    ) -> f64 {
+        let j = prefix.len();
+        if j == max_k || (j > 0 && stop_after(j - 1, &q_fn(&prefix[..j - 1]), prefix[j - 1])) {
+            return 0.0;
+        }
+        let p_d = p_fn(prefix);
+        let q_d = q_fn(prefix);
+        let mut total = 0.0;
+        for tok in 0..u32::try_from(vocab).expect("tiny vocab") {
+            let qt = q_d.prob(tok);
+            if qt <= 0.0 {
+                continue;
+            }
+            let acc_mass = p_d.prob(tok).min(qt);
+            if acc_mass > 0.0 {
+                total += reach_prob * acc_mass;
+                prefix.push(tok);
+                total += exact_tokenwise_expected_accepted(
+                    p_fn, q_fn, stop_after, vocab, max_k, prefix, reach_prob * acc_mass,
+                );
+                prefix.pop();
+            }
+        }
+        total
+    }
+
+    fn assert_exact_case(
+        name: &str,
+        vocab: usize,
+        k: usize,
+        p_fn: impl Fn(&[u32]) -> SampleDist,
+        q_fn: impl Fn(&[u32]) -> SampleDist,
+        stop_after: impl Fn(usize, &SampleDist, u32) -> bool,
+    ) -> (f64, f64, Vec<f64>) {
+        let out_len = k + 1;
+        let n = total_outcomes(vocab, out_len);
+        let mut target = vec![0.0_f64; n];
+        exact_target_joint(&p_fn, vocab, out_len, &mut Vec::new(), 1.0, &mut target);
+        let target_sum: f64 = target.iter().sum();
+        assert!((target_sum - 1.0).abs() < 1e-12, "{name}: target sum {target_sum}");
+
+        let mut got = vec![0.0_f64; n];
+        let mut exp_blk = 0.0_f64;
+        exact_block_verify_enum(
+            &p_fn,
+            &q_fn,
+            &stop_after,
+            vocab,
+            k,
+            out_len,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &mut vec![1.0],
+            1.0,
+            &mut got,
+            &mut exp_blk,
+        );
+        let got_sum: f64 = got.iter().sum();
+        assert!((got_sum - 1.0).abs() < 1e-12, "{name}: block sum {got_sum}");
+        let max_err = got
+            .iter()
+            .zip(&target)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(max_err < 1e-12, "{name}: max trajectory error {max_err:e} >= 1e-12");
+
+        let exp_tok = exact_tokenwise_expected_accepted(
+            &p_fn, &q_fn, &stop_after, vocab, k, &mut Vec::new(), 1.0,
+        );
+        assert!(
+            exp_blk + 1e-12 >= exp_tok,
+            "{name}: block expected accepted {exp_blk} < tokenwise {exp_tok}"
+        );
+        (exp_blk, exp_tok, target)
+    }
+
+    #[test]
+    fn exact_joint_law_v2_k2_k3_k4_and_strict_gain() {
+        let p_fn = |ctx: &[u32]| match ctx {
+            [] => dist(&[0.25, 0.75]),
+            [0] => dist(&[0.80, 0.20]),
+            [1] => dist(&[0.30, 0.70]),
+            [0, 0] => dist(&[0.15, 0.85]),
+            [0, 1] => dist(&[0.65, 0.35]),
+            [1, 0] => dist(&[0.90, 0.10]),
+            [1, 1] => dist(&[0.40, 0.60]),
+            _ if ctx.iter().sum::<u32>() % 2 == 0 => dist(&[0.72, 0.28]),
+            _ => dist(&[0.18, 0.82]),
+        };
+        let q_fn = |ctx: &[u32]| match ctx {
+            [] => dist(&[0.50, 0.50]),
+            [0] => dist(&[0.20, 0.80]),
+            [1] => dist(&[0.60, 0.40]),
+            [0, 0] => dist(&[0.75, 0.25]),
+            [0, 1] => dist(&[0.25, 0.75]),
+            [1, 0] => dist(&[0.35, 0.65]),
+            [1, 1] => dist(&[0.80, 0.20]),
+            _ if ctx.last() == Some(&0) => dist(&[0.30, 0.70]),
+            _ => dist(&[0.70, 0.30]),
+        };
+        for k in [2usize, 3, 4] {
+            let (exp_blk, exp_tok, _) = assert_exact_case(
+                &format!("v2_k{k}"), 2, k, p_fn, q_fn, |_, _, _| false,
+            );
+            assert!(
+                exp_blk > exp_tok + 0.049,
+                "v2_k{k}: expected strict acceptance gain, got block={exp_blk} tok={exp_tok}"
+            );
+            eprintln!("v2_k{k}: E[tau_block]={exp_blk:.6} vs E[tau_tokenwise]={exp_tok:.6} (+{:.6})", exp_blk - exp_tok);
+        }
+    }
+
+    #[test]
+    fn exact_joint_law_v3_k2_k3_with_zeros_and_one_hot() {
+        let p_fn = |ctx: &[u32]| match ctx.len() {
+            0 => dist(&[0.20, 0.50, 0.30]),
+            1 => match ctx[0] {
+                0 => dist(&[0.0, 0.75, 0.25]),
+                1 => dist(&[0.45, 0.0, 0.55]),
+                _ => dist(&[0.60, 0.40, 0.0]),
+            },
+            2 => match (ctx[0] + ctx[1]) % 3 {
+                0 => dist(&[0.10, 0.80, 0.10]),
+                1 => dist(&[0.70, 0.0, 0.30]),
+                _ => dist(&[0.0, 0.25, 0.75]),
+            },
+            _ => dist(&[0.35, 0.45, 0.20]),
+        };
+        let q_fn = |ctx: &[u32]| match ctx.len() {
+            0 => dist(&[0.50, 0.20, 0.30]),
+            1 => match ctx[0] {
+                0 => dist(&[0.30, 0.10, 0.60]),
+                1 => dist(&[0.15, 0.35, 0.50]),
+                _ => dist(&[0.20, 0.60, 0.20]),
+            },
+            2 => match (ctx[0] + 2 * ctx[1]) % 3 {
+                0 => dist(&[0.60, 0.40, 0.0]),
+                1 => dist(&[0.25, 0.25, 0.50]),
+                _ => dist(&[0.50, 0.50, 0.0]),
+            },
+            _ => dist(&[0.40, 0.30, 0.30]),
+        };
+        let _ = assert_exact_case("v3_k2_zeros", 3, 2, p_fn, q_fn, |_, _, _| false);
+        let _ = assert_exact_case("v3_k3_zeros", 3, 3, p_fn, q_fn, |_, _, _| false);
+
+        let one_hot_q = |ctx: &[u32]| SampleDist::one_hot(u32::try_from(ctx.len() % 3).unwrap());
+        let (exp_blk, exp_tok, _) = assert_exact_case(
+            "v3_k3_onehot", 3, 3, p_fn, one_hot_q, |_, _, _| false,
+        );
+        assert!((exp_blk - exp_tok).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exact_joint_law_filtered_distributions_and_adaptive_stop() {
+        let target_sampler = Sampler { top_k: 2, top_p: 0.85, min_p: 0.10, temperature: 0.7 };
+        let draft_sampler = Sampler { top_k: 3, top_p: 0.95, min_p: 0.05, temperature: 1.3 };
+        let p_fn = |ctx: &[u32]| {
+            let mut sc = SamplerScratch::new(4);
+            let logits: [f32; 3] = match ctx.last() {
+                None => [1.0, 2.1, 0.4],
+                Some(&0) => [2.4, 0.8, 0.2],
+                Some(&1) => [0.5, 1.4, 2.3],
+                Some(_) => [1.8, 1.6, -1.0],
+            };
+            target_sampler.distribution(&logits, &mut sc)
+        };
+        let q_fn = |ctx: &[u32]| {
+            let mut sc = SamplerScratch::new(4);
+            let logits: [f32; 3] = match ctx.last() {
+                None => [1.7, 1.5, 0.9],
+                Some(&0) => [0.9, 1.8, 1.1],
+                Some(&1) => [1.6, 1.0, 1.2],
+                Some(_) => [1.0, 1.9, 0.3],
+            };
+            draft_sampler.distribution(&logits, &mut sc)
+        };
+        let _ = assert_exact_case("filtered_k3", 3, 3, p_fn, q_fn, |_, _, _| false);
+        let _ = assert_exact_case("filtered_k3_stop", 3, 3, p_fn, q_fn, |_, q, tok| q.prob(tok) < 0.35);
+    }
+
+    #[test]
+    fn naive_forward_ratio_is_biased() {
+        let p1 = dist(&[0.25, 0.75]);
+        let q1 = dist(&[0.50, 0.50]);
+        let p2 = [dist(&[0.80, 0.20]), dist(&[0.30, 0.70])];
+        let q2 = [dist(&[0.20, 0.80]), dist(&[0.60, 0.40])];
+        let p_fn = |ctx: &[u32]| if ctx.is_empty() { p1.clone() } else { p2[ctx[0] as usize].clone() };
+        let mut target = vec![0.0; 4];
+        exact_target_joint(&p_fn, 2, 2, &mut Vec::new(), 1.0, &mut target);
+
+        // Naive forward: accept x1 with min(1, p1/q1), then x2 with min(1, (p1*p2)/(q1*q2))
+        // and resample from tokenwise (p - q)_+ on rejection.
+        let mut naive = vec![0.0; 4];
+        for x1 in 0..2u32 {
+            let a1 = (p1.prob(x1) / q1.prob(x1)).min(1.0);
+            for x2 in 0..2u32 {
+                let q12 = q1.prob(x1) * q2[x1 as usize].prob(x2);
+                let a2 = ((p1.prob(x1) * p2[x1 as usize].prob(x2)) / q12).min(1.0);
+                // Accepted both.
+                naive[(2 * x1 + x2) as usize] += q12 * a1 * a2;
+                // Accepted x1, rejected x2 -> resample tokenwise from (p2 - q2)_+.
+                let res2_sum: f64 = (0..2u32).map(|y| (p2[x1 as usize].prob(y) - q2[x1 as usize].prob(y)).max(0.0)).sum();
+                for y in 0..2u32 {
+                    let w = (p2[x1 as usize].prob(y) - q2[x1 as usize].prob(y)).max(0.0);
+                    if w > 0.0 && res2_sum > 0.0 {
+                        naive[(2 * x1 + y) as usize] += q12 * a1 * (1.0 - a2) * (w / res2_sum);
+                    }
+                }
+                // Rejected x1 -> resample from (p1 - q1)_+, then p2.
+                let res1_sum: f64 = (0..2u32).map(|y| (p1.prob(y) - q1.prob(y)).max(0.0)).sum();
+                for y1 in 0..2u32 {
+                    let w1 = (p1.prob(y1) - q1.prob(y1)).max(0.0);
+                    if w1 > 0.0 && res1_sum > 0.0 {
+                        for y2 in 0..2u32 {
+                            naive[(2 * y1 + y2) as usize] += q12 * (1.0 - a1) * (w1 / res1_sum) * p2[y1 as usize].prob(y2);
+                        }
+                    }
+                }
+            }
+        }
+        let tvd: f64 = naive.iter().zip(&target).map(|(a, b)| (a - b).abs()).sum::<f64>() * 0.5;
+        assert!(tvd > 0.01, "expected naive forward rule to be biased, got TVD={tvd}");
+    }
+
+    #[test]
+    fn runtime_verify_block_with_matches_exact_distribution_and_lazy_eval() {
+        let p_fn = |ctx: &[u32]| match ctx {
+            [] => dist(&[0.25, 0.75]),
+            [0] => dist(&[0.80, 0.20]),
+            [1] => dist(&[0.30, 0.70]),
+            [0, 0] => dist(&[0.15, 0.85]),
+            [0, 1] => dist(&[0.65, 0.35]),
+            [1, 0] => dist(&[0.90, 0.10]),
+            [1, 1] => dist(&[0.40, 0.60]),
+            _ => dist(&[0.60, 0.40]),
+        };
+        let q_fn = |ctx: &[u32]| match ctx {
+            [] => dist(&[0.50, 0.50]),
+            [0] => dist(&[0.20, 0.80]),
+            [1] => dist(&[0.60, 0.40]),
+            [0, 0] => dist(&[0.75, 0.25]),
+            [0, 1] => dist(&[0.25, 0.75]),
+            [1, 0] => dist(&[0.35, 0.65]),
+            [1, 1] => dist(&[0.80, 0.20]),
+            _ => dist(&[0.30, 0.70]),
+        };
+        let (want_exp_acc, _, target) = assert_exact_case(
+            "runtime_v2_k3", 2, 3, p_fn, q_fn, |_, q, tok| q.prob(tok) < 0.25,
+        );
+        let mut rng = Rng::new(0xB10C_4E71);
+        let n = 250_000usize;
+        let inv_n = 1.0 / f64::from(u32::try_from(n).expect("fits u32"));
+        let mut obs = vec![0.0_f64; 16];
+        let mut obs_acc = 0.0_f64;
+        for _ in 0..n {
+            let mut drafts = Vec::new();
+            let mut props = Vec::new();
+            for j in 0..3 {
+                let q = q_fn(&drafts);
+                let tok = q.sample(&mut rng);
+                let stop = q.prob(tok) < 0.25;
+                drafts.push(tok);
+                props.push(q);
+                if stop && j < 2 {
+                    break;
+                }
+            }
+            let (acc, tok) = verify_block_with(&drafts, &props, |j| p_fn(&drafts[..j]), &mut rng);
+            obs_acc += f64::from(u32::try_from(acc).expect("small acc")) * inv_n;
+            let mut seq = drafts[..acc].to_vec();
+            seq.push(tok);
+            while seq.len() < 4 {
+                let next = p_fn(&seq).sample(&mut rng);
+                seq.push(next);
+            }
+            obs[seq_index(&seq, 2)] += inv_n;
+        }
+        let max_err = obs.iter().zip(&target).map(|(a, b)| (a - b).abs()).fold(0.0_f64, f64::max);
+        let tvd: f64 = obs.iter().zip(&target).map(|(a, b)| (a - b).abs()).sum::<f64>() * 0.5;
+        assert!(max_err < 0.004, "MC max_err={max_err}");
+        assert!(tvd < 0.005, "MC tvd={tvd}");
+        assert!((obs_acc - want_exp_acc).abs() < 0.006, "obs_acc={obs_acc} want={want_exp_acc}");
+
+        // Lazy evaluation: stop after j=0 when p_0(d_0) == 0, never touch suffix or bonus.
+        let mut called = Vec::new();
+        let props = vec![dist(&[0.5, 0.5]), dist(&[0.5, 0.5]), dist(&[0.5, 0.5])];
+        let drafts = vec![0u32, 1, 0];
+        let (acc, tok) = verify_block_with(
+            &drafts,
+            &props,
+            |j| {
+                called.push(j);
+                dist(&[0.0, 1.0])
+            },
+            &mut Rng::new(7),
+        );
+        assert_eq!((acc, tok), (0, 1));
+        assert_eq!(called, [0]);
+
+        // Impossible draft token guard: q_1(d_1) == 0 rejects before index 1.
+        let bad_props = vec![dist(&[1.0, 0.0]), dist(&[1.0, 0.0])];
+        let targets = vec![dist(&[1.0, 0.0]), dist(&[0.0, 1.0]), dist(&[0.0, 1.0])];
+        let (acc, tok) = verify_block(&targets, &bad_props, &[0, 1], &mut Rng::new(11));
+        assert_eq!((acc, tok), (1, 1));
+
+        // Identical distributions always accept all drafts without touching residuals.
+        let same = vec![dist(&[0.2, 0.8]), dist(&[0.6, 0.4]), dist(&[0.0, 1.0])];
+        let (acc, tok) = verify_block(&same, &same[..2], &[0, 1], &mut Rng::new(99));
+        assert_eq!((acc, tok), (2, 1));
+    }
+}

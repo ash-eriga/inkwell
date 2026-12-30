@@ -424,6 +424,7 @@ impl InklingEngine {
             chunk,
             spec,
             spec_cfg,
+            block_verify: runtime.resources().block_verify,
             ngram: super::ngram::NgramDrafter::new(),
             mtp,
             model_dir: dir.to_path_buf(),

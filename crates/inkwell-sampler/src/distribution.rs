@@ -2,7 +2,7 @@ use super::Rng;
 use super::simd::exp_fast;
 
 /// Nonzero normalized mass, sorted by token ID.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SampleDist(pub(super) Vec<(u32, f64)>);
 
 impl SampleDist {
@@ -46,6 +46,188 @@ impl SampleDist {
         let sum: f64 = residual().map(|c| c.1).sum();
         Err(if sum > 0.0 { draw_mass(residual(), sum, rng) } else { self.sample(rng) })
     }
+}
+
+/// Exact block verification (Sun et al., "Block Verification Accelerates
+/// Speculative Decoding", Algorithm 2) over precomputed target distributions.
+///
+/// `targets` must have length `drafts.len() + 1` (the last entry is the bonus
+/// distribution after all drafts) and `proposals` must have length
+/// `drafts.len()`. Returns `(accepted, token)` with `accepted <= drafts.len()`.
+#[must_use]
+pub fn verify_block(
+    targets: &[SampleDist],
+    proposals: &[SampleDist],
+    drafts: &[u32],
+    rng: &mut Rng,
+) -> (usize, u32) {
+    assert!(
+        targets.len() > drafts.len(),
+        "verify_block requires a bonus target distribution after all drafts"
+    );
+    verify_block_with(
+        drafts,
+        proposals,
+        |j| targets[j].clone(),
+        rng,
+    )
+}
+
+/// Exact block verification with lazy target-distribution materialization.
+///
+/// `drafts[0..k]` must be drawn sequentially from `proposals[0..k]`, and
+/// `target_at(j)` returns the target distribution at prefix `drafts[0..j]`
+/// (with `target_at(k)` as the bonus distribution after all `k` drafts).
+/// Calls `target_at` strictly in ascending order `j = 0, 1, ...`, stopping
+/// early once the cumulative capped ratio reaches zero and skipping the bonus
+/// row whenever the full block is rejected.
+///
+/// # Panics
+/// If `proposals.len() < drafts.len()`.
+pub fn verify_block_with(
+    drafts: &[u32],
+    proposals: &[SampleDist],
+    mut target_at: impl FnMut(usize) -> SampleDist,
+    rng: &mut Rng,
+) -> (usize, u32) {
+    assert!(
+        proposals.len() >= drafts.len(),
+        "verify_block_with requires at least one proposal distribution per draft"
+    );
+    let mut c = Vec::with_capacity(drafts.len() + 1);
+    c.push(1.0_f64);
+    let mut targets = Vec::with_capacity(drafts.len());
+    let mut active_k = drafts.len();
+
+    for (j, &tok) in drafts.iter().enumerate() {
+        let q = proposals[j].prob(tok);
+        if q <= 0.0 {
+            // Draft token has zero proposal mass; reject before this position.
+            active_k = j;
+            break;
+        }
+        let p_dist = target_at(j);
+        let p = p_dist.prob(tok);
+        let prev = c[j];
+        let next = if prev == 0.0 || p == 0.0 {
+            0.0
+        } else if prev * p >= q {
+            1.0
+        } else {
+            (prev * p) / q
+        };
+        targets.push(p_dist);
+        c.push(next);
+        if next == 0.0 {
+            // All longer prefixes have c == 0 and cannot be accepted.
+            break;
+        }
+    }
+
+    if active_k == 0 {
+        let p0 = if targets.is_empty() { target_at(0) } else { targets.swap_remove(0) };
+        return (0, p0.sample(rng));
+    }
+
+    if targets.len() == active_k {
+        let c_last = c[active_k];
+        if c_last > 0.0 && (c_last >= 1.0 || f64::from(rng.uniform()) < c_last) {
+            return (active_k, target_at(active_k).sample(rng));
+        }
+    }
+
+    for i in (1..=targets.len()).rev() {
+        let prev_c = c[i - 1];
+        if prev_c == 0.0 {
+            continue;
+        }
+        let p_dist = &targets[i - 1];
+        let q_dist = &proposals[i - 1];
+        let (p_plus, q_minus) = residual_sums(p_dist, q_dist, prev_c);
+        if i == 1 {
+            // c[0] == 1 so p_plus == q_minus in exact arithmetic; always stop here.
+            let tok = if p_plus > 0.0 {
+                draw_residual(p_dist, q_dist, prev_c, p_plus, rng)
+            } else {
+                p_dist.sample(rng)
+            };
+            return (0, tok);
+        }
+        if p_plus > 0.0 && (q_minus <= 0.0 || f64::from(rng.uniform()) * q_minus < p_plus) {
+            return (i - 1, draw_residual(p_dist, q_dist, prev_c, p_plus, rng));
+        }
+    }
+
+    unreachable!("i == 1 has c[0] == 1 and always terminates")
+}
+
+/// Compute `sum (c * p - q)_+` and `sum (q - c * p)_+` over two sorted supports.
+pub(super) fn residual_sums(p: &SampleDist, q: &SampleDist, c: f64) -> (f64, f64) {
+    let mut i = 0;
+    let mut j = 0;
+    let mut p_plus = 0.0_f64;
+    let mut q_minus = 0.0_f64;
+    while i < p.0.len() && j < q.0.len() {
+        let (pid, pm) = p.0[i];
+        let (qid, qm) = q.0[j];
+        match pid.cmp(&qid) {
+            std::cmp::Ordering::Less => {
+                p_plus += c * pm;
+                i += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                q_minus += qm;
+                j += 1;
+            }
+            std::cmp::Ordering::Equal => {
+                let diff = c * pm - qm;
+                if diff > 0.0 {
+                    p_plus += diff;
+                } else if diff < 0.0 {
+                    q_minus -= diff;
+                }
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    for &(_, pm) in &p.0[i..] {
+        p_plus += c * pm;
+    }
+    for &(_, qm) in &q.0[j..] {
+        q_minus += qm;
+    }
+    (p_plus, q_minus)
+}
+
+/// Sample proportionally to `(c * p(y) - q(y))_+` given precomputed `p_plus`.
+fn draw_residual(p: &SampleDist, q: &SampleDist, c: f64, p_plus: f64, rng: &mut Rng) -> u32 {
+    let mut threshold = f64::from(rng.uniform()) * p_plus;
+    let mut i = 0;
+    let mut j = 0;
+    let mut last = 0;
+    while i < p.0.len() {
+        let (pid, pm) = p.0[i];
+        while j < q.0.len() && q.0[j].0 < pid {
+            j += 1;
+        }
+        let qm = if j < q.0.len() && q.0[j].0 == pid {
+            j += 1;
+            q.0[j - 1].1
+        } else {
+            0.0
+        };
+        let w = c * pm - qm;
+        if w > 0.0 {
+            last = pid;
+            if threshold < w {
+                return pid;
+            }
+            threshold -= w;
+        }
+        i += 1;
+    }
+    last
 }
 
 #[test]
