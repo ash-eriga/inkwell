@@ -129,8 +129,7 @@ pub(super) fn validate_model(requested: Option<&str>, available: &str) -> Result
 }
 
 /// Accepted `tool_choice` values, quoted in validation messages.
-const TOOL_CHOICE_FORMS: &str =
-    r#""auto", "none", "required", or {"type":"function","function":{"name":"..."}}"#;
+const TOOL_CHOICE_FORMS: &str = r#""auto", "none", or "required""#;
 
 /// Read the function name out of an object-form `tool_choice`.
 ///

@@ -1306,7 +1306,7 @@ fn string_and_null_tool_choice_keep_their_meaning() {
         assert!(tools.is_empty(), "tool_choice {choice} without tools");
     }
     let tools = parse_chat_tools(Some(&defs), Some(&json!("none"))).expect("tool_choice none");
-    assert!(tools.is_empty());
+    assert_eq!(tools, Vec::new());
 }
 
 #[test]
@@ -1350,14 +1350,13 @@ fn malformed_tool_choice_is_rejected() {
 
     for choice in [json!("bogus"), json!(true), json!(["auto"])] {
         let error = parse_chat_tools(Some(&defs), Some(&choice)).expect_err("unsupported choice");
-        for form in [
-            r#""auto""#,
-            r#""none""#,
-            r#""required""#,
-            r#"{"type":"function","function":{"name":"..."}}"#,
-        ] {
+        for form in [r#""auto""#, r#""none""#, r#""required""#] {
             assert!(error.contains(form), "{choice}: {error}");
         }
+        assert!(
+            !error.contains(r#"{"type":"function","function":{"name":"..."}}"#),
+            "{choice}: {error}"
+        );
     }
 }
 
