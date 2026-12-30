@@ -302,7 +302,7 @@ pub(super) fn run_layer(
 }
 
 mod phases;
-pub(in crate::qwen4) use phases::{run_layer_post_moe, run_layer_pre_moe, run_layer_shared};
+pub(in crate::qwen4) use phases::{run_layer_post_moe, run_layer_pre_moe, run_layer_shared_io};
 mod mix;
 pub(super) use mix::hc_mix;
 /// One EXL3 projection for `rows` contiguous rows: `had_in`, `gemv`,

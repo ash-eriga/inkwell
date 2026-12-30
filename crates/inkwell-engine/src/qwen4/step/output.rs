@@ -43,9 +43,22 @@ pub(super) fn ffn_route(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, ro
 /// Any kernel failure surfaces as [`Error`].
 pub(super) fn ffn_shared(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, rows: usize) -> Result<()> {
     let mixed = ctx.scratch.all("mixed");
+    let sh_y = ctx.scratch.all("sh_y");
+    ffn_shared_io(ctx, l, rows, &mixed, &sh_y)
+}
+
+/// Shared expert chain with explicit input (`mixed`) and output (`sh_y`)
+/// planes so cross-tile prefill can read/write its pooled buffers directly
+/// without extra D2D copies.
+pub(super) fn ffn_shared_io(
+    ctx: &mut Ctx<'_>,
+    l: &crate::qwen4::weights::LayerW,
+    rows: usize,
+    mixed: &inkwell_cuda::arena::DeviceSlice,
+    sh_y: &inkwell_cuda::arena::DeviceSlice,
+) -> Result<()> {
     let sh_gu = ctx.scratch.all("sh_gu");
     let sh_act = ctx.scratch.all("sh_act");
-    let sh_y = ctx.scratch.all("sh_y");
     let xh = ctx.scratch.all("xh");
     let t1 = ctx.scratch.all("t1");
     let t2 = ctx.scratch.all("t2");
@@ -58,20 +71,20 @@ pub(super) fn ffn_shared(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, r
         let ut = sh_gu.range(half * 4, half * 4);
         let w_q8 = ctx.scratch.w_q8();
         let s = ctx.compute;
-        exl3_proj_pf_raw(gate, &mixed, &xh, &gt, rows, w_q8, s)?;
-        exl3_proj_pf_raw(up, &mixed, &xh, &ut, rows, w_q8, s)?;
+        exl3_proj_pf_raw(gate, mixed, &xh, &gt, rows, w_q8, s)?;
+        exl3_proj_pf_raw(up, mixed, &xh, &ut, rows, w_q8, s)?;
         let scales = [&gate.svh, &up.svh, &down.suh];
         if !exl3::try_pf_fused(exl3::PfInput::SwiGlu(&gt, &ut, scales), &down.trel,
             &xh, &t2, w_q8, rows, down.k, down.n, down.rate, s)? {
             exl3::pf_swiglu(&gt, &ut, scales, &xh, rows, s)?;
             exl3::gemm_pf(&down.trel, &xh, &t2, rows, down.k, down.n, down.rate, s)?;
         }
-        exl3::had_out_pf(&t2, &down.svh, &sh_y, rows, down.n, s)?;
+        exl3::had_out_pf(&t2, &down.svh, sh_y, rows, down.n, s)?;
     } else {
-        exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, half * 4), rows, ctx.scratch.w_q8(), ctx.compute)?;
+        exl3_proj(&l.sh_g, mixed, &xh, &t1, &sh_gu.range(0, half * 4), rows, ctx.scratch.w_q8(), ctx.compute)?;
         exl3_proj(
             &l.sh_u,
-            &mixed,
+            mixed,
             &xh,
             &t1,
             &sh_gu.range(half * 4, half * 4),
@@ -79,14 +92,14 @@ pub(super) fn ffn_shared(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, r
             ctx.compute,
         )?;
         exl3::swiglu_split(&sh_act, &sh_gu, half, rows, 512, ctx.compute)?;
-        exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, rows, ctx.scratch.w_q8(), ctx.compute)?;
+        exl3_proj(&l.sh_d, &sh_act, &xh, &t2, sh_y, rows, ctx.scratch.w_q8(), ctx.compute)?;
     }
     // the shared gate: sigmoid(dot(shexp_gate, mixed)) per row
     let sg = ctx.scratch.all("gate").range(0, rows * k::HC_MULT * 4);
     glue::gemv_f16(
         &ctx.w.dir,
         &l.shexp_gate,
-        &mixed,
+        mixed,
         &sg,
         rows,
         1,
@@ -94,7 +107,7 @@ pub(super) fn ffn_shared(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, r
         ctx.ring,
         ctx.compute,
     )?;
-    crate::qwen4::glue::gate_mul_f32(&sg, &sh_y, &sh_y, rows, k::N_EMBD, ctx.ring, ctx.compute)
+    crate::qwen4::glue::gate_mul_f32(&sg, sh_y, sh_y, rows, k::N_EMBD, ctx.ring, ctx.compute)
 }
 
 /// The head: mixer, `lm_head` chain, argmax per row.

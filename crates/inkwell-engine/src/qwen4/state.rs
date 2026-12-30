@@ -208,12 +208,19 @@ impl Scratch {
         })
     }
 
-    pub(super) fn new_tiled_in(slice: &DeviceSlice, rows: usize, compact: bool) -> Result<(Self, usize)> {
+    pub(super) fn new_tiled_in(
+        slice: &DeviceSlice,
+        rows: usize,
+        compact: bool,
+        omit_moe_dn: bool,
+    ) -> Result<(Self, usize)> {
         let mut offset = 0usize;
-        let specs = Self::tiled_specs(rows).map(|(name, elems, eb)| {
-            // The small-NP gate/up keeps its transform in shared memory.
-            (name, if compact && name == "moe_xh" { rows * 9216 } else { elems }, eb)
-        });
+        let specs = Self::tiled_specs(rows)
+            .filter(|(name, _, _)| !(omit_moe_dn && *name == "moe_dn"))
+            .map(|(name, elems, eb)| {
+                // The small-NP gate/up keeps its transform in shared memory.
+                (name, if compact && name == "moe_xh" { rows * 9216 } else { elems }, eb)
+            });
         let scratch = Self::from_specs(rows, specs, |bytes| {
             let start = offset.next_multiple_of(inkwell_cuda::arena::ARENA_ALIGN);
             offset = start + bytes;

@@ -143,6 +143,24 @@ pub(in crate::qwen4) fn run_layer_shared(
     Ok(())
 }
 
+/// Run the shared expert chain with explicit `mixed` input and `sh_y` output planes.
+pub(in crate::qwen4) fn run_layer_shared_io(
+    ctx: &mut Ctx<'_>,
+    plan: &mut crate::qwen4::Plan,
+    layer: u32,
+    rows: usize,
+    segs_on: bool,
+    mixed: &DeviceSlice,
+    sh_y: &DeviceSlice,
+) -> Result<()> {
+    let l = &ctx.w.layers[layer as usize];
+    run_seg(&mut plan.graphs, (layer, 3, rows), ctx.compute, segs_on, || {
+        super::output::ffn_shared_io(ctx, l, rows, mixed, sh_y)
+    })?;
+    profile::mark("moe_shared", ctx.compute)?;
+    Ok(())
+}
+
 /// Combine routed + shared outputs and apply the FFN `hc_post` epilogue (segment 4).
 #[expect(clippy::too_many_arguments, reason = "explicit planes allow cross-tile Stage 3 reuse")]
 pub(in crate::qwen4) fn run_layer_post_moe(
