@@ -55,6 +55,9 @@ impl Engine {
         if let Some(policy) = self.mtp_adaptive.as_mut() {
             policy.reset();
         }
+        if let Some(ctrl) = self.depth_ctrl.as_mut() {
+            ctrl.reset_sequence();
+        }
         if let Some(d) = self.dfly2.as_mut() {
             d.tap_ready = false;
         }
@@ -88,6 +91,9 @@ impl Engine {
         if self.sess.tokens.is_empty() {
             if let Some(policy) = self.mtp_adaptive.as_mut() {
                 policy.reset();
+            }
+            if let Some(ctrl) = self.depth_ctrl.as_mut() {
+                ctrl.reset_sequence();
             }
         }
         self.sources.sample_memory(crate::smart_mem::Sample::Immediate);

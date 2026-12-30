@@ -130,6 +130,8 @@ pub struct Engine {
     pub drafts: usize,
     /// live draft-depth policy; `None` when `INKWELL_MTP_DRAFTS` fixes the depth
     pub(crate) mtp_adaptive: Option<mtp::Adaptive>,
+    /// causal nonlinear survival + marginal cost depth controller (`INKWELL_Q4_NONLINEAR_DEPTH`)
+    pub(crate) depth_ctrl: Option<crate::depth_ctrl::DepthController>,
     min_draft_prob: f64,
     reclaim_mtp: bool,
     prefill_rows: usize,

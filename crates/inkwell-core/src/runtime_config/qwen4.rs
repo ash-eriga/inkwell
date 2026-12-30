@@ -9,6 +9,8 @@ pub struct Qwen4MtpPolicy {
     pub force_reject: bool,
     /// Stop sampled drafting after a proposal below this probability; zero disables it.
     pub min_draft_prob: f64,
+    /// Opt into the causal nonlinear survival + marginal cost depth controller (`INKWELL_Q4_NONLINEAR_DEPTH=1`; default off).
+    pub nonlinear_depth: bool,
 }
 
 #[test]
@@ -171,6 +173,7 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                     reclaim_mtp: present("INKWELL_Q4_RECLAIM_MTP"),
                     force_reject: present("INKWELL_FORCE_REJECT"),
                     min_draft_prob: if present("INKWELL_Q4_MTP_MIN_PROB") { input.probability("INKWELL_Q4_MTP_MIN_PROB")? } else { 0.25 },
+                    nonlinear_depth: input.switch("INKWELL_Q4_NONLINEAR_DEPTH")?,
                 },
                 mtp_drafts: input.bounded("INKWELL_MTP_DRAFTS", 0..=4)?
                     .or(input.bounded("INKWELL_Q4_MTP_DRAFTS", 0..=4)?)

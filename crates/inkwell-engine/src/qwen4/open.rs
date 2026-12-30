@@ -316,9 +316,18 @@ impl Engine {
         } else {
             w.config.n_layer as usize * w.config.n_expert_used as usize
         };
-        // DFly2 always runs its full 8-slot trunk pass; its fixed depth policy
-        // lives in `mtp::group_impl` rather than the native MTP fill model.
-        let adaptive_dfly = adaptive_mtp && dfly.is_none();
+        let use_nonlinear = runtime.qwen4().mtp_policy.nonlinear_depth;
+        let depth_ctrl = (adaptive_mtp && use_nonlinear).then(|| {
+            let kind = if dfly.is_some() {
+                crate::depth_ctrl::DrafterKind::Block
+            } else {
+                crate::depth_ctrl::DrafterKind::Sequential
+            };
+            crate::depth_ctrl::DepthController::new(kind, drafts, fill_draws_per_row)
+        });
+        // Opt-out (`INKWELL_Q4_NONLINEAR_DEPTH=0`) restores legacy linear MTP
+        // adaptive depth and fixed DFly2 depth 3 for apples-to-apples A/B.
+        let legacy_adaptive = adaptive_mtp && !use_nonlinear && dfly.is_none();
         let mut engine = Self {
             w,
             gpu,
@@ -342,7 +351,8 @@ impl Engine {
             mtp_embed_cache: vec![None; 8192],
             samp_scratch: SamplerScratch::new(64),
             drafts,
-            mtp_adaptive: adaptive_dfly.then(|| mtp::Adaptive::new(drafts, fill_draws_per_row)),
+            mtp_adaptive: legacy_adaptive.then(|| mtp::Adaptive::new(drafts, fill_draws_per_row)),
+            depth_ctrl,
             min_draft_prob: runtime.qwen4().mtp_policy.min_draft_prob,
             reclaim_mtp,
             prefill_rows,

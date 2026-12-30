@@ -93,8 +93,14 @@ pub(in crate::inkling) struct SpecState {
     pub(super) last_pos0: u32,
     pub(super) last_swa_row0: usize,
     pub(super) last_bsz: usize,
-    /// Per-draft acceptance EMA for paged adaptive depth selection.
+    /// Per-draft acceptance EMA for legacy paged adaptive depth opt-out.
     pub(super) acc_ema: f32,
+    /// Shared causal nonlinear survival + marginal cost depth controller.
+    pub(super) depth_ctrl: crate::depth_ctrl::DepthController,
+    /// Enabled by `INKWELL_INK_NONLINEAR_DEPTH=1` (default off).
+    pub(super) use_nonlinear: bool,
+    /// Routed expert misses accumulated across visits of the current verify block.
+    pub(super) block_misses: u64,
     pub(super) bytes: usize,
     _allocs: OwnedAllocs,
 }
@@ -215,7 +221,16 @@ impl SpecState {
             xh_d: mem.alloc_f32(max_c * 1152)?,
             t_d: mem.alloc_f32(max_c * EMB)?,
             conv_a_snap, conv_f_snap, conv_kv_snap,
-            last_pos0: 0, last_swa_row0: 0, last_bsz: 0, acc_ema: 0.65, bytes: 0,
+            last_pos0: 0, last_swa_row0: 0, last_bsz: 0, acc_ema: 0.65,
+            depth_ctrl: crate::depth_ctrl::DepthController::new(
+                crate::depth_ctrl::DrafterKind::Sequential,
+                max_b.saturating_sub(1),
+                n_visits * 8,
+            ),
+            use_nonlinear: inkwell_core::runtime_config::RuntimeConfig::global()
+                .is_ok_and(|c| c.inkling().nonlinear_depth),
+            block_misses: 0,
+            bytes: 0,
             _allocs: mem,
         };
         let bytes = st.total_bytes();
@@ -337,6 +352,8 @@ impl SpecState {
     /// (`0.776 >= 0.72`) while one rejection drops to `k = 1` (`0.52 < 0.58`).
     pub(in crate::inkling) fn reset_adaptive(&mut self) {
         self.acc_ema = 0.65;
+        self.depth_ctrl.reset_sequence();
+        self.block_misses = 0;
     }
 
     /// Optimal draft depth `1..=max_k` for paged verification under the

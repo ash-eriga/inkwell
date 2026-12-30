@@ -78,7 +78,10 @@ pub(crate) fn draft_forward(
     mut sampling: Option<&mut Sampling<'_>>,
     proposals: &mut Vec<SampleDist>,
     drafts: &mut Vec<u32>,
+    mut depth_ctrl: Option<&mut crate::depth_ctrl::DepthController>,
+    slot_signals: &mut [crate::depth_ctrl::SlotSignal; crate::depth_ctrl::MAX_CTRL_DRAFTS],
 ) -> Result<()> {
+    let mut survival = 1.0_f64;
     profile::mark("draft_gap", stream)?;
     ple::prefetch_token(w, plan, committed, &[], t0);
     let mut ple_prefix = Vec::with_capacity(kd + 1);
@@ -276,6 +279,27 @@ pub(crate) fn draft_forward(
                 );
                 sample_row(sp, &mut d.logit_buf, recent.as_deref())
             };
+            let sig = crate::depth_ctrl::SlotSignal {
+                conf: Some(f64::from(conf)),
+                max_prob: Some(q.max_prob()),
+                entropy: Some(q.entropy()),
+            };
+            if let Some(ctrl) = depth_ctrl.as_deref_mut() {
+                // Exact-distribution pre-draw gate: depends only on completed
+                // history and proposal distribution q_j, never on the draw.
+                match ctrl.decide_slot(slot_r - 1, survival, sig, kd) {
+                    crate::depth_ctrl::SlotDecision::Clip => {
+                        ring.reset();
+                        break;
+                    }
+                    crate::depth_ctrl::SlotDecision::Extend { survival: s_next, .. } => {
+                        survival = s_next;
+                    }
+                }
+            }
+            if slot_r - 1 < slot_signals.len() {
+                slot_signals[slot_r - 1] = sig;
+            }
             let tok = q.sample(sp.rng);
             ring.reset();
             proposals.push(q);
@@ -309,6 +333,22 @@ pub(crate) fn draft_forward(
             ring.reset();
             if d.conf_clip > 0.0 && conf < d.conf_clip {
                 break;
+            }
+            let sig = crate::depth_ctrl::SlotSignal {
+                conf: Some(f64::from(conf)),
+                max_prob: None,
+                entropy: None,
+            };
+            if let Some(ctrl) = depth_ctrl.as_deref_mut() {
+                match ctrl.decide_slot(slot_r - 1, survival, sig, kd) {
+                    crate::depth_ctrl::SlotDecision::Clip => break,
+                    crate::depth_ctrl::SlotDecision::Extend { survival: s_next, .. } => {
+                        survival = s_next;
+                    }
+                }
+            }
+            if slot_r - 1 < slot_signals.len() {
+                slot_signals[slot_r - 1] = sig;
             }
             drafts.push(tok);
             prev = tok;

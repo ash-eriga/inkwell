@@ -57,6 +57,7 @@ impl InklingEngine {
             sp.last_pos0 = pos0;
             sp.last_swa_row0 = swa_row0;
             sp.last_bsz = bsz;
+            sp.block_misses = 0;
             let upload_inputs = |eng: &mut Self, sp: &SpecState| -> Result<()> {
                 Self::h2d(&mut eng.up, &eng.stream, &[
                     (sp.cur, f32_bytes(&emb)),
@@ -411,7 +412,10 @@ impl InklingEngine {
         // 6. Ragged deduplicated MoE (byte-packed ring + LFU gate + resident experts first)
         let vram_stage = self.chunk.as_ref().and_then(|c| c.stage.map(|s| (s, c.stage_slots)));
         let mut paged_prep = if self.pool.is_paged() {
-            Some(prepare_ragged_paged(&mut self.pool, &sp.ids_compact, &sp.desc_stage, vram_stage, &self.route_pin, &self.route_ev[0], layer_ix, kv_slot, bsz, &self.stream)?)
+            let prep = prepare_ragged_paged(&mut self.pool, &sp.ids_compact, &sp.desc_stage, vram_stage, &self.route_pin, &self.route_ev[0], layer_ix, kv_slot, bsz, &self.stream)?;
+            #[expect(clippy::cast_precision_loss, reason = "miss counts fit u64")]
+            { sp.block_misses = sp.block_misses.saturating_add(prep.miss_m_cnt.iter().sum::<usize>() as u64); }
+            Some(prep)
         } else { None };
         let rtab = erng(&self.pool.desc_rows, layer_ix * 128 * 9 * 2, 128 * 9 * 2);
         let ttab = self.pool.desc_rates.range(layer_ix * 128 * 8, 128 * 8);

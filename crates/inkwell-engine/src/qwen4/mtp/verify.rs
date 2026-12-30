@@ -116,25 +116,26 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let sampled = sampling.is_some();
     let cap = e.drafts.min(max_drafts).min(e.plan.ctx_cap - pos - 1);
     let use_dfly = e.dfly2.is_some();
-    let mut kd = if sampled && e.force_reject {
+    let forced_zero = (sampled && e.force_reject)
+        || (use_dfly && !e.dfly2.as_ref().is_some_and(|d| d.tap_ready));
+    let kd = if forced_zero {
         0
+    } else if let Some(ctrl) = e.depth_ctrl.as_mut() {
+        ctrl.plan_depth(cap).depth
     } else if use_dfly {
-        // DFly2's 8-slot trunk pass is fixed-cost and its correction cost is
-        // per slot; live sweeps of depths 1..4 peak at 3 on this target (the
-        // fourth verify row costs more than its acceptance returns).
         cap.min(3)
     } else {
         e.mtp_adaptive.as_ref().map_or(cap, |policy| policy.choose(cap))
     };
-    if use_dfly && !e.dfly2.as_ref().is_some_and(|d| d.tap_ready) {
-        kd = 0;
-    }
+
     if e.reclaim_mtp && kd > 0 && !use_dfly {
         return Err(Error::Invalid("MTP bank was reclaimed at engine startup".to_owned()));
     }
     let native = !use_dfly;
     let mut proposals = Vec::new();
     let mut drafts: Vec<u32> = Vec::with_capacity(kd);
+    let mut slot_signals = [crate::depth_ctrl::SlotSignal::default(); crate::depth_ctrl::MAX_CTRL_DRAFTS];
+    let mut draft_ms: Option<f64> = None;
     let original = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
     let victims = victim_count(original.2, kd);
     let (anchored, skip_victims) = after_anchor(original, pos, MTP_KV_POS);
@@ -156,6 +157,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                 || draft_vocab_rows(e.w.config.vocab as usize),
                 |h| h.n,
             );
+            let mut survival = 1.0_f64;
             for j in 0..kd {
                 let use_topk = recent.is_none() && can_gpu_topk(s.sampler, draft_n);
                 let out_mode = if use_topk {
@@ -199,10 +201,26 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                     e.chain_ring.reset();
                     q
                 };
+                let sig = crate::depth_ctrl::SlotSignal {
+                    conf: None,
+                    max_prob: Some(q.max_prob()),
+                    entropy: Some(q.entropy()),
+                };
+                if let Some(ctrl) = e.depth_ctrl.as_mut() {
+                    match ctrl.decide_slot(j, survival, sig, cap) {
+                        crate::depth_ctrl::SlotDecision::Clip => break,
+                        crate::depth_ctrl::SlotDecision::Extend { survival: s_next, .. } => {
+                            survival = s_next;
+                        }
+                    }
+                }
+                if j < slot_signals.len() {
+                    slot_signals[j] = sig;
+                }
                 tok = q.sample(s.rng);
                 crate::qwen4::ple::prefetch_token(&e.w, &e.plan, &e.sess.tokens, &ple_prefix, tok);
                 ple_prefix.push(tok);
-                let stop = e.min_draft_prob > 0.0 && q.prob(tok) < e.min_draft_prob;
+                let stop = e.depth_ctrl.is_none() && e.min_draft_prob > 0.0 && q.prob(tok) < e.min_draft_prob;
                 proposals.push(q);
                 drafts.push(tok);
                 // Keep the triggering token in verification; only its successors are optional.
@@ -213,11 +231,14 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             draft_chain(e, t0, pos, kd, &mut drafts)?;
         }
     } else if use_dfly && kd > 0 {
+        let dt0 = Instant::now();
         crate::qwen4::dfly2::draft_forward(
             e.dfly2.as_mut().expect("dfly2 drafter"), &e.w, &e.scratch, &e.plan,
             &mut e.ring, &e.gpu.streams.compute, &e.sess.tokens, t0, pos, kd,
             sampling.as_mut(), &mut proposals, &mut drafts,
+            e.depth_ctrl.as_mut(), &mut slot_signals,
         )?;
+        draft_ms = Some(dt0.elapsed().as_secs_f64() * 1000.0);
     }
     let mut rows_tokens = vec![t0];
     rows_tokens.extend_from_slice(&drafts);
@@ -335,14 +356,29 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     }
     let mut emitted = vec![t0];
     emitted.extend_from_slice(&drafts[..a]);
-    if kd > 0 {
-        if let Some(policy) = e.mtp_adaptive.as_mut() {
-            policy.observe(Observation {
+    let fills = e.group_fills.load(std::sync::atomic::Ordering::Relaxed);
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if !forced_zero {
+        if let Some(ctrl) = e.depth_ctrl.as_mut() {
+            ctrl.observe(&crate::depth_ctrl::GroupObs {
                 drafts: actual_kd,
                 accepted: a,
-                fills: e.group_fills.load(std::sync::atomic::Ordering::Relaxed),
-                core_ms: started.elapsed().as_secs_f64() * 1000.0,
+                fills,
+                total_ms,
+                draft_ms,
+                trunk_ms: None,
+                skip_cost_curve: use_dfly && kd > 0 && actual_kd == 0,
+                signals: slot_signals,
             });
+        } else if kd > 0 {
+            if let Some(policy) = e.mtp_adaptive.as_mut() {
+                policy.observe(Observation {
+                    drafts: actual_kd,
+                    accepted: a,
+                    fills,
+                    core_ms: total_ms,
+                });
+            }
         }
     }
     Ok(GroupOut {
@@ -366,115 +402,9 @@ fn verify_rows(
     unreachable!("verify readback includes a bonus row")
 }
 
-#[test]
-fn readback_matches_owned_distributions_and_verdicts() {
-    use inkwell_sampler::{Penalties, Rng, Sampler, SamplerScratch, apply_penalties};
-    let sampler = Sampler { top_k: 20, top_p: 0.95, min_p: 0.05, temperature: 1.0 };
-    let neutral = Penalties { repeat: 1.0, frequency: 0.0, presence: 0.0, last_n: 0 };
-    let active = Penalties { repeat: 1.2, frequency: 0.1, presence: 0.2, last_n: 3 };
-    let mut row = vec![-32.0_f32; 248_320];
-    row[..3].copy_from_slice(&[4.0, 3.5, 3.0]);
-    for (penalties, offset) in [(&neutral, 0), (&neutral, 1), (&active, 0)] {
-        let mut staging = vec![0_u8; 1 + row.len() * 4];
-        assert_eq!(staging.as_ptr().align_offset(4), 0);
-        let bytes = &mut staging[offset..offset + row.len() * 4];
-        for (dst, &value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(&row) {
-            *dst = value.to_le_bytes();
-        }
-        let mut rng = Rng::new(2781);
-        let mut oracle_rng = Rng::new(2781);
-        let mut scratch = SamplerScratch::new(20);
-        let mut oracle_scratch = SamplerScratch::new(20);
-        let mut s = Sampling { sampler: &sampler, penalties, rng: &mut rng,
-            scratch: &mut scratch, recent: &[0, 0, 2] };
-        let mut host = Vec::new();
-        let history = penalty_history(&s);
-        let mut owned = row.clone();
-        apply_penalties(&mut owned, s.recent, penalties);
-        let oracle = sampler.distribution(&owned, &mut oracle_scratch);
-        let first = sample_row(&mut s, bytes, &mut host, history.as_deref());
-        let allocation = host.as_ptr();
-        let again = sample_row(&mut s, bytes, &mut host, history.as_deref());
-        assert_eq!(allocation, host.as_ptr());
-        if offset == 0 && history.is_none() && cfg!(target_endian = "little") {
-            assert_eq!(host.capacity(), 0);
-        } else {
-            assert_eq!(host.len(), row.len());
-        }
-        for token in 0..248_320 {
-            assert_eq!(first.prob(token).to_bits(), oracle.prob(token).to_bits());
-            assert_eq!(again.prob(token).to_bits(), oracle.prob(token).to_bits());
-        }
-        let token = first.sample(s.rng);
-        assert_eq!(token, oracle.sample(&mut oracle_rng));
-        let mut batch = bytes.to_vec();
-        batch.extend_from_slice(bytes);
-        let mut bonus = row.clone();
-        let mut recent = s.recent.to_vec();
-        recent.push(token);
-        apply_penalties(&mut bonus, &recent, penalties);
-        let expected = sampler.distribution(&bonus, &mut oracle_scratch).sample(&mut oracle_rng);
-        assert_eq!(verify_rows(&mut s, &batch, bytes.len(), &mut host,
-            &mut history.clone(), &[first], &[token]), (1, expected));
-        let mut rejected = vec![-32.0; row.len()];
-        rejected[7] = 10.0;
-        let q = sampler.distribution(&rejected, &mut oracle_scratch);
-        assert_eq!(oracle.verify(&q, 7, &mut oracle_rng).err().map(|next| (0, next)),
-            Some(verify_rows(&mut s, bytes, bytes.len(), &mut host, &mut history.clone(), &[q], &[7])));
-        assert_eq!(s.rng.uniform().to_bits(), oracle_rng.uniform().to_bits());
-    }
-}
-
-#[test]
-fn retained_anchor_matches_replay() {
-    use std::collections::VecDeque;
-    const CAP: usize = 8;
-    const POS: usize = 100;
-    for head in 0..CAP {
-        for len in 0..=CAP {
-            for kd in 1..=4 {
-                for actual_kd in 1..=kd {
-                    for accepted in 0..=actual_kd {
-                        let original = (POS - len, head, len);
-                        let mut cells = [0; CAP];
-                        for j in 0..len {
-                            cells[(head + j) % CAP] = j + 1;
-                        }
-                        let mut backup = [0; 4];
-                        let ((mut base, mut first, mut live), skip) = after_anchor(original, POS, CAP);
-                        for (j, entry) in backup.iter_mut().enumerate().take((len + kd).saturating_sub(CAP)).skip(skip) {
-                            *entry = cells[(head + j) % CAP];
-                        }
-                        let mut index = (head + len) % CAP;
-                        for j in 0..actual_kd {
-                            cells[index] = if j == 0 { 100 } else { 200 + j };
-                            index = (index + 1) % CAP;
-                        }
-                        for (j, entry) in backup.iter().enumerate().take((len + actual_kd).saturating_sub(CAP)).skip(skip) {
-                            let slot = (head + j) % CAP;
-                            cells[slot] = *entry;
-                        }
-                        for j in 0..accepted {
-                            if live == CAP {
-                                first = (first + 1) % CAP;
-                                base += 1;
-                                live -= 1;
-                            }
-                            cells[(first + live) % CAP] = 101 + j;
-                            live += 1;
-                        }
-                        let mut expected: VecDeque<_> = (1..=len).collect();
-                        expected.extend(100..=100 + accepted);
-                        while expected.len() > CAP { expected.pop_front(); }
-                        assert_eq!(base + live, POS + accepted + 1);
-                        assert_eq!(live, expected.len());
-                        assert!((0..live).map(|j| cells[(first + j) % CAP]).eq(expected));
-                    }
-                }
-            }
-        }
-    }
-}
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;
 
 /// Run a sampled group with a bounded emitted prefix.
 ///

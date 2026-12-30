@@ -14,6 +14,8 @@ pub mod qwen4;
 #[cfg(feature = "cuda")]
 mod loopcd;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod depth_ctrl;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod expert_fill;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod inkling_host_pager;
@@ -349,6 +351,9 @@ impl Engine {
                 .is_ok_and(|cfg| cfg.qwen4().telemetry_policy.memdbg)
             {
                 let _ = q.engine.runtime_summary();
+                if let Some(ctrl) = q.engine.depth_ctrl.as_ref() {
+                    eprintln!("{}", ctrl.summary());
+                }
             }
             qwen4::profile::dump();
             if let Err(error) = qwen4::profile::dump_events() {

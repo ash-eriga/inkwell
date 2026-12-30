@@ -147,3 +147,26 @@ fn inkling_pf_moe_dp4a_defaults_on_and_allows_opt_out() {
     assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
     assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }
+
+#[test]
+fn nonlinear_depth_switches_default_off_and_allow_opt_in() {
+    for (key, check) in [
+        (
+            "INKWELL_Q4_NONLINEAR_DEPTH",
+            (|c: &RuntimeConfig| c.qwen4().mtp_policy.nonlinear_depth) as fn(&RuntimeConfig) -> bool,
+        ),
+        (
+            "INKWELL_INK_NONLINEAR_DEPTH",
+            (|c: &RuntimeConfig| c.inkling().nonlinear_depth) as fn(&RuntimeConfig) -> bool,
+        ),
+    ] {
+        let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+        assert!(!check(&defaults), "{key} should default off");
+        for (value, enabled) in [("0", false), ("1", true)] {
+            let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+            assert_eq!(check(&cfg), enabled);
+        }
+        assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
+        assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
+    }
+}

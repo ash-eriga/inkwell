@@ -102,6 +102,8 @@ pub struct InklingConfigPolicy {
     pub prefill_macro: usize,
     /// Use pooled cross-chunk `dp4a` INT8 `MoE` GEMMs in macro-block prefill (`INKWELL_INK_PF_MOE_DP4A`).
     pub pf_moe_dp4a: bool,
+    /// Opt into the causal nonlinear survival + marginal cost depth controller for paged spec (`INKWELL_INK_NONLINEAR_DEPTH=1`; default off).
+    pub nonlinear_depth: bool,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
@@ -109,6 +111,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=256)?.unwrap_or(256);
     let prefill_macro = input.bounded("INKWELL_INK_PREFILL_MACRO", 1..=64)?.unwrap_or(16);
     let pf_moe_dp4a = input.switch_default_on("INKWELL_INK_PF_MOE_DP4A")?;
+    let nonlinear_depth = input.switch("INKWELL_INK_NONLINEAR_DEPTH")?;
     Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
@@ -148,5 +151,6 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                 prefill_chunk,
                 prefill_macro,
                 pf_moe_dp4a,
+                nonlinear_depth,
             })
 }

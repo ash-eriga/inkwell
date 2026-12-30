@@ -27,6 +27,12 @@ impl SampleDist {
         self.0.iter().map(|c| c.1).fold(0.0_f64, f64::max)
     }
 
+    /// Shannon entropy in nats across the distribution's support.
+    #[must_use]
+    pub fn entropy(&self) -> f64 {
+        self.0.iter().map(|&(_, p)| if p > 0.0 { -p * p.ln() } else { 0.0 }).sum()
+    }
+
     /// Draw a token from this distribution.
     pub fn sample(&self, rng: &mut Rng) -> u32 {
         draw_mass(self.0.iter().copied(), 1.0, rng)

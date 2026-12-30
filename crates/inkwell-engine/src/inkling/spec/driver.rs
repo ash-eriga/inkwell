@@ -10,30 +10,61 @@ use super::{EMB, VOCAB};
 impl InklingEngine {
     /// Effective draft cap for the next round, adapting depth on paged mode
     /// from past-round acceptance unless `INKWELL_INK_SPEC_K` pinned it.
-    fn effective_draft_cap(&self, max_k: usize) -> usize {
+    fn plan_draft_cap(&mut self, max_k: usize) -> (usize, bool) {
         if self.spec_cfg.mode == super::super::mtp::SpecMode::Off {
-            return 0;
-        }
-        let mut cap = max_k.min(self.spec_cfg.max_k).min(SPEC_MAX_B - 1);
-        if self.pool.is_paged() && !self.spec_cfg.k_explicit {
-            if let Some(sp) = self.spec.as_ref() {
-                cap = cap.min(sp.adaptive_k(cap));
-            }
+            return (0, false);
         }
         let max_ctx_rem = self
             .max_ctx
             .min(self.cfg.ctx_train as usize)
             .saturating_sub(self.pos as usize + 1);
-        cap.min(max_ctx_rem)
+        let mut cap = max_k
+            .min(self.spec_cfg.max_k)
+            .min(SPEC_MAX_B - 1)
+            .min(max_ctx_rem);
+        let mut adaptive = false;
+        if self.pool.is_paged() && !self.spec_cfg.k_explicit && cap > 0 {
+            if let Some(sp) = self.spec.as_mut() {
+                adaptive = true;
+                cap = if sp.use_nonlinear {
+                    sp.depth_ctrl.plan_depth(cap).depth
+                } else {
+                    cap.min(sp.adaptive_k(cap))
+                };
+            }
+        }
+        (cap, adaptive)
+    }
+
+    fn observe_spec_round(&mut self, drafted: usize, accepted: usize, total_ms: f64) {
+        if let Some(sp) = self.spec.as_mut() {
+            if sp.use_nonlinear {
+                sp.depth_ctrl.observe(&crate::depth_ctrl::GroupObs {
+                    drafts: drafted,
+                    accepted,
+                    fills: sp.block_misses,
+                    total_ms,
+                    draft_ms: None,
+                    trunk_ms: None,
+                    skip_cost_curve: false,
+                    signals: [crate::depth_ctrl::SlotSignal::default(); crate::depth_ctrl::MAX_CTRL_DRAFTS],
+                });
+            }
+            if drafted > 0 {
+                sp.record_acceptance(drafted, accepted);
+            }
+        }
     }
 
     /// Propose up to `max_k` draft tokens according to `self.spec_cfg`.
     /// `seed` has NOT yet been pushed into `self.ngram`.
+    #[cfg(test)]
     pub(super) fn propose_drafts(&mut self, seed: u32, max_k: usize) -> Result<Vec<u32>> {
-        let cap = self.effective_draft_cap(max_k);
-        if cap == 0 {
-            return Ok(Vec::new());
-        }
+        let (cap, _) = self.plan_draft_cap(max_k);
+        self.propose_drafts_capped(seed, cap)
+    }
+
+    fn propose_drafts_capped(&mut self, seed: u32, cap: usize) -> Result<Vec<u32>> {
         if cap == 0 {
             return Ok(Vec::new());
         }
@@ -92,9 +123,15 @@ impl InklingEngine {
         if max_emit == 0 {
             return Ok(Vec::new());
         }
-        let drafts = self.propose_drafts(seed, max_emit.saturating_sub(1))?;
+        let started = std::time::Instant::now();
+        let (cap, adaptive) = self.plan_draft_cap(max_emit.saturating_sub(1));
+        let drafts = self.propose_drafts_capped(seed, cap)?;
         if drafts.is_empty() {
-            return Ok(vec![self.step_greedy(seed)?]);
+            let tok = self.step_greedy(seed)?;
+            if adaptive && cap == 0 {
+                self.observe_spec_round(0, 0, started.elapsed().as_secs_f64() * 1000.0);
+            }
+            return Ok(vec![tok]);
         }
         let mut block = Vec::with_capacity(1 + drafts.len());
         block.push(seed);
@@ -104,9 +141,7 @@ impl InklingEngine {
         while accepted < drafts.len() && verdicts[accepted] == drafts[accepted] {
             accepted += 1;
         }
-        if let Some(sp) = self.spec.as_mut() {
-            sp.record_acceptance(drafts.len(), accepted);
-        }
+        self.observe_spec_round(drafts.len(), accepted, started.elapsed().as_secs_f64() * 1000.0);
         let emit = accepted + 1;
         self.rollback_spec(emit)?;
         self.ngram.extend(&block[..emit]);
@@ -137,8 +172,7 @@ impl InklingEngine {
         rng: &mut inkwell_sampler::Rng,
         scratch: &mut inkwell_sampler::SamplerScratch,
     ) -> Result<(Vec<u32>, Vec<inkwell_sampler::SampleDist>)> {
-        let cap = self.effective_draft_cap(max_k);
-        if cap == 0 {
+        if max_k == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
         let one_hot_pair = |ds: Vec<u32>| {
@@ -147,16 +181,16 @@ impl InklingEngine {
         };
         match self.spec_cfg.mode {
             super::super::mtp::SpecMode::Off => Ok((Vec::new(), Vec::new())),
-            super::super::mtp::SpecMode::Ngram => Ok(one_hot_pair(self.ngram.propose(seed, cap, false))),
+            super::super::mtp::SpecMode::Ngram => Ok(one_hot_pair(self.ngram.propose(seed, max_k, false))),
             super::super::mtp::SpecMode::Mtp | super::super::mtp::SpecMode::DFlash2 => {
-                self.propose_mtp_sampled(seed, cap, sampler, penalties, recent, rng, scratch)
+                self.propose_mtp_sampled(seed, max_k, sampler, penalties, recent, rng, scratch)
             }
             super::super::mtp::SpecMode::Hybrid => {
-                let ng = self.ngram.propose(seed, cap, false);
+                let ng = self.ngram.propose(seed, max_k, false);
                 if !ng.is_empty() {
                     Ok(one_hot_pair(ng))
                 } else {
-                    self.propose_mtp_sampled(seed, cap, sampler, penalties, recent, rng, scratch)
+                    self.propose_mtp_sampled(seed, max_k, sampler, penalties, recent, rng, scratch)
                 }
             }
         }
@@ -224,9 +258,11 @@ impl InklingEngine {
         if max_emit == 0 {
             return Ok(Vec::new());
         }
+        let started = std::time::Instant::now();
+        let (cap, adaptive) = self.plan_draft_cap(max_emit.saturating_sub(1));
         let (drafts, proposals) = self.propose_drafts_sampled(
             seed,
-            max_emit.saturating_sub(1),
+            cap,
             sampler,
             penalties,
             recent,
@@ -236,7 +272,11 @@ impl InklingEngine {
         if drafts.is_empty() {
             let mut logits = self.step_logits(seed)?;
             inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
-            return Ok(vec![sampler.sample_into(&logits, rng, scratch)]);
+            let tok = sampler.sample_into(&logits, rng, scratch);
+            if adaptive && cap == 0 {
+                self.observe_spec_round(0, 0, started.elapsed().as_secs_f64() * 1000.0);
+            }
+            return Ok(vec![tok]);
         }
         let mut block = Vec::with_capacity(1 + drafts.len());
         block.push(seed);
@@ -280,9 +320,7 @@ impl InklingEngine {
             };
             (emitted, accepted, bonus_or_fix)
         })?;
-        if let Some(sp) = self.spec.as_mut() {
-            sp.record_acceptance(drafts.len(), accepted);
-        }
+        self.observe_spec_round(drafts.len(), accepted, started.elapsed().as_secs_f64() * 1000.0);
         let emit = accepted + 1;
         emitted.push(bonus_or_fix);
         self.rollback_spec(emit)?;
