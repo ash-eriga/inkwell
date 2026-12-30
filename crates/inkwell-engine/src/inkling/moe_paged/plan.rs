@@ -49,7 +49,7 @@ pub(super) fn plan_visit(
     vram_stage: Option<(DeviceSlice, usize)>,
     ids: &[usize],
 ) -> VisitPlan {
-    let placements = if vram_stage.is_some() {
+    let placements = if vram_stage.is_some() || ph.pager.has_arena() {
         let smart_ref = ph.smart.as_ref();
         ph.pager.resolve_visit_gated_tiered(
             layer_ix, ids, &[1u8; 8], |e| lgeom[e].bytes,

@@ -87,6 +87,11 @@ impl HostTierPager {
     }
 
     /// Byte offset of `(layer, expert)` in `pool.cache`, using the global
+    /// Whether the coalescing byte arena is active for this pager.
+    pub(crate) fn has_arena(&self) -> bool {
+        self.arena.is_some()
+    }
+
     /// byte arena when enabled or the 2-tier slot table otherwise.
     pub(crate) fn expert_off(&self, layer: usize, expert: usize) -> Option<usize> {
         if let Some(arena) = self.arena.as_ref() {

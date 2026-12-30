@@ -314,7 +314,7 @@ fn desktop_arena_parity_and_bench() {
     let prefill_ids = &p_ids[..p_ids.len() - 1];
     let seed = p_ids[p_ids.len() - 1];
 
-    let saved_mode = eng.spec_cfg.mode;
+    let saved_cfg = eng.spec_cfg;
     eng.configure_spec_for_test(SpecMode::Off, 1).expect("spec off");
     eng.reset();
     eng.prefill(prefill_ids).expect("prefill serial");
@@ -326,20 +326,22 @@ fn desktop_arena_parity_and_bench() {
         cur = nxt;
     }
 
-    eng.spec_cfg.mode = saved_mode;
-    eng.spec_cfg.k_explicit = false;
+    eng.spec_cfg = saved_cfg;
     eng.reset();
     eng.prefill(prefill_ids).expect("prefill spec");
     let mut got = Vec::with_capacity(N_PARITY);
     let mut cur = seed;
+    let mut max_step = 0usize;
     while got.len() < N_PARITY {
         let step = eng.step_speculative_greedy(cur, (N_PARITY - got.len()).min(4)).expect("spec step");
+        max_step = max_step.max(step.len());
         for tok in step {
             got.push(tok);
             cur = tok;
             if got.len() == N_PARITY { break; }
         }
     }
+    assert!(max_step > 1, "expected multi-draft speculative round, max_step={max_step}");
     assert_eq!(got, ref_toks, "desktop arena speculative decode diverged from serial B=1");
     eprintln!("[bench] PASS parity: {N_PARITY}/{N_PARITY} exact vs serial B=1");
 
