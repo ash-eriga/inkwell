@@ -265,9 +265,7 @@ pub(super) fn run_block(
     let mut pooled_ids = Vec::with_capacity(lay.pool_tiles * rows * k::N_EXPERT_USE);
 
     for layer in 0..e.w.config.n_layer {
-        let fused = moe::fused_supported(&e.w.expert_geom[layer as usize])
-            && !*moe::NO_FUSED
-                .get_or_init(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_NOFUSED").is_ok());
+        let fused = moe::fused_enabled(&e.w.expert_geom[layer as usize]);
 
         for (g_idx, g_range) in groups.iter().enumerate() {
             let group = &chunks[g_range.clone()];

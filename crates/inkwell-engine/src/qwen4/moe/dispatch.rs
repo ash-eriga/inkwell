@@ -122,6 +122,11 @@ pub fn route_ids(
 /// # Errors
 /// [`Error::Format`] when a staged piece overflows its slot, [`Error::Cuda`]
 /// on a copy failure.
+pub(in crate::qwen4) fn fused_enabled(geom: &ExpertGeom) -> bool {
+    fused_supported(geom)
+        && !*NO_FUSED.get_or_init(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_NOFUSED").is_ok())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the engine context (weights, pager, bank, sources) is one coherent bundle"
@@ -148,8 +153,7 @@ pub fn experts_forward(
     let slots = &route.slots;
     let fills = &route.fills;
     let slot_bytes = geom.total;
-    let fused = fused_supported(geom)
-        && !*NO_FUSED.get_or_init(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_NOFUSED").is_ok());
+    let fused = fused_enabled(geom);
     if fused {
         run_fused(
             w, sources, bank, layer, geom, route, x, dn, rows, n_use, ring, h2d, compute, ev, evs,
