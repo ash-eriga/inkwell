@@ -318,3 +318,164 @@ fn bellman_lookahead_extends_through_subadditive_step_to_cheap_tail() {
     let dec = ctrl.decide_slot(1, 0.72, sig_mid, 4);
     assert!(matches!(dec, SlotDecision::Extend { probe: false, .. }), "lookahead must reach cheap k=3: {dec:?}");
 }
+
+#[test]
+fn pava_projects_observed_pathological_native_code_curve_and_picks_k_ge_3() {
+    // Replays the exact inverted Desktop SSD-paging telemetry from qwen4_native_code:
+    // t_ms = [52.5, 91.7, 106.9, 88.7, 100.7], alpha = [0.80, 0.80, 0.80, 0.75].
+    let mut ctrl = DepthController::new(DrafterKind::Sequential, 4, 320);
+    let target_t = [52.5_f64, 91.7, 106.9, 88.7, 100.7];
+    let alphas = [0.80_f64, 0.80, 0.80, 0.75];
+    for step in 0..40 {
+        for (k, &t_ms) in target_t.iter().enumerate() {
+            // Exact per-slot hit pattern producing alpha=[0.80, 0.80, 0.80, 0.75].
+            let accepted = match k {
+                0 => 0,
+                _ => {
+                    let mut a = 0;
+                    for (j, &p) in alphas.iter().enumerate().take(k) {
+                        let hits = if (p - 0.80).abs() < 1e-6 {
+                            ((step + j) % 5) != 0
+                        } else {
+                            ((step + j) % 4) != 0
+                        };
+                        if hits { a += 1; } else { break; }
+                    }
+                    a
+                }
+            };
+            ctrl.observe(&obs(k, accepted, 150 * (k as u64 + 1), t_ms));
+        }
+    }
+    let proj = ctrl.cost.projected_costs(4, ctrl.stale_mask());
+    for w in proj.windows(2) {
+        assert!(w[0] <= w[1] + 1e-12, "PAVA must be monotone non-decreasing: {proj:?}");
+    }
+    assert!((proj[2] - 97.8).abs() < 1.0 && (proj[3] - 97.8).abs() < 1.0, "expected k=2/3 pooled near 97.8: {proj:?}");
+    let ch = ctrl.plan_depth(4);
+    assert!(ch.depth >= 3, "must pick k>=3 instead of parking at k=0/1 on inverted noise: {ch:?} proj={proj:?}");
+    let sig_hi = SlotSignal { conf: Some(0.85), max_prob: Some(0.85), entropy: Some(0.2) };
+    let dec0 = ctrl.decide_slot(0, 1.0, sig_hi, 4);
+    assert!(matches!(dec0, SlotDecision::Extend { .. }), "must not clip slot 0 to k=0 when alpha_1=0.80: {dec0:?}");
+
+    // Also verify the observed DFly2 code inversion [50.2, 106.2, 77.5, 127.5, 121.8].
+    let mut dfly = DepthController::new(DrafterKind::Block, 4, 320);
+    for (k, &t) in [50.2_f64, 106.2, 77.5, 127.5, 121.8].iter().enumerate() {
+        for _ in 0..8 {
+            dfly.observe(&obs_block(k, k.min(2), 160 * (k as u64 + 1), t, 5.3, no_sigs()));
+        }
+    }
+    let dproj = dfly.cost.projected_costs(4, dfly.stale_mask());
+    for w in dproj.windows(2) {
+        assert!(w[0] <= w[1] + 1e-12, "DFly2 PAVA must be monotone: {dproj:?}");
+    }
+    assert!((dproj[1] - dproj[2]).abs() < 1e-9);
+    assert!((dproj[3] - dproj[4]).abs() < 1e-9);
+}
+
+#[test]
+fn huber_clamped_ema_absorbs_single_300ms_ssd_stall() {
+    // Even on sample #1 (right after one warm sample), a 300ms stall must be damped.
+    let mut early = DepthController::new(DrafterKind::Sequential, 4, 320);
+    early.observe(&obs(1, 1, 200, 50.0));
+    early.observe(&obs(1, 1, 200, 300.0));
+    let t1_early = early.measured_ms(1).expect("t1");
+    assert!(t1_early < 58.0, "single 300ms stall blew up early t_ema[1]: {t1_early}");
+
+    // Steady-state clean curve hit by a single 300ms stall at k=1.
+    let mut ctrl = DepthController::new(DrafterKind::Sequential, 4, 320);
+    let clean = [45.0_f64, 55.0, 65.0, 75.0, 85.0];
+    for _ in 0..12 {
+        for (k, &t) in clean.iter().enumerate() {
+            ctrl.observe(&obs(k, k.min(3), 160 * (k as u64 + 1), t));
+        }
+    }
+    ctrl.observe(&obs(1, 1, 320, 300.0));
+    let t1 = ctrl.measured_ms(1).expect("t1");
+    assert!(t1 < 63.0, "Huber EMA should damp 300ms stall on k=1: {t1}");
+    assert!(ctrl.cost.fill_slope_ms < 20.0, "SSD stall must not poison fill_slope_ms: {}", ctrl.cost.fill_slope_ms);
+    let proj = ctrl.cost.projected_costs(4, ctrl.stale_mask());
+    for w in proj.windows(2) {
+        assert!(w[0] <= w[1] + 1e-12, "projected curve must stay monotone: {proj:?}");
+    }
+}
+
+#[test]
+fn pava_downweights_stale_cold_depth_against_fresh_warm_depth() {
+    let mut ctrl = DepthController::new(DrafterKind::Block, 4, 320);
+    for _ in 0..8 {
+        ctrl.observe(&obs(0, 0, 120, 50.0));
+        ctrl.observe(&obs_block(1, 1, 200, 105.0, 5.0, no_sigs()));
+        ctrl.observe(&obs_block(2, 2, 260, 75.0, 5.0, no_sigs()));
+        ctrl.observe(&obs_block(3, 2, 320, 95.0, 5.0, no_sigs()));
+        ctrl.observe(&obs_block(4, 3, 380, 115.0, 5.0, no_sigs()));
+    }
+    // Age k=1 past STALE_DEPTH_GROUPS while keeping k=2 fresh.
+    for _ in 0..=STALE_DEPTH_GROUPS {
+        ctrl.observe(&obs_block(2, 2, 260, 75.0, 5.0, no_sigs()));
+    }
+    let proj = ctrl.cost.projected_costs(4, ctrl.stale_mask());
+    assert!(proj[1] <= proj[2] + 1e-12, "proj must be monotone: {proj:?}");
+    assert!(proj[1] < 85.0, "fresh k=2 must dominate stale k=1 in weighted PAVA: {proj:?}");
+}
+
+#[test]
+fn high_alpha_k0_lockin_reprobes_quickly() {
+    let mut ctrl = DepthController::new(DrafterKind::Sequential, 4, 320);
+    for _ in 0..8 {
+        ctrl.observe(&obs(0, 0, 120, 40.0));
+        for k in 1..=4 {
+            ctrl.observe(&obs(k, k, 200 * (k as u64 + 1), 160.0 + 20.0 * k as f64));
+        }
+    }
+    // Confirm plan_depth initially prefers k=0 under extreme inflated draft costs.
+    assert_eq!(ctrl.plan_depth(4), DepthChoice { depth: 0, probe: false });
+    let mut probed_at = None;
+    for i in 0..REPROBE_FROM_ZERO {
+        let ch = ctrl.plan_depth(4);
+        if ch.probe && ch.depth > 0 {
+            probed_at = Some(i);
+            break;
+        }
+        ctrl.observe(&obs(0, 0, 120, 40.0));
+    }
+    let step = probed_at.expect("high alpha_1 must reprobe quickly from k=0");
+    assert!(step <= REPROBE_FROM_ZERO_HIGH_ALPHA, "took too long to reprobe: {step}");
+}
+
+#[test]
+fn pava_unmeasured_interpolation_is_monotone() {
+    let mut ctrl = DepthController::new(DrafterKind::Block, 4, 320);
+    for _ in 0..4 {
+        ctrl.observe(&obs_block(2, 2, 240, 100.0, 5.0, no_sigs()));
+        ctrl.observe(&obs_block(4, 2, 360, 80.0, 5.0, no_sigs()));
+    }
+    let proj = ctrl.cost.projected_costs(4, ctrl.stale_mask());
+    for w in proj.windows(2) {
+        assert!(w[0] <= w[1] + 1e-12, "unmeasured interpolation must stay monotone: {proj:?}");
+    }
+}
+
+#[test]
+fn cross_row_expert_sharing_does_not_inflate_deep_projected_costs() {
+    // Models real MoE cross-row reuse: per-row fill fraction is structurally
+    // higher at k=0 (0.55) than at k=4 (0.25).
+    let mut ctrl = DepthController::new(DrafterKind::Block, 4, 320);
+    let per_row_frac = [0.55_f64, 0.42, 0.34, 0.28, 0.25];
+    let costs = [50.0_f64, 70.0, 88.0, 104.0, 120.0];
+    for _ in 0..20 {
+        for k in 0..=4 {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let fills = (per_row_frac[k] * 320.0 * (k as f64 + 1.0)) as u64;
+            ctrl.observe(&obs_block(k, k.min(2), fills, costs[k], 5.0, no_sigs()));
+        }
+    }
+    let proj = ctrl.cost.projected_costs(4, ctrl.stale_mask());
+    for (k, &t) in costs.iter().enumerate() {
+        assert!(
+            (proj[k] - t).abs() < 6.0,
+            "cross-row expert sharing biased proj[{k}]={} away from t={t}",
+            proj[k]
+        );
+    }
+}

@@ -32,6 +32,11 @@ const BIN_PRIOR_WEIGHT: f64 = 4.0;
 const POS_PRIOR: [f64; MAX_CTRL_DRAFTS] = [0.65, 0.55, 0.45, 0.35];
 /// Groups parked at `k = 0` before probing a drafting depth again.
 const REPROBE_FROM_ZERO: u32 = 24;
+/// Faster reprobe cadence from `k = 0` when `alpha_1` is high, preventing
+/// transient SSD stalls from locking the controller at `k = 0`.
+const REPROBE_FROM_ZERO_HIGH_ALPHA: u32 = 6;
+/// `alpha_1` threshold above which `k = 0` parking is treated as suspect.
+const HIGH_ALPHA_THRESHOLD: f64 = 0.70;
 /// Groups drafting before re-measuring baseline `k = 0` cost.
 const REPROBE_ZERO: u32 = 64;
 /// Groups at a pruned depth `k < cap` before probing `k + 1`.
@@ -267,18 +272,32 @@ impl DepthController {
         expected
     }
 
-    /// Predict total group duration (ms) at depth `k` under current `fill_ema`.
-    #[must_use]
-    pub(crate) fn predict_cost_ms(&self, k: usize) -> f64 {
-        self.cost.predict_cost_ms(k)
+    fn stale_mask(&self) -> [bool; MAX_CTRL_DRAFTS + 1] {
+        let mut stale = [false; MAX_CTRL_DRAFTS + 1];
+        for (slot, &age) in stale.iter_mut().zip(&self.since_seen) {
+            *slot = age > STALE_DEPTH_GROUPS;
+        }
+        stale
     }
 
-    /// Marginal time cost (ms) of adding draft slot `k` (`k in 1..=max_drafts`).
+    /// Monotone PAVA-projected total group duration (ms) at depth `k` under current `fill_ema`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn predict_cost_ms(&self, k: usize) -> f64 {
+        let proj = self.cost.projected_costs(self.max_drafts, self.stale_mask());
+        proj[k.min(self.max_drafts)]
+    }
+
+    /// Marginal time cost (ms) of adding draft slot `k` (`k in 1..=max_drafts`)
+    /// from the PAVA-projected monotone cost curve.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn marginal_step_cost_ms(&self, k: usize) -> f64 {
-        let cur = if k <= MAX_CTRL_DRAFTS && self.since_seen[k] > STALE_DEPTH_GROUPS { cost::Endpoint::Stale } else { cost::Endpoint::Fresh };
-        let prev = if (1..=MAX_CTRL_DRAFTS).contains(&k) && self.since_seen[k - 1] > STALE_DEPTH_GROUPS { cost::Endpoint::Stale } else { cost::Endpoint::Fresh };
-        self.cost.marginal_step_cost_ms(k, cur, prev)
+        let stale = self.stale_mask();
+        let proj = self.cost.projected_costs(self.max_drafts, stale);
+        let cur = if k <= MAX_CTRL_DRAFTS && stale[k] { cost::Endpoint::Stale } else { cost::Endpoint::Fresh };
+        let prev = if (1..=MAX_CTRL_DRAFTS).contains(&k) && stale[k - 1] { cost::Endpoint::Stale } else { cost::Endpoint::Fresh };
+        self.cost.marginal_step_cost_ms(k, &proj, cur, prev, self.max_drafts)
     }
 
     fn ready(&self, cap: usize) -> bool {
@@ -291,21 +310,14 @@ impl DepthController {
     #[must_use]
     #[allow(dead_code)]
     pub(crate) fn summary(&self) -> String {
-        let t_str: Vec<String> = (0..=self.max_drafts)
-            .map(|k| if self.cost.t_ema[k] > 0.0 { format!("{:.1}", self.cost.t_ema[k]) } else { "-".to_owned() })
-            .collect();
+        let (t_raw, t_proj) = self.cost.format_curves(self.stale_mask());
         let a_str: Vec<String> = self.alpha_pos.iter().zip(&POS_PRIOR).take(self.max_drafts)
             .map(|(s, &p)| format!("{:.2}", s.posterior_mean(p, POS_PRIOR_WEIGHT))).collect();
         format!(
-            "depth_ctrl groups={} hist={:?} clips={} t_ms=[{}] alpha=[{}] fill={:.2} slope={:.1} trunk={:.1} rate={:.2}tps",
-            self.groups_total,
-            &self.actual_hist[..=self.max_drafts],
-            self.clipped_groups,
-            t_str.join(","),
-            a_str.join(","),
-            self.cost.fill_ema(),
-            self.cost.fill_slope_ms,
-            self.cost.trunk_estimate_ms(),
+            "depth_ctrl groups={} hist={:?} clips={} t_ms=[{}] proj=[{}] alpha=[{}] fill={:.2} slope={:.1} trunk={:.1} rate={:.2}tps",
+            self.groups_total, &self.actual_hist[..=self.max_drafts], self.clipped_groups,
+            t_raw, t_proj, a_str.join(","),
+            self.cost.fill_ema(), self.cost.fill_slope_ms, self.cost.trunk_estimate_ms(),
             self.rate_ema.max(0.0) * 1000.0,
         )
     }
@@ -339,10 +351,12 @@ impl DepthController {
             return DepthChoice { depth: unseen, probe: true };
         }
 
+        let stale = self.stale_mask();
+        let proj = self.cost.projected_costs(cap, stale);
         let mut best_k = 0usize;
-        let mut best_rate = 1.0 / self.predict_cost_ms(0);
-        for k in 1..=cap {
-            let rate = self.expected_tokens(k) / self.predict_cost_ms(k);
+        let mut best_rate = 1.0 / proj[0];
+        for (k, &ck) in proj.iter().enumerate().take(cap + 1).skip(1) {
+            let rate = self.expected_tokens(k) / ck;
             if rate > best_rate {
                 best_rate = rate;
                 best_k = k;
@@ -351,10 +365,16 @@ impl DepthController {
 
         // Refresh the stalest drafting depth when it exceeds STALE_DEPTH_GROUPS
         // so cold-start SSD stalls cannot permanently poison DeltaT_k.
+        let alpha1 = self.alpha_pos[0].posterior_mean(POS_PRIOR[0], POS_PRIOR_WEIGHT);
+        let reprobe_from_zero = if alpha1 >= HIGH_ALPHA_THRESHOLD {
+            REPROBE_FROM_ZERO_HIGH_ALPHA
+        } else {
+            REPROBE_FROM_ZERO
+        };
         let stalest = (1..=cap)
             .filter(|&k| self.since_seen[k] >= STALE_DEPTH_GROUPS)
             .max_by_key(|&k| self.since_seen[k]);
-        let choice = if best_k == 0 && self.zero_streak >= REPROBE_FROM_ZERO {
+        let choice = if best_k == 0 && self.zero_streak >= reprobe_from_zero {
             DepthChoice { depth: anchor_draft, probe: true }
         } else if let Some(k) = stalest {
             DepthChoice { depth: k, probe: true }
@@ -374,20 +394,17 @@ impl DepthController {
         choice
     }
 
-    /// Exact Dinkelbach reference rate `R* = max_{k in 0..=cap} E[N_k] / T_hat(k)`.
-    fn best_expected_rate(&self, cap: usize) -> f64 {
-        let mut best = 1.0 / self.predict_cost_ms(0);
-        for k in 1..=cap.min(self.max_drafts) {
-            best = best.max(self.expected_tokens(k) / self.predict_cost_ms(k));
+    /// Exact Dinkelbach reference rate `R* = max_{k in 0..=cap} E[N_k] / T_proj(k)`.
+    fn best_expected_rate_proj(&self, cap: usize, proj: &[f64; MAX_CTRL_DRAFTS + 1]) -> f64 {
+        let mut best = 1.0 / proj[0];
+        for (k, &ck) in proj.iter().enumerate().take(cap.min(self.max_drafts) + 1).skip(1) {
+            best = best.max(self.expected_tokens(k) / ck);
         }
         best
     }
 
-    /// Intra-block / intra-chain causal Bellman lookahead stopping rule.
-    /// Extends through `slot_idx` iff there exists `m in (slot_idx+1)..=cap`
-    /// where `E[tokens gained to m | s_{slot+1}] > R* * (T(m) - T(slot_idx))`.
-    /// Reduces to `DeltaS > R* * DeltaT` on convex costs while never missing a
-    /// nearly-free successor (e.g. `k=2 -> k=3`) or over-clipping after `T_trunk`.
+    /// Intra-block / intra-chain causal Bellman lookahead stopping rule on the
+    /// monotone PAVA-projected cost curve.
     pub(crate) fn decide_slot(
         &mut self,
         slot_idx: usize,
@@ -403,17 +420,17 @@ impl DepthController {
         if slot_idx == 0 && (self.cost.t_count[0] < MIN_SLOT0_CLIP_SAMPLES || self.cost.t_count[1] < 2) {
             return SlotDecision::Extend { survival, probe: false };
         }
-        let r_star = self.best_expected_rate(cap);
+        let stale = self.stale_mask();
+        let proj = self.cost.projected_costs(cap, stale);
+        let r_star = self.best_expected_rate_proj(cap, &proj);
         let mut gain = survival;
         let mut tail_surv = survival;
-        let mut cost = self.marginal_step_cost_ms(slot_idx + 1);
-        let mut extend = gain > r_star * cost;
+        let mut extend = gain > r_star * self.cost.window_cost_ms(slot_idx, slot_idx + 1, &proj, stale, cap);
         if !extend {
             for (m, (stat, &prior)) in self.alpha_pos.iter().zip(&POS_PRIOR).enumerate().take(cap).skip(slot_idx + 1) {
                 tail_surv *= stat.posterior_mean(prior, POS_PRIOR_WEIGHT);
                 gain += tail_surv;
-                cost += self.marginal_step_cost_ms(m + 1);
-                if gain > r_star * cost {
+                if gain > r_star * self.cost.window_cost_ms(slot_idx, m + 1, &proj, stale, cap) {
                     extend = true;
                     break;
                 }
