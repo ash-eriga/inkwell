@@ -149,6 +149,12 @@ pub fn route_ids(
     resolve_route(pager, layer, ids_u32, Vec::new(), false, compute)
 }
 
+/// Whether fused MoE kernels are supported and enabled for `geom`.
+pub(in crate::qwen4) fn fused_enabled(geom: &ExpertGeom) -> bool {
+    fused_supported(geom)
+        && !*NO_FUSED.get_or_init(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_NOFUSED").is_ok())
+}
+
 /// The routed half of one `MoE` layer for `rows` tokens.
 ///
 /// `route` is the pre-resolved router output ([`route_ids`]); the misses are
@@ -163,11 +169,6 @@ pub fn route_ids(
 /// # Errors
 /// [`Error::Format`] when a staged piece overflows its slot, [`Error::Cuda`]
 /// on a copy failure.
-pub(in crate::qwen4) fn fused_enabled(geom: &ExpertGeom) -> bool {
-    fused_supported(geom)
-        && !*NO_FUSED.get_or_init(|| inkwell_core::runtime_config::startup_var("INKWELL_Q4_NOFUSED").is_ok())
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "the engine context (weights, pager, bank, sources) is one coherent bundle"
