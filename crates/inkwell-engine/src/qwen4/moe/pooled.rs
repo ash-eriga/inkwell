@@ -26,6 +26,7 @@ pub(in crate::qwen4) struct PooledPlan {
     /// Keeps `moe_gu`/`moe_act` bounded to one tile's scratch plane.
     pub np_by_tile: Vec<Vec<(u32, u32, i32)>>,
     /// Total pooled multiplicity per expert ID across all `T` tiles.
+    #[cfg(test)]
     pub visits: [usize; k::N_EXPERT],
 }
 
@@ -103,7 +104,14 @@ pub(in crate::qwen4) fn plan_pooled(
         }
     }
 
-    PooledPlan { grouped, wide, panels, np_by_tile, visits }
+    PooledPlan {
+        grouped,
+        wide,
+        panels,
+        np_by_tile,
+        #[cfg(test)]
+        visits,
+    }
 }
 
 /// Launch one pooled layer's routed experts across `T` tiles.

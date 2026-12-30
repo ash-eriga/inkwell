@@ -22,6 +22,12 @@ impl Route {
         pending.extend(self.inflight_slots.iter().copied());
         self.slots.iter().map(|slot| pending.contains(slot)).collect()
     }
+
+    /// Whether any drawn slot has a weight transfer in flight (demand fill
+    /// or speculative prefetch).
+    pub(super) fn has_pending_transfers(&self) -> bool {
+        !self.fills.is_empty() || !self.inflight_slots.is_empty()
+    }
 }
 
 #[test]
@@ -33,11 +39,6 @@ fn fill_waves_cover_original_pairs_and_hits_do_not_alias_writes() {
     assert_eq!(hits, [0, 2, 3]);
     assert_eq!(misses, [1, 4]);
     assert!(hits.iter().all(|&i| route.fills.iter().all(|&(_, _, dst)| dst != route.slots[i])));
-    /// Whether any drawn slot has a weight transfer in flight (demand fill
-    /// or speculative prefetch).
-    pub(super) fn has_pending_transfers(&self) -> bool {
-        !self.fills.is_empty() || !self.inflight_slots.is_empty()
-    }
 }
 
 /// D2H-read router expert IDs without touching the pager (used by cross-tile
