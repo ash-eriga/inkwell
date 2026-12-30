@@ -162,10 +162,10 @@ fn inkling_attn_dp4a_defaults_on_and_allows_opt_out() {
 }
 
 #[test]
-fn inkling_macro_vram_act_defaults_off_and_allows_opt_in() {
+fn inkling_macro_vram_act_defaults_on_and_allows_opt_out() {
     let key = "INKWELL_INK_MACRO_VRAM_ACT";
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
-    assert!(!defaults.inkling().macro_vram_act);
+    assert!(defaults.inkling().macro_vram_act);
     for (value, enabled) in [("0", false), ("1", true)] {
         let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
         assert_eq!(cfg.inkling().macro_vram_act, enabled);

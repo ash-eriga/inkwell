@@ -114,7 +114,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=256)?.unwrap_or(256);
     let prefill_macro = input.bounded("INKWELL_INK_PREFILL_MACRO", 1..=64)?.unwrap_or(16);
     let pf_moe_dp4a = input.switch_default_on("INKWELL_INK_PF_MOE_DP4A")?;
-    let macro_vram_act = input.switch("INKWELL_INK_MACRO_VRAM_ACT")?;
+    let macro_vram_act = input.switch_default_on("INKWELL_INK_MACRO_VRAM_ACT")?;
     Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),

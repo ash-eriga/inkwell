@@ -83,14 +83,24 @@ impl MacroVramAct {
         if plan.any_fcur_n_pinned() {
             let mut alt = alt_borrow_slices(ch).into_iter();
             let mut got_fcur_n = 0usize;
+            let mut got_borrowed = 0usize;
+            let mut got_extra_fcur_n = 0usize;
+            let mut got_extra_cur = 0usize;
+            let mut got_extra_bytes = 0usize;
             for (ix, &c) in chunk_lens.iter().enumerate().take(plan.fcur_n_pinned) {
-                let slot = if let Some(s) = alt.next() {
-                    Some(s.range(0, c * MACRO_ACT_ROW_BYTES))
+                let (slot, used_extra) = if let Some(s) = alt.next() {
+                    (Some(s.range(0, c * MACRO_ACT_ROW_BYTES)), false)
                 } else {
-                    extra.alloc_f32(c * EMB).ok()
+                    (extra.alloc_f32(c * EMB).ok(), true)
                 };
                 if slot.is_none() {
                     break;
+                }
+                if used_extra {
+                    got_extra_fcur_n += 1;
+                    got_extra_bytes = got_extra_bytes.saturating_add(c * MACRO_ACT_ROW_BYTES);
+                } else {
+                    got_borrowed += 1;
                 }
                 fcur_n[ix] = slot;
                 got_fcur_n += 1;
@@ -98,13 +108,19 @@ impl MacroVramAct {
             let mut got_cur = 0usize;
             if got_fcur_n == n {
                 for (ix, &c) in chunk_lens.iter().enumerate().take(plan.cur_pinned) {
-                    let slot = if let Some(s) = alt.next() {
-                        Some(s.range(0, c * MACRO_ACT_ROW_BYTES))
+                    let (slot, used_extra) = if let Some(s) = alt.next() {
+                        (Some(s.range(0, c * MACRO_ACT_ROW_BYTES)), false)
                     } else {
-                        extra.alloc_f32(c * EMB).ok()
+                        (extra.alloc_f32(c * EMB).ok(), true)
                     };
                     if slot.is_none() {
                         break;
+                    }
+                    if used_extra {
+                        got_extra_cur += 1;
+                        got_extra_bytes = got_extra_bytes.saturating_add(c * MACRO_ACT_ROW_BYTES);
+                    } else {
+                        got_borrowed += 1;
                     }
                     cur[ix] = slot;
                     got_cur += 1;
@@ -112,6 +128,10 @@ impl MacroVramAct {
             }
             plan.fcur_n_pinned = got_fcur_n;
             plan.cur_pinned = got_cur;
+            plan.borrowed_slots = got_borrowed;
+            plan.extra_fcur_n_slots = got_extra_fcur_n;
+            plan.extra_cur_slots = got_extra_cur;
+            plan.extra_vram_bytes = got_extra_bytes;
             plan.tier = match (got_fcur_n, got_cur) {
                 (0, _) => ActPinTier::HostOnly,
                 (f, _) if f < n => ActPinTier::PartialFcurN,
@@ -119,6 +139,25 @@ impl MacroVramAct {
                 (_, k) if k < n => ActPinTier::FullFcurNPartialCur,
                 _ => ActPinTier::FullFcurNAndCur,
             };
+        }
+
+        if inkwell_core::runtime_config::RuntimeConfig::global()
+            .is_ok_and(|cfg| cfg.inkling().profiler_policy.host_prof)
+        {
+            eprintln!(
+                "macro_vram_act enabled={} tier={:?} n_chunks={} fcur_n_pinned={} cur_pinned={} borrowed_alt={} extra_fcur_n={} extra_cur={} extra_mib={:.2} usable_mib={:.2} free_mib={:.2}",
+                enabled,
+                plan.tier,
+                plan.n_chunks,
+                plan.fcur_n_pinned,
+                plan.cur_pinned,
+                plan.borrowed_slots,
+                plan.extra_fcur_n_slots,
+                plan.extra_cur_slots,
+                plan.extra_vram_bytes as f64 / (1024.0 * 1024.0),
+                plan.usable_extra_bytes as f64 / (1024.0 * 1024.0),
+                free_vram as f64 / (1024.0 * 1024.0),
+            );
         }
 
         let fcur_n_ptrs = fcur_n

@@ -366,6 +366,7 @@ impl InklingEngine {
             let base = x_s.as_const_ptr() as u64;
             (0..batch.tokens.len()).map(|i| base + (i * ROW_BYTES) as u64).collect()
         };
+        let geom: &[ExpertGeom] = &self.pool.geom[layer_ix];
         let (xh, t) = (ch.xh_rows.as_const_ptr() as u64, ch.t_rows.as_const_ptr() as u64);
         let tiles = build_tiles(geom, batch, bases, xh, t, n_mid)?;
         let meta = build_wave_meta(geom, batch, bases, &x_ptrs, slab_ptrs, &tiles)?;
