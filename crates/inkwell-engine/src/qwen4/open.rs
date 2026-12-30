@@ -142,6 +142,7 @@ impl Engine {
         let dfly = if let Some(path) = dfly_path {
             let d = dfly2::Dfly2::load(&path, &w, &mut perm, &mut ring, &gpu)?;
             plan.alloc_dfly_sel(&mut perm)?;
+            plan.alloc_dfly_compact(&mut perm)?;
             Some(d)
         } else {
             None
@@ -305,7 +306,8 @@ impl Engine {
                 plan.bank.len() / plan.slot_bytes.max(1),
                 plan.slot_bytes / 1024,
                 plan.mtp_bank.len() / mib(1),
-                dfly.as_ref().map_or(0, dfly2::Dfly2::bytes) / mib(1),
+                dfly.as_ref().map_or(0, dfly2::Dfly2::bytes) / mib(1)
+                    + plan.dfly_compact.bytes() / mib(1),
                 SCRATCH_CAP / mib(1),
                 free / mib(1),
                 total / mib(1),

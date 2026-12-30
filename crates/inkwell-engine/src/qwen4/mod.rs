@@ -221,6 +221,8 @@ pub struct Plan {
     pub dfly_capture_all: bool,
     /// bitmask of QSA layers whose sparse selection was captured
     pub dfly_sel_mask: std::cell::Cell<u32>,
+    /// immutable per-row compact NVFP4 tap buffer for wave/eviction mode
+    pub(crate) dfly_compact: dfly2::CompactTap,
 }
 
 /// Session state.

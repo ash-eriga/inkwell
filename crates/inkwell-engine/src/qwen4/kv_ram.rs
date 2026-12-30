@@ -130,6 +130,10 @@ impl Layer {
         self.seats.identity_through(end)
     }
 
+    pub(super) fn seats_len(&self) -> usize {
+        self.seats.slot_owner.len()
+    }
+
     pub(super) fn truncate(&mut self, end: usize) {
         self.seats.invalidate(end);
         for slot in self.pending.iter_mut().flatten() {
@@ -160,6 +164,10 @@ impl Work {
     pub(super) fn bytes(&self) -> usize {
         self.packed.len() + self.stage.len() + self.scatter_ids.len()
             + self.ids.len()
+    }
+
+    pub(super) fn cache_enabled(&self) -> bool {
+        self.keep
     }
 
     pub(super) fn new(arena: &mut VramArena, rows: usize, seats: usize) -> Result<Self> {
@@ -258,6 +266,7 @@ impl Work {
         &self, layer: &mut Layer, slab: &DeviceSlice, pos: usize, k_raw: &DeviceSlice,
         v: &DeviceSlice, q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
         scratch: &DeviceSlice, selected: &[Vec<i32>], attention: Attention,
+        mut dfly_cap: Option<crate::qwen4::dfly2::WaveCapture<'_>>,
         ring: &mut PinnedRing, stream: &CudaStream,
     ) -> Result<()> {
         let rows = selected.len();
@@ -343,6 +352,12 @@ impl Work {
                 k::attn_nvfp4_rows(slab, &ids, &counts, &q, &gate, &out, scratch, n, 32, stream)?;
             }
             profile::prefill_event("attn_nvfp4_kernel", stream)?;
+            if let Some(cap) = dfly_cap.as_mut() {
+                crate::qwen4::dfly2::capture_wave(
+                    cap, slab, &ids, active, pos, first,
+                    layer.seats.slot_owner.len(), STRIDE, stream,
+                )?;
+            }
             first += n;
             waves += 1;
             if waves % 8 == 0 && first < rows {

@@ -122,7 +122,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         // DFly2's 8-slot trunk pass is fixed-cost and its correction cost is
         // per slot; live sweeps of depths 1..4 peak at 3 on this target (the
         // fourth verify row costs more than its acceptance returns).
-        cap.min(3)
+        cap.min(crate::qwen4::dfly2::MAX_DRAFTS)
     } else {
         e.mtp_adaptive.as_ref().map_or(cap, |policy| policy.choose(cap))
     };
@@ -232,6 +232,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         e.plan.dfly_capture_abs = None;
         e.plan.dfly_capture_all = true;
         e.plan.dfly_sel_mask.set(0);
+        e.plan.dfly_compact.reset();
     }
     e.pass_marked_async(&rows_tokens, pos, &mut marks, head_mode)?;
     if use_dfly {
@@ -295,7 +296,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     };
     if let Some(d) = e.dfly2.as_mut() {
         crate::qwen4::dfly2::capture_tap(
-            d, &e.plan, &e.scratch, &e.gpu.streams.compute, pos + a, a, a,
+            d, &e.plan, &e.scratch, &e.gpu.streams.compute, pos + a, a, a, a,
         )?;
     }
     profile::count("groups", 1);

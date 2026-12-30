@@ -187,6 +187,7 @@ pub use dfly2::{
     add3 as dfly2_add3, add_inplace as dfly2_add_inplace, attn_batch as dfly2_attn_batch,
     attn_combine as dfly2_attn_combine, capture_fp16 as dfly2_capture_fp16,
     capture_nvfp4 as dfly2_capture_nvfp4, conf_sigmoid as dfly2_conf_sigmoid,
+    dequant_nvfp4_compact as dfly2_dequant_nvfp4_compact, gather_nvfp4 as dfly2_gather_nvfp4,
     cat2 as dfly2_cat2, mtp_slot0 as dfly2_mtp_slot0, norm_rope as dfly2_norm_rope,
     rmsnorm_f16g as dfly2_rmsnorm_f16g, sigmoid_inplace as dfly2_sigmoid,
     split_qgate as dfly2_split_qgate, ATTN_PARTIAL_FLOATS,

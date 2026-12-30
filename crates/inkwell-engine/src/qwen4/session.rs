@@ -61,6 +61,7 @@ impl Engine {
         self.plan.dfly_capture_abs = None;
         self.plan.dfly_capture_all = false;
         self.plan.dfly_sel_mask.set(0);
+        self.plan.dfly_compact.reset();
     }
 
     /// One greedy decode token at the session's next position; returns its
