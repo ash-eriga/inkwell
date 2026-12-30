@@ -2,7 +2,7 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{DeviceSlice, PinnedRing};
 use inkwell_cuda::{qwen4 as k, stream::CudaStream, sys};
 
-use super::{Attention, B, Layer, Work, profile, upload_ids};
+use super::{B, Layer, Work, profile, upload_ids};
 
 /// Minimum overflowing tiles in a macro-block before rotating one full KV
 /// layer through VRAM beats wave-by-wave seat paging.
