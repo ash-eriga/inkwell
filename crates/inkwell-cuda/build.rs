@@ -343,6 +343,18 @@ fn main() {
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "inkattnv8", &payload, tools));
         }
+
+        let spec_b2_src = cubin.join("ink_spec_attn_cubin.cu");
+        if spec_b2_src.is_file() {
+            let payload = modules.join("ink_spec_attn.fatbin");
+            let host = modules.join("ink_spec_attn_host.o");
+            let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
+            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
+                nvcc_compile(&cache, &nvcc, &gxx, &spec_b2_src, mode, out, &includes, tools, &arches);
+            }
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "specattnb2", &payload, tools));
+        }
     }
 
     objects.extend(extra_objects);

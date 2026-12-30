@@ -326,6 +326,7 @@ impl InklingEngine {
             let bias_base = erng(&sp.qkvr_out, 5504, bsz * sp.out_bstride - 5504);
             let exact_swa = eng.loopcd.is_some();
             let attn_split = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|c| c.inkling().attention_policy.attn_split);
+            let spec_kv_pair = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|c| c.inkling().attention_policy.spec_kv_pair);
             let swa_win = if is_swa { eng.cfg.swa as usize } else { 0 };
             let nkv_arg_b1 = if is_swa { cap.min(eng.cfg.swa as usize) } else { cap };
             let chunk_len = if is_swa || nkv_arg_b1 <= 4096 { 128 } else { 256 };
@@ -337,9 +338,15 @@ impl InklingEngine {
                     &bias_base, sp.out_bstride, &sp.zeros, &sp.attn_out, 3072, 8, nkv0, Some(&nkv0_v),
                     is_swa.then_some(&sp.swa_row0_dev), swa_win, st, ATTN_SCALE, max_nkv_smem, bsz, &eng.stream)?;
             } else if use_split_all {
-                sk::attn_decode_split_causal_b(&eng.kv_k[kv_slot], &eng.kv_v[kv_slot], &sp.qkvr_out, sp.out_bstride,
-                    &bias_base, sp.out_bstride, &sp.zeros, &sp.part, &sp.attn_out, 3072, 24, 8, nkv_arg_b1,
-                    Some(&nkv0_v), is_swa.then_some(&sp.swa_row0_dev), swa_win, st, chunk_len, ATTN_SCALE, bsz, &eng.stream)?;
+                if spec_kv_pair && bsz >= 2 {
+                    sk::attn_decode_split_causal_b2(&eng.kv_k[kv_slot], &eng.kv_v[kv_slot], &sp.qkvr_out, sp.out_bstride,
+                        &bias_base, sp.out_bstride, &sp.zeros, &sp.part, &sp.attn_out, 3072, 24, 8, nkv_arg_b1,
+                        Some(&nkv0_v), is_swa.then_some(&sp.swa_row0_dev), swa_win, st, chunk_len, ATTN_SCALE, bsz, &eng.stream)?;
+                } else {
+                    sk::attn_decode_split_causal_b(&eng.kv_k[kv_slot], &eng.kv_v[kv_slot], &sp.qkvr_out, sp.out_bstride,
+                        &bias_base, sp.out_bstride, &sp.zeros, &sp.part, &sp.attn_out, 3072, 24, 8, nkv_arg_b1,
+                        Some(&nkv0_v), is_swa.then_some(&sp.swa_row0_dev), swa_win, st, chunk_len, ATTN_SCALE, bsz, &eng.stream)?;
+                }
             } else {
                 for b in 0..bsz {
                     let nkv_b = nkv0 + b;
