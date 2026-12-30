@@ -345,6 +345,7 @@ impl InklingEngine {
             cache.decay();
             if self.pool.is_paged() {
                 if let HostBacking::Paged(ph) = &mut self.pool.host {
+                    ph.pager.arena = cache.arena;
                     ph.pager.sync_from_pool(
                         cache.cnt,
                         cache.map,

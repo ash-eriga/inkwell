@@ -297,3 +297,139 @@ fn spec_mtp_and_ngram_bit_exact_parity() {
     eprintln!("[spec e2e] MTP VRAM (host markov_w1, shared scratch, F16 KV): {mtp_mib:.2} MiB");
     run_mode(&mut eng_mtp, "mtp", SpecMode::Mtp);
 }
+
+#[test]
+#[ignore = "runs desktop paged bit-exact parity and throughput bench on GPU"]
+fn desktop_arena_parity_and_bench() {
+    let model_dir = startup_var("INKWELL_MODEL_DIR")
+        .unwrap_or_else(|_| "/home/ash/models/inkling".to_owned());
+    let mut eng = InklingEngine::load(Path::new(&model_dir), 4096).expect("load desktop inkling");
+    assert!(eng.pool.is_paged(), "expected desktop paged mode");
+
+    // 1. Bit-exact parity: speculative MTP vs serial B=1 (chunked prefill + decode + rollbacks).
+    const PARITY_PROMPT: &str =
+        "Write a concise Rust function that parses a CSV line with quoted fields.";
+    const N_PARITY: usize = 32;
+    let p_ids = eng.tokenizer().encode(PARITY_PROMPT);
+    let prefill_ids = &p_ids[..p_ids.len() - 1];
+    let seed = p_ids[p_ids.len() - 1];
+
+    let saved_mode = eng.spec_cfg.mode;
+    eng.configure_spec_for_test(SpecMode::Off, 1).expect("spec off");
+    eng.reset();
+    eng.prefill(prefill_ids).expect("prefill serial");
+    let mut ref_toks = Vec::with_capacity(N_PARITY);
+    let mut cur = seed;
+    for _ in 0..N_PARITY {
+        let nxt = eng.step_greedy(cur).expect("serial step");
+        ref_toks.push(nxt);
+        cur = nxt;
+    }
+
+    eng.spec_cfg.mode = saved_mode;
+    eng.spec_cfg.k_explicit = false;
+    eng.reset();
+    eng.prefill(prefill_ids).expect("prefill spec");
+    let mut got = Vec::with_capacity(N_PARITY);
+    let mut cur = seed;
+    while got.len() < N_PARITY {
+        let step = eng.step_speculative_greedy(cur, (N_PARITY - got.len()).min(4)).expect("spec step");
+        for tok in step {
+            got.push(tok);
+            cur = tok;
+            if got.len() == N_PARITY { break; }
+        }
+    }
+    assert_eq!(got, ref_toks, "desktop arena speculative decode diverged from serial B=1");
+    eprintln!("[bench] PASS parity: {N_PARITY}/{N_PARITY} exact vs serial B=1");
+
+    // 2. Fair ABBA benchmark across the 4 diverse prompts (80 tok each) on the
+    // exact same pool.cache bytes, GPU clocks, and SmartMemory state.
+    let cache_bytes = eng.pool.cache.len();
+    #[expect(clippy::cast_precision_loss, reason = "display only")]
+    let cache_mib = cache_bytes as f64 / (1024.0 * 1024.0);
+    eprintln!("[ab] pool.cache = {cache_mib:.1} MiB ({cache_bytes} bytes)");
+
+    let prompts = [
+        "Write a concise Rust function that parses a CSV line with quoted fields.",
+        "Implement a Python function normalize_intervals(pairs) that merges overlapping integer intervals and returns sorted tuples.",
+        "Explain briefly why LRU caches suffer from scan pollution and how two-queue or LFU admission prevents it.",
+        "Fix the CSS bug in this HTML snippet so the navigation bar stays aligned horizontally on mobile screens:\n<nav style=\"display:block\"><a href=\"/\">Home</a><a href=\"/docs\">Docs</a></nav>",
+    ];
+    let n_gen = 80usize;
+    let run_arm = |eng: &mut InklingEngine, label: &str, use_arena: bool| {
+        if let super::super::residency::HostBacking::Paged(ph) = &mut eng.pool.host {
+            let n_layers = ph.pager.nsl.len();
+            ph.pager.map = vec![vec![None; 128]; n_layers];
+            ph.pager.slot_expert = ph.pager.nsl.iter().map(|&n| vec![None; n]).collect();
+            ph.pager.cnt.fill(0);
+            ph.pager.arena = use_arena.then(|| crate::inkling_arena::GlobalArena::new(cache_bytes, n_layers));
+            ph.pager.hits = 0;
+            ph.pager.misses = 0;
+            ph.pager.fill_bytes = 0;
+            ph.pager.ssd_reads = 0;
+        }
+        if let Some(rows_bytes) = eng.pool.paged_desc_rows_bytes() {
+            let _ = InklingEngine::h2d(&mut eng.up, &eng.stream, &[(eng.pool.desc_rows, rows_bytes)]);
+            let _ = eng.stream.synchronize();
+        }
+        let avail0 = crate::smart_mem::available_bytes() / (1024 * 1024);
+        let (mut tot_ms, mut tot_h, mut tot_m, mut tot_fb, mut tot_ssd) = (0.0f64, 0u64, 0u64, 0u64, 0u64);
+        for (p_ix, prompt) in prompts.iter().enumerate() {
+            eng.reset();
+            let ids = eng.tokenizer().encode(prompt);
+            let prefill_ids = &ids[..ids.len() - 1];
+            let mut cur = ids[ids.len() - 1];
+            eng.prefill(prefill_ids).expect("prefill");
+            let mut gen = 0usize;
+            let mut rounds = 0usize;
+            let (_, _, h0, m0, fb0) = eng.pool_stats();
+            let ssd0 = match &eng.pool.host {
+                super::super::residency::HostBacking::Paged(ph) => ph.pager.ssd_reads,
+                _ => 0,
+            };
+            let t0 = Instant::now();
+            while gen < n_gen {
+                let step = eng.step_speculative_greedy(cur, (n_gen - gen).min(4)).expect("spec step");
+                rounds += 1;
+                gen += step.len();
+                cur = *step.last().expect("non-empty step");
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let (_, _, h1, m1, fb1) = eng.pool_stats();
+            let ssd1 = match &eng.pool.host {
+                super::super::residency::HostBacking::Paged(ph) => ph.pager.ssd_reads,
+                _ => 0,
+            };
+            let (dh, dm, dfb, dssd) = (h1 - h0, m1 - m0, fb1 - fb0, ssd1 - ssd0);
+            tot_ms += elapsed_ms;
+            tot_h += dh;
+            tot_m += dm;
+            tot_fb += dfb;
+            tot_ssd += dssd;
+            #[expect(clippy::cast_precision_loss, reason = "display only")]
+            let tps = gen as f64 / (elapsed_ms / 1000.0);
+            #[expect(clippy::cast_precision_loss, reason = "display only")]
+            let hr = dh as f64 / (dh + dm).max(1) as f64 * 100.0;
+            #[expect(clippy::cast_precision_loss, reason = "display only")]
+            let fb_mib = dfb as f64 / (1024.0 * 1024.0);
+            eprintln!("[ab {label}] p={p_ix}: {gen} tok in {elapsed_ms:.1} ms ({tps:.2} tok/s), rnd={rounds}, hit={dh} miss={dm} ({hr:.1}%) fill_MiB={fb_mib:.1} ssd={dssd}");
+        }
+        let avail1 = crate::smart_mem::available_bytes() / (1024 * 1024);
+        let smart_res = match &eng.pool.host {
+            super::super::residency::HostBacking::Paged(ph) => ph.smart.as_ref().map_or(0, crate::smart_mem::SmartMemory::resident),
+            _ => 0,
+        };
+        #[expect(clippy::cast_precision_loss, reason = "display only")]
+        let avg_tps = (prompts.len() * n_gen) as f64 / (tot_ms / 1000.0);
+        #[expect(clippy::cast_precision_loss, reason = "display only")]
+        let avg_hr = tot_h as f64 / (tot_h + tot_m).max(1) as f64 * 100.0;
+        #[expect(clippy::cast_precision_loss, reason = "display only")]
+        let tot_mib = tot_fb as f64 / (1024.0 * 1024.0);
+        eprintln!("[ab {label}] TOTAL: {} tok in {tot_ms:.1} ms ({avg_tps:.2} tok/s), hit={tot_h} miss={tot_m} ({avg_hr:.1}%), fill_MiB={tot_mib:.1}, ssd={tot_ssd}, smart={smart_res}, avail={avail0}->{avail1} MiB", prompts.len() * n_gen);
+    };
+    run_arm(&mut eng, "base_5_2", false);
+    run_arm(&mut eng, "arena_v1", true);
+    run_arm(&mut eng, "arena_v2", true);
+    run_arm(&mut eng, "base_v2 ", false);
+}
