@@ -245,6 +245,12 @@ pub fn attn_decode_split_causal_b2(
     if part.len() < bsz * part_bstride * 4 {
         return Err(invalid(ctx, "partials buffer too small for batch"));
     }
+    if !(q.as_const_ptr() as usize).is_multiple_of(16)
+        || !q_bstride.is_multiple_of(4)
+        || !st.q_s2.is_multiple_of(4)
+    {
+        return Err(invalid(ctx, "Q pointer and strides must be 16-byte (float4) aligned"));
+    }
     // SAFETY: caller sizes KV, Q, bias, mask, part and out for `bsz`.
     unsafe {
         ffi::inkwell_spec_attn_decode_split_causal_b2(
@@ -302,6 +308,12 @@ pub fn attn_decode_split_causal_b(
     let part_bstride = split_partials_len(nh, nchunks);
     if part.len() < bsz * part_bstride * 4 {
         return Err(invalid(ctx, "partials buffer too small for batch"));
+    }
+    if !(q.as_const_ptr() as usize).is_multiple_of(16)
+        || !q_bstride.is_multiple_of(4)
+        || !st.q_s2.is_multiple_of(4)
+    {
+        return Err(invalid(ctx, "Q pointer and strides must be 16-byte (float4) aligned"));
     }
     // SAFETY: caller sizes KV, Q, bias, mask, part and out for `bsz`.
     unsafe {
