@@ -463,12 +463,6 @@ impl ExpertPool {
         }
     }
 
-    /// Permanently resident `down.suh` device address for `(layer, expert)`.
-    #[inline]
-    pub(super) fn down_suh_ptr(&self, layer: usize, expert: usize) -> Option<u64> {
-        self.down_suh.as_ref().map(|s| s.ptr(layer, expert))
-    }
-
     /// Permanently resident `down.suh` device address for flat `layer * 128 + expert`.
     #[inline]
     pub(super) fn down_suh_ptr_flat(&self, flat: usize) -> Option<u64> {
