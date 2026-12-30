@@ -198,8 +198,7 @@ pub(super) enum LayerMode {
     Batch { head_mode: HeadMode, segs_on: bool },
 }
 
-#[expect(clippy::too_many_arguments, clippy::too_many_lines,
-    reason = "one layer sequence with shared prefill and decode kernels")]
+#[expect(clippy::too_many_arguments, reason = "one layer sequence with shared prefill and decode kernels")]
 pub(super) fn run_layer(
     ctx: &mut Ctx<'_>,
     plan: &mut super::Plan,
@@ -211,85 +210,15 @@ pub(super) fn run_layer(
     marks: Option<&mut super::state::RowMarks>,
     mode: LayerMode,
 ) -> Result<()> {
-    let LayerBatch { layer: il, rows, pos0, committed, tokens: rows_tokens } = batch;
-    let (with_head, segs_on) = match mode {
-        LayerMode::Prefill { .. } => (false, false),
-        LayerMode::Batch { head_mode, segs_on } => (head_mode != HeadMode::Skip, segs_on),
+    let LayerBatch { layer: il, rows, .. } = batch;
+    let segs_on = match mode {
+        LayerMode::Prefill { .. } => false,
+        LayerMode::Batch { segs_on, .. } => segs_on,
     };
-    let l = &ctx.w.layers[il as usize];
-    if plan.ple.is_some() && il == 1 {
-        ple::apply(
-            ctx.w,
-            plan,
-            ctx.scratch,
-            ctx.ring,
-            ctx.compute,
-            rows,
-            committed,
-            rows_tokens,
-            ple_snaps,
-        )?;
-        profile::prefill_event("ple", ctx.compute)?;
-    }
-    let rec = ctx.w.config.is_recurrent(il);
     let dp_on = dp.is_some() && rows <= 4;
-    let bank = plan.shared_bank.filter(|_| pager.n_slots() > plan.bank.len() / plan.slot_bytes)
-        .unwrap_or(plan.bank);
-    let mut pf_slots: Vec<u32> = Vec::new();
-    if !dp_on && rows >= 64 && sources.smart_enabled() && matches!(mode, LayerMode::Prefill { .. }) {
-        plan.pred_ev.record(ctx.compute)?;
-        ctx.h2d.wait_event(&plan.pred_ev)?;
-        let all_ids: Vec<u32> = (0..ctx.w.config.n_expert).collect();
-        let direct_ids = sources.filter_direct_hits(il, &all_ids);
-        if pager.prefetch_layer(il, &direct_ids, ctx.w.config.n_expert as usize) > 0 {
-            let mut pf_fills = Vec::new();
-            pager.drain_fills(&mut pf_fills);
-            pf_slots.extend(pf_fills.iter().map(|&(_, _, slot)| slot));
-            let geom = &ctx.w.expert_geom[il as usize];
-            moe::stage_fills(ctx.w, sources, &bank, geom.total, geom, il, &pf_fills, ctx.ring, ctx.h2d, dp, matches!(mode, LayerMode::Prefill { scan: true }), None)?;
-            ctx.h2d_ev.record(ctx.h2d)?;
-        }
-    }
-    // ---- segment 0: attention mixer + the half's input projections ----
-    run_seg(&mut plan.graphs, (il, 0, rows), ctx.compute, segs_on, || {
-        hc_mix(ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
-        if rec { deltanet_proj(ctx, l, rows) } else { attn_proj(ctx, l, rows) }
-    })?;
-    profile::mark("hc_mix", ctx.compute)?;
-    // ---- the position- and host-dependent middle: never captured ----
-    if rec {
-        let Some(st) = plan.rec[il as usize].as_ref() else {
-            return Err(Error::Invalid("plan missing the layer's state".to_owned()));
-        };
-        let commit_chunk = rows > 1 && !with_head && marks.is_none();
-        deltanet_conv(ctx, l, st, rows, pos0, commit_chunk.then_some(()), marks.as_ref().map(|_| ()))?;
-        let segment = if commit_chunk { 5 } else { 1 };
-        run_seg(&mut plan.graphs, (il, segment, rows), ctx.compute, segs_on, || {
-            deltanet_delta(ctx, st, l, rows, commit_chunk.then_some(()))
-        })?;
-    } else {
-        full_attn_rows(ctx, plan, l, il, rows, pos0, marks)?;
-        let o_proj = need(&l.o_proj, "o_proj")?;
-        let attn_out = ctx.scratch.all("attn_out");
-        let xh = ctx.scratch.all("xh");
-        let t2 = ctx.scratch.all("t2");
-        let y = ctx.scratch.all("y");
-        run_seg(&mut plan.graphs, (il, 1, rows), ctx.compute, segs_on, || {
-            exl3_proj(o_proj, &attn_out, &xh, &t2, &y, rows, ctx.scratch.w_q8(), ctx.compute)
-        })?;
-    }
-    profile::prefill_event(if rec { "deltanet" } else { "full_attn" }, ctx.compute)?;
-    profile::mark("attn", ctx.compute)?;
-    // ---- segment 2: block epilogue, FFN mixer, router, route ----
-    let res = ctx.scratch.all("res");
-    let y = ctx.scratch.all("y");
-    let li_inj = ctx.scratch.all("li_inj");
-    run_seg(&mut plan.graphs, (il, 2, rows), ctx.compute, segs_on, || {
-        k::hc_post(&res, &y, &li_inj, rows, k::N_EMBD, k::HC_MULT, 0.25, ctx.compute)?;
-        hc_mix(ctx, &l.hc_norm[1], &l.hc_down[1], &l.hc_up[1], &l.inject[1], rows)?;
-        ffn_route(ctx, l, rows)
-    })?;
-    profile::mark("hc_post", ctx.compute)?;
+    let (bank, pf_slots) = phases::run_layer_pre_moe(
+        ctx, plan, pager, sources, dp, &batch, ple_snaps, marks, &mode, true,
+    )?;
     // ---- the router's draws: device pager on the decode path (no host
     // sync), else the host pager resolve ----
     let ids = ctx.scratch.all("moe_ids");
@@ -320,8 +249,7 @@ pub(super) fn run_layer(
         }
         Some(route)
     };
-    run_seg(&mut plan.graphs, (il, 3, rows), ctx.compute, segs_on, || ffn_shared(ctx, l, rows))?;
-    profile::mark("moe_shared", ctx.compute)?;
+    phases::run_layer_shared(ctx, plan, il, rows, segs_on)?;
     // ---- the miss fills + the fused routed-expert launches ----
     let dn = ctx.scratch.all("moe_dn");
     if let (Some(d), true) = (dp, dp_on) {
@@ -359,37 +287,22 @@ pub(super) fn run_layer(
             dp,
         ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;
     }
-    // ---- segment 4: combine + block epilogue ----
-    // Segment 4 follows the cross-stream h2d_ev wait on multi-row passes;
-    // keep it uncaptured for rows > 1 so replay never inherits an unrecorded
-    // cross-stream dependency (CUDA 700), while segments 0..3 stay graphed.
-    let wts = ctx.scratch.all("moe_w");
-    run_seg(&mut plan.graphs, (il, 4, rows), ctx.compute, segs_on && rows == 1, || {
-        k::moe_combine(
-            &dn,
-            &wts,
-            Some(&ctx.scratch.all("sh_y")),
-            &ctx.scratch.all("y"),
-            k::N_EMBD,
-            k::N_EXPERT_USE,
-            rows,
-            ctx.compute,
-        )?;
-        k::hc_post(
-            &ctx.scratch.all("res"),
-            &ctx.scratch.all("y"),
-            &ctx.scratch.all("li_inj"),
-            rows,
-            k::N_EMBD,
-            k::HC_MULT,
-            0.25,
-            ctx.compute,
-        )
-    })?;
-    profile::mark("ffn", ctx.compute)?;
-    Ok(())
+    phases::run_layer_post_moe(
+        ctx,
+        plan,
+        il,
+        rows,
+        segs_on,
+        &ctx.scratch.all("res"),
+        &dn,
+        &ctx.scratch.all("moe_w"),
+        &ctx.scratch.all("sh_y"),
+        &ctx.scratch.all("li_inj"),
+    )
 }
 
+mod phases;
+pub(in crate::qwen4) use phases::{run_layer_post_moe, run_layer_pre_moe, run_layer_shared};
 mod mix;
 pub(super) use mix::hc_mix;
 /// One EXL3 projection for `rows` contiguous rows: `had_in`, `gemv`,

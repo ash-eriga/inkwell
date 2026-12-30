@@ -1,5 +1,5 @@
 use super::{DeviceSlice, ExpertGeom, PinnedBlock, PinnedRing, Route, CudaStream, Scratch, Result, NP_MAX,
-    grouped_cap_for, exl3, grouped_batches, k, profile, run_panel, sys};
+    grouped_cap_for, exl3, grouped_batches, k, profile, run_panel_chunked, sys};
 
 /// Per-wave fused-MoE preparation: items grouped by NP class (plus the
 /// wide/grouped/panel paths) and the encoded descriptor block ready for a
@@ -28,6 +28,59 @@ impl WavePrep {
     }
 }
 
+/// Execution kernel class chosen for an expert based on its total multiplicity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::qwen4) enum DispatchClass {
+    Np,
+    Grouped,
+    Wide,
+    Panel,
+}
+
+/// Classify an expert's total pair multiplicity using the exact wave policy.
+#[must_use]
+pub(in crate::qwen4) fn classify_count(
+    count: usize,
+    wide_max: Option<usize>,
+    grouped_range: Option<(usize, usize)>,
+    panel_min: Option<usize>,
+) -> DispatchClass {
+    if let Some(max) = wide_max.filter(|_| count >= 16) {
+        if count <= max { DispatchClass::Wide } else { DispatchClass::Panel }
+    } else if let Some((min, max)) = grouped_range {
+        if count > max { DispatchClass::Panel }
+        else if count >= min { DispatchClass::Grouped }
+        else { DispatchClass::Np }
+    } else if panel_min.is_some_and(|min| count >= min) {
+        DispatchClass::Panel
+    } else {
+        DispatchClass::Np
+    }
+}
+
+/// Compute the active wave dispatch thresholds for a layer geometry and scratch.
+pub(super) fn dispatch_thresholds(
+    geom: &ExpertGeom,
+    rows: usize,
+    scratch: &Scratch,
+) -> Result<(Option<usize>, Option<(usize, usize)>, Option<usize>, usize, usize)> {
+    let policy = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy;
+    let panel_min = policy.panel_min.filter(|_| rows > NP_MAX);
+    let gu = scratch.all("moe_gu");
+    let xh = scratch.all("moe_xh");
+    let raw = scratch.all("moe_act");
+    let desc = scratch.all("moe_ipairs");
+    let shape_ok = [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
+        == [(2048, 512), (2048, 512), (512, 2048)]
+        && exl3::pf_dp4a_enabled()
+        && exl3::grouped_supported();
+    let cap = grouped_cap_for::<16>(xh.len(), gu.len(), raw.len(), desc.len());
+    let grouped_range = (cap != 0 && policy.narrow_dp4a && shape_ok).then_some(policy.narrow_range);
+    let wide_cap = grouped_cap_for::<64>(xh.len(), gu.len(), raw.len(), desc.len());
+    let wide_max = (wide_cap != 0 && policy.wide_grouped && shape_ok).then_some(policy.wide_max);
+    Ok((wide_max, grouped_range, panel_min, cap, wide_cap))
+}
+
 /// Build one wave's item lists and descriptor block (host-side) without
 /// touching any stream. The caller decides when and on which stream the
 /// descriptor upload is issued, so it can precede the fill copies in the
@@ -43,24 +96,8 @@ pub(super) fn prepare_wave(
     // row-major layout of the dn/act/gu planes). An expert drawn by more
     // than NP_MAX rows splits into several <=NP_MAX-pair items (same slot,
     // disjoint pairs) so every launch's NP covers all its rows.
-    let policy = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy;
-    let panel_min = policy.panel_min.filter(|_| rows > NP_MAX);
-    let gu = scratch.all("moe_gu");
-    let xh = scratch.all("moe_xh");
-    let raw = scratch.all("moe_act");
-    let desc = scratch.all("moe_ipairs");
-    let cap = grouped_cap_for::<16>(xh.len(), gu.len(), raw.len(), desc.len());
-    let grouped_range = (cap != 0 && exl3::pf_dp4a_enabled()
-        && policy.narrow_dp4a
-        && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
-            == [(2048, 512), (2048, 512), (512, 2048)]
-        && exl3::grouped_supported()).then_some(policy.narrow_range);
-    let wide_cap = grouped_cap_for::<64>(xh.len(), gu.len(), raw.len(), desc.len());
-    let wide_max = (wide_cap != 0 && exl3::pf_dp4a_enabled()
-        && policy.wide_grouped
-        && [(geom.gate.k, geom.gate.n), (geom.up.k, geom.up.n), (geom.down.k, geom.down.n)]
-            == [(2048, 512), (2048, 512), (512, 2048)]
-        && exl3::grouped_supported()).then_some(policy.wide_max);
+    let (wide_max, grouped_range, panel_min, cap, wide_cap) =
+        dispatch_thresholds(geom, rows, scratch)?;
     let mut wide = Vec::<(u32, Vec<i32>)>::new();
     let mut grouped = Vec::<(u32, Vec<i32>)>::new();
     let mut panels = Vec::<(u32, Vec<i32>)>::new();
@@ -81,16 +118,11 @@ pub(super) fn prepare_wave(
         #[expect(clippy::cast_possible_wrap, reason = "pair ids fit i32")]
         let pair = (r * n_use + s) as i32;
         let count = visits[*e as usize];
-        let target = if let Some(max) = wide_max.filter(|_| count >= 16) {
-            if count <= max { Some(&mut wide) } else { Some(&mut panels) }
-        } else if let Some((min, max)) = grouped_range {
-            if count > max { Some(&mut panels) }
-            else if count >= min { Some(&mut grouped) }
-            else { None }
-        } else if panel_min.is_some_and(|min| count >= min) {
-            Some(&mut panels)
-        } else {
-            None
+        let target = match classify_count(count, wide_max, grouped_range, panel_min) {
+            DispatchClass::Wide => Some(&mut wide),
+            DispatchClass::Grouped => Some(&mut grouped),
+            DispatchClass::Panel => Some(&mut panels),
+            DispatchClass::Np => None,
         };
         if let Some(target) = target {
             let index = &mut bucket[*e as usize];
@@ -197,19 +229,19 @@ pub(super) fn launch_wave(
         }
     }
     for (slot, pairs) in &prep.panels {
-        run_panel(bank, *slot as usize, geom, x, dn, n_use, pairs, scratch, ring, compute)?;
+        run_panel_chunked(bank, *slot as usize, geom, x, dn, n_use, pairs, scratch, ring, compute)?;
     }
     Ok(())
 }
 
-struct Item {
-    expert: u32,
-    slot: u32,
-    pairs: [i32; NP_MAX],
-    len: usize,
+pub(super) struct Item {
+    pub(super) expert: u32,
+    pub(super) slot: u32,
+    pub(super) pairs: [i32; NP_MAX],
+    pub(super) len: usize,
 }
 
-fn push_item(items: &mut Vec<Item>, last: &mut [usize; k::N_EXPERT], expert: u32, slot: u32, pair: i32) {
+pub(super) fn push_item(items: &mut Vec<Item>, last: &mut [usize; k::N_EXPERT], expert: u32, slot: u32, pair: i32) {
     let index = &mut last[expert as usize];
     if let Some(item) = items.get_mut(*index).filter(|item| item.len < NP_MAX) {
         debug_assert_eq!(item.expert, expert);
@@ -223,23 +255,23 @@ fn push_item(items: &mut Vec<Item>, last: &mut [usize; k::N_EXPERT], expert: u32
     }
 }
 
-struct Layout { pairs: usize, np: usize, seg: usize }
+pub(super) struct Layout { pairs: usize, np: usize, seg: usize }
 
 impl Layout {
-    fn new(items: usize) -> Self {
+    pub(super) fn new(items: usize) -> Self {
         Self { pairs: items * 4, np: items * (1 + NP_MAX) * 4, seg: items * (2 + NP_MAX) * 4 }
     }
 
-    fn bytes(&self) -> usize { self.seg + NP_MAX * 8 }
+    pub(super) fn bytes(&self) -> usize { self.seg + NP_MAX * 8 }
 
-    fn ranges(&self, descriptors: &DeviceSlice) -> (DeviceSlice, DeviceSlice, DeviceSlice, DeviceSlice) {
+    pub(super) fn ranges(&self, descriptors: &DeviceSlice) -> (DeviceSlice, DeviceSlice, DeviceSlice, DeviceSlice) {
         (descriptors.range(0, self.pairs),
          descriptors.range(self.pairs, self.np - self.pairs),
          descriptors.range(self.np, self.seg - self.np),
          descriptors.range(self.seg, NP_MAX * 8))
     }
 
-    fn encode(&self, items: &[Item], dst: &mut [u8]) -> [usize; NP_MAX] {
+    pub(super) fn encode(&self, items: &[Item], dst: &mut [u8]) -> [usize; NP_MAX] {
         let mut write = |at: usize, value: [u8; 4]| dst[at..at + 4].copy_from_slice(&value);
         let mut counts = [0; NP_MAX];
         let mut next = 0;

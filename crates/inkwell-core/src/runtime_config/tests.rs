@@ -94,3 +94,20 @@ fn numeric_and_enum_settings_reject_invalid_explicit_values() {
     assert_eq!(config.loopcd().mode, LoopCdMode::Hidden);
     assert_eq!(config.loopcd().omega.map(f32::to_bits), Some(0.5_f32.to_bits()));
 }
+
+#[test]
+fn cross_tile_moe_is_opt_in_and_validated() {
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(!defaults.qwen4().cross_tile_moe);
+    let off = RuntimeConfig::from_pairs([("INKWELL_Q4_PF_CROSS_TILE_MOE", "0")]).expect("off");
+    assert!(!off.qwen4().cross_tile_moe);
+    let on = RuntimeConfig::from_pairs([("INKWELL_Q4_PF_CROSS_TILE_MOE", "1")]).expect("on");
+    assert!(on.qwen4().cross_tile_moe);
+    assert_eq!(unknown_env_warnings_from(["INKWELL_Q4_PF_CROSS_TILE_MOE"]), [] as [&str; 0]);
+    for bad in ["", "true", "2", "yes"] {
+        let err = RuntimeConfig::from_pairs([("INKWELL_Q4_PF_CROSS_TILE_MOE", bad)])
+            .expect_err("invalid switch")
+            .to_string();
+        assert!(err.contains("INKWELL_Q4_PF_CROSS_TILE_MOE"));
+    }
+}

@@ -19,6 +19,7 @@ use super::mtp;
 use super::prefix::Checkpoint;
 use super::state::Scratch;
 use super::{Engine, MAX_ROWS};
+mod cross_tile;
 mod draft_batch;
 
 /// Prefill sub-batch rows (`INKWELL_Q4_PF_ROWS`; `<= 4` restores the legacy
@@ -186,27 +187,51 @@ fn run_tiled(
     });
     let (mut scratch, used) = Scratch::new_tiled_in(&storage, rows, compact)?;
     let start = used.next_multiple_of(alignment);
+    let cross_tile_on = inkwell_core::runtime_config::RuntimeConfig::global()
+        .is_ok_and(|cfg| cfg.qwen4().cross_tile_moe);
+    let can_multitile = tokens.len().div_ceil(rows) >= 2
+        && e.dp.is_none()
+        && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT;
     let first_res = scratch.all("res");
-    let extra_chunks = if tokens.len() / rows >= 2
-        && e.dp.is_none() && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT
-    {
-        let spare = storage.len().saturating_sub(start);
-        (spare / first_res.len()).min(tokens.len().div_ceil(rows) - 1)
+    let spare_bytes = storage.len().saturating_sub(start);
+    let cross_bufs = if cross_tile_on && can_multitile {
+        cross_tile::CrossTileLayout::plan(
+            spare_bytes,
+            alignment,
+            rows,
+            tokens.len().div_ceil(rows),
+            cross_tile::MAX_CROSS_TILES,
+        )
+        .map(|layout| cross_tile::CrossTileBuffers::carve(first_res, storage.range(start, spare_bytes), layout))
     } else {
-        0
+        None
     };
-    let res_len = first_res.len();
-    let mut residuals = vec![first_res];
-    for tile in 0..extra_chunks {
-        residuals.push(storage.range(start + tile * res_len, res_len));
-    }
     let mut i = 0;
-    while i < tokens.len() {
-        let end = (i + residuals.len() * rows).min(tokens.len());
-        let block_capture = capture.as_mut()
-            .map(|(slot, at)| (&mut **slot, *at));
-        run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
-        i = end;
+    if let Some(bufs) = cross_bufs {
+        while i < tokens.len() {
+            let end = (i + bufs.layout.tiles * rows).min(tokens.len());
+            let block_capture = capture.as_mut().map(|(slot, at)| (&mut **slot, *at));
+            cross_tile::run_block(e, &mut scratch, &bufs, tokens, i..end, block_capture, cancelled)?;
+            i = end;
+        }
+    } else {
+        let extra_chunks = if can_multitile && tokens.len() / rows >= 2 {
+            (spare_bytes / first_res.len()).min(tokens.len().div_ceil(rows) - 1)
+        } else {
+            0
+        };
+        let res_len = first_res.len();
+        let mut residuals = vec![first_res];
+        for tile in 0..extra_chunks {
+            residuals.push(storage.range(start + tile * res_len, res_len));
+        }
+        while i < tokens.len() {
+            let end = (i + residuals.len() * rows).min(tokens.len());
+            let block_capture = capture.as_mut()
+                .map(|(slot, at)| (&mut **slot, *at));
+            run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
+            i = end;
+        }
     }
     if e.dp.is_none() {
         e.pager.decay_uses();
