@@ -808,7 +808,7 @@ mod block_verify_exact {
 
         // Naive forward: accept x1 with min(1, p1/q1), then x2 with min(1, (p1*p2)/(q1*q2))
         // and resample from tokenwise (p - q)_+ on rejection.
-        let mut naive = vec![0.0; 4];
+        let mut naive = [0.0; 4];
         for x1 in 0..2u32 {
             let a1 = (p1.prob(x1) / q1.prob(x1)).min(1.0);
             for x2 in 0..2u32 {
@@ -868,7 +868,7 @@ mod block_verify_exact {
         let mut rng = Rng::new(0xB10C_4E71);
         let n = 250_000usize;
         let inv_n = 1.0 / f64::from(u32::try_from(n).expect("fits u32"));
-        let mut obs = vec![0.0_f64; 16];
+        let mut obs = [0.0_f64; 16];
         let mut obs_acc = 0.0_f64;
         for _ in 0..n {
             let mut drafts = Vec::new();

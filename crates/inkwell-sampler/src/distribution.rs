@@ -54,6 +54,9 @@ impl SampleDist {
 /// `targets` must have length `drafts.len() + 1` (the last entry is the bonus
 /// distribution after all drafts) and `proposals` must have length
 /// `drafts.len()`. Returns `(accepted, token)` with `accepted <= drafts.len()`.
+///
+/// # Panics
+/// If `targets.len() <= drafts.len()` or `proposals.len() < drafts.len()`.
 #[must_use]
 pub fn verify_block(
     targets: &[SampleDist],
@@ -161,71 +164,77 @@ pub fn verify_block_with(
     unreachable!("i == 1 has c[0] == 1 and always terminates")
 }
 
-/// Compute `sum (c * p - q)_+` and `sum (q - c * p)_+` over two sorted supports.
-pub(super) fn residual_sums(p: &SampleDist, q: &SampleDist, c: f64) -> (f64, f64) {
-    let mut i = 0;
-    let mut j = 0;
+/// Compute `sum (scale * p - q)_+` and `sum (q - scale * p)_+` over two sorted supports.
+pub(super) fn residual_sums(target: &SampleDist, proposal: &SampleDist, scale: f64) -> (f64, f64) {
+    let mut ti = 0;
+    let mut qi = 0;
     let mut p_plus = 0.0_f64;
     let mut q_minus = 0.0_f64;
-    while i < p.0.len() && j < q.0.len() {
-        let (pid, pm) = p.0[i];
-        let (qid, qm) = q.0[j];
+    while ti < target.0.len() && qi < proposal.0.len() {
+        let (pid, pm) = target.0[ti];
+        let (qid, qm) = proposal.0[qi];
         match pid.cmp(&qid) {
             std::cmp::Ordering::Less => {
-                p_plus += c * pm;
-                i += 1;
+                p_plus += scale * pm;
+                ti += 1;
             }
             std::cmp::Ordering::Greater => {
                 q_minus += qm;
-                j += 1;
+                qi += 1;
             }
             std::cmp::Ordering::Equal => {
-                let diff = c * pm - qm;
+                let diff = scale * pm - qm;
                 if diff > 0.0 {
                     p_plus += diff;
                 } else if diff < 0.0 {
                     q_minus -= diff;
                 }
-                i += 1;
-                j += 1;
+                ti += 1;
+                qi += 1;
             }
         }
     }
-    for &(_, pm) in &p.0[i..] {
-        p_plus += c * pm;
+    for &(_, pm) in &target.0[ti..] {
+        p_plus += scale * pm;
     }
-    for &(_, qm) in &q.0[j..] {
+    for &(_, qm) in &proposal.0[qi..] {
         q_minus += qm;
     }
     (p_plus, q_minus)
 }
 
-/// Sample proportionally to `(c * p(y) - q(y))_+` given precomputed `p_plus`.
-fn draw_residual(p: &SampleDist, q: &SampleDist, c: f64, p_plus: f64, rng: &mut Rng) -> u32 {
+/// Sample proportionally to `(scale * p(y) - q(y))_+` given precomputed `p_plus`.
+fn draw_residual(
+    target: &SampleDist,
+    proposal: &SampleDist,
+    scale: f64,
+    p_plus: f64,
+    rng: &mut Rng,
+) -> u32 {
     let mut threshold = f64::from(rng.uniform()) * p_plus;
-    let mut i = 0;
-    let mut j = 0;
+    let mut ti = 0;
+    let mut qi = 0;
     let mut last = 0;
-    while i < p.0.len() {
-        let (pid, pm) = p.0[i];
-        while j < q.0.len() && q.0[j].0 < pid {
-            j += 1;
+    while ti < target.0.len() {
+        let (pid, pm) = target.0[ti];
+        while qi < proposal.0.len() && proposal.0[qi].0 < pid {
+            qi += 1;
         }
-        let qm = if j < q.0.len() && q.0[j].0 == pid {
-            j += 1;
-            q.0[j - 1].1
+        let qm = if qi < proposal.0.len() && proposal.0[qi].0 == pid {
+            qi += 1;
+            proposal.0[qi - 1].1
         } else {
             0.0
         };
-        let w = c * pm - qm;
-        if w > 0.0 {
+        let weight = scale * pm - qm;
+        if weight > 0.0 {
             last = pid;
-            if threshold < w {
+            if threshold < weight {
                 return pid;
             }
-            threshold -= w;
+            threshold -= weight;
         }
-        i += 1;
+        ti += 1;
     }
     last
 }
