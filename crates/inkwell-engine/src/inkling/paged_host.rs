@@ -419,16 +419,24 @@ impl PagedHost {
 
     /// Build the full `desc_rows` host image from the current `HostTierPager`
     /// VRAM residency (used after chunked prefill writeback).
-    pub(super) fn desc_rows_bytes(&self, geom: &[Box<[ExpertGeom]>], cache_base: usize) -> Vec<u8> {
+    pub(super) fn desc_rows_bytes(
+        &self,
+        geom: &[Box<[ExpertGeom]>],
+        cache_base: usize,
+        down_suh: Option<&super::residency_suh::ResidentDownSuh>,
+    ) -> Vec<u8> {
         let mut rows_h = vec![0u64; geom.len() * 128 * 9];
         for (l, lgeom) in geom.iter().enumerate() {
             for (x, g) in lgeom.iter().enumerate() {
+                let row = &mut rows_h[(l * 128 + x) * 9..(l * 128 + x) * 9 + 9];
                 if let Some(local) = self.pager.map[l][x] {
                     let eb = cache_base + self.pager.slot_off(l, local);
-                    let row = &mut rows_h[(l * 128 + x) * 9..(l * 128 + x) * 9 + 9];
                     for (k, slot) in row.iter_mut().enumerate() {
                         *slot = (eb + g.off[k]) as u64;
                     }
+                }
+                if let Some(suh) = down_suh {
+                    row[7] = suh.ptr(l, x);
                 }
             }
         }

@@ -7,6 +7,7 @@ use super::scratch::{OwnedAllocs, OwnedPinned};
 use super::expert_copy::{fill_layer, CacheDrop};
 use super::helpers::{fused_dev_pager, FUSED_MOE};
 use super::paged_host::PagedHost;
+use super::residency_suh::ResidentDownSuh;
 use super::residency_tiers::plan_tiered_pool;
 use crate::expert_fill::{fill_layers, ExpertIndex, InklingHostMode};
 use crate::inkling_host_pager::HostTierPager;
@@ -140,10 +141,13 @@ pub(super) struct ExpertPool {
     pub(super) geom: Vec<Box<[ExpertGeom]>>,
     /// high-priority H2D staging stream (legacy host-pump and paged paths)
     pub(super) h2d: CudaStream,
-    /// compute-stream gates: m>=2 gate/up staged, all gate/up staged, all pieces staged
+    /// compute-stream gates: m>=2 gate/up, all gate/up, m>=2 down, all pieces
     pub(super) ev_gu_hi: CudaEvent,
     pub(super) ev_gu: CudaEvent,
+    pub(super) ev_dn_hi: CudaEvent,
     pub(super) ev_dn: CudaEvent,
+    /// permanently VRAM-resident `down.suh` vectors in `Paged` mode (6.75 MiB)
+    pub(super) down_suh: Option<ResidentDownSuh>,
     /// compute-stream progress gate: the fill stream waits this before
     /// overwriting slots, so a refill can never race a still-queued gemv
     /// that reads the slot it evicts (the pager has no GPU-side occupancy)
@@ -191,6 +195,14 @@ impl ExpertPool {
                     .map(Vec::into_boxed_slice)
             })
             .collect::<Result<Vec<_>>>()?;
+        let h2d = CudaStream::with_priority(-1)?;
+        // Keep all `down.suh` vectors resident in VRAM for `Paged` mode before
+        // sizing `cache`, so `pool_bytes` accounts for the 6.75 MiB allocation.
+        let down_suh = if host_mode == InklingHostMode::Paged {
+            Some(ResidentDownSuh::load(&md, &geom, mem, &h2d)?)
+        } else {
+            None
+        };
         let slot_stride = layer_bytes.iter().copied().max().unwrap_or(1).div_ceil(256) * 256;
         // Use the 2-tier per-layer pool for both Pinned (dev pager) and Paged
         // modes whenever fused MoE is enabled. Only a non-fused fallback keeps
@@ -274,9 +286,9 @@ impl ExpertPool {
                 HostBacking::Paged(paged)
             }
         };
-        let h2d = CudaStream::with_priority(-1)?;
         let ev_gu_hi = CudaEvent::dependency()?;
         let ev_gu = CudaEvent::dependency()?;
+        let ev_dn_hi = CudaEvent::dependency()?;
         let ev_dn = CudaEvent::dependency()?;
         let ev_cd = CudaEvent::dependency()?;
         // dispatch tables: in Pinned mode every expert starts addressed at
@@ -310,6 +322,8 @@ impl ExpertPool {
                     for (k, slot) in t.iter_mut().enumerate() {
                         *slot = (eb + g.off[k]) as u64;
                     }
+                } else if let Some(ref suh) = down_suh {
+                    rows_h[(l * 128 + x) * 9 + 7] = suh.ptr(l, x);
                 }
                 bytes_h[l * 128 + x] = g.bytes as u64;
                 let r = &mut rates_h[(l * 128 + x) * 8..(l * 128 + x) * 8 + 6];
@@ -414,7 +428,9 @@ impl ExpertPool {
             h2d,
             ev_gu_hi,
             ev_gu,
+            ev_dn_hi,
             ev_dn,
+            down_suh,
             ev_cd,
             staged_bytes: 0,
         })
@@ -447,13 +463,25 @@ impl ExpertPool {
         }
     }
 
+    /// Permanently resident `down.suh` device address for `(layer, expert)`.
+    #[inline]
+    pub(super) fn down_suh_ptr(&self, layer: usize, expert: usize) -> Option<u64> {
+        self.down_suh.as_ref().map(|s| s.ptr(layer, expert))
+    }
+
+    /// Permanently resident `down.suh` device address for flat `layer * 128 + expert`.
+    #[inline]
+    pub(super) fn down_suh_ptr_flat(&self, flat: usize) -> Option<u64> {
+        self.down_suh.as_ref().map(|s| s.ptr_flat(flat))
+    }
+
     /// Build the full `desc_rows` host image for `Paged` mode from the current
     /// `HostTierPager` VRAM residency (used after chunked prefill writeback).
     pub(super) fn paged_desc_rows_bytes(&self) -> Option<Vec<u8>> {
         let HostBacking::Paged(ph) = &self.host else {
             return None;
         };
-        Some(ph.desc_rows_bytes(&self.geom, self.cache.as_ptr() as usize))
+        Some(ph.desc_rows_bytes(&self.geom, self.cache.as_ptr() as usize, self.down_suh.as_ref()))
     }
 
     /// Zero the device pager's LFU counters at a session boundary while

@@ -1173,6 +1173,77 @@ __global__ void spec_moe_ragged_epilogue_gu_had_in(
     }
 }
 
+__global__ void spec_moe_ragged_epilogue_gu_had_in_range(
+        const float* __restrict__ t_g,
+        const float* __restrict__ t_u,
+        const int* __restrict__ u_of_c,
+        const int* __restrict__ u_off,
+        const unsigned long long* __restrict__ u_rows,
+        float* __restrict__ xh_d,
+        int n, float beta, float lin_beta,
+        int m_lo, int m_hi,
+        const unsigned char* __restrict__ u_is_miss, int filter) {
+    const int seg = static_cast<int>(blockIdx.x) * (blockDim.x >> 5) + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int c = static_cast<int>(blockIdx.y);
+    const int bse = seg * 128;
+    if (bse >= n) return;
+    const int u = u_of_c[c];
+    const int m = u_off[u + 1] - u_off[u];
+    if (m < m_lo || m > m_hi) return;
+    if (u_is_miss != nullptr && filter != 0 && (u_is_miss[u] != 0) != (filter == 2)) return;
+    const int e0 = bse + lane * 4;
+    float g[4], upv[4];
+    const float* gp = t_g + static_cast<size_t>(c) * n + e0;
+    const float* up = t_u + static_cast<size_t>(c) * n + e0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        g[i] = (e0 + i < n) ? gp[i] : 0.f;
+        upv[i] = (e0 + i < n) ? up[i] : 0.f;
+    }
+    spec_had128_warp(g, lane * 4);
+    spec_had128_warp(upv, lane * 4);
+    const auto* svhg = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(u_rows[static_cast<size_t>(u) * 9 + 2]));
+    const auto* svhu = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(u_rows[static_cast<size_t>(u) * 9 + 5]));
+    const auto* suhd = reinterpret_cast<const uint16_t*>(static_cast<uintptr_t>(u_rows[static_cast<size_t>(u) * 9 + 7]));
+    const uint2 wg = *reinterpret_cast<const uint2*>(svhg + e0);
+    const uint2 wu = *reinterpret_cast<const uint2*>(svhu + e0);
+    const uint2 wd = *reinterpret_cast<const uint2*>(suhd + e0);
+    const float gs[4] = {
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wg.x & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wg.x >> 16))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wg.y & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wg.y >> 16))),
+    };
+    const float us[4] = {
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wu.x & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wu.x >> 16))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wu.y & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wu.y >> 16))),
+    };
+    const float ds[4] = {
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wd.x & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wd.x >> 16))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wd.y & 0xffffu))),
+        __half2float(__ushort_as_half(static_cast<uint16_t>(wd.y >> 16))),
+    };
+    float h[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float gate = __fmul_rn(__fmul_rn(g[i], INV_SQRT128), gs[i]);
+        const float up_s = __fmul_rn(__fmul_rn(upv[i], INV_SQRT128), us[i]);
+        const float a = (beta * tanhf(gate / beta)) / (1.f + expf(-gate));
+        const float b = lin_beta * tanhf(up_s / lin_beta);
+        h[i] = (e0 + i < n) ? (a * b) * ds[i] : 0.f;
+    }
+    spec_had128_warp(h, lane * 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int ei = e0 + i;
+        if (ei < n) xh_d[static_cast<size_t>(c) * n + ei] = h[i] * INV_SQRT128;
+    }
+}
+
 // Fused down had_out + exact slot-ordered (0..7) weighted sum per token b.
 __global__ void __launch_bounds__(256) spec_moe_ragged_had_out_wsum(
         const float* __restrict__ t_d,
@@ -2497,6 +2568,16 @@ void inkwell_spec_moe_ragged_epilogue_gu_had_in(
     const dim3 g(static_cast<unsigned>((n + 511) / 512), static_cast<unsigned>(bsz * 8), 1);
     spec_moe_ragged_epilogue_gu_had_in<<<g, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         t_g, t_u, u_of_c, u_rows, xh_d, n, beta, lin_beta);
+}
+
+void inkwell_spec_moe_ragged_epilogue_gu_had_in_range(
+        const float* t_g, const float* t_u, const int* u_of_c, const int* u_off,
+        const unsigned long long* u_rows, float* xh_d,
+        int n, int bsz, float beta, float lin_beta,
+        int m_lo, int m_hi, const unsigned char* u_is_miss, int filter, void* stream) {
+    const dim3 g(static_cast<unsigned>((n + 511) / 512), static_cast<unsigned>(bsz * 8), 1);
+    spec_moe_ragged_epilogue_gu_had_in_range<<<g, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        t_g, t_u, u_of_c, u_off, u_rows, xh_d, n, beta, lin_beta, m_lo, m_hi, u_is_miss, filter);
 }
 
 void inkwell_spec_moe_ragged_had_out_wsum(

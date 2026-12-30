@@ -41,10 +41,19 @@ impl Default for DownJob {
     }
 }
 
-pub(super) fn desc_entry(layer_ix: usize, expert: usize, eb: usize, off: &[usize; 9]) -> SpecDescUpdate {
+pub(super) fn desc_entry(
+    layer_ix: usize,
+    expert: usize,
+    eb: usize,
+    off: &[usize; 9],
+    down_suh_ptr: Option<u64>,
+) -> SpecDescUpdate {
     let mut row = [0u64; 9];
     for (k, slot) in row.iter_mut().enumerate() {
         *slot = (eb + off[k]) as u64;
+    }
+    if let Some(p) = down_suh_ptr {
+        row[7] = p;
     }
     SpecDescUpdate {
         dest_idx: u32::try_from((layer_ix * 128 + expert) * 9).unwrap_or(0),
@@ -197,9 +206,10 @@ pub(in crate::inkling) fn stage_gu_group(
     Ok(())
 }
 
-/// Stage `down` halves for all jobs (`m >= 2` and `m == 1`) while the GPU runs
-/// `gate+up`, and record `pool.ev_dn`. Admissions and promotions are left to
-/// the next `PagedHost::housekeep`, or `finish_deferred` at the end of a round.
+/// Stage `down` halves for high-multiplicity misses (`pool.ev_dn_hi`) followed
+/// by singleton misses (`pool.ev_dn`), while the GPU runs resident work.
+/// Admissions and promotions are left to the next `PagedHost::housekeep`, or
+/// `finish_deferred` at the end of a round.
 pub(super) fn stage_ragged_paged_down(
     pool: &mut ExpertPool,
     prep: &mut PagedPrep,
@@ -208,10 +218,28 @@ pub(super) fn stage_ragged_paged_down(
     if !prep.dn_pending || !matches!(pool.host, HostBacking::Paged(_)) {
         return Ok(());
     }
-    let cold = stage_down_group(pool, layer_ix, &mut prep.dn_jobs[..prep.n_dn])?;
+    let hi_end = prep.n_hi_dn.min(prep.n_dn);
+    let n_dn = prep.n_dn;
+    let res = (|| -> Result<ColdAdmits> {
+        let mut cold = ColdAdmits { jobs: [(0, 0, AdmitPolicy::Decode); MAX_U], n: 0 };
+        if hi_end > 0 {
+            queue_down_slice(pool, layer_ix, &mut prep.dn_jobs[..hi_end], &mut cold, true)?;
+            pool.ev_dn_hi.record(&pool.h2d)?;
+        }
+        if hi_end < n_dn {
+            queue_down_slice(pool, layer_ix, &mut prep.dn_jobs[hi_end..n_dn], &mut cold, false)?;
+        }
+        pool.ev_dn.record(&pool.h2d)?;
+        Ok(cold)
+    })();
+    if res.is_err() {
+        let _ = pool.h2d.synchronize();
+    }
+    let cold = res?;
     if let HostBacking::Paged(ph) = &mut pool.host {
         cold.defer(ph, layer_ix, &pool.geom[layer_ix]);
     }
+    prep.dn_pending = false;
     Ok(())
 }
 
@@ -260,6 +288,22 @@ pub(in crate::inkling) fn finish_down_group(pool: &mut ExpertPool, layer_ix: usi
 }
 
 fn queue_down(pool: &mut ExpertPool, layer_ix: usize, jobs: &mut [DownJob]) -> Result<ColdAdmits> {
+    let mut cold = ColdAdmits { jobs: [(0, 0, AdmitPolicy::Decode); MAX_U], n: 0 };
+    queue_down_slice(pool, layer_ix, jobs, &mut cold, false)?;
+    pool.ev_dn.record(&pool.h2d)?;
+    Ok(cold)
+}
+
+fn queue_down_slice(
+    pool: &mut ExpertPool,
+    layer_ix: usize,
+    jobs: &mut [DownJob],
+    cold: &mut ColdAdmits,
+    is_hi: bool,
+) -> Result<()> {
+    if jobs.is_empty() {
+        return Ok(());
+    }
     let HostBacking::Paged(ph) = &mut pool.host else {
         return Err(Error::Invalid("paged down staging called without paged host backing".into()));
     };
@@ -270,8 +314,6 @@ fn queue_down(pool: &mut ExpertPool, layer_ix: usize, jobs: &mut [DownJob]) -> R
     let mut n_hit = 0usize;
     let mut evicted_jobs = [0usize; MAX_U];
     let mut n_evicted = 0usize;
-    let mut cold_admit = [(0usize, 0usize, AdmitPolicy::Decode); MAX_U];
-    let mut n_cold = 0usize;
     // Tier 0 first: zero-copy direct-pinned down DMA before staging work.
     for (i, job) in jobs.iter_mut().enumerate() {
         let (expert, dst, slot) = (job.expert, job.dst, job.stage_slot);
@@ -292,8 +334,8 @@ fn queue_down(pool: &mut ExpertPool, layer_ix: usize, jobs: &mut [DownJob]) -> R
             let dst_dn = unsafe { dst.add(g.down_off) };
             sys::memcpy_async(dst_dn.cast(), src.cast(), g.bytes - g.down_off, sys::MEMCPY_H2D, h2d)?;
             ph.record_staging_event(slot, h2d)?;
-            cold_admit[n_cold] = (expert, slot, AdmitPolicy::Decode);
-            n_cold += 1;
+            cold.jobs[cold.n] = (expert, slot, AdmitPolicy::Decode);
+            cold.n += 1;
             continue;
         }
         let key = (l, u32::try_from(expert).unwrap_or(0));
@@ -330,7 +372,7 @@ fn queue_down(pool: &mut ExpertPool, layer_ix: usize, jobs: &mut [DownJob]) -> R
         }
     }
     if n_evicted > 0 {
-        pool.ev_gu.synchronize()?;
+        if is_hi { pool.ev_gu_hi.synchronize()?; } else { pool.ev_gu.synchronize()?; }
     }
     for &ji in &evicted_jobs[..n_evicted] {
         let DownJob { expert, dst, stage_slot: slot, .. } = jobs[ji];
@@ -349,9 +391,8 @@ fn queue_down(pool: &mut ExpertPool, layer_ix: usize, jobs: &mut [DownJob]) -> R
         let dst_dn = unsafe { dst.add(g.down_off) };
         sys::memcpy_async(dst_dn.cast(), src.cast(), g.bytes - g.down_off, sys::MEMCPY_H2D, h2d)?;
         ph.record_staging_event(slot, h2d)?;
-        cold_admit[n_cold] = (expert, slot, AdmitPolicy::Decode);
-        n_cold += 1;
+        cold.jobs[cold.n] = (expert, slot, AdmitPolicy::Decode);
+        cold.n += 1;
     }
-    pool.ev_dn.record(&pool.h2d)?;
-    Ok(ColdAdmits { jobs: cold_admit, n: n_cold })
+    Ok(())
 }

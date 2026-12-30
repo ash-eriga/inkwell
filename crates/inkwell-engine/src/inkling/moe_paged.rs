@@ -40,11 +40,15 @@ pub(super) fn upload_desc_updates(
     let base = pool.desc_pin.as_ptr();
     let mut off = pool.desc_off;
     for (dest_idx, row) in desc_updates {
+        let mut patched = *row;
+        if let Some(ptr) = pool.down_suh_ptr_flat(dest_idx / 9) {
+            patched[7] = ptr;
+        }
         // SAFETY: `off` stays inside `desc_pin` (checked above).
         let src = unsafe { base.add(off) };
-        // SAFETY: `src` has room for `9 * 8` bytes and does not overlap `row`.
+        // SAFETY: `src` has room for `9 * 8` bytes and does not overlap `patched`.
         unsafe {
-            src.copy_from_nonoverlapping(row.as_ptr().cast::<u8>(), 9 * 8);
+            src.copy_from_nonoverlapping(patched.as_ptr().cast::<u8>(), 9 * 8);
         }
         // SAFETY: `dest_idx * 8` stays inside `desc_rows`.
         let dst = unsafe { pool.desc_rows.as_ptr().add(dest_idx * 8) };

@@ -95,6 +95,14 @@ unsafe extern "C" {
         stream: crate::sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_spec_moe_ragged_epilogue_gu_had_in_range(
+        t_g: *const f32, t_u: *const f32, u_of_c: *const i32, u_off: *const i32,
+        u_rows: *const u64, xh_d: *mut f32,
+        n: i32, bsz: i32, beta: f32, lin_beta: f32,
+        m_lo: i32, m_hi: i32, u_is_miss: *const u8, filter: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_spec_moe_ragged_had_out_wsum(
         t_d: *const f32, bs_to_c: *const i32, bs_to_u: *const i32,
         u_rows: *const u64, route_out: *const f32,

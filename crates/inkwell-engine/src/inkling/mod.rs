@@ -9,6 +9,7 @@ mod staging;
 mod scratch;
 mod load;
 mod residency;
+mod residency_suh;
 mod residency_tiers;
 mod paged_host;
 mod paged_wave;

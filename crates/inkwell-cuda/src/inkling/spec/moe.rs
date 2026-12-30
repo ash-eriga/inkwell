@@ -417,6 +417,48 @@ pub fn moe_ragged_epilogue_gu_had_in(
     check(ctx)
 }
 
+/// Fused ragged MoE gate/up `had_out` + SiTU + down `had_in`, filtered by
+/// multiplicity `m_lo..=m_hi` and optional residency flag.
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_ragged_epilogue_gu_had_in_range(
+    t_g: &DeviceSlice,
+    t_u: &DeviceSlice,
+    meta: MoeRaggedMeta<'_>,
+    xh_d: &DeviceSlice,
+    n: usize,
+    bsz: usize,
+    beta: f32,
+    lin_beta: f32,
+    m_lo: usize,
+    m_hi: usize,
+    only: Option<(&DeviceSlice, MoeResidency)>,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_moe_ragged_epilogue_range";
+    let b_i = check_b(ctx, bsz)?;
+    if m_lo < 1 || m_hi > 4 || m_lo > m_hi {
+        return Err(invalid(ctx, "m range must lie in 1..=4"));
+    }
+    let (is_miss, filter) = match only {
+        None => (std::ptr::null(), 0),
+        Some((flags, MoeResidency::Hit)) => (flags.as_const_ptr(), 1),
+        Some((flags, MoeResidency::Miss)) => (flags.as_const_ptr(), 2),
+    };
+    // SAFETY: caller sizes buffers for `bsz * 8` consumer rows of `n` f32.
+    unsafe {
+        ffi::inkwell_spec_moe_ragged_epilogue_gu_had_in_range(
+            t_g.as_f32(), t_u.as_f32(), meta.u_of_c.as_const_ptr().cast(),
+            meta.u_off.as_const_ptr().cast(), meta.u_rows.as_const_ptr().cast(),
+            xh_d.as_f32(), dim(ctx, "n", n)?, b_i, beta, lin_beta,
+            dim(ctx, "m_lo", m_lo)?, dim(ctx, "m_hi", m_hi)?, is_miss, filter, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
 /// Fused ragged MoE down `had_out` + exact slot-ordered `0..7` weighted sum.
 ///
 /// # Errors

@@ -19,9 +19,10 @@ pub use dense::{
 };
 pub use moe::{
     moe_ragged_build, moe_ragged_build_bucketed, moe_ragged_epilogue_gu_had_in,
-    moe_ragged_gemv_s, moe_ragged_gemv_s_bucketed, moe_ragged_gemv_s_bucketed_range,
-    moe_ragged_had_in, moe_ragged_had_in_range, moe_ragged_had_out_wsum,
-    MoeRaggedBuckets, MoeRaggedMeta, MoeRaggedPager, MoeRaggedSplit, MoeResidency,
+    moe_ragged_epilogue_gu_had_in_range, moe_ragged_gemv_s, moe_ragged_gemv_s_bucketed,
+    moe_ragged_gemv_s_bucketed_range, moe_ragged_had_in, moe_ragged_had_in_range,
+    moe_ragged_had_out_wsum, MoeRaggedBuckets, MoeRaggedMeta, MoeRaggedPager, MoeRaggedSplit,
+    MoeResidency,
 };
 pub use mtp::{
     mtp_add_bias_res, mtp_add_rmsnorm, mtp_argmax_prob, mtp_dflare_mix_norm, mtp_gqa3_attn_f16,
