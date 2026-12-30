@@ -340,9 +340,9 @@ fn inkling_spec_kv_pair_defaults_on_and_allows_opt_out() {
 }
 
 #[test]
-fn cross_tile_moe_is_opt_in_and_validated() {
+fn cross_tile_moe_is_default_on_with_opt_out_and_validated() {
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
-    assert!(!defaults.qwen4().cross_tile_moe);
+    assert!(defaults.qwen4().cross_tile_moe);
     let off = RuntimeConfig::from_pairs([("INKWELL_Q4_PF_CROSS_TILE_MOE", "0")]).expect("off");
     assert!(!off.qwen4().cross_tile_moe);
     let on = RuntimeConfig::from_pairs([("INKWELL_Q4_PF_CROSS_TILE_MOE", "1")]).expect("on");

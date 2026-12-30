@@ -222,26 +222,33 @@ impl Scratch {
         })
     }
 
-    pub(super) fn new_tiled_in(slice: &DeviceSlice, rows: usize, compact: bool) -> Result<(Self, usize)> {
+    pub(super) fn new_tiled_in(
+        slice: &DeviceSlice,
+        rows: usize,
+        compact: bool,
+        omit_moe_dn: bool,
+    ) -> Result<(Self, usize)> {
         let mut offset = 0usize;
-        let specs = Self::tiled_specs(rows).map(|(name, elems, eb)| {
-            // The small-NP gate/up keeps its transform in shared memory, and
-            // prefill (rows > MAX_ROWS) never splits K (nky = 1); keeping half
-            // of the split-K planes still covers <= MAX_ROWS tails while
-            // freeing 15.125 MiB so 4K fits in one 40-layer pass (17 chunks).
-            let elems = if compact && name == "moe_xh" {
-                rows * 9216
-            } else if rows >= 10 && matches!(name, "t_wide" | "t_z" | "t2") {
-                elems / 2
-            } else if rows >= 10 && name == "t1" {
-                (elems / 2).max(super::MAX_ROWS * 8 * 512)
-            } else if rows >= 10 && name == "t_idx" {
-                (elems / 2).max(super::MAX_ROWS * 8 * 640)
-            } else {
-                elems
-            };
-            (name, elems, eb)
-        });
+        let specs = Self::tiled_specs(rows)
+            .filter(|(name, _, _)| !(omit_moe_dn && *name == "moe_dn"))
+            .map(|(name, elems, eb)| {
+                // The small-NP gate/up keeps its transform in shared memory, and
+                // prefill (rows > MAX_ROWS) never splits K (nky = 1); keeping half
+                // of the split-K planes still covers <= MAX_ROWS tails while
+                // freeing 15.125 MiB so 4K fits in one 40-layer pass (17 chunks).
+                let elems = if compact && name == "moe_xh" {
+                    rows * 9216
+                } else if rows >= 10 && matches!(name, "t_wide" | "t_z" | "t2") {
+                    elems / 2
+                } else if rows >= 10 && name == "t1" {
+                    (elems / 2).max(super::MAX_ROWS * 8 * 512)
+                } else if rows >= 10 && name == "t_idx" {
+                    (elems / 2).max(super::MAX_ROWS * 8 * 640)
+                } else {
+                    elems
+                };
+                (name, elems, eb)
+            });
         let scratch = Self::from_specs(rows, specs, |bytes| {
             let start = offset.next_multiple_of(inkwell_cuda::arena::ARENA_ALIGN);
             offset = start + bytes;

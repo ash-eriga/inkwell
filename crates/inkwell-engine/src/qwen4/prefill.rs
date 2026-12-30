@@ -184,38 +184,57 @@ fn run_tiled(
     let compact = e.w.expert_geom.iter().all(|g| {
         g.gate.k <= k::N_EMBD && g.gate.n <= 512 && g.down.n <= k::N_EMBD
     });
-    let (mut scratch, used) = Scratch::new_tiled_in(&storage, rows, compact)?;
-    let start = used.next_multiple_of(alignment);
     let cross_tile_on = inkwell_core::runtime_config::RuntimeConfig::global()
         .is_ok_and(|cfg| cfg.qwen4().cross_tile_moe);
     let can_multitile = tokens.len().div_ceil(rows) >= 2
         && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT;
-    let first_res = scratch.all("res");
-    let spare_bytes = storage.len().saturating_sub(start);
-    let cross_bufs = if cross_tile_on && can_multitile {
-        cross_tile::CrossTileLayout::plan(
-            spare_bytes,
+    let total_tiles = tokens.len().div_ceil(rows);
+    let (mut scratch, start, cross_bufs) = if cross_tile_on && can_multitile {
+        // Omit the unused single-tile moe_dn plane (16 MiB at rows=256) so
+        // cross-tile pooling keeps baseline block counts with zero extra VRAM.
+        let (scratch_ct, used_ct) = Scratch::new_tiled_in(&storage, rows, compact, true)?;
+        let start_ct = used_ct.next_multiple_of(alignment);
+        let spare_ct = storage.len().saturating_sub(start_ct);
+        if let Some(layout) = cross_tile::CrossTileLayout::plan(
+            spare_ct,
             alignment,
             rows,
-            tokens.len().div_ceil(rows),
+            total_tiles,
             cross_tile::MAX_CROSS_TILES,
-        )
-        .map(|layout| cross_tile::CrossTileBuffers::carve(first_res, storage.range(start, spare_bytes), layout))
+        ) {
+            let first_res = scratch_ct.all("res");
+            let bufs = cross_tile::CrossTileBuffers::carve(
+                first_res,
+                storage.range(start_ct, spare_ct),
+                layout,
+            );
+            (scratch_ct, start_ct, Some(bufs))
+        } else {
+            let (scratch_fb, used_fb) = Scratch::new_tiled_in(&storage, rows, compact, false)?;
+            (scratch_fb, used_fb.next_multiple_of(alignment), None)
+        }
     } else {
-        None
+        let (scratch_fb, used_fb) = Scratch::new_tiled_in(&storage, rows, compact, false)?;
+        (scratch_fb, used_fb.next_multiple_of(alignment), None)
     };
     let mut i = 0;
     e.plan.flush_deltanet_pending(&e.gpu.streams.compute)?;
     if let Some(bufs) = cross_bufs {
+        if super::profile::on() {
+            super::profile::count("cross_tile_block_tiles", bufs.layout.block_tiles as u64);
+            super::profile::count("cross_tile_pool_tiles", bufs.layout.pool_tiles as u64);
+        }
         while i < tokens.len() {
-            let end = (i + bufs.layout.tiles * rows).min(tokens.len());
+            let end = (i + bufs.layout.block_tiles * rows).min(tokens.len());
             let block_capture = capture.as_mut().map(|(slot, at)| (&mut **slot, *at));
             cross_tile::run_block(e, &mut scratch, &bufs, tokens, i..end, block_capture, cancelled)?;
             i = end;
         }
     } else {
+        let first_res = scratch.all("res");
+        let spare_bytes = storage.len().saturating_sub(start);
         let extra_chunks = if can_multitile && tokens.len() / rows >= 2 {
-            (spare_bytes / first_res.len()).min(tokens.len().div_ceil(rows) - 1)
+            (spare_bytes / first_res.len()).min(total_tiles - 1)
         } else {
             0
         };

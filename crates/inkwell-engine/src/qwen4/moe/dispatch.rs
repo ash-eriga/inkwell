@@ -50,11 +50,6 @@ impl Route {
         !self.fills.is_empty() || !self.inflight_slots.is_empty()
     }
 
-    /// Whether any drawn slot has a weight transfer in flight (demand fill
-    /// or speculative prefetch).
-    pub(super) fn has_pending_transfers(&self) -> bool {
-        !self.fills.is_empty() || !self.inflight_slots.is_empty()
-    }
 }
 
 #[test]
