@@ -171,6 +171,9 @@ pub struct Qwen4ConfigPolicy {
     pub adaptive_mtp: bool,
     /// Validated `INKWELL_Q4_PF_ROWS` value.
     pub prefill_rows: usize,
+    /// Pool routed `MoE` computation across tiled prefill chunks (`INKWELL_Q4_PF_CROSS_TILE_MOE`).
+    /// Defaults to `false` (opt-in) until GPU parity and A/B benchmarks confirm it.
+    pub cross_tile_moe: bool,
     /// Maximum GPU seats per RAM-backed KV layer.
     pub kv_seats: usize,
     /// Validated `INKWELL_DRAFT_VOCAB` value.
@@ -231,6 +234,7 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                 adaptive_mtp: !present("INKWELL_MTP_DRAFTS") && !present("INKWELL_Q4_MTP_DRAFTS"),
                 kv_seats: bounded("INKWELL_Q4_KV_SEATS", 256..=32_768, 18_432)?,
                 prefill_rows: bounded("INKWELL_Q4_PF_ROWS", 1..=256, 256)?,
+                cross_tile_moe: input.switch("INKWELL_Q4_PF_CROSS_TILE_MOE")?,
                 draft_vocab: bounded("INKWELL_DRAFT_VOCAB", 0..=usize::MAX, 32_768)?,
                 graphs: input.switch("INKWELL_Q4_GRAPHS")?,
                 norm_f32: input.switch("INKWELL_Q4_NORM_F32")?,

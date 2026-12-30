@@ -27,7 +27,8 @@ mod preload;
 pub(super) use preload::drops_page_cache;
 mod cold;
 mod dispatch;
-pub use dispatch::{Route, route_ids, experts_forward};
+pub use dispatch::{Route, read_route_ids, resolve_route, route_ids, experts_forward};
+pub(in crate::qwen4) use dispatch::{NO_FUSED, fused_supported};
 pub(super) const NP_MAX: usize = 5;
 /// Completion events a layer's fill stream can split into for overlap.
 pub const MAX_FILL_CHUNKS: usize = 4;
@@ -36,7 +37,9 @@ mod wave;
 use fused::run_fused;
 mod panel;
 pub(crate) use panel::{fill_block};
-use panel::{d2h_i32, expert_chain, grouped_cap_for, grouped_batches, run_panel};
+use panel::{d2h_i32, expert_chain, grouped_cap_for, grouped_batches, run_panel_chunked};
+mod pooled;
+pub(in crate::qwen4) use pooled::dispatch_pooled;
 mod fills;
 pub(crate) use fills::{ChunkSink, stage_fills, stage_fills_streaming, stage_expert_pub};
 #[cfg(test)]

@@ -60,6 +60,11 @@ pub(super) fn wide_grouped_tiles_preserve_draw_order() {
     assert_eq!(grouped_cap_for::<64>(327_679, 262_144, 524_288, 264), 0);
     assert_eq!(grouped_cap_for::<64>(327_680, 262_144, 524_287, 264), 0);
     assert_eq!(grouped_cap_for::<64>(327_680 * 3, 262_144 * 3, 524_288 * 2, 264 * 3), 2);
+    assert_eq!(panel_row_cap(256 * 9216 * 4, 256 * 8 * 5 * 4, 2048, 512, 2048, true), 283);
+    assert_eq!(panel_row_cap(256 * 9216 * 4, 256 * 8 * 5 * 4, 2048, 512, 2048, false), 307);
+    assert_eq!(panel_row_cap(256 * 9216 * 4, 80, 2048, 512, 2048, true), 10);
+    assert_eq!(panel_row_cap(33_279, 40_960, 2048, 512, 2048, true), 0);
+    assert_eq!(panel_row_cap(33_280, 8, 2048, 512, 2048, true), 1);
     for m in 16usize..=128 {
         let pairs: Vec<_> = (0..i32::try_from(m).unwrap()).map(|i| i * 8 + 5).collect();
         let tiles: Vec<_> = pairs.chunks(64).map(|part| grouped_desc_for::<64>(7, part)).collect();
@@ -69,8 +74,53 @@ pub(super) fn wide_grouped_tiles_preserve_draw_order() {
     }
 }
 
+/// Maximum pairs one `run_panel` call can process within `work_bytes` (`moe_xh`)
+/// and `desc_bytes` (`moe_ipairs`). Returns `0` if even one pair does not fit.
+#[must_use]
+pub(in crate::qwen4) fn panel_row_cap(
+    work_bytes: usize,
+    desc_bytes: usize,
+    gate_k: usize,
+    gate_n: usize,
+    down_n: usize,
+    dp4a: bool,
+) -> usize {
+    let wide = gate_k.max(down_n).saturating_mul(4);
+    let xh = wide.saturating_add(if dp4a { wide / 4 + wide / 16 } else { 0 });
+    let narrow = gate_n.saturating_mul(4);
+    let per_pair_work = wide.saturating_mul(2).saturating_add(xh).saturating_add(narrow.saturating_mul(3));
+    let work_cap = work_bytes.checked_div(per_pair_work).unwrap_or(0);
+    let desc_cap = desc_bytes / 8;
+    work_cap.min(desc_cap)
+}
+
 #[expect(clippy::too_many_arguments, reason = "one expert panel over the staged bank and scratch")]
-pub(super) fn run_panel(
+pub(super) fn run_panel_chunked(
+    bank: &DeviceSlice, slot: usize, geom: &ExpertGeom, x: &DeviceSlice, dn: &DeviceSlice,
+    n_use: usize, pairs: &[i32], scratch: &Scratch, ring: &mut PinnedRing,
+    compute: &CudaStream,
+) -> Result<()> {
+    let work = scratch.all("moe_xh");
+    let buf = scratch.all("moe_ipairs");
+    let cap = panel_row_cap(
+        work.len(),
+        buf.len(),
+        geom.gate.k,
+        geom.gate.n,
+        geom.down.n,
+        exl3::pf_dp4a_enabled(),
+    );
+    if cap == 0 {
+        return Err(Error::Invalid("moe_xh/moe_ipairs too small for panel dispatch".into()));
+    }
+    for chunk in pairs.chunks(cap) {
+        run_panel(bank, slot, geom, x, dn, n_use, chunk, scratch, ring, compute)?;
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments, reason = "one expert panel over the staged bank and scratch")]
+fn run_panel(
     bank: &DeviceSlice, slot: usize, geom: &ExpertGeom, x: &DeviceSlice, dn: &DeviceSlice,
     n_use: usize, pairs: &[i32], scratch: &Scratch, ring: &mut PinnedRing,
     compute: &CudaStream,

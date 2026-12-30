@@ -62,6 +62,53 @@ fn fill_waves_cover_original_pairs_and_hits_do_not_alias_writes() {
     assert!(hits.iter().all(|&i| route.fills.iter().all(|&(_, _, dst)| dst != route.slots[i])));
 }
 
+/// D2H-read router expert IDs without touching the pager (used by cross-tile
+/// pooling so all tiles' draws resolve in one pager pass per layer).
+///
+/// # Errors
+/// [`Error::Invalid`] for a negative expert id.
+pub fn read_route_ids(
+    ids_dev: &DeviceSlice,
+    rows: usize,
+    n_use: usize,
+    ring: &mut PinnedRing,
+    compute: &CudaStream,
+) -> Result<Vec<u32>> {
+    let ids_h = d2h_i32(ids_dev, rows * n_use, ring, compute)?;
+    profile::mark("moe_ids_d2h", compute)?;
+    let mut ids_u32 = Vec::with_capacity(ids_h.len());
+    for v in ids_h {
+        ids_u32.push(u32::try_from(v).map_err(|_| Error::Invalid("expert id < 0".to_owned()))?);
+    }
+    Ok(ids_u32)
+}
+
+/// Resolve host expert IDs against the pager and drain any demand fills.
+pub fn resolve_route(
+    pager: &mut Pager,
+    layer: u32,
+    ids_u32: Vec<u32>,
+    inflight_slots: Vec<u32>,
+    scan: bool,
+    compute: &CudaStream,
+) -> Result<Route> {
+    let mut slots = Vec::with_capacity(ids_u32.len());
+    pager.resolve_into(layer, &ids_u32, &mut slots);
+    let mut fills: Vec<(u32, u32, u32)> = Vec::new();
+    pager.drain_fills(&mut fills);
+    pager.clear_evictions();
+    profile::count("moe_fills", fills.len() as u64);
+    profile::mark("moe_pager", compute)?;
+    Ok(Route {
+        ids: ids_u32,
+        slots,
+        fills,
+        inflight_slots,
+        staged: false,
+        scan,
+    })
+}
+
 #[test]
 fn pending_transfers_cover_fills_and_inflight_prefetch_slots() {
     let mut route = Route {
@@ -97,28 +144,8 @@ pub fn route_ids(
     ring: &mut PinnedRing,
     compute: &CudaStream,
 ) -> Result<Route> {
-    // 1. ids to host (one tiny sync on the route kernels alone).
-    let ids_h = d2h_i32(ids_dev, rows * n_use, ring, compute)?;
-    profile::mark("moe_ids_d2h", compute)?;
-    let mut ids_u32 = Vec::with_capacity(ids_h.len());
-    for v in ids_h {
-        ids_u32.push(u32::try_from(v).map_err(|_| Error::Invalid("expert id < 0".to_owned()))?);
-    }
-    let mut slots = Vec::with_capacity(ids_u32.len());
-    pager.resolve_into(layer, &ids_u32, &mut slots);
-    let mut fills: Vec<(u32, u32, u32)> = Vec::new();
-    pager.drain_fills(&mut fills);
-    pager.clear_evictions();
-    profile::count("moe_fills", fills.len() as u64);
-    profile::mark("moe_pager", compute)?;
-    Ok(Route {
-        ids: ids_u32,
-        slots,
-        fills,
-        inflight_slots: Vec::new(),
-        staged: false,
-        scan: false,
-    })
+    let ids_u32 = read_route_ids(ids_dev, rows, n_use, ring, compute)?;
+    resolve_route(pager, layer, ids_u32, Vec::new(), false, compute)
 }
 
 /// The routed half of one `MoE` layer for `rows` tokens.
@@ -237,13 +264,13 @@ pub fn experts_forward(
 }
 
 /// Debug kill-switch: `INKWELL_Q4_NOFUSED=1` forces the per-expert chain.
-pub(super) static NO_FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+pub(in crate::qwen4) static NO_FUSED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 /// The fused kernels ship the trunk tiers' rates and need the chain shapes
 /// the fused smem staging holds: gate/up `n <= 512` (one output row), down
 /// `k <= 512` (one activation row) and every width a 128 multiple (the
 /// butterfly block).
-pub(super) fn fused_supported(geom: &ExpertGeom) -> bool {
+pub(in crate::qwen4) fn fused_supported(geom: &ExpertGeom) -> bool {
     let (g, u, d) = (&geom.gate, &geom.up, &geom.down);
     let rate_ok = |r: &inkwell_cuda::exl3::Rate| !r.halfk && (2..=4).contains(&r.ka);
     let mult128 = |v: usize| v.is_multiple_of(128);

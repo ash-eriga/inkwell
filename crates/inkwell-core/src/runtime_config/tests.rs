@@ -338,3 +338,20 @@ fn inkling_spec_kv_pair_defaults_on_and_allows_opt_out() {
     assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
     assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }
+
+#[test]
+fn cross_tile_moe_is_opt_in_and_validated() {
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(!defaults.qwen4().cross_tile_moe);
+    let off = RuntimeConfig::from_pairs([("INKWELL_Q4_PF_CROSS_TILE_MOE", "0")]).expect("off");
+    assert!(!off.qwen4().cross_tile_moe);
+    let on = RuntimeConfig::from_pairs([("INKWELL_Q4_PF_CROSS_TILE_MOE", "1")]).expect("on");
+    assert!(on.qwen4().cross_tile_moe);
+    assert_eq!(unknown_env_warnings_from(["INKWELL_Q4_PF_CROSS_TILE_MOE"]), [] as [&str; 0]);
+    for bad in ["", "true", "2", "yes"] {
+        let err = RuntimeConfig::from_pairs([("INKWELL_Q4_PF_CROSS_TILE_MOE", bad)])
+            .expect_err("invalid switch")
+            .to_string();
+        assert!(err.contains("INKWELL_Q4_PF_CROSS_TILE_MOE"));
+    }
+}
