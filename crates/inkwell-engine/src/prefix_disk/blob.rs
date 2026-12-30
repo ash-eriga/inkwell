@@ -1,7 +1,7 @@
 //! Binary blob codec (`INKPFX01`), streaming SHA-256 writer, and model fingerprinting.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
@@ -9,6 +9,15 @@ use inkwell_core::{Error, Result};
 
 use super::sha256::{Sha256, to_hex};
 use super::{CacheHit, MAGIC, ModelKey};
+
+/// Maximum safetensors JSON header length hashed in full (16 MiB).
+const MAX_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+/// Chunk size for shard content sampling (64 KiB).
+const SAMPLE_CHUNK: usize = 64 * 1024;
+/// Odd sample count so head, exact midpoint, and tail are always covered (~4.06 MiB/shard).
+const SAMPLE_COUNT: usize = 65;
+/// Shards with payload at or below this size are hashed in full (~4.06 MiB).
+const FULL_BODY_LIMIT: u64 = (SAMPLE_CHUNK * SAMPLE_COUNT) as u64;
 
 pub(super) fn header_len(key: &ModelKey, token_count: usize) -> usize {
     MAGIC.len()
@@ -135,8 +144,9 @@ pub(super) fn read_and_verify(
     }))
 }
 
-/// Fast zero-weight-read model fingerprint from `.safetensors` filenames + sizes
-/// and `config.json` contents.
+/// Model fingerprint binding cached prefixes to `config.json` plus `.safetensors`
+/// shard names, sizes, full JSON headers, and content bytes (full digest for small
+/// shards, evenly spaced head/mid/tail sampling for large shards).
 pub(crate) fn model_fingerprint(model_dir: &Path) -> Result<String> {
     let mut shards = Vec::new();
     for entry in fs::read_dir(model_dir)? {
@@ -145,16 +155,17 @@ pub(crate) fn model_fingerprint(model_dir: &Path) -> Result<String> {
         let name_str = name.to_string_lossy();
         if name_str.ends_with(".safetensors") {
             let size = entry.metadata()?.len();
-            shards.push((name_str.into_owned(), size));
+            shards.push((name_str.into_owned(), entry.path(), size));
         }
     }
     shards.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
-    hasher.update(b"safetensors\0");
-    for (name, size) in shards {
+    hasher.update(b"safetensors-v2\0");
+    for (name, path, size) in shards {
         hasher.update(&(name.len() as u64).to_le_bytes());
         hasher.update(name.as_bytes());
         hasher.update(&size.to_le_bytes());
+        hash_shard_content(&mut hasher, &path, size)?;
     }
     hasher.update(b"config.json\0");
     let cfg_path = model_dir.join("config.json");
@@ -169,6 +180,72 @@ pub(crate) fn model_fingerprint(model_dir: &Path) -> Result<String> {
     }
     let digest = hasher.finalize();
     Ok(to_hex(&digest[..16]))
+}
+
+fn hash_shard_content(hasher: &mut Sha256, path: &Path, size: u64) -> Result<()> {
+    if size == 0 {
+        hasher.update(b"E");
+        return Ok(());
+    }
+    let mut file = File::open(path)?;
+    let mut buf = vec![0u8; SAMPLE_CHUNK];
+    if size <= FULL_BODY_LIMIT {
+        hasher.update(b"F");
+        return hash_range(&mut file, hasher, size, &mut buf);
+    }
+    // Hash safetensors header length + JSON header when present and within cap.
+    let mut len_buf = [0u8; 8];
+    file.read_exact(&mut len_buf)?;
+    let hdr_len = u64::from_le_bytes(len_buf);
+    let body_start = if hdr_len <= MAX_HEADER_BYTES && 8u64.saturating_add(hdr_len) <= size {
+        hasher.update(b"H");
+        hasher.update(&len_buf);
+        hash_range(&mut file, hasher, hdr_len, &mut buf)?;
+        8 + hdr_len
+    } else {
+        hasher.update(b"R");
+        0
+    };
+    let span = size - body_start;
+    if span <= FULL_BODY_LIMIT {
+        if body_start == 0 {
+            file.seek(SeekFrom::Start(0))?;
+        }
+        hasher.update(b"F");
+        return hash_range(&mut file, hasher, span, &mut buf);
+    }
+    // Sample evenly spaced chunks across [body_start, size), covering exact head, mid, and tail.
+    hasher.update(b"S");
+    hasher.update(&(SAMPLE_COUNT as u64).to_le_bytes());
+    hasher.update(&(SAMPLE_CHUNK as u64).to_le_bytes());
+    let chunk_u64 = SAMPLE_CHUNK as u64;
+    let max_off = span - chunk_u64;
+    let denom = u128::try_from(SAMPLE_COUNT - 1).expect("sample count > 1");
+    for i in 0..SAMPLE_COUNT {
+        let idx = u128::try_from(i).expect("index fits u128");
+        let rel = u64::try_from(u128::from(max_off) * idx / denom).expect("offset fits u64");
+        let abs = body_start + rel;
+        file.seek(SeekFrom::Start(abs))?;
+        file.read_exact(&mut buf)?;
+        hasher.update(&abs.to_le_bytes());
+        hasher.update(&buf);
+    }
+    Ok(())
+}
+
+fn hash_range(
+    file: &mut File,
+    hasher: &mut Sha256,
+    mut remaining: u64,
+    buf: &mut [u8],
+) -> Result<()> {
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+        file.read_exact(&mut buf[..want])?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    Ok(())
 }
 
 fn write_str(w: &mut impl Write, s: &str) -> Result<()> {

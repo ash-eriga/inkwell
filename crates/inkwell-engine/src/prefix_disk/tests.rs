@@ -276,11 +276,11 @@ fn longest_matching_prefix_wins_and_falls_back_past_corruption() {
 }
 
 #[test]
-fn lru_enforces_max_entries_and_max_bytes() {
-    let tmp = TempDir::new("lru");
+fn fifo_enforces_max_entries_and_max_bytes() {
+    let tmp = TempDir::new("fifo");
     let store = DiskStore::open_with_limits(
         &tmp.0,
-        test_key("lrukey", "nvfp4", FORMAT_VERSION, 256),
+        test_key("fifokey", "nvfp4", FORMAT_VERSION, 256),
         StoreLimits {
             min_hits: 1,
             max_entries: 3,
@@ -352,4 +352,132 @@ fn model_fingerprint_tracks_shards_and_config() {
     .expect("rename");
     let fp3 = model_fingerprint(&tmp.0).expect("fp3");
     assert_ne!(fp3, fp2);
+}
+
+#[test]
+fn equal_length_shard_replacement_changes_key_and_prevents_reuse() {
+    let model = TempDir::new("fp-same-len");
+    let cache = TempDir::new("fp-same-len-cache");
+    let shard = model.0.join("model-00001.safetensors");
+    fs::write(model.0.join("config.json"), br#"{"hidden_size":2048}"#).expect("cfg");
+
+    // Small shard replaced with exact same byte length.
+    fs::write(&shard, b"weights-version-AAAA").expect("shard v1");
+    let fp_v1 = model_fingerprint(&model.0).expect("fp v1");
+    let store_v1 = DiskStore::open_with_limits(
+        &cache.0,
+        test_key(&fp_v1, "nvfp4", FORMAT_VERSION, 256),
+        StoreLimits::default(),
+    );
+    let prompt = make_tokens(9, 600, 1);
+    assert!(store_v1.save(&prompt[..512], b"kv-from-v1").expect("save v1"));
+    assert_eq!(
+        store_v1.lookup(&prompt).expect("hit v1").payload(),
+        b"kv-from-v1"
+    );
+
+    fs::write(&shard, b"weights-version-BBBB").expect("shard v2 same len");
+    assert_eq!(fs::metadata(&shard).expect("meta").len(), 20);
+    let fp_v2 = model_fingerprint(&model.0).expect("fp v2");
+    assert_ne!(fp_v2, fp_v1, "equal-length shard replacement must change fingerprint");
+    let store_v2 = DiskStore::open_with_limits(
+        &cache.0,
+        test_key(&fp_v2, "nvfp4", FORMAT_VERSION, 256),
+        StoreLimits::default(),
+    );
+    assert!(store_v2.lookup(&prompt).is_none(), "stale prefix must not be reused across fine-tunes");
+
+    // Large shard (> 4.06 MiB) with valid safetensors header: equal-length edits
+    // in the header, head, exact midpoint, and tail must all change the fingerprint.
+    let header_a = br#"{"w":{"dtype":"F16","shape":[1],"data_offsets":[0,2]}}"#;
+    let header_b = br#"{"w":{"dtype":"F16","shape":[1],"data_offsets":[0,4]}}"#;
+    assert_eq!(header_a.len(), header_b.len());
+    let body_len = 5 * 1024 * 1024usize;
+    let mut big = Vec::with_capacity(8 + header_a.len() + body_len);
+    big.extend_from_slice(&(header_a.len() as u64).to_le_bytes());
+    big.extend_from_slice(header_a);
+    big.resize(8 + header_a.len() + body_len, 0x11);
+    fs::write(&shard, &big).expect("big v1");
+    let big_fp0 = model_fingerprint(&model.0).expect("big fp0");
+
+    // Mutate safetensors JSON header (same length).
+    big[8..8 + header_b.len()].copy_from_slice(header_b);
+    fs::write(&shard, &big).expect("big header edit");
+    let big_fp_hdr = model_fingerprint(&model.0).expect("big fp hdr");
+    assert_ne!(big_fp_hdr, big_fp0, "header edit must change fingerprint");
+
+    // Restore header; mutate head, midpoint, and tail bytes (exact same shard length).
+    let body_start = 8 + header_a.len();
+    for (label, offset) in [
+        ("head", body_start),
+        ("mid", body_start + body_len / 2),
+        ("tail", body_start + body_len - 1),
+    ] {
+        big[8..8 + header_a.len()].copy_from_slice(header_a);
+        big[offset] ^= 0xff;
+        fs::write(&shard, &big).expect("big mutate");
+        let fp = model_fingerprint(&model.0).expect("big fp mutated");
+        assert_ne!(fp, big_fp0, "{label} edit must change fingerprint");
+        big[offset] ^= 0xff;
+    }
+}
+
+#[test]
+fn corrupt_or_missing_blob_is_invalidated_and_rebuilt() {
+    let tmp = TempDir::new("invalidate-rebuild");
+    let store = DiskStore::open_with_limits(
+        &tmp.0,
+        test_key("rebuildfp", "nvfp4", FORMAT_VERSION, 256),
+        StoreLimits::default(),
+    );
+    let p1 = make_tokens(42, 600, 1);
+    let p2 = make_tokens(42, 600, 2);
+    let p3 = make_tokens(42, 600, 3);
+    assert!(store.save(&p1[..512], b"initial-kv").expect("save initial"));
+    assert_eq!(
+        store.lookup(&p1).expect("initial hit").payload(),
+        b"initial-kv"
+    );
+
+    let blob_path = fs::read_dir(store.dir())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .find(|e| e.file_name().to_string_lossy().ends_with("-512.inkpfx"))
+        .expect("blob file")
+        .path();
+
+    // Case 1: truncate the blob -> lookup misses, removes broken entry, and
+    // repeated requests promote and rebuild it instead of staying blocked.
+    fs::write(&blob_path, b"INKPFX01short").expect("truncate blob");
+    assert!(matches!(store.lookup_or_promote(&p1), Lookup::Miss));
+    assert!(!blob_path.exists(), "corrupt blob should be deleted");
+    let idx_after_miss =
+        Index::from_json(&fs::read_to_string(store.dir().join("index.json")).expect("read idx"))
+            .expect("valid idx");
+    assert!(idx_after_miss.entries.is_empty(), "broken entry must be removed from index");
+
+    assert!(matches!(store.lookup_or_promote(&p2), Lookup::Miss));
+    assert!(matches!(store.lookup_or_promote(&p3), Lookup::Promote(512)));
+    assert!(store.save(&p3[..512], b"rebuilt-after-corrupt").expect("save rebuilt"));
+    assert_eq!(
+        store.lookup(&p1).expect("rebuilt hit").payload(),
+        b"rebuilt-after-corrupt"
+    );
+
+    // Case 2: delete the blob externally -> lookup misses, invalidates entry,
+    // and because the rolling window still holds 3 sightings of this prefix,
+    // the next request immediately promotes and rebuilds it.
+    fs::remove_file(&blob_path).expect("delete blob");
+    assert!(store.lookup(&p1).is_none());
+    let idx_after_del =
+        Index::from_json(&fs::read_to_string(store.dir().join("index.json")).expect("read idx"))
+            .expect("valid idx");
+    assert!(idx_after_del.entries.is_empty(), "missing entry must be removed from index");
+
+    assert!(matches!(store.lookup_or_promote(&p1), Lookup::Promote(512)));
+    assert!(store.save(&p1[..512], b"rebuilt-after-delete").expect("save rebuilt 2"));
+    assert_eq!(
+        store.lookup(&p1).expect("rebuilt hit 2").payload(),
+        b"rebuilt-after-delete"
+    );
 }

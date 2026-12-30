@@ -180,51 +180,79 @@ impl DiskStore {
         self.writes.load(Ordering::Relaxed)
     }
 
-    /// Read-only lookup: returns the longest valid cached prefix strictly shorter
-    /// than `tokens.len()` without writing anything to disk.
+    /// Read-only on healthy hits: returns the longest valid cached prefix strictly
+    /// shorter than `tokens.len()` without writing anything to disk. Any missing or
+    /// corrupt blobs encountered along the way are invalidated from `index.json` so
+    /// future requests can promote and rebuild them.
     pub(crate) fn lookup(&self, tokens: &[u32]) -> Option<CacheHit> {
-        if tokens.len() <= self.key.block_len {
-            return None;
+        let (hit, invalid) = self.lookup_inner(tokens);
+        if !invalid.is_empty() {
+            self.invalidate_entries(&invalid);
         }
-        let idx = self.load_index_readonly()?;
+        hit
+    }
+
+    fn lookup_inner(&self, tokens: &[u32]) -> (Option<CacheHit>, Vec<String>) {
+        if tokens.len() <= self.key.block_len {
+            return (None, Vec::new());
+        }
+        let Some(idx) = self.load_index_readonly() else {
+            return (None, Vec::new());
+        };
         let mut candidates: Vec<&IndexEntry> = idx
             .entries
             .iter()
             .filter(|e| e.len >= self.key.block_len && e.len < tokens.len())
             .collect();
-        candidates.sort_by(|a, b| b.len.cmp(&a.len));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.len));
+        let mut invalid = Vec::new();
         for entry in candidates {
             let path = self.dir.join(&entry.file);
             match blob::read_and_verify(&path, &self.key, entry.len, tokens) {
-                Ok(Some(hit)) => return Some(hit),
+                Ok(Some(hit)) => return (Some(hit), invalid),
                 Ok(None) => {}
-                Err(()) => self.warn_corrupt(&path, "invalid or truncated blob"),
+                Err(()) => {
+                    self.warn_corrupt(&path, "invalid or truncated blob");
+                    invalid.push(entry.file.clone());
+                }
             }
         }
-        None
+        (None, invalid)
     }
 
-    /// Perform a read-only lookup; on a miss, update the 5-entry rolling window
-    /// atomically and report whether the prompt reached `min_hits` for promotion.
+    /// Perform a zero-write lookup on healthy hits; on a miss, invalidate any
+    /// missing/corrupt blobs, update the 5-entry rolling window atomically, and
+    /// report whether the prompt reached `min_hits` for promotion.
     pub(crate) fn lookup_or_promote(&self, tokens: &[u32]) -> Lookup {
-        if let Some(hit) = self.lookup(tokens) {
+        let (hit, invalid) = self.lookup_inner(tokens);
+        if let Some(hit) = hit {
+            if !invalid.is_empty() {
+                self.invalidate_entries(&invalid);
+            }
             return Lookup::Hit(hit);
         }
-        self.record_miss(tokens)
+        self.record_miss_with_invalid(tokens, &invalid)
             .map_or(Lookup::Miss, Lookup::Promote)
     }
 
     /// Append a missed prompt's block hashes to `index.json` atomically and return
     /// the longest block-aligned LCP reaching `min_hits` (if not already cached).
     pub(crate) fn record_miss(&self, tokens: &[u32]) -> Option<usize> {
+        self.record_miss_with_invalid(tokens, &[])
+    }
+
+    fn record_miss_with_invalid(&self, tokens: &[u32], invalid: &[String]) -> Option<usize> {
         let hashes = block_hashes(tokens, self.key.block_len);
-        if hashes.is_empty() {
+        if hashes.is_empty() && invalid.is_empty() {
             return None;
         }
         let mut idx = self
             .load_index_readonly()
             .unwrap_or_else(|| Index::new(self.key.format_version, self.key.block_len));
-        let promote = idx.record_miss(&hashes, self.limits.min_hits);
+        self.remove_invalid_files(&mut idx, invalid);
+        let promote = (!hashes.is_empty())
+            .then(|| idx.record_miss(&hashes, self.limits.min_hits))
+            .flatten();
         if let Err(err) = self.write_index_atomic(&idx) {
             self.warn_corrupt(&self.dir.join("index.json"), &err.to_string());
             return None;
@@ -238,7 +266,31 @@ impl DiskStore {
         Some(target)
     }
 
-    /// Save a prefix blob atomically via `tmp + rename`, enforcing hard LRU caps.
+    fn invalidate_entries(&self, invalid: &[String]) {
+        let Some(mut idx) = self.load_index_readonly() else {
+            return;
+        };
+        if self.remove_invalid_files(&mut idx, invalid) {
+            if let Err(err) = self.write_index_atomic(&idx) {
+                self.warn_corrupt(&self.dir.join("index.json"), &err.to_string());
+            }
+        }
+    }
+
+    fn remove_invalid_files(&self, idx: &mut Index, invalid: &[String]) -> bool {
+        if invalid.is_empty() {
+            return false;
+        }
+        for file in invalid {
+            let _ = fs::remove_file(self.dir.join(file));
+        }
+        let before = idx.entries.len();
+        idx.entries.retain(|e| !invalid.iter().any(|bad| bad == &e.file));
+        idx.entries.len() != before
+    }
+
+    /// Save a prefix blob atomically via `tmp + rename`, enforcing hard FIFO caps
+    /// (evicting oldest insertion order so cache hits perform zero disk writes).
     /// Returns `Ok(true)` if saved, `Ok(false)` if skipped due to size/caps/empty.
     pub(crate) fn save_streaming(
         &self,
