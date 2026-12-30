@@ -9,7 +9,7 @@ pub(crate) struct Sampling<'a> {
     pub recent: &'a [u32],
 }
 
-pub(super) fn penalty_history(s: &Sampling<'_>) -> Option<Vec<u32>> {
+pub(crate) fn penalty_history(s: &Sampling<'_>) -> Option<Vec<u32>> {
     let p = s.penalties;
     let repeat_on = p.repeat > 0.0 && (p.repeat - 1.0).abs() > f32::EPSILON;
     (p.last_n != 0 && (repeat_on || p.frequency != 0.0 || p.presence != 0.0))
@@ -34,7 +34,7 @@ pub(super) fn sample_row(
     s.sampler.distribution(scratch, s.scratch)
 }
 
-pub(super) fn can_gpu_topk(sampler: &inkwell_sampler::Sampler, vocab: usize) -> bool {
+pub(crate) fn can_gpu_topk(sampler: &inkwell_sampler::Sampler, vocab: usize) -> bool {
     cfg!(not(feature = "host-glue"))
         && sampler.top_k >= 1
         && sampler.top_k <= 64

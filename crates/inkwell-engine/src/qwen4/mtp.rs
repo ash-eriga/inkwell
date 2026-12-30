@@ -112,5 +112,5 @@ use draft::{CellInput, draft_node, undo, defer_fold, push_cell_impl};
 mod sample_verify;
 mod verify;
 pub use verify::{group, group_sampled};
-pub(crate) use sample_verify::Sampling;
+pub(crate) use sample_verify::{can_gpu_topk, penalty_history, Sampling};
 pub(crate) use verify::{group_bounded, group_impl};
