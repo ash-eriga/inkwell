@@ -28,7 +28,7 @@ pub(super) use preload::drops_page_cache;
 mod cold;
 mod dispatch;
 pub use dispatch::{Route, read_route_ids, resolve_route, route_ids, experts_forward};
-pub(in crate::qwen4) use dispatch::{NO_FUSED, fused_supported};
+pub(in crate::qwen4) use dispatch::fused_enabled;
 pub(super) const NP_MAX: usize = 5;
 /// Completion events a layer's fill stream can split into for overlap.
 pub const MAX_FILL_CHUNKS: usize = 4;
