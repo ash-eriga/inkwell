@@ -134,6 +134,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     let native = !use_dfly;
     let mut proposals = Vec::new();
     let mut drafts: Vec<u32> = Vec::with_capacity(kd);
+    let mut executed_nodes = 0usize;
     let mut slot_signals = [crate::depth_ctrl::SlotSignal::default(); crate::depth_ctrl::MAX_CTRL_DRAFTS];
     let mut draft_ms: Option<f64> = None;
     let original = (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len);
@@ -166,6 +167,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                     HeadOut::Logits
                 };
                 let (plane, n) = draft_node(e, tok, pos + j, out_mode)?;
+                executed_nodes += 1;
                 let q = if use_topk {
                     let per_row = crate::qwen4::glue::topk_blocks(n) * s.sampler.top_k;
                     let half = per_row * 4;
@@ -207,7 +209,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                     entropy: Some(q.entropy()),
                 };
                 if let Some(ctrl) = e.depth_ctrl.as_mut() {
-                    match ctrl.decide_slot(j, survival, sig, cap) {
+                    match ctrl.decide_slot(j, survival, sig, kd) {
                         crate::depth_ctrl::SlotDecision::Clip => break,
                         crate::depth_ctrl::SlotDecision::Extend { survival: s_next, .. } => {
                             survival = s_next;
@@ -229,6 +231,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             }
         } else {
             draft_chain(e, t0, pos, kd, &mut drafts)?;
+            executed_nodes = drafts.len();
         }
     } else if use_dfly && kd > 0 {
         let dt0 = Instant::now();
@@ -335,10 +338,12 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
     }
     defer_fold(e, a);
     e.sess.tokens.extend_from_slice(&rows_tokens[..=a]);
-    if native && actual_kd > 0 {
+    if native && executed_nodes > 0 {
         // Link zero already used the trunk residual. Later links write
         // distinct cells, so rewind around it rather than rebuilding it.
-        for j in skip_victims..victim_count(original.2, actual_kd) {
+        // Restore every victim overwritten by executed draft nodes (including
+        // a final node that was clipped before entering `drafts`).
+        for j in skip_victims..victim_count(original.2, executed_nodes) {
             let slot = (original.1 + j) % MTP_KV_POS;
             k::conv_copy(&e.plan.mtp_kv.range(slot * cell, cell), &backup.range(j * cell, cell),
                 cell / 4, &e.gpu.streams.compute)?;
@@ -349,6 +354,10 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             set_res_in(e, &res)?;
             push_cell_impl(e, *d, pos + 1 + j, CellInput::Chain)?;
         }
+    } else if native && !e.reclaim_mtp {
+        // Zero-depth probe committed `t0` without running link 0; advance the
+        // native MTP ring with the previous `m_res_in` before overwriting it.
+        push_cell_impl(e, t0, pos, CellInput::Chain)?;
     }
     if native {
         let res = e.scratch.row("res", a);
@@ -367,7 +376,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                 total_ms,
                 draft_ms,
                 trunk_ms: None,
-                skip_cost_curve: use_dfly && kd > 0 && actual_kd == 0,
+                skip_cost_curve: kd > 0 && actual_kd == 0,
                 signals: slot_signals,
             });
         } else if kd > 0 {

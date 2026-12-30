@@ -36,13 +36,20 @@ impl InklingEngine {
         (cap, adaptive)
     }
 
-    fn observe_spec_round(&mut self, drafted: usize, accepted: usize, total_ms: f64) {
+    fn paged_misses(&self) -> u64 {
+        match &self.pool.host {
+            super::super::residency::HostBacking::Paged(ph) => ph.pager.misses,
+            super::super::residency::HostBacking::Pinned(_) => self.pool.pager.misses,
+        }
+    }
+
+    fn observe_spec_round(&mut self, drafted: usize, accepted: usize, total_ms: f64, fills: Option<u64>) {
         if let Some(sp) = self.spec.as_mut() {
             if sp.use_nonlinear {
                 sp.depth_ctrl.observe(&crate::depth_ctrl::GroupObs {
                     drafts: drafted,
                     accepted,
-                    fills: sp.block_misses,
+                    fills: fills.unwrap_or(sp.block_misses),
                     total_ms,
                     draft_ms: None,
                     trunk_ms: None,
@@ -127,9 +134,11 @@ impl InklingEngine {
         let (cap, adaptive) = self.plan_draft_cap(max_emit.saturating_sub(1));
         let drafts = self.propose_drafts_capped(seed, cap)?;
         if drafts.is_empty() {
+            let misses_before = self.paged_misses();
             let tok = self.step_greedy(seed)?;
             if adaptive && cap == 0 {
-                self.observe_spec_round(0, 0, started.elapsed().as_secs_f64() * 1000.0);
+                let serial_misses = self.paged_misses().saturating_sub(misses_before);
+                self.observe_spec_round(0, 0, started.elapsed().as_secs_f64() * 1000.0, Some(serial_misses));
             }
             return Ok(vec![tok]);
         }
@@ -141,7 +150,7 @@ impl InklingEngine {
         while accepted < drafts.len() && verdicts[accepted] == drafts[accepted] {
             accepted += 1;
         }
-        self.observe_spec_round(drafts.len(), accepted, started.elapsed().as_secs_f64() * 1000.0);
+        self.observe_spec_round(drafts.len(), accepted, started.elapsed().as_secs_f64() * 1000.0, None);
         let emit = accepted + 1;
         self.rollback_spec(emit)?;
         self.ngram.extend(&block[..emit]);
@@ -270,11 +279,13 @@ impl InklingEngine {
             scratch,
         )?;
         if drafts.is_empty() {
+            let misses_before = self.paged_misses();
             let mut logits = self.step_logits(seed)?;
             inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
             let tok = sampler.sample_into(&logits, rng, scratch);
             if adaptive && cap == 0 {
-                self.observe_spec_round(0, 0, started.elapsed().as_secs_f64() * 1000.0);
+                let serial_misses = self.paged_misses().saturating_sub(misses_before);
+                self.observe_spec_round(0, 0, started.elapsed().as_secs_f64() * 1000.0, Some(serial_misses));
             }
             return Ok(vec![tok]);
         }
@@ -320,7 +331,7 @@ impl InklingEngine {
             };
             (emitted, accepted, bonus_or_fix)
         })?;
-        self.observe_spec_round(drafts.len(), accepted, started.elapsed().as_secs_f64() * 1000.0);
+        self.observe_spec_round(drafts.len(), accepted, started.elapsed().as_secs_f64() * 1000.0, None);
         let emit = accepted + 1;
         emitted.push(bonus_or_fix);
         self.rollback_spec(emit)?;
