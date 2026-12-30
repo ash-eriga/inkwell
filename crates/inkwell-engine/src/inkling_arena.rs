@@ -454,14 +454,10 @@ mod tests {
         let (mut hits, mut misses, mut fill_bytes) = (0, 0, 0);
         let mut stats = ArenaStats { hits: &mut hits, misses: &mut misses, fill_bytes: &mut fill_bytes };
         let mut pc = [0usize; EXPERTS_PER_LAYER];
-        pc[0] = 5;
-        pc[1] = 3;
-        pc[2] = 1;
+        (pc[0], pc[1], pc[2]) = (5, 3, 1);
         let prom = a.plan_prefill_layer(0, &pc, &mut cnt, &mut stats, |_| 2048 * KB, |_, _| 1);
-        assert_eq!(prom.len(), 2);
-        assert_eq!(prom[0].0, 0);
-        assert_eq!(prom[1].0, 1);
-        assert_eq!((*stats.hits, *stats.misses), (4 + 2, 1 + 1 + 1));
+        assert_eq!((prom.len(), prom[0].0, prom[1].0), (2, 0, 1));
+        assert_eq!((*stats.hits, *stats.misses), (6, 3));
         assert!(a.get(0, 2).is_none());
         a.assert_invariants();
     }
@@ -473,31 +469,21 @@ mod tests {
         let (mut hits, mut misses, mut fill_bytes) = (0, 0, 0);
         let mut stats = ArenaStats { hits: &mut hits, misses: &mut misses, fill_bytes: &mut fill_bytes };
         let mut seed = 0x1234_5678_u32;
-        let mut next = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            seed as usize
-        };
+        let mut next = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); seed as usize };
         let sz = |layer: usize, exp: usize| REAL_SIZES[(layer * 7 + exp * 3) % REAL_SIZES.len()];
         for step in 0..2000 {
-            let layer = next() % 24;
-            let count = 8 + (next() % 17);
+            let (layer, count) = (next() % 24, 8 + (next() % 17));
             let ids: Vec<usize> = (0..count).map(|_| next() % 128).collect();
             let ws: Vec<u8> = (0..count).map(|_| u8::try_from(1 + (next() % 3)).expect("1..=3")).collect();
             let out = arena.resolve_visit_gated(layer, &ids, &ws, &mut cnt, &mut stats, |exp| sz(layer, exp), |rl, re| u8::try_from((rl + re) % 3).expect("0..=2"));
             assert_eq!(out.len(), count);
-            for placement in &out {
-                match *placement {
-                    SlotPlacement::Hit { expert, cache_off, .. }
-                    | SlotPlacement::Fill { expert, cache_off, .. } => {
-                        assert_eq!(arena.get(layer, expert), Some(cache_off));
-                        assert!(cache_off + sz(layer, expert) <= arena.capacity());
-                    }
-                    SlotPlacement::Overflow { .. } => {}
+            for &placement in &out {
+                if let SlotPlacement::Hit { expert, cache_off, .. } | SlotPlacement::Fill { expert, cache_off, .. } = placement {
+                    assert_eq!(arena.get(layer, expert), Some(cache_off));
+                    assert!(cache_off + sz(layer, expert) <= arena.capacity());
                 }
             }
-            if step % 25 == 0 {
-                arena.assert_invariants();
-            }
+            if step % 25 == 0 { arena.assert_invariants(); }
         }
         arena.assert_invariants();
         assert!(*stats.hits > 0 && *stats.misses > 0);
