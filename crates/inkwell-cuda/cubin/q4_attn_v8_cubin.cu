@@ -1669,7 +1669,8 @@ q4v8_decode_nvfp4_combine(const float* __restrict__ partial, const float* __rest
 //     storing exact int4 (s0, s1, s2, s3) per unique pool.
 //   - Falls back cleanly per-group (zero host sync!) if a group exceeds PM_MAX_U
 //     or contains malformed/non-pool-aligned/colliding entries.
-//   - Strict IEEE math (no fast-math flags, no fast exp intrinsics).
+//   - Compiled without --use_fast_math or __expf; uses explicit PTX
+//     ex2.approx.ftz.f32 and rcp.approx.ftz.f32 (matching Parts 1-2 above).
 // ============================================================================
 
 static constexpr int PM_G = 16;
@@ -2096,10 +2097,14 @@ q4v8_sparse_pm_nvfp4(
                 m_own = up ? tile_m : m_own;
                 l_own = fmaf(l_own, cr, need_lo ? wt * sum_f : psc * sum_q);
             }
+            const bool any_up = (__any_sync(0xffffffffu, up) != 0);
+            const bool any_lo = (__any_sync(0xffffffffu, need_lo) != 0);
             unsigned rw = 0u;
-            if (__builtin_expect(need_lo, 0)) {
-                const int ri = magic_mul_round(fmaf(p_val, 255.0f, -magic_i2f(u)), kPmResScale);
-                rw = (static_cast<unsigned>(ri) & 255u) << bshift;
+            if (__builtin_expect(any_lo, 0)) {
+                if (need_lo) {
+                    const int ri = magic_mul_round(fmaf(p_val, 255.0f, -magic_i2f(u)), kPmResScale);
+                    rw = (static_cast<unsigned>(ri) & 255u) << bshift;
+                }
                 rw |= __shfl_xor_sync(0xffffffffu, rw, 1);
                 rw |= __shfl_xor_sync(0xffffffffu, rw, 2);
             }
@@ -2107,8 +2112,6 @@ q4v8_sparse_pm_nvfp4(
             const int4 va = vsrc[0], vb = vsrc[1];
             const int vw[8] = {va.x, va.y, va.z, va.w, vb.x, vb.y, vb.z, vb.w};
             const float v_sc = s_vsc[p * 16 + k_blk_lane];
-            const bool any_up = (__any_sync(0xffffffffu, up) != 0);
-            const bool any_lo = (__any_sync(0xffffffffu, need_lo) != 0);
 #pragma unroll
             for (int h = 0; h < GQA; ++h) {
                 const int sl = h * 4;
