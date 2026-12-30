@@ -111,6 +111,17 @@ fn teacher_forced_nll(
 )]
 #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn run() -> Result<()> {
+    if let Some(path) = arg("--tokenize-file") {
+        let model = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();
+        let text = std::fs::read_to_string(&path).map_err(|e| inkwell_core::Error::Invalid(e.to_string()))?;
+        let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(&model.join("tokenizer.json"), Some("<|im_end|>"))
+            .map_err(|e| inkwell_core::Error::Invalid(e.to_string()))?;
+        let ids = tokenizer.encode(&text);
+        let limit = arg("--limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(ids.len());
+        let ids = &ids[..ids.len().min(limit)];
+        println!("{}", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
+        return Ok(());
+    }
     if let Some(prose) = arg("--tokenize-prose") {
         let model = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();
         let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(&model.join("tokenizer.json"), Some("<|im_end|>"))
@@ -127,11 +138,19 @@ fn run() -> Result<()> {
     let mut scratch = inkwell_sampler::SamplerScratch::new(sampler.top_k);
 
     let cfg = Qwen4Config::qwen4_35b_a3b();
-    let mut ids: Vec<u32> = arg("--ids")
-        .unwrap_or_else(|| "760,6511,314,9338".to_owned())
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
+    let mut ids: Vec<u32> = if let Some(path) = arg("--ids-file") {
+        std::fs::read_to_string(&path)
+            .map_err(|e| inkwell_core::Error::Invalid(e.to_string()))?
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|s| s.trim().parse().ok())
+            .collect()
+    } else {
+        arg("--ids")
+            .unwrap_or_else(|| "760,6511,314,9338".to_owned())
+            .split(',')
+            .filter_map(|s| s.trim().parse().ok())
+            .collect()
+    };
     if let Some(len) = arg("--prompt-len") {
         let len = len.parse::<usize>().ok().filter(|&n| n != 0)
             .ok_or_else(|| inkwell_core::Error::Invalid("invalid --prompt-len".into()))?;
@@ -183,9 +202,12 @@ fn run() -> Result<()> {
     }
 
     if flag("--probe") {
+        inkwell_engine::qwen4::profile::start_events(true)?;
         let t1 = std::time::Instant::now();
         engine.prefill(&ids)?;
-        eprintln!("prefill {} in {:.2?}", ids.len(), t1.elapsed());
+        let dt = t1.elapsed();
+        inkwell_engine::qwen4::profile::dump_events()?;
+        eprintln!("prefill {} in {:.3}s ({:.1} tok/s)", ids.len(), dt.as_secs_f64(), cast_f64(ids.len()) / dt.as_secs_f64());
         let logits = engine.read_logits(0)?;
         let absmax = logits.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         let sum: f32 = logits.iter().sum();

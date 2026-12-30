@@ -50,6 +50,17 @@ unsafe extern "C" {
         split_cap: i32,
         stream: cudaStream_t,
     ) -> i32;
+    fn inkwell_q4_attn_v8_sparse_pm_nvfp4(
+        slab: *const c_void,
+        slot_ids: *const i32,
+        counts: *const i32,
+        q: *const f32,
+        gate: *const f32,
+        out: *mut f32,
+        rows: i32,
+        slots: i32,
+        stream: cudaStream_t,
+    ) -> i32;
 }
 
 /// Initialize the PascalAttention v8 cubin module once (idempotent).
@@ -182,6 +193,16 @@ pub(super) fn dp4a_enabled() -> bool {
     })
 }
 
+/// Whether `INKWELL_Q4_ATTN_SPARSE_PM=1` is enabled (default `false` until validated).
+fn sparse_pm_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        inkwell_core::runtime_config::RuntimeConfig::global()
+            .ok()
+            .is_some_and(|cfg| cfg.qwen4().attn_sparse_pm)
+    })
+}
+
 /// Launch the v8 2x2 Q+D Quad-Split NVFP4 decode/verify kernel + combine.
 ///
 /// # Safety
@@ -289,20 +310,39 @@ pub fn attn_dp4a_nvfp4_rows(
         ) {
             if dense < rows {
                 let (skip, id_skip) = (dense * N_HEAD * HEAD_DIM * 4, dense * 2056 * 4);
+                let tail = rows - dense;
+                let tail_ids = slot_ids.as_const_ptr().cast::<u8>().add(id_skip).cast();
+                let tail_cnt = counts.as_const_ptr().cast::<u8>().add(dense * 4).cast();
+                let tail_q = q.as_f32().cast::<u8>().add(skip).cast();
+                let tail_g = gate.as_f32().cast::<u8>().add(skip).cast();
+                let tail_o = out.as_f32().cast::<u8>().add(skip).cast();
+                let tail_nr = dim(ctx, "tail rows", tail)?;
+                if tail >= 48
+                    && sparse_pm_enabled()
+                    && inkwell_q4_attn_v8_sparse_pm_nvfp4(
+                        slab.as_const_ptr().cast(), tail_ids, tail_cnt,
+                        tail_q, tail_g, tail_o, tail_nr, capacity, stream.raw(),
+                    ) == 1
+                {
+                    return check(ctx);
+                }
                 inkwell_qwen4_attn_dp4a_nvfp4_rows(
-                    slab.as_const_ptr().cast(),
-                    slot_ids.as_const_ptr().cast::<u8>().add(id_skip).cast(),
-                    counts.as_const_ptr().cast::<u8>().add(dense * 4).cast(),
-                    q.as_f32().cast::<u8>().add(skip).cast(),
-                    gate.as_f32().cast::<u8>().add(skip).cast(),
-                    out.as_f32().cast::<u8>().add(skip).cast(),
-                    dim(ctx, "tail position", pos0 + dense)?,
-                    0,
-                    dim(ctx, "tail rows", rows - dense)?,
-                    capacity,
-                    stream.raw(),
+                    slab.as_const_ptr().cast(), tail_ids, tail_cnt, tail_q, tail_g, tail_o,
+                    dim(ctx, "tail position", pos0 + dense)?, 0, tail_nr, capacity, stream.raw(),
                 );
             }
+            return check(ctx);
+        }
+        if dense == 0
+            && rows >= 48
+            && sparse_pm_enabled()
+            && attn_v8_init()
+            && inkwell_q4_attn_v8_sparse_pm_nvfp4(
+                slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(),
+                counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(),
+                out.as_f32(), nr, capacity, stream.raw(),
+            ) == 1
+        {
             return check(ctx);
         }
         inkwell_qwen4_attn_dp4a_nvfp4_rows(
