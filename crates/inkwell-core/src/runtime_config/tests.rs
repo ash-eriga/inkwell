@@ -160,3 +160,16 @@ fn inkling_attn_dp4a_defaults_on_and_allows_opt_out() {
     assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
     assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }
+
+#[test]
+fn inkling_macro_vram_act_defaults_off_and_allows_opt_in() {
+    let key = "INKWELL_INK_MACRO_VRAM_ACT";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(!defaults.inkling().macro_vram_act);
+    for (value, enabled) in [("0", false), ("1", true)] {
+        let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+        assert_eq!(cfg.inkling().macro_vram_act, enabled);
+    }
+    assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
+}

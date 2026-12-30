@@ -329,6 +329,14 @@ unsafe extern "C" {
         n: i32,
         stream: sys::cudaStream_t,
     );
+    pub(super) fn inkwell_prefill_gather_u32(
+        src_planes: *const u64,
+        packed_idx: *const u32,
+        dst: *mut f32,
+        rows: i32,
+        n: i32,
+        stream: sys::cudaStream_t,
+    );
     pub(super) fn inkwell_prefill_wsum(
         dn: *const f32,
         route: *const f32,

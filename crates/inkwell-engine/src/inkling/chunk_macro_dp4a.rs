@@ -8,6 +8,7 @@ use inkwell_cuda::{exl3, sys, CudaStream, DeviceSlice};
 
 use super::chunk::{dp4a_xh_elems, i32_of, moe_nc, slab, ChunkScratch, BANK_SLOTS, EMB};
 use super::chunk_macro_io::{vram_sets, MacroChunkState};
+use super::chunk_macro_vram::MacroVramAct;
 use super::ffi::{
     inkwell_prefill_epilogue_gu_had_in, inkwell_prefill_gather,
     inkwell_prefill_scatter_wadd_slabs, inkwell_prefill_wsum_pairs,
@@ -344,6 +345,7 @@ impl InklingEngine {
         all_groups: &[Vec<Vec<usize>>],
         slab_ptrs: &[u64],
         up_used: &mut usize,
+        vram_act: Option<&MacroVramAct>,
     ) -> Result<()> {
         let g = self.pool.geom[layer_ix][expert];
         let n_mid = g.gate.n;
@@ -369,6 +371,8 @@ impl InklingEngine {
             let x_s = slab(&ch.x_batch, 0, m * EMB);
             if vram_sets(states.len()) {
                 self.gather_expert_x_sets(ch, up_used, &x_s, slice)?;
+            } else if let Some(act) = vram_act.filter(|a| a.any_fcur_n_pinned()) {
+                self.gather_expert_x_vram(ch, up_used, &x_s, states, slice, act)?;
             } else {
                 gather_expert_x_h2d(&mut self.up, &self.stream, up_used, &x_s, states, slice)?;
             }
@@ -447,6 +451,7 @@ impl InklingEngine {
         all_groups: &[Vec<Vec<usize>>],
         vram_slabs: &[DeviceSlice],
         up_used: &mut usize,
+        vram_act: Option<&MacroVramAct>,
     ) -> Result<()> {
         for (m, (st, groups)) in states.iter().zip(all_groups.iter()).enumerate() {
             let wave_m: Vec<usize> = wave.iter().copied().filter(|&e| !groups[e].is_empty()).collect();
@@ -454,6 +459,9 @@ impl InklingEngine {
             let c = st.c;
             if vram_sets(states.len()) {
                 ch.select_set(m);
+            } else if let Some(src) = vram_act.and_then(|a| a.fcur_n_slice(m)) {
+                let dst = ch.fcur_n;
+                self.d2d(&dst, &src, c * EMB)?;
             } else {
                 // SAFETY: host f32 slices cover `len * 4` bytes on little-endian targets.
                 let fcur_b = unsafe { std::slice::from_raw_parts(st.fcur_n.as_ptr().cast::<u8>(), st.fcur_n.len() * 4) };
