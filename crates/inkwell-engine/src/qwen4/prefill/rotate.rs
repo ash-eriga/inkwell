@@ -1,0 +1,127 @@
+use inkwell_core::Result;
+use inkwell_cuda::arena::DeviceSlice;
+
+use super::super::prefix::Checkpoint;
+use super::super::state::Scratch;
+use super::super::{Engine, step};
+use super::{check_cancelled, chunk_history};
+
+fn split_plan(
+    e: &Engine,
+    tile_list: &[(usize, usize)],
+    block_end: usize,
+    pos0: usize,
+    rows: usize,
+    layer: u32,
+    slab_len: usize,
+) -> Option<usize> {
+    let work = e.plan.kv_ram_work.as_ref()?;
+    let ram = e.plan.attn[layer as usize].as_ref()?.kv_ram.as_ref()?;
+    let first = tile_list.first()?;
+    let first_len = (first.1 + rows).min(block_end) - first.1;
+    let split_tile = if work.can_attend_identity(ram, pos0 + first.1, first_len) {
+        // Sequential identity tiles extend `identity_len` contiguously until `seats` fills.
+        let seats = work.seat_capacity(ram);
+        tile_list.iter().position(|&(_, i)| {
+            let chunk_end = pos0 + (i + rows).min(block_end);
+            chunk_end > seats
+        }).unwrap_or(tile_list.len())
+    } else {
+        0
+    };
+    let remaining = tile_list.len() - split_tile;
+    work.should_rotate(remaining, pos0 + block_end, slab_len).then_some(split_tile)
+}
+
+macro_rules! make_ctx {
+    ($e:expr, $scratch:expr) => {
+        step::Ctx {
+            w: &$e.w,
+            scratch: $scratch,
+            ring: &mut $e.ring,
+            compute: &$e.gpu.streams.compute,
+            h2d: &$e.gpu.streams.h2d,
+            h2d_ev: &$e.h2d_ev,
+            h2d_evs: &$e.h2d_evs,
+            fills: None,
+        }
+    };
+}
+
+/// Try running one full-attention layer over a macro-block using an
+/// identity-mapped rotating NVFP4 KV slab. Returns `Ok(true)` if the layer
+/// was executed, or `Ok(false)` to fall back to the normal tile-by-tile path.
+#[expect(clippy::too_many_arguments, reason = "mirrors run_tiled_block layer state")]
+pub(super) fn try_run_rotating_layer(
+    e: &mut Engine,
+    scratch: &mut Scratch,
+    residuals: &[DeviceSlice],
+    tokens: &[u32],
+    block: std::ops::Range<usize>,
+    layer: u32,
+    rotate_slab: Option<DeviceSlice>,
+    mut capture: Option<&mut (&mut Checkpoint, usize)>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool> {
+    if e.dp.is_some() || e.w.config.is_recurrent(layer) {
+        return Ok(false);
+    }
+    let Some(slab) = rotate_slab else {
+        return Ok(false);
+    };
+    let rows = e.prefill_rows;
+    let pos0 = e.sess.tokens.len();
+    let tile_list: Vec<(usize, usize)> = (block.start..block.end).step_by(rows).enumerate().collect();
+    let Some(split_tile) = split_plan(e, &tile_list, block.end, pos0, rows, layer, slab.len()) else {
+        return Ok(false);
+    };
+    let scan = block.len() > rows;
+    for &(tile, i) in &tile_list[..split_tile] {
+        check_cancelled(e, cancelled)?;
+        scratch.set_res(residuals[tile]);
+        let chunk = &tokens[i..(i + rows).min(block.end)];
+        let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
+        let mut ctx = make_ctx!(e, scratch);
+        step::run_layer(
+            &mut ctx, &mut e.plan, &mut e.pager, &e.sources, None,
+            step::LayerBatch { layer, rows: chunk.len(), pos0: pos0 + i, committed: &history[start..], tokens: chunk },
+            None, None, step::LayerMode::Prefill { scan },
+        )?;
+        if let Some((slot, _)) = capture.as_deref_mut().filter(|(_, at)| pos0 + i + chunk.len() == *at) {
+            slot.capture_layer(e, layer as usize)?;
+        }
+    }
+    let ram = e.plan.attn[layer as usize].as_mut().and_then(|a| a.kv_ram.as_mut()).expect("checked kv_ram");
+    let upload_end = pos0 + tile_list[split_tile].1;
+    super::super::kv_ram::Work::upload_full_layer(ram, &slab, upload_end, &mut e.ring, &e.gpu.streams.compute)?;
+    let attn_result = (|| -> Result<()> {
+        for &(tile, i) in &tile_list[split_tile..] {
+            check_cancelled(e, cancelled)?;
+            scratch.set_res(residuals[tile]);
+            let chunk = &tokens[i..(i + rows).min(block.end)];
+            let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
+            let batch = step::LayerBatch { layer, rows: chunk.len(), pos0: pos0 + i, committed: &history[start..], tokens: chunk };
+            let mut ctx = make_ctx!(e, scratch);
+            step::run_layer_attn_half(&mut ctx, &mut e.plan, &batch, slab)?;
+        }
+        Ok(())
+    })();
+    let finish_result = e.plan.kv_ram_work.as_ref()
+        .map_or(Ok(()), |work| work.finish_rotating(&e.gpu.streams.compute));
+    attn_result?;
+    finish_result?;
+    let scan_mode = if scan { step::ScanMode::MultiTile } else { step::ScanMode::SingleTile };
+    for &(tile, i) in &tile_list[split_tile..] {
+        check_cancelled(e, cancelled)?;
+        scratch.set_res(residuals[tile]);
+        let chunk = &tokens[i..(i + rows).min(block.end)];
+        let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
+        let batch = step::LayerBatch { layer, rows: chunk.len(), pos0: pos0 + i, committed: &history[start..], tokens: chunk };
+        let mut ctx = make_ctx!(e, scratch);
+        step::run_layer_ffn_half(&mut ctx, &mut e.plan, &mut e.pager, &e.sources, &batch, scan_mode)?;
+        if let Some((slot, _)) = capture.as_deref_mut().filter(|(_, at)| pos0 + i + chunk.len() == *at) {
+            slot.capture_layer(e, layer as usize)?;
+        }
+    }
+    Ok(true)
+}

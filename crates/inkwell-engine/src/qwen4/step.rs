@@ -445,6 +445,8 @@ mod recurrent;
 use recurrent::{deltanet_proj, deltanet_conv, deltanet_delta};
 mod attention;
 use attention::{attn_proj, full_attn_rows};
+mod rotate;
+pub(super) use rotate::{ScanMode, run_layer_attn_half, run_layer_ffn_half};
 mod selection;
 use selection::{select_batch, select_top_batch, expand_cells};
 mod output;

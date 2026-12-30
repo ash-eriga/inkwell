@@ -7,6 +7,7 @@ use inkwell_cuda::{CudaEvent, PinnedBlock, qwen4 as k, stream::CudaStream, sys};
 
 use super::profile;
 mod backing;
+mod rotate;
 mod seats;
 pub(super) use backing::{host_tile_end, HOST_TILE_ROWS};
 use seats::Seats;
@@ -138,6 +139,7 @@ pub(super) struct Work {
     ids: DeviceSlice,
     keep: bool,
     attn_dp4a: bool,
+    rotate_slab: bool,
     copy: CudaStream,
     ready: CudaEvent,
     copied: CudaEvent,
@@ -163,6 +165,7 @@ impl Work {
             ids: arena.alloc(rows * (STRIDE + 1) * 4)?,
             keep: inkwell_core::runtime_config::startup_var("INKWELL_Q4_KV_CACHE").as_deref() != Ok("0"),
             attn_dp4a: inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().attn_dp4a,
+            rotate_slab: inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().kv_rotate_slab,
             copy: CudaStream::new()?,
             ready: CudaEvent::dependency()?,
             copied: CudaEvent::dependency()?,
@@ -203,6 +206,10 @@ impl Work {
 
     pub(super) fn can_attend_identity(&self, layer: &Layer, pos: usize, rows: usize) -> bool {
         self.keep && layer.seats.is_identity(pos, rows)
+    }
+
+    pub(super) fn seat_capacity(&self, layer: &Layer) -> usize {
+        layer.seats.slot_owner.len()
     }
 
     #[allow(clippy::too_many_arguments, reason = "attention operates on existing device planes")]
@@ -285,6 +292,7 @@ impl Work {
             let needed = &planner.cells;
             let entrants = layer.seats.plan_sorted(needed.len(), needed.iter().copied());
             profile::prefill_event("kv_ram_wave_cpu", stream)?;
+            profile::count("kv_ram_waves", 1);
             profile::count("kv_ram_lookups", needed.len() as u64);
             profile::count("kv_ram_hits", (needed.len() - entrants.len()) as u64);
             profile::count("kv_ram_entrants", entrants.len() as u64);

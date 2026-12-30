@@ -84,6 +84,7 @@ impl Plane {
 #[derive(Debug)]
 pub struct Scratch {
     planes: Vec<(&'static str, Plane)>,
+    dead_ffn_slab: Option<DeviceSlice>,
 }
 
 /// `(plane, row elements, element bytes)` triples for the decode scratch.
@@ -210,16 +211,35 @@ impl Scratch {
 
     pub(super) fn new_tiled_in(slice: &DeviceSlice, rows: usize, compact: bool) -> Result<(Self, usize)> {
         let mut offset = 0usize;
+        let mut ffn_start = None;
+        let mut ffn_end = None;
         let specs = Self::tiled_specs(rows).map(|(name, elems, eb)| {
             // The small-NP gate/up keeps its transform in shared memory.
             (name, if compact && name == "moe_xh" { rows * 9216 } else { elems }, eb)
         });
-        let scratch = Self::from_specs(rows, specs, |bytes| {
+        let mut scratch = Self::from_specs(rows, specs, |name, bytes| {
             let start = offset.next_multiple_of(inkwell_cuda::arena::ARENA_ALIGN);
+            if name == "router" {
+                ffn_start = Some(start);
+            }
             offset = start + bytes;
+            if name == "xd" {
+                ffn_end = Some(offset);
+            }
             Ok(slice.range(start, bytes))
         })?;
+        scratch.dead_ffn_slab = ffn_start.zip(ffn_end).and_then(|(start, end)| {
+            let cells = (end.saturating_sub(start)) / k::KV_NVFP4_CELL_BYTES;
+            (cells > 0).then(|| slice.range(start, cells * k::KV_NVFP4_CELL_BYTES))
+        });
         Ok((scratch, offset))
+    }
+
+    /// Contiguous range spanning the FFN-only planes (`router..=xd`), idle
+    /// throughout the attention half of a tiled prefill layer and aligned to
+    /// exact NVFP4 KV cell boundaries.
+    pub(super) fn dead_ffn_slab(&self) -> Option<DeviceSlice> {
+        self.dead_ffn_slab
     }
 
     pub(super) fn set_res(&mut self, res: DeviceSlice) {
@@ -236,17 +256,17 @@ impl Scratch {
     /// # Errors
     /// [`Error::Invalid`] when the arena is full.
     pub fn new(arena: &mut inkwell_cuda::arena::VramArena, rows: usize) -> Result<Self> {
-        Self::from_specs(rows, plane_specs(rows), |bytes| arena.alloc(bytes))
+        Self::from_specs(rows, plane_specs(rows), |_name, bytes| arena.alloc(bytes))
     }
 
     fn from_specs(
         rows: usize,
         specs: impl IntoIterator<Item = (&'static str, usize, usize)>,
-        mut alloc: impl FnMut(usize) -> Result<DeviceSlice>,
+        mut alloc: impl FnMut(&'static str, usize) -> Result<DeviceSlice>,
     ) -> Result<Self> {
         let mut planes = Vec::new();
         for (name, elems, eb) in specs {
-            let s = alloc(elems * eb)?;
+            let s = alloc(name, elems * eb)?;
             planes.push((
                 name,
                 Plane {
@@ -257,7 +277,7 @@ impl Scratch {
                 },
             ));
         }
-        Ok(Self { planes })
+        Ok(Self { planes, dead_ffn_slab: None })
     }
 
     fn find(&self, name: &str) -> &Plane {
@@ -368,4 +388,28 @@ impl RowMarks {
             rows: vec![Vec::new(); rows],
         }
     }
+}
+
+#[test]
+fn dead_ffn_slab_is_contiguous_and_disjoint_from_attention_planes() {
+    let specs: Vec<_> = Scratch::tiled_specs(256).collect();
+    let start = specs.iter().position(|(name, _, _)| *name == "router").expect("router");
+    let end = specs.iter().position(|(name, _, _)| *name == "xd").expect("xd");
+    assert!(start < end);
+    let attn_planes = [
+        "res", "xn", "li_rank", "li_inj", "gate", "mixed", "y",
+        "qfull", "kk", "vv", "q", "gsig", "attn_out", "sel_ids",
+        "attn_counts", "attn_batch", "idx", "idx_q",
+        "xh", "t_wide", "t1", "t2", "t_idx", "w_q8",
+    ];
+    for name in attn_planes {
+        if let Some(idx) = specs.iter().position(|(n, _, _)| *n == name) {
+            assert!(idx < start || idx > end, "attention plane {name} overlaps router..=xd");
+        }
+    }
+    let bytes: usize = specs[start..=end].iter().fold(0usize, |acc, &(_, elems, eb)| {
+        let elems = if elems == 256 * k::N_EXPERT_USE * 2 * 4 * 2048 { 256 * 9216 } else { elems };
+        acc.next_multiple_of(inkwell_cuda::arena::ARENA_ALIGN) + elems * eb
+    });
+    assert!(bytes >= 64 * 1024 * k::KV_NVFP4_CELL_BYTES, "compact dead FFN slab {bytes} B must hold >= 64K cells");
 }

@@ -20,6 +20,7 @@ use super::prefix::Checkpoint;
 use super::state::Scratch;
 use super::{Engine, MAX_ROWS};
 mod draft_batch;
+mod rotate;
 
 /// Prefill sub-batch rows (`INKWELL_Q4_PF_ROWS`; `<= 4` restores the legacy
 /// 4-row decode-kernel pass).
@@ -185,7 +186,25 @@ fn run_tiled(
         g.gate.k <= k::N_EMBD && g.gate.n <= 512 && g.down.n <= k::N_EMBD
     });
     let (mut scratch, used) = Scratch::new_tiled_in(&storage, rows, compact)?;
-    let start = used.next_multiple_of(alignment);
+    let mut start = used.next_multiple_of(alignment);
+    let mut spare_rotate_slab = None;
+    let dead_ffn_slab = scratch.dead_ffn_slab();
+    let end_pos = e.sess.tokens.len() + tokens.len();
+    let need_kv_bytes = end_pos.checked_mul(k::KV_NVFP4_CELL_BYTES);
+    if e.dp.is_none()
+        && e.plan.kv_ram_work.as_ref().is_some_and(super::kv_ram::Work::rotate_enabled)
+        && need_kv_bytes.is_some_and(|need| dead_ffn_slab.is_none_or(|s| need > s.len()))
+    {
+        if let Some(need) = need_kv_bytes {
+            let aligned_need = need.next_multiple_of(alignment);
+            let spare = storage.len().saturating_sub(start);
+            if spare >= aligned_need {
+                spare_rotate_slab = Some(storage.range(start, need));
+                start += aligned_need;
+            }
+        }
+    }
+    let rotate_slab = spare_rotate_slab.or(dead_ffn_slab);
     let first_res = scratch.all("res");
     let extra_chunks = if tokens.len() / rows >= 2
         && e.dp.is_none() && e.plan.bank.len() / e.plan.slot_bytes >= k::N_EXPERT
@@ -205,7 +224,7 @@ fn run_tiled(
         let end = (i + residuals.len() * rows).min(tokens.len());
         let block_capture = capture.as_mut()
             .map(|(slot, at)| (&mut **slot, *at));
-        run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, block_capture, cancelled)?;
+        run_tiled_block(e, &mut scratch, &residuals, tokens, i..end, rotate_slab, block_capture, cancelled)?;
         i = end;
     }
     if e.dp.is_none() {
@@ -223,12 +242,14 @@ fn run_tiled(
     finish_head(e, tokens)
 }
 
+#[expect(clippy::too_many_arguments, reason = "macro-block execution shares prefill buffers and checkpoint slot")]
 fn run_tiled_block(
     e: &mut Engine,
     scratch: &mut Scratch,
     residuals: &[DeviceSlice],
     tokens: &[u32],
     block: std::ops::Range<usize>,
+    rotate_slab: Option<DeviceSlice>,
     mut capture: Option<(&mut Checkpoint, usize)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
@@ -250,6 +271,11 @@ fn run_tiled_block(
     let scan = block.len() > rows;
     let layers = if device_pager { 1 } else { e.w.config.n_layer };
     for layer in 0..layers {
+        if !device_pager && rotate::try_run_rotating_layer(
+            e, scratch, residuals, tokens, block.clone(), layer, rotate_slab, capture.as_mut(), cancelled,
+        )? {
+            continue;
+        }
         for (tile, i) in chunks.clone() {
             check_cancelled(e, cancelled)?;
             scratch.set_res(residuals[tile]);
