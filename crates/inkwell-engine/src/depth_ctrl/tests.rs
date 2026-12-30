@@ -329,20 +329,19 @@ fn pava_projects_observed_pathological_native_code_curve_and_picks_k_ge_3() {
     for step in 0..40 {
         for (k, &t_ms) in target_t.iter().enumerate() {
             // Exact per-slot hit pattern producing alpha=[0.80, 0.80, 0.80, 0.75].
-            let accepted = match k {
-                0 => 0,
-                _ => {
-                    let mut a = 0;
-                    for (j, &p) in alphas.iter().enumerate().take(k) {
-                        let hits = if (p - 0.80).abs() < 1e-6 {
-                            ((step + j) % 5) != 0
-                        } else {
-                            ((step + j) % 4) != 0
-                        };
-                        if hits { a += 1; } else { break; }
-                    }
-                    a
+            let accepted = if k == 0 {
+                0
+            } else {
+                let mut a = 0;
+                for (j, &p) in alphas.iter().enumerate().take(k) {
+                    let hits = if (p - 0.80).abs() < 1e-6 {
+                        ((step + j) % 5) != 0
+                    } else {
+                        ((step + j) % 4) != 0
+                    };
+                    if hits { a += 1; } else { break; }
                 }
+                a
             };
             ctrl.observe(&obs(k, accepted, 150 * (k as u64 + 1), t_ms));
         }
@@ -424,8 +423,9 @@ fn high_alpha_k0_lockin_reprobes_quickly() {
     let mut ctrl = DepthController::new(DrafterKind::Sequential, 4, 320);
     for _ in 0..8 {
         ctrl.observe(&obs(0, 0, 120, 40.0));
-        for k in 1..=4 {
-            ctrl.observe(&obs(k, k, 200 * (k as u64 + 1), 160.0 + 20.0 * k as f64));
+        for k in 1..=4usize {
+            let kf = f64::from(u32::try_from(k).expect("1..=4"));
+            ctrl.observe(&obs(k, k, 200 * (k as u64 + 1), 160.0 + 20.0 * kf));
         }
     }
     // Confirm plan_depth initially prefers k=0 under extreme inflated draft costs.
@@ -464,9 +464,10 @@ fn cross_row_expert_sharing_does_not_inflate_deep_projected_costs() {
     let per_row_frac = [0.55_f64, 0.42, 0.34, 0.28, 0.25];
     let costs = [50.0_f64, 70.0, 88.0, 104.0, 120.0];
     for _ in 0..20 {
-        for k in 0..=4 {
+        for k in 0..=4usize {
+            let kf = f64::from(u32::try_from(k).expect("0..=4"));
             #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let fills = (per_row_frac[k] * 320.0 * (k as f64 + 1.0)) as u64;
+            let fills = (per_row_frac[k] * 320.0 * (kf + 1.0)) as u64;
             ctrl.observe(&obs_block(k, k.min(2), fills, costs[k], 5.0, no_sigs()));
         }
     }
