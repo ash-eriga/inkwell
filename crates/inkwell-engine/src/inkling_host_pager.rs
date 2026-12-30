@@ -86,30 +86,22 @@ impl HostTierPager {
         self
     }
 
-    /// Byte offset of `(layer, expert)` in `pool.cache`, using the global
     /// Whether the coalescing byte arena is active for this pager.
-    pub(crate) fn has_arena(&self) -> bool {
-        self.arena.is_some()
-    }
+    pub(crate) fn has_arena(&self) -> bool { self.arena.is_some() }
 
-    /// byte arena when enabled or the 2-tier slot table otherwise.
+    /// Byte offset of `(layer, expert)` in `pool.cache` (arena or 2-tier table).
     pub(crate) fn expert_off(&self, layer: usize, expert: usize) -> Option<usize> {
-        if let Some(arena) = self.arena.as_ref() {
-            return arena.get(layer, expert);
-        }
-        self.map[layer][expert].map(|local| self.slot_off(layer, local))
+        self.arena.as_ref().map_or_else(
+            || self.map[layer][expert].map(|local| self.slot_off(layer, local)),
+            |arena| arena.get(layer, expert),
+        )
     }
 
     /// Byte offset of `(layer, local)` inside the VRAM pool arena.
     pub(crate) fn slot_off(&self, layer: usize, local: usize) -> usize {
-        let ns = self.nsl_s[layer];
-        let ss = self.small_strides[layer];
+        let (ns, ss) = (self.nsl_s[layer], self.small_strides[layer]);
         let reg = usize::try_from(self.reg_off[layer]).unwrap_or(usize::MAX);
-        if local < ns {
-            reg + local * ss
-        } else {
-            reg + ns * ss + (local - ns) * self.strides[layer]
-        }
+        if local < ns { reg + local * ss } else { reg + ns * ss + (local - ns) * self.strides[layer] }
     }
 
     /// Local slot range `[lo, hi)` for an expert of `bytes` in `layer`.
