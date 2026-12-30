@@ -198,8 +198,7 @@ pub(super) fn full_attn_rows_in_slab(
             if let Some(rot_slab) = rotating_slab.filter(|_| rows > crate::qwen4::MAX_ROWS) {
                 return work.attend_rotating(
                     ram, &rot_slab, pos0, rows, dense, &kk, &vv, &q, &gsig, &attn_out,
-                    &ids, &counts_dev, &ctx.scratch.all("attn_batch"),
-                    crate::qwen4::kv_ram::Attention::Online, ctx.ring, ctx.compute,
+                    &ids, &counts_dev, ctx.ring, ctx.compute,
                 );
             }
             if rows > crate::qwen4::MAX_ROWS

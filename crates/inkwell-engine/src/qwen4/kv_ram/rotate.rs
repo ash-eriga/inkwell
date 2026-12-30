@@ -114,8 +114,6 @@ impl Work {
         out: &DeviceSlice,
         ids: &DeviceSlice,
         counts: &DeviceSlice,
-        scratch: &DeviceSlice,
-        attention: Attention,
         ring: &mut PinnedRing,
         stream: &CudaStream,
     ) -> Result<()> {
@@ -140,12 +138,10 @@ impl Work {
                 stream,
             )?;
         }
-        if attention == Attention::Online && self.attn_dp4a {
+        if self.attn_dp4a {
             k::attn_dp4a_nvfp4_rows(slab, ids, counts, q, gate, out, pos, dense, rows, stream)?;
-        } else if attention == Attention::Online {
-            k::attn_online_nvfp4_rows(slab, ids, counts, q, gate, out, rows, stream)?;
         } else {
-            k::attn_nvfp4_rows(slab, ids, counts, q, gate, out, scratch, rows, 32, stream)?;
+            k::attn_online_nvfp4_rows(slab, ids, counts, q, gate, out, rows, stream)?;
         }
         profile::prefill_event("attn_nvfp4_kernel", stream)?;
         profile::count("kv_ram_rotate_tiles", 1);
