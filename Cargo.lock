@@ -79,6 +79,8 @@ name = "inkwell-sampler"
 version = "0.2.6"
 dependencies = [
  "inkwell-core",
+ "rustc-hash",
+ "serde_json",
  "thiserror",
 ]
 

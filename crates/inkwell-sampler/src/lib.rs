@@ -6,6 +6,7 @@
 mod constraint;
 mod full;
 mod distribution;
+pub mod fsm;
 mod scratch;
 mod penalties;
 mod simd;
