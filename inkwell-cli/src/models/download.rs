@@ -74,11 +74,12 @@ pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> 
     if target.exists() { return Err(Error::other("checkpoint destination already exists")); }
     let stage = dir.join(format!("{slug}.partial.{}", std::process::id()));
     std::fs::create_dir(&stage)?;
-    // Hold an exclusive advisory lock on the staging directory for the whole
-    // download; the kernel releases it when this process exits, so a sweep can
-    // recognize live ownership without trusting PID or command-line identity.
-    let _stage_lock = lock_staging_dir(&stage)?;
     let result = (|| {
+        // Hold an exclusive advisory lock on the staging directory for the whole
+        // download; the kernel releases it when this process exits, so a sweep can
+        // recognize live ownership without trusting PID or command-line identity.
+        // Keep this inside the closure so a lock failure takes the cleanup path.
+        let _stage_lock = lock_staging_dir(&stage)?;
         // `hf` stays PATH-resolved on purpose: users install it with pipx, uv, or
         // a per-project venv, so pinning /usr/bin would break those setups. The
         // downloaded data is verified below, not the CLI.
