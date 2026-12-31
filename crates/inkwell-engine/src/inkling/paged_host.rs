@@ -429,8 +429,8 @@ impl PagedHost {
         for (l, lgeom) in geom.iter().enumerate() {
             for (x, g) in lgeom.iter().enumerate() {
                 let row = &mut rows_h[(l * 128 + x) * 9..(l * 128 + x) * 9 + 9];
-                if let Some(local) = self.pager.map[l][x] {
-                    let eb = cache_base + self.pager.slot_off(l, local);
+                if let Some(off) = self.pager.expert_off(l, x) {
+                    let eb = cache_base + off;
                     for (k, slot) in row.iter_mut().enumerate() {
                         *slot = (eb + g.off[k]) as u64;
                     }

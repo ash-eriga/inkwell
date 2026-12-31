@@ -141,11 +141,15 @@ pub(super) fn prepare_ragged_paged(
                 }
             }
         }
-        let placements = ph.pager.resolve_visit_gated(
+        let smart_ref = ph.smart.as_ref();
+        let placements = ph.pager.resolve_visit_gated_tiered(
             layer_ix,
             &admit_ids[..n_admit],
             &admit_w[..n_admit],
             |e| lgeom[e].bytes,
+            |l, e| {
+                smart_ref.map_or(2, |sm| sm.tier_rank((u32::try_from(l).unwrap_or(0), u32::try_from(e).unwrap_or(0))))
+            },
         );
 
         let cache_ptr = pool.cache.as_ptr();

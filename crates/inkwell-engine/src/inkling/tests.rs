@@ -156,6 +156,7 @@ fn pool_cache_decay_clears_lfu_counters_but_keeps_residency() {
         hits: 5,
         misses: 2,
         fill_bytes: 1024,
+        arena: None,
     };
     assert_eq!(cache.slot_off(0, 0), 1024);
     assert_eq!(cache.slot_off(0, 1), 1024 + 256);
@@ -390,6 +391,7 @@ fn pool_cache_account_layer_tracks_lfu_and_hit_miss_without_promoting() {
         hits: 0,
         misses: 0,
         fill_bytes: 0,
+        arena: None,
     };
     cache.map[0][0] = Some(0);
     let mut counts = [0usize; 128];

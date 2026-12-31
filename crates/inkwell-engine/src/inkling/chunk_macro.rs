@@ -181,12 +181,12 @@ impl InklingEngine {
         active.sort_by_key(|&e| (std::cmp::Reverse(pair_counts[e]), e));
         let (mut hot, mut fresh, mut cold) = (Vec::new(), Vec::new(), Vec::new());
         for e in active {
-            let Some(local) = cache.map[layer_ix][e] else {
+            let Some(off) = cache.expert_off(layer_ix, e) else {
                 cold.push(e);
                 continue;
             };
-            // SAFETY: local slot lies inside the pool cache allocation.
-            bases[e] = unsafe { cache_base.add(cache.slot_off(layer_ix, local)) } as usize;
+            // SAFETY: `off` lies inside the pool cache allocation.
+            bases[e] = unsafe { cache_base.add(off) } as usize;
             if use_dp4a && promoted.contains(&e) { fresh.push(e); } else { hot.push(e); }
         }
         CS[4].fetch_add((hot.len() + fresh.len()) as u64, std::sync::atomic::Ordering::Relaxed);

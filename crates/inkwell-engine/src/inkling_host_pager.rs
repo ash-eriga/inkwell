@@ -47,6 +47,7 @@ pub(crate) struct HostTierPager {
     pub(crate) misses: u64,
     pub(crate) fill_bytes: u64,
     pub(crate) ssd_reads: u64,
+    pub(crate) arena: Option<crate::inkling_arena::GlobalArena>,
 }
 
 impl HostTierPager {
@@ -75,19 +76,32 @@ impl HostTierPager {
             misses: 0,
             fill_bytes: 0,
             ssd_reads: 0,
+            arena: None,
         }
+    }
+
+    /// Enable the global exact-size coalescing byte arena covering `[0, capacity)`.
+    pub(crate) fn with_arena(mut self, capacity: usize) -> Self {
+        self.arena = Some(crate::inkling_arena::GlobalArena::new(capacity, self.nsl.len()));
+        self
+    }
+
+    /// Whether the coalescing byte arena is active for this pager.
+    pub(crate) fn has_arena(&self) -> bool { self.arena.is_some() }
+
+    /// Byte offset of `(layer, expert)` in `pool.cache` (arena or 2-tier table).
+    pub(crate) fn expert_off(&self, layer: usize, expert: usize) -> Option<usize> {
+        self.arena.as_ref().map_or_else(
+            || self.map[layer][expert].map(|local| self.slot_off(layer, local)),
+            |arena| arena.get(layer, expert),
+        )
     }
 
     /// Byte offset of `(layer, local)` inside the VRAM pool arena.
     pub(crate) fn slot_off(&self, layer: usize, local: usize) -> usize {
-        let ns = self.nsl_s[layer];
-        let ss = self.small_strides[layer];
+        let (ns, ss) = (self.nsl_s[layer], self.small_strides[layer]);
         let reg = usize::try_from(self.reg_off[layer]).unwrap_or(usize::MAX);
-        if local < ns {
-            reg + local * ss
-        } else {
-            reg + ns * ss + (local - ns) * self.strides[layer]
-        }
+        if local < ns { reg + local * ss } else { reg + ns * ss + (local - ns) * self.strides[layer] }
     }
 
     /// Local slot range `[lo, hi)` for an expert of `bytes` in `layer`.
@@ -176,13 +190,26 @@ impl HostTierPager {
     /// count is `>=` the victim's count, otherwise returning
     /// [`SlotPlacement::Overflow`] so hot VRAM residents are never thrashed by
     /// cold tail experts.
+    /// Resolve one visit with `weights` and LFU gating.
+    #[cfg(test)]
     pub(crate) fn resolve_visit_gated(
-        &mut self,
-        layer: usize,
-        ids: &[usize],
-        weights: &[u8],
-        mut expert_bytes: impl FnMut(usize) -> usize,
+        &mut self, layer: usize, ids: &[usize], weights: &[u8], expert_bytes: impl FnMut(usize) -> usize,
     ) -> Vec<SlotPlacement> {
+        self.resolve_visit_gated_tiered(layer, ids, weights, expert_bytes, |_, _| 0)
+    }
+
+    /// Like `resolve_visit_gated`, supplying `tier_rank(layer, expert)` (`0`
+    /// direct-pinned, `1` anonymous RAM slab, `2` SSD-only) for the arena.
+    pub(crate) fn resolve_visit_gated_tiered(
+        &mut self, layer: usize, ids: &[usize], weights: &[u8],
+        mut expert_bytes: impl FnMut(usize) -> usize, tier_rank: impl Fn(usize, usize) -> u8,
+    ) -> Vec<SlotPlacement> {
+        if let Some(arena) = self.arena.as_mut() {
+            let mut stats = crate::inkling_arena::ArenaStats {
+                hits: &mut self.hits, misses: &mut self.misses, fill_bytes: &mut self.fill_bytes,
+            };
+            return arena.resolve_visit_gated(layer, ids, weights, &mut self.cnt, &mut stats, expert_bytes, tier_rank);
+        }
         let cnt_base = layer * EXPERTS_PER_LAYER;
         let mut protected = [false; EXPERTS_PER_LAYER];
         for (i, &e) in ids.iter().enumerate() {
@@ -292,13 +319,8 @@ impl HostTierPager {
     /// Synchronize residency, counters, and deltas back from a chunked-prefill
     /// `PoolCache` pass.
     pub(crate) fn sync_from_pool(
-        &mut self,
-        cnt: Vec<i32>,
-        map: Vec<Vec<Option<usize>>>,
-        slot_expert: Vec<Vec<Option<usize>>>,
-        hits: u64,
-        misses: u64,
-        fill_bytes: u64,
+        &mut self, cnt: Vec<i32>, map: Vec<Vec<Option<usize>>>,
+        slot_expert: Vec<Vec<Option<usize>>>, hits: u64, misses: u64, fill_bytes: u64,
     ) {
         self.cnt = cnt;
         self.map = map;

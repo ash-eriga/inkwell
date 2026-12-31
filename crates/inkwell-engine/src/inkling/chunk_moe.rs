@@ -86,9 +86,8 @@ impl InklingEngine {
         let cache_base = self.pool.cache.as_ptr();
         let mut resident = [None; 128];
         for e in 0..128usize {
-            if let Some(local) = cache.map[layer_ix][e] {
-                let off = cache.slot_off(layer_ix, local);
-                // SAFETY: local slot lies inside the pool cache allocation.
+            if let Some(off) = cache.expert_off(layer_ix, e) {
+                // SAFETY: `off` lies inside the pool cache allocation.
                 resident[e] = Some(unsafe { cache_base.add(off) as usize });
             }
         }

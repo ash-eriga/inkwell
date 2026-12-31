@@ -259,7 +259,7 @@ impl ExpertPool {
                     strides.clone(),
                     small_strides.clone(),
                     reg_off.clone(),
-                );
+                ).with_arena(cache_bytes);
                 let paged = PagedHost::new(
                     md,
                     mem,

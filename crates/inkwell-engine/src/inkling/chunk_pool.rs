@@ -28,6 +28,8 @@ pub(super) struct PoolCache {
     pub(super) hits: u64,
     pub(super) misses: u64,
     pub(super) fill_bytes: u64,
+    /// Global exact-size byte arena mirror (present in `HostBacking::Paged`).
+    pub(super) arena: Option<crate::inkling_arena::GlobalArena>,
 }
 
 impl PoolCache {
@@ -51,6 +53,7 @@ impl PoolCache {
                 hits: 0,
                 misses: 0,
                 fill_bytes: 0,
+                arena: ph.pager.arena.clone(),
             });
         }
         let n_layers = pool.geom.len();
@@ -102,7 +105,15 @@ impl PoolCache {
             hits: 0,
             misses: 0,
             fill_bytes: 0,
+            arena: None,
         })
+    }
+
+    pub(super) fn expert_off(&self, layer: usize, expert: usize) -> Option<usize> {
+        if let Some(arena) = self.arena.as_ref() {
+            return arena.get(layer, expert);
+        }
+        self.map[layer][expert].map(|local| self.slot_off(layer, local))
     }
 
     pub(super) fn slot_off(&self, layer: usize, local: usize) -> usize {
@@ -143,7 +154,7 @@ impl PoolCache {
             let add = i32::try_from(count).unwrap_or(i32::MAX);
             self.cnt[cnt_base + e] = self.cnt[cnt_base + e].saturating_add(add);
             let pairs = u64::try_from(count).unwrap_or(u64::MAX);
-            if self.map[layer][e].is_some() {
+            if self.expert_off(layer, e).is_some() {
                 self.hits = self.hits.saturating_add(pairs);
             } else {
                 self.misses = self.misses.saturating_add(pairs);
@@ -166,6 +177,36 @@ impl PoolCache {
         layer: usize,
         pair_counts: &[usize; 128],
     ) -> Result<Vec<usize>> {
+        if let Some(arena) = self.arena.as_mut() {
+            let mut stats = crate::inkling_arena::ArenaStats {
+                hits: &mut self.hits, misses: &mut self.misses, fill_bytes: &mut self.fill_bytes,
+            };
+            let smart_ref = match &pool.host {
+                HostBacking::Paged(ph) => ph.smart.as_ref(),
+                HostBacking::Pinned(_) => None,
+            };
+            let prom = arena.plan_prefill_layer(
+                layer, pair_counts, &mut self.cnt, &mut stats,
+                |e| pool.geom[layer][e].bytes,
+                |l, e| smart_ref.map_or(2, |sm| sm.tier_rank((u32::try_from(l).unwrap_or(0), u32::try_from(e).unwrap_or(0)))),
+            );
+            if prom.is_empty() {
+                return Ok(Vec::new());
+            }
+            let ids: Vec<usize> = prom.iter().map(|&(e, _)| e).collect();
+            pool.prefetch_experts(layer, &ids);
+            let mut wave_items = Vec::with_capacity(prom.len());
+            let mut wave_bytes = 0u64;
+            for &(e, off) in &prom {
+                wave_bytes = wave_bytes.saturating_add(pool.geom[layer][e].bytes as u64);
+                // SAFETY: `off` lies inside the pool cache covering `geom[layer][e].bytes`.
+                wave_items.push((e, unsafe { pool.cache.as_ptr().add(off) }));
+            }
+            pool.copy_wave_h2d(layer, &wave_items, stream, AdmitPolicy::Decode)?;
+            CS[1].fetch_add(wave_bytes, std::sync::atomic::Ordering::Relaxed);
+            CS[3].fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            return Ok(ids);
+        }
         let n = self.nsl[layer];
         let active: Vec<usize> = (0..128).filter(|&e| pair_counts[e] > 0).collect();
         if n == 0 || active.is_empty() {
