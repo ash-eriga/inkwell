@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -141,6 +144,53 @@ def tree_sha256(path: Path) -> str:
                 digest.update(block)
         digest.update(b"\x00")
     return digest.hexdigest()
+
+
+def _tree_state(path: Path) -> list[list[Any]]:
+    """Identity of every file `tree_sha256` reads. Any write to a file changes its ctime."""
+    files = [path] if path.is_file() else sorted(p for p in path.rglob("*") if p.is_file())
+    state = []
+    for file_path in files:
+        info = file_path.stat()
+        state.append([file_path.relative_to(path).as_posix(), info.st_dev, info.st_ino,
+                      info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+    return state
+
+
+def diagnostic_tree_sha256(path: Path, cache_dir: Path | None = None,
+                           min_bytes: int = 256 * 1024 * 1024) -> tuple[str, str]:
+    """`tree_sha256` for diagnostic runs, reusing the digest of an unchanged tree.
+
+    Returns the digest and its source, "content" or "stat_cache". Official runs
+    must call `tree_sha256`: file metadata is not evidence of file contents.
+    """
+    path = Path(path).resolve()
+    if cache_dir is None:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+        cache_dir = Path(base) / "inkwell-eval" / "checkpoints"
+    entry = cache_dir / f"{sha256_bytes(os.fsencode(path))}.json"
+    before = _tree_state(path) if path.exists() else []
+    if sum(row[3] for row in before) < min_bytes:
+        return tree_sha256(path), "content"
+    try:
+        saved = json.loads(entry.read_text(encoding="utf-8"))
+        if saved["state"] == before and is_sha256(saved["sha256"]):
+            return saved["sha256"], "stat_cache"
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    digest = tree_sha256(path)
+    # A file changed during or just before hashing may share its timestamp with a later write.
+    settled = time.time_ns() - max(max(row[4], row[5]) for row in before) > 2_000_000_000
+    if settled and _tree_state(path) == before:
+        temporary = entry.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(json.dumps({"path": str(path), "sha256": digest, "state": before}), encoding="utf-8")
+            os.replace(temporary, entry)
+        except OSError:
+            with contextlib.suppress(OSError):
+                temporary.unlink()
+    return digest, "content"
 
 
 def is_under(path: Path, root: Path) -> bool:
