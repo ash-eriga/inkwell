@@ -123,6 +123,13 @@ fn lock_staging_dir(stage: &Path) -> std::io::Result<Option<std::fs::File>> {
         return Ok(Some(file));
     }
     let err = std::io::Error::last_os_error();
+    lock_error_outcome(err)
+}
+
+/// Only filesystems that cannot lock directories may proceed unlocked;
+/// resource exhaustion such as `ENOLCK` stays fatal.
+#[cfg(unix)]
+fn lock_error_outcome(err: std::io::Error) -> std::io::Result<Option<std::fs::File>> {
     match err.raw_os_error() {
         Some(libc::EOPNOTSUPP | libc::ENOSYS) => Ok(None),
         _ => Err(err),
@@ -347,5 +354,21 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "failed lock must remove the staging dir, left: {leftovers:?}");
         fs::remove_dir_all(&dir).expect("clean fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_error_mapping_propagates_enolck_and_allows_unsupported_locking() {
+        use super::lock_error_outcome;
+        use std::io::Error;
+
+        let enolck = lock_error_outcome(Error::from_raw_os_error(libc::ENOLCK))
+            .expect_err("ENOLCK must propagate as a download error");
+        assert_eq!(enolck.raw_os_error(), Some(libc::ENOLCK));
+        for errno in [libc::EOPNOTSUPP, libc::ENOSYS] {
+            let outcome = lock_error_outcome(Error::from_raw_os_error(errno))
+                .unwrap_or_else(|e| panic!("errno {errno} must be treated as unsupported: {e}"));
+            assert!(outcome.is_none(), "errno {errno} must return Ok(None)");
+        }
     }
 }
