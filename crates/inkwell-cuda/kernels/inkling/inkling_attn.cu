@@ -40,10 +40,12 @@ __global__ void ink_attn_gqa3_exact(const void* __restrict__ K,
                                     const float* __restrict__ bias,
                                     const float* __restrict__ mask,
                                     float* __restrict__ out, int n_kv,
-                                    const int* __restrict__ d_nkv, int k_s1,
+                                    const int* __restrict__ d_nkv,
+                                    const int* __restrict__ d_row0, int k_s1,
                                     int k_s2, int v_s1, int v_s2, int q_s2,
                                     int b_s2, float scale) {
     if (d_nkv != nullptr) n_kv = d_nkv[0];
+    const int row0 = (d_row0 != nullptr) ? d_row0[0] : 0;
     extern __shared__ float smg[];
     float* scores = smg;              // 3 * n_kv
     float* qs = smg + 3 * n_kv;       // 3 * 128
@@ -73,7 +75,7 @@ __global__ void ink_attn_gqa3_exact(const void* __restrict__ K,
     __syncthreads();
 
     // QK: stage 128 K rows, then one warp-dot per row for the three heads.
-    const char* Kh = (const char*)K + (size_t)hk * k_s2;
+    const char* Kh = (const char*)K + (size_t)hk * k_s2 + (size_t)row0 * k_s1;
     const size_t kstep = (size_t)8 * k_s1;
     for (int base = 0; base < n_kv; base += kVTile) {
         const int cnt = min(kVTile, n_kv - base);
@@ -215,14 +217,10 @@ __global__ void ink_attn_gqa3_exact(const void* __restrict__ K,
     const float inv1 = 1.f / red[1][0];
     const float inv2 = 1.f / red[2][0];
 
-    // PV: restage the same 128-row tile with V and give each of the 128
-    // columns to one thread, so the accumulator never leaves registers.
-    const int d = tid;
-    const float* score0 = scores;
-    const float* score1 = scores + n_kv;
-    const float* score2 = scores + 2 * n_kv;
+    // PV: restage the same 128-row tile with V; threads 0..127 own the 128
+    // output dimensions for all three heads.
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
-    const char* Vh = (const char*)V + (size_t)hk * v_s2;
+    const char* Vh = (const char*)V + (size_t)hk * v_s2 + (size_t)row0 * v_s1;
     const size_t vstep = (size_t)8 * v_s1;
     for (int base = 0; base < n_kv; base += kVTile) {
         const int cnt = min(kVTile, n_kv - base);
@@ -234,18 +232,18 @@ __global__ void ink_attn_gqa3_exact(const void* __restrict__ K,
         if (tid < kGqaHd) {
             for (int r = 0; r < cnt; ++r) {
                 const int j = base + r;
-                const float vv = __half2float(((const __half*)kvbuf[r])[d]);
-                acc0 += score0[j] * vv;
-                acc1 += score1[j] * vv;
-                acc2 += score2[j] * vv;
+                const float vv = __half2float(((const __half*)kvbuf[r])[tid]);
+                acc0 += scores[j] * vv;
+                acc1 += scores[n_kv + j] * vv;
+                acc2 += scores[2 * n_kv + j] * vv;
             }
         }
         __syncthreads();
     }
     if (tid < kGqaHd) {
-        out[h0 * kGqaHd + d] = acc0 * inv0;
-        out[(h0 + 1) * kGqaHd + d] = acc1 * inv1;
-        out[(h0 + 2) * kGqaHd + d] = acc2 * inv2;
+        out[h0 * kGqaHd + tid] = acc0 * inv0;
+        out[(h0 + 1) * kGqaHd + tid] = acc1 * inv1;
+        out[(h0 + 2) * kGqaHd + tid] = acc2 * inv2;
     }
 }
 
@@ -498,14 +496,16 @@ extern "C" {
 void inkwell_attn_decode_gqa3_exact(const void* k, const void* v, const float* q,
                                     const float* bias, const float* mask,
                                     float* out, int n_kv_head, int n_kv,
-                                    const int* d_nkv, int k_s1, int k_s2,
-                                    int v_s1, int v_s2, int q_s2, int b_s2,
-                                    float scale, void* stream) {
+                                    const int* d_nkv, const int* d_row0,
+                                    int k_s1, int k_s2, int v_s1, int v_s2,
+                                    int q_s2, int b_s2, float scale,
+                                    void* stream) {
     const size_t sm = (size_t)(3 * n_kv + 384) * sizeof(float);
     ink_attn_gqa3_exact<<<dim3((unsigned)n_kv_head), 256, sm,
                           (cudaStream_t)stream>>>(k, v, q, bias, mask, out, n_kv,
-                                                  d_nkv, k_s1, k_s2, v_s1, v_s2,
-                                                  q_s2, b_s2, scale);
+                                                  d_nkv, d_row0, k_s1, k_s2,
+                                                  v_s1, v_s2, q_s2, b_s2,
+                                                  scale);
 }
 
 void inkwell_attn_decode_splitw(const void* k, const void* v, const float* q,

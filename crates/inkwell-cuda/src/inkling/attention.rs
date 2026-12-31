@@ -1,4 +1,4 @@
-use super::{AttnStrides, CudaStream, DeviceSlice, EXACT_MAX_NKV, K8v4Quality, KvFormat, MAX_SPLIT, Result, SPLIT_MIN_NKV, check, dim, inkwell_attn_decode_gqa3_exact, inkwell_attn_decode_reduce, inkwell_attn_decode_splitw, inkwell_flash_prefill_gqa3, invalid, ptr, split_partials_len};
+use super::{AttnStrides, CudaStream, DeviceSlice, EXACT_MAX_NKV, K8v4Quality, KvFormat, MAX_SPLIT, Result, SPLIT_MIN_NKV, check, dim, inkwell_attn_decode_gqa3_exact, inkwell_attn_decode_reduce, inkwell_attn_decode_splitw, inkwell_attn_v8_init, inkwell_attn_v8_launch_ex, inkwell_attn_v8_release_stream, inkwell_flash_prefill_gqa3, inkwell_prefill_attn_wide, inkwell_prefill_attn_wide_fp32, invalid, ptr, split_partials_len};
 
 /// Exact single-block GQA3 decode: one CTA per KV head scores the whole window
 /// in f32 and softmaxes it exactly, then applies it to V.
@@ -31,6 +31,7 @@ pub fn attn_decode_exact(
     n_kv_head: usize,
     n_kv: usize,
     d_nkv: Option<&DeviceSlice>,
+    d_row0: Option<&DeviceSlice>,
     st: AttnStrides,
     scale: f32,
     stream: &CudaStream,
@@ -53,7 +54,7 @@ pub fn attn_decode_exact(
     let (v_s1, v_s2) = (dim(ctx, "v_s1", st.v_s1)?, dim(ctx, "v_s2", st.v_s2)?);
     let (q_s2, b_s2) = (dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?);
     // SAFETY: every slice is a live device buffer sized by the caller for the
-    // stride/length combination above; the optional length scalar is an i32.
+    // stride/length combination above; the optional length/row0 scalars are i32.
     unsafe {
         inkwell_attn_decode_gqa3_exact(
             k.as_const_ptr(),
@@ -65,6 +66,7 @@ pub fn attn_decode_exact(
             n_kv_head,
             n_kv,
             d_nkv.map_or(std::ptr::null(), ptr::<i32>),
+            d_row0.map_or(std::ptr::null(), ptr::<i32>),
             k_s1,
             k_s2,
             v_s1,
@@ -249,7 +251,7 @@ pub fn attn_decode(
 ) -> Result<()> {
     if fmt == KvFormat::F16 && nh == 3 * n_kv_head && n_kv < SPLIT_MIN_NKV {
         return attn_decode_exact(
-            k, v, q, bias, mask, out, n_kv_head, n_kv, d_nkv, st, scale, stream,
+            k, v, q, bias, mask, out, n_kv_head, n_kv, d_nkv, d_row0, st, scale, stream,
         );
     }
     attn_decode_split(
@@ -315,6 +317,176 @@ pub fn flash_prefill_gqa3(
             pos0_i,
             nh_i,
             hkv_i,
+            cap_i,
+            swa_i,
+            scale,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Eagerly load the PascalAttention v8 `__dp4a` cubin (fail-closed).
+/// Returns `true` when loaded and enabled.
+#[must_use]
+pub fn attn_v8_init() -> bool {
+    // SAFETY: only loads the embedded cubin and resolves function handles.
+    unsafe { inkwell_attn_v8_init() == 1 }
+}
+
+/// Release or retire any PascalAttention v8 packing workspace owned by `stream`.
+pub(crate) fn release_attn_v8_stream(stream: crate::sys::cudaStream_t) {
+    // SAFETY: safe for any CUDA stream handle about to be destroyed; never
+    // frees in-flight scratch before its recorded completion event signals.
+    unsafe { inkwell_attn_v8_release_stream(stream) };
+}
+
+/// Exact FP32 64x64-tiled prefill attention baseline (`pf_attn_wide_kernel`).
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "launch ABI mirrors the C signature"
+)]
+pub fn prefill_attn_wide_fp32(
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    q: &DeviceSlice,
+    bias: Option<&DeviceSlice>,
+    out: &DeviceSlice,
+    count: usize,
+    pos0: usize,
+    nh: usize,
+    kv_cap: usize,
+    swa_win: usize,
+    scale: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "prefill_attn_wide_fp32";
+    if count == 0 || nh == 0 || kv_cap == 0 {
+        return Err(invalid(ctx, "count, nh and kv_cap must be positive"));
+    }
+    let (c_i, pos0_i) = (dim(ctx, "count", count)?, dim(ctx, "pos0", pos0)?);
+    let (nh_i, cap_i) = (dim(ctx, "nh", nh)?, dim(ctx, "kv_cap", kv_cap)?);
+    let swa_i = dim(ctx, "swa_win", swa_win)?;
+    let b_ptr = bias.map_or(std::ptr::null(), ptr::<f32>);
+    // SAFETY: slices are live device buffers sized for the documented layout.
+    unsafe {
+        inkwell_prefill_attn_wide_fp32(
+            k.as_const_ptr(),
+            v.as_const_ptr(),
+            q.as_f32(),
+            b_ptr,
+            out.as_f32(),
+            c_i,
+            pos0_i,
+            nh_i,
+            cap_i,
+            swa_i,
+            scale,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// PascalAttention v8 `__dp4a` + `P_lo` residual prefill attention, ignoring
+/// `INKWELL_INK_ATTN_DP4A` so A/B tests and benchmarks can compare both paths.
+/// Returns `Ok(false)` when unavailable or unsupported.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "launch ABI mirrors the C signature"
+)]
+pub fn prefill_attn_wide_v8(
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    q: &DeviceSlice,
+    bias: Option<&DeviceSlice>,
+    out: &DeviceSlice,
+    count: usize,
+    pos0: usize,
+    nh: usize,
+    kv_cap: usize,
+    swa_win: usize,
+    scale: f32,
+    stream: &CudaStream,
+) -> Result<bool> {
+    let ctx = "prefill_attn_wide_v8";
+    if count == 0 || nh == 0 || kv_cap == 0 {
+        return Err(invalid(ctx, "count, nh and kv_cap must be positive"));
+    }
+    let (c_i, pos0_i) = (dim(ctx, "count", count)?, dim(ctx, "pos0", pos0)?);
+    let (nh_i, cap_i) = (dim(ctx, "nh", nh)?, dim(ctx, "kv_cap", kv_cap)?);
+    let swa_i = dim(ctx, "swa_win", swa_win)?;
+    let b_ptr = bias.map_or(std::ptr::null(), ptr::<f32>);
+    // SAFETY: slices are live device buffers sized for the documented layout.
+    let ok = unsafe {
+        inkwell_attn_v8_launch_ex(
+            k.as_const_ptr(),
+            v.as_const_ptr(),
+            q.as_f32(),
+            b_ptr,
+            out.as_f32(),
+            c_i,
+            pos0_i,
+            nh_i,
+            cap_i,
+            swa_i,
+            scale,
+            1,
+            stream.raw(),
+        ) != 0
+    };
+    check(ctx)?;
+    Ok(ok)
+}
+
+/// Wide prefill attention (`C > 32`): dispatches PascalAttention v8 when
+/// enabled, falling back cleanly to exact FP32 `pf_attn_wide_kernel`.
+///
+/// # Errors
+/// [`Error::Invalid`] on bad shapes, [`Error::Cuda`] on launch failure.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "launch ABI mirrors the C signature"
+)]
+pub fn prefill_attn_wide(
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    q: &DeviceSlice,
+    bias: Option<&DeviceSlice>,
+    out: &DeviceSlice,
+    count: usize,
+    pos0: usize,
+    nh: usize,
+    kv_cap: usize,
+    swa_win: usize,
+    scale: f32,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "prefill_attn_wide";
+    if count == 0 || nh == 0 || kv_cap == 0 {
+        return Err(invalid(ctx, "count, nh and kv_cap must be positive"));
+    }
+    let (c_i, pos0_i) = (dim(ctx, "count", count)?, dim(ctx, "pos0", pos0)?);
+    let (nh_i, cap_i) = (dim(ctx, "nh", nh)?, dim(ctx, "kv_cap", kv_cap)?);
+    let swa_i = dim(ctx, "swa_win", swa_win)?;
+    let b_ptr = bias.map_or(std::ptr::null(), ptr::<f32>);
+    // SAFETY: slices are live device buffers sized for the documented layout.
+    unsafe {
+        inkwell_prefill_attn_wide(
+            k.as_const_ptr(),
+            v.as_const_ptr(),
+            q.as_f32(),
+            b_ptr,
+            out.as_f32(),
+            c_i,
+            pos0_i,
+            nh_i,
             cap_i,
             swa_i,
             scale,

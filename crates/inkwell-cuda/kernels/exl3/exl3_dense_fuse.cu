@@ -62,50 +62,75 @@ struct HadNArgs {
     int k;
 };
 
-__global__ void inkwell_exl3_had_in_n(const HadNArgs a) {
-    extern __shared__ float sm[];
-    const int blk = blockIdx.x;
-    const int t = static_cast<int>(threadIdx.x);
-    const int base = blk * 128;
-    const int z = blockIdx.y;
-    float v = (base + t < a.k) ? a.x[z][base + t] * __half2float(__ushort_as_half(a.suh[z][base + t])) : 0.f;
-    sm[t] = v;
-    __syncthreads();
-    for (int s = 1; s < 128; s <<= 1) {
-        const float u = (t & s) ? sm[t - s] - sm[t] : sm[t] + sm[t + s];
-        __syncthreads();
-        sm[t] = u;
-        __syncthreads();
+// 128-point warp-shuffle Hadamard butterfly (4 elements/lane, 0 barriers),
+// bit-identical to the shared-memory butterfly.
+__device__ __forceinline__ void dense_had128_warp(float* __restrict__ v, int ebase) {
+#pragma unroll
+    for (int s = 1; s < 4; s <<= 1) {
+        float u[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            u[i] = (i & s) ? __fsub_rn(v[i ^ s], v[i]) : __fadd_rn(v[i], v[i ^ s]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = u[i];
     }
-    if (base + t < a.k) a.xh[z][base + t] = sm[t] * 0.08838834764831845f;  // 1/sqrt(128)
+#pragma unroll
+    for (int s = 4; s < 128; s <<= 1) {
+        const int mask = s >> 2;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[i], mask);
+            v[i] = ((ebase + i) & s) ? __fsub_rn(o, v[i]) : __fadd_rn(v[i], o);
+        }
+    }
 }
 
-// Dense fused GEMV whose 3/3.5/4-bit streams use the CH2 core (master :6638,
-// pw16 layout dropped). Grid (ceil(tn/8), nky); y receives the final
-// had_out-applied row.
-__global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2(
+__global__ void inkwell_exl3_had_in_n(const HadNArgs a) {
+    const int blk = blockIdx.x;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int base = blk * 128 + lane * 4;
+    const int z = blockIdx.y;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = base + i;
+        v[i] = (idx < a.k) ? a.x[z][idx] * __half2float(__ushort_as_half(a.suh[z][idx])) : 0.f;
+    }
+    dense_had128_warp(v, lane * 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = base + i;
+        if (idx < a.k) a.xh[z][idx] = v[i] * 0.08838834764831845f;  // 1/sqrt(128)
+    }
+}
+
+// Rate-specialized dense fused GEMV + warp-shuffle Hadamard epilogue:
+// templating on KK removes the 6 dead switch branches and allows
+// launch_bounds(256, 4) (<= 64 regs/thread, 4 blocks = 32 warps/SM on sm_61).
+template <int KK>
+__global__ void __launch_bounds__(256, 4) inkwell_exl3_gemv_sf_ch2_k(
                                        const uint32_t* __restrict__ trel,
                                        const float* __restrict__ xh,
                                        const uint16_t* __restrict__ svh,
                                        float* __restrict__ y,
                                        float* __restrict__ t,
                                        int* __restrict__ ctr,
-                                       int tk, int tn, int ka, int halfk) {
+                                       int tk, int tn) {
     const int n = tn * 16;
     const int tkc = (tk + gridDim.y - 1) / gridDim.y;
     const int tk_lo = blockIdx.y * tkc;
     const int tk_hi = min(tk_lo + tkc, tk);
-    const int kk = ka * 2 + halfk;
+    constexpr bool USE_CH2 = (KK >= 6 && KK != 10);
     __shared__ __align__(16) float xs[SGEMV_DENSE_MAXK];
     __shared__ float red[8];
     __shared__ unsigned int ticket;
-    __shared__ float strip[128];
+    __shared__ __align__(16) float strip[128];
     const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
     float sxl = 0.f;
     for (int e = e_lo + static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
         const float v = xh[e];
         sxl += v;
-        if (kk >= 6 && kk <= 8) {
+        if constexpr (USE_CH2) {
             const int r = e & 15;
             xs[(e & ~15) + ((r & 7) >> 1) * 4 + (r & 1) + ((r & 8) ? 2 : 0)] = v;
         } else {
@@ -122,18 +147,14 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2(
     const int tn_i = blockIdx.x * 8 + (static_cast<int>(threadIdx.x) >> 5);
     const bool live = tn_i < tn;
     float a0 = 0.f, a1 = 0.f;
-    if (tk_hi > tk_lo && tn_i < tn) {
-        switch (kk) {
-            case 3:  sgemv_run<1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 4:  sgemv_run<2, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 5:  sgemv_run<2, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 6:  ch2_run_impl<3, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 7:  ch2_run_impl<3, 1, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 8:  ch2_run_impl<4, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 10: sgemv_run<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 12: sgemv_run<6, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            default: __trap();
-        }
+    if (tk_hi > tk_lo && live) {
+        if constexpr (KK == 3) sgemv_run<1, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1);
+        else if constexpr (KK == 4) sgemv_run<2, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1);
+        else if constexpr (KK == 5) sgemv_run<2, 1>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1);
+        else if constexpr (KK == 6) ch2_run_impl<3, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1);
+        else if constexpr (KK == 7) ch2_run_impl<3, 1, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1);
+        else if constexpr (KK == 8) ch2_run_impl<4, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1);
+        else if constexpr (KK == 10) sgemv_run<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1);
     }
     a0 += __shfl_xor_sync(0xffffffffu, a0, 1); a1 += __shfl_xor_sync(0xffffffffu, a1, 1);
     a0 += __shfl_xor_sync(0xffffffffu, a0, 2); a1 += __shfl_xor_sync(0xffffffffu, a1, 2);
@@ -174,20 +195,17 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2(
         }
         __syncthreads();
     }
-    {
-        const int c = blockIdx.x * 128 + static_cast<int>(threadIdx.x);
-        const bool live128 = static_cast<int>(threadIdx.x) < 128;
-        for (int s = 1; s < 128; s <<= 1) {
-            const float u = !live128 ? 0.f
-                : (static_cast<int>(threadIdx.x) & s) ? strip[static_cast<int>(threadIdx.x) - s] - strip[static_cast<int>(threadIdx.x)]
-                                                      : strip[static_cast<int>(threadIdx.x)] + strip[static_cast<int>(threadIdx.x) + s];
-            __syncthreads();
-            if (live128) strip[static_cast<int>(threadIdx.x)] = u;
-            __syncthreads();
-        }
-        if (live128 && c < n) {
-            y[c] = strip[static_cast<int>(threadIdx.x)] * 0.08838834764831845f
-                 * __half2float(__ushort_as_half(svh[c]));
+    if (static_cast<int>(threadIdx.x) < 32) {
+        const float4 sv = *reinterpret_cast<const float4*>(&strip[lane * 4]);
+        float v[4] = {sv.x, sv.y, sv.z, sv.w};
+        dense_had128_warp(v, lane * 4);
+        const int c0 = blockIdx.x * 128 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = c0 + i;
+            if (c < n) {
+                y[c] = v[i] * 0.08838834764831845f * __half2float(__ushort_as_half(svh[c]));
+            }
         }
     }
 }
@@ -216,7 +234,7 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_batchf(const GemvSfBatc
     __shared__ __align__(16) float xs[SGEMV_DENSE_MAXK];
     __shared__ float red[8];
     __shared__ unsigned int ticket;
-    __shared__ float strip[128];
+    __shared__ __align__(16) float strip[128];
     const int e_lo = tk_lo * 16, e_hi = tk_hi * 16;
     float sxl = 0.f;
     for (int e = e_lo + static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
@@ -291,20 +309,17 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_batchf(const GemvSfBatc
         }
         __syncthreads();
     }
-    {
-        const int c = bx * 128 + static_cast<int>(threadIdx.x);
-        const bool live128 = static_cast<int>(threadIdx.x) < 128;
-        for (int s = 1; s < 128; s <<= 1) {
-            const float u = !live128 ? 0.f
-                : (static_cast<int>(threadIdx.x) & s) ? strip[static_cast<int>(threadIdx.x) - s] - strip[static_cast<int>(threadIdx.x)]
-                                                      : strip[static_cast<int>(threadIdx.x)] + strip[static_cast<int>(threadIdx.x) + s];
-            __syncthreads();
-            if (live128) strip[static_cast<int>(threadIdx.x)] = u;
-            __syncthreads();
-        }
-        if (live128 && c < n) {
-            y[c] = strip[static_cast<int>(threadIdx.x)] * 0.08838834764831845f
-                 * __half2float(__ushort_as_half(svh[c]));
+    if (static_cast<int>(threadIdx.x) < 32) {
+        const float4 sv = *reinterpret_cast<const float4*>(&strip[lane * 4]);
+        float v[4] = {sv.x, sv.y, sv.z, sv.w};
+        dense_had128_warp(v, lane * 4);
+        const int c0 = bx * 128 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = c0 + i;
+            if (c < n) {
+                y[c] = v[i] * 0.08838834764831845f * __half2float(__ushort_as_half(svh[c]));
+            }
         }
     }
 }
@@ -328,7 +343,7 @@ extern "C" void inkwell_dense_had_in_n(const float* const* x, const uint16_t* co
         a.suh[z] = nullptr;
         a.xh[z] = nullptr;
     }
-    inkwell_exl3_had_in_n<<<dim3(static_cast<unsigned>(k / 128), static_cast<unsigned>(n)), 128, 512,
+    inkwell_exl3_had_in_n<<<dim3(static_cast<unsigned>(k / 128), static_cast<unsigned>(n)), 32, 0,
                              static_cast<cudaStream_t>(stream)>>>(a);
 }
 
@@ -348,8 +363,8 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2_dual_ka4(
     __shared__ __align__(16) float xs1[SGEMV_DENSE_MAXK];
     __shared__ float red0[8];
     __shared__ float red1[8];
-    __shared__ float strip0[128];
-    __shared__ float strip1[128];
+    __shared__ __align__(16) float strip0[128];
+    __shared__ __align__(16) float strip1[128];
     const int e_hi = tk * 16;
     float s0 = 0.f, s1 = 0.f;
     for (int e = static_cast<int>(threadIdx.x); e < e_hi; e += 256) {
@@ -404,31 +419,23 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_sf_ch2_dual_ka4(
         strip1[scol + 8] = fmaf(kinv, b1, off1);
     }
     __syncthreads();
-    const int c = blockIdx.x * 128 + static_cast<int>(threadIdx.x);
-    const bool live128 = static_cast<int>(threadIdx.x) < 128;
-    for (int s = 1; s < 128; s <<= 1) {
-        const bool hi = live128 && ((static_cast<int>(threadIdx.x) & s) != 0);
-        float u0 = 0.f, u1 = 0.f;
-        if (live128) {
-            const int t = static_cast<int>(threadIdx.x);
-            const float a = strip0[hi ? t - s : t];
-            const float b = strip0[hi ? t : t + s];
-            u0 = hi ? a - b : a + b;
-            const float c0 = strip1[hi ? t - s : t];
-            const float d0 = strip1[hi ? t : t + s];
-            u1 = hi ? c0 - d0 : c0 + d0;
+    // Warp 0 and warp 1 run the two 128-point Hadamard butterflies in parallel
+    // with zero barriers (bit-identical to the 14-barrier shared-memory loop).
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    if (warp < 2) {
+        const float* src = (warp == 0) ? strip0 : strip1;
+        float* dst = (warp == 0) ? y0 : y1;
+        const float4 sv = *reinterpret_cast<const float4*>(&src[lane * 4]);
+        float v[4] = {sv.x, sv.y, sv.z, sv.w};
+        dense_had128_warp(v, lane * 4);
+        const int c0 = blockIdx.x * 128 + lane * 4;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = c0 + i;
+            if (c < n) {
+                dst[c] = v[i] * 0.08838834764831845f * __half2float(__ushort_as_half(svh[c]));
+            }
         }
-        __syncthreads();
-        if (live128) {
-            strip0[static_cast<int>(threadIdx.x)] = u0;
-            strip1[static_cast<int>(threadIdx.x)] = u1;
-        }
-        __syncthreads();
-    }
-    if (live128 && c < n) {
-        const float sv = __half2float(__ushort_as_half(svh[c]));
-        y0[c] = strip0[static_cast<int>(threadIdx.x)] * 0.08838834764831845f * sv;
-        y1[c] = strip1[static_cast<int>(threadIdx.x)] * 0.08838834764831845f * sv;
     }
 }
 
@@ -437,9 +444,19 @@ extern "C" void inkwell_dense_gemv_sf_ch2(const uint32_t* trel, const float* xh,
                                           int* ctr, int tk, int tn, int ka, int halfk,
                                           int nky, void* stream) {
     const int nb = (tn + 7) / 8;
-    dim3 gsz(static_cast<unsigned>(nb), static_cast<unsigned>(nky), 1);
-    inkwell_exl3_gemv_sf_ch2<<<gsz, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        trel, xh, svh, y, t, ctr, tk, tn, ka, halfk);
+    const dim3 gsz(static_cast<unsigned>(nb), static_cast<unsigned>(nky), 1);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int kk = ka * 2 + halfk;
+    switch (kk) {
+        case 3:  inkwell_exl3_gemv_sf_ch2_k<3><<<gsz, 256, 0, st>>>(trel, xh, svh, y, t, ctr, tk, tn); break;
+        case 4:  inkwell_exl3_gemv_sf_ch2_k<4><<<gsz, 256, 0, st>>>(trel, xh, svh, y, t, ctr, tk, tn); break;
+        case 5:  inkwell_exl3_gemv_sf_ch2_k<5><<<gsz, 256, 0, st>>>(trel, xh, svh, y, t, ctr, tk, tn); break;
+        case 6:  inkwell_exl3_gemv_sf_ch2_k<6><<<gsz, 256, 0, st>>>(trel, xh, svh, y, t, ctr, tk, tn); break;
+        case 7:  inkwell_exl3_gemv_sf_ch2_k<7><<<gsz, 256, 0, st>>>(trel, xh, svh, y, t, ctr, tk, tn); break;
+        case 8:  inkwell_exl3_gemv_sf_ch2_k<8><<<gsz, 256, 0, st>>>(trel, xh, svh, y, t, ctr, tk, tn); break;
+        case 10: inkwell_exl3_gemv_sf_ch2_k<10><<<gsz, 256, 0, st>>>(trel, xh, svh, y, t, ctr, tk, tn); break;
+        default: break;
+    }
 }
 
 extern "C" void inkwell_dense_gemv_sf_ch2_dual_ka4(const uint32_t* trel, const float* xh0,

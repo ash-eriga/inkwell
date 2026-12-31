@@ -58,7 +58,7 @@ pub fn mix_ptrs(
                 e,
                 r,
                 scale,
-                if qc == 1 { 9 } else { 3 },
+                1,
                 u32::try_from(qc).unwrap_or(1),
                 stream.raw(),
             ) == 0
@@ -137,7 +137,7 @@ pub fn mix_ptrs_dev(
                 out.as_f32(),
                 e,
                 scale,
-                if qc == 1 { 9 } else { 3 },
+                1,
                 u32::try_from(qc).unwrap_or(1),
                 stream.raw(),
             ) != 0;

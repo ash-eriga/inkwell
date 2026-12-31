@@ -13,8 +13,10 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::{exl3, sys, DeviceSlice};
 
 use super::ffi::inkwell_prefill_mix;
-use super::helpers::{fused_dev_pager, FUSED_MOE};
+use super::helpers::FUSED_MOE;
+use super::residency::HostBacking;
 pub(super) use super::chunk_pool::PoolCache;
+use super::chunk_sets::ChunkSet;
 use super::scratch::{alloc_bytes, alloc_f32};
 use super::weights::{erng, Exl3W};
 use super::InklingEngine;
@@ -29,6 +31,11 @@ pub(super) fn cp_add(i: usize, t: Instant) {
 pub(super) const EMB: usize = 2304;
 pub(super) const BANK_SLOTS: usize = 8;
 pub(super) const MOE_STAGE_SLOTS: usize = 32;
+/// Elements needed in `xh_dense` for `exl3::gemm_pf` to take the `dp4a` path
+/// (`m * k * (4 + 1 + 0.25)` bytes = `m * (k + k/4 + k/16)` f32s).
+pub(super) const fn dp4a_xh_elems(c: usize, k: usize) -> usize {
+    c * (k + k / 4 + k / 16)
+}
 pub(super) fn moe_nc(c: usize) -> usize {
     if c <= 40 {
         4
@@ -71,13 +78,15 @@ pub(super) struct ChunkScratch {
     pub(super) dn_all: DeviceSlice,
     pub(super) xh_rows: DeviceSlice,
     pub(super) t_rows: DeviceSlice,
-    pub(super) hid_rows: DeviceSlice,
     pub(super) stage: Option<DeviceSlice>,
     pub(super) stage_slots: usize,
     pub(super) stage_buf_bytes: usize,
     pub(super) gate_all: DeviceSlice,
     pub(super) moe_out: DeviceSlice,
     pub(super) loopcd_snap: Option<DeviceSlice>,
+    /// State set that is not selected (see `chunk_sets`).
+    pub(super) alt: ChunkSet,
+    pub(super) active_set: usize,
     pub(super) bytes: usize,
 }
 
@@ -92,7 +101,7 @@ pub(super) trait ChunkDevice {
     fn free(&mut self, slice: DeviceSlice);
 }
 
-struct CudaDevice;
+pub(super) struct CudaDevice;
 
 impl ChunkDevice for CudaDevice {
     fn alloc_f32(&mut self, n: usize) -> Result<DeviceSlice> {
@@ -147,12 +156,8 @@ impl<D: ChunkDevice> Drop for AllocTx<'_, D> {
 }
 
 impl ChunkScratch {
-    /// Chunk scratch for the configured size, or `None` when the device
-    /// cannot fit it so the engine can fall back to serial prefill.
-    pub(super) fn try_alloc(c: usize, hidden_loopcd: bool) -> Option<Self> {
-        Self::try_alloc_with(c, hidden_loopcd, &mut CudaDevice)
-    }
-
+    /// Chunk scratch for `c` tokens, or `None` when the device cannot fit it.
+    /// The expert staging arena is attached separately (`chunk_reserve`).
     pub(super) fn try_alloc_with<D: ChunkDevice>(
         c: usize,
         hidden_loopcd: bool,
@@ -173,46 +178,60 @@ impl ChunkScratch {
         let max_groups = max_pad_rows;
         let meta_bytes = max_pad_rows * 4 + 6 * max_pad_rows * 8 + 3 * max_groups * 32 + 64;
         let mut tx = AllocTx::new(dev);
+        // Attention scratch (`in0..in2`, `q_proj..bias`) and MoE scratch
+        // (`x_batch`, `xh_rows`, `t_rows`) have strictly disjoint lifetimes
+        // inside each visit. Aliasing them permanently shrinks ChunkScratch
+        // by ~55 MB at c=256 (+~26 resident experts) with zero invalidation.
+        let x_batch = tx.f32((max_pad_rows * EMB).max(c * (24 * 1025 + 64)))?;
+        let xh_rows = tx.f32((max_pad_rows * EMB).max(c * (3072 + 1024 + 1024 + 384 + 3072 + 3072 + 2304 + 4096 + 3072)))?;
+        let t_rows = tx.f32((max_pad_rows * EMB).max(c * 3 * EMB))?;
+        let mut xh_off = 0usize;
+        let mut take_xh = |elems: usize| -> DeviceSlice {
+            let s = slab(&xh_rows, xh_off, elems);
+            xh_off += elems;
+            s
+        };
         let mut sl = Self {
             c,
             max_rows,
             max_pad_rows,
             cur: tx.f32(emb)?,
             prelude: tx.f32(emb)?,
-            in0: tx.f32(emb)?,
-            in1: tx.f32(emb)?,
-            in2: tx.f32(emb)?,
+            in0: slab(&t_rows, 0, emb),
+            in1: slab(&t_rows, emb, emb),
+            in2: slab(&t_rows, 2 * emb, emb),
             fcur: tx.f32(emb)?,
             fcur_n: tx.f32(emb)?,
             msgs: tx.f32(c * 4 * EMB)?,
             bank: tx.f32(BANK_SLOTS * emb)?,
             bank_outs: tx.f32(2 * emb)?,
-            q_proj: tx.f32(c * 3072)?,
-            k_proj: tx.f32(c * 1024)?,
-            v_proj: tx.f32(c * 1024)?,
-            r_proj: tx.f32(c * 384)?,
-            gate_lin: tx.f32(c * 3072)?,
-            attn_out: tx.f32(c * 3072)?,
-            wo_out: tx.f32(c * 2304)?,
-            xh_dense: tx.f32(c * 3072)?,
-            t_dense: tx.f32(c * 3072)?,
-            dynkv: tx.f32(c * 64)?,
-            bias: tx.f32(c * 24 * 1025)?,
+            q_proj: take_xh(c * 3072),
+            k_proj: take_xh(c * 1024),
+            v_proj: take_xh(c * 1024),
+            r_proj: take_xh(c * 384),
+            gate_lin: take_xh(c * 3072),
+            attn_out: take_xh(c * 3072),
+            wo_out: take_xh(c * 2304),
+            xh_dense: take_xh(c * 4096),
+            t_dense: take_xh(c * 3072),
+            dynkv: slab(&x_batch, c * 24 * 1025, c * 64),
+            bias: slab(&x_batch, 0, c * 24 * 1025),
             tau: tx.f32(c)?,
             logits: tx.f32(c * 128)?,
             route_out: tx.f32(c * 16)?,
-            x_batch: tx.f32(max_pad_rows * EMB)?,
+            x_batch,
             meta: tx.bytes(meta_bytes)?,
             dn_all: tx.f32(max_rows * EMB)?,
-            xh_rows: tx.f32(max_pad_rows * EMB)?,
-            t_rows: tx.f32(max_pad_rows * EMB)?,
-            hid_rows: tx.f32(max_pad_rows * 1152)?,
+            xh_rows,
+            t_rows,
             stage: None,
             stage_slots: 0,
             stage_buf_bytes: 0,
             gate_all: tx.f32(4 * c * 64)?,
             moe_out: tx.f32(c * EMB)?,
             loopcd_snap: if hidden_loopcd { Some(tx.f32(emb)?) } else { None },
+            alt: ChunkSet::alloc_with(|n| tx.f32(n), c, hidden_loopcd)?,
+            active_set: 0,
             bytes: 0,
         };
         sl.bytes = sl.total_bytes();
@@ -222,17 +241,16 @@ impl ChunkScratch {
 
     fn total_bytes(&self) -> usize {
         [
-            self.cur, self.prelude, self.in0, self.in1, self.in2, self.fcur, self.fcur_n,
-            self.msgs, self.bank, self.bank_outs, self.q_proj, self.k_proj, self.v_proj,
-            self.r_proj, self.gate_lin, self.attn_out, self.wo_out, self.xh_dense,
-            self.t_dense, self.dynkv, self.bias, self.tau, self.logits, self.route_out,
-            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows, self.hid_rows,
+            self.cur, self.prelude, self.fcur, self.fcur_n,
+            self.msgs, self.bank, self.bank_outs, self.tau, self.logits, self.route_out,
+            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows,
             self.gate_all, self.moe_out,
         ]
         .iter()
         .map(DeviceSlice::len)
         .sum::<usize>()
             + self.loopcd_snap.map_or(0, |s| s.len())
+            + self.alt.slices().map(|s| s.len()).sum::<usize>()
             + self.stage.map_or(0, |s| s.len())
     }
 
@@ -246,25 +264,22 @@ impl ChunkScratch {
     pub(super) fn bytes(&self) -> usize {
         self.bytes
     }
-
-    pub(super) fn has_stage(&self) -> bool {
-        self.stage.is_some()
-    }
 }
 
 impl Drop for ChunkScratch {
     fn drop(&mut self) {
         for slice in [
-            self.cur, self.prelude, self.in0, self.in1, self.in2, self.fcur, self.fcur_n,
-            self.msgs, self.bank, self.bank_outs, self.q_proj, self.k_proj, self.v_proj,
-            self.r_proj, self.gate_lin, self.attn_out, self.wo_out, self.xh_dense,
-            self.t_dense, self.dynkv, self.bias, self.tau, self.logits, self.route_out,
-            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows, self.hid_rows,
+            self.cur, self.prelude, self.fcur, self.fcur_n,
+            self.msgs, self.bank, self.bank_outs, self.tau, self.logits, self.route_out,
+            self.x_batch, self.meta, self.dn_all, self.xh_rows, self.t_rows,
             self.gate_all, self.moe_out,
         ] {
             free_slice(slice);
         }
         if let Some(slice) = self.loopcd_snap {
+            free_slice(slice);
+        }
+        for slice in self.alt.slices() {
             free_slice(slice);
         }
         if let Some(slice) = self.stage {
@@ -286,10 +301,10 @@ impl InklingEngine {
     /// policy.
     pub(super) fn chunk_active(&self) -> bool {
         self.chunk.as_ref().is_some_and(|c| c.stage.is_some())
-            && fused_dev_pager()
             && FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && (self.pool.uses_dev_pager() || self.pool.is_paged())
             && self.pool.n_slots > 0
-            && self.pool.n_slots <= 2048
+            && self.pool.n_slots <= 3072
     }
 
     pub(super) fn prefill_step_len(&self) -> usize {
@@ -300,9 +315,13 @@ impl InklingEngine {
         }
     }
 
-    /// Chunked prefill entry point: processes `ids` in slices up to the
-    /// configured chunk size.
-    pub(super) fn prefill_chunked(&mut self, ids: &[u32]) -> Result<()> {
+    /// Chunked prefill entry point: processes `ids` in macro-blocks (or
+    /// single chunks) while polling `cancelled` between visits and blocks.
+    pub(super) fn prefill_chunked_interruptible(
+        &mut self,
+        ids: &[u32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let Some(mut ch) = self.chunk.take() else {
             return Err(Error::Invalid("chunk prefill scratch missing".into()));
         };
@@ -317,13 +336,32 @@ impl InklingEngine {
                 return Err(e);
             }
         };
-        let result = self.prefill_chunked_inner(&mut ch, ids, &mut cache);
+        let result = self.prefill_chunked_inner(&mut ch, ids, &mut cache, cancelled);
         let writeback = (|| -> Result<()> {
             self.stream.synchronize()?;
             self.pool.h2d.synchronize()?;
             // Prefill boundary: demote LFU counters to zero while keeping
             // the promoted residency, as the serial pager does after prefill.
             cache.decay();
+            if self.pool.is_paged() {
+                if let HostBacking::Paged(ph) = &mut self.pool.host {
+                    ph.pager.sync_from_pool(
+                        cache.cnt,
+                        cache.map,
+                        cache.slot_expert,
+                        cache.hits,
+                        cache.misses,
+                        cache.fill_bytes,
+                    );
+                }
+                if let Some(rows_bytes) = self.pool.paged_desc_rows_bytes() {
+                    Self::h2d(&mut self.up, &self.stream, &[(self.pool.desc_rows, rows_bytes)])?;
+                    self.stream.synchronize()?;
+                }
+                self.up.ring.reset();
+                self.down.reset();
+                return Ok(());
+            }
             let dp_bytes = cache.dp_bytes();
             let dp_dev = self.pool.dp.range(0, dp_bytes.len());
             let mut hm = [0u64; 2];
@@ -376,22 +414,9 @@ impl InklingEngine {
         ch: &mut ChunkScratch,
         ids: &[u32],
         cache: &mut PoolCache,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
-        let chunk_size = ch.c;
-        let cap = self.context_cap();
-        let limit = cap.min(self.cfg.ctx_train as usize);
-        for part in ids.chunks(chunk_size) {
-            let room = limit.saturating_sub(self.pos as usize);
-            if room == 0 {
-                return Err(Error::Invalid("context exhausted".into()));
-            }
-            if part.len() > room {
-                self.prefill_slice(ch, &part[..room], cache)?;
-                return Err(Error::Invalid("context exhausted".into()));
-            }
-            self.prefill_slice(ch, part, cache)?;
-        }
-        Ok(())
+        self.prefill_chunked_dispatch(ch, ids, cache, cancelled)
     }
 
 
@@ -454,11 +479,9 @@ impl InklingEngine {
         c: usize,
     ) -> Result<()> {
         let x_s = x.range(0, c * w.k * 4);
-        let xh = ch.xh_dense.range(0, c * w.k * 4);
         let t_s = ch.t_dense.range(0, c * w.n * 4);
         let out_s = out.range(0, c * w.n * 4);
-        exl3::had_in_pf(&x_s, &w.suh, &xh, c, w.k, &self.stream)?;
-        exl3::gemm_pf(&w.trel, &xh, &t_s, c, w.k, w.n, w.rate, &self.stream)?;
+        exl3::had_in_gemm_pf(&x_s, &w.suh, &w.trel, &ch.xh_dense, &t_s, c, w.k, w.n, w.rate, &self.stream)?;
         exl3::had_out_pf(&t_s, &w.svh, &out_s, c, w.n, &self.stream)
     }
 }

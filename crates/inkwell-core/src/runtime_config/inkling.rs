@@ -56,11 +56,16 @@ pub struct InklingCh2Policy {
 
 /// Attention switches.
 #[derive(Debug, Clone, Copy, Default)]
+#[expect(clippy::struct_excessive_bools, reason = "attention policy flags map directly to runtime env toggles")]
 pub struct InklingAttentionPolicy {
     /// Enabled when `INKWELL_ATTN_SPLIT` is set.
     pub attn_split: bool,
     /// Enabled when `INKWELL_SWA_DNK` is set.
     pub swa_dnk: bool,
+    /// Bounded sliding-window KV, enabled by default (`INKWELL_INK_SWA_BOUNDED=0` opts out).
+    pub swa_bounded: bool,
+    /// `PascalAttention` v8 `__dp4a` prefill attention (`INKWELL_INK_ATTN_DP4A=0` opts out).
+    pub attn_dp4a: bool,
 }
 
 /// Expert switches.
@@ -72,6 +77,10 @@ pub struct InklingExpertPolicy {
     pub fused: bool,
     /// Enabled when `INKWELL_FUSED_RING` is set.
     pub fused_ring: bool,
+    /// Direct-pinned `SmartMemory` cap in MiB for Inkling paged mode (`INKWELL_INK_SMART_PINNED_MB`).
+    /// `None` pins 768 MiB and page-locks hot slab experts in place when RAM above the reserve
+    /// exceeds 4 GiB; `Some(n)` pins exactly up to `n` with no in-place tier; `Some(0)` disables both.
+    pub smart_pinned_mib: Option<usize>,
 }
 
 /// Projection switches.
@@ -133,11 +142,17 @@ pub struct InklingConfigPolicy {
     pub kv_mode: InklingKvMode,
     /// K8V4 rotation and `PatternKV-V4` quality switches.
     pub kv_quality_policy: InklingKvQualityPolicy,
+    /// Layer-major multi-chunk prefill macro-block cap in chunks; 1 disables macro-blocking.
+    pub prefill_macro: usize,
+    /// Use pooled cross-chunk `dp4a` INT8 `MoE` GEMMs in macro-block prefill (`INKWELL_INK_PF_MOE_DP4A`).
+    pub pf_moe_dp4a: bool,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let present = |key| input.present(key);
-    let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=128)?.unwrap_or(128);
+    let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=256)?.unwrap_or(256);
+    let prefill_macro = input.bounded("INKWELL_INK_PREFILL_MACRO", 1..=64)?.unwrap_or(16);
+    let pf_moe_dp4a = input.switch_default_on("INKWELL_INK_PF_MOE_DP4A")?;
     let kv_key = "INKWELL_KV";
     let kv_mode = match input.0.get(OsStr::new(kv_key)).map(|raw| raw.to_str()) {
         None | Some(Some("" | "auto")) => InklingKvMode::Auto,
@@ -184,10 +199,13 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                     dev_pager: !present("INKWELL_NO_DEV_PAGER"),
                     fused: !present("INKWELL_NO_FUSED"),
                     fused_ring: present("INKWELL_FUSED_RING"),
+                    smart_pinned_mib: input.bounded("INKWELL_INK_SMART_PINNED_MB", 0..=usize::MAX)?,
                 },
                 attention_policy: InklingAttentionPolicy {
                     attn_split: present("INKWELL_ATTN_SPLIT"),
                     swa_dnk: present("INKWELL_SWA_DNK"),
+                    swa_bounded: input.switch_default_on("INKWELL_INK_SWA_BOUNDED")?,
+                    attn_dp4a: input.switch_default_on("INKWELL_INK_ATTN_DP4A")?,
                 },
                 ch2_policy: InklingCh2Policy {
                     ch2_nodn: present("INKWELL_CH2_NODN"),
@@ -215,5 +233,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                     kv_pkv,
                     kv_hv_rot: val_hadamard,
                 },
+                prefill_macro,
+                pf_moe_dp4a,
             })
 }

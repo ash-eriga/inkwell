@@ -304,6 +304,7 @@ impl InklingEngine {
                 8,
                 nkv_arg,
                 if use_dnk { Some(nkv_ref) } else { None },
+                if is_swa { Some(kvoff_ref) } else { None },
                 st,
                 ATTN_SCALE,
                 stream,

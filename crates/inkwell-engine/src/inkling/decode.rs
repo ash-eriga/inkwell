@@ -6,7 +6,8 @@ use super::profile::{T_HEAD, PROF_GPU, acc};
 use super::weights::{bf16_to_f32, erng, f32_bytes};
 use super::staging::{ST_ARG, ST_MIX, ST_MIX_SLICE, ST_VSCALAR, ST_VSLICE};
 use super::scratch::{position_fits_context, swa_window_start};
-use super::helpers::{fused_dev_pager, FUSED_MOE, f32s, rms_ng};
+use super::helpers::{FUSED_MOE, f32s, rms_ng};
+use super::residency::HostBacking;
 
 impl InklingEngine {
 
@@ -22,6 +23,7 @@ impl InklingEngine {
         if !position_fits_context(cap, self.cfg.ctx_train as usize, self.pos as usize) {
             return Err(Error::Invalid("context exhausted".into()));
         }
+        let swa_row = self.reserve_swa_rows(1)?;
         // embedding row -> f32 -> rms x tok_norm (host, once per token)
         let off = self.ws.embed_off + id as usize * 4608;
         let row = self
@@ -42,33 +44,48 @@ impl InklingEngine {
         self.bank_next = 0;
         self.bank_out_ix = 0;
 
-        // position scalar for the KV appends
-        let ipos = self.pos.to_le_bytes().to_vec();
+        // position scalars for the KV appends: full attention | SWA arena row
+        let mut ipos = self.pos.to_le_bytes().to_vec();
+        ipos.extend_from_slice(&u32::try_from(swa_row).unwrap_or(u32::MAX).to_le_bytes());
         Self::h2d(&mut self.up, &self.stream, &[(self.sc.pos_dev, ipos)])?;
 
-        // whole-token graph: all 48 visits and the head replay with one host
-        // launch (the full-logits head returns its logits via the pinned ring).
-        // Under LoopCD the SWA path must stay the legacy exact form: a capture
-        // forces the graph-stable split-attention path, which drifts logits.
-        if self.loopcd.is_none() && self.token_graph_ok() {
+        // whole-token graph: all 48 visits, LoopCD boundary/head, and argmax
+        // replay with one host launch. SWA stays exact via `d_row0` when LoopCD
+        // is active, preserving bit-identical logits.
+        if self.token_graph_ok() {
             return self.feed_token(head);
         }
 
         self.visit_loop(head)?;
 
+        // each head overlaps the last visit's deferred upkeep with its own
+        // GPU work; a headless token has nothing left to overlap
         let logits = match head {
             Head::Yes => Some(self.head()?),
             Head::Greedy => {
                 self.greedy_id = self.head_argmax()?;
                 None
             }
-            Head::No => None,
+            Head::No => {
+                if self.mtp.is_some() {
+                    self.head_mix_norm()?;
+                }
+                self.finish_deferred_experts();
+                None
+            }
         };
+        if let Some(mut mtp) = self.mtp.take() {
+            let tap = mtp.tap_buf;
+            let stride = mtp.max_b * 2304;
+            let res = mtp.ctx_append(&tap, stride, 1, &self.stream);
+            self.mtp = Some(mtp);
+            res?;
+        }
         // drain the pump before the next token reuses the ring slots: the
         // head paths synchronized the stream, so every pending readback has
         // fired; stateless feeds synchronize here instead (prefill is a few
         // tokens, so the syncs are noise)
-        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) {
+        if FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed) && !self.pool.is_paged() {
             if head == Head::No {
                 self.stream.synchronize()?;
             }
@@ -139,6 +156,12 @@ impl InklingEngine {
             } else {
                 false
             };
+            if let Some(mtp) = self.mtp.as_ref() {
+                if let Some(tap) = match v { 5 => Some(0usize), 23 => Some(1), 41 => Some(2), _ => None } {
+                    let dst = erng(&mtp.tap_buf, tap * mtp.max_b * 2304, 2304);
+                    self.d2d(&dst, &self.sc.cur, 2304)?;
+                }
+            }
             self.visit(layer, v, v, msgs)?;
             if pass > 0 && layer + 1 == self.cfg.loop_end {
                 self.loopcd_boundary(pass, head)?;
@@ -147,15 +170,7 @@ impl InklingEngine {
         Ok(())
     }
 
-    /// Whole-token graph path: launch (first token in a head variant: capture)
-    /// one graph holding all 48 visits plus the head tail, then replay it.
-    /// Three executables are cached — no head, greedy head (device argmax),
-    /// and full logits head (downloaded through the pinned ring). The graph
-    /// is captured once and replayed every token: the visit sequence is
-    /// deterministic (block-ring slots, mix tables and row pointers are pure
-    /// functions of the visit index), and the per-token values — the residual
-    /// row, the position and the live `n_kv`/`tau`/SWA window — flow through
-    /// device memory the graph reads at execution.
+    /// One device-resident token pass using whole-token graph capture/replay.
     ///
     /// # Errors
     /// CUDA failures or a corrupted scratch layout.
@@ -174,7 +189,13 @@ impl InklingEngine {
             self.token_mode = true;
             self.capturing_visit = true;
             let built = self.visit_loop(head).and_then(|()| match head {
-                Head::No => Ok(()),
+                Head::No => {
+                    if self.mtp.is_some() {
+                        self.head_mix_norm()
+                    } else {
+                        Ok(())
+                    }
+                }
                 Head::Greedy => self.capture_head_tail(),
                 Head::Yes => self.capture_head_logits(),
             });
@@ -204,29 +225,22 @@ impl InklingEngine {
             self.token_exec[graph_slot] = Some(exec);
             exec
         };
-        // one bulk H2D per token: every visit's mix table + scalars; the
-        // graph's kernels dereference their own slice, so the per-visit
-        // copies that used to serialize the token stream are gone. On the
-        // capture token this lands after end_capture and before the launch;
-        // the loop wrote the tables while capturing (nothing executed).
-        sys::memcpy_async(
-            self.mix_dev.as_ptr().cast(),
-            self.stage.src(ST_MIX).cast(),
-            48 * ST_MIX_SLICE,
-            sys::MEMCPY_H2D,
-            self.stream.raw(),
-        )?;
-        sys::memcpy_async(
-            self.tok_dev.as_ptr().cast(),
-            self.stage.src(ST_VSCALAR).cast(),
-            48 * ST_VSLICE,
-            sys::MEMCPY_H2D,
-            self.stream.raw(),
-        )?;
+        // Bulk H2D upload of per-visit mix tables and scalars before graph launch.
+        sys::memcpy_async(self.mix_dev.as_ptr().cast(), self.stage.src(ST_MIX).cast(),
+            48 * ST_MIX_SLICE, sys::MEMCPY_H2D, self.stream.raw())?;
+        sys::memcpy_async(self.tok_dev.as_ptr().cast(), self.stage.src(ST_VSCALAR).cast(),
+            48 * ST_VSLICE, sys::MEMCPY_H2D, self.stream.raw())?;
         sys::graph_launch(exec, self.stream.raw())?;
         // a replay skips the loop's host bookkeeping; the visit sequence is
         // deterministic, so the head's mix rows are the captured token's
         self.block_slots = self.token_slots.clone();
+        if let Some(mut mtp) = self.mtp.take() {
+            let tap = mtp.tap_buf;
+            let stride = mtp.max_b * 2304;
+            let res = mtp.ctx_append(&tap, stride, 1, &self.stream);
+            self.mtp = Some(mtp);
+            res?;
+        }
         // All graph variants reuse one pinned staging arena. Complete the
         // replay before the next token can overwrite or reset it.
         let logits = if head == Head::Yes {
@@ -246,14 +260,12 @@ impl InklingEngine {
         Ok(logits)
     }
 
-    /// The head tail captured into the whole-token graph: output mix, final
-    /// norm, unembed, softcap, device argmax, staged id readback. The
-    /// caller syncs and reads `ST_ARG` after the graph executes.
+    /// The head tail captured into the whole-token graph: LoopCD-aware
+    /// output mix, final norm, unembed, softcap, device argmax, staged id
+    /// readback. The caller syncs and reads `ST_ARG` after the graph executes.
     fn capture_head_tail(&mut self) -> Result<()> {
-        self.head_mix_norm()?;
-        self.head_unembed()?;
+        self.head_logits()?;
         let stream = &self.stream;
-        ink::softcap(&self.sc.logits, 201_088, self.cfg.softcap, stream)?;
         kernels::argmax_f32(
             &self.sc.logits,
             &self.sc.arg_id,
@@ -271,18 +283,17 @@ impl InklingEngine {
         )
     }
 
-    /// Head tail for the full-logits graph variant: output mix, final norm,
-    /// unembed, softcap into sc.logits. The caller downloads the logits
-    /// after the graph executes.
+    /// Head tail for the full-logits graph variant: LoopCD-aware output mix,
+    /// final norm, unembed, softcap into sc.logits. The caller downloads the
+    /// logits after the graph executes.
     fn capture_head_logits(&mut self) -> Result<()> {
-        self.head_mix_norm()?;
-        self.head_unembed()?;
-        ink::softcap(&self.sc.logits, 201_088, self.cfg.softcap, &self.stream)
+        self.head_logits()
     }
 
     /// Write the whole-token graph's per-visit scalar slices (tau | nkv |
-    /// kvoff) for the current position: the graph's queued scalar nodes
-    /// read pinned staging at execution, one 16 B slice per visit index.
+    /// kvoff | SWA append row) for the current position: the graph's queued
+    /// scalar nodes read pinned staging at execution, one 16 B slice per
+    /// visit index.
     fn stage_visit_scalars(&mut self) {
         let pos = self.pos;
         for (v, &(layer, _)) in self.visits.iter().enumerate() {
@@ -312,21 +323,27 @@ impl InklingEngine {
     /// bookkeeping or lives behind a device scalar, and the per-visit graph
     /// branch (whose event records would poison a capture) owns the visits.
     pub(super) fn token_graph_ok(&self) -> bool {
-        // the GPU-timeline profiler records events around each segment, which
-        // a captured graph cannot carry
-        !PROF_GPU.load(std::sync::atomic::Ordering::Relaxed)
-            && fused_dev_pager()
-            && self.pool.n_slots <= 2048
-            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs)
-            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.visit_graph)
-            && inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.token_graph)
+        let gp_ok = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|c| {
+            let gp = &c.inkling().graph_policy;
+            gp.graphs && gp.visit_graph && gp.token_graph
+        });
+        !PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) && self.pool.uses_dev_pager() && gp_ok
     }
 
     /// Output head: output mix, final norm, unembed gemv, softcap, D2H.
-    fn head(&mut self) -> Result<Vec<f32>> {
+    pub(super) fn head(&mut self) -> Result<Vec<f32>> {
         self.head_logits()?;
+        self.finish_deferred_experts();
         let pin = Self::d2h(&mut self.down, &self.stream, &[(&self.sc.logits, 200_058)])?;
         Ok(f32s(&pin.as_slice()[..200_058 * 4]))
+    }
+
+    /// Admit and promote the last paged visit's experts now, before a prefill
+    /// or verify pass can reuse the staging ring that still holds them.
+    pub(super) fn finish_deferred_experts(&mut self) {
+        if let HostBacking::Paged(ph) = &mut self.pool.host {
+            ph.finish_deferred();
+        }
     }
 
     /// Output head up to the softcapped logits on device.
@@ -415,31 +432,21 @@ impl InklingEngine {
     /// `cur_h` on device.
     fn head_mix_norm(&mut self) -> Result<()> {
         let rows = self.mix_rows();
-        self.head_mix_norm_rows(&rows)
+        self.head_mix_norm_rows(&rows)?;
+        if let Some(mtp) = self.mtp.as_ref() {
+            let dst = erng(&mtp.tap_buf, 3 * mtp.max_b * 2304, 2304);
+            self.d2d(&dst, &self.sc.cur_h, 2304)?;
+        }
+        Ok(())
     }
 
     fn head_mix_norm_rows(&self, rows: &[*const f32]) -> Result<()> {
         let (out_query_off, _) = self.ws.g_output_query();
         let (out_norm_off, _) = self.ws.g_out_norm();
-        ink::mix_ptrs(
-            rows,
-            &erng(&self.ws.glue_dev, out_query_off, 2304),
-            &self.sc.cur_h,
-            2304,
-            rows.len(),
-            1,
-            1.0 / (2304f32).sqrt(),
-            &self.stream,
-        )?;
-        kernels::rmsnorm_f32(
-            &self.sc.cur_h,
-            &erng(&self.ws.glue_dev, out_norm_off, 2304),
-            &self.sc.cur_h,
-            1,
-            2304,
-            1e-6,
-            &self.stream,
-        )
+        ink::mix_ptrs(rows, &erng(&self.ws.glue_dev, out_query_off, 2304), &self.sc.cur_h,
+            2304, rows.len(), 1, 1.0 / (2304f32).sqrt(), &self.stream)?;
+        kernels::rmsnorm_f32(&self.sc.cur_h, &erng(&self.ws.glue_dev, out_norm_off, 2304),
+            &self.sc.cur_h, 1, 2304, 1e-6, &self.stream)
     }
 
     /// Output head with the argmax taken on device (one 8 B readback instead
@@ -454,13 +461,14 @@ impl InklingEngine {
             self.head_mix_norm()?;
             self.run_seg(u32::MAX, |s| s.seg_head_build(200_058))?;
         }
+        self.finish_deferred_experts();
         self.stream.synchronize()?;
         let arg = self.stage.read_f32(ST_ARG, 1);
         acc(&T_HEAD, tp);
         Ok(f32::to_bits(arg[0]))
     }
 
-    fn loopcd_boundary(&mut self, pass: u32, head: Head) -> Result<()> {
+    pub(super) fn loopcd_boundary(&mut self, pass: u32, head: Head) -> Result<()> {
         let Some(s) = &self.loopcd else { return Ok(()); };
         let hidden = s.cfg.mode == crate::loopcd::Mode::Hidden;
         if pass == s.cfg.reference + 1 {

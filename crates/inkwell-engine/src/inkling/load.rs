@@ -4,16 +4,22 @@ use inkwell_core::{Error, InklingConfig, Result};
 use inkwell_cuda::{inkling as ink, sys, CudaEvent, CudaStream, DeviceSlice, PinnedRing};
 use inkwell_st::ModelDir;
 use super::{InklingEngine, LoopCd};
-use super::ffi::{inkwell_moe_ch2_init, inkwell_aux_init};
+use super::ffi::{inkwell_moe_ch2_init, inkwell_aux_init, inkwell_attn_v8_init};
 use super::profile::{PROF, PROF_GPU};
 use super::weights::{bf16_to_f32, f32_bytes, Exl3W, drop_shard_cache, Up, LayerGlue, Ws, GLUE_TAIL, rd_bf16, rd_f32, rd_packed, transpose_taps};
 use super::tokenizer::load_tokenizer;
 use super::staging::{ST_TOTSIZE, Stage};
-use super::scratch::{build_kv, select_kv_format, alloc_bytes};
+use super::scratch::{build_kv, select_kv_format};
 use super::owned::OwnedAllocs;
 use super::residency::ExpertPool;
+use super::paged_host::required_host_bytes;
+use super::expert_copy::CacheDrop;
 use super::chunk::ChunkScratch;
-use super::helpers::{FUSED_MOE, CH2_MOE};
+use super::helpers::{fused_dev_pager, FUSED_MOE, CH2_MOE};
+use crate::expert_fill::{
+    select_host_mode, should_drop_shard_cache, should_stream_drop_shard_cache, HostModeRequest,
+    InklingHostMode,
+};
 
 impl InklingEngine {
     /// Load the checkpoint at `dir` (rexl3 safetensors + sidecar GGUF
@@ -55,11 +61,12 @@ impl InklingEngine {
         sys::init(0)?;
         let mut mem = OwnedAllocs::new();
         let stream = CudaStream::new()?;
-        // eager CH2 module init: the selftest allocates and synchronizes,
-        // which is illegal inside the per-visit graph captures later
+        // Eagerly load CH2, aux, and speculative verify NVCC modules before
+        // expert pool sizing and CUDA graph capture.
         CH2_MOE.store(unsafe { inkwell_moe_ch2_init() } == 1, std::sync::atomic::Ordering::Relaxed);
-        // eager aux module init (decode mix + rmsnorm_mul3 nvcc kernels)
         unsafe { inkwell_aux_init() };
+        unsafe { inkwell_attn_v8_init() };
+        let spec_cubin = inkwell_cuda::inkling::spec::spec_cubin_init();
         let mut up = Up::new(CudaStream::new()?)?;
         let md = ModelDir::open(dir)?;
         if md.experts.is_empty() {
@@ -352,7 +359,6 @@ impl InklingEngine {
         let loopcd_bytes = loopcd.as_ref().map_or(0, |s| {
             s.snapshot.len() + s.logits.len() + s.weight.len() + s.mask.as_ref().map_or(0, DeviceSlice::len)
         });
-
         // ---- expert pool: pinned host blobs + VRAM LFU slots. Queried after
         // every fixed allocation so the pool takes exactly the free VRAM that
         // is left. Pinned blobs replace the per-projection zero-copy reads:
@@ -368,30 +374,53 @@ impl InklingEngine {
         let prefix = super::prefix::Checkpoint::new(prefix_bytes)?;
         let prefix_bytes = prefix.bytes();
         let hidden_loopcd = loopcd.as_ref().is_some_and(|s| s.cfg.mode == crate::loopcd::Mode::Hidden);
-        let mut chunk = if prefill_chunk > 0 {
-            ChunkScratch::try_alloc(prefill_chunk, hidden_loopcd)
-        } else {
-            None
+        let prefill_chunk = match inkwell_core::runtime_config::RuntimeConfig::global() {
+            Ok(cfg) => cfg.inkling().prefill_chunk,
+            Err(_) => 0,
         };
-        let pool = ExpertPool::load(&md, &mut mem)?;
-        if let Some(ch) = chunk.as_mut() {
-            let max_stride = pool.strides.iter().copied().max().unwrap_or(256).max(256);
-            let stage_slots = super::chunk::MOE_STAGE_SLOTS;
-            let per_buf = stage_slots / 2;
-            // ChunkScratch owns and frees this buffer in its Drop, so it is
-            // deliberately not tracked in `mem`.
-            if let Ok(stage) = alloc_bytes(stage_slots * max_stride) {
-                ch.set_stage(stage, stage_slots, per_buf * max_stride);
+        // Reserved before the pool is sized. ChunkScratch frees its buffers in
+        // its own Drop, so they are deliberately not tracked in `mem`.
+        let spec_shape = super::spec::SpecShape {
+            max_ctx,
+            n_visits: cfg.n_visits() as usize,
+            has_loopcd: loopcd.is_some(),
+            has_ref_logits: loopcd.is_some() && !hidden_loopcd,
+        };
+        let super::spec::SpecReserve { cfg: spec_cfg, mtp, spec, bytes: spec_bytes } =
+            super::spec::reserve_spec(dir, spec_shape, spec_cubin, &mut up)?;
+        let chunk = if prefill_chunk > 0 { super::chunk_reserve::reserve(&md, prefill_chunk, hidden_loopcd)? } else { None };
+        let required_host = required_host_bytes(&md)?;
+        let shard_bytes = md.shard_bytes();
+        let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
+        let resources = runtime.resources();
+        let host_ram_preload = matches!(runtime.setting("INKWELL_Q4_HOST_RAM_PRELOAD"), Some(inkwell_core::runtime_config::RuntimeSetting::Switch(true)));
+        let available = crate::smart_mem::available_bytes();
+        let host_reserve = resources.host_ram_reserve_mib.saturating_mul(1 << 20);
+        let host_mode = select_host_mode(required_host, available, resources, HostModeRequest { preload: host_ram_preload, dev_pager: fused_dev_pager() });
+        let stream_drop_cache = should_stream_drop_shard_cache(available, required_host, shard_bytes, host_reserve);
+        // Drop dense weight shard pages before loading experts so the 1.65 GiB
+        // dense page cache never stacks on top of expert buffers.
+        if host_mode == InklingHostMode::Paged || stream_drop_cache {
+            for i in 0..md.shard_count() {
+                let _ = md.drop_shard_pages(i);
             }
+            drop_shard_cache(dir);
         }
-        let chunk = chunk.filter(ChunkScratch::has_stage);
+        let cache_drop = if stream_drop_cache { CacheDrop::Stream } else { CacheDrop::Keep };
+        let pool = ExpertPool::load(md, &mut mem, host_mode, cache_drop)?;
         let chunk_bytes = chunk.as_ref().map_or(0, ChunkScratch::bytes);
-        // Drop the shard page cache after the last expert is pinned.
-        drop_shard_cache(dir);
+        // `ExpertPool::load` closes `md` in Pinned mode before returning, and
+        // retains it with `Advice::Random` in Paged mode. Release any leftover
+        // clean shard page-cache pages unless ample spare RAM remains.
+        if host_mode == InklingHostMode::Paged
+            || stream_drop_cache
+            || should_drop_shard_cache(crate::smart_mem::available_bytes(), host_reserve)
+        {
+            drop_shard_cache(dir);
+        }
         let pool_cache_bytes = pool.cache.len();
         let pool_host_bytes = pool.total_host_bytes();
         let visits_vec: Vec<(u32, u32)> = cfg.visits().collect();
-
         let eng = Self {
             cfg,
             loopcd,
@@ -411,6 +440,7 @@ impl InklingEngine {
             kv_hk_rot,
             kv_hv_rot,
             kv_pkv,
+            swa_base: 0,
             kv_cap: kv.kv_cap,
             kv_k: kv.kv_k,
             kv_v: kv.kv_v,
@@ -421,6 +451,11 @@ impl InklingEngine {
             kv_conv,
             sc,
             chunk,
+            spec,
+            spec_cfg,
+            ngram: super::ngram::NgramDrafter::new(),
+            mtp,
+            model_dir: dir.to_path_buf(),
             conv_a,
             conv_f,
             tokenizer: std::sync::Arc::new(tokenizer),
@@ -442,7 +477,7 @@ impl InklingEngine {
             bank_out_active: None,
             bank_next: 0,
             visits: visits_vec,
-            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes + chunk_bytes,
+            vram_bytes: kv_bytes + scratch_bytes + pool_cache_bytes + loopcd_bytes + prefix_bytes + chunk_bytes + spec_bytes,
             pinned_bytes: pool_host_bytes,
             ev_t0: CudaEvent::timing()?,
             ev_t1: CudaEvent::timing()?,

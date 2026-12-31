@@ -212,6 +212,20 @@ impl ModelDir {
         &self.tensors
     }
 
+    /// Number of mapped safetensors shards in this checkpoint.
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Total mapped byte length across all safetensors shards.
+    #[must_use]
+    pub fn shard_bytes(&self) -> usize {
+        self.shards
+            .iter()
+            .fold(0usize, |acc, s| acc.saturating_add(s.mmap.len()))
+    }
+
     /// The mapped bytes of one tensor.
 ///  # Errors
     /// [`Error::Format`] when the stored range leaves the shard.

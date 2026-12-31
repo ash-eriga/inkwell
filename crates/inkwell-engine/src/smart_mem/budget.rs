@@ -20,8 +20,13 @@ impl SmartMemory {
     }
 
     /// Pinned slots that fit `available` once the pending KV is committed.
+    #[cfg(test)]
     pub(super) fn pin_budget(&self, cap_mib: Option<usize>, available: usize) -> usize {
-        pinned_slots(cap_mib, self.slots.len(), self.slab.stride, available,
+        self.pin_budget_with_stride(cap_mib, available, self.slab.stride)
+    }
+
+    pub(super) fn pin_budget_with_stride(&self, cap_mib: Option<usize>, available: usize, stride: usize) -> usize {
+        pinned_slots(cap_mib, self.slots.len(), stride, available,
             self.reserve.saturating_add(self.pending_kv))
     }
 }

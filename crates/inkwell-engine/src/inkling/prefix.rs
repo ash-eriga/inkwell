@@ -3,16 +3,31 @@ use inkwell_cuda::{DeviceSlice, VramArena, sys};
 
 use super::InklingEngine;
 
+/// Session state after every prompt token but the last. The final token always
+/// replays, because its logits seed decode, so retrying the same prompt costs
+/// one token.
 pub(super) struct Checkpoint {
     prompt: Vec<u32>,
     arena: VramArena,
     state: DeviceSlice,
-    /// Host-RAM snapshot of the 40 SWA visits' `kv_k` + `kv_v` rings (zero VRAM).
+    /// Host-RAM snapshot of the SWA visits' KV rings (zero VRAM).
     swa_kv: Vec<u8>,
 }
 
-fn continuation(previous: &[u32], incoming: &[u32]) -> bool {
-    !previous.is_empty() && incoming.len() > previous.len() && incoming.starts_with(previous)
+/// Leading `incoming` tokens the checkpoint covers: all of `previous`, or none.
+/// At least one token is always left to replay.
+fn reusable_len(previous: &[u32], incoming: &[u32]) -> usize {
+    if incoming.len() > previous.len() && incoming.starts_with(previous) {
+        previous.len()
+    } else {
+        0
+    }
+}
+
+fn split_prompt(ids: &[u32]) -> Result<(u32, &[u32])> {
+    ids.split_last()
+        .map(|(&last, head)| (last, head))
+        .ok_or_else(|| Error::Invalid("empty prompt".into()))
 }
 
 fn swa_ring_overwritten(boundary: usize, current_pos: usize, swa: usize, swa_cap: usize) -> bool {
@@ -118,19 +133,70 @@ impl Checkpoint {
     }
 }
 
+impl Checkpoint {
+    /// Checkpoint the engine, which has just processed exactly `prompt`.
+    fn capture(&mut self, engine: &InklingEngine, prompt: &[u32]) -> Result<()> {
+        self.invalidate();
+        self.copy_state(engine, false)?;
+        self.copy_swa_kv(engine, false)?;
+        self.prompt.extend_from_slice(prompt);
+        Ok(())
+    }
+
+    /// Return the engine to the checkpointed position. Full-attention KV, and
+    /// sliding-window KV that spans the context, is append-only at absolute
+    /// rows, so later tokens only overwrite the convolution histories. A
+    /// wrapped SWA ring also needs its rows back.
+    fn restore(&mut self, engine: &mut InklingEngine) -> Result<()> {
+        let boundary = self.prompt.len();
+        let current_pos = engine.pos as usize;
+        let swa_cap = engine
+            .visits
+            .iter()
+            .zip(&engine.kv_cap)
+            .find(|((layer, _), _)| !engine.cfg.is_full_attn(*layer))
+            .map_or(engine.max_ctx, |(_, &c)| c);
+        self.copy_state(engine, true)?;
+        if swa_ring_overwritten(boundary, current_pos, engine.cfg.swa as usize, swa_cap) {
+            self.copy_swa_kv(engine, true)?;
+        }
+        engine.pos = u32::try_from(boundary)
+            .map_err(|_| Error::Invalid("Inkling position exceeds u32".into()))?;
+        Ok(())
+    }
+}
+
 impl InklingEngine {
     pub(crate) fn prefill_logits(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
-        let (&last, prefix) = ids.split_last().ok_or_else(|| Error::Invalid("empty prompt".into()))?;
+        let (last, head) = split_prompt(ids)?;
+        self.prefill_head(head, cancelled)?;
+        self.replay_last(last, cancelled)
+    }
+
+    /// Prefill every prompt token but the last, without logits.
+    fn prefill_head(&mut self, head: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
+        if head.is_empty() {
+            return Ok(());
+        }
+        if self.chunk_active() {
+            self.check_prefill_cancelled(cancelled)?;
+            return self.prefill_interruptible(head, cancelled);
+        }
         let step = self.prefill_step_len().max(1);
-        for part in prefix.chunks(step) {
+        for part in head.chunks(step) {
             self.check_prefill_cancelled(cancelled)?;
             self.prefill(part)?;
         }
+        Ok(())
+    }
+
+    /// Feed the final prompt token and return its logits.
+    fn replay_last(&mut self, last: u32, cancelled: &dyn Fn() -> bool) -> Result<Vec<f32>> {
         self.check_prefill_cancelled(cancelled)?;
         self.step_logits(last)
     }
 
-    fn check_prefill_cancelled(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    pub(super) fn check_prefill_cancelled(&self, cancelled: &dyn Fn() -> bool) -> Result<()> {
         if !cancelled() { return Ok(()); }
         self.stream.synchronize()?;
         Err(Error::Cancelled)
@@ -155,45 +221,61 @@ impl InklingEngine {
     fn prefill_from_checkpoint(
         &mut self, ids: &[u32], prefix: &mut Checkpoint, cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<f32>, usize)> {
-        let boundary = if continuation(&prefix.prompt, ids) {
-            let boundary = prefix.prompt.len();
-            let current_pos = self.pos as usize;
-            let swa_cap = self
-                .visits
-                .iter()
-                .zip(&self.kv_cap)
-                .find(|((layer, _), _)| !self.cfg.is_full_attn(*layer))
-                .map_or(self.max_ctx, |(_, &c)| c);
-            // Full-attention KV is append-only; convolution histories and any
-            // wrapped SWA ring rows overwritten by later tokens must be restored.
-            prefix.copy_state(self, true)?;
-            if swa_ring_overwritten(boundary, current_pos, self.cfg.swa as usize, swa_cap) {
-                prefix.copy_swa_kv(self, true)?;
-            }
-            self.pos = u32::try_from(boundary)
-                .map_err(|_| Error::Invalid("Inkling position exceeds u32".into()))?;
-            boundary
-        } else {
+        let (last, head) = split_prompt(ids)?;
+        // When MTP is active, skip checkpoint reuse so its FP16 KV cache and
+        // `tap_last` stay strictly aligned with the prompt.
+        let boundary = if self.mtp.is_some() { 0 } else { reusable_len(&prefix.prompt, ids) };
+        if boundary == 0 {
+            // The new prompt overwrites the KV rows the checkpoint relies on.
+            prefix.invalidate();
             self.reset();
-            0
-        };
-        let logits = self.prefill_logits(&ids[boundary..], cancelled)?;
-        prefix.copy_state(self, false)?;
-        prefix.copy_swa_kv(self, false)?;
-        prefix.prompt.clear();
-        prefix.prompt.extend_from_slice(ids);
+            if !head.is_empty() {
+                self.prefill_head(head, cancelled)?;
+                prefix.capture(self, head)?;
+            }
+        } else {
+            prefix.restore(self)?;
+            // Nothing to capture for a retried prompt: it is already
+            // checkpointed at this exact position.
+            if boundary < head.len() {
+                // `head[boundary]` was the previous prompt's final token and
+                // went through the replay path, so replay it the same way;
+                // feeding it as prefill would change the kernel path and drift
+                // an extension away from a fresh run.
+                let _ = self.replay_last(head[boundary], cancelled)?;
+                self.prefill_head(&head[boundary + 1..], cancelled)?;
+                prefix.capture(self, head)?;
+            }
+        }
+        let logits = self.replay_last(last, cancelled)?;
         Ok((logits, ids.len() - boundary))
     }
 }
 
 #[test]
-fn only_full_prompt_extensions_reuse_the_checkpoint() {
-    let previous = [1, 2, 3];
-    assert!(continuation(&previous, &[1, 2, 3, 4]));
-    assert!(!continuation(&previous, &previous));
-    assert!(!continuation(&previous, &[1, 2]));
-    assert!(!continuation(&previous, &[1, 2, 4, 5]));
-    assert!(!continuation(&[], &previous));
+fn checkpoint_before_the_last_token_replays_one_token_on_retry() {
+    let prompt = [1, 2, 3];
+    let (last, captured) = split_prompt(&prompt).expect("nonempty prompt");
+    assert_eq!((last, captured), (3, &[1, 2][..]));
+    // An identical retry replays only the final token.
+    assert_eq!(prompt.len() - reusable_len(captured, &prompt), 1);
+    // Extensions, and a different final token, still reuse the checkpoint.
+    assert_eq!(reusable_len(captured, &[1, 2, 3, 4]), 2);
+    assert_eq!(reusable_len(captured, &[1, 2, 9]), 2);
+    // Shorter or diverging prompts start over.
+    assert_eq!(reusable_len(captured, captured), 0);
+    assert_eq!(reusable_len(captured, &[1]), 0);
+    assert_eq!(reusable_len(captured, &[1, 4, 3]), 0);
+}
+
+#[test]
+fn one_token_prompts_have_no_checkpoint() {
+    let (last, captured) = split_prompt(&[7]).expect("nonempty prompt");
+    assert_eq!(last, 7);
+    assert!(captured.is_empty());
+    assert_eq!(reusable_len(captured, &[7]), 0);
+    assert_eq!(reusable_len(captured, &[7, 8]), 0);
+    assert!(split_prompt(&[]).is_err());
 }
 
 #[test]

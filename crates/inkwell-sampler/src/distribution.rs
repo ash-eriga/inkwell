@@ -10,6 +10,15 @@ impl SampleDist {
     /// replaces any other proposal with it.
     #[must_use]
     pub fn deterministic(token: u32) -> Self {
+        Self::one_hot(token)
+    }
+
+    /// Deterministic one-hot proposal distribution placing mass `1.0` on `token`.
+    /// Passing this to [`Self::verify`] yields exact lossless rejection sampling
+    /// for greedy/n-gram drafts (accept with `p(token)`, else resample from
+    /// normalized `max(0, p - 1_token)`).
+    #[must_use]
+    pub fn one_hot(token: u32) -> Self {
         Self(vec![(token, 1.0)])
     }
 
@@ -17,6 +26,12 @@ impl SampleDist {
     #[must_use]
     pub fn prob(&self, token: u32) -> f64 {
         self.0.binary_search_by_key(&token, |c| c.0).map_or(0.0, |i| self.0[i].1)
+    }
+
+    /// Peak probability mass across the distribution's support.
+    #[must_use]
+    pub fn max_prob(&self) -> f64 {
+        self.0.iter().map(|c| c.1).fold(0.0_f64, f64::max)
     }
 
     /// Draw a token from this distribution.
@@ -80,6 +95,34 @@ fn confidence_gate_preserves_two_token_joint() {
     }
     let tvd = observed[0].into_iter().zip(observed[1]).map(|(a,b)| (a-b).abs()).sum::<f64>() / 2.0;
     assert!(tvd < 0.007);
+}
+
+#[test]
+fn pre_draw_confidence_gate_preserves_target_distribution() {
+    let p = SampleDist(vec![(0, 0.30), (1, 0.50), (2, 0.20)]);
+    let q = SampleDist(vec![(0, 0.45), (1, 0.40), (2, 0.15)]);
+    assert!((q.max_prob() - 0.45).abs() < f64::EPSILON);
+    for tau in [0.0, 0.40, 0.50] {
+        let mut rng = Rng::new(77);
+        let mut counts = [0.0_f64; 3];
+        let n = 150_000usize;
+        let inv_n = 1.0 / f64::from(u32::try_from(n).expect("sample count fits u32"));
+        for _ in 0..n {
+            let tok = if q.max_prob() < tau {
+                p.sample(&mut rng)
+            } else {
+                let d = q.sample(&mut rng);
+                match p.verify(&q, d, &mut rng) {
+                    Ok(()) => d,
+                    Err(fix) => fix,
+                }
+            };
+            counts[tok as usize] += inv_n;
+        }
+        for (got, want) in counts.into_iter().zip([0.30, 0.50, 0.20]) {
+            assert!((got - want).abs() < 0.005, "tau={tau}: got {got}, want {want}");
+        }
+    }
 }
 
 pub(super) fn draw_mass(weights: impl Iterator<Item = (u32, f64)>, sum: f64, rng: &mut Rng) -> u32 {

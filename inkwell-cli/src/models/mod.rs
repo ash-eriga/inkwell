@@ -330,7 +330,7 @@ mod tests {
         assert_eq!(explicit.kind, ModelKind::Inkling2Mini);
 
         std::env::set_var("INKWELL_MODELS_DIR", root.join("absent"));
-        assert!(discover_local().is_empty());
+        assert_eq!(discover_local().len(), 0);
         let err = select_or_detect(None).expect_err("empty catalog");
         assert!(err.to_string().contains("no local models"), "{err}");
 

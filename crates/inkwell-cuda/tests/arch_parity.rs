@@ -9,6 +9,8 @@ mod common;
 
 #[path = "arch_parity/inkling.rs"]
 mod inkling;
+#[path = "arch_parity/inkling_prefill_v8.rs"]
+mod inkling_prefill_v8;
 #[path = "arch_parity/qwen4.rs"]
 mod qwen4;
 

@@ -1,6 +1,7 @@
 //! Direct-CUDA engine for Inkling-2-Mini.
 
 mod ffi;
+mod ffi_rows;
 mod profile;
 mod weights;
 mod tokenizer;
@@ -9,6 +10,10 @@ mod scratch;
 mod owned;
 mod load;
 mod residency;
+mod residency_tiers;
+mod paged_host;
+mod paged_wave;
+mod cold_pool;
 mod expert_copy;
 mod graphs;
 mod attention;
@@ -16,12 +21,23 @@ mod visit;
 mod visit_body;
 mod moe;
 mod moe_forward;
+mod moe_paged;
 mod chunk;
 mod chunk_pool;
+mod chunk_reserve;
+mod chunk_sets;
 mod chunk_moe;
 mod chunk_visit;
+mod chunk_macro;
+mod chunk_macro_dp4a;
+mod chunk_macro_io;
+mod chunk_macro_rows;
 mod decode;
+mod spec;
+mod ngram;
+mod mtp;
 mod prefix;
+mod swa;
 #[cfg(test)]
 mod tests;
 mod helpers;
@@ -38,8 +54,7 @@ use weights::{Up, Ws};
 use staging::Stage;
 use owned::OwnedAllocs;
 use scratch::Scratch;
-use residency::ExpertPool;
-use helpers::fused_dev_pager;
+use residency::{ExpertPool, HostBacking};
 
 /// The Inkling-2-Mini engine: one session, host-resident residual state,
 /// device-resident weights, zero ggml.
@@ -68,6 +83,10 @@ pub struct InklingEngine {
     kv_hk_rot: bool,
     kv_hv_rot: bool,
     kv_pkv: bool,
+    /// rows per sliding-window arena: `max_ctx`, or fewer when bounded
+    /// absolute position of sliding-window row 0, always a multiple of 32;
+    /// stays 0 unless a bounded arena has been compacted
+    swa_base: usize,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
@@ -85,6 +104,18 @@ pub struct InklingEngine {
     sc: Box<Scratch>,
     /// chunked prefill scratch (None when disabled or serial fallback)
     chunk: Option<chunk::ChunkScratch>,
+    /// speculative verifier scratch (None when spec is disabled; 0 VRAM)
+    spec: Option<Box<spec::SpecState>>,
+    /// Speculative decoding runtime configuration (`INKWELL_INK_SPEC*`).
+    spec_cfg: mtp::InkSpecConfig,
+    /// Host-side prompt-lookup n-gram drafter (`0 MiB` VRAM).
+    ngram: ngram::NgramDrafter,
+    /// Optional DSpark MTP drafter: `INKWELL_INK_SPEC=mtp|hybrid`, or unset
+    /// with `mtp.safetensors` in the checkpoint directory.
+    mtp: Option<Box<mtp::MtpDrafter>>,
+    /// Checkpoint directory (used for lazy MTP loading).
+    #[allow(dead_code, reason = "used by lazy MTP load in tests and runtime")]
+    model_dir: std::path::PathBuf,
     loopcd: Option<LoopCd>,
     /// per-slot device conv triplets for the attn-post / ffn-post regions
     conv_a: Vec<DeviceSlice>,
@@ -95,8 +126,8 @@ pub struct InklingEngine {
     prefix: Option<prefix::Checkpoint>,
     /// device argmax of the last greedy step
     greedy_id: u32,
-    /// token-mode scalar array: per visit tau | nkv | kvoff, uploaded once
-    /// per token; the graph's kernels dereference their visit's slice
+    /// token-mode scalar array: per visit tau | nkv | kvoff | SWA append row,
+    /// uploaded once per token; the graph's kernels dereference their visit's slice
     tok_dev: DeviceSlice,
     /// route-id readback ring: 128 pinned 64 B slots + events, indexed by
     /// a global visit counter so a slot is never reused while its readback
@@ -184,6 +215,9 @@ impl Drop for InklingEngine {
                 sys::graph_exec_destroy(exec);
             }
         }
+        if let Some(sp) = self.spec.as_mut() {
+            sp.destroy_execs();
+        }
     }
 }
 
@@ -214,13 +248,22 @@ impl InklingEngine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn prefill(&mut self, ids: &[u32]) -> Result<()> {
+        self.prefill_interruptible(ids, &|| false)
+    }
+
+    /// Prefill prompt tokens (state only, no head), polling `cancelled`
+    /// between macro-blocks and visits so disconnects abort promptly while
+    /// keeping the full prompt available to layer-major macro-blocking.
+    pub(super) fn prefill_interruptible(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
         }
+        self.ngram.extend(ids);
         if self.chunk_active() {
-            return self.prefill_chunked(ids);
+            return self.prefill_chunked_interruptible(ids, cancelled);
         }
         for &id in ids {
+            self.check_prefill_cancelled(cancelled)?;
             self.feed(id, Head::No)?;
         }
         Ok(())
@@ -232,6 +275,7 @@ impl InklingEngine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn step_greedy(&mut self, id: u32) -> Result<u32> {
+        self.ngram.push(id);
         self.feed(id, Head::Greedy)?;
         Ok(self.greedy_id)
     }
@@ -241,11 +285,13 @@ impl InklingEngine {
     /// # Errors
     /// Any forward or CUDA failure.
     pub fn step_logits(&mut self, id: u32) -> Result<Vec<f32>> {
+        self.ngram.push(id);
         Ok(self.feed(id, Head::Yes)?.unwrap_or_default())
     }
 
     /// Greedy generation over an encoded prompt (last prompt token seeds
-    /// decode, matching the donor harness).
+    /// decode, matching the donor harness). Uses speculative decoding when
+    /// `INKWELL_INK_SPEC` is enabled.
     ///
     /// # Errors
     /// Any forward or CUDA failure.
@@ -257,10 +303,20 @@ impl InklingEngine {
         self.prefill(&prompt[..prompt.len() - 1])?;
         let mut id = prompt[prompt.len() - 1];
         let mut out = Vec::with_capacity(n_gen);
-        for _ in 0..n_gen {
-            let next = self.step_greedy(id)?;
-            out.push(next);
-            id = next;
+        while out.len() < n_gen {
+            let rem = n_gen - out.len();
+            let step = if self.spec_cfg.mode == mtp::SpecMode::Off {
+                vec![self.step_greedy(id)?]
+            } else {
+                self.step_speculative_greedy(id, rem)?
+            };
+            for tok in step {
+                out.push(tok);
+                id = tok;
+                if out.len() == n_gen {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -273,15 +329,25 @@ impl InklingEngine {
         if let Some(prefix) = &mut self.prefix {
             prefix.invalidate();
         }
+        self.ngram.clear();
+        if let Some(m) = &mut self.mtp {
+            m.reset();
+        }
+        if let Some(sp) = &mut self.spec {
+            sp.reset_adaptive();
+        }
         self.pos = 0;
+        self.swa_base = 0;
         // Session boundary: age the expert LFU state so a previous prompt's
         // hot set cannot dominate eviction forever (matches the serial
         // pager's `decay_uses`). Residency itself is preserved.
         self.pool.pager.decay_uses();
-        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+        if self.pool.uses_dev_pager() {
             self.pool
                 .decay_lfu(&self.stream)
                 .expect("LFU counter decay memset");
+        } else if let HostBacking::Paged(ph) = &mut self.pool.host {
+            ph.pager.decay();
         }
         self.block_slots.clear();
         self.prelude_slots.clear();
@@ -327,7 +393,7 @@ impl InklingEngine {
     /// fill bytes in device counters, read synchronously here.
     #[must_use]
     pub fn pool_stats(&self) -> (usize, usize, u64, u64, u64) {
-        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+        if self.pool.uses_dev_pager() {
             let mut hm = [0u8; 16];
             let mut fb = [0u8; 8];
             // The counters are written by pager kernels on the non-blocking
@@ -353,6 +419,15 @@ impl InklingEngine {
                 rd(&hm[..8]),
                 rd(&hm[8..]),
                 rd(&fb),
+            );
+        }
+        if let HostBacking::Paged(ph) = &self.pool.host {
+            return (
+                self.pool.n_slots,
+                self.pool.slot_stride,
+                ph.pager.hits,
+                ph.pager.misses,
+                ph.pager.fill_bytes,
             );
         }
         (
@@ -393,15 +468,27 @@ impl InklingEngine {
 
 impl InklingEngine {
     pub(crate) fn runtime_summary(&self) -> crate::RuntimeSummary {
+        let (host_ram_mode, experts_resident, ssd_expert_reads) = match &self.pool.host {
+            HostBacking::Pinned(blobs) => (
+                "pinned",
+                blobs
+                    .iter()
+                    .zip(&self.pool.geom)
+                    .filter(|(host, _)| !host.is_empty())
+                    .map(|(_, geom)| geom.len())
+                    .sum(),
+                0,
+            ),
+            HostBacking::Paged(ph) => ph.telemetry(),
+        };
         crate::RuntimeSummary {
-            mtp_drafts: 0,
+            mtp_drafts: if self.spec_cfg.mode == mtp::SpecMode::Off { 0 } else { self.spec_cfg.max_k },
             graphs_enabled: self.token_graph_ok(),
             kv_mode: if self.kv_fmt == ink::KvFormat::K8V4 { "swa_ring_k8v4" } else { "swa_ring" },
-            experts_resident: self.pool.host.iter().zip(&self.pool.geom)
-                .filter(|(host, _)| !host.is_empty()).map(|(_, geom)| geom.len()).sum(),
-            ssd_expert_reads: 0,
+            experts_resident,
+            ssd_expert_reads,
             experts_total: self.pool.geom.iter().map(|geom| geom.len()).sum(),
-            host_ram_mode: "pinned".into(),
+            host_ram_mode: host_ram_mode.into(),
         }
     }
 }

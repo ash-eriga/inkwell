@@ -1,11 +1,19 @@
 use inkwell_core::Result;
 use inkwell_cuda::{exl3, sys, CudaEvent, CudaStream, DeviceSlice};
 use super::InklingEngine;
-use super::ffi::{inkwell_inkling_moe_had_in, inkwell_inkling_moe_had_out, inkwell_inkling_moe_had_out_zs, inkwell_inkling_moe_gemv_ch2_gu, inkwell_inkling_moe_gemv_ch2_dn, inkwell_inkling_moe_gemv, inkwell_inkling_moe_gemv_s};
+use super::ffi::{
+    inkwell_inkling_moe_had_in,
+    inkwell_inkling_moe_had_out_zs, inkwell_inkling_moe_epilogue_gu_had_in,
+    inkwell_inkling_moe_had_out_wsum,
+    inkwell_inkling_moe_gemv_ch2_gu,
+    inkwell_inkling_moe_gemv_ch2_dn,
+    inkwell_inkling_moe_gemv, inkwell_inkling_moe_gemv_s,
+};
 use super::profile::PROF_GPU;
 use super::weights::ExpertGeom;
 use super::scratch::Scratch;
-use super::helpers::{fused_dev_pager, CH2_MOE};
+use super::residency::HostBacking;
+use super::helpers::CH2_MOE;
 
 impl InklingEngine {
 
@@ -15,7 +23,6 @@ impl InklingEngine {
     /// stream events (no-ops in resident mode, where nothing is staged).
     #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
     #[expect(clippy::fn_params_excessive_bools, reason = "the wait gate mirrors the fill-path mode")]
-    #[expect(clippy::too_many_lines, reason = "one linear expert pipeline; the args are the pipeline's stages")]
     pub(super) fn moe_fused_launch(
         sc: &Scratch,
         g0: &ExpertGeom,
@@ -31,8 +38,26 @@ impl InklingEngine {
         record_cd: bool,
         timing: bool,
     ) -> Result<()> {
+        Self::moe_launch_gate_up(sc, g0, situ_beta, situ_linear_beta, stream, ev_gu_t, waits, timing)?;
+        Self::moe_launch_down(sc, g0, w8, stream, ev_dn_t, ev_dn, ev_cd, waits, record_cd, timing)
+    }
+
+    /// First half of [`Self::moe_fused_launch`]. With `waits` it reads only
+    /// the gate/up pieces, so the caller may still be staging `down`; without
+    /// it the fused epilogue also applies `down`'s input scales.
+    #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
+    #[expect(clippy::fn_params_excessive_bools, reason = "the wait gate mirrors the fill-path mode")]
+    pub(super) fn moe_launch_gate_up(
+        sc: &Scratch,
+        g0: &ExpertGeom,
+        situ_beta: f32,
+        situ_linear_beta: f32,
+        stream: &CudaStream,
+        ev_gu_t: &CudaEvent,
+        waits: bool,
+        timing: bool,
+    ) -> Result<()> {
         let (kg, ng) = (g0.gate.k, g0.gate.n);
-        let (kd, nd) = (g0.down.k, g0.down.n);
         // SAFETY/ABI: the kernels read the u64 row pointers from this
         // device buffer; the allocation is at least 8-byte aligned
         #[expect(clippy::cast_ptr_alignment, reason = "576 B alloc holds 8-byte row pointers")]
@@ -87,38 +112,82 @@ impl InklingEngine {
                 }
             }
         }
-        unsafe {
-            #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
-            {
-                // gates: planes ky*16 + row (row 0..7); ups: planes
-                // ky*16 + 8 + row; both fold into gu[slot*2304 | +1152].
-                // The cubin path wrote single planes (nky=1).
-                let nky_g = if ch2_gu { 1 } else { g0.gate.nky as i32 };
-                inkwell_inkling_moe_had_out_zs(
-                    t, base.add(32), sc.gu.as_f32(), 2304,
-                    ng as i32, nky_g, 16, 8, stream.raw(),
-                );
-                inkwell_inkling_moe_had_out_zs(
-                    t.add(8 * ng), base.add(40),
-                    sc.gu.as_f32().add(1152), 2304,
-                    ng as i32, nky_g, 16, 8, stream.raw(),
-                );
+        let nky_g = if ch2_gu { 1 } else { g0.gate.nky as i32 };
+        if waits {
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    inkwell_inkling_moe_had_out_zs(
+                        t, base.add(32), sc.gu.as_f32(), 2304,
+                        ng as i32, nky_g, 16, 8, stream.raw(),
+                    );
+                    inkwell_inkling_moe_had_out_zs(
+                        t.add(8 * ng), base.add(40),
+                        sc.gu.as_f32().add(1152), 2304,
+                        ng as i32, nky_g, 16, 8, stream.raw(),
+                    );
+                }
+            }
+            if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+                ev_gu_t.record(stream)?;
+            }
+            exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
+        } else {
+            // Fused gate/up had_out + SiTU + down had_in: 1 launch instead of 4,
+            // zero sc.gu / sc.hid global traffic.
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    inkwell_inkling_moe_epilogue_gu_had_in(
+                        t, base.add(32), base.add(40), base.add(56), xh,
+                        ng as i32, nky_g, 16, 8, situ_beta, situ_linear_beta, stream.raw(),
+                    );
+                }
+            }
+            if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
+                ev_gu_t.record(stream)?;
             }
         }
-        if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
-            ev_gu_t.record(stream)?;
-        }
-        // hidden = situ(gate, up) for all 8 slots, then the down projections
-        exl3::situ_pair(&sc.gu, None, &sc.hid, situ_beta, situ_linear_beta, 1152, 8, stream)?;
+        Ok(())
+    }
+
+    /// Second half of [`Self::moe_fused_launch`]: `down` and the weighted
+    /// sum. With `waits`, `ev_dn` must already cover this visit's `down`
+    /// copies, because waiting on an unrecorded event does not block.
+    #[expect(clippy::too_many_arguments, reason = "one linear expert pipeline; the args are the pipeline's stages")]
+    #[expect(clippy::fn_params_excessive_bools, reason = "the wait gate mirrors the fill-path mode")]
+    pub(super) fn moe_launch_down(
+        sc: &Scratch,
+        g0: &ExpertGeom,
+        w8: &DeviceSlice,
+        stream: &CudaStream,
+        ev_dn_t: &CudaEvent,
+        ev_dn: &CudaEvent,
+        ev_cd: &CudaEvent,
+        waits: bool,
+        record_cd: bool,
+        timing: bool,
+    ) -> Result<()> {
+        let (kd, nd) = (g0.down.k, g0.down.n);
+        #[expect(clippy::cast_ptr_alignment, reason = "576 B alloc holds 8-byte row pointers")]
+        let base = sc.slots_dev.as_ptr().cast::<u64>();
+        let rates_ptr = sc.rates_dev.as_ptr();
+        let xh = sc.xh_me.as_f32();
+        let t = sc.t.as_f32();
+        let use_sgemv = !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().expert_policy.fused_ring);
+        // SAFETY: route_out holds 16 f32; the id half starts at element 8.
+        let ids_dev = unsafe { sc.route_out.as_f32().add(8).cast::<i32>() };
+        #[expect(clippy::cast_ptr_alignment, reason = "table allocs are 256-byte aligned")]
+        let mdescs = sc.moe_descs.as_f32().cast::<u64>();
         if waits {
             stream.wait_event(ev_dn)?;
-        }
-        unsafe {
-            #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
-            {
-                inkwell_inkling_moe_had_in(
-                    sc.hid.as_f32(), kd as i64, base.add(56), xh, kd as i32, 8, stream.raw(),
-                );
+            unsafe {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
+                {
+                    inkwell_inkling_moe_had_in(
+                        sc.hid.as_f32(), kd as i64, base.add(56), xh, kd as i32, 8, stream.raw(),
+                    );
+                }
             }
         }
         let ch2_dn = CH2_MOE.load(std::sync::atomic::Ordering::Relaxed)
@@ -145,19 +214,20 @@ impl InklingEngine {
                 }
             }
         }
+        // Fused down had_out + 8-expert weighted sum: 1 launch instead of 2,
+        // zero sc.dn global traffic.
         unsafe {
             #[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "kernel launch ABI: i32/i64 dims and raw u64 row pointers")]
             {
-                inkwell_inkling_moe_had_out(
-                    t, base.add(64), sc.dn.as_f32(), 2304,
-                    nd as i32, g0.down.nky as i32, 8, stream.raw(),
+                inkwell_inkling_moe_had_out_wsum(
+                    t, base.add(64), w8.as_f32(), sc.moe_out.as_f32(),
+                    nd as i32, g0.down.nky as i32, stream.raw(),
                 );
             }
         }
         if timing && PROF_GPU.load(std::sync::atomic::Ordering::Relaxed) {
             ev_dn_t.record(stream)?;
         }
-        exl3::expert_wsum(&sc.dn, w8, None, &sc.moe_out, 2304, 8, stream)?;
         // an event record captured into a graph cannot be waited on or
         // queried until the graph has executed; the caller records ev_cd
         // outside the capture in resident mode
@@ -200,9 +270,12 @@ impl InklingEngine {
     /// points at its zero-copy host blob.
     fn pump_experts(&mut self, layer: u32, ids: &[u32], _ring_ix: usize) -> Result<()> {
         let layer_ix = usize::try_from(layer).unwrap_or(0);
-        if fused_dev_pager() && self.pool.n_slots <= 2048 {
+        if self.pool.uses_dev_pager() || self.pool.is_paged() {
             return Ok(());
         }
+        let HostBacking::Pinned(host_blobs) = &self.pool.host else {
+            return Ok(());
+        };
         // resolve also refreshes the LFU state for the next visit
         let _slots = self.pool.pager.resolve(layer, ids);
         let fills = self.pool.pager.take_fills();
@@ -219,7 +292,7 @@ impl InklingEngine {
             for &(_, e, s) in &fills {
                 let eix = usize::try_from(e).unwrap_or(0);
                 let g = &self.pool.geom[layer_ix][eix];
-                let src = self.pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[0]);
+                let src = host_blobs[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[0]);
                 let dst = (cache_ptr + usize::try_from(s).unwrap_or(0) * stride + g.off[0]) as *mut u8;
                 sys::memcpy_async(dst.cast(), src.cast(), g.down_off, sys::MEMCPY_H2D, h2d)?;
             }
@@ -227,7 +300,7 @@ impl InklingEngine {
             for &(_, e, s) in &fills {
                 let eix = usize::try_from(e).unwrap_or(0);
                 let g = &self.pool.geom[layer_ix][eix];
-                let src = self.pool.host[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[6]);
+                let src = host_blobs[layer_ix].as_const_ptr().wrapping_add(g.host_off + g.off[6]);
                 let dst = (cache_ptr + usize::try_from(s).unwrap_or(0) * stride + g.off[6]) as *mut u8;
                 sys::memcpy_async(dst.cast(), src.cast(), g.bytes - g.down_off, sys::MEMCPY_H2D, h2d)?;
                 self.pool.staged_bytes += u64::try_from(g.bytes).unwrap_or(0);
@@ -264,7 +337,7 @@ impl InklingEngine {
                 let eix = usize::try_from(ee).unwrap_or(0);
                 let lix = usize::try_from(el).unwrap_or(0);
                 let g = &self.pool.geom[lix][eix];
-                let eb = self.pool.host[lix].as_ptr() as usize + g.host_off;
+                let eb = host_blobs[lix].as_ptr() as usize + g.host_off;
                 let mut row = [0u64; 9];
                 for (k, slot) in row.iter_mut().enumerate() {
                     *slot = (eb + g.off[k]) as u64;

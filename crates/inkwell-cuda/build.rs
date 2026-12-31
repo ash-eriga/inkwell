@@ -30,7 +30,7 @@ mod compile;
 use compile::{CLANG_FLAGS, DEFAULT_ARCH, SEARCH_ENV, env_identity, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches, parse_nvcc_version, validate_arches_for_cuda};
 #[path = "build_support/cubin.rs"]
 mod cubin;
-use cubin::{NVCC_ENV, NVCC_JOBS, Jobserver, build_jobs, embed, host_compiler_identity, nvcc_compile, parallel_with_jobserver};
+use cubin::{NVCC_ENV, NVCC_JOBS, Jobserver, build_jobs, embed, host_compiler_identity, nvcc_compile, nvcc_compile_extra, parallel_with_jobserver};
 #[path = "build_support/nopless.rs"]
 mod nopless;
 
@@ -215,17 +215,61 @@ fn main() {
             let cuasm = Path::new("/home/ash/.cache/inkwell-sass-reasm/CuAssembler/bin/cuasm.py");
             let python = Path::new("/home/ash/.cache/inkwell-sass-reasm/cuasm-venv/bin/python");
             let payload = modules.join("ch2nopless.payload");
-            let note = if !arches.iter().any(|arch| arch == "sm_61") {
+            let compact = ch2.join("compact_sm61.py");
+            let real = modules.join("ch2nopless.real.cubin");
+            let sm61 = arches.iter().any(|arch| arch == "sm_61");
+            let mut usable = false;
+            let mut note = if sm61 {
+                None
+            } else {
                 Some("target architectures omit sm_61; MoE gemv uses the clang-built kernel".to_owned())
-            } else if cuasm.is_file() && python.is_file() {
+            };
+            if sm61 && cuasm.is_file() && python.is_file() {
                 let root = cuasm.ancestors().nth(2).expect("CuAssembler root");
                 let key = nopless::key(&ch2, &obj, root, python, sdk_key);
-                nopless::generate(&cache, key, python, &ch2, &obj, cuda_home.as_os_str(), &payload).err()
-            } else {
-                Some("CuAssembler unavailable; MoE gemv uses the clang-built kernel".to_owned())
-            };
-            if let Some(note) = note {
-                println!("cargo:warning=ch2nopless: {note}");
+                match nopless::generate(&cache, key, python, &ch2, &obj, cuda_home.as_os_str(), &payload) {
+                    Ok(()) => usable = true,
+                    Err(error) => note = Some(error),
+                }
+            }
+            if sm61 && !usable && compact.is_file() {
+                let _ = fs::remove_file(&real);
+                let result = Command::new("python3")
+                    .arg(&compact)
+                    .arg(&obj)
+                    .arg(&real)
+                    .arg(modules.join("ch2compact-work"))
+                    .arg(&cuda_home)
+                    .output()
+                    .expect("ch2 compact_sm61 generator");
+                if let Some(line) = String::from_utf8_lossy(&result.stdout).lines().next() {
+                    println!("cargo:warning={line}");
+                }
+                if result.status.success() && real.is_file() {
+                    let bytes = fs::read(&real).expect("read generated ch2nopless payload");
+                    if fs::read(&payload).as_deref().ok() != Some(bytes.as_slice()) {
+                        fs::rename(&real, &payload).expect("publish ch2nopless payload");
+                    }
+                    usable = true;
+                } else {
+                    let err = String::from_utf8_lossy(&result.stderr);
+                    if let Some(line) = err.lines().next() {
+                        println!("cargo:warning=ch2-compact-sm61 stderr: {line}");
+                    }
+                }
+            }
+            if sm61 && !usable {
+                if let Some(note) = note {
+                    println!("cargo:warning:ch2nopless: {note}");
+                }
+                // Unpatched NVCC fatbin fallback (exact 2-XMAD + LEA.HI ch2_mul16_hi):
+                // gives moe_gemv_s, gemv_batchf, and gemv_sf_ch2 native NVCC sm_61
+                // codegen (REG=40/48, nky=1) even when CuAssembler is unavailable.
+                nvcc_compile_extra(&cache, &nvcc, &gxx, &moe_src, "-fatbin", &payload, &[], &["-DCH2_UNPATCHED_NVCC"], tools, &arches);
+            } else if !sm61 {
+                if let Some(note) = note {
+                    println!("cargo:warning:ch2nopless: {note}");
+                }
                 if !fs::metadata(&payload).is_ok_and(|m| m.len() == 0) {
                     cache::replace(&payload, &[]);
                 }
@@ -240,6 +284,54 @@ fn main() {
             let host = modules.join("exl3_aux_host.o");
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "ch2aux", &payload, tools));
+        }
+
+        let spec_src = cubin.join("exl3_spec_cubin.cu");
+        if spec_src.is_file() {
+            let payload = modules.join("exl3_spec.fatbin");
+            let host = modules.join("exl3_spec_host.o");
+            let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
+            let spec_compact = ch2.join("compact_spec_sm61.py");
+            if spec_compact.is_file() {
+                println!("cargo:rerun-if-changed={}", spec_compact.display());
+            }
+            let use_spec_compact = arches.iter().any(|arch| arch == "sm_61") && spec_compact.is_file();
+            if use_spec_compact {
+                // Compile without `-DCH2_UNPATCHED_NVCC` so `compact_spec_sm61.py`
+                // sees the patchable XMAD forms (2 insn/window after compaction).
+                nvcc_compile(&cache, &nvcc, &gxx, &spec_src, "-c", &host, &includes, tools, &arches);
+            } else {
+                nvcc_compile_extra(&cache, &nvcc, &gxx, &spec_src, "-c", &host, &includes, &["-DCH2_UNPATCHED_NVCC"], tools, &arches);
+            }
+            let mut compacted = false;
+            if use_spec_compact {
+                let real = modules.join("exl3_spec.compact.cubin");
+                let _ = fs::remove_file(&real);
+                let result = Command::new("python3")
+                    .arg(&spec_compact)
+                    .arg(&host)
+                    .arg(&real)
+                    .arg(modules.join("spec-compact-work"))
+                    .arg(&cuda_home)
+                    .output()
+                    .expect("spec compact_spec_sm61 generator");
+                compacted = result.status.success() && real.is_file();
+                let note = String::from_utf8_lossy(&result.stdout);
+                if let Some(line) = note.lines().next() {
+                    println!("cargo:warning={line}");
+                }
+                if compacted {
+                    let bytes = fs::read(&real).expect("read compacted spec cubin");
+                    if fs::read(&payload).as_deref().ok() != Some(bytes.as_slice()) {
+                        fs::rename(&real, &payload).expect("publish compacted spec cubin");
+                    }
+                }
+            }
+            if !compacted {
+                nvcc_compile_extra(&cache, &nvcc, &gxx, &spec_src, "-fatbin", &payload, &includes, &["-DCH2_UNPATCHED_NVCC"], tools, &arches);
+            }
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "exl3spec", &payload, tools));
         }
 
         let q4_src = cubin.join("exl3_q4_cubin.cu");
@@ -259,6 +351,17 @@ fn main() {
             }
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "q4attnv8", &payload, tools));
+        }
+        let ink_v8_src = cubin.join("ink_attn_v8_cubin.cu");
+        if ink_v8_src.is_file() {
+            let payload = modules.join("ink_attn_v8.fatbin");
+            let host = modules.join("ink_attn_v8_host.o");
+            let includes = [manifest.join("kernels/include"), manifest.join("kernels")];
+            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
+                nvcc_compile(&cache, &nvcc, &gxx, &ink_v8_src, mode, out, &includes, tools, &arches);
+            }
+            extra_objects.push(host);
+            extra_objects.push(embed(&gxx, &modules, "inkattnv8", &payload, tools));
         }
     }
 

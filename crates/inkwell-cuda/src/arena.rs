@@ -9,6 +9,8 @@ use inkwell_core::{Error, Result};
 use crate::stream::CudaStream;
 use crate::sys;
 
+mod registered;
+
 /// `MiB` in bytes.
 pub const MIB: usize = 1024 * 1024;
 
@@ -262,6 +264,8 @@ impl Drop for VramArena {
 struct PinnedChunk {
     ptr: *mut u8,
     len: usize,
+    /// Page-locked in place, so dropping it unlocks instead of freeing.
+    registered: bool,
 }
 
 unsafe impl Send for PinnedChunk {}
@@ -269,8 +273,8 @@ unsafe impl Sync for PinnedChunk {}
 
 impl Drop for PinnedChunk {
     fn drop(&mut self) {
-        // SAFETY: allocated with cudaMallocHost.
-        unsafe { sys::free_host(self.ptr.cast()) };
+        // SAFETY: page-locked by `register_in_place`, or from cudaMallocHost.
+        unsafe { if self.registered { registered::unregister(self.ptr) } else { sys::free_host(self.ptr.cast()) } };
     }
 }
 
@@ -301,7 +305,7 @@ impl PinnedBlock {
         let mut blocks = Vec::new();
         blocks.try_reserve_exact(slots)
             .map_err(|_| Error::Invalid("pinned pool metadata allocation failed".into()))?;
-        let chunk = Arc::new(PinnedChunk { ptr: sys::malloc_host(len)?.cast(), len });
+        let chunk = Arc::new(PinnedChunk { ptr: sys::malloc_host(len)?.cast(), len, registered: false });
         blocks.extend((0..slots).map(|slot| Self {
             chunk: Arc::clone(&chunk), off: slot * stride, len: stride,
         }));
@@ -443,6 +447,7 @@ impl PinnedRing {
             self.chunks.push(Arc::new(PinnedChunk {
                 ptr: ptr.cast::<u8>(),
                 len: size,
+                registered: false,
             }));
             self.allocated += size;
             self.cur = self.chunks.len() - 1;

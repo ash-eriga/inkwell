@@ -60,6 +60,7 @@ impl Default for CudaStream {
 impl Drop for CudaStream {
     fn drop(&mut self) {
         crate::qwen4::release_attn_v8_stream(self.raw);
+        crate::inkling::release_attn_v8_stream(self.raw);
         // SAFETY: the stream is owned; pending v8 scratch is retired via
         // completion event before destroying the handle.
         unsafe { sys::stream_destroy(self.raw) };

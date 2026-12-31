@@ -2,7 +2,7 @@ use inkwell_core::runtime_config::InklingKvMode;
 use inkwell_core::{InklingConfig, Result};
 use inkwell_cuda::{inkling as ink, sys, CudaStream, DeviceSlice, PinnedBlock, PinnedRing};
 use super::InklingEngine;
-use super::owned::OwnedAllocs;
+pub(super) use super::owned::{OwnedAllocs, OwnedPinned};
 use super::weights::Up;
 
 /// Device scratch buffers shared by every visit (allocated once).
@@ -22,7 +22,7 @@ pub(super) struct Scratch {
     pub(super) qkvr_proj: DeviceSlice, // [5*3072]: Q | pad | R | K | V raw gemv outputs
     pub(super) qkvr_out: DeviceSlice,  // [5504 + 24*nkv]: clipped q/k/v/r + score bias
     pub(super) tau_dev: DeviceSlice,   // [1] f32
-    pub(super) pos_dev: DeviceSlice,
+    pub(super) pos_dev: DeviceSlice, // [2] i32: absolute position | SWA arena row
     pub(super) zeros: DeviceSlice, // max_ctx+1 f32, all zero (mask)
     pub(super) attn_out: DeviceSlice,
     pub(super) fcur_n: DeviceSlice,
@@ -277,9 +277,13 @@ pub(super) fn alloc_i32(n: usize) -> Result<DeviceSlice> {
 
 impl InklingEngine {
     pub(super) fn alloc_scratch(max_ctx: usize, mem: &mut OwnedAllocs) -> Result<(Scratch, usize)> {
-        // split-attention partials cover the largest slot cap (SWA slots can
-        // exceed max_ctx when the window is longer than the runtime context)
-        let nchunks = max_ctx.div_ceil(512).max(1);
+        // split-attention partials cover the largest slot cap (SWA and <=4K
+        // full use chunk_len=128; >4K full uses chunk_len=256)
+        let nchunks = if max_ctx <= 4096 {
+            max_ctx.div_ceil(128).max(8)
+        } else {
+            max_ctx.div_ceil(256).max(32)
+        };
         let zeros = mem.alloc_f32(max_ctx + 2)?;
         let null_stream: sys::cudaStream_t = std::ptr::null_mut();
         sys::memset_async(zeros.as_ptr().cast(), 0, (max_ctx + 2) * 4, null_stream)?;
@@ -300,7 +304,7 @@ impl InklingEngine {
             qkvr_proj: mem.alloc_f32(5 * 3072)?,
             qkvr_out: mem.alloc_f32(5504 + 24 * (max_ctx + 1))?,
             tau_dev: mem.alloc_f32(1)?,
-            pos_dev: mem.alloc_i32(1)?,
+            pos_dev: mem.alloc_i32(2)?,
             zeros,
             attn_out: mem.alloc_f32(3072)?,
             fcur_n: mem.alloc_f32(2304)?,

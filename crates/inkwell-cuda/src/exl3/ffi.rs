@@ -207,6 +207,15 @@ unsafe extern "C" {
         trel: *const u32, x: *const f32, t: *mut f32, q: *mut i32, scales: *mut f32,
         m: i32, tk: i32, tn: i32, ka: i32, hk: i32, stream: crate::sys::cudaStream_t,
     ) -> i32;
+    pub(super) fn inkwell_exl3_try_gemm_pf_q8(
+        trel: *const u32, q: *const i32, scales: *const f32, t: *mut f32,
+        m: i32, tk: i32, tn: i32, ka: i32, hk: i32, stream: crate::sys::cudaStream_t,
+    ) -> i32;
+    pub(super) fn inkwell_exl3_try_had_in_gemm_pf_dp4a(
+        trel: *const u32, x: *const f32, suh: *const u16, t: *mut f32, q: *mut i32,
+        scales: *mut f32, m: i32, tk: i32, tn: i32, ka: i32, hk: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     pub(super) fn inkwell_exl3_gemm_pf(
         trel: *const u32,
         xh: *const f32,
@@ -253,6 +262,11 @@ unsafe extern "C" {
     );
     pub(super) fn inkwell_dense_gemv_batchf(args: *const DenseGemvBatchArgs, stream: crate::sys::cudaStream_t);
     pub(super) fn inkwell_dense_sgemv_tgt() -> i32;
+    pub(super) fn inkwell_dense_sf_ch2_launch(
+        trel: *const u32, xh: *const f32, svh: *const u16, y: *mut f32, t: *mut f32,
+        ctr: *mut i32, tk: i32, tn: i32, ka: i32, halfk: i32, nky: i32,
+        stream: crate::sys::cudaStream_t,
+    ) -> i32;
     pub(super) fn inkwell_dense_batchf_launch(args: *const DenseGemvBatchArgs, total: u32, stream: crate::sys::cudaStream_t) -> i32;
     pub(super) fn inkwell_exl3_grouped_supported() -> i32;
     pub(super) fn inkwell_exl3_grouped(x: *const f32, bank: *const u8, desc: *const i32,

@@ -4,37 +4,44 @@ use inkwell_pager::{ExpertLayout, Pager};
 use inkwell_st::ModelDir;
 use super::weights::{rate_of, nky_of, ProjGeom, ExpertGeom};
 use super::owned::{OwnedAllocs, OwnedPinned};
-use super::expert_copy::{geom_proj_base, copy_expert};
-use super::helpers::fused_dev_pager;
+use super::expert_copy::{fill_layer, CacheDrop};
+use super::helpers::{fused_dev_pager, FUSED_MOE};
+use super::paged_host::PagedHost;
+use super::residency_tiers::plan_tiered_pool;
+use crate::expert_fill::{fill_layers, ExpertIndex, InklingHostMode};
+use crate::inkling_host_pager::HostTierPager;
+
+/// VRAM left beside an explicitly sized pool for the pager tables.
+const POOL_TABLE_HEADROOM: usize = 64 << 20;
+
+/// How Inkling backs routed experts in host memory.
+pub(super) enum HostBacking {
+    /// All 3,072 experts pinned up front via `cudaHostAlloc` (Dedicated mode).
+    Pinned(Vec<DeviceSlice>),
+    /// Adaptive evictable `SmartMemory` (or pure SSD) with a small pinned H2D
+    /// staging ring (Desktop / constrained-RAM mode).
+    Paged(Box<PagedHost>),
+}
 
 /// How many pool slots to allocate. Env override `INKWELL_POOL_MB` (absolute)
 /// else free VRAM after the fixed allocations minus `INKWELL_POOL_RESERVE_MB`
-/// (desktop margin), capped at one slot per expert.
+/// (desktop margin), capped at one slot per expert. Chunked prefill is already
+/// allocated here, so free VRAM excludes it; an override that no longer fits
+/// beside it shrinks instead of failing the load.
 pub(super) fn pool_bytes(slot_stride: usize) -> usize {
     let n_experts: usize = 24 * 128;
     let cap = n_experts.saturating_mul(slot_stride);
     let resources = inkwell_core::runtime_config::RuntimeConfig::global().ok().map(inkwell_core::runtime_config::RuntimeConfig::resources);
+    let info = sys::device_info(0).ok();
     if let Some(mib) = resources.and_then(|cfg| cfg.pool_mb) {
-        return (mib << 20).min(cap);
+        let room = info.map_or(usize::MAX, |i| i.free_mem.saturating_sub(POOL_TABLE_HEADROOM));
+        return (mib << 20).min(cap).min(room);
     }
-    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1504) << 20;
-    let free = sys::device_info(0).map_or(0, |i| i.free_mem);
-    // 90% cap: free_mem drifts (desktop spikes, internal driver pools) and a
-    // failed pool alloc aborts the load
-    free.saturating_sub(reserve).min(free / 10 * 9).min(cap).max(slot_stride)
-}
-
-/// Exclusive prefix sums of `v` (region base slot ids; totals stay <= 2048,
-/// far below u32 wrap).
-#[expect(clippy::cast_possible_truncation, reason = "slot totals <= 2048")]
-pub(super) fn prefix_sums(v: &[usize]) -> Vec<u32> {
-    let mut out = Vec::with_capacity(v.len());
-    let mut acc = 0u32;
-    for &x in v {
-        out.push(acc);
-        acc += x as u32;
-    }
-    out
+    let reserve = resources.and_then(|cfg| cfg.pool_reserve_mib).unwrap_or(1024) << 20;
+    let free = info.map_or(0, |i| i.free_mem);
+    // Keep at least `reserve` (and a 160 MiB floor for driver/graph-capture
+    // pools) so a failed pool alloc never aborts the load.
+    free.saturating_sub(reserve.max(160 << 20)).min(cap).max(slot_stride)
 }
 
 /// Expert blob geometry for one expert, from its classified tensors.
@@ -64,6 +71,16 @@ pub(super) fn expert_geom(e: &inkwell_st::ExpertDesc, host_off: usize) -> Result
     Ok(ExpertGeom { gate, up, down, off, down_off, host_off, bytes: cur })
 }
 
+/// Largest slot stride of any layer region, from the checkpoint geometry
+/// alone: what one chunked-prefill staging slot must hold.
+pub(super) fn max_slot_stride(md: &ModelDir) -> Result<usize> {
+    let mut bytes = 1;
+    for e in &md.experts {
+        bytes = expert_geom(e, 0)?.bytes.max(bytes);
+    }
+    Ok(bytes.next_multiple_of(256))
+}
+
 /// The VRAM expert pool: one device arena split into per-layer regions of
 /// per-layer-stride slots (a layer's slots only hold its own experts, and
 /// each region's stride fits that layer's largest blob instead of the
@@ -81,10 +98,14 @@ pub(super) struct ExpertPool {
     pub(super) n_slots: usize,
     /// per-layer region base (global slot id offset)
     pub(super) base: Vec<u32>,
-    /// per-layer slot count
+    /// per-layer slot count (small + large)
     pub(super) nsl: Vec<usize>,
-    /// per-layer slot stride (bytes)
+    /// per-layer small-tier slot count (local slots `0..nsl_s[l]`)
+    pub(super) nsl_s: Vec<usize>,
+    /// per-layer large-tier slot stride (bytes; local slots `nsl_s[l]..nsl[l]`)
     pub(super) strides: Vec<usize>,
+    /// per-layer small-tier slot stride (bytes; equals `strides[l]` when 1-tier)
+    pub(super) small_strides: Vec<usize>,
     /// per-layer region byte offset inside `cache`
     pub(super) reg_off: Vec<u64>,
     pub(super) pager: Pager,
@@ -113,12 +134,14 @@ pub(super) struct ExpertPool {
     pub(super) bytes_tab: DeviceSlice,
     /// H2D fill bytes staged by the fill kernel since load (u64)
     pub(super) fill_bytes: DeviceSlice,
-    /// per-layer pinned host blobs: 128 expert blobs back to back
-    pub(super) host: Vec<DeviceSlice>,
+    /// host backing for routed experts: either all pinned blobs (Dedicated)
+    /// or adaptive `SmartMemory` + small pinned staging ring (Desktop/paged).
+    pub(super) host: HostBacking,
     pub(super) geom: Vec<Box<[ExpertGeom]>>,
-    /// high-priority H2D staging stream (legacy host-pump path)
+    /// high-priority H2D staging stream (legacy host-pump and paged paths)
     pub(super) h2d: CudaStream,
-    /// compute-stream gates: gate/up pieces staged, all pieces staged
+    /// compute-stream gates: m>=2 gate/up staged, all gate/up staged, all pieces staged
+    pub(super) ev_gu_hi: CudaEvent,
     pub(super) ev_gu: CudaEvent,
     pub(super) ev_dn: CudaEvent,
     /// compute-stream progress gate: the fill stream waits this before
@@ -130,12 +153,19 @@ pub(super) struct ExpertPool {
 }
 
 impl ExpertPool {
-    /// Pin every expert blob on the host and allocate the slot arena.
+    /// Load expert geometry, allocate the VRAM slot arena, and initialize
+    /// either pinned host blobs (`InklingHostMode::Pinned`) or adaptive
+    /// `SmartMemory` + small staging ring (`InklingHostMode::Paged`).
     ///
     /// # Errors
     /// Missing tensors, unsupported shapes, or CUDA failures.
-    #[expect(clippy::too_many_lines, reason = "one linear load pipeline: classify, pin, table, upload")]
-    pub(super) fn load(md: &ModelDir, mem: &mut OwnedAllocs) -> Result<Self> {
+    #[expect(clippy::too_many_lines, reason = "one linear load pipeline: classify, size, back, table, upload")]
+    pub(super) fn load(
+        md: ModelDir,
+        mem: &mut OwnedAllocs,
+        host_mode: InklingHostMode,
+        cache_drop: CacheDrop,
+    ) -> Result<Self> {
         let n_layers = 24usize;
         let mut geom: Vec<Vec<Option<ExpertGeom>>> =
             (0..n_layers).map(|_| (0..128).map(|_| None).collect()).collect();
@@ -162,57 +192,30 @@ impl ExpertPool {
             })
             .collect::<Result<Vec<_>>>()?;
         let slot_stride = layer_bytes.iter().copied().max().unwrap_or(1).div_ceil(256) * 256;
-        // per-layer regions: each layer gets a private slot set whose
-        // stride fits its own largest blob; coverage is proportional to the
-        // layer's total expert bytes. The device pager (default) resolves,
-        // evicts and fills strictly inside the routed layer's region, so a
-        // layer's hot experts can never be evicted by another layer's
-        // traffic and no slot wastes space on a stride it never needs.
-        // INKWELL_NO_DEV_PAGER=1 keeps the uniform global pool the legacy
-        // host pump was built on.
-        let (bases, nsl, strides, cache_bytes) = if fused_dev_pager() {
-            let strides: Vec<usize> = layer_bytes
-                .iter()
-                .map(|b| b.div_ceil(256) * 256)
-                .collect();
-            let used_total: usize = layer_used.iter().sum::<usize>().max(1);
-            let avg = strides.iter().sum::<usize>() / n_layers;
-            let budget = pool_bytes(avg);
-            let t_slots = budget / avg.max(1);
-            let mut nsl: Vec<usize> = (0..n_layers)
-                .map(|l| ((t_slots * layer_used[l]) / used_total).clamp(8, 128))
-                .collect();
-            // fit the budget (and the resolve kernel's shared tag array):
-            // shrink the regions whose bytes dominate until it fits
-            loop {
-                let total: usize = nsl.iter().sum();
-                let bytes: usize = nsl.iter().zip(&strides).map(|(n, s)| n * s).sum();
-                if (total <= 2048 && bytes <= budget) || nsl.iter().all(|&n| n <= 8) {
-                    break (prefix_sums(&nsl), nsl, strides.clone(), bytes);
-                }
-                // drop one slot from the region with the largest footprint
-                let worst = (0..n_layers)
-                    .filter(|&l| nsl[l] > 8)
-                    .max_by_key(|&l| nsl[l] * strides[l])
-                    .unwrap_or(0);
-                nsl[worst] -= 1;
-            }
+        // Use the 2-tier per-layer pool for both Pinned (dev pager) and Paged
+        // modes whenever fused MoE is enabled. Only a non-fused fallback keeps
+        // the old uniform global pool.
+        let use_tiered = FUSED_MOE.load(std::sync::atomic::Ordering::Relaxed)
+            && (fused_dev_pager() || host_mode == InklingHostMode::Paged);
+        let (bases, nsl, nsl_s, strides, small_strides, cache_bytes) = if use_tiered {
+            let plan = plan_tiered_pool(&geom, &layer_bytes, &layer_used, pool_bytes(slot_stride));
+            (plan.bases, plan.nsl, plan.nsl_s, plan.strides, plan.small_strides, plan.cache_bytes)
         } else {
             let budget = pool_bytes(slot_stride);
             let n = (budget / slot_stride).clamp(1, n_layers * 128);
-            // legacy uniform pool: one global slot set; nsl only feeds the
-            // n_slots total the stats and pager gate read
             let mut nsl = vec![0usize; n_layers];
             nsl[0] = n;
-            (vec![0u32; n_layers], nsl, vec![slot_stride; n_layers], n * slot_stride)
+            let strides = vec![slot_stride; n_layers];
+            (vec![0u32; n_layers], nsl.clone(), nsl, strides.clone(), strides, n * slot_stride)
         };
         let n_slots: usize = nsl.iter().sum();
-        let reg_off: Vec<u64> = nsl
-            .iter()
-            .zip(&strides)
-            .scan(0u64, |acc, (n, s)| {
+        let reg_off: Vec<u64> = (0..n_layers)
+            .scan(0u64, |acc, l| {
                 let o = *acc;
-                *acc += u64::try_from(*n).unwrap_or(0) * u64::try_from(*s).unwrap_or(0);
+                let ns = u64::try_from(nsl_s[l]).unwrap_or(0);
+                let nl = u64::try_from(nsl[l].saturating_sub(nsl_s[l])).unwrap_or(0);
+                *acc += ns * u64::try_from(small_strides[l]).unwrap_or(0)
+                    + nl * u64::try_from(strides[l]).unwrap_or(0);
                 Some(o)
             })
             .collect();
@@ -226,36 +229,60 @@ impl ExpertPool {
             n_layers,
             n_slots * slot_stride,
         );
-        let required_host = layer_used.iter().sum::<usize>();
         let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
-        let available = crate::smart_mem::available_bytes();
-        let reserve_mib = runtime.resources().host_ram_reserve_mib;
-        let host_budget = crate::smart_mem::expert_pin_budget(available, runtime.resources());
-        if required_host > host_budget {
-            return Err(Error::Invalid(format!(
-                "Inkling pinned expert storage exceeds the host RAM budget (needed_mib={}, available_mib={}, reserve_mib={reserve_mib}, budget_mib={}). Close memory-heavy applications or use --profile dedicated on a dedicated machine.",
-                required_host.div_ceil(1 << 20), available >> 20, host_budget >> 20,
-            )));
-        }
-        // Pin the host copies, then fill them in place from the mmaps.
-        let mut host = Vec::with_capacity(n_layers);
-        for (l, lgeom) in geom.iter().enumerate() {
-            let buf = mem.pin_host(layer_used[l])?;
-            let ptr = buf.as_ptr();
-            for (x, g) in lgeom.iter().enumerate() {
-                copy_expert(md, &geom_proj_base(&md.experts, l, x, 0)?, ptr, g.host_off + g.off[0], g.gate.trel_bytes())?;
-                copy_expert(md, &geom_proj_base(&md.experts, l, x, 1)?, ptr, g.host_off + g.off[3], g.up.trel_bytes())?;
-                copy_expert(md, &geom_proj_base(&md.experts, l, x, 2)?, ptr, g.host_off + g.off[6], g.down.trel_bytes())?;
+        let host = match host_mode {
+            InklingHostMode::Pinned => {
+                // Pin the host copies, then fill them in place from the mmaps
+                // (releasing shard pages every 8 experts when streaming drops).
+                let experts = ExpertIndex::new(&md.experts, n_layers, 128)?;
+                let pinned = layer_used
+                    .iter()
+                    .map(|&bytes| mem.pin_host(bytes))
+                    .collect::<Result<Vec<_>>>()?;
+                let mut blobs: Vec<&mut [u8]> = pinned
+                    .iter()
+                    // SAFETY: each buffer is its own live pinned allocation of
+                    // `len` bytes, owned by `mem`; nothing else touches it
+                    // during the fill.
+                    .map(|buf| unsafe { std::slice::from_raw_parts_mut(buf.as_ptr(), buf.len()) })
+                    .collect();
+                fill_layers(&mut blobs, |l, dst| {
+                    fill_layer(&md, &experts, l, &geom[l], dst, cache_drop)
+                })?;
+                // Close shard mappings immediately so subsequent fadvise can
+                // drop every clean page left over from the copy.
+                drop(md);
+                HostBacking::Pinned(pinned)
             }
-            host.push(buf);
-        }
+            InklingHostMode::Paged => {
+                let host_pager = HostTierPager::new(
+                    nsl.clone(),
+                    nsl_s.clone(),
+                    bases.clone(),
+                    strides.clone(),
+                    small_strides.clone(),
+                    reg_off.clone(),
+                );
+                let paged = PagedHost::new(
+                    md,
+                    mem,
+                    runtime.resources().host_ram_mb,
+                    n_layers,
+                    slot_stride,
+                    host_pager,
+                )?;
+                HostBacking::Paged(paged)
+            }
+        };
         let h2d = CudaStream::with_priority(-1)?;
+        let ev_gu_hi = CudaEvent::dependency()?;
         let ev_gu = CudaEvent::dependency()?;
         let ev_dn = CudaEvent::dependency()?;
         let ev_cd = CudaEvent::dependency()?;
-        // dispatch tables: every expert starts addressed at its pinned host
-        // blob (zero-copy reads inside the gemv); the pump rewrites entries
-        // to VRAM slots as the pager stages them. Rates are static.
+        // dispatch tables: in Pinned mode every expert starts addressed at
+        // its pinned host blob; in Paged mode entries start zeroed and are
+        // populated on Fill / Overflow (and refreshed after chunked prefill).
+        // Rates are static in both modes.
         let desc_rows = mem.alloc_bytes(n_layers * 128 * 9 * 8)?;
         let desc_rates = mem.alloc_bytes(n_layers * 128 * 8)?;
         let desc_pin = mem.pin_host(4 << 20)?;
@@ -272,12 +299,17 @@ impl ExpertPool {
         let mut rates_h = vec![0u8; n_layers * 128 * 8];
         let mut bytes_h = vec![0u64; n_layers * 128];
         for (l, lgeom) in geom.iter().enumerate() {
-            let hb = host[l].as_ptr() as usize;
+            let hb = match &host {
+                HostBacking::Pinned(blobs) => Some(blobs[l].as_ptr() as usize),
+                HostBacking::Paged(_) => None,
+            };
             for (x, g) in lgeom.iter().enumerate() {
-                let eb = hb + g.host_off;
-                let t = &mut rows_h[(l * 128 + x) * 9..(l * 128 + x) * 9 + 9];
-                for (k, slot) in t.iter_mut().enumerate() {
-                    *slot = (eb + g.off[k]) as u64;
+                if let Some(hb) = hb {
+                    let eb = hb + g.host_off;
+                    let t = &mut rows_h[(l * 128 + x) * 9..(l * 128 + x) * 9 + 9];
+                    for (k, slot) in t.iter_mut().enumerate() {
+                        *slot = (eb + g.off[k]) as u64;
+                    }
                 }
                 bytes_h[l * 128 + x] = g.bytes as u64;
                 let r = &mut rates_h[(l * 128 + x) * 8..(l * 128 + x) * 8 + 6];
@@ -295,6 +327,9 @@ impl ExpertPool {
         let base = pin.as_ptr();
         unsafe {
             base.copy_from_nonoverlapping(rows_h.as_ptr().cast::<u8>(), rows_h.len() * 8);
+        }
+        // SAFETY: the rates region immediately follows the rows region in `pin`.
+        unsafe {
             #[expect(clippy::arithmetic_side_effects, reason = "allocation is exactly rows + rates bytes")]
             base.add(rows_h.len() * 8).copy_from_nonoverlapping(rates_h.as_ptr(), rates_h.len());
         }
@@ -311,12 +346,6 @@ impl ExpertPool {
                 dp_pin.as_ptr().cast::<i32>().add(i).write(-1);
             }
         }
-        // pending part counters, stats counters and the fill kernel's byte
-        // table start zeroed; one pinned seed image covers all of them. The
-        // byte table lands at its upload offset FIRST, before any of the
-        // async copies are queued: the copies read the pinned block on the
-        // h2d stream, so a later host write could race an earlier queued
-        // copy and seed a counter with blob bytes.
         let tab_off = n_slots * 4 + 16 + 8;
         let zero_len = tab_off + n_layers * 128 * 8;
         let zero_pin = OwnedPinned::new(zero_len)?;
@@ -324,6 +353,9 @@ impl ExpertPool {
         // upload drains below.
         unsafe {
             std::ptr::write_bytes(zero_pin.as_ptr(), 0, tab_off);
+        }
+        // SAFETY: `bytes_h` lands inside the tail reserved at `tab_off`.
+        unsafe {
             std::ptr::copy_nonoverlapping(
                 bytes_h.as_ptr().cast::<u8>(),
                 zero_pin.as_ptr().add(tab_off),
@@ -363,7 +395,9 @@ impl ExpertPool {
             n_slots,
             base: bases,
             nsl,
+            nsl_s,
             strides,
+            small_strides,
             reg_off,
             pager,
             desc_rows,
@@ -378,6 +412,7 @@ impl ExpertPool {
             host,
             geom,
             h2d,
+            ev_gu_hi,
             ev_gu,
             ev_dn,
             ev_cd,
@@ -385,8 +420,40 @@ impl ExpertPool {
         })
     }
 
+    /// True when the GPU-side device pager owns the VRAM pool (only valid in
+    /// [`HostBacking::Pinned`] mode).
+    pub(super) fn uses_dev_pager(&self) -> bool {
+        fused_dev_pager() && self.n_slots <= 3072 && matches!(self.host, HostBacking::Pinned(_))
+    }
+
+    /// True when routed experts use adaptive `SmartMemory` / SSD host backing.
+    pub(super) fn is_paged(&self) -> bool {
+        matches!(self.host, HostBacking::Paged(_))
+    }
+
+    /// Total host-pinned expert bytes held by the pool (all 3,072 blobs in
+    /// `Pinned` mode, or just the small H2D staging ring in `Paged` mode).
     pub(super) fn total_host_bytes(&self) -> usize {
-        self.host.iter().map(DeviceSlice::len).sum()
+        match &self.host {
+            HostBacking::Pinned(blobs) => blobs.iter().map(DeviceSlice::len).sum(),
+            HostBacking::Paged(ph) => ph.stage.len().saturating_add(ph.overflow_extra_bytes()),
+        }
+    }
+
+    /// Coalesce `MADV_WILLNEED` across cold misses in `Paged` mode (no-op when pinned).
+    pub(super) fn prefetch_experts(&self, layer: usize, experts: &[usize]) {
+        if let HostBacking::Paged(ph) = &self.host {
+            ph.prefetch_experts(layer, experts);
+        }
+    }
+
+    /// Build the full `desc_rows` host image for `Paged` mode from the current
+    /// `HostTierPager` VRAM residency (used after chunked prefill writeback).
+    pub(super) fn paged_desc_rows_bytes(&self) -> Option<Vec<u8>> {
+        let HostBacking::Paged(ph) = &self.host else {
+            return None;
+        };
+        Some(ph.desc_rows_bytes(&self.geom, self.cache.as_ptr() as usize))
     }
 
     /// Zero the device pager's LFU counters at a session boundary while
@@ -395,7 +462,6 @@ impl ExpertPool {
         decay_lfu_in(&self.dp, self.n_slots, self.geom.len(), stream)
     }
 }
-
 /// Byte range `(offset, len)` of the LFU counter table inside the pager
 /// state `dp`: `n_slots` tag i32 entries followed by `n_layers * 128`
 /// counters. Validates the range against `dp_len`.
@@ -417,7 +483,6 @@ pub(super) fn lfu_counter_range(dp_len: usize, n_slots: usize, n_layers: usize) 
     }
     Ok((offset, len))
 }
-
 /// Zero the LFU counters inside pager state `dp`, leaving the adjacent tag
 /// table and per-visit rings untouched.
 pub(super) fn decay_lfu_in(

@@ -12,7 +12,7 @@ impl InklingEngine {
     /// use. Captured work does not execute, so the first call instantiates
     /// and then launches: both paths leave the segment executed exactly once.
     pub(super) fn run_seg(&mut self, key: u32, build: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        if self.loopcd.is_some() || !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs) {
+        if !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs) {
             // debug escape hatch: run the segment's launches directly
             return build(self);
         }
@@ -46,6 +46,21 @@ impl InklingEngine {
         sys::graph_launch(exec, self.stream.raw())?;
         self.segs.insert(key, exec);
         Ok(())
+    }
+
+    /// [`Self::run_seg`] over several segments at once: nested `run_seg` calls
+    /// inline into this graph, so the whole group replays with one submission.
+    /// `build` must not record events or bake per-token host values.
+    pub(super) fn run_merged_seg(&mut self, key: u32, build: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
+        if !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().graph_policy.graphs) {
+            return build(self);
+        }
+        self.run_seg(key, |s| {
+            let outer = std::mem::replace(&mut s.capturing_visit, true);
+            let built = build(s);
+            s.capturing_visit = outer;
+            built
+        })
     }
 
     /// Loop-controller segment: fused rms2down + gain/forget launches (the

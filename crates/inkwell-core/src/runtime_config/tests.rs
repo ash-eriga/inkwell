@@ -129,12 +129,12 @@ fn numeric_and_enum_settings_reject_invalid_explicit_values() {
 #[test]
 fn inkling_prefill_chunk_is_bounded() {
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
-    assert_eq!(defaults.inkling().prefill_chunk, 128);
+    assert_eq!(defaults.inkling().prefill_chunk, 256);
     let off = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "0")]).expect("off");
     assert_eq!(off.inkling().prefill_chunk, 0);
-    let max = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "128")]).expect("max");
-    assert_eq!(max.inkling().prefill_chunk, 128);
-    let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "129")]).expect_err("over max");
+    let max = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "256")]).expect("max");
+    assert_eq!(max.inkling().prefill_chunk, 256);
+    let err = RuntimeConfig::from_pairs([("INKWELL_INK_PREFILL_CHUNK", "257")]).expect_err("over max");
     assert!(err.to_string().contains("INKWELL_INK_PREFILL_CHUNK"));
 }
 
@@ -244,4 +244,58 @@ fn inkling_kv_quality_policy_defaults_and_interactions() {
         assert!(err.to_string().contains(key));
         assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
     }
+}
+
+#[test]
+fn inkling_prefill_macro_is_bounded() {
+    let key = "INKWELL_INK_PREFILL_MACRO";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert_eq!(defaults.inkling().prefill_macro, 16);
+    let off = RuntimeConfig::from_pairs([(key, "1")]).expect("off");
+    assert_eq!(off.inkling().prefill_macro, 1);
+    let max = RuntimeConfig::from_pairs([(key, "64")]).expect("max");
+    assert_eq!(max.inkling().prefill_macro, 64);
+    assert!(RuntimeConfig::from_pairs([(key, "0")]).expect_err("below min").to_string().contains(key));
+    assert!(RuntimeConfig::from_pairs([(key, "65")]).expect_err("over max").to_string().contains(key));
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
+}
+
+#[test]
+fn inkling_bounded_swa_defaults_on_and_allows_opt_out() {
+    let key = "INKWELL_INK_SWA_BOUNDED";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(defaults.inkling().attention_policy.swa_bounded);
+    for (value, enabled) in [("0", false), ("1", true)] {
+        let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+        assert_eq!(cfg.inkling().attention_policy.swa_bounded, enabled);
+    }
+    let err = RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch value");
+    assert!(err.to_string().contains(key));
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
+}
+
+#[test]
+fn inkling_pf_moe_dp4a_defaults_on_and_allows_opt_out() {
+    let key = "INKWELL_INK_PF_MOE_DP4A";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(defaults.inkling().pf_moe_dp4a);
+    for (value, enabled) in [("0", false), ("1", true)] {
+        let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+        assert_eq!(cfg.inkling().pf_moe_dp4a, enabled);
+    }
+    assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
+}
+
+#[test]
+fn inkling_attn_dp4a_defaults_on_and_allows_opt_out() {
+    let key = "INKWELL_INK_ATTN_DP4A";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(defaults.inkling().attention_policy.attn_dp4a);
+    for (value, enabled) in [("0", false), ("1", true)] {
+        let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+        assert_eq!(cfg.inkling().attention_policy.attn_dp4a, enabled);
+    }
+    assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }

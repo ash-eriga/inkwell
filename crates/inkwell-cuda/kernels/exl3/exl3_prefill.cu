@@ -76,12 +76,13 @@ static bool pf_dp4a_supported() { return pf_dp4a_capability() >= 61; }
 
 static void launch_dp4a(const uint32_t* trel, const int* q, const float* scales, float* t,
     int m, int tk, int tn, int ka, int hk, cudaStream_t st) {
-    if (m > 64) {
-        exl3_gemm_pf_dp4a_bm128<<<dim3(tn / 4, (m + 127) / 128), 512, 0, st>>>(
-            trel, q, reinterpret_cast<const float2*>(scales), t, m, tk, tn, ka, hk);
-    } else {
-        exl3_gemm_pf_dp4a<<<dim3(tn / 4, (m + 63) / 64), 256, 0, st>>>(
-            trel, q, reinterpret_cast<const float2*>(scales), t, m, tk, tn, ka, hk);
+    const auto* xs = reinterpret_cast<const float2*>(scales);
+    switch (hk == 0 ? ka : 0) {
+        case 2: exl3_pf::launch_gemm_tile<2>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
+        case 3: exl3_pf::launch_gemm_tile<3>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
+        case 4: exl3_pf::launch_gemm_tile<4>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
+        case 5: exl3_pf::launch_gemm_tile<5>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
+        default: exl3_pf::launch_gemm_tile<0>(trel, q, xs, t, m, tk, tn, ka, hk, st); break;
     }
 }
 
@@ -91,6 +92,28 @@ extern "C" int inkwell_exl3_try_gemm_pf_dp4a(const uint32_t* trel, const float* 
     const auto st = static_cast<cudaStream_t>(stream);
     const int blocks = m * (tk / 2);
     exl3_quant_f32_to_q8_k32<<<(blocks + 3) / 4, 128, 0, st>>>(x, q, reinterpret_cast<float2*>(scales), blocks);
+    launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, st);
+    return 1;
+}
+
+// GEMM over row-major Q8 planes a fused producer already wrote.
+extern "C" int inkwell_exl3_try_gemm_pf_q8(const uint32_t* trel, const int* q,
+    const float* scales, float* t, int m, int tk, int tn, int ka, int hk, void* stream) {
+    if (!pf_dp4a_supported()) return 0;
+    launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, static_cast<cudaStream_t>(stream));
+    return 1;
+}
+
+// had_in_pf + quantization in one kernel, then the DP4A GEMM: the same values
+// as had_in_pf followed by inkwell_exl3_try_gemm_pf_dp4a, without the fp32 plane.
+extern "C" int inkwell_exl3_try_had_in_gemm_pf_dp4a(const uint32_t* trel, const float* x,
+    const uint16_t* suh, float* t, int* q, float* scales, int m, int tk, int tn, int ka, int hk,
+    void* stream) {
+    if (!pf_dp4a_supported()) return 0;
+    const auto st = static_cast<cudaStream_t>(stream);
+    const dim3 grid(static_cast<unsigned>((tk + 31) / 32), static_cast<unsigned>(m));
+    had_in_pf_kernel_q8<<<grid, 128, 0, st>>>(
+        x, suh, q, reinterpret_cast<float2*>(scales), m, tk * 16, false);
     launch_dp4a(trel, q, scales, t, m, tk, tn, ka, hk, st);
     return 1;
 }

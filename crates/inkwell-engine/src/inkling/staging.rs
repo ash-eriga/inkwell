@@ -31,8 +31,8 @@ pub(super) const ST_KVOFF: usize = ST_RATES + 48;
 pub(super) const ST_MIX: usize = ST_KVOFF + 4;
 pub(super) const ST_MIX_SLICE: usize = 168;
 pub(super) const ST_SIZE: usize = ST_MIX + 48 * ST_MIX_SLICE;
-// per-visit scalar slices for the whole-token graph (tau | nkv | kvoff):
-// the token graph's 48 H2D scalar nodes all read pinned staging at
+// per-visit scalar slices for the whole-token graph (tau | nkv | kvoff |
+// SWA append row): the token graph's 48 H2D scalar nodes all read pinned staging at
 // execution, so they cannot share the single ST_TAU/ST_NKV/ST_KVOFF slots
 // the per-visit graphs rewrite between launches
 pub(super) const ST_VSCALAR: usize = ST_SIZE;
