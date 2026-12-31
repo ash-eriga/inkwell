@@ -68,7 +68,7 @@ pub(super) fn ffn_shared(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, r
         }
         exl3::had_out_pf(&t2, &down.svh, &sh_y, rows, down.n, s)?;
     } else {
-        exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, half * 4), rows, ctx.scratch.w_q8(), ctx.compute)?;
+        exl3_proj(&l.sh_g, &mixed, &xh, &t1, &sh_gu.range(0, half * 4), rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)?;
         exl3_proj(
             &l.sh_u,
             &mixed,
@@ -76,10 +76,11 @@ pub(super) fn ffn_shared(ctx: &mut Ctx<'_>, l: &crate::qwen4::weights::LayerW, r
             &t1,
             &sh_gu.range(half * 4, half * 4),
             rows, ctx.scratch.w_q8(),
+            ctx.sm_count,
             ctx.compute,
         )?;
         exl3::swiglu_split(&sh_act, &sh_gu, half, rows, 512, ctx.compute)?;
-        exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, rows, ctx.scratch.w_q8(), ctx.compute)?;
+        exl3_proj(&l.sh_d, &sh_act, &xh, &t2, &sh_y, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)?;
     }
     // the shared gate: sigmoid(dot(shexp_gate, mixed)) per row
     let sg = ctx.scratch.all("gate").range(0, rows * k::HC_MULT * 4);
@@ -166,7 +167,7 @@ pub(crate) fn head(ctx: &mut Ctx<'_>, rows: usize, mode: super::HeadMode) -> Res
             ctx.compute,
         )?;
     }
-    exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    exl3_proj(&g.lm_head, &hidden, &xh, &t_head, &logits, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)?;
     if mode == super::HeadMode::Logits { return Ok(()); }
     glue::argmax_rows(
         &logits,

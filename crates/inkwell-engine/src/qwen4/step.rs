@@ -110,6 +110,8 @@ pub struct Ctx<'a> {
     pub h2d_evs: &'a [CudaEvent],
     /// optional per-pass host-pager fill counter
     pub fills: Option<&'a std::sync::atomic::AtomicU64>,
+    /// device streaming multiprocessor count for split-K heuristics
+    pub sm_count: usize,
 }
 
 impl std::fmt::Debug for Ctx<'_> {
@@ -288,7 +290,7 @@ pub(super) fn run_layer(
         let t2 = ctx.scratch.all("t2");
         let y = ctx.scratch.all("y");
         run_seg(&mut plan.graphs, (il, 1, rows), ctx.compute, segs_on, || {
-            exl3_proj(o_proj, &attn_out, &xh, &t2, &y, rows, ctx.scratch.w_q8(), ctx.compute)
+            exl3_proj(o_proj, &attn_out, &xh, &t2, &y, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)
         })?;
     }
     profile::prefill_event(if rec { "deltanet" } else { "full_attn" }, ctx.compute)?;
@@ -422,9 +424,9 @@ pub(super) use mix::hc_mix;
 #[expect(clippy::too_many_arguments, reason = "Projection parameters mirror the device launch contract")]
 pub fn exl3_proj(
     w: &Exl3W, x: &DeviceSlice, xh: &DeviceSlice, t: &DeviceSlice, y: &DeviceSlice,
-    rows: usize, w_q8: Option<&DeviceSlice>, stream: &CudaStream,
+    rows: usize, w_q8: Option<&DeviceSlice>, sm_count: usize, stream: &CudaStream,
 ) -> Result<()> {
-    let nky = nky_for_shape(w.k, w.n);
+    let nky = nky_for_shape(w.k, w.n, sm_count);
     if rows == 1 {
         exl3::had_in(x, &w.suh, xh, w.k, stream)?;
         if nky == 1 && exl3::gemv_fused_had(&w.trel, xh, &w.svh, y, 1, w.k, w.n, w.rate, stream)? {

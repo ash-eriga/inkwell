@@ -14,7 +14,7 @@ pub mod sys;
 pub use arena::{DeviceSlice, PinnedBlock, PinnedRing, VramArena, mib};
 pub use graph::Graph;
 pub use stream::{CudaEvent, CudaStream, StreamPool, time_stream};
-pub use sys::DeviceInfo;
+pub use sys::{ArchTier, DeviceInfo};
 
 /// An initialized device with its three streams. One context per process.
 #[derive(Debug)]

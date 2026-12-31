@@ -622,20 +622,31 @@ __device__ __forceinline__ void gemv_s_body(const uint32_t* __restrict__ trel,
     }
 }
 
+// Clamp minBlocksPerMultiprocessor to the target SM's resident-thread limit:
+// sm_61 keeps the original 2048 thr/SM bounds verbatim; sm_75 caps at 1024;
+// sm_80+ caps at 1536 (safe across Ampere/Ada/Hopper/Blackwell).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 610
+#define EXL3_MIN_BLOCKS_256(b) (b)
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+#define EXL3_MIN_BLOCKS_256(b) ((b) < 4 ? (b) : 4)
+#else
+#define EXL3_MIN_BLOCKS_256(b) ((b) < 6 ? (b) : 6)
+#endif
+
 template <int NC>
-__global__ void __launch_bounds__(256, NC == 1 ? 5 : 4) gemv_s(const uint32_t* trel, const float* xh, float* t,
+__global__ void __launch_bounds__(256, EXL3_MIN_BLOCKS_256(NC == 1 ? 5 : 4)) gemv_s(const uint32_t* trel, const float* xh, float* t,
                                                  int tk, int tn, int ka, int halfk) {
     gemv_s_body<NC, 0, 0>(trel, xh, t, tk, tn, ka, halfk);
 }
 
 template <int NC, int KA, int H>
-__global__ void __launch_bounds__(256, NC == 1 ? 8 : 4) gemv_s_rate(
+__global__ void __launch_bounds__(256, EXL3_MIN_BLOCKS_256(NC == 1 ? 8 : 4)) gemv_s_rate(
     const uint32_t* trel, const float* xh, float* t, int tk, int tn) {
     gemv_s_body<NC, KA, H>(trel, xh, t, tk, tn, KA, H);
 }
 
 template <int NC, int KA, int H>
-__global__ void __launch_bounds__(256, NC == 1 ? 8 : 4) gemv_s_rate_had(
+__global__ void __launch_bounds__(256, EXL3_MIN_BLOCKS_256(NC == 1 ? 8 : 4)) gemv_s_rate_had(
     const uint32_t* trel, const float* xh, const uint16_t* svh, float* y, int tk, int tn) {
     gemv_s_body<NC, KA, H, true>(trel, xh, y, tk, tn, KA, H, svh);
 }

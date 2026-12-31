@@ -242,6 +242,7 @@ impl Engine {
             h2d_ev: &self.h2d_ev,
             h2d_evs: &self.h2d_evs,
             fills: Some(fills),
+            sm_count: usize::try_from(self.gpu.info.sm_count).unwrap_or(10),
         };
         step::run_layers(
             &mut ctx,
@@ -275,6 +276,7 @@ impl Engine {
             h2d_ev: &self.h2d_ev,
             h2d_evs: &self.h2d_evs,
             fills: None,
+            sm_count: usize::try_from(self.gpu.info.sm_count).unwrap_or(10),
         };
         step::run_layers(
             &mut ctx,

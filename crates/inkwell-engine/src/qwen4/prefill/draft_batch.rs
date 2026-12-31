@@ -37,17 +37,18 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
         1, k::N_EMBD, e.w.config.rms_eps, k::NormReduce::ParallelF32, stream)?;
     let xh = scratch.all("xh");
     let temp = scratch.all("t_wide");
-    step::exl3_proj(&m.fc_embedding, &norm_embed, &xh, &temp, &compact, rows, scratch.w_q8(), stream)?;
+    let sm_count = usize::try_from(e.gpu.info.sm_count).unwrap_or(10);
+    step::exl3_proj(&m.fc_embedding, &norm_embed, &xh, &temp, &compact, rows, scratch.w_q8(), sm_count, stream)?;
     for block in 0..k::HC_MULT {
         let offset = block * rows * width;
         step::exl3_proj(&m.fc_hidden, &xn.range(offset, rows * width), &xh, &temp,
-            &res.range(offset, rows * width), rows, scratch.w_q8(), stream)?;
+            &res.range(offset, rows * width), rows, scratch.w_q8(), sm_count, stream)?;
     }
     let li_inj = scratch.all("li_inj");
     inkwell_cuda::sys::memset_async(li_inj.as_ptr().cast(), 0, rows * k::HC_MULT * 4, stream.raw())?;
     k::hc_post(&res, &compact, &li_inj, rows, k::N_EMBD, k::HC_MULT, 0.25, stream)?;
     let l = &m.layer;
-    let mut ctx = step::Ctx { w: &e.w, scratch, ring: &mut e.ring, fills: None, compute: stream,
+    let mut ctx = step::Ctx { w: &e.w, scratch, ring: &mut e.ring, fills: None, sm_count, compute: stream,
         h2d: &e.gpu.streams.h2d, h2d_ev: &e.h2d_ev, h2d_evs: &e.h2d_evs };
     step::hc_mix(&mut ctx, &l.hc_norm[0], &l.hc_down[0], &l.hc_up[0], &l.inject[0], rows)?;
     let need = |name| inkwell_core::Error::Invalid(format!("MTP missing {name}"));
@@ -56,7 +57,7 @@ pub(super) fn warm(e: &mut Engine, scratch: &Scratch, chunk: &[u32], pos: usize,
     let vv = scratch.all("vv");
     for (weight, out) in [(&l.q_proj, qfull), (&l.k_proj, kk), (&l.v_proj, vv)] {
         step::exl3_proj(weight.as_ref().ok_or_else(|| need("projection"))?, &compact,
-            &xh, &temp, &out, rows, scratch.w_q8(), stream)?;
+            &xh, &temp, &out, rows, scratch.w_q8(), sm_count, stream)?;
     }
     let q_elems = k::N_HEAD * k::HEAD_DIM;
     let kv_elems = k::N_HEAD_KV * k::HEAD_DIM;

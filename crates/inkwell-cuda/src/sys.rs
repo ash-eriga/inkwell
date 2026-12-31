@@ -160,6 +160,9 @@ pub fn init(device: i32) -> Result<()> {
         check(result, "cuda init")
     }
 }
+mod arch;
+pub use arch::ArchTier;
+
 /// Static facts about one device, read at startup.
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {

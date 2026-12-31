@@ -335,26 +335,48 @@ pub fn nky_of(k: usize) -> usize {
     if k / 16 >= 128 { 2 } else { 1 }
 }
 
-/// Shape-aware `nky` k-slice split for Qwen4 decode projections:
-/// - very wide outputs (`n >= 16384`: `lm_head`, `mtp_head`) already launch
-///   256..1940 CTAs at `nky = 1`, eliminating 2x `xh` reads and enabling the
-///   fused output Hadamard;
-/// - narrow outputs with large `k` (`k >= 2048 && n <= 1024`: `sh_g`/`sh_u`,
-///   `k_proj`/`v_proj`, `idx_qk`) split 8-way to fill 10 SMs (32-40 CTAs);
-/// - `sh_d` (`k == 512 && n == 2048`) splits 2-way (32 CTAs);
-/// - other shapes (including `in_qkv`/`q_proj` at `n = 8192`, where `nky = 2`
-///   balances waves better) fall back to [`nky_of`].
+/// Maximum `nky` split-K factor permitted by the decode scratch planes in
+/// [`plane_specs`]: `t1` (`n = 512`) and `t_idx` (`n = 640`) hold 8 slices;
+/// `t2`, `t_z`, `t_wide`, and `t_head` hold 2 slices.
 #[must_use]
-pub fn nky_for_shape(k: usize, n: usize) -> usize {
+pub const fn nky_scratch_cap(n: usize) -> usize {
+    if n <= 1024 { 8 } else { 2 }
+}
+
+/// Shape- and SM-count-aware `nky` k-slice split for Qwen4 decode projections:
+/// - when `sm_count <= 10` (e.g. GTX 1060), preserves the exact baseline split;
+/// - very wide outputs (`n >= 16384`: `lm_head`, `mtp_head`) stay at `nky = 1`
+///   to avoid 2x `xh` reads and keep the fused output Hadamard;
+/// - when `sm_count > 10`, scales `nky` by powers of two toward `>= 4 * sm_count`
+///   CTAs (`ceil(n / 128)` CTAs per k-slice), capped by `k / 16` and [`nky_scratch_cap`].
+#[must_use]
+pub fn nky_for_shape(k: usize, n: usize, sm_count: usize) -> usize {
     if n >= 16384 {
-        1
-    } else if k >= 2048 && n <= 1024 {
+        return 1;
+    }
+    let base = if k >= 2048 && n <= 1024 {
         8
     } else if k == 512 && n == 2048 {
         2
     } else {
         nky_of(k)
+    };
+    if sm_count <= 10 {
+        return base;
     }
+    let tk = (k / 16).max(1);
+    let cap = nky_scratch_cap(n).min(tk);
+    let ctas_per_slice = (n / 16).div_ceil(8).max(1);
+    let target = sm_count.saturating_mul(4);
+    let mut nky = base.min(cap).max(1);
+    while nky < cap && nky.saturating_mul(ctas_per_slice) < target {
+        let next = nky.saturating_mul(2);
+        if next > cap {
+            break;
+        }
+        nky = next;
+    }
+    nky
 }
 
 /// Attention split scratch bytes for `n_ids` cells.
@@ -420,5 +442,39 @@ impl RowMarks {
         Self {
             rows: vec![Vec::new(); rows],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{nky_for_shape, nky_scratch_cap};
+
+    #[test]
+    fn nky_preserves_pascal_baseline_and_respects_scratch_caps() {
+        let shapes = [
+            (2048, 248_320, 1),
+            (2048, 32_768, 1),
+            (2048, 8192, 2),
+            (2048, 4096, 2),
+            (4096, 2048, 2),
+            (2048, 2048, 2),
+            (512, 2048, 2),
+            (2048, 640, 8),
+            (2048, 512, 8),
+        ];
+        for (k, n, expected_10) in shapes {
+            assert_eq!(nky_for_shape(k, n, 10), expected_10, "k={k} n={n} sm=10");
+            for sm in [28, 68, 128] {
+                let got = nky_for_shape(k, n, sm);
+                assert!((1..=nky_scratch_cap(n)).contains(&got), "k={k} n={n} sm={sm} got={got}");
+                assert!(got <= (k / 16).max(1), "k={k} n={n} sm={sm} got={got}");
+            }
+        }
+        assert_eq!(nky_for_shape(1024, 512, 10), 1);
+        assert_eq!(nky_for_shape(1024, 512, 28), 8);
+        assert_eq!(nky_for_shape(1024, 2048, 10), 1);
+        assert_eq!(nky_for_shape(1024, 2048, 68), 2);
+        assert_eq!(nky_for_shape(32, 512, 128), 2);
+        assert_eq!(nky_for_shape(16, 512, 128), 1);
     }
 }

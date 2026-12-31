@@ -29,8 +29,8 @@ pub(super) fn deltanet_proj(
     let ba = ctx.scratch.all("ba");
     let bg = ctx.scratch.all("bg");
 
-    exl3_proj(in_qkv, &mixed, &xh, &t_wide, &qkv, rows, ctx.scratch.w_q8(), ctx.compute)?;
-    exl3_proj(in_z, &mixed, &xh, &t_z, &z, rows, ctx.scratch.w_q8(), ctx.compute)?;
+    exl3_proj(in_qkv, &mixed, &xh, &t_wide, &qkv, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)?;
+    exl3_proj(in_z, &mixed, &xh, &t_z, &z, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)?;
     glue::gemv_f16_pf(
         ctx.scratch.w_q8(),
         &ctx.w.dir,
@@ -232,5 +232,5 @@ pub(super) fn deltanet_delta(
         [SDI, SDI, SDI],
         ctx.compute,
     )?;
-    exl3_proj(out_proj, &dn_norm, &xh, &t2, &y, rows, ctx.scratch.w_q8(), ctx.compute)
+    exl3_proj(out_proj, &dn_norm, &xh, &t2, &y, rows, ctx.scratch.w_q8(), ctx.sm_count, ctx.compute)
 }
