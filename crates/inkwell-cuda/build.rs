@@ -30,7 +30,7 @@ mod compile;
 use compile::{CLANG_FLAGS, DEFAULT_ARCH, SEARCH_ENV, env_identity, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
 #[path = "build_support/cubin.rs"]
 mod cubin;
-use cubin::{NVCC_ENV, NVCC_JOBS, build_jobs, embed, host_compiler_identity, nvcc_compile, parallel};
+use cubin::{NVCC_ENV, NVCC_JOBS, Jobserver, build_jobs, embed, host_compiler_identity, nvcc_compile, parallel_with_jobserver};
 #[path = "build_support/nopless.rs"]
 mod nopless;
 
@@ -195,7 +195,8 @@ fn main() {
         let modules = out_dir.join("nvcc-strict");
         fs::create_dir_all(&modules).expect("create cubin cache");
         let shared_includes = [manifest.join("kernels/include"), manifest.join("kernels")];
-        parallel(NVCC_JOBS, build_jobs(), |&(src, mode, out, shared)| {
+        let jobserver = Jobserver::from_env();
+        parallel_with_jobserver(NVCC_JOBS, build_jobs(), jobserver.as_ref(), |&(src, mode, out, shared)| {
             let src = cubin.join(src);
             if src.is_file() {
                 let includes = if shared { shared_includes.as_slice() } else { &[] };

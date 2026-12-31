@@ -271,7 +271,7 @@ fn parallel_runs_each_job_once_within_the_limit() {
     use super::{AtomicUsize, Ordering};
     let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let runs = [const { AtomicUsize::new(0) }; 12];
-    super::parallel(&runs, 3, |run| {
+    super::cubin::parallel(&runs, 3, |run| {
         peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
         std::thread::sleep(std::time::Duration::from_millis(5));
         run.fetch_add(1, Ordering::SeqCst);
@@ -279,7 +279,7 @@ fn parallel_runs_each_job_once_within_the_limit() {
     });
     assert!(runs.iter().all(|run| run.load(Ordering::SeqCst) == 1));
     assert!((2..=3).contains(&peak.load(Ordering::SeqCst)));
-    let failed = std::panic::catch_unwind(|| super::parallel(&[1, 2, 3], 2, |&job| assert_ne!(job, 2)));
+    let failed = std::panic::catch_unwind(|| super::cubin::parallel(&[1, 2, 3], 2, |&job| assert_ne!(job, 2)));
     assert!(failed.is_err(), "a failed compile must fail the build");
 }
 
@@ -287,4 +287,108 @@ fn parallel_runs_each_job_once_within_the_limit() {
 fn nvcc_jobs_never_share_an_output() {
     let outputs = super::NVCC_JOBS.iter().map(|job| job.2).collect::<std::collections::HashSet<_>>();
     assert_eq!(outputs.len(), super::NVCC_JOBS.len());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn jobserver_falls_back_to_inherited_slot_and_returns_tokens() {
+    use super::{AtomicUsize, Ordering};
+    use super::cubin::{Jobserver, parallel_with_jobserver};
+
+    extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+        fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+
+    struct Pipe([i32; 2]);
+    impl Pipe {
+        fn new() -> Self {
+            let mut fds = [0i32; 2];
+            assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+            Self(fds)
+        }
+        fn makeflags(&self) -> String {
+            format!("-j --jobserver-auth={},{}", self.0[0], self.0[1])
+        }
+        fn put(&self, bytes: &[u8]) {
+            assert_eq!(unsafe { write(self.0[1], bytes.as_ptr().cast(), bytes.len()) }, bytes.len() as isize);
+        }
+        fn drain_available(&self, client: &Jobserver) -> usize {
+            let mut count = 0;
+            let mut held = Vec::new();
+            while let Some(tok) = client.try_acquire() {
+                count += 1;
+                held.push(tok);
+            }
+            drop(held);
+            count
+        }
+    }
+    impl Drop for Pipe {
+        fn drop(&mut self) {
+            unsafe {
+                close(self.0[0]);
+                close(self.0[1]);
+            }
+        }
+    }
+
+    // Case 1: all other tokens are occupied (empty pipe). Must progress serially on the inherited slot.
+    let p = Pipe::new();
+    let client = Jobserver::from_makeflags(&p.makeflags()).expect("valid jobserver pipe");
+    let (running, peak) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let runs = [const { AtomicUsize::new(0) }; 4];
+    parallel_with_jobserver(&runs, 4, Some(&client), |run| {
+        peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        run.fetch_add(1, Ordering::SeqCst);
+        running.fetch_sub(1, Ordering::SeqCst);
+    });
+    assert!(runs.iter().all(|r| r.load(Ordering::SeqCst) == 1));
+    assert_eq!(peak.load(Ordering::SeqCst), 1, "must stay serial when no extra tokens are free");
+
+    // Case 2: 1 extra token free (plus 1 inherited slot => max 2 workers even with max_workers=4).
+    p.put(b"t");
+    let (running2, peak2) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let runs2 = [const { AtomicUsize::new(0) }; 8];
+    parallel_with_jobserver(&runs2, 4, Some(&client), |run| {
+        peak2.fetch_max(running2.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        run.fetch_add(1, Ordering::SeqCst);
+        running2.fetch_sub(1, Ordering::SeqCst);
+    });
+    assert!(runs2.iter().all(|r| r.load(Ordering::SeqCst) == 1));
+    assert!((1..=2).contains(&peak2.load(Ordering::SeqCst)), "must not exceed inherited slot + 1 token");
+    assert_eq!(p.drain_available(&client), 1, "acquired token must be returned after completion");
+    let mut byte = 0u8;
+    assert_eq!(unsafe { read(p.0[0], (&mut byte as *mut u8).cast(), 1) }, 1);
+    assert_eq!(byte, b't', "exact token byte must be preserved");
+
+    // Case 3: token must still be returned if a job panics.
+    p.put(b"p");
+    let panicked = std::panic::catch_unwind(|| {
+        parallel_with_jobserver(&[1, 2, 3, 4], 4, Some(&client), |&job| {
+            assert_ne!(job, 2, "simulated nvcc failure");
+        });
+    });
+    assert!(panicked.is_err());
+    assert_eq!(p.drain_available(&client), 1, "acquired token must be returned on panic");
+
+    // Case 4: no jobserver falls back to serial inherited slot even with max_workers=4.
+    let (running4, peak4) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let runs4 = [const { AtomicUsize::new(0) }; 3];
+    parallel_with_jobserver(&runs4, 4, None, |run| {
+        peak4.fetch_max(running4.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        run.fetch_add(1, Ordering::SeqCst);
+        running4.fetch_sub(1, Ordering::SeqCst);
+    });
+    assert!(runs4.iter().all(|r| r.load(Ordering::SeqCst) == 1));
+    assert_eq!(peak4.load(Ordering::SeqCst), 1);
+
+    // Case 5: disabled / malformed makeflags return None.
+    assert!(Jobserver::from_makeflags("").is_none());
+    assert!(Jobserver::from_makeflags("-j --jobserver-auth=-1,-1").is_none());
+    assert!(Jobserver::from_makeflags("--jobserver-auth=3,4 --jobserver-auth=-1,-1").is_none());
 }
