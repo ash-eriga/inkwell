@@ -252,10 +252,10 @@ fn main() {
 
         let v8_src = cubin.join("q4_attn_v8_cubin.cu");
         if v8_src.is_file() {
-            let payload = modules.join("q4_attn_v8.cubin");
+            let payload = modules.join("q4_attn_v8.fatbin");
             let host = modules.join("q4_attn_v8_host.o");
-            for (mode, out) in [("-cubin", &payload), ("-c", &host)] {
-                nvcc_compile(&cache, &nvcc, &gxx, &v8_src, mode, out, &[], tools);
+            for (mode, out) in [("-fatbin", &payload), ("-c", &host)] {
+                nvcc_compile(&cache, &nvcc, &gxx, &v8_src, mode, out, &[], tools, &arches);
             }
             extra_objects.push(host);
             extra_objects.push(embed(&gxx, &modules, "q4attnv8", &payload, tools));

@@ -65,6 +65,13 @@ fn lora_settings_default_parse_and_reject_bad_values() {
 }
 
 #[test]
+fn deprecated_no_dp_switch_is_accepted_as_noop() {
+    let cfg = RuntimeConfig::from_pairs([("INKWELL_Q4_NO_DP", "1")]).expect("deprecated switch accepted");
+    assert!(cfg.qwen4().residency_policy.keep_residency);
+    assert_eq!(unknown_env_warnings_from(["INKWELL_Q4_NO_DP"]), Vec::<&str>::new());
+}
+
+#[test]
 fn supplementary_settings_reject_bad_values() {
     for (key, invalid) in [
         ("INKWELL_Q4_ATTN_ONLINE_PF", ""),

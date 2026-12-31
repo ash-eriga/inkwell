@@ -1,4 +1,4 @@
-use super::{CudaStream, DeviceSlice, Error, Result, RouterGate, check, dim, inkwell_q4_moe_down, inkwell_q4_moe_gate_up, inkwell_qwen4_moe_combine, inkwell_qwen4_moe_gather, inkwell_qwen4_moe_route, inkwell_qwen4_moe_scatter};
+use super::{CudaStream, DeviceSlice, Error, Result, RouterGate, check, dim, inkwell_q4_moe_down, inkwell_q4_moe_gate_up, inkwell_q4_mtp_route, inkwell_qwen4_moe_combine, inkwell_qwen4_moe_gather, inkwell_qwen4_moe_route, inkwell_qwen4_moe_scatter};
 
 /// Router over `rows` tokens: `gate = softmax(logits)` (or `sigmoid`), `ids` the
 /// top `n_use` experts with ties to the lower id, `weights` renormalised to 1.
@@ -325,6 +325,45 @@ pub fn moe_down(
             o(offs[0])?,
             o(offs[1])?,
             o(offs[2])?,
+            stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Build `NP=1` fused-MoE descriptors on GPU for the fully-resident MTP bank
+/// (invariant: slot == expert for `0..n_expert`).
+///
+/// # Errors
+/// [`Error::Invalid`] on an unsupported geometry or [`Error::Cuda`] on launch failure.
+#[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
+pub fn mtp_route(
+    ids: &DeviceSlice,
+    islot: &DeviceSlice,
+    ipairs: &DeviceSlice,
+    inp: &DeviceSlice,
+    seg: &DeviceSlice,
+    n_use: usize,
+    pair_stride: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "q4_mtp_route";
+    if n_use == 0 || n_use > 32 || pair_stride == 0 || pair_stride > 8 {
+        return Err(Error::Invalid(format!("{ctx}: n_use={n_use} pair_stride={pair_stride}")));
+    }
+    let i = |v: usize, name: &str| -> Result<i32> {
+        i32::try_from(v).map_err(|_| Error::Invalid(format!("{ctx}: {name} {v}")))
+    };
+    // SAFETY: caller passes live scratch descriptor planes sized for n_use and pair_stride.
+    unsafe {
+        inkwell_q4_mtp_route(
+            ids.as_const_ptr().cast(),
+            islot.as_ptr().cast(),
+            ipairs.as_ptr().cast(),
+            inp.as_ptr().cast(),
+            seg.as_ptr().cast(),
+            i(n_use, "n_use")?,
+            i(pair_stride, "pair_stride")?,
             stream.raw(),
         );
     }

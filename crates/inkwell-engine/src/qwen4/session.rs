@@ -1,4 +1,4 @@
-use super::{Engine, Result, DeviceSlice, Pager, Sess, prefill, check_context, profile, argmax, mtp, state, step, MAX_ROWS, Error, k, bf16_to_f32};
+use super::{Engine, Result, DeviceSlice, Sess, prefill, check_context, profile, argmax, mtp, state, step, MAX_ROWS, Error, k, bf16_to_f32};
 use super::ladder::PrefixLadder;
 
 impl Engine {
@@ -63,14 +63,7 @@ impl Engine {
         self.plan.release_host_kv();
         // Released KV is pending again: the next prompt recommits it.
         self.sources.set_pending_kv_bytes(self.plan.pending_host_kv());
-        // Only the host-only path has a single authoritative slot map.
-        if self.dp.is_some() {
-            self.pager = Pager::new(
-                self.w.pager_layout(),
-                self.w.config.n_layer as usize,
-                self.plan.bank.len(),
-            );
-        } else if !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().residency_policy.keep_residency) {
+        if !inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().residency_policy.keep_residency) {
             self.pager.clear_rolling();
         }
         self.sess = Sess::default();
@@ -300,7 +293,6 @@ impl Engine {
             &mut self.plan,
             &mut self.pager,
             &self.sources,
-            self.dp.as_ref(),
             rows,
             pos0,
             &self.sess.tokens,
@@ -335,7 +327,6 @@ impl Engine {
             &mut self.plan,
             &mut self.pager,
             &self.sources,
-            self.dp.as_ref(),
             rows,
             pos0,
             history,

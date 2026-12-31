@@ -19,10 +19,8 @@ mod kv_ram;
 pub mod step;
 pub mod weights;
 
-mod dp;
 #[cfg(test)]
 mod tests;
-
 use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::{mib, DeviceSlice, PinnedRing, VramArena};
 use inkwell_cuda::qwen4 as k;
@@ -109,9 +107,6 @@ pub struct Engine {
     pub pager: Pager,
     /// trunk experts' cached tensor entries
     pub sources: ExpertSources,
-    /// the trunk device pager (pinned expert pool + device tables);
-    /// `None` keeps the host pager everywhere
-    pub(crate) dp: Option<dp::Dp>,
     /// MTP drafter's pager
     pub mtp_pager: Pager,
     /// MTP node experts' cached tensor entries
