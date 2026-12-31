@@ -1,5 +1,6 @@
 //! Unit and end-to-end tests for the family-isolated `LoRA` Library.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,7 +13,9 @@ use crate::cmd::args::{LoraMode, LoraSelection};
 use crate::cmd::run::apply_lora_for_model;
 use crate::config::{ActiveLora, UserConfig};
 
-use super::install::install_from_local;
+use super::install::{
+    custom_hf_download_args, install_from_local, preset_hf_download_args, LORA_PRESETS,
+};
 use super::{
     cmd_loras, detect_adapter_family, discover_for_family, family_dir, remove_for_family,
     resolve_for_model, validate_adapter_for_family, validate_slug, LoraManifest, MANIFEST_FILE,
@@ -377,6 +380,62 @@ fn validator_rejects_dora_corrupt_dtypes_and_bad_slugs() {
         assert!(validate_slug(bad).is_err(), "slug {bad:?} must fail");
     }
     assert!(validate_slug("thinkingless_v2-ok").is_ok());
+}
+
+#[test]
+fn preset_download_args_include_only_the_two_curated_files() {
+    let stage = Path::new("/tmp/inkwell-stage");
+    let qwen = preset_hf_download_args(&LORA_PRESETS[0], stage);
+    assert_eq!(
+        qwen,
+        vec![
+            OsString::from("download"),
+            OsString::from("Ash-Eriga/Qwen4-35B-A3B-Thinkingless"),
+            OsString::from("adapters/peft/adapter_model.safetensors"),
+            OsString::from("adapters/peft/adapter_config.json"),
+            OsString::from("--local-dir"),
+            OsString::from("/tmp/inkwell-stage"),
+        ]
+    );
+    let inkling = preset_hf_download_args(&LORA_PRESETS[1], stage);
+    assert_eq!(
+        inkling,
+        vec![
+            OsString::from("download"),
+            OsString::from("Ash-Eriga/Inkling-2-Mini-Thinkingless"),
+            OsString::from("adapters/thinkingless_lora.safetensors"),
+            OsString::from("adapters/meta.json"),
+            OsString::from("--local-dir"),
+            OsString::from("/tmp/inkwell-stage"),
+        ]
+    );
+    for args in [&qwen, &inkling] {
+        let files: Vec<_> = args
+            .iter()
+            .skip(2)
+            .take_while(|arg| *arg != "--local-dir")
+            .collect();
+        assert_eq!(files.len(), 2, "preset must request exactly two files");
+        assert!(!args.iter().any(|arg| arg == "--include"));
+    }
+}
+
+#[test]
+fn custom_hf_download_args_request_only_adapter_patterns() {
+    let args = custom_hf_download_args("owner/repo", Path::new("/tmp/inkwell-stage"));
+    assert_eq!(args[0], OsString::from("download"));
+    assert_eq!(args[1], OsString::from("owner/repo"));
+    assert_eq!(args[args.len() - 2], OsString::from("--local-dir"));
+    assert_eq!(args[args.len() - 1], OsString::from("/tmp/inkwell-stage"));
+    assert!(!args.iter().any(|arg| arg == "*.safetensors"));
+    let includes: Vec<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--include")
+        .map(|pair| pair[1].to_string_lossy().into_owned())
+        .collect();
+    assert!(includes.iter().any(|p| p == "adapter_config.json"));
+    assert!(includes.iter().any(|p| p == "**/adapter_model*.safetensors"));
+    assert!(includes.iter().any(|p| p == "**/*lora*.safetensors"));
 }
 
 #[test]

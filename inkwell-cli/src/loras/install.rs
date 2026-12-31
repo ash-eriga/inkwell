@@ -1,6 +1,6 @@
 //! Curated presets and atomic staging installers for the family-isolated `LoRA` library.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -40,9 +40,9 @@ pub(crate) const LORA_PRESETS: [LoraPreset; 2] = [
         kind: ModelKind::Qwen4_35BA3B,
         repo: "Ash-Eriga/Qwen4-35B-A3B-Thinkingless",
         disk_kib: 288,
-        weights_file: "adapter_model.safetensors",
+        weights_file: "adapters/peft/adapter_model.safetensors",
         weights_sha256: "b3357795ac18f2a9fb78144e138973b653f51711795413c16c538a1c8e209a03",
-        config_file: "adapter_config.json",
+        config_file: "adapters/peft/adapter_config.json",
         config_sha256: "7f042ee9007e979a89aaee2440c443471ab317caa4943bad4b4d8779548c9a36",
         default_scale: 1.0,
     },
@@ -52,9 +52,9 @@ pub(crate) const LORA_PRESETS: [LoraPreset; 2] = [
         kind: ModelKind::Inkling2Mini,
         repo: "Ash-Eriga/Inkling-2-Mini-Thinkingless",
         disk_kib: 9626,
-        weights_file: "thinkingless_lora.safetensors",
+        weights_file: "adapters/thinkingless_lora.safetensors",
         weights_sha256: "7b7dd521894d3d216e7e9872f69171c8cc94b22ea83af14d01cb5b183b0070d7",
-        config_file: "meta.json",
+        config_file: "adapters/meta.json",
         config_sha256: "bd17b8393f830dc0050d47ad11c4cc905b78249e024eff811bc5d06b3be50292",
         default_scale: 1.0,
     },
@@ -130,13 +130,56 @@ fn create_staging_dir(fam_dir: &Path, slug: &str) -> io::Result<PathBuf> {
     Ok(stage)
 }
 
-fn download_hf_repo(repo: &str, stage: &Path) -> io::Result<()> {
-    let run = |cmd: &str| {
-        Command::new(cmd)
-            .args(["download", repo, "--local-dir"])
-            .arg(stage)
-            .status()
-    };
+/// Repo-relative adapter files to fetch for non-preset Hugging Face installs.
+/// Standard PEFT checkpoints and Thinkingless adapters are covered without
+/// pulling full merged-model shards from repos that also ship them.
+const ADAPTER_INCLUDE_PATTERNS: [&str; 12] = [
+    "adapter_config.json",
+    "adapter_model*.safetensors",
+    "adapter_model*.json",
+    "**/adapter_config.json",
+    "**/adapter_model*.safetensors",
+    "**/adapter_model*.json",
+    "meta.json",
+    "**/meta.json",
+    "*lora*.safetensors",
+    "*lora*.json",
+    "**/*lora*.safetensors",
+    "**/*lora*.json",
+];
+
+fn hf_download_args(
+    repo: &str,
+    files: &[&str],
+    includes: &[&str],
+    local_dir: &Path,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec!["download".into(), repo.into()];
+    args.extend(files.iter().map(OsString::from));
+    for pattern in includes {
+        args.push("--include".into());
+        args.push((*pattern).into());
+    }
+    args.push("--local-dir".into());
+    args.push(local_dir.as_os_str().to_owned());
+    args
+}
+
+fn preset_download_files(preset: &LoraPreset) -> [&'static str; 2] {
+    [preset.weights_file, preset.config_file]
+}
+
+/// Exact argument vector for downloading the two curated preset files.
+pub(crate) fn preset_hf_download_args(preset: &LoraPreset, local_dir: &Path) -> Vec<OsString> {
+    hf_download_args(preset.repo, &preset_download_files(preset), &[], local_dir)
+}
+
+pub(crate) fn custom_hf_download_args(repo: &str, local_dir: &Path) -> Vec<OsString> {
+    hf_download_args(repo, &[], &ADAPTER_INCLUDE_PATTERNS, local_dir)
+}
+
+fn run_hf_download(repo: &str, args: &[OsString]) -> io::Result<()> {
+    let run = |cmd: &str| Command::new(cmd).args(args).status();
     let status = match run("hf") {
         Err(e) if e.kind() == io::ErrorKind::NotFound => run("huggingface-cli")?,
         value => value?,
@@ -147,6 +190,41 @@ fn download_hf_repo(repo: &str, stage: &Path) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+fn local_basename(repo_path: &str) -> io::Result<&str> {
+    Path::new(repo_path)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .ok_or_else(|| io::Error::other(format!("invalid preset file path: {repo_path}")))
+}
+
+fn move_downloaded_file(download_dir: &Path, stage: &Path, repo_path: &str) -> io::Result<()> {
+    let name = local_basename(repo_path)?;
+    let src = download_dir.join(repo_path);
+    fs::rename(&src, stage.join(name)).map_err(|e| {
+        io::Error::other(format!(
+            "downloaded preset file missing ({}): {e}",
+            src.display()
+        ))
+    })
+}
+
+fn download_preset_files(preset: &LoraPreset, stage: &Path) -> io::Result<()> {
+    let download_dir = stage.join(".hf-download");
+    fs::create_dir(&download_dir)?;
+    let args = preset_hf_download_args(preset, &download_dir);
+    run_hf_download(preset.repo, &args)?;
+    for repo_path in preset_download_files(preset) {
+        move_downloaded_file(&download_dir, stage, repo_path)?;
+    }
+    fs::remove_dir_all(&download_dir)
+}
+
+fn download_hf_adapter(repo: &str, stage: &Path) -> io::Result<()> {
+    let args = custom_hf_download_args(repo, stage);
+    run_hf_download(repo, &args)
 }
 
 fn verify_file_sha256(path: &Path, expected: &str, role: &str) -> io::Result<()> {
@@ -213,14 +291,14 @@ pub(crate) fn install_preset(models_dir: &Path, preset: &LoraPreset) -> io::Resu
     fs::create_dir_all(&fam_dir)?;
     let stage = create_staging_dir(&fam_dir, preset.slug)?;
     let result = (|| {
-        download_hf_repo(preset.repo, &stage)?;
+        download_preset_files(preset, &stage)?;
         verify_file_sha256(
-            &stage.join(preset.weights_file),
+            &stage.join(local_basename(preset.weights_file)?),
             preset.weights_sha256,
             preset.weights_file,
         )?;
         verify_file_sha256(
-            &stage.join(preset.config_file),
+            &stage.join(local_basename(preset.config_file)?),
             preset.config_sha256,
             preset.config_file,
         )?;
@@ -350,7 +428,7 @@ pub(crate) fn install_from_hf(
     fs::create_dir_all(&fam_dir)?;
     let stage = create_staging_dir(&fam_dir, &slug)?;
     let result = (|| {
-        download_hf_repo(repo, &stage)?;
+        download_hf_adapter(repo, &stage)?;
         let summary = validate_adapter_for_family(&stage, kind).map_err(io::Error::other)?;
         let weights_sha256 = sha256_hex(&fs::read(&summary.weights_path)?);
         let manifest = build_manifest(
