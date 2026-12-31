@@ -10,6 +10,7 @@ mod scratch;
 mod owned;
 mod load;
 mod residency;
+mod residency_suh;
 mod residency_tiers;
 mod paged_host;
 mod paged_wave;
@@ -471,7 +472,6 @@ impl InklingEngine {
         }
     }
 }
-
 impl InklingEngine {
     pub(crate) fn runtime_summary(&self) -> crate::RuntimeSummary {
         let (host_ram_mode, experts_resident, ssd_expert_reads) = match &self.pool.host {

@@ -24,6 +24,7 @@ pub(super) struct PagedPrep {
     pub(super) dn_pending: bool,
     pub(super) n_m1: usize,
     pub(super) m1_jobs: [H2dJob; MAX_U],
+    pub(super) n_hi_dn: usize,
     pub(super) n_dn: usize,
     pub(super) dn_jobs: [DownJob; MAX_U],
     pub(super) n_ov: usize,
@@ -100,6 +101,7 @@ pub(super) fn prepare_ragged_paged(
     let mut m1_jobs = [H2dJob::default(); MAX_U];
     let mut n_m1 = 0usize;
     let mut dn_jobs: [DownJob; MAX_U] = std::array::from_fn(|_| DownJob::default());
+    let mut n_hi_dn = 0usize;
     let mut n_dn = 0usize;
     let mut overflows = [OverflowSlot::Ring(0); MAX_U];
     let mut n_ov = 0usize;
@@ -113,6 +115,7 @@ pub(super) fn prepare_ragged_paged(
     let mut miss_mask = (0u64, 0u64);
     let mut miss_m_cnt = [0usize; 4];
 
+    let down_suh = &pool.down_suh;
     {
         let HostBacking::Paged(ph) = &mut pool.host else {
             return Err(Error::Invalid("prepare_ragged_paged called without paged host backing".into()));
@@ -176,7 +179,13 @@ pub(super) fn prepare_ragged_paged(
                 m1_jobs[n_m1] = job;
                 n_m1 += 1;
             }
-            desc_updates[n_desc] = desc_entry(layer_ix, expert, dst as usize, &lgeom[expert].off);
+            desc_updates[n_desc] = desc_entry(
+                layer_ix,
+                expert,
+                dst as usize,
+                &lgeom[expert].off,
+                down_suh.as_ref().map(|s| s.ptr(layer_ix, expert)),
+            );
             n_desc += 1;
         };
 
@@ -255,6 +264,7 @@ pub(super) fn prepare_ragged_paged(
                 ph.ensure_contiguous_for_visit(total_aligned);
                 if n_hi > 0 {
                     stage_gu_group(ph, layer_ix, lgeom, h2d, &hi_jobs[..n_hi], &mut dn_jobs, &mut n_dn)?;
+                    n_hi_dn = n_dn;
                     pool.ev_gu_hi.record(&pool.h2d)?;
                 }
                 m1_pending = n_m1 > 0;
@@ -280,13 +290,20 @@ pub(super) fn prepare_ragged_paged(
                 }
                 pool.ev_gu_hi.record(&pool.h2d)?;
                 pool.ev_gu.record(&pool.h2d)?;
+                pool.ev_dn_hi.record(&pool.h2d)?;
                 pool.ev_dn.record(&pool.h2d)?;
             }
         }
         for &expert in &host_ovs[..n_host_ov] {
             let g = &lgeom[expert];
             let (ptr, ov_slot) = ph.fetch_into_overflow_slot(n_ov, layer_ix, expert, g, AdmitPolicy::Decode)?;
-            desc_updates[n_desc] = desc_entry(layer_ix, expert, ptr as usize, &g.off);
+            desc_updates[n_desc] = desc_entry(
+                layer_ix,
+                expert,
+                ptr as usize,
+                &g.off,
+                down_suh.as_ref().map(|s| s.ptr(layer_ix, expert)),
+            );
             n_desc += 1;
             overflows[n_ov] = ov_slot;
             n_ov += 1;
@@ -302,6 +319,7 @@ pub(super) fn prepare_ragged_paged(
         dn_pending,
         n_m1,
         m1_jobs,
+        n_hi_dn,
         n_dn,
         dn_jobs,
         n_ov,

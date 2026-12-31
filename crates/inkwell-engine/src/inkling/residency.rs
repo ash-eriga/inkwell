@@ -7,13 +7,12 @@ use super::owned::{OwnedAllocs, OwnedPinned};
 use super::expert_copy::{fill_layer, CacheDrop};
 use super::helpers::{fused_dev_pager, FUSED_MOE};
 use super::paged_host::PagedHost;
+use super::residency_suh::ResidentDownSuh;
 use super::residency_tiers::plan_tiered_pool;
 use crate::expert_fill::{fill_layers, ExpertIndex, InklingHostMode};
 use crate::inkling_host_pager::HostTierPager;
-
 /// VRAM left beside an explicitly sized pool for the pager tables.
 const POOL_TABLE_HEADROOM: usize = 64 << 20;
-
 /// How Inkling backs routed experts in host memory.
 pub(super) enum HostBacking {
     /// All 3,072 experts pinned up front via `cudaHostAlloc` (Dedicated mode).
@@ -22,7 +21,6 @@ pub(super) enum HostBacking {
     /// staging ring (Desktop / constrained-RAM mode).
     Paged(Box<PagedHost>),
 }
-
 /// How many pool slots to allocate. Env override `INKWELL_POOL_MB` (absolute)
 /// else free VRAM after the fixed allocations minus `INKWELL_POOL_RESERVE_MB`
 /// (desktop margin), capped at one slot per expert. Chunked prefill is already
@@ -43,7 +41,6 @@ pub(super) fn pool_bytes(slot_stride: usize) -> usize {
     // pools) so a failed pool alloc never aborts the load.
     free.saturating_sub(reserve.max(160 << 20)).min(cap).max(slot_stride)
 }
-
 /// Expert blob geometry for one expert, from its classified tensors.
 pub(super) fn expert_geom(e: &inkwell_st::ExpertDesc, host_off: usize) -> Result<ExpertGeom> {
     let proj = |t: &inkwell_st::Exl3Tensor| -> Result<ProjGeom> {
@@ -70,7 +67,6 @@ pub(super) fn expert_geom(e: &inkwell_st::ExpertDesc, host_off: usize) -> Result
     let down_off = off[6];
     Ok(ExpertGeom { gate, up, down, off, down_off, host_off, bytes: cur })
 }
-
 /// Largest slot stride of any layer region, from the checkpoint geometry
 /// alone: what one chunked-prefill staging slot must hold.
 pub(super) fn max_slot_stride(md: &ModelDir) -> Result<usize> {
@@ -80,16 +76,7 @@ pub(super) fn max_slot_stride(md: &ModelDir) -> Result<usize> {
     }
     Ok(bytes.next_multiple_of(256))
 }
-
-/// The VRAM expert pool: one device arena split into per-layer regions of
-/// per-layer-stride slots (a layer's slots only hold its own experts, and
-/// each region's stride fits that layer's largest blob instead of the
-/// global worst case), pinned host copies of every expert blob, and the
-/// device pager state. In the default device-pager path, a slot is a
-/// layer-private resource: the resolve kernel only searches and evicts
-/// inside the routed layer's region, so hot experts of one layer can never
-/// thrash another layer's residents. `INKWELL_NO_DEV_PAGER=1` (legacy host
-/// pump) keeps the old uniform-stride global pool.
+/// VRAM expert pool: layer-private device-pager regions with per-layer stride and pinned host copies.
 pub(super) struct ExpertPool {
     pub(super) cache: DeviceSlice,
     /// max slot stride across layers (legacy uniform stride; stats)
@@ -140,10 +127,13 @@ pub(super) struct ExpertPool {
     pub(super) geom: Vec<Box<[ExpertGeom]>>,
     /// high-priority H2D staging stream (legacy host-pump and paged paths)
     pub(super) h2d: CudaStream,
-    /// compute-stream gates: m>=2 gate/up staged, all gate/up staged, all pieces staged
+    /// compute-stream gates: m>=2 gate/up, all gate/up, m>=2 down, all pieces
     pub(super) ev_gu_hi: CudaEvent,
     pub(super) ev_gu: CudaEvent,
+    pub(super) ev_dn_hi: CudaEvent,
     pub(super) ev_dn: CudaEvent,
+    /// permanently VRAM-resident `down.suh` vectors in `Paged` mode (6.75 MiB)
+    pub(super) down_suh: Option<ResidentDownSuh>,
     /// compute-stream progress gate: the fill stream waits this before
     /// overwriting slots, so a refill can never race a still-queued gemv
     /// that reads the slot it evicts (the pager has no GPU-side occupancy)
@@ -151,7 +141,6 @@ pub(super) struct ExpertPool {
     /// bytes staged H2D since load (legacy host-pump path)
     pub staged_bytes: u64,
 }
-
 impl ExpertPool {
     /// Load expert geometry, allocate the VRAM slot arena, and initialize
     /// either pinned host blobs (`InklingHostMode::Pinned`) or adaptive
@@ -191,6 +180,14 @@ impl ExpertPool {
                     .map(Vec::into_boxed_slice)
             })
             .collect::<Result<Vec<_>>>()?;
+        let h2d = CudaStream::with_priority(-1)?;
+        // Keep all `down.suh` vectors resident in VRAM for `Paged` mode before
+        // sizing `cache`, so `pool_bytes` accounts for the 6.75 MiB allocation.
+        let down_suh = if host_mode == InklingHostMode::Paged {
+            Some(ResidentDownSuh::load(&md, &geom, mem, &h2d)?)
+        } else {
+            None
+        };
         let slot_stride = layer_bytes.iter().copied().max().unwrap_or(1).div_ceil(256) * 256;
         // Use the 2-tier per-layer pool for both Pinned (dev pager) and Paged
         // modes whenever fused MoE is enabled. Only a non-fused fallback keeps
@@ -274,9 +271,9 @@ impl ExpertPool {
                 HostBacking::Paged(paged)
             }
         };
-        let h2d = CudaStream::with_priority(-1)?;
         let ev_gu_hi = CudaEvent::dependency()?;
         let ev_gu = CudaEvent::dependency()?;
+        let ev_dn_hi = CudaEvent::dependency()?;
         let ev_dn = CudaEvent::dependency()?;
         let ev_cd = CudaEvent::dependency()?;
         // dispatch tables: in Pinned mode every expert starts addressed at
@@ -310,6 +307,8 @@ impl ExpertPool {
                     for (k, slot) in t.iter_mut().enumerate() {
                         *slot = (eb + g.off[k]) as u64;
                     }
+                } else if let Some(ref suh) = down_suh {
+                    rows_h[(l * 128 + x) * 9 + 7] = suh.ptr(l, x);
                 }
                 bytes_h[l * 128 + x] = g.bytes as u64;
                 let r = &mut rates_h[(l * 128 + x) * 8..(l * 128 + x) * 8 + 6];
@@ -414,23 +413,22 @@ impl ExpertPool {
             h2d,
             ev_gu_hi,
             ev_gu,
+            ev_dn_hi,
             ev_dn,
+            down_suh,
             ev_cd,
             staged_bytes: 0,
         })
     }
-
     /// True when the GPU-side device pager owns the VRAM pool (only valid in
     /// [`HostBacking::Pinned`] mode).
     pub(super) fn uses_dev_pager(&self) -> bool {
         fused_dev_pager() && self.n_slots <= 3072 && matches!(self.host, HostBacking::Pinned(_))
     }
-
     /// True when routed experts use adaptive `SmartMemory` / SSD host backing.
     pub(super) fn is_paged(&self) -> bool {
         matches!(self.host, HostBacking::Paged(_))
     }
-
     /// Total host-pinned expert bytes held by the pool (all 3,072 blobs in
     /// `Pinned` mode, or just the small H2D staging ring in `Paged` mode).
     pub(super) fn total_host_bytes(&self) -> usize {
@@ -439,23 +437,25 @@ impl ExpertPool {
             HostBacking::Paged(ph) => ph.stage.len().saturating_add(ph.overflow_extra_bytes()),
         }
     }
-
     /// Coalesce `MADV_WILLNEED` across cold misses in `Paged` mode (no-op when pinned).
     pub(super) fn prefetch_experts(&self, layer: usize, experts: &[usize]) {
         if let HostBacking::Paged(ph) = &self.host {
             ph.prefetch_experts(layer, experts);
         }
     }
-
+    /// Permanently resident `down.suh` device address for flat `layer * 128 + expert`.
+    #[inline]
+    pub(super) fn down_suh_ptr_flat(&self, flat: usize) -> Option<u64> {
+        self.down_suh.as_ref().map(|s| s.ptr_flat(flat))
+    }
     /// Build the full `desc_rows` host image for `Paged` mode from the current
     /// `HostTierPager` VRAM residency (used after chunked prefill writeback).
     pub(super) fn paged_desc_rows_bytes(&self) -> Option<Vec<u8>> {
         let HostBacking::Paged(ph) = &self.host else {
             return None;
         };
-        Some(ph.desc_rows_bytes(&self.geom, self.cache.as_ptr() as usize))
+        Some(ph.desc_rows_bytes(&self.geom, self.cache.as_ptr() as usize, self.down_suh.as_ref()))
     }
-
     /// Zero the device pager's LFU counters at a session boundary while
     /// keeping slotted experts resident, matching `Pager::decay_uses`.
     pub(super) fn decay_lfu(&self, stream: &CudaStream) -> Result<()> {

@@ -10,7 +10,7 @@ use super::super::scratch::position_fits_context;
 use super::super::weights::{bf16_to_f32, erng, f32_bytes};
 use super::super::{Head, InklingEngine};
 use super::paged::{finish_ragged_paged, prepare_ragged_paged};
-use super::paged_gu::run_paged_gate_up;
+use super::paged_gu::run_paged_moe_split;
 use super::{SpecState, EMB, LOGITS_PAD, VOCAB};
 
 impl InklingEngine {
@@ -436,21 +436,18 @@ impl InklingEngine {
         let split = paged_prep.as_ref().map(|p| sp.split(p.miss_mask));
         sk::moe_ragged_build_bucketed(&sp.ids_compact, bsz, sp.max_u, &rtab, &ttab, meta, Some(buckets), split, pager,
             pager.is_some().then_some(&self.pool.fill_bytes), &self.stream)?;
-        let has_any_h2d = if let Some(ref mut prep) = paged_prep {
-            run_paged_gate_up(&mut self.pool, prep, sp, layer_ix, bsz, &self.stream)?;
-            prep.has_any_h2d
+        if let Some(ref mut prep) = paged_prep {
+            run_paged_moe_split(
+                &mut self.pool, prep, sp, layer_ix, bsz,
+                self.cfg.situ_beta, self.cfg.situ_linear_beta, &self.stream,
+            )?;
+            finish_ragged_paged(&mut self.pool, &prep.overflows[..prep.n_ov], &self.stream)?;
         } else {
             sk::moe_ragged_had_in(&sp.fcur_n, meta, &sp.xh_g, &sp.xh_u, EMB, bsz, &self.stream)?;
             sk::moe_ragged_gemv_s_bucketed(meta, Some(buckets), &sp.xh_g, Some(&sp.xh_u), &sp.t_g, Some(&sp.t_u), 144, 72, true, sp.max_u, bsz, &self.stream)?;
-            false
-        };
-        // `epilogue_gu_had_in` fuses `down.suh` (`off[7] >= g.down_off`), so wait `ev_dn` here.
-        if has_any_h2d { self.stream.wait_event(&self.pool.ev_dn)?; }
-        sk::moe_ragged_epilogue_gu_had_in(&sp.t_g, &sp.t_u, meta, &sp.xh_d, 1152, bsz, self.cfg.situ_beta, self.cfg.situ_linear_beta, &self.stream)?;
-        sk::moe_ragged_gemv_s_bucketed(meta, Some(buckets), &sp.xh_d, None, &sp.t_d, None, 72, 144, false, sp.max_u, bsz, &self.stream)?;
-        sk::moe_ragged_had_out_wsum(&sp.t_d, meta, &sp.route_out, &sp.moe_out, EMB, bsz, &self.stream)?;
-        if let Some(ref prep) = paged_prep {
-            finish_ragged_paged(&mut self.pool, &prep.overflows[..prep.n_ov], &self.stream)?;
+            sk::moe_ragged_epilogue_gu_had_in(&sp.t_g, &sp.t_u, meta, &sp.xh_d, 1152, bsz, self.cfg.situ_beta, self.cfg.situ_linear_beta, &self.stream)?;
+            sk::moe_ragged_gemv_s_bucketed(meta, Some(buckets), &sp.xh_d, None, &sp.t_d, None, 72, 144, false, sp.max_u, bsz, &self.stream)?;
+            sk::moe_ragged_had_out_wsum(&sp.t_d, meta, &sp.route_out, &sp.moe_out, EMB, bsz, &self.stream)?;
         }
 
         // 7. FFN post-conv with conv_snap rollback
