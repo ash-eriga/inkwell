@@ -74,6 +74,37 @@ pub(crate) fn release_attn_v8_stream(stream: cudaStream_t) {
     unsafe { inkwell_q4_attn_v8_release_stream(stream) };
 }
 
+/// Shared gate and dispatch for PascalAttention v8 dense Ring kernels.
+///
+/// # Safety
+/// Caller must validate extents and 16-byte vector-load alignment for all buffers.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+unsafe fn try_launch_ring(
+    nvfp4: bool,
+    kv: *const c_void,
+    q: *const f32,
+    gate: *const f32,
+    out: *mut f32,
+    pos0: usize,
+    dense: usize,
+    p0: i32,
+    dn: i32,
+    slots: i32,
+    stream: cudaStream_t,
+) -> bool {
+    if dense < 8 || pos0.saturating_add(dense) < 64 || !attn_v8_init() {
+        return false;
+    }
+    // SAFETY: extents and vector-load alignment were validated by caller.
+    unsafe {
+        if nvfp4 {
+            inkwell_q4_attn_v8_dense_nvfp4(kv, q, gate, out, p0, dn, slots, stream) == 1
+        } else {
+            inkwell_q4_attn_v8_dense_fp16(kv, q, gate, out, p0, dn, slots, stream) == 1
+        }
+    }
+}
+
 /// Launch the PascalAttention v8 dense NVFP4 Ring kernel directly without
 /// falling back to the `clang++` kernel. Returns `Ok(true)` iff Ring launched.
 ///
@@ -96,15 +127,12 @@ pub fn attn_v8_dense_nvfp4(
     dp4a_extents(slot_ids, counts, [q, gate, out], pos0, rows, rows, slab.len() / KV_NVFP4_CELL_BYTES)?;
     let (p0, dn) = (dim(ctx, "position", pos0)?, dim(ctx, "rows", rows)?);
     // SAFETY: extents and vector-load alignment were validated above.
-    let launched = rows >= 8
-        && pos0.saturating_add(rows) >= 64
-        && attn_v8_init()
-        && unsafe {
-            inkwell_q4_attn_v8_dense_nvfp4(
-                slab.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
-                p0, dn, capacity, stream.raw(),
-            ) == 1
-        };
+    let launched = unsafe {
+        try_launch_ring(
+            true, slab.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+            pos0, rows, p0, dn, capacity, stream.raw(),
+        )
+    };
     check(ctx)?;
     Ok(launched)
 }
@@ -134,15 +162,12 @@ pub fn attn_v8_dense_fp16(
     dp4a_extents(ids, counts, [q, gate, out], pos0, rows, rows, slots)?;
     let (p0, dn, sl) = (dim(ctx, "position", pos0)?, dim(ctx, "rows", rows)?, dim(ctx, "slots", slots)?);
     // SAFETY: extents and vector-load alignment were validated above.
-    let launched = rows >= 8
-        && pos0.saturating_add(rows) >= 64
-        && attn_v8_init()
-        && unsafe {
-            inkwell_q4_attn_v8_dense_fp16(
-                kv.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
-                p0, dn, sl, stream.raw(),
-            ) == 1
-        };
+    let launched = unsafe {
+        try_launch_ring(
+            false, kv.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+            pos0, rows, p0, dn, sl, stream.raw(),
+        )
+    };
     check(ctx)?;
     Ok(launched)
 }
@@ -258,23 +283,12 @@ pub fn attn_dp4a_nvfp4_rows(
     );
     // SAFETY: extents and vector-load alignment were validated above.
     unsafe {
-        if dense >= 8
-            && pos0.saturating_add(dense) >= 64
-            && attn_v8_init()
-            && inkwell_q4_attn_v8_dense_nvfp4(
-                slab.as_const_ptr().cast(),
-                q.as_f32(),
-                gate.as_f32(),
-                out.as_f32(),
-                p0,
-                dn,
-                capacity,
-                stream.raw(),
-            ) == 1
-        {
+        if try_launch_ring(
+            true, slab.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+            pos0, dense, p0, dn, capacity, stream.raw(),
+        ) {
             if dense < rows {
                 let (skip, id_skip) = (dense * N_HEAD * HEAD_DIM * 4, dense * 2056 * 4);
-                let tail = rows - dense;
                 inkwell_qwen4_attn_dp4a_nvfp4_rows(
                     slab.as_const_ptr().cast(),
                     slot_ids.as_const_ptr().cast::<u8>().add(id_skip).cast(),
@@ -284,7 +298,7 @@ pub fn attn_dp4a_nvfp4_rows(
                     out.as_f32().cast::<u8>().add(skip).cast(),
                     dim(ctx, "tail position", pos0 + dense)?,
                     0,
-                    dim(ctx, "tail rows", tail)?,
+                    dim(ctx, "tail rows", rows - dense)?,
                     capacity,
                     stream.raw(),
                 );
@@ -292,17 +306,8 @@ pub fn attn_dp4a_nvfp4_rows(
             return check(ctx);
         }
         inkwell_qwen4_attn_dp4a_nvfp4_rows(
-            slab.as_const_ptr().cast(),
-            slot_ids.as_const_ptr().cast(),
-            counts.as_const_ptr().cast(),
-            q.as_f32(),
-            gate.as_f32(),
-            out.as_f32(),
-            p0,
-            dn,
-            nr,
-            capacity,
-            stream.raw(),
+            slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(), p0, dn, nr, capacity, stream.raw(),
         );
     }
     check(ctx)
@@ -392,23 +397,12 @@ pub fn attn_dp4a_fp16_rows(
     );
     // SAFETY: extents and vector-load alignment were validated above.
     unsafe {
-        if dense >= 8
-            && pos0.saturating_add(dense) >= 64
-            && attn_v8_init()
-            && inkwell_q4_attn_v8_dense_fp16(
-                kv.as_const_ptr().cast(),
-                q.as_f32(),
-                gate.as_f32(),
-                out.as_f32(),
-                p0,
-                dn,
-                sl,
-                stream.raw(),
-            ) == 1
-        {
+        if try_launch_ring(
+            false, kv.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+            pos0, dense, p0, dn, sl, stream.raw(),
+        ) {
             if dense < rows {
                 let (skip, id_skip) = (dense * N_HEAD * HEAD_DIM * 4, dense * 2056 * 4);
-                let tail = rows - dense;
                 inkwell_qwen4_attn_dp4a_fp16_rows(
                     kv.as_const_ptr().cast(),
                     ids.as_const_ptr().cast::<u8>().add(id_skip).cast(),
@@ -418,7 +412,7 @@ pub fn attn_dp4a_fp16_rows(
                     out.as_f32().cast::<u8>().add(skip).cast(),
                     dim(ctx, "tail position", pos0 + dense)?,
                     0,
-                    dim(ctx, "tail rows", tail)?,
+                    dim(ctx, "tail rows", rows - dense)?,
                     sl,
                     stream.raw(),
                 );
@@ -426,17 +420,8 @@ pub fn attn_dp4a_fp16_rows(
             return check(ctx);
         }
         inkwell_qwen4_attn_dp4a_fp16_rows(
-            kv.as_const_ptr().cast(),
-            ids.as_const_ptr().cast(),
-            counts.as_const_ptr().cast(),
-            q.as_f32(),
-            gate.as_f32(),
-            out.as_f32(),
-            p0,
-            dn,
-            nr,
-            sl,
-            stream.raw(),
+            kv.as_const_ptr().cast(), ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(), p0, dn, nr, sl, stream.raw(),
         );
     }
     check(ctx)

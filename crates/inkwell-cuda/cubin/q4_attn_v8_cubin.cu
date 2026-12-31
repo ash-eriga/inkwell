@@ -1801,8 +1801,10 @@ static bool stream_is_capturing(cudaStream_t st) {
     return cudaStreamIsCapturing(st, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone;
 }
 
-static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st) {
-    reclaim_retired_locked(dev);
+static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st, bool capturing) {
+    if (!capturing) {
+        reclaim_retired_locked(dev);
+    }
     Q4V8Workspace* free_slot = nullptr;
     Q4V8Workspace* recycle_slot = nullptr;
     for (int i = 0; i < Q4V8_MAX_WS; ++i) {
@@ -1814,7 +1816,7 @@ static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st
         if (w.retired || w.dev != dev) continue;
         if (w.stream == st) {
             if (w.bytes >= need) return &w;
-            if (stream_is_capturing(st)) return nullptr;
+            if (capturing) return nullptr;
             if (w.in_flight) {
                 cudaError_t err = w.has_event
                     ? cudaEventSynchronize(w.done)
@@ -1845,6 +1847,7 @@ static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st
             __atomic_add_fetch(&g_ws_live, 1, __ATOMIC_RELEASE);
             return &w;
         }
+        if (capturing) continue;
         if (!w.in_flight || (w.has_event && cudaEventQuery(w.done) == cudaSuccess)) {
             if (recycle_slot == nullptr ||
                 (recycle_slot->bytes < need && w.bytes >= need)) {
@@ -1852,6 +1855,7 @@ static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st
             }
         }
     }
+    if (capturing) return nullptr;
     // Check capacity and recycle completed slots BEFORE calling cudaMalloc.
     Q4V8Workspace* target = (free_slot != nullptr) ? free_slot : recycle_slot;
     if (target == nullptr) return nullptr;
@@ -1863,7 +1867,6 @@ static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st
             target->retired = false;
             return target;
         }
-        if (stream_is_capturing(st)) return nullptr;
         cudaFree(target->ptr);
         target->ptr = nullptr;
         target->bytes = 0;
@@ -1873,8 +1876,6 @@ static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st
         target->retired = false;
         target->used = false;
         __atomic_sub_fetch(&g_ws_live, 1, __ATOMIC_RELEASE);
-    } else if (stream_is_capturing(st)) {
-        return nullptr;
     }
     int* fresh = nullptr;
     if (cudaMalloc(&fresh, need) != cudaSuccess || fresh == nullptr) {
@@ -1946,7 +1947,8 @@ static int launch_ring(bool nvfp4, const void* kv, const float* q, const float* 
     // Hold the cache lock across both launches and event recording so neither
     // a same-stream grow nor a concurrent stream can free or alias in-flight scratch.
     pthread_mutex_lock(&g_ws_mu);
-    Q4V8Workspace* ws = get_workspace_locked(dev, need, st);
+    const bool capturing = stream_is_capturing(st);
+    Q4V8Workspace* ws = get_workspace_locked(dev, need, st, capturing);
     if (ws == nullptr) {
         pthread_mutex_unlock(&g_ws_mu);
         return 0;
@@ -1967,7 +1969,7 @@ static int launch_ring(bool nvfp4, const void* kv, const float* q, const float* 
         void* kp_ring[7] = {&q, &gate, &pack, &out, &pos0, &dense, &t_arg};
         ok = cuLaunchKernel(f_ring, n_m_blocks, q4v8::N_HEAD_KV, 1, 128, 1, 1, 0,
                             reinterpret_cast<CUstream>(st), kp_ring, nullptr) == CUDA_SUCCESS;
-        ws->has_event = (cudaEventRecord(ws->done, st) == cudaSuccess);
+        ws->has_event = !capturing && (cudaEventRecord(ws->done, st) == cudaSuccess);
     }
     pthread_mutex_unlock(&g_ws_mu);
     return ok ? 1 : 0;
