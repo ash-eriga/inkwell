@@ -250,7 +250,13 @@ fn run_tiled_block(
     let device_pager = e.dp.is_some();
     let scan = block.len() > rows;
     let layers = if device_pager { 1 } else { e.w.config.n_layer };
+    let lookahead_on = !device_pager && e.sources.lookahead_has_headroom();
     for layer in 0..layers {
+        // Overlap SATA NCQ readahead for the next layer's non-resident experts
+        // with GPU compute only when >= 2 GiB headroom remains above reserve.
+        if lookahead_on && layer + 1 < layers {
+            e.sources.prefetch_layer_lookahead(&e.w.dir, &e.pager, layer + 1, e.w.config.n_expert);
+        }
         for (tile, i) in chunks.clone() {
             check_cancelled(e, cancelled)?;
             scratch.set_res(residuals[tile]);

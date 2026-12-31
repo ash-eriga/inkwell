@@ -220,8 +220,9 @@ pub(crate) fn stage_fills_streaming(
                     direct_hits += 1;
                     notify(slot, &mut chunks, ring)?;
                 }
-                let (resident, cold): (Vec<_>, Vec<_>) = remaining.into_iter()
+                let (resident, mut cold): (Vec<_>, Vec<_>) = remaining.into_iter()
                     .partition(|&(expert, _)| guard.has_hit((layer, expert)));
+                super::cold::sort_cold_by_offset(sources, layer, &mut cold);
                 resident_hits += resident.len();
                 if sources.fill_threads > 1 && !resident.is_empty() {
                     let mut pool = sources.fill_pool.as_ref().expect("enabled copy pool")
@@ -278,28 +279,9 @@ pub(crate) fn stage_fills_streaming(
                     let mut blocks = (0..wave.len()).map(|_| ring.alloc(slot_bytes))
                         .collect::<Result<Vec<_>>>()?;
                     let mut ssd_flags = vec![false; wave.len()];
-                    if sources.fill_threads > 1 && wave.len() >= 2 {
-                        for (sub_wave, (sub_blocks, sub_flags)) in wave.chunks(sources.fill_threads)
-                            .zip(blocks.chunks_mut(sources.fill_threads).zip(ssd_flags.chunks_mut(sources.fill_threads)))
-                        {
-                            let mut err = None;
-                            std::thread::scope(|scope| {
-                                let handles: Vec<_> = sub_wave.iter().zip(sub_blocks.iter_mut())
-                                    .map(|(&(expert, _), block)| {
-                                        let host = block.as_mut_slice();
-                                        scope.spawn(move || fill_block(md, sources, geom, layer, expert, host))
-                                    })
-                                    .collect();
-                                for (flag, h) in sub_flags.iter_mut().zip(handles) {
-                                    match h.join().expect("cold fill worker panicked") {
-                                        Ok(did_ssd) => *flag = did_ssd,
-                                        Err(e) if err.is_none() => err = Some(e),
-                                        Err(_) => {}
-                                    }
-                                }
-                            });
-                            if let Some(e) = err { return Err(e); }
-                        }
+                    if let Some(pool) = sources.cold_pool.as_ref().filter(|_| wave.len() >= 2) {
+                        let mut pool = pool.lock().expect("cold fill pool poisoned");
+                        pool.fill_wave(md, sources, geom, layer, wave, &mut blocks, &mut ssd_flags)?;
                     } else {
                         for ((&(expert, _), block), flag) in wave.iter().zip(&mut blocks).zip(&mut ssd_flags) {
                             *flag = fill_block(md, sources, geom, layer, expert, block.as_mut_slice())?;

@@ -140,6 +140,19 @@ impl Pager {
         self.slots.len()
     }
 
+    /// Whether `(layer, expert)` currently occupies a VRAM bank slot.
+    #[must_use]
+    pub fn is_resident(&self, layer: u32, expert: u32) -> bool {
+        let l = layer as usize;
+        if l >= self.n_layers() || expert >= self.n_expert {
+            return false;
+        }
+        let Some(base) = l.checked_mul(self.n_expert as usize) else {
+            return false;
+        };
+        self.slot_map[base + expert as usize] != NONE
+    }
+
     /// Iterate over the currently assigned slot keys.
     pub fn resident_keys(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         self.slots.iter().filter(|s| s.layer != NONE).map(|s| (s.layer, s.expert))
