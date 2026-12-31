@@ -46,7 +46,7 @@ __global__ void q4_moe_route_kernel(const float* __restrict__ logits, int* __res
     // Softmax weights, or a sigmoid gate read straight off the logits; a
     // poisoned (-inf) expert gets zero weight in both.
     const float e = (v == -INFINITY) ? 0.0f : (sigmoid_gate != 0 ? q4_sigmoid(v) : expf(v - vmax));
-    sh_val[threadIdx.x] = e;
+    if (threadIdx.x < n_experts) sh_val[threadIdx.x] = e;
     const float total = q4_block_sum(e, sh_red);
     const float inv = total > 0.0f ? 1.0f / total : 0.0f;
     if (threadIdx.x < n_experts && prob_out != nullptr) {

@@ -44,21 +44,22 @@ __global__ void moe_stage_kernel(const uint64_t* __restrict__ descs_g,
     const uint64_t* d = src + ids[slot] * 4;
     const int ka = static_cast<int>(d[3] & 0xff);
     const int halfk = static_cast<int>((d[3] >> 8) & 1);
-    const int trel_b = static_cast<int>(trel_tiles) * exl3::words_of(ka, halfk) * 4;
-    const int suh_b = proj == 2 ? suh_b_d : suh_b_gu;
-    const int svh_b = proj == 2 ? svh_b_d : svh_b_gu;
+    const size_t trel_b = static_cast<size_t>(trel_tiles)
+        * static_cast<size_t>(exl3::words_of(ka, halfk)) * 4;
+    const size_t suh_b = static_cast<size_t>(proj == 2 ? suh_b_d : suh_b_gu);
+    const size_t svh_b = static_cast<size_t>(proj == 2 ? svh_b_d : svh_b_gu);
     uint8_t* dst = staging + static_cast<size_t>(slot * 3 + proj) * static_cast<size_t>(stage_proj);
     const auto* s0 = reinterpret_cast<const uint4*>(static_cast<uintptr_t>(d[0]));
     const auto* s1 = reinterpret_cast<const uint4*>(static_cast<uintptr_t>(d[1]));
     const auto* s2 = reinterpret_cast<const uint4*>(static_cast<uintptr_t>(d[2]));
-    const int n0 = trel_b / 16, n1 = suh_b / 16, n2 = svh_b / 16;
+    const size_t n0 = trel_b / 16, n1 = suh_b / 16, n2 = svh_b / 16;
     auto* t0 = reinterpret_cast<uint4*>(dst);
     auto* t1 = reinterpret_cast<uint4*>(dst + trel_b);
     auto* t2 = reinterpret_cast<uint4*>(dst + trel_b + suh_b);
     const int t = threadIdx.x;
-    for (int i = t; i < n0; i += blockDim.x) t0[i] = s0[i];
-    for (int i = t; i < n1; i += blockDim.x) t1[i] = s1[i];
-    for (int i = t; i < n2; i += blockDim.x) t2[i] = s2[i];
+    for (size_t i = t; i < n0; i += blockDim.x) t0[i] = s0[i];
+    for (size_t i = t; i < n1; i += blockDim.x) t1[i] = s1[i];
+    for (size_t i = t; i < n2; i += blockDim.x) t2[i] = s2[i];
     if (t == 0) {
         uint64_t* o = sd + ids[slot] * 4;
         o[0] = reinterpret_cast<uint64_t>(dst);
@@ -72,7 +73,7 @@ __global__ void moe_stage_kernel(const uint64_t* __restrict__ descs_g,
 // tag[v] = expert id (-1 empty); map[s] = slot chosen for ids[s];
 // miss[s] = 1 when a copy is required. LFU: cnt[e] counts uses, the
 // least-used unclaimed resident is evicted. Serial single-thread by design:
-// k slots are few (<= 64) and the scan is trivial next to the copies.
+// k slots are few (<= 256) and the scan is trivial next to the copies.
 __global__ void cache_resolve_kernel(const int* __restrict__ ids, int* __restrict__ tag,
                                      int* __restrict__ map, int* __restrict__ miss,
                                      int* __restrict__ cnt, int nslots, int k,
@@ -81,8 +82,10 @@ __global__ void cache_resolve_kernel(const int* __restrict__ ids, int* __restric
                                      int key_base, int force_direct, int* __restrict__ hm) {
     if (threadIdx.x != 0) return;
     if (pnexp) nslots = *pnexp;
+    if (k <= 0 || k > KSLOT_FLMAX) return;
     const int pf = pready ? *pready : 0;
-    unsigned long long claimed = 0;
+    unsigned int claimed[KSLOT_FLMAX / 32];
+    for (int b = 0; b < KSLOT_FLMAX / 32; ++b) claimed[b] = 0u;
     // pass 1: hits (and prefetch-bank hits) — never evict slots needed now
     for (int s = 0; s < nslots; ++s) {
         const int e = ids[s] + key_base;
@@ -97,7 +100,7 @@ __global__ void cache_resolve_kernel(const int* __restrict__ ids, int* __restric
         if (v >= 0) {
             miss[s] = 0;
             map[s] = v;
-            if (v < k) claimed |= 1ULL << v;
+            if (v >= 0 && v < k) claimed[v >> 5] |= 1u << (v & 31);
             if (hm) ++hm[0];
         } else {
             miss[s] = 1;
@@ -111,7 +114,7 @@ __global__ void cache_resolve_kernel(const int* __restrict__ ids, int* __restric
         const int e = ids[s] + key_base;
         int best = -1, bestc = 0x7fffffff;
         for (int j = 0; j < k; ++j) {
-            if (claimed & (1ULL << j)) continue;
+            if (claimed[j >> 5] & (1u << (j & 31))) continue;
             const int t2 = tag[j];
             const int c = (t2 < 0) ? 0 : cnt[t2];
             if (c < bestc) { bestc = c; best = j; }
@@ -121,7 +124,7 @@ __global__ void cache_resolve_kernel(const int* __restrict__ ids, int* __restric
             continue;
         }
         const int v = best;
-        claimed |= 1ULL << v;
+        claimed[v >> 5] |= 1u << (v & 31);
         tag[v] = e;
         map[s] = v;
         if (pf_hit) atomicAdd(pf_hit + 1, 1);
@@ -141,8 +144,10 @@ __global__ void kslot_resolve_kernel(const int* __restrict__ ids, int* __restric
                                      int key_base, int force_direct, int* __restrict__ hm) {
     if (threadIdx.x != 0) return;
     if (pnexp) nslots = *pnexp;
+    if (kmax <= 0 || kmax > KSLOT_FLMAX) return;
     const int pf = pready ? *pready : 0;
-    unsigned long long claimed = 0;
+    unsigned int claimed[KSLOT_FLMAX / 32];
+    for (int b = 0; b < KSLOT_FLMAX / 32; ++b) claimed[b] = 0u;
     for (int s = 0; s < nslots; ++s) {
         const int e = ids[s] + key_base;
         ++cnt[e];
@@ -156,7 +161,7 @@ __global__ void kslot_resolve_kernel(const int* __restrict__ ids, int* __restric
         if (v >= 0) {
             miss[s] = 0;
             map[s] = v;
-            if (v < kmax) claimed |= 1ULL << v;
+            if (v >= 0 && v < kmax) claimed[v >> 5] |= 1u << (v & 31);
             if (hm) ++hm[0];
         } else {
             miss[s] = 1;
@@ -173,13 +178,15 @@ __global__ void kslot_resolve_kernel(const int* __restrict__ ids, int* __restric
     { base = fb[idx]; fb[idx] += (need); fn[idx] -= (need); \
       if (fn[idx] == 0) { for (int q = idx; q + 1 < nfl; ++q) { fb[q] = fb[q + 1]; fn[q] = fn[q + 1]; } --nfl; } }
 #define KS_FREE(base, len) \
-    { int q = 0; while (q < nfl && fb[q] < (base)) ++q; \
-      for (int r = nfl; r > q; --r) { fb[r] = fb[r - 1]; fn[r] = fn[r - 1]; } \
-      fb[q] = (base); fn[q] = (len); ++nfl; \
-      if (q > 0 && fb[q - 1] + fn[q - 1] == fb[q]) { fn[q - 1] += fn[q]; \
-        for (int r = q; r + 1 < nfl; ++r) { fb[r] = fb[r + 1]; fn[r] = fn[r + 1]; } --nfl; --q; } \
-      if (q + 1 < nfl && fb[q] + fn[q] == fb[q + 1]) { fn[q] += fn[q + 1]; \
-        for (int r = q + 1; r + 1 < nfl; ++r) { fb[r] = fb[r + 1]; fn[r] = fn[r + 1]; } --nfl; } }
+    { int b = (base), l = (len); \
+      int q = 0; while (q < nfl && fb[q] < b) ++q; \
+      if (q > 0 && fb[q - 1] + fn[q - 1] == b) { b = fb[q - 1]; l += fn[q - 1]; \
+        for (int r = q - 1; r + 1 < nfl; ++r) { fb[r] = fb[r + 1]; fn[r] = fn[r + 1]; } --nfl; --q; } \
+      if (q < nfl && b + l == fb[q]) { l += fn[q]; \
+        for (int r = q; r + 1 < nfl; ++r) { fb[r] = fb[r + 1]; fn[r] = fn[r + 1]; } --nfl; } \
+      if (nfl < KSLOT_FLMAX) { \
+        for (int r = nfl; r > q; --r) { fb[r] = fb[r - 1]; fn[r] = fn[r - 1]; } \
+        fb[q] = b; fn[q] = l; ++nfl; } }
     for (int s = 0; s < nslots; ++s) {
         if (!miss[s]) continue;
         const int e = ids[s] + key_base;
@@ -200,7 +207,7 @@ __global__ void kslot_resolve_kernel(const int* __restrict__ ids, int* __restric
             if (v >= 0 && ng == 3) break;
             int best = -1, bestc = 0x7fffffff;
             for (int j = 0; j < kmax; ++j) {
-                if (claimed & (1ULL << j)) continue;
+                if (claimed[j >> 5] & (1u << (j & 31))) continue;
                 const int t2 = tag[j];
                 if (t2 < 0) continue;
                 const int c = cnt[t2];
@@ -218,7 +225,7 @@ __global__ void kslot_resolve_kernel(const int* __restrict__ ids, int* __restric
             map[s] = EXL3_DIRECT;
             continue;
         }
-        claimed |= 1ULL << v;
+        claimed[v >> 5] |= 1u << (v & 31);
         tag[v] = e;
         for (int p = 0; p < 3; ++p) soff[v * 3 + p] = static_cast<uint64_t>(got[p]) * KSLOT_GRAN;
         map[s] = v;
@@ -254,9 +261,10 @@ __global__ void moe_ccopy_kernel(const uint64_t* __restrict__ descs_g,
     const uint64_t* d = src + ids[slot] * 4;
     const int ka = static_cast<int>(d[3] & 0xff);
     const int halfk = static_cast<int>((d[3] >> 8) & 1);
-    const int trel_b = static_cast<int>(trel_tiles) * exl3::words_of(ka, halfk) * 4;
-    const int suh_b = proj == 2 ? suh_b_d : suh_b_gu;
-    const int svh_b = proj == 2 ? svh_b_d : svh_b_gu;
+    const size_t trel_b = static_cast<size_t>(trel_tiles)
+        * static_cast<size_t>(exl3::words_of(ka, halfk)) * 4;
+    const size_t suh_b = static_cast<size_t>(proj == 2 ? suh_b_d : suh_b_gu);
+    const size_t svh_b = static_cast<size_t>(proj == 2 ? svh_b_d : svh_b_gu);
     int mslot = map[slot];
     if (mslot >= EXL3_DIRECT && mslot < EXL3_PF_BASE) {
         if (threadIdx.x == 0 && part == 0) {
@@ -284,12 +292,13 @@ __global__ void moe_ccopy_kernel(const uint64_t* __restrict__ descs_g,
     if (!miss[slot] || mode == 3) return;
     const auto* s0 = reinterpret_cast<const uint4*>(static_cast<uintptr_t>(d[0]));
     auto* t0 = reinterpret_cast<uint4*>(dst);
-    const int lo_lim = (mode == 1) ? trel_b / 16 : 0;
-    const int hi_lim = (mode != 1) ? trel_b / 16 : (trel_b + suh_b + svh_b) / 16;
-    const int n0 = hi_lim - lo_lim;
-    const int chunk = (n0 + nparts - 1) / nparts;
-    const int lo = lo_lim + part * chunk, hi = min(hi_lim, lo + chunk);
-    for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) t0[i] = s0[i];
+    const size_t lo_lim = (mode == 1) ? trel_b / 16 : 0;
+    const size_t hi_lim = (mode != 1) ? trel_b / 16 : (trel_b + suh_b + svh_b) / 16;
+    const size_t n0 = hi_lim - lo_lim;
+    const size_t chunk = (n0 + static_cast<size_t>(nparts) - 1) / static_cast<size_t>(nparts);
+    const size_t lo = lo_lim + static_cast<size_t>(part) * chunk;
+    const size_t hi = (lo + chunk < hi_lim) ? lo + chunk : hi_lim;
+    for (size_t i = lo + threadIdx.x; i < hi; i += blockDim.x) t0[i] = s0[i];
 }
 
 }  // namespace

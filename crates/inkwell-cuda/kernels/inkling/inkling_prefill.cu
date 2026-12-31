@@ -230,7 +230,7 @@ __global__ void __launch_bounds__(128) ink_flash_prefill_gqa3(
             const int qr = ty * 4 + i;
             const int gq = q0 + qr;
             if (gq < C) {
-                const float inv = 1.f / Lstate[qr];
+                const float inv = Lstate[qr] > 0.f ? 1.f / Lstate[qr] : 0.f;
                 float* dst = out + ((size_t)gq * nh + h) * kHd;
 #pragma unroll
                 for (int j = 0; j < 8; ++j) dst[tx + 16 * j] = acc[i][j] * inv;

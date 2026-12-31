@@ -9,7 +9,7 @@ __global__ void pack_nvfp4(const float* k, const float* v, unsigned char* dst) {
     const bool value = group >= 32;
     const int block = group & 31;
     const int d = tid & 15;
-    float x = (value ? v : k)[blockIdx.x * channels + block * 16 + d];
+    float x = (value ? v : k)[static_cast<size_t>(blockIdx.x) * channels + block * 16 + d];
     // The asynchronous ABI has no error output; nonfinite channels become zero.
     if (!isfinite(x)) x = 0.f;
     const unsigned mask = 0xffffu << (tid & 16);
@@ -20,7 +20,7 @@ __global__ void pack_nvfp4(const float* k, const float* v, unsigned char* dst) {
     sc = __shfl_sync(mask, sc, 0, 16);
     const unsigned q = encode(x, scale(sc));
     const unsigned peer = __shfl_xor_sync(mask, q, 1, 16);
-    unsigned char* cell = dst + blockIdx.x * cell_bytes;
+    unsigned char* cell = dst + static_cast<size_t>(blockIdx.x) * cell_bytes;
     if (!(d & 1)) cell[(value ? 256 : 0) + block * 8 + d / 2] = q | (peer << 4);
     if (d == 0) cell[(value ? 544 : 512) + block] = sc;
 }
@@ -31,8 +31,8 @@ __global__ void scatter_nvfp4(const uint4* src, const int* slots, uint4* dst, in
     const int slot = __ldg(slots + entrant);
     if (slot < 0 || slot >= capacity) return;
     if (threadIdx.x < vectors) {
-        dst[static_cast<long long>(slot) * vectors + threadIdx.x] =
-            __ldg(src + entrant * vectors + threadIdx.x);
+        dst[static_cast<size_t>(slot) * vectors + threadIdx.x] =
+            __ldg(src + static_cast<size_t>(entrant) * vectors + threadIdx.x);
     }
 }
 

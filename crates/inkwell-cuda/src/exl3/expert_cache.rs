@@ -91,6 +91,9 @@ pub fn cache_resolve(
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "exl3_cache_resolve";
+    if k == 0 || k > 256 {
+        return Err(Error::Invalid(format!("{ctx}: k {k} outside 1..=256")));
+    }
     let (nslots, k) = (dim(ctx, "nslots", nslots)?, dim(ctx, "k", k)?);
     // SAFETY: slices are live device buffers per the pager contract; the
     // optional pointers are null when the feature is off.
@@ -143,6 +146,9 @@ pub fn kslot_resolve(
     stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "exl3_kslot_resolve";
+    if kmax == 0 || kmax > 256 {
+        return Err(Error::Invalid(format!("{ctx}: kmax {kmax} outside 1..=256")));
+    }
     let (nslots, kmax) = (dim(ctx, "nslots", nslots)?, dim(ctx, "kmax", kmax)?);
     // SAFETY: slices are live device buffers per the pager contract.
     unsafe {

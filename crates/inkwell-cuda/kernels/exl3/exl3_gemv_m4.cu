@@ -32,7 +32,8 @@ void launch_mb(const void* trel, const void* xh, void* t, int tk, int tn, int ka
     // verify amortizes the decode across the x planes, so the stream-decode
     // core already wins from tn >= 64 on (measured 1.5-2.1x on the wide
     // shapes; the ring pipeline keeps the narrow tails).
-    if (NC * (64LL * tkc + 32) <= 48 * 1024 && tn >= 32) {
+    const size_t dense_smem = exl3::sgemv::sgemv_dense_smem_bytes(NC, ka, halfk, tk, nky);
+    if (dense_smem + static_cast<size_t>(NC) * 32 <= 48 * 1024 && tn >= 32) {
         const dim3 grid(static_cast<unsigned>(tn + 7) / 8, static_cast<unsigned>(nky));
         exl3::sgemv::launch_strict<NC>(tr, x, out, tk, tn, ka, halfk, grid, st);
         return;

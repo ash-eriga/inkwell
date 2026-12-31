@@ -128,6 +128,7 @@ __global__ void had_out_b_kernel(const float* __restrict__ t, const uint16_t* __
     const int e0 = base + lane * 4;
     float v[4];
     const bool full = e0 + 3 < n;
+    const bool vec2 = full && ((reinterpret_cast<uintptr_t>(svh + e0) & 7u) == 0);
     const bool vec4 = full && ((n & 3) == 0) && ((tstride & 3) == 0)
         && ((reinterpret_cast<uintptr_t>(t) & 15u) == 0)
         && ((reinterpret_cast<uintptr_t>(y) & 15u) == 0);
@@ -159,13 +160,18 @@ __global__ void had_out_b_kernel(const float* __restrict__ t, const uint16_t* __
     }
     had128_warp(v, lane * 4);
     if (e0 >= n) return;
-    const uint2 sv = full ? __ldg(reinterpret_cast<const uint2*>(svh + e0)) : make_uint2(0, 0);
-    const float hs[4] = {
-        __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu))),
-        __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16))),
-        __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu))),
-        __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16))),
-    };
+    float hs[4];
+    if (vec2) {
+        const uint2 sv = __ldg(reinterpret_cast<const uint2*>(svh + e0));
+        hs[0] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x & 0xffffu)));
+        hs[1] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.x >> 16)));
+        hs[2] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y & 0xffffu)));
+        hs[3] = __half2float(__ushort_as_half(static_cast<uint16_t>(sv.y >> 16)));
+    } else {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            hs[i] = (e0 + i < n) ? __half2float(__ushort_as_half(svh[e0 + i])) : 0.f;
+    }
     if (vec4) {
         *reinterpret_cast<float4*>(y + static_cast<size_t>(row) * n + e0) = make_float4(
             __fmul_rn(__fmul_rn(v[0], INV_SQRT128), hs[0]),
@@ -178,8 +184,7 @@ __global__ void had_out_b_kernel(const float* __restrict__ t, const uint16_t* __
             const int e = e0 + i;
             if (e < n)
                 y[static_cast<size_t>(row) * n + e] =
-                    __fmul_rn(__fmul_rn(v[i], INV_SQRT128),
-                        full ? hs[i] : __half2float(__ushort_as_half(svh[e])));
+                    __fmul_rn(__fmul_rn(v[i], INV_SQRT128), hs[i]);
         }
     }
 }

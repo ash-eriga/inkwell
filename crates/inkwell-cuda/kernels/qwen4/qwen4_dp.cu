@@ -13,7 +13,7 @@
 
 #include <cstdint>
 
-#define Q4_DP_MAX_DRAWS 32   // rows * n_use <= 4 * 8
+#define Q4_DP_MAX_DRAWS 64   // rows * n_use <= 5 * 8, with headroom
 #define Q4_DP_NS_MAX 2048    // per-layer region slots in shared memory
 
 // tag encodings: -1 free, >= 0 valid (layer*256+expert key), <= -2 pending
@@ -24,6 +24,7 @@ __global__ void __launch_bounds__(32) q4_dp_route_kernel(
         int* __restrict__ inp, int* __restrict__ iexp, int* __restrict__ imiss,
         int* __restrict__ seg, int D, int n_use, int nslots, int slot_base,
         int key_base) {
+    if (D <= 0 || D > Q4_DP_MAX_DRAWS || nslots <= 0 || nslots > Q4_DP_NS_MAX) return;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     __shared__ int s_tag[Q4_DP_NS_MAX];
     __shared__ unsigned s_claim[Q4_DP_NS_MAX / 32];
@@ -42,11 +43,11 @@ __global__ void __launch_bounds__(32) q4_dp_route_kernel(
 
     for (int j = lane; j < nslots; j += 32) s_tag[j] = tag[j];
     for (int j = lane; j < (nslots + 31) / 32; j += 32) s_claim[j] = 0u;
-    if (lane < D) s_ids[lane] = ids[lane];
+    for (int d = lane; d < D; d += 32) s_ids[d] = ids[d];
     if (lane == 0) s_n = 0;
     __syncwarp();
 
-    // ---- dedup the draws into items (serial; D <= 32, scan <= 32) ----
+    // ---- dedup the draws into items (serial; D <= 64, scan <= 64) ----
     // An expert drawn by more than 4 rows splits into several <=4-pair items
     // (same expert, disjoint pairs), exactly like the host-side builder.
     if (lane == 0) {
@@ -92,12 +93,17 @@ __global__ void __launch_bounds__(32) q4_dp_route_kernel(
         int v = -1;
         for (int c = 0; c < nslots && v < 0; c += 32) {
             const int j = c + lane;
-            const unsigned m = __ballot_sync(0xffffffffu, j < nslots && s_tag[j] == e);
+            const unsigned m = __ballot_sync(0xffffffffu,
+                j < nslots && (s_tag[j] == e || s_tag[j] == -e - 2));
             if (m) v = c + __ffs(m) - 1;
         }
         if (v >= 0) {
-            if (lane == 0) { s_slot[i] = slot_base + v; s_miss[i] = 0; }
-            atomicOr(&s_claim[v >> 5], 1u << (v & 31));
+            if (lane == 0) {
+                s_slot[i] = slot_base + v;
+                s_miss[i] = 0;
+                s_claim[v >> 5] |= 1u << (v & 31);
+            }
+            __syncwarp();
             continue;
         }
         // miss: first free slot, else evict the least-used unclaimed resident
@@ -128,23 +134,27 @@ __global__ void __launch_bounds__(32) q4_dp_route_kernel(
                 }
                 if (jj >= 0 && jc < bestc) { bestc = jc; best = jj; }
             }
-            if (best >= 0) { s_tag[best] = -1; v = best; }
+            if (best >= 0) {
+                if (lane == 0) s_tag[best] = -1;
+                v = best;
+                __syncwarp();
+            }
         }
         if (v < 0) {
-            // region exhausted (cannot happen: 48 region slots >= 32 items):
+            // region exhausted (cannot happen: 48 region slots >= 40 items):
             // keep the item off the fill path reading slot 0's weights
             if (lane == 0) { s_slot[i] = slot_base; s_miss[i] = 0; }
             continue;
         }
         // pending: the in-stream fill kernel flips the tag once its copies
         // complete; the gemv launches are stream-ordered behind it
-        s_tag[v] = -e - 2;
         if (lane == 0) {
+            s_tag[v] = -e - 2;
             pctl[slot_base + v] = 0;
             s_slot[i] = slot_base + v;
             s_miss[i] = 1;
+            s_claim[v >> 5] |= 1u << (v & 31);
         }
-        atomicOr(&s_claim[v >> 5], 1u << (v & 31));
         __syncwarp();
     }
     // LFU counters: one bump per item, weighted by its draw count
