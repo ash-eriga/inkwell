@@ -4,6 +4,7 @@ use inkwell_core::Result;
 use inkwell_cuda::{sys, CudaStream, DeviceSlice, PinnedRing};
 
 use super::chunk::{slab, ChunkScratch, BANK_SLOTS, EMB};
+use super::chunk_macro_vram::MacroVramAct;
 use super::chunk_visit::VisitPlan;
 use super::weights::Up;
 use super::InklingEngine;
@@ -102,11 +103,48 @@ pub(super) fn needed_bank_slots(layer_ix: usize, msgs: bool, plan: &VisitPlan) -
 }
 
 impl InklingEngine {
+    pub(super) fn init_macro_states(
+        &self,
+        ch_c: usize,
+        ids: &[u32],
+        pos_start: u32,
+        skip_fcur_n_pinned: usize,
+    ) -> Result<Vec<MacroChunkState>> {
+        let n_chunks = ids.len().div_ceil(ch_c);
+        let mut states = Vec::with_capacity(n_chunks);
+        let mut off = 0usize;
+        for (ix, part) in ids.chunks(ch_c).enumerate() {
+            let c = part.len();
+            let pos0 = pos_start + u32::try_from(off).map_err(|_| inkwell_core::Error::Invalid("macro offset overflow".into()))?;
+            let skip_fn = vram_sets(n_chunks) || ix < skip_fcur_n_pinned;
+            states.push(MacroChunkState {
+                c,
+                pos0: pos0 as usize,
+                cur: self.build_chunk_emb(part)?,
+                prelude: Vec::new(),
+                bank: std::array::from_fn(|_| Vec::new()),
+                bank_outs: std::array::from_fn(|_| Vec::new()),
+                taus: Self::build_chunk_taus(pos0, c),
+                fcur_n: if skip_fn { Vec::new() } else { vec![0.0f32; c * EMB] },
+                route_out: vec![0.0f32; c * 16],
+                moe_out: Vec::new(),
+                moe_init: false,
+                loopcd_snap: Vec::new(),
+                taps: std::array::from_fn(|_| Vec::new()),
+            });
+            off += c;
+        }
+        Ok(states)
+    }
+
     /// Upload the host state one visit's Phase A reads (host-backed blocks only).
+    #[expect(clippy::too_many_arguments, reason = "per-chunk visit input upload")]
     pub(super) fn upload_visit_state(
         &mut self,
         ch: &ChunkScratch,
         st: &MacroChunkState,
+        ix: usize,
+        vram_act: Option<&MacroVramAct>,
         need_bank: &[bool; BANK_SLOTS],
         plan: &VisitPlan,
         msgs: bool,
@@ -116,7 +154,12 @@ impl InklingEngine {
         if !is_swa {
             h2d_f32_chunked(&mut self.up, &self.stream, &ch.tau, &st.taus)?;
         }
-        h2d_f32_chunked(&mut self.up, &self.stream, &ch.cur, &st.cur)?;
+        if let Some(src) = vram_act.and_then(|a| a.cur_slice(ix)) {
+            let dst = ch.cur;
+            self.d2d(&dst, &src, emb)?;
+        } else {
+            h2d_f32_chunked(&mut self.up, &self.stream, &ch.cur, &st.cur)?;
+        }
         if plan.pass2_reset.is_some() && !st.prelude.is_empty() {
             h2d_f32_chunked(&mut self.up, &self.stream, &ch.prelude, &st.prelude)?;
         }
@@ -142,6 +185,8 @@ impl InklingEngine {
         &mut self,
         ch: &ChunkScratch,
         st: &mut MacroChunkState,
+        ix: usize,
+        vram_act: Option<&MacroVramAct>,
         plan: &VisitPlan,
     ) -> Result<()> {
         let emb = st.c * EMB;
@@ -159,8 +204,18 @@ impl InklingEngine {
             let src = slab(&ch.bank, slot * emb, emb);
             d2h_f32_chunked(&mut self.down, &self.stream, &src, &mut st.bank[slot])?;
         }
-        d2h_f32_chunked(&mut self.down, &self.stream, &ch.cur, &mut st.cur)?;
-        d2h_f32_chunked(&mut self.down, &self.stream, &ch.fcur_n, &mut st.fcur_n)
+        if let Some(dst) = vram_act.and_then(|a| a.cur_slice(ix)) {
+            let src = ch.cur;
+            self.d2d(&dst, &src, emb)?;
+        } else {
+            d2h_f32_chunked(&mut self.down, &self.stream, &ch.cur, &mut st.cur)?;
+        }
+        if let Some(dst) = vram_act.and_then(|a| a.fcur_n_slice(ix)) {
+            let src = ch.fcur_n;
+            self.d2d(&dst, &src, emb)
+        } else {
+            d2h_f32_chunked(&mut self.down, &self.stream, &ch.fcur_n, &mut st.fcur_n)
+        }
     }
 
     /// One pinned block for the router outputs of all `n_chunks` chunks of a

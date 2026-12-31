@@ -461,3 +461,43 @@ fn dp4a_wave_partition_and_tail_slicing() {
     assert_eq!(next_dp4a_slice(280, 256), 256);
     assert_eq!(next_dp4a_slice(16, 256), 16);
 }
+
+#[test]
+fn macro_vram_alt_borrow_slices_are_disjoint_from_all_live_and_moe_slab_buffers() {
+    use super::chunk_macro_vram::alt_borrow_slices;
+    use super::chunk_macro_vram_plan::{verify_non_overlapping, ALT_BORROW_SLOTS};
+    struct DisjointDevice(usize);
+    impl ChunkDevice for DisjointDevice {
+        fn alloc_f32(&mut self, n: usize) -> Result<DeviceSlice> {
+            self.alloc_bytes(n.max(1) * 4)
+        }
+        fn alloc_bytes(&mut self, n: usize) -> Result<DeviceSlice> {
+            let len = n.max(256).next_multiple_of(256);
+            let ptr = std::ptr::without_provenance_mut::<u8>(self.0);
+            self.0 += len;
+            // SAFETY: synthetic disjoint address ranges only; never dereferenced.
+            Ok(unsafe { DeviceSlice::from_raw(ptr, len) })
+        }
+        fn free(&mut self, _slice: DeviceSlice) {}
+    }
+    let mut dev = DisjointDevice(0x1_0000);
+    let ch = ChunkScratch::try_alloc_with(256, true, &mut dev).expect("chunk scratch fits");
+    let alt = alt_borrow_slices(&ch);
+    assert_eq!(alt.len(), ALT_BORROW_SLOTS);
+    let slabs = moe_vram_slabs(&ch, MAX_VRAM_MOE_SLABS);
+    let range = |s: &DeviceSlice| (s.as_ptr() as usize, s.len());
+    let borrowed: Vec<(usize, usize)> = alt.iter().map(range).collect();
+    let mut protected = vec![
+        range(&ch.cur), range(&ch.prelude), range(&ch.fcur), range(&ch.fcur_n),
+        range(&ch.msgs), range(&ch.bank), range(&ch.bank_outs), range(&ch.tau),
+        range(&ch.logits), range(&ch.route_out), range(&ch.x_batch), range(&ch.meta),
+        range(&ch.dn_all), range(&ch.xh_rows), range(&ch.t_rows), range(&ch.gate_all),
+        range(&ch.moe_out), range(&ch.loopcd_snap.expect("snap")),
+    ];
+    protected.extend(slabs.iter().map(range));
+    assert!(verify_non_overlapping(&borrowed, &protected));
+    for a in &alt {
+        assert_eq!(a.len(), 256 * 2304 * 4);
+    }
+    std::mem::forget(ch);
+}

@@ -146,6 +146,8 @@ pub struct InklingConfigPolicy {
     pub prefill_macro: usize,
     /// Use pooled cross-chunk `dp4a` INT8 `MoE` GEMMs in macro-block prefill (`INKWELL_INK_PF_MOE_DP4A`).
     pub pf_moe_dp4a: bool,
+    /// Keep macro-block `fcur_n`/`cur` activations resident in VRAM (`INKWELL_INK_MACRO_VRAM_ACT`).
+    pub macro_vram_act: bool,
 }
 
 pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
@@ -189,6 +191,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let kv_pkv = kv_opt_in("INKWELL_KVQ_PKV")?;
     let val_hadamard_raw = kv_opt_out("INKWELL_KVQ_HV")?;
     let val_hadamard = !kv_pkv && val_hadamard_raw;
+    let macro_vram_act = input.switch_default_on("INKWELL_INK_MACRO_VRAM_ACT")?;
     Ok(InklingConfigPolicy {
                 projection_policy: InklingProjectionPolicy {
                     ctrl_fuse: !present("INKWELL_NO_CTRL_FUSE"),
@@ -235,5 +238,6 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                 },
                 prefill_macro,
                 pf_moe_dp4a,
+                macro_vram_act,
             })
 }

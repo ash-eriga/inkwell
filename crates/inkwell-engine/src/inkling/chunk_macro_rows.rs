@@ -13,6 +13,7 @@ use super::chunk_macro_dp4a::{
     build_pooled_pairs, gather_expert_x_h2d, h2d_bytes_ring, PooledPair,
 };
 use super::chunk_macro_io::{vram_sets, MacroChunkState};
+use super::chunk_macro_vram::MacroVramAct;
 use super::ffi_rows::{
     inkwell_prefill_rows_epilogue_q8, inkwell_prefill_rows_had_in_q8,
     inkwell_prefill_rows_had_out_wsum, inkwell_prefill_tiles_q8,
@@ -302,8 +303,10 @@ impl InklingEngine {
         all_groups: &[Vec<Vec<usize>>],
         slab_ptrs: &[u64],
         up_used: &mut usize,
+        vram_act: Option<&MacroVramAct>,
     ) -> Result<()> {
-        let max_tokens = if vram_sets(states.len()) { usize::MAX } else { MAX_UPLOAD_ROWS };
+        let all_vram = vram_sets(states.len()) || vram_act.is_some_and(MacroVramAct::all_fcur_n_pinned);
+        let max_tokens = if all_vram { usize::MAX } else { MAX_UPLOAD_ROWS };
         // Experts with a handful of rows need more descriptors per row than the
         // scratch was sized for, so the metadata bounds a batch as well.
         let max_meta = ch.meta.len().saturating_sub(META_ROW_BYTES + META_TOKEN_BYTES + META_TILE_BYTES);
@@ -314,13 +317,13 @@ impl InklingEngine {
                     || batch.tokens.len() >= max_tokens
                     || batch.meta_bytes > max_meta
                 {
-                    self.launch_row_batch(ch, layer_ix, &batch, bases, states, slab_ptrs, up_used)?;
+                    self.launch_row_batch(ch, layer_ix, &batch, bases, states, slab_ptrs, up_used, vram_act)?;
                     batch = RowBatch::new(states.len(), ch.c);
                 }
                 batch.push(e, pair);
             }
         }
-        self.launch_row_batch(ch, layer_ix, &batch, bases, states, slab_ptrs, up_used)
+        self.launch_row_batch(ch, layer_ix, &batch, bases, states, slab_ptrs, up_used, vram_act)
     }
 
     #[expect(clippy::too_many_arguments, reason = "one batch's tables and launches")]
@@ -333,6 +336,7 @@ impl InklingEngine {
         states: &[MacroChunkState],
         slab_ptrs: &[u64],
         up_used: &mut usize,
+        vram_act: Option<&MacroVramAct>,
     ) -> Result<()> {
         let Some(head) = batch.runs.first() else {
             return Ok(());
@@ -354,12 +358,15 @@ impl InklingEngine {
             batch.tokens.iter()
                 .map(|p| ch.set(p.chunk).fcur_n.as_const_ptr() as u64 + (p.tok * ROW_BYTES) as u64)
                 .collect()
+        } else if let Some(act) = vram_act.filter(|a| a.any_fcur_n_pinned()) {
+            self.resolve_row_x_ptrs(ch, up_used, states, &batch.tokens, act)?
         } else {
             let x_s = ch.x_batch.range(0, batch.tokens.len() * ROW_BYTES);
             gather_expert_x_h2d(&mut self.up, &self.stream, up_used, &x_s, states, &batch.tokens)?;
             let base = x_s.as_const_ptr() as u64;
             (0..batch.tokens.len()).map(|i| base + (i * ROW_BYTES) as u64).collect()
         };
+        let geom: &[ExpertGeom] = &self.pool.geom[layer_ix];
         let (xh, t) = (ch.xh_rows.as_const_ptr() as u64, ch.t_rows.as_const_ptr() as u64);
         let tiles = build_tiles(geom, batch, bases, xh, t, n_mid)?;
         let meta = build_wave_meta(geom, batch, bases, &x_ptrs, slab_ptrs, &tiles)?;

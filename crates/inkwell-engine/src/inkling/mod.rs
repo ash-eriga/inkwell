@@ -32,6 +32,8 @@ mod chunk_macro;
 mod chunk_macro_dp4a;
 mod chunk_macro_io;
 mod chunk_macro_rows;
+mod chunk_macro_vram;
+mod chunk_macro_vram_plan;
 mod decode;
 mod spec;
 mod ngram;
