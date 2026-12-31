@@ -100,10 +100,45 @@ fn i32_bytes(v: &[i32]) -> Vec<u8> {
 }
 
 fn maxdiff(a: &[f32], b: &[f32]) -> f64 {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| (f64::from(x) - f64::from(y)).abs())
-        .fold(0.0, f64::max)
+    assert_eq!(a.len(), b.len(), "maxdiff length mismatch: {} vs {}", a.len(), b.len());
+    let mut best = 0.0f64;
+    for (i, (&x, &y)) in a.iter().zip(b).enumerate() {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        assert!(
+            xf.is_finite() && yf.is_finite(),
+            "non-finite value at index {i}: {x} vs {y}"
+        );
+        let diff = (xf - yf).abs();
+        if diff > best {
+            best = diff;
+        }
+    }
+    best
+}
+
+#[test]
+fn maxdiff_returns_largest_finite_difference() {
+    assert_eq!(maxdiff(&[], &[]), 0.0);
+    assert!((maxdiff(&[1.0, -2.5, 3.0], &[1.25, -2.0, 2.0]) - 1.0).abs() < 1.0e-12);
+}
+
+#[test]
+#[should_panic(expected = "non-finite value")]
+fn maxdiff_rejects_nan_output() {
+    let _ = maxdiff(&[1.0, 2.0], &[f32::NAN, f32::NAN]);
+}
+
+#[test]
+#[should_panic(expected = "non-finite value")]
+fn maxdiff_rejects_infinite_output() {
+    let _ = maxdiff(&[1.0], &[f32::INFINITY]);
+}
+
+#[test]
+#[should_panic(expected = "length mismatch")]
+fn maxdiff_rejects_length_mismatch() {
+    let _ = maxdiff(&[1.0], &[1.0, 2.0]);
 }
 
 fn download_i32(c: &Ctx, d: inkwell_cuda::DeviceSlice, n: usize) -> Vec<i32> {
