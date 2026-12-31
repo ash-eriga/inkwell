@@ -183,6 +183,34 @@ pub fn attn_v8_dense_fp16(
     Ok(launched)
 }
 
+/// Shared gate and dispatch for PascalAttention v8 pool-major sparse NVFP4.
+///
+/// # Safety
+/// Caller must validate extents and 16-byte vector-load alignment for all buffers.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+unsafe fn try_launch_sparse_pm(
+    slab: *const c_void,
+    slot_ids: *const i32,
+    counts: *const i32,
+    q: *const f32,
+    gate: *const f32,
+    out: *mut f32,
+    rows: usize,
+    nr: i32,
+    slots: i32,
+    stream: cudaStream_t,
+) -> bool {
+    if rows < 48 || !attn_v8_init() {
+        return false;
+    }
+    // SAFETY: extents and vector-load alignment were validated by caller.
+    unsafe {
+        inkwell_q4_attn_v8_sparse_pm_nvfp4(
+            slab, slot_ids, counts, q, gate, out, nr, slots, stream,
+        ) == 1
+    }
+}
+
 /// Launch the PascalAttention v8 pool-major sparse NVFP4 kernel directly
 /// without falling back to the `clang++` kernel. Returns `Ok(true)` iff it launched.
 ///
@@ -199,12 +227,12 @@ pub fn attn_v8_sparse_pm_nvfp4(
     dp4a_extents(slot_ids, counts, [q, gate, out], pos0, 0, rows, slab.len() / KV_NVFP4_CELL_BYTES)?;
     let nr = dim(ctx, "rows", rows)?;
     // SAFETY: extents and vector-load alignment were validated above.
-    let ok = rows >= 48 && attn_v8_init() && unsafe {
-        inkwell_q4_attn_v8_sparse_pm_nvfp4(
+    let ok = unsafe {
+        try_launch_sparse_pm(
             slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(),
             counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(),
-            out.as_f32(), nr, capacity, stream.raw(),
-        ) == 1
+            out.as_f32(), rows, nr, capacity, stream.raw(),
+        )
     };
     check(ctx)?;
     Ok(ok)
@@ -329,9 +357,9 @@ pub fn attn_dp4a_nvfp4_rows(
                 let (tail_ids, tail_cnt) = (slot_ids.as_const_ptr().cast::<u8>().add(id_skip).cast(), counts.as_const_ptr().cast::<u8>().add(dense * 4).cast());
                 let (tail_q, tail_g, tail_o) = (q.as_f32().cast::<u8>().add(skip).cast(), gate.as_f32().cast::<u8>().add(skip).cast(), out.as_f32().cast::<u8>().add(skip).cast());
                 let tail_nr = dim(ctx, "tail rows", tail)?;
-                if tail >= 48 && sparse_pm_enabled() && inkwell_q4_attn_v8_sparse_pm_nvfp4(
-                    slab.as_const_ptr().cast(), tail_ids, tail_cnt, tail_q, tail_g, tail_o, tail_nr, capacity, stream.raw(),
-                ) == 1 { return check(ctx); }
+                if sparse_pm_enabled() && try_launch_sparse_pm(
+                    slab.as_const_ptr().cast(), tail_ids, tail_cnt, tail_q, tail_g, tail_o, tail, tail_nr, capacity, stream.raw(),
+                ) { return check(ctx); }
                 inkwell_qwen4_attn_dp4a_nvfp4_rows(
                     slab.as_const_ptr().cast(), tail_ids, tail_cnt, tail_q, tail_g, tail_o,
                     dim(ctx, "tail position", pos0 + dense)?, 0, tail_nr, capacity, stream.raw(),
@@ -339,10 +367,10 @@ pub fn attn_dp4a_nvfp4_rows(
             }
             return check(ctx);
         }
-        if dense == 0 && rows >= 48 && sparse_pm_enabled() && attn_v8_init() && inkwell_q4_attn_v8_sparse_pm_nvfp4(
+        if dense == 0 && sparse_pm_enabled() && try_launch_sparse_pm(
             slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
-            q.as_f32(), gate.as_f32(), out.as_f32(), nr, capacity, stream.raw(),
-        ) == 1 { return check(ctx); }
+            q.as_f32(), gate.as_f32(), out.as_f32(), rows, nr, capacity, stream.raw(),
+        ) { return check(ctx); }
         inkwell_qwen4_attn_dp4a_nvfp4_rows(
             slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
             q.as_f32(), gate.as_f32(), out.as_f32(), p0, dn, nr, capacity, stream.raw(),

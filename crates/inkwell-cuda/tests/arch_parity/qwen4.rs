@@ -2541,6 +2541,125 @@ fn attn_v8_sparse_pm_stream_churn_reclaims_workspaces() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_sparse_pm_capture_fallback_safe_after_growth() {
+    const SLOTS: usize = 256;
+    const ROWS_SMALL: usize = 64; // n_grp = 4
+    const ROWS_LARGE: usize = 128; // n_grp = 8 -> grows & frees 4-group pm_ws
+    const POS0: usize = 64;
+    const K: usize = 64;
+    let expect_pm = v8_pascal_device() && std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none();
+    if expect_pm {
+        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    }
+    let q_host = lcg_f32(719, ROWS_LARGE * DP4A_ROW);
+    let gate_host: Vec<f32> =
+        lcg_f32(727, ROWS_LARGE * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    let (k, v) = v8_content(SLOTS, KvContent::Plain);
+    let (pack, _) = dp4a_cache(KvFormat::Nvfp4, &k, &v);
+    let mut ids_host = vec![0i32; ROWS_LARGE * DP4A_STRIDE];
+    let counts_host = vec![K as i32; ROWS_LARGE];
+    for r in 0..ROWS_LARGE {
+        for j in 0..K {
+            ids_host[r * DP4A_STRIDE + j] = ((r * 3 + j) % SLOTS) as i32;
+        }
+    }
+    with_ctx(|ctx| {
+        let kv = ctx.upload_bytes(&pack);
+        let qd_large = upload(ctx, &q_host);
+        let gd_large = upload(ctx, &gate_host);
+        let idd_large = ctx.upload_bytes(&i32_bytes(&ids_host));
+        let cd_large = ctx.upload_bytes(&i32_bytes(&counts_host));
+        let qd_small = qd_large.range(0, ROWS_SMALL * DP4A_ROW * 4);
+        let gd_small = gd_large.range(0, ROWS_SMALL * DP4A_ROW * 4);
+        let idd_small = idd_large.range(0, ROWS_SMALL * DP4A_STRIDE * 4);
+        let cd_small = cd_large.range(0, ROWS_SMALL * 4);
+        let small_out_bytes = ROWS_SMALL * DP4A_ROW * 4;
+        let large_out_bytes = ROWS_LARGE * DP4A_ROW * 4;
+        let out_ref = ctx.arena.alloc(small_out_bytes).expect("out ref");
+        let out_warm = ctx.arena.alloc(small_out_bytes).expect("out warm");
+        let out_cap = ctx.arena.alloc(small_out_bytes).expect("out cap");
+        let out_grow = ctx.arena.alloc(large_out_bytes).expect("out grow");
+        let out_ret = ctx.arena.alloc(small_out_bytes).expect("out ret");
+        let launch_pm = |ids: &DeviceSlice,
+                         counts: &DeviceSlice,
+                         q_sl: &DeviceSlice,
+                         g_sl: &DeviceSlice,
+                         out: &DeviceSlice,
+                         rows: usize,
+                         st: &inkwell_cuda::CudaStream| {
+            let ok = q::attn_v8_sparse_pm_nvfp4(&kv, ids, counts, q_sl, g_sl, out, POS0, rows, st)
+                .expect("attn_v8_sparse_pm_nvfp4");
+            assert!(ok, "expected pool-major sparse dispatch for rows={rows}");
+        };
+
+        let cap_st = inkwell_cuda::CudaStream::new().expect("pm capture stream");
+        q::attn_dp4a_nvfp4_rows_clang(
+            &kv, &idd_small, &cd_small, &qd_small, &gd_small, &out_ref, POS0, 0, ROWS_SMALL, &cap_st,
+        )
+        .expect("clang sparse reference launch");
+        let want = ctx.download_f32(out_ref, ROWS_SMALL * DP4A_ROW, &cap_st);
+
+        // (a) Warm pool-major at 64 rows so cap_st owns a 4-group pm_ws workspace.
+        if expect_pm {
+            launch_pm(&idd_small, &cd_small, &qd_small, &gd_small, &out_warm, ROWS_SMALL, &cap_st);
+        } else {
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd_small, &cd_small, &qd_small, &gd_small, &out_warm, POS0, 0, ROWS_SMALL, &cap_st,
+            )
+            .expect("warm sparse fallback launch");
+        }
+        cap_st.synchronize().expect("pm warm sync");
+
+        // Retire an in-flight pool-major stream and wait for its completion event to signal.
+        let retired_st = inkwell_cuda::CudaStream::new().expect("pm retired stream");
+        for _ in 0..8 {
+            if expect_pm {
+                launch_pm(&idd_small, &cd_small, &qd_small, &gd_small, &out_ret, ROWS_SMALL, &retired_st);
+            } else {
+                q::attn_dp4a_nvfp4_rows(
+                    &kv, &idd_small, &cd_small, &qd_small, &gd_small, &out_ret, POS0, 0, ROWS_SMALL, &retired_st,
+                )
+                .expect("retired sparse fallback launch");
+            }
+        }
+        let ret_ev = inkwell_cuda::CudaEvent::dependency().expect("pm retired done event");
+        ret_ev.record(&retired_st).expect("record pm retired done event");
+        drop(retired_st);
+        ret_ev.synchronize().expect("wait for pm retired slot event to signal");
+
+        // (b) Capture at 64 rows: pool-major must decline and production sparse dispatch
+        // must capture safely via the clang fallback while a retired slot is pending.
+        let graph = inkwell_cuda::Graph::capture(&cap_st, || {
+            let launched = q::attn_v8_sparse_pm_nvfp4(
+                &kv, &idd_small, &cd_small, &qd_small, &gd_small, &out_cap, POS0, ROWS_SMALL, &cap_st,
+            )?;
+            assert!(!launched, "pool-major sparse must decline during stream capture");
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd_small, &cd_small, &qd_small, &gd_small, &out_cap, POS0, 0, ROWS_SMALL, &cap_st,
+            )
+        })
+        .expect("pm graph capture with signaled retired workspace");
+
+        // (c) Uncaptured 128-row launch on the same stream grows & frees the 64-row pm_ws.
+        if expect_pm {
+            launch_pm(&idd_large, &cd_large, &qd_large, &gd_large, &out_grow, ROWS_LARGE, &cap_st);
+        } else {
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd_large, &cd_large, &qd_large, &gd_large, &out_grow, POS0, 0, ROWS_LARGE, &cap_st,
+            )
+            .expect("grow sparse fallback launch");
+        }
+        cap_st.synchronize().expect("pm grow sync");
+
+        // (d) Replay the captured graph and verify exact numerical parity.
+        graph.launch(&cap_st).expect("pm graph launch");
+        let got = ctx.download_f32(out_cap, ROWS_SMALL * DP4A_ROW, &cap_st);
+        assert_close_bits(&want, &got, "captured sparse fallback replay after pm growth");
+    });
+}
+
+#[test]
 #[ignore]
 fn bench_qwen4_attn_v8() {
     const SLOTS: usize = 2048;
