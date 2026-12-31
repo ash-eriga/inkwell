@@ -16,6 +16,7 @@ use super::{
 
 unsafe extern "C" {
     fn inkwell_q4_attn_v8_init() -> i32;
+    fn inkwell_q4_attn_v8_release_stream(stream: cudaStream_t);
     fn inkwell_q4_attn_v8_dense_fp16(
         kv: *const c_void,
         q: *const f32,
@@ -64,6 +65,86 @@ pub fn attn_v8_init() -> bool {
         // SAFETY: loads the embedded cubin and resolves function handles.
         unsafe { inkwell_q4_attn_v8_init() == 1 }
     })
+}
+
+/// Release or retire any PascalAttention v8 prepack workspace owned by `stream`.
+pub(crate) fn release_attn_v8_stream(stream: cudaStream_t) {
+    // SAFETY: safe for any CUDA stream handle about to be destroyed; never
+    // frees in-flight scratch before its recorded completion event signals.
+    unsafe { inkwell_q4_attn_v8_release_stream(stream) };
+}
+
+/// Launch the PascalAttention v8 dense NVFP4 Ring kernel directly without
+/// falling back to the `clang++` kernel. Returns `Ok(true)` iff Ring launched.
+///
+/// # Errors
+/// Invalid geometry, extents, alignment, or a CUDA launch failure.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+pub fn attn_v8_dense_nvfp4(
+    slab: &DeviceSlice,
+    slot_ids: &DeviceSlice,
+    counts: &DeviceSlice,
+    q: &DeviceSlice,
+    gate: &DeviceSlice,
+    out: &DeviceSlice,
+    pos0: usize,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<bool> {
+    let ctx = "attn_v8_dense_nvfp4";
+    let capacity = nvfp4_capacity(slab)?;
+    dp4a_extents(slot_ids, counts, [q, gate, out], pos0, rows, rows, slab.len() / KV_NVFP4_CELL_BYTES)?;
+    let (p0, dn) = (dim(ctx, "position", pos0)?, dim(ctx, "rows", rows)?);
+    // SAFETY: extents and vector-load alignment were validated above.
+    let launched = rows >= 8
+        && pos0.saturating_add(rows) >= 64
+        && attn_v8_init()
+        && unsafe {
+            inkwell_q4_attn_v8_dense_nvfp4(
+                slab.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+                p0, dn, capacity, stream.raw(),
+            ) == 1
+        };
+    check(ctx)?;
+    Ok(launched)
+}
+
+/// Launch the PascalAttention v8 dense FP16 Ring kernel directly without
+/// falling back to the `clang++` kernel. Returns `Ok(true)` iff Ring launched.
+///
+/// # Errors
+/// Invalid geometry, extents, alignment, or a CUDA launch failure.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+pub fn attn_v8_dense_fp16(
+    kv: &DeviceSlice,
+    ids: &DeviceSlice,
+    counts: &DeviceSlice,
+    q: &DeviceSlice,
+    gate: &DeviceSlice,
+    out: &DeviceSlice,
+    pos0: usize,
+    rows: usize,
+    stream: &CudaStream,
+) -> Result<bool> {
+    let ctx = "attn_v8_dense_fp16";
+    let slots = kv.len() / (4 * N_HEAD_KV * HEAD_DIM);
+    if !(kv.as_const_ptr() as usize).is_multiple_of(16) {
+        return Err(Error::Invalid("misaligned FP16 KV cache".into()));
+    }
+    dp4a_extents(ids, counts, [q, gate, out], pos0, rows, rows, slots)?;
+    let (p0, dn, sl) = (dim(ctx, "position", pos0)?, dim(ctx, "rows", rows)?, dim(ctx, "slots", slots)?);
+    // SAFETY: extents and vector-load alignment were validated above.
+    let launched = rows >= 8
+        && pos0.saturating_add(rows) >= 64
+        && attn_v8_init()
+        && unsafe {
+            inkwell_q4_attn_v8_dense_fp16(
+                kv.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+                p0, dn, sl, stream.raw(),
+            ) == 1
+        };
+    check(ctx)?;
+    Ok(launched)
 }
 
 /// Whether `INKWELL_Q4_ATTN_DP4A` is enabled (default `true`; `0` reverts to exact FP32).

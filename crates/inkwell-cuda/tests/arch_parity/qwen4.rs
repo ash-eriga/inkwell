@@ -2204,10 +2204,15 @@ fn attn_v8_decode_nvfp4_parity() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
 fn attn_v8_concurrent_streams_keep_distinct_kv_workspaces() {
     const SLOTS: usize = 2048;
     const ROWS: usize = 64;
     const POS0: usize = 1984;
+    let expect_ring = v8_pascal_device() && std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none();
+    if expect_ring {
+        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    }
     let q_host = lcg_f32(601, ROWS * DP4A_ROW);
     let gate_host: Vec<f32> =
         lcg_f32(607, ROWS * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
@@ -2227,28 +2232,42 @@ fn attn_v8_concurrent_streams_keep_distinct_kv_workspaces() {
             let out_b = ctx.arena.alloc(ROWS * DP4A_ROW * 4).expect("out b");
             let launch = |kv: &DeviceSlice,
                           out: &DeviceSlice,
-                          st: &inkwell_cuda::CudaStream| {
-                match format {
-                    KvFormat::Fp16 => q::attn_dp4a_fp16_rows(
-                        kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st,
-                    ),
-                    KvFormat::Nvfp4 => q::attn_dp4a_nvfp4_rows(
-                        kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st,
-                    ),
+                          st: &inkwell_cuda::CudaStream,
+                          who: &str| {
+                if expect_ring {
+                    let ok = match format {
+                        KvFormat::Fp16 => {
+                            q::attn_v8_dense_fp16(kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, st)
+                        }
+                        KvFormat::Nvfp4 => {
+                            q::attn_v8_dense_nvfp4(kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, st)
+                        }
+                    }
+                    .expect("attn_v8_dense launch");
+                    assert!(ok, "{label} {who}: expected PascalAttention v8 Ring dispatch");
+                } else {
+                    match format {
+                        KvFormat::Fp16 => q::attn_dp4a_fp16_rows(
+                            kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st,
+                        ),
+                        KvFormat::Nvfp4 => q::attn_dp4a_nvfp4_rows(
+                            kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st,
+                        ),
+                    }
+                    .expect("attn_dp4a launch");
                 }
-                .expect("attn_dp4a launch");
             };
             let compute = &ctx.gpu.streams.compute;
-            launch(&kva, &out_a, compute);
+            launch(&kva, &out_a, compute, "serial A");
             let serial_a = ctx.download_f32(out_a, ROWS * DP4A_ROW, compute);
-            launch(&kvb, &out_b, compute);
+            launch(&kvb, &out_b, compute, "serial B");
             let serial_b = ctx.download_f32(out_b, ROWS * DP4A_ROW, compute);
             compute.synchronize().expect("upload sync");
             let stream_a = inkwell_cuda::CudaStream::new().expect("stream a");
             let stream_b = inkwell_cuda::CudaStream::new().expect("stream b");
             for iter in 0..3 {
-                launch(&kva, &out_a, &stream_a);
-                launch(&kvb, &out_b, &stream_b);
+                launch(&kva, &out_a, &stream_a, "stream A");
+                launch(&kvb, &out_b, &stream_b, "stream B");
                 let got_a = ctx.download_f32(out_a, ROWS * DP4A_ROW, &stream_a);
                 let got_b = ctx.download_f32(out_b, ROWS * DP4A_ROW, &stream_b);
                 assert_close_bits(&serial_a, &got_a, &format!("{label} stream A iter {iter}"));
@@ -2256,6 +2275,75 @@ fn attn_v8_concurrent_streams_keep_distinct_kv_workspaces() {
             }
         });
     }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_stream_churn_reclaims_workspaces() {
+    const SLOTS: usize = 256;
+    const ROWS: usize = 8;
+    const POS0: usize = 64;
+    const CHURN: usize = 48; // > Q4V8_MAX_WS (32)
+    let expect_ring = v8_pascal_device() && std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none();
+    if expect_ring {
+        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    }
+    let q_host = lcg_f32(613, ROWS * DP4A_ROW);
+    let gate_host: Vec<f32> =
+        lcg_f32(617, ROWS * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    let (k, v) = v8_content(SLOTS, KvContent::Plain);
+    let (pack, _) = dp4a_cache(KvFormat::Nvfp4, &k, &v);
+    with_ctx(|ctx| {
+        let kv = ctx.upload_bytes(&pack);
+        let qd = upload(ctx, &q_host);
+        let gd = upload(ctx, &gate_host);
+        let idd = ctx.arena.alloc(ROWS * DP4A_STRIDE * 4).expect("ids");
+        let cd = ctx.arena.alloc(ROWS * 4).expect("counts");
+        let out_bytes = ROWS * DP4A_ROW * 4;
+        let out_ref = ctx.arena.alloc(out_bytes).expect("out ref");
+        let launch = |out: &DeviceSlice, st: &inkwell_cuda::CudaStream, who: &str| {
+            if expect_ring {
+                let ok = q::attn_v8_dense_nvfp4(&kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, st)
+                    .expect("attn_v8_dense_nvfp4");
+                assert!(ok, "{who}: expected Ring dispatch across stream churn");
+            } else {
+                q::attn_dp4a_nvfp4_rows(&kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st)
+                    .expect("attn_dp4a_nvfp4_rows");
+            }
+        };
+        let compute = &ctx.gpu.streams.compute;
+        launch(&out_ref, compute, "ref");
+        let want = ctx.download_f32(out_ref, ROWS * DP4A_ROW, compute);
+        compute.synchronize().expect("ref sync");
+
+        // Phase 1: synchronized sequential stream churn beyond Q4V8_MAX_WS (32).
+        let out_sync = ctx.arena.alloc(out_bytes).expect("out sync");
+        for i in 0..CHURN {
+            let st = inkwell_cuda::CudaStream::new().expect("churn sync stream");
+            launch(&out_sync, &st, &format!("sync stream {i}"));
+            st.synchronize().expect("churn sync");
+        }
+        let got_sync = ctx.download_f32(out_sync, ROWS * DP4A_ROW, compute);
+        assert_close_bits(&want, &got_sync, "synced churn");
+
+        // Phase 2: drop streams without syncing first to exercise event-based retirement.
+        let out_ring = ctx.arena.alloc(CHURN * out_bytes).expect("out ring");
+        let mut done_events = Vec::with_capacity(CHURN);
+        for i in 0..CHURN {
+            let st = inkwell_cuda::CudaStream::new().expect("churn retired stream");
+            let dst = out_ring.range(i * out_bytes, out_bytes);
+            launch(&dst, &st, &format!("retired stream {i}"));
+            let ev = inkwell_cuda::CudaEvent::dependency().expect("done event");
+            ev.record(&st).expect("record done event");
+            done_events.push(ev);
+        }
+        for (i, ev) in done_events.iter().enumerate() {
+            ev.synchronize().expect("sync retired event");
+            let dst = out_ring.range(i * out_bytes, out_bytes);
+            let got = ctx.download_f32(dst, ROWS * DP4A_ROW, compute);
+            assert_close_bits(&want, &got, &format!("retired stream {i}"));
+        }
+    });
 }
 
 #[test]
