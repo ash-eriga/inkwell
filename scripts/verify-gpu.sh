@@ -6,22 +6,24 @@ vram_sample() {
     nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits |
         awk 'NF != 1 || $1 !~ /^[0-9]+$/ {bad=1} {v=$1} END {if(NR!=1 || bad) exit 1; print v}'
 }
+# One nvidia-smi samples for the whole run. Starting a new one for every sample
+# used CPU next to the workload being checked.
 start_monitor() {
     local initial
     initial=$(vram_sample) || return 1
     printf '%s\n' "$initial" > "$1"
-    (
-        while :; do
-            vram_sample || { echo error; exit 1; }
-            sleep .05
-        done
-    ) >> "$1" &
+    nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits --loop-ms=50 > "$1.loop" 2>&1 &
     monitor=$!
 }
 stop_monitor() {
-    kill "$monitor" 2>/dev/null || :
+    local lost=0
+    # The loop never exits by itself, so an early exit means lost telemetry.
+    kill "$monitor" 2>/dev/null || lost=1
     wait "$monitor" 2>/dev/null || :
     monitor=
+    ((lost == 0)) || return 1
+    # Drop a last line that the kill cut short.
+    sed -n '$!p' "$1.loop" >> "$1" || return 1
     vram_sample >> "$1" || return 1
     sampled_peak=$(awk '/^[0-9]+$/ {if($1>max) max=$1; next} {bad=1} END {if(bad || !max || NR<3) exit 1; print max}' "$1")
 }
