@@ -67,6 +67,7 @@ impl CostModel {
         self.fill_ema.max(0.0)
     }
 
+    #[cfg(test)]
     pub(super) fn measured_ms(&self, k: usize) -> Option<f64> {
         let &v = self.t_ema.get(k)?;
         (v > 0.0).then_some(v)

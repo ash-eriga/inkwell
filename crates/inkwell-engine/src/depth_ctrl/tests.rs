@@ -480,3 +480,93 @@ fn cross_row_expert_sharing_does_not_inflate_deep_projected_costs() {
         );
     }
 }
+
+#[test]
+fn warmup_bounds_unavailable_depths_under_repeated_short_proposals() {
+    let mut ctrl = DepthController::new(DrafterKind::Sequential, 3, 320);
+    let mut planned = Vec::new();
+    let mut saw_zero = false;
+    let mut saw_cost_based = false;
+    for _ in 0..16 {
+        let ch = ctrl.plan_depth(3);
+        planned.push(ch);
+        if ch.depth == 0 {
+            saw_zero = true;
+            ctrl.observe(&obs(0, 0, 120, 40.0));
+        } else {
+            // Simulate paged Inkling proposer stopping after 1 draft at cutoff.
+            ctrl.observe(&obs(1, 1, 200, 48.0));
+        }
+        if !ch.probe {
+            saw_cost_based = true;
+            break;
+        }
+    }
+    assert!(saw_zero, "warmup must reach serial k=0 probe: {planned:?}");
+    assert!(saw_cost_based, "warmup must exit to cost-based selection: {planned:?}");
+    let zero_idx = planned.iter().position(|c| c.depth == 0).expect("zero probe");
+    let cost_idx = planned.iter().position(|c| !c.probe).expect("cost-based choice");
+    assert_eq!(zero_idx, 1, "expected interleaved serial probe right after first anchor attempt: {planned:?}");
+    assert_eq!(cost_idx, 7, "expected 3 anchor + 3 serial + 1 unseen(2) before cost-based selection: {planned:?}");
+    assert_eq!(planned[6], DepthChoice { depth: 2, probe: true });
+    assert_eq!(ctrl.cost.t_count[0], 3);
+    assert_eq!(ctrl.cost.t_count[1], 5);
+    assert_eq!(ctrl.cost.t_count[2], 0);
+    assert_eq!(ctrl.cost.t_count[3], 0);
+
+    // Also verify unseen loop is bounded when depth 0 is never observed either.
+    let mut unobserved = DepthController::new(DrafterKind::Sequential, 3, 320);
+    let mut exited = false;
+    for i in 0..12 {
+        let ch = unobserved.plan_depth(3);
+        if i >= 7 && !ch.probe {
+            exited = true;
+            break;
+        }
+        unobserved.observe(&obs(1, 0, 200, 50.0));
+    }
+    assert!(exited, "warmup must terminate even if neither k=3 nor k=0 is observed");
+}
+
+#[test]
+fn tail_reprobe_takes_priority_over_older_stale_depth() {
+    let mut ctrl = DepthController::new(DrafterKind::Sequential, 4, 320);
+    for _ in 0..8 {
+        ctrl.observe(&obs(0, 0, 100, 50.0));
+        ctrl.observe(&obs(1, 1, 150, 55.0));
+        ctrl.observe(&obs(2, 0, 250, 120.0));
+        ctrl.observe(&obs(3, 0, 350, 160.0));
+        ctrl.observe(&obs(4, 0, 450, 200.0));
+    }
+    // Make k=4 strictly older than k=2 while keeping k=1 optimal (best_k = 1).
+    ctrl.since_seen[0] = 0;
+    ctrl.since_seen[1] = 0;
+    ctrl.since_seen[2] = REPROBE_TAIL;
+    ctrl.since_seen[3] = 0;
+    ctrl.since_seen[4] = REPROBE_TAIL + 6;
+    assert_eq!(ctrl.plan_depth(4), DepthChoice { depth: 2, probe: true });
+
+    // Once k=2 is refreshed, the stalest remaining depth (k=4) is probed next.
+    ctrl.observe(&obs(2, 0, 250, 120.0));
+    assert_eq!(ctrl.plan_depth(4), DepthChoice { depth: 4, probe: true });
+}
+
+#[test]
+fn skip_cost_curve_keeps_acceptance_while_skipping_timing() {
+    let mut ctrl = DepthController::new(DrafterKind::Sequential, 3, 320);
+    ctrl.observe(&obs(1, 0, 180, 50.0));
+    let before_t1 = ctrl.measured_ms(1).expect("t1");
+    let before_hits = ctrl.alpha_pos[0].hits;
+    ctrl.observe(&GroupObs {
+        drafts: 1,
+        accepted: 1,
+        fills: 220,
+        total_ms: 140.0,
+        draft_ms: None,
+        trunk_ms: None,
+        skip_cost_curve: true,
+        signals: no_sigs(),
+    });
+    assert!((ctrl.measured_ms(1).expect("t1") - before_t1).abs() < 1e-12);
+    assert!(ctrl.alpha_pos[0].hits > before_hits);
+}

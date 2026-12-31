@@ -175,13 +175,13 @@ pub(crate) struct DepthController {
     max_drafts: usize,
     cost: CostModel,
     since_seen: [u32; MAX_CTRL_DRAFTS + 1],
+    warmup_attempts: [u32; MAX_CTRL_DRAFTS + 1],
     rate_ema: f64,
     alpha_pos: [BetaStat; MAX_CTRL_DRAFTS],
     alpha_bin: [[BetaStat; CONF_BINS]; MAX_CTRL_DRAFTS],
     clip_streak: [u32; MAX_CTRL_DRAFTS],
     zero_streak: u32,
     groups_total: u32,
-    last_planned: usize,
     actual_hist: [u32; MAX_CTRL_DRAFTS + 1],
     clipped_groups: u32,
     active_probe: bool,
@@ -196,13 +196,13 @@ impl DepthController {
             max_drafts,
             cost: CostModel::new(kind, max_drafts, to_f64(draws_per_row)),
             since_seen: [0; MAX_CTRL_DRAFTS + 1],
+            warmup_attempts: [0; MAX_CTRL_DRAFTS + 1],
             rate_ema: -1.0,
             alpha_pos: [BetaStat::default(); MAX_CTRL_DRAFTS],
             alpha_bin: [[BetaStat::default(); CONF_BINS]; MAX_CTRL_DRAFTS],
             clip_streak: [0; MAX_CTRL_DRAFTS],
             zero_streak: 0,
             groups_total: 0,
-            last_planned: max_drafts,
             actual_hist: [0; MAX_CTRL_DRAFTS + 1],
             clipped_groups: 0,
             active_probe: false,
@@ -221,25 +221,11 @@ impl DepthController {
         }
     }
 
-    /// Current live EWMA fill fraction per verify row (or `0.0` before any sample).
-    #[must_use]
-    #[allow(dead_code)]
-    pub(crate) fn fill_ema(&self) -> f64 {
-        self.cost.fill_ema()
-    }
-
     /// Measured EWMA wall time (ms) at depth `k`, if observed.
+    #[cfg(test)]
     #[must_use]
-    #[allow(dead_code)]
     pub(crate) fn measured_ms(&self, k: usize) -> Option<f64> {
         self.cost.measured_ms(k)
-    }
-
-    /// Last depth selected by [`Self::plan_depth`].
-    #[must_use]
-    #[allow(dead_code)]
-    pub(crate) fn last_planned(&self) -> usize {
-        self.last_planned
     }
 
     /// Conditional acceptance `P(A > slot | A >= slot, signal)`.
@@ -326,27 +312,29 @@ impl DepthController {
     pub(crate) fn plan_depth(&mut self, cap: usize) -> DepthChoice {
         let cap = cap.min(self.max_drafts);
         if cap == 0 {
-            self.last_planned = 0;
             return DepthChoice { depth: 0, probe: false };
         }
         // Interleaved cold-start warmup: avoids hitting a cold NP4+NP1 cliff
         // on group 0 and ensures both anchor (0) and nominal drafting (min(cap,3))
-        // have multiple samples before any k=0 lock-in or aggressive clipping.
+        // have bounded attempts before any k=0 lock-in or aggressive clipping.
         let anchor_draft = cap.min(3);
-        if self.cost.t_count[anchor_draft] < MIN_BASE_SAMPLES
-            && self.cost.t_count[anchor_draft] <= self.cost.t_count[0]
-        {
-            self.last_planned = anchor_draft;
+        let anchor_tries = self.cost.t_count[anchor_draft].max(self.warmup_attempts[anchor_draft]);
+        let zero_tries = self.cost.t_count[0].max(self.warmup_attempts[0]);
+        if anchor_tries < MIN_BASE_SAMPLES && anchor_tries <= zero_tries {
+            self.warmup_attempts[anchor_draft] = self.warmup_attempts[anchor_draft].saturating_add(1);
             self.active_probe = true;
             return DepthChoice { depth: anchor_draft, probe: true };
         }
-        if self.cost.t_count[0] < MIN_BASE_SAMPLES {
-            self.last_planned = 0;
+        if zero_tries < MIN_BASE_SAMPLES {
+            self.warmup_attempts[0] = self.warmup_attempts[0].saturating_add(1);
             self.active_probe = true;
             return DepthChoice { depth: 0, probe: true };
         }
-        if let Some(unseen) = (1..=cap).rev().find(|&k| self.cost.t_count[k] == 0) {
-            self.last_planned = unseen;
+        if let Some(unseen) = (1..=cap)
+            .rev()
+            .find(|&k| self.cost.t_count[k] == 0 && self.warmup_attempts[k] == 0)
+        {
+            self.warmup_attempts[unseen] = self.warmup_attempts[unseen].saturating_add(1);
             self.active_probe = true;
             return DepthChoice { depth: unseen, probe: true };
         }
@@ -376,12 +364,12 @@ impl DepthController {
             .max_by_key(|&k| self.since_seen[k]);
         let choice = if best_k == 0 && self.zero_streak >= reprobe_from_zero {
             DepthChoice { depth: anchor_draft, probe: true }
+        } else if best_k > 0 && best_k < cap && self.since_seen[best_k + 1] >= REPROBE_TAIL {
+            DepthChoice { depth: best_k + 1, probe: true }
         } else if let Some(k) = stalest {
             DepthChoice { depth: k, probe: true }
         } else if best_k > 0 && self.since_seen[0] >= REPROBE_ZERO {
             DepthChoice { depth: 0, probe: true }
-        } else if best_k < cap && self.since_seen[best_k + 1] >= REPROBE_TAIL {
-            DepthChoice { depth: best_k + 1, probe: true }
         } else if best_k > 0 && self.cost.kind == DrafterKind::Block {
             // Once the fixed trunk is paid, let per-slot causal clipping
             // trim low-survival tails and capture high-confidence bursts up to cap.
@@ -389,7 +377,6 @@ impl DepthController {
         } else {
             DepthChoice { depth: best_k, probe: false }
         };
-        self.last_planned = choice.depth;
         self.active_probe = choice.probe;
         choice
     }

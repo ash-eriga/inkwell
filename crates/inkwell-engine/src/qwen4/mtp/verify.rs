@@ -354,7 +354,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
             set_res_in(e, &res)?;
             push_cell_impl(e, *d, pos + 1 + j, CellInput::Chain)?;
         }
-    } else if native && !e.reclaim_mtp {
+    } else if native && e.drafts > 0 && !e.reclaim_mtp {
         // Zero-depth probe committed `t0` without running link 0; advance the
         // native MTP ring with the previous `m_res_in` before overwriting it.
         push_cell_impl(e, t0, pos, CellInput::Chain)?;
@@ -376,7 +376,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                 total_ms,
                 draft_ms,
                 trunk_ms: None,
-                skip_cost_curve: kd > 0 && actual_kd == 0,
+                skip_cost_curve: (kd > 0 && actual_kd == 0) || (native && executed_nodes > actual_kd),
                 signals: slot_signals,
             });
         } else if kd > 0 {
