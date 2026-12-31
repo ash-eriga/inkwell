@@ -1,4 +1,9 @@
-//! Put the CUDA runtime rpath on the final binary, not only the dependency.
+//! Put the CUDA runtime rpath on the final binary, not only the dependency,
+//! and stamp it with the commit and whether its sources were modified.
+
+/// Everything that can change the binary. Docs, `eval/` and `scripts/` cannot,
+/// so editing them must not cost a relink or mark the build dirty.
+const BUILD_INPUTS: &[&str] = &["crates", "inkwell-cli", "Cargo.toml", "Cargo.lock", ".cargo", ":(exclude,glob)**/*.md"];
 
 #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn main() {
@@ -7,7 +12,8 @@ fn main() {
         result.status.success().then(|| String::from_utf8_lossy(&result.stdout).trim().to_owned())
     };
     println!("cargo:rerun-if-changed=build.rs");
-    for name in ["HEAD", "index", "packed-refs"] {
+    // Not "index": `git add` and even `git status` rewrite it.
+    for name in ["HEAD", "packed-refs"] {
         if let Some(path) = git(&["rev-parse", "--git-path", name]) {
             if std::path::Path::new(&path).exists() {
                 println!("cargo:rerun-if-changed={path}");
@@ -19,8 +25,13 @@ fn main() {
     {
         println!("cargo:rerun-if-changed={reference}");
     }
-    if let Some(root) = git(&["rev-parse", "--show-toplevel"]) {
-        if let Some(files) = git(&["-C", &root, "ls-files", "-z"]) {
+    let root = git(&["rev-parse", "--show-toplevel"]);
+    let on_inputs = |command: &[&str]| {
+        let args = [&["-C", root.as_deref()?][..], command, &["--"], BUILD_INPUTS].concat();
+        git(&args)
+    };
+    if let Some(root) = &root {
+        if let Some(files) = on_inputs(&["ls-files", "-z"]) {
             for file in files.split('\0').filter(|file| !file.is_empty()) {
                 println!("cargo:rerun-if-changed={root}/{file}");
             }
@@ -28,7 +39,7 @@ fn main() {
     }
     let commit = git(&["rev-parse", "--verify", "HEAD"])
         .and_then(|sha| sha.get(..12).map(str::to_owned));
-    let dirty = git(&["status", "--porcelain"]).map_or("unknown", |status| {
+    let dirty = on_inputs(&["status", "--porcelain"]).map_or("unknown", |status| {
         if status.is_empty() { "0" } else { "1" }
     });
     println!("cargo:rustc-env=INKWELL_BUILD_COMMIT={}", commit.as_deref().unwrap_or("unknown"));
