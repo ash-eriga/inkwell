@@ -79,7 +79,7 @@ if [ "$skip_eval" = 1 ]; then
     stage "Unified evaluator suite (skipped)"
 else
     stage "Unified evaluator suite"
-    python3 -B -m unittest discover -s eval/tests -q
+    python3 -B eval/tests/run_parallel.py
 fi
 
 stage "CPU gate passed"
