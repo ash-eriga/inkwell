@@ -12,6 +12,7 @@ use crate::chat_template::{PromptPart, PromptPartKind};
 use super::super::admission::{
     dispatch_job, submit_job, InferJob, JobEvent, PromptInput, ServerInfo,
 };
+use super::super::metrics::{RouteLabel, ServerMetrics};
 use super::start_mock_server;
 
 /// Whether `flag` is set before `timeout` elapses.
@@ -101,6 +102,7 @@ impl Backend for CountingBackend {
             decode_ms: 0.0,
             finish_reason: "stop",
             stop_sequence: None,
+            cancelled: false,
         })
     }
 }
@@ -119,8 +121,9 @@ fn test_server_info(backend: &dyn Backend, jobs: mpsc::SyncSender<InferJob>) -> 
         encoder: backend.shared_encoder(),
         jobs: Some(jobs),
         active_conns: AtomicU64::new(0),
-        local: true,
+        prefix_reuse: true,
         priority: Mutex::default(),
+        metrics: ServerMetrics::new(),
     }
 }
 
@@ -134,6 +137,8 @@ fn prepared_job(cancel: Arc<AtomicBool>, reply: mpsc::Sender<JobEvent>) -> Infer
             params: GenParams::default(),
             strict_eval: false,
         },
+        route: RouteLabel::ChatCompletions,
+        queued_at: Instant::now(),
         cancel,
         reply,
     }
@@ -148,7 +153,7 @@ fn pre_cancelled_prepared_job_never_encodes_or_generates() {
     let cancel = Arc::new(AtomicBool::new(true));
     submit_job(&info, prepared_job(cancel, reply)).unwrap();
     let job = rx.recv().unwrap();
-    dispatch_job(&mut backend, job, &info);
+    dispatch_job(&mut backend, &job, &info);
 
     assert_eq!(backend.encode_calls.load(Ordering::Relaxed), 0);
     assert_eq!(backend.generate_calls.load(Ordering::Relaxed), 0);
@@ -172,7 +177,7 @@ fn cancellation_during_encode_skips_generate_and_releases_slot() {
     let (reply, events) = mpsc::channel();
     submit_job(&info, prepared_job(Arc::clone(&cancel), reply)).unwrap();
     let job = rx.recv().unwrap();
-    dispatch_job(&mut backend, job, &info);
+    dispatch_job(&mut backend, &job, &info);
 
     assert_eq!(backend.encode_calls.load(Ordering::Relaxed), 1);
     assert_eq!(backend.generate_calls.load(Ordering::Relaxed), 0);
@@ -204,7 +209,7 @@ fn ten_cancelled_jobs_behind_a_live_job_skip_engine_and_zero_foreground() {
     let worker = std::thread::spawn(move || {
         for _ in 0..11 {
             let job = rx.recv_timeout(Duration::from_secs(3)).unwrap();
-            dispatch_job(&mut backend, job, &worker_info);
+            dispatch_job(&mut backend, &job, &worker_info);
         }
     });
 

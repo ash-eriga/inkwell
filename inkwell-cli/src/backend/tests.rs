@@ -331,6 +331,7 @@ fn utf8_take_replaces_invalid_bytes_and_flushes_a_trailing_partial() {
         assert_eq!(text, "Mock reply: 3 ");
         assert_eq!(stats.finish_reason, "stop");
         assert_eq!(stats.stop_sequence.as_deref(), Some("prompt"));
+        assert!(!stats.cancelled, "a stop sequence is not a cancellation");
 
         let cancel = AtomicBool::new(true);
         let stats = backend
@@ -338,6 +339,7 @@ fn utf8_take_replaces_invalid_bytes_and_flushes_a_trailing_partial() {
             .expect("cancelled generate is a normal reply");
         assert_eq!(stats.completion_tokens, 0);
         assert_eq!(stats.finish_reason, "stop");
+        assert!(stats.cancelled);
 
         // A consumer that walks away ends the stream without an error.
         let cancel = AtomicBool::new(false);
@@ -345,6 +347,7 @@ fn utf8_take_replaces_invalid_bytes_and_flushes_a_trailing_partial() {
             .generate(&[1, 2, 3], &GenParams::default(), &cancel, &mut |_| false)
             .expect("abandoned sink is a normal reply");
         assert_eq!(stats.completion_tokens, 0);
+        assert!(stats.cancelled);
     }
 
     #[test]

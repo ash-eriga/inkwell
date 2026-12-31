@@ -9,6 +9,7 @@
 mod admission;
 mod http;
 mod messages;
+mod metrics;
 mod responses;
 mod sse;
 mod routes;
@@ -33,6 +34,7 @@ use crate::prepared::{
 };
 use admission::{ServerInfo, InferJob, dispatch_job};
 use http::write_error;
+use metrics::ServerMetrics;
 use routes::{ROUTES, handle_conn};
 use streaming::unix_secs;
 
@@ -206,8 +208,9 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
         encoder: backend.shared_encoder(),
         jobs: None,
         active_conns: AtomicU64::new(0),
-        prefix_reuse,
+        prefix_reuse: prefix_reuse == PrefixReuse::On,
         priority: Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     if opts.announce_port {
         use std::io::Write as _;
@@ -325,6 +328,7 @@ fn serve_with(
 ) {
     let (job_tx, job_rx) = mpsc::sync_channel::<InferJob>(MAX_PENDING_JOBS);
     let info = Arc::new(info.with_jobs(job_tx));
+    info.metrics.refresh_engine(backend.as_ref());
 
     let accept_info = Arc::clone(&info);
     let accept_stop = Arc::clone(stop);
@@ -340,6 +344,7 @@ fn serve_with(
                     // back waiting for data the client already gave up on.
                     let _ = stream.set_nodelay(true);
                     if !try_admit_connection(&accept_info.active_conns) {
+                        metrics::add(&accept_info.metrics.queue_rejections_conn_cap, 1);
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                         let _ = write_error(
                             &mut stream,
@@ -399,7 +404,7 @@ fn serve_with(
                     if stop_requested(stop) { break; }
                     *active = Some(Arc::clone(&job.cancel));
                 }
-                dispatch_job(backend.as_mut(), job, &info);
+                dispatch_job(backend.as_mut(), &job, &info);
                 *active_job.lock().expect("active job lock") = None;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}

@@ -10,6 +10,7 @@ use inkwell_core::ModelKind;
 use super::super::admission::{
     dispatch_job, submit_job, InferJob, JobEvent, PromptInput, ServerInfo,
 };
+use super::super::metrics::{RouteLabel, ServerMetrics};
 use super::{exchange, handle_conn, json_body, start_mock_server, warm_body};
 use crate::backend::{Backend, MockBackend};
 use crate::chat_template::{PromptPart, PromptPartKind};
@@ -49,8 +50,9 @@ fn undrained_server(capacity: usize) -> (Arc<ServerInfo>, mpsc::Receiver<InferJo
         encoder: backend.shared_encoder(),
         jobs: Some(jobs),
         active_conns: AtomicU64::new(0),
-        local: true,
+        prefix_reuse: true,
         priority: Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     (Arc::new(info), queued)
 }
@@ -64,6 +66,8 @@ fn submit_warm(info: &ServerInfo) -> (Arc<AtomicBool>, mpsc::Receiver<JobEvent>)
             kind: PromptPartKind::Content,
             text: "x".repeat(300),
         }]),
+        route: RouteLabel::PrefixWarm,
+        queued_at: std::time::Instant::now(),
         cancel: Arc::clone(&cancel),
         reply,
     })
@@ -103,7 +107,7 @@ fn counting_tokens_bypasses_a_full_queue_and_leaves_the_warmup_alone() {
         assert!(!cancel.load(Ordering::Relaxed), "{path} cancelled the warm-up");
     }
 
-    dispatch_job(&mut qwen_mock(), queued.try_recv().unwrap(), &info);
+    dispatch_job(&mut qwen_mock(), &queued.try_recv().unwrap(), &info);
     assert!(matches!(events.recv().unwrap(), JobEvent::Warmed(_)));
     assert!(queued.try_recv().is_err(), "token counting queued a job");
 }
@@ -124,9 +128,9 @@ fn every_generation_route_cancels_the_warmup_and_balances_the_counters() {
         assert_eq!(info.foreground_count(), 1, "{path}");
         assert!(cancel.load(Ordering::Relaxed), "{path} did not cancel the warm-up");
 
-        dispatch_job(&mut backend, warm, &info);
+        dispatch_job(&mut backend, &warm, &info);
         assert!(matches!(events.recv().unwrap(), JobEvent::Err { status: 503, .. }), "{path}");
-        dispatch_job(&mut backend, generation, &info);
+        dispatch_job(&mut backend, &generation, &info);
         let (status, reply) = client.join().unwrap();
         assert_eq!(status, 200, "{path}: {reply}");
         assert_eq!(info.foreground_count(), 0, "{path}");

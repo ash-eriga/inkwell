@@ -12,6 +12,7 @@ use std::sync::mpsc;
 
 use crate::prepared::{PreparedRequest, RequestSurface};
 use crate::server::admission::{submit_prepared, JobEvent, ServerInfo};
+use crate::server::metrics::RouteLabel;
 use crate::server::http::write_json;
 use crate::server::routes::{invalid_request, prepare_http_error, respond_error, HttpError};
 use crate::server::sse::ReplyContext;
@@ -93,7 +94,7 @@ pub(super) fn handle_responses(
         model: &info.model_id,
         created: unix_secs(),
     };
-    let (cancel, rx) = match submit_prepared(info, prepared.request) {
+    let (cancel, rx) = match submit_prepared(info, prepared.request, RouteLabel::Responses) {
         Ok(queued) => queued,
         Err(error) => return respond_error(stream, &error),
     };

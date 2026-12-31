@@ -14,6 +14,7 @@ use crate::backend::GenParams;
 use crate::prepared::{PreparedRequest, RequestSurface};
 use crate::server::admission::{submit_prepared, JobEvent, ServerInfo};
 use crate::server::http::write_json;
+use crate::server::metrics::RouteLabel;
 use crate::server::routes::{invalid_request, prepare_http_error, HttpError};
 use crate::server::sse::ReplyContext;
 use crate::server::streaming::{collect_reply, log_stats, next_id, unix_secs};
@@ -117,7 +118,7 @@ pub(super) fn handle_messages(
         model: &info.model_id,
         created: unix_secs(),
     };
-    let (cancel, rx) = match submit_prepared(info, prepared) {
+    let (cancel, rx) = match submit_prepared(info, prepared, RouteLabel::Messages) {
         Ok(queued) => queued,
         Err(error) => return respond_error(stream, &error),
     };

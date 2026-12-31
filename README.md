@@ -150,6 +150,11 @@ Token counting (`/tokenize`, `/v1/tokenize`, `/v1/messages/count_tokens`)
 encodes directly on the connection thread, so it answers while the worker is
 busy and never preempts a warm-up.
 
+`GET /metrics` reports request, token, latency, and engine metrics in the
+Prometheus text format. Scrapes never wait for the inference worker; engine
+gauges are updated after each job. Replies whose client disconnected count as
+`finish_reason="cancelled"`.
+
 Test with `curl`:
 
 ```bash

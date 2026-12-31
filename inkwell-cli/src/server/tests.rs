@@ -11,6 +11,7 @@ use crate::chat_template::{ChatStreamParser, QwenStreamParser, ToolCall};
 use super::{MAX_PENDING_JOBS, MAX_TOKENIZE_BYTES, try_admit_connection, serve_with};
 use super::admission::{ServerInfo, PromptInput, JobEvent, InferJob, submit_job, dispatch_job};
 use super::http::{read_request, reason_phrase, error_type};
+use super::metrics::{RouteLabel, ServerMetrics};
 use super::sse::ReplyContext;
 use super::routes::handle_conn;
 use super::types::{ApiToolCallFunction, ApiToolCall, SamplingParams};
@@ -19,6 +20,8 @@ use super::streaming::{finish_chat, stream_chat};
 
 use std::net::{Shutdown, SocketAddr};
 use std::thread::JoinHandle;
+
+mod metrics;
 
 #[cfg(unix)]
 mod disconnect;
@@ -164,7 +167,7 @@ fn full_inference_queue_returns_retry_after() {
             default_effort: 0.0,
             prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
             created: 1, encoder: mock.shared_encoder(), jobs: Some(tx), active_conns: AtomicU64::new(0),
-            prefix_reuse: true, priority: std::sync::Mutex::default(),
+            prefix_reuse: true, priority: std::sync::Mutex::default(), metrics: ServerMetrics::new(),
         };
         for _ in 0..64 {
             let (reply, _) = mpsc::channel();
@@ -172,12 +175,15 @@ fn full_inference_queue_returns_retry_after() {
                 prompt: PromptInput::Prepared {
                     parts: Vec::new(), params: crate::backend::GenParams::default(), strict_eval: false,
                 },
+                route: RouteLabel::Tokenize, queued_at: std::time::Instant::now(),
                 cancel: Arc::new(AtomicBool::new(false)), reply,
             }).unwrap();
         }
         let (stream, _) = listener.accept().unwrap();
         handle_conn(stream, &info).unwrap();
         assert_eq!(rx.try_iter().count(), 64);
+        assert_eq!(info.metrics.queue_rejections_full.load(Ordering::Relaxed), 1);
+        assert_eq!(info.metrics.requests_queued.load(Ordering::Relaxed), 64);
     });
     let (status, head, body) = exchange(addr, "POST", "/v1/chat/completions", &chat_body(""));
     worker.join().unwrap();
@@ -238,19 +244,23 @@ fn start_mock_server_configured(
         strict_eval: false,
         announce_port: false,
         allow_prefix_reuse: matches!(prefix_warm, PrefixWarm::Allowed),
+        accept_any_model: false,
         served_model_name: None,
     };
     let prefix_reuse = super::apply_prefix_reuse(&mut backend, addr.ip(), &opts);
     let info = ServerInfo {
         model_id: "inkling-2-mini-mock".into(),
+        accept_any_model: false,
         max_ctx: 4096,
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
         created: 1,
+        encoder: backend.shared_encoder(),
         jobs: None,
         active_conns: AtomicU64::new(0),
-        prefix_reuse,
+        prefix_reuse: prefix_reuse == super::PrefixReuse::On,
         priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
@@ -289,6 +299,7 @@ fn start_configured_server(
         active_conns: AtomicU64::new(0),
         prefix_reuse: true,
         priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     configure(&mut info);
     let stop = Arc::new(AtomicBool::new(false));
@@ -328,6 +339,7 @@ pub(crate) fn assert_pi_warm_token_prefix(warm: &str, chat: &str, path: &std::pa
         active_conns: AtomicU64::new(0),
         prefix_reuse: true,
         priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(path, Some("<|im_end|>")).unwrap();
     let encode = |body: &str, prefill_only: bool| {
@@ -769,7 +781,7 @@ fn qwen_write_sse_arrives_before_tool_close_and_keeps_typed_arguments_and_indexe
     send("</tool_call><tool_call>\n<function=edit>\n</function>\n</tool_call>");
     tx.send(JobEvent::Done(crate::backend::GenStats {
         prompt_tokens: 0, prefilled_tokens: 0, completion_tokens: 0,
-        prefill_ms: 0.0, decode_ms: 0.0, finish_reason: "stop", stop_sequence: None,
+        prefill_ms: 0.0, decode_ms: 0.0, finish_reason: "stop", stop_sequence: None, cancelled: false,
     })).unwrap();
     loop {
         let frame = read_frame();
@@ -1127,14 +1139,17 @@ fn prepared_chat_carries_declared_tool_parameter_types() {
     let backend = crate::backend::MockBackend::new();
     let info = ServerInfo {
         model_id: "inkling-2-mini-mock".into(),
+        accept_any_model: false,
         max_ctx: 4096,
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
         created: 1,
+        encoder: backend.shared_encoder(),
         jobs: None,
         active_conns: AtomicU64::new(0),
         prefix_reuse: true,
         priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     let body = json!({
         "model": "inkling-2-mini-mock",
@@ -1171,14 +1186,17 @@ fn cancelled_queued_prepared_job_is_rejected_before_generation() {
     let (tx, queued) = mpsc::sync_channel(1);
     let info = ServerInfo {
         model_id: "inkling-2-mini-mock".into(),
+        accept_any_model: false,
         max_ctx: 4096,
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
         created: 1,
+        encoder: backend.shared_encoder(),
         jobs: Some(tx),
         active_conns: AtomicU64::new(0),
         prefix_reuse: true,
         priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     let (reply, events) = mpsc::channel();
     submit_job(&info, InferJob {
@@ -1190,11 +1208,13 @@ fn cancelled_queued_prepared_job_is_rejected_before_generation() {
             params: crate::backend::GenParams::default(),
             strict_eval: false,
         },
+        route: RouteLabel::ChatCompletions,
+        queued_at: std::time::Instant::now(),
         cancel: Arc::new(AtomicBool::new(true)),
         reply,
     }).expect("queued");
     let job = queued.try_recv().expect("job queued");
-    dispatch_job(&mut backend, job, &info);
+    dispatch_job(&mut backend, &job, &info);
     match events.try_recv().expect("reply") {
         JobEvent::Err { status, code, message } => {
             assert_eq!(status, 503);
@@ -1229,14 +1249,17 @@ fn connection_thread_spawn_failure_answers_503_and_releases_the_slot() {
     let mock = crate::backend::MockBackend::new();
     let info = ServerInfo {
         model_id: "inkling-2-mini-mock".into(),
+        accept_any_model: false,
         max_ctx: 4096,
         default_effort: 0.0,
         prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
         created: 1,
+        encoder: mock.shared_encoder(),
         jobs: None,
         active_conns: AtomicU64::new(1),
         prefix_reuse: true,
         priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
     };
     super::reject_unspawned_connection(stream, &info);
     assert_eq!(info.active_conns.load(Ordering::Relaxed), 0);

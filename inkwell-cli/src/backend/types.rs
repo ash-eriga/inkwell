@@ -432,6 +432,9 @@ pub struct GenStats {
     /// The requested stop sequence that ended the reply, if one did.
     #[cfg_attr(not(feature = "server"), allow(dead_code))]
     pub stop_sequence: Option<String>,
+    /// Whether the consumer ended the reply early; `finish_reason` stays `"stop"`.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub cancelled: bool,
 }
 
 impl GenStats {

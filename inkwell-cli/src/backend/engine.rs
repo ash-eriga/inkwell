@@ -195,6 +195,10 @@ impl Backend for EngineBackend {
         Some(self.engine.memory_bytes())
     }
 
+    fn prefix_checkpoint_len(&self) -> usize {
+        self.engine.prefix_checkpoint_len()
+    }
+
     #[expect(clippy::too_many_lines, reason = "one prefill-then-stream decode loop")]
     fn generate(
         &mut self,
@@ -256,6 +260,7 @@ impl Backend for EngineBackend {
                 decode_ms: 0.0,
                 finish_reason: if max_completion == 0 { "length" } else { "stop" },
                 stop_sequence: None,
+                cancelled: cancel.load(Ordering::Relaxed),
             });
         }
         let decode_start = Instant::now();
@@ -282,6 +287,7 @@ impl Backend for EngineBackend {
         let mut stop_sequence = None;
         let mut next = sample_token(logits, &recent, &sampler, &penalties, &mut rng, &mut scratch);
         let mut disconnected = false;
+        let mut cancelled = false;
         let greedy = params.temperature <= 0.0 && penalties.repeat.to_bits() == 1.0f32.to_bits()
             && penalties.frequency == 0.0 && penalties.presence == 0.0;
         let mut pending = Vec::new().into_iter();
@@ -294,6 +300,7 @@ impl Backend for EngineBackend {
                 break;
             }
             if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
                 break;
             }
             recent.push(next);
@@ -326,6 +333,7 @@ impl Backend for EngineBackend {
                 break;
             }
             if cancel.load(Ordering::Relaxed) {
+                cancelled = true;
                 break;
             }
             next = if let Some(id) = pending.next() {
@@ -344,8 +352,11 @@ impl Backend for EngineBackend {
         // Flush any trailing incomplete or invalid UTF-8 before the final emit.
         flush_utf8(&mut bytes, &mut text);
         self.engine.profile_finish(completion_tokens as u64);
-        if !disconnected && framing.forward(&text, &mut streamed, text.len(), Flush::Final, sink) {
-            framing.finish(sink);
+        if disconnected
+            || !framing.forward(&text, &mut streamed, text.len(), Flush::Final, sink)
+            || !framing.finish(sink)
+        {
+            cancelled = true;
         }
         Ok(GenStats {
             prompt_tokens: prompt.len(),
@@ -355,6 +366,7 @@ impl Backend for EngineBackend {
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
             finish_reason,
             stop_sequence,
+            cancelled,
         })
     }
 }
