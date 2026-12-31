@@ -6,7 +6,7 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::{DeviceSlice, sys};
 
 use super::InklingEngine;
-use crate::prefix_disk::CacheHit;
+use crate::prefix_disk::{CacheHit, Cursor};
 
 pub(super) const BLOCK_LEN: usize = 256;
 const KV_HEADS: usize = 8;
@@ -151,36 +151,12 @@ struct Parsed<'a> {
     kv: Vec<ParsedKv<'a>>,
 }
 
-struct Cur<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-
-impl<'a> Cur<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.p.checked_add(n)?;
-        let out = self.b.get(self.p..end)?;
-        self.p = end;
-        Some(out)
-    }
-    fn u32(&mut self) -> Option<u32> {
-        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-    }
-    fn usize(&mut self) -> Option<usize> {
-        usize::try_from(u64::from_le_bytes(self.take(8)?.try_into().ok()?)).ok()
-    }
-    fn blob(&mut self) -> Option<&'a [u8]> {
-        let n = self.usize()?;
-        self.take(n)
-    }
-}
-
 fn parse_payload<'a>(
     data: &'a [u8],
     engine: &InklingEngine,
     want_boundary: usize,
 ) -> Option<Parsed<'a>> {
-    let mut c = Cur { b: data, p: 0 };
+    let mut c = Cursor::new(data);
     let boundary = c.usize()?;
     let n_visits = c.u32()? as usize;
     let swa = c.u32()?;
@@ -238,7 +214,7 @@ fn parse_payload<'a>(
             v: val,
         });
     }
-    if c.p != data.len() {
+    if !c.is_exhausted() {
         return None;
     }
     Some(Parsed {

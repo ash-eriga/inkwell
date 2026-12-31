@@ -670,3 +670,187 @@ fn prefix_cache_is_opt_in_by_default() {
     .expect("explicit off");
     assert!(!DiskStore::is_enabled(&explicit_off));
 }
+
+#[test]
+fn prefill_policy_changes_key_and_prevents_cross_policy_reuse() {
+    use inkwell_core::runtime_config::{LoopCdMode, RuntimeConfig};
+
+    let tmp = TempDir::new("policy-compat");
+    let rc = RuntimeConfig::from_pairs([] as [(&str, &str); 0]).expect("defaults");
+    let fp = "0123456789abcdef0123456789abcdef";
+
+    // Inkling: every prefill/hidden-state knob changes the compat tag.
+    let base_ink = super::InklingCompat::from_policy(
+        1024, 4096, 128, LoopCdMode::Adaptive, 0, 0.5, rc.inkling(), true,
+    );
+    let base_ink_tag = base_ink.tag();
+    let ink_variants = [
+        ("swa", super::InklingCompat { swa: 512, ..base_ink }),
+        ("wrap_swa", super::InklingCompat { wrap_swa: false, ..base_ink }),
+        ("prefill_chunk", super::InklingCompat { prefill_chunk: 0, ..base_ink }),
+        ("loopcd_hidden", super::InklingCompat { loopcd_mode: LoopCdMode::Hidden, ..base_ink }),
+        ("loopcd_off", super::InklingCompat { loopcd_mode: LoopCdMode::Off, ..base_ink }),
+        ("loopcd_logits", super::InklingCompat { loopcd_mode: LoopCdMode::Logits, ..base_ink }),
+        ("loopcd_ref", super::InklingCompat { loopcd_ref: 1, ..base_ink }),
+        ("loopcd_omega", super::InklingCompat { loopcd_omega_bits: 0.4_f32.to_bits(), ..base_ink }),
+        ("rms_mul3", super::InklingCompat { rms_mul3: !base_ink.rms_mul3, ..base_ink }),
+        ("fused_moe", super::InklingCompat { fused_moe: !base_ink.fused_moe, ..base_ink }),
+        ("fused_ring", super::InklingCompat { fused_ring: !base_ink.fused_ring, ..base_ink }),
+        ("ch2_moe", super::InklingCompat { ch2_moe: !base_ink.ch2_moe, ..base_ink }),
+        ("ch2_nodn", super::InklingCompat { ch2_nodn: !base_ink.ch2_nodn, ..base_ink }),
+        ("ch2_nogu", super::InklingCompat { ch2_nogu: !base_ink.ch2_nogu, ..base_ink }),
+        ("dense_fuse", super::InklingCompat { dense_fuse: !base_ink.dense_fuse, ..base_ink }),
+        ("ctrl_fuse", super::InklingCompat { ctrl_fuse: !base_ink.ctrl_fuse, ..base_ink }),
+        ("attn_split", super::InklingCompat { attn_split: !base_ink.attn_split, ..base_ink }),
+        ("swa_dnk", super::InklingCompat { swa_dnk: !base_ink.swa_dnk, ..base_ink }),
+    ];
+    for (name, variant) in ink_variants {
+        assert_ne!(variant.tag(), base_ink_tag, "inkling {name} must alter compat tag");
+    }
+
+    // Verify Inkling restart reuse is blocked when LoopCD hidden mode changes.
+    let prompt = make_tokens(11, 600, 1);
+    let ink_key_a = ModelKey::new("inkling", FORMAT_VERSION, fp, &base_ink_tag, 256);
+    let ink_hidden = super::InklingCompat { loopcd_mode: LoopCdMode::Hidden, ..base_ink };
+    let ink_key_b = ModelKey::new("inkling", FORMAT_VERSION, fp, &ink_hidden.tag(), 256);
+    assert_ne!(ink_key_a.subdir_name(), ink_key_b.subdir_name());
+    assert!(ink_key_a.subdir_name().len() <= 200);
+    let ink_store_a = DiskStore::open_with_limits(&tmp.0, ink_key_a, StoreLimits::default());
+    assert!(ink_store_a.save(&prompt[..512], b"inkling-adaptive-state").expect("save"));
+    let ink_store_b = DiskStore::open_with_limits(&tmp.0, ink_key_b, StoreLimits::default());
+    assert!(ink_store_b.lookup(&prompt).is_none(), "hidden mode must not reuse adaptive checkpoint");
+
+    // Qwen4: every prefill switch affecting KV/DeltaNet/PLE/MTP state changes the tag.
+    let base_q4 = super::Qwen4Compat::from_policy(
+        true, false, true, 256, rc.qwen4(), true, true, 2, 129, true, 0, true, Some(248_044),
+    );
+    let base_q4_tag = base_q4.tag();
+    let q4_variants = [
+        ("kv_mode", super::Qwen4Compat { nvfp4: false, ..base_q4 }),
+        ("reclaim_mtp", super::Qwen4Compat { reclaim_mtp: true, ..base_q4 }),
+        ("wrap_mtp", super::Qwen4Compat { wrap_mtp: false, ..base_q4 }),
+        ("prefill_rows", super::Qwen4Compat { prefill_rows: 128, ..base_q4 }),
+        ("norm_f32", super::Qwen4Compat { norm_f32: !base_q4.norm_f32, ..base_q4 }),
+        ("hc_norm_f32", super::Qwen4Compat { hc_norm_f32: !base_q4.hc_norm_f32, ..base_q4 }),
+        ("hc_f16_dp4a", super::Qwen4Compat { hc_f16_dp4a: false, ..base_q4 }),
+        ("hc_f16_gemm", super::Qwen4Compat { hc_f16_gemm: false, ..base_q4 }),
+        ("exl3_pf_dp4a", super::Qwen4Compat { exl3_pf_dp4a: 1, ..base_q4 }),
+        ("exl3_pf_dp4a_staged_min", super::Qwen4Compat { exl3_pf_dp4a_staged_min: 64, ..base_q4 }),
+        ("attn_online_pf", super::Qwen4Compat { attn_online_pf: false, ..base_q4 }),
+        ("attn_pf_splits", super::Qwen4Compat { attn_pf_splits: 8, ..base_q4 }),
+        ("q4_cubin", super::Qwen4Compat { q4_cubin: false, ..base_q4 }),
+        ("moe_fused", super::Qwen4Compat { moe_fused: !base_q4.moe_fused, ..base_q4 }),
+        ("moe_narrow_dp4a", super::Qwen4Compat { moe_narrow_dp4a: !base_q4.moe_narrow_dp4a, ..base_q4 }),
+        ("moe_wide_grouped", super::Qwen4Compat { moe_wide_grouped: !base_q4.moe_wide_grouped, ..base_q4 }),
+        ("moe_panel_min", super::Qwen4Compat { moe_panel_min: 32, ..base_q4 }),
+        ("moe_panel_fuse", super::Qwen4Compat { moe_panel_fuse: !base_q4.moe_panel_fuse, ..base_q4 }),
+        ("ple_eos", super::Qwen4Compat { ple_eos: None, ..base_q4 }),
+    ];
+    for (name, variant) in q4_variants {
+        assert_ne!(variant.tag(), base_q4_tag, "qwen4 {name} must alter compat tag");
+    }
+
+    // Verify Qwen4 restart reuse is blocked when hc_f16_dp4a or exl3_pf_dp4a changes.
+    let q4_key_a = ModelKey::new("qwen4", FORMAT_VERSION, fp, &base_q4_tag, 256);
+    let q4_key_b = ModelKey::new(
+        "qwen4",
+        FORMAT_VERSION,
+        fp,
+        &super::Qwen4Compat { hc_f16_dp4a: false, ..base_q4 }.tag(),
+        256,
+    );
+    let q4_key_c = ModelKey::new(
+        "qwen4",
+        FORMAT_VERSION,
+        fp,
+        &super::Qwen4Compat { exl3_pf_dp4a: 0, ..base_q4 }.tag(),
+        256,
+    );
+    assert_ne!(q4_key_a.subdir_name(), q4_key_b.subdir_name());
+    assert_ne!(q4_key_a.subdir_name(), q4_key_c.subdir_name());
+    assert!(q4_key_a.subdir_name().len() <= 200);
+    let q4_store_a = DiskStore::open_with_limits(&tmp.0, q4_key_a, StoreLimits::default());
+    assert!(q4_store_a.save(&prompt[..512], b"qwen4-dp4a-state").expect("save"));
+    for other_key in [q4_key_b, q4_key_c] {
+        let other = DiskStore::open_with_limits(&tmp.0, other_key, StoreLimits::default());
+        assert!(other.lookup(&prompt).is_none(), "different Qwen4 prefill policy must miss");
+    }
+}
+
+#[test]
+fn ram_hit_index_only_check_never_reads_blob_payload() {
+    let tmp = TempDir::new("ram-hit-index-only");
+    let store = DiskStore::open_with_limits(
+        &tmp.0,
+        test_key("ramhitfp", "nvfp4_rm0", FORMAT_VERSION, 256),
+        StoreLimits::default(),
+    );
+    let p1 = make_tokens(21, 600, 1);
+    let p2 = make_tokens(21, 600, 2);
+    let p3 = make_tokens(21, 600, 3);
+
+    // Short prompts (<= block_len) perform zero writes.
+    assert_eq!(store.check_promote_index_only(&p1[..256]), None);
+    assert_eq!(store.write_count(), 0);
+
+    // Unindexed prompts still advance the 3-of-5 window and promote at 512.
+    assert_eq!(store.check_promote_index_only(&p1), None);
+    assert_eq!(store.check_promote_index_only(&p2), None);
+    assert_eq!(store.check_promote_index_only(&p3), Some(512));
+    assert!(store.save(&p3[..512], b"persisted-prefix-512").expect("save"));
+
+    // Replace the blob file with a directory so any read_and_verify / fs::read fails even as root.
+    let blob_path = fs::read_dir(store.dir())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .find(|e| e.file_name().to_string_lossy().ends_with("-512.inkpfx"))
+        .expect("blob file")
+        .path();
+    fs::remove_file(&blob_path).expect("remove blob");
+    fs::create_dir(&blob_path).expect("replace blob with dir");
+
+    let idx_path = store.dir().join("index.json");
+    let idx_before = fs::read_to_string(&idx_path).expect("read idx");
+    let writes_before = store.write_count();
+
+    // RAM-hit index-only check must skip the blob completely, log no warning, and do zero writes.
+    assert_eq!(store.check_promote_index_only(&p1), None);
+    assert_eq!(store.check_promote_index_only(&p2), None);
+    assert_eq!(store.write_count(), writes_before, "strict prefix hit must do zero writes");
+    assert!(!store.warned_corrupt(), "index-only check must not read or warn on blob");
+    assert!(blob_path.is_dir(), "index-only check must not remove blob path");
+    assert_eq!(fs::read_to_string(&idx_path).expect("read idx after"), idx_before);
+
+    // Exact-length prompt still returns None (never re-promotes already indexed prefix).
+    assert_eq!(store.check_promote_index_only(&p1[..512]), None);
+    assert!(!store.warned_corrupt(), "exact-length check must not read or warn on blob");
+    assert!(blob_path.is_dir(), "exact-length check must not remove blob path");
+}
+
+#[test]
+fn shared_cursor_decodes_le_fields_and_rejects_truncation() {
+    let mut buf = Vec::new();
+    buf.push(0x42);
+    buf.extend_from_slice(&0x1234_5678u32.to_le_bytes());
+    buf.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+    buf.extend_from_slice(&3u64.to_le_bytes());
+    buf.extend_from_slice(b"abc");
+    buf.extend_from_slice(&2u32.to_le_bytes());
+    buf.extend_from_slice(b"ok");
+
+    let mut cur = super::Cursor::new(&buf);
+    assert_eq!(cur.pos(), 0);
+    assert!(!cur.is_exhausted());
+    assert_eq!(cur.u8(), Some(0x42));
+    assert_eq!(cur.u32(), Some(0x1234_5678));
+    assert_eq!(cur.u64(), Some(0x0102_0304_0506_0708));
+    assert_eq!(cur.blob(), Some(b"abc".as_slice()));
+    assert_eq!(cur.str(), Some("ok"));
+    assert!(cur.is_exhausted());
+    assert_eq!(cur.u8(), None);
+
+    // Overflowing blob length must return None cleanly.
+    let huge = u64::MAX.to_le_bytes();
+    let mut bad = super::Cursor::new(&huge);
+    assert_eq!(bad.blob(), None);
+}

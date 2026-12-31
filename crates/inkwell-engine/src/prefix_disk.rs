@@ -1,6 +1,5 @@
 //! Persistent SSD system-prompt KV cache with 3-of-5 wear protection and LCP.
 
-use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
@@ -11,10 +10,15 @@ use inkwell_core::runtime_config::{RuntimeConfig, RuntimeSetting};
 use inkwell_core::{Error, Result};
 
 mod blob;
+mod compat;
 mod index;
 mod lock;
 mod sha256;
 
+#[cfg(any(feature = "cuda", test))]
+pub(crate) use blob::Cursor;
+#[cfg(any(feature = "cuda", test))]
+pub(crate) use compat::{InklingCompat, Qwen4Compat};
 #[cfg(test)]
 pub(crate) use blob::model_fingerprint;
 use index::{Index, IndexEntry, block_hashes};
@@ -185,6 +189,11 @@ impl DiskStore {
         self.writes.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
+    pub(crate) fn warned_corrupt(&self) -> bool {
+        self.warned_corrupt.load(Ordering::Relaxed)
+    }
+
     /// Read-only on healthy hits: returns the longest valid cached prefix strictly
     /// shorter than `tokens.len()` without writing anything to disk. Any missing or
     /// corrupt blobs encountered along the way are invalidated from `index.json` so
@@ -241,6 +250,29 @@ impl DiskStore {
             .map_or(Lookup::Miss, Lookup::Promote)
     }
 
+    /// Index-only promotion check for RAM prefix hits.
+    ///
+    /// Inspects `index.json` without reading or hashing any `.inkpfx` blob
+    /// payload. Returns `None` with zero disk writes if an indexed entry
+    /// already matches a strict prefix of `tokens`. Otherwise updates the
+    /// rolling window and returns the block-aligned prefix length to promote.
+    pub(crate) fn check_promote_index_only(&self, tokens: &[u32]) -> Option<usize> {
+        if tokens.len() <= self.key.block_len {
+            return None;
+        }
+        let hashes = block_hashes(tokens, self.key.block_len);
+        if hashes.is_empty() {
+            return None;
+        }
+        if self
+            .load_index_readonly()
+            .is_some_and(|idx| idx.has_prefix_match(&hashes, tokens.len()))
+        {
+            return None;
+        }
+        self.record_miss_with_hashes(&hashes, tokens.len(), &[], true)
+    }
+
     /// Append a missed prompt's block hashes to `index.json` atomically and return
     /// the longest block-aligned LCP reaching `min_hits` (if not already cached).
     #[cfg(test)]
@@ -250,6 +282,17 @@ impl DiskStore {
 
     fn record_miss_with_invalid(&self, tokens: &[u32], invalid: &[(String, u64)]) -> Option<usize> {
         let hashes = block_hashes(tokens, self.key.block_len);
+        self.record_miss_with_hashes(&hashes, tokens.len(), invalid, false)
+    }
+
+    #[expect(clippy::fn_params_excessive_bools, reason = "internal flag distinguishes RAM-hit index check from cold miss")]
+    fn record_miss_with_hashes(
+        &self,
+        hashes: &[u64],
+        token_len: usize,
+        invalid: &[(String, u64)],
+        skip_if_prefix_match: bool,
+    ) -> Option<usize> {
         if hashes.is_empty() && invalid.is_empty() {
             return None;
         }
@@ -257,9 +300,12 @@ impl DiskStore {
         let mut idx = self
             .load_index_readonly()
             .unwrap_or_else(|| Index::new(self.key.format_version, self.key.block_len));
+        if skip_if_prefix_match && idx.has_prefix_match(hashes, token_len) {
+            return None;
+        }
         self.remove_invalid_files(&mut idx, invalid);
         let promote = (!hashes.is_empty())
-            .then(|| idx.record_miss(&hashes, self.limits.min_hits))
+            .then(|| idx.record_miss(hashes, self.limits.min_hits))
             .flatten();
         if let Err(err) = self.write_index_atomic(&idx) {
             self.warn_corrupt(&self.dir.join("index.json"), &err.to_string());
@@ -356,8 +402,8 @@ impl DiskStore {
         let mut idx = self
             .load_index_readonly()
             .unwrap_or_else(|| Index::new(self.key.format_version, self.key.block_len));
-        self.reconcile_orphans(&mut idx, Some(&tmp_name));
-        self.evict_for(&mut idx, &file_name, total_len);
+        index::reconcile_orphans(&self.dir, &mut idx, Some(&tmp_name));
+        index::evict_for(&self.dir, &mut idx, &file_name, total_len, &self.limits);
         if let Err(err) = fs::rename(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(Error::Io(err));
@@ -387,50 +433,6 @@ impl DiskStore {
     pub(crate) fn warn_corrupt(&self, path: &Path, reason: &str) {
         if !self.warned_corrupt.swap(true, Ordering::Relaxed) {
             eprintln!("prefix-cache: ignoring {}: {reason}", path.display());
-        }
-    }
-
-    fn reconcile_orphans(&self, idx: &mut Index, own_tmp: Option<&str>) {
-        let Ok(entries) = fs::read_dir(&self.dir) else {
-            return;
-        };
-        let indexed: HashSet<&str> = idx.entries.iter().map(|e| e.file.as_str()).collect();
-        let mut on_disk = HashSet::new();
-        for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if name.starts_with(".tmp-") && name.ends_with(".inkpfx") {
-                if own_tmp != Some(name.as_str()) {
-                    let _ = lock::try_remove_abandoned_tmp(&entry.path());
-                }
-                continue;
-            }
-            // Skip other hidden/in-progress files (`.cache.lock`, `.index-*.tmp`).
-            if name.starts_with('.') || !name.ends_with(".inkpfx") {
-                continue;
-            }
-            if indexed.contains(name.as_str()) {
-                on_disk.insert(name);
-            } else {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        idx.entries.retain(|e| on_disk.contains(e.file.as_str()));
-    }
-
-    fn evict_for(&self, idx: &mut Index, replacing: &str, new_bytes: u64) {
-        if let Some(pos) = idx.entries.iter().position(|e| e.file == replacing) {
-            let old = idx.entries.remove(pos);
-            let _ = fs::remove_file(self.dir.join(old.file));
-        }
-        idx.entries.sort_by_key(|e| e.last_used);
-        while !idx.entries.is_empty()
-            && (idx.entries.len() >= self.limits.max_entries
-                || idx.total_bytes().saturating_add(new_bytes) > self.limits.max_bytes)
-        {
-            let evicted = idx.entries.remove(0);
-            let _ = fs::remove_file(self.dir.join(evicted.file));
         }
     }
 

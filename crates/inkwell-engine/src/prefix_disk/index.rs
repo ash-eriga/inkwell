@@ -1,7 +1,12 @@
 //! Rolling-window index and zero-dependency strict JSON codec for `index.json`.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::fs;
+use std::path::Path;
 
+use super::StoreLimits;
+use super::lock;
 use super::sha256::Sha256;
 
 /// Number of recent session prompts retained for the 3-of-5 wear guard.
@@ -48,6 +53,17 @@ impl Index {
 
     pub(super) fn has_exact(&self, len: usize, prefix_hash: u64) -> bool {
         self.entries.iter().any(|e| e.len == len && e.prefix_hash == prefix_hash)
+    }
+
+    /// Return `true` if any indexed entry matches a strict block-aligned prefix
+    /// of `token_len` using only `index.json` metadata (no blob I/O).
+    pub(super) fn has_prefix_match(&self, block_hashes: &[u64], token_len: usize) -> bool {
+        self.entries.iter().any(|e| {
+            e.len >= self.block_len
+                && e.len < token_len
+                && e.len.is_multiple_of(self.block_len)
+                && block_hashes.get((e.len / self.block_len) - 1).copied() == Some(e.prefix_hash)
+        })
     }
 
     /// Record a missed prompt's chained block hashes into the 5-entry rolling
@@ -161,6 +177,58 @@ impl Index {
             window,
             entries,
         })
+    }
+}
+
+/// Reconcile orphaned blobs and abandoned temp files inside `dir` against `idx`.
+pub(super) fn reconcile_orphans(dir: &Path, idx: &mut Index, own_tmp: Option<&str>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let indexed: HashSet<&str> = idx.entries.iter().map(|e| e.file.as_str()).collect();
+    let mut on_disk = HashSet::new();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with(".tmp-") && name.ends_with(".inkpfx") {
+            if own_tmp != Some(name.as_str()) {
+                let _ = lock::try_remove_abandoned_tmp(&entry.path());
+            }
+            continue;
+        }
+        // Skip other hidden/in-progress files (`.cache.lock`, `.index-*.tmp`).
+        if name.starts_with('.') || !name.ends_with(".inkpfx") {
+            continue;
+        }
+        if indexed.contains(name.as_str()) {
+            on_disk.insert(name);
+        } else {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    idx.entries.retain(|e| on_disk.contains(e.file.as_str()));
+}
+
+/// Evict oldest FIFO entries from `idx` and `dir` to make room for `new_bytes`.
+pub(super) fn evict_for(
+    dir: &Path,
+    idx: &mut Index,
+    replacing: &str,
+    new_bytes: u64,
+    limits: &StoreLimits,
+) {
+    if let Some(pos) = idx.entries.iter().position(|e| e.file == replacing) {
+        let old = idx.entries.remove(pos);
+        let _ = fs::remove_file(dir.join(old.file));
+    }
+    idx.entries.sort_by_key(|e| e.last_used);
+    while !idx.entries.is_empty()
+        && (idx.entries.len() >= limits.max_entries
+            || idx.total_bytes().saturating_add(new_bytes) > limits.max_bytes)
+    {
+        let evicted = idx.entries.remove(0);
+        let _ = fs::remove_file(dir.join(evicted.file));
     }
 }
 

@@ -250,26 +250,20 @@ impl Engine {
         } else if can_cache_ram {
             slot.restore(self)?;
             if let Some(store) = self.disk_prefix.take() {
-                let lookup = store.lookup_or_promote(tokens);
+                let promote = store.check_promote_index_only(tokens);
                 self.disk_prefix = Some(store);
-                match lookup {
-                    crate::prefix_disk::Lookup::Promote(target)
-                        if target == boundary && slot.boundary == boundary =>
-                    {
+                match promote {
+                    Some(target) if target == boundary && slot.boundary == boundary => {
                         if let Err(err) = super::prefix_disk::save(self, &slot, tokens) {
                             if let Some(store) = self.disk_prefix.as_ref() {
                                 store.warn_corrupt(std::path::Path::new("qwen4"), &err.to_string());
                             }
                         }
                     }
-                    crate::prefix_disk::Lookup::Promote(target)
-                        if target > boundary && target <= capture_at =>
-                    {
+                    Some(target) if target > boundary && target <= capture_at => {
                         disk_promote = Some(target);
                     }
-                    crate::prefix_disk::Lookup::Hit(_)
-                    | crate::prefix_disk::Lookup::Promote(_)
-                    | crate::prefix_disk::Lookup::Miss => {}
+                    Some(_) | None => {}
                 }
             }
         } else {

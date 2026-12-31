@@ -25,7 +25,7 @@ impl InklingEngine {
     /// unexpected element count (guarded by `expect` with a reason).
     #[expect(clippy::too_many_lines, reason = "one long, linear loader is easier to audit than a dozen helpers")]
     pub fn load(dir: &Path, max_ctx: usize) -> Result<Self> {
-        inkwell_core::runtime_config::RuntimeConfig::global()?;
+        let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
         let cfg = InklingConfig::inkling2_mini();
         cfg.validate()?;
         let contrast = crate::loopcd::Config::from_env(if cfg.loop_start < cfg.loop_end { cfg.n_loop } else { 0 })?;
@@ -364,11 +364,24 @@ impl InklingEngine {
         let pool_cache_bytes = pool.cache.len();
         let pool_host_bytes = pool.total_host_bytes();
         let visits_vec: Vec<(u32, u32)> = cfg.visits().collect();
-        let disk_compat = format!(
-            "f16_swa{}_c{}",
+        let loopcd_mode = match contrast.mode {
+            crate::loopcd::Mode::Off => inkwell_core::runtime_config::LoopCdMode::Off,
+            crate::loopcd::Mode::Hidden => inkwell_core::runtime_config::LoopCdMode::Hidden,
+            crate::loopcd::Mode::Logits => inkwell_core::runtime_config::LoopCdMode::Logits,
+            crate::loopcd::Mode::Adaptive => inkwell_core::runtime_config::LoopCdMode::Adaptive,
+        };
+        let active_chunk = if chunk.is_some() { prefill_chunk } else { 0 };
+        let disk_compat = crate::prefix_disk::InklingCompat::from_policy(
             cfg.swa,
-            if max_ctx > cfg.swa as usize { "w" } else { "n" },
-        );
+            max_ctx,
+            active_chunk,
+            loopcd_mode,
+            contrast.reference,
+            contrast.omega,
+            runtime.inkling(),
+            CH2_MOE.load(std::sync::atomic::Ordering::Relaxed),
+        )
+        .tag();
         let disk_prefix = crate::prefix_disk::DiskStore::open_for_model(
             dir,
             "inkling",

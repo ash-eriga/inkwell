@@ -41,7 +41,7 @@ impl Engine {
         // Load the Qwen4 nvcc module once the context exists (fail-closed:
         // the launchers fall back to the runtime-linked kernels when the
         // module is unavailable or disabled via INKWELL_NO_Q4_CUBIN).
-        let _q4c = inkwell_cuda::q4cubin::init();
+        let q4c = inkwell_cuda::q4cubin::init();
         let (free, total) = inkwell_cuda::sys::mem_info()?;
         let prefill_rows = prefill::pf_rows();
         let resources = runtime.resources();
@@ -260,14 +260,47 @@ impl Engine {
             w.config.n_layer as usize * w.config.n_expert_used as usize
         };
         let disk_prefix = if prefill_rows > MAX_ROWS {
-            let compat = format!(
-                "{}_rm{}_c{}_r{}_n{}",
-                if nvfp4 { "nvfp4" } else { "fp16" },
-                u8::from(reclaim_mtp),
-                if cap > MTP_KV_POS { "w" } else { "n" },
+            let hc_f16_dp4a = super::glue::hc_f16_dp4a_enabled();
+            let hc_f16_gemm = inkwell_core::runtime_config::startup_var_os("INKWELL_Q4_HC_F16_GEMM")
+                .is_none_or(|v| v != "0");
+            let exl3_pf_dp4a = inkwell_cuda::exl3::pf_dp4a_mode();
+            let exl3_pf_dp4a_staged_min = if exl3_pf_dp4a == 2 {
+                inkwell_core::runtime_config::startup_var("INKWELL_EXL3_PF_DP4A_STAGED_MIN")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| (16..=129).contains(v))
+                    .unwrap_or(129)
+            } else {
+                0
+            };
+            let attn_online_pf = inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_ONLINE_PF")
+                .as_deref()
+                != Ok("0");
+            let attn_pf_splits = if !nvfp4 && !attn_online_pf {
+                match inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_PF_SPLITS").as_deref() {
+                    Ok("4") => 4,
+                    Ok("8") => 8,
+                    _ => 32,
+                }
+            } else {
+                0
+            };
+            let compat = crate::prefix_disk::Qwen4Compat::from_policy(
+                nvfp4,
+                reclaim_mtp,
+                cap > MTP_KV_POS,
                 prefill_rows,
-                u8::from(runtime.qwen4().norm_f32),
-            );
+                runtime.qwen4(),
+                hc_f16_dp4a,
+                hc_f16_gemm,
+                exl3_pf_dp4a,
+                exl3_pf_dp4a_staged_min,
+                attn_online_pf,
+                attn_pf_splits,
+                q4c,
+                w.ple.as_ref().map(|p| p.eos),
+            )
+            .tag();
             crate::prefix_disk::DiskStore::open_for_model(
                 std::path::Path::new(dir),
                 "qwen4",

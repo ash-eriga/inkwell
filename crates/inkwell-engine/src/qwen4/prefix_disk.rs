@@ -9,7 +9,7 @@ use inkwell_cuda::{arena::DeviceSlice, qwen4 as k, sys};
 use super::prefix::{Checkpoint, copy_draft_ring};
 use super::state::{MTP_CELL, MTP_KV_POS, QSA_ROW, QsaMark};
 use super::{Engine, Pager, Sess};
-use crate::prefix_disk::CacheHit;
+use crate::prefix_disk::{CacheHit, Cursor};
 
 const FP16_CELL: usize = 2 * k::N_HEAD_KV * k::HEAD_DIM * 2;
 const IO_CHUNK: usize = 4 * 1024 * 1024;
@@ -245,31 +245,8 @@ struct Parsed<'a> {
     mtp_kv: &'a [u8],
 }
 
-struct Cur<'a> {
-    b: &'a [u8],
-    p: usize,
-}
-
-impl<'a> Cur<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        let end = self.p.checked_add(n)?;
-        let out = self.b.get(self.p..end)?;
-        self.p = end;
-        Some(out)
-    }
-    fn u8(&mut self) -> Option<u8> { Some(self.take(1)?[0]) }
-    fn u32(&mut self) -> Option<u32> { Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?)) }
-    fn usize(&mut self) -> Option<usize> {
-        usize::try_from(u64::from_le_bytes(self.take(8)?.try_into().ok()?)).ok()
-    }
-    fn blob(&mut self) -> Option<&'a [u8]> {
-        let n = self.usize()?;
-        self.take(n)
-    }
-}
-
 fn parse_payload<'a>(data: &'a [u8], e: &Engine, want_boundary: usize) -> Option<Parsed<'a>> {
-    let mut c = Cur { b: data, p: 0 };
+    let mut c = Cursor::new(data);
     let boundary = c.usize()?;
     let ple_live = match c.u8()? {
         0 => None,
@@ -331,7 +308,7 @@ fn parse_payload<'a>(data: &'a [u8], e: &Engine, want_boundary: usize) -> Option
     }
     let m_res_in = if has_m_res_in { Some(c.blob()?) } else { None };
     let mtp_kv = c.take(mtp_kv_bytes)?;
-    if c.p != data.len() {
+    if !c.is_exhausted() {
         return None;
     }
     Some(Parsed { boundary, ple_live, mtp, ple_bytes, rec, attn, m_res_in, mtp_kv })

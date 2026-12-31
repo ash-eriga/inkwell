@@ -96,24 +96,20 @@ impl InklingEngine {
                 .map_err(|_| Error::Invalid("Inkling position exceeds u32".into()))?;
             let at = prefix.prompt.len();
             if let Some(store) = self.disk_prefix.take() {
-                let lookup = store.lookup_or_promote(ids);
+                let promote = store.check_promote_index_only(ids);
                 self.disk_prefix = Some(store);
-                match lookup {
-                    crate::prefix_disk::Lookup::Promote(target) if target == at => {
+                match promote {
+                    Some(target) if target == at => {
                         if let Err(err) = super::prefix_disk::save(self, &ids[..at]) {
                             if let Some(store) = self.disk_prefix.as_ref() {
                                 store.warn_corrupt(std::path::Path::new("inkling"), &err.to_string());
                             }
                         }
                     }
-                    crate::prefix_disk::Lookup::Promote(target)
-                        if target > at && target <= ids.len() =>
-                    {
+                    Some(target) if target > at && target <= ids.len() => {
                         disk_promote = Some(target);
                     }
-                    crate::prefix_disk::Lookup::Hit(_)
-                    | crate::prefix_disk::Lookup::Promote(_)
-                    | crate::prefix_disk::Lookup::Miss => {}
+                    Some(_) | None => {}
                 }
             }
             at

@@ -113,16 +113,16 @@ pub(super) fn read_and_verify(
     let body_end = buf.len() - 32;
     let body = &buf[..body_end];
     let mut cur = Cursor::new(body);
-    if cur.take(MAGIC.len())? != MAGIC {
+    if cur.take(MAGIC.len()).ok_or(())? != MAGIC {
         return Err(());
     }
-    if cur.u32()? != key.format_version {
+    if cur.u32().ok_or(())? != key.format_version {
         return Err(());
     }
-    let family = cur.str()?;
-    let fingerprint = cur.str()?;
-    let compat_tag = cur.str()?;
-    let block_len = usize::try_from(cur.u32()?).map_err(|_| ())?;
+    let family = cur.str().ok_or(())?;
+    let fingerprint = cur.str().ok_or(())?;
+    let compat_tag = cur.str().ok_or(())?;
+    let block_len = usize::try_from(cur.u32().ok_or(())?).map_err(|_| ())?;
     if family != key.family
         || fingerprint != key.fingerprint
         || compat_tag != key.compat_tag
@@ -130,11 +130,11 @@ pub(super) fn read_and_verify(
     {
         return Err(());
     }
-    let token_count = usize::try_from(cur.u32()?).map_err(|_| ())?;
+    let token_count = usize::try_from(cur.u32().ok_or(())?).map_err(|_| ())?;
     if token_count != expected_len || token_count >= incoming.len() {
         return Err(());
     }
-    let tok_bytes = cur.take(token_count.checked_mul(4).ok_or(())?)?;
+    let tok_bytes = cur.take(token_count.checked_mul(4).ok_or(())?).ok_or(())?;
     for (chunk, &want) in tok_bytes
         .as_chunks::<4>()
         .0
@@ -145,8 +145,8 @@ pub(super) fn read_and_verify(
             return Ok(None);
         }
     }
-    let payload_len = usize::try_from(cur.u64()?).map_err(|_| ())?;
-    let payload_start = cur.pos;
+    let payload_len = usize::try_from(cur.u64().ok_or(())?).map_err(|_| ())?;
+    let payload_start = cur.pos();
     let payload_end = payload_start.checked_add(payload_len).ok_or(())?;
     if payload_end != body_end {
         return Err(());
@@ -251,35 +251,57 @@ impl<W: Write> Write for HashWriter<W> {
     }
 }
 
-struct Cursor<'a> {
+/// Bounds-checked little-endian cursor for prefix headers and checkpoint payloads.
+pub(crate) struct Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, pos: 0 }
     }
 
-    fn take(&mut self, n: usize) -> std::result::Result<&'a [u8], ()> {
-        let end = self.pos.checked_add(n).ok_or(())?;
-        let slice = self.bytes.get(self.pos..end).ok_or(())?;
+    pub(crate) const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    pub(crate) const fn is_exhausted(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.bytes.get(self.pos..end)?;
         self.pos = end;
-        Ok(slice)
+        Some(slice)
     }
 
-    fn u32(&mut self) -> std::result::Result<u32, ()> {
-        let b: [u8; 4] = self.take(4)?.try_into().map_err(|_| ())?;
-        Ok(u32::from_le_bytes(b))
+    pub(crate) fn u8(&mut self) -> Option<u8> {
+        Some(self.take(1)?[0])
     }
 
-    fn u64(&mut self) -> std::result::Result<u64, ()> {
-        let b: [u8; 8] = self.take(8)?.try_into().map_err(|_| ())?;
-        Ok(u64::from_le_bytes(b))
+    pub(crate) fn u32(&mut self) -> Option<u32> {
+        let b: [u8; 4] = self.take(4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(b))
     }
 
-    fn str(&mut self) -> std::result::Result<&'a str, ()> {
-        let len = usize::try_from(self.u32()?).map_err(|_| ())?;
-        std::str::from_utf8(self.take(len)?).map_err(|_| ())
+    pub(crate) fn u64(&mut self) -> Option<u64> {
+        let b: [u8; 8] = self.take(8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(b))
+    }
+
+    pub(crate) fn usize(&mut self) -> Option<usize> {
+        usize::try_from(self.u64()?).ok()
+    }
+
+    pub(crate) fn blob(&mut self) -> Option<&'a [u8]> {
+        let n = self.usize()?;
+        self.take(n)
+    }
+
+    pub(crate) fn str(&mut self) -> Option<&'a str> {
+        let len = usize::try_from(self.u32()?).ok()?;
+        std::str::from_utf8(self.take(len)?).ok()
     }
 }
