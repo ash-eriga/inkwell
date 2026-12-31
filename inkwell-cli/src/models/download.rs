@@ -102,6 +102,13 @@ const STAGING_GRACE_SECS: u64 = 60;
 
 fn sweep_stale_staging_dirs(dir: &Path) {
     #[cfg(target_os = "linux")]
+    sweep_stale_staging_dirs_in(dir, Path::new("/proc"));
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
+#[cfg(target_os = "linux")]
+fn sweep_stale_staging_dirs_in(dir: &Path, proc_root: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
@@ -111,14 +118,13 @@ fn sweep_stale_staging_dirs(dir: &Path) {
             if !slug.contains("--") { continue; }
             // A recycled PID looks alive even though the original inkwell process
             // is gone. Require both an elapsed grace period (so a just-spawned
-            // download is never raced) and a cmdline that still names inkwell.
+            // download is never raced) and confirmed non-ownership: either the
+            // PID is gone or its readable cmdline no longer names inkwell.
             if !staging_dir_expired(&entry) { continue; }
-            if process_is_inkwell(pid) { continue; }
+            if process_may_be_inkwell_in(proc_root, pid) { continue; }
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = dir;
 }
 
 #[cfg(target_os = "linux")]
@@ -134,13 +140,26 @@ fn staging_dir_expired(entry: &std::fs::DirEntry) -> bool {
 const INKWELL_CMDLINE: &[u8] = b"inkwell";
 
 #[cfg(target_os = "linux")]
-fn process_is_inkwell(pid: u32) -> bool {
-    let Ok(cmdline) = std::fs::read(Path::new("/proc").join(pid.to_string()).join("cmdline")) else {
+fn pid_confirmed_dead(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else { return true; };
+    if pid <= 0 { return true; }
+    // SAFETY: signal 0 only checks whether the process exists and is accessible.
+    if unsafe { libc::kill(pid, 0) } == 0 {
         return false;
-    };
-    cmdline
-        .split(|&b| b == 0)
-        .any(|arg| arg.windows(INKWELL_CMDLINE.len()).any(|window| window == INKWELL_CMDLINE))
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(target_os = "linux")]
+fn process_may_be_inkwell_in(proc_root: &Path, pid: u32) -> bool {
+    match std::fs::read(proc_root.join(pid.to_string()).join("cmdline")) {
+        Ok(cmdline) => cmdline
+            .split(|&b| b == 0)
+            .any(|arg| arg.windows(INKWELL_CMDLINE.len()).any(|window| window == INKWELL_CMDLINE)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => !pid_confirmed_dead(pid),
+        // Unreadable procfs entries (EACCES, EIO, etc.) do not prove the owner is gone.
+        Err(_) => true,
+    }
 }
 
 /// Verify every weight shard named by the curated index exists as a non-empty
@@ -273,5 +292,46 @@ mod tests {
         assert!(fresh_dead.exists(), "fresh dead-pid staging dir must survive the grace period");
         assert!(live_expired.exists(), "staging dir owned by live inkwell must survive");
         fs::remove_dir_all(&dir).expect("clean fixture");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sweep_treats_unreadable_procfs_as_live_and_cleans_confirmed_dead_pid() {
+        use super::{sweep_stale_staging_dirs_in, STAGING_GRACE_SECS};
+        use std::time::{Duration, SystemTime};
+
+        let dir = fixture("sweep-procfs");
+        let fake_proc = fixture("fake-proc");
+        let my_pid = std::process::id();
+        // Use a directory at cmdline so std::fs::read fails with EISDIR even under root.
+        let unreadable_pid = 999_998u32;
+        fs::create_dir_all(fake_proc.join(unreadable_pid.to_string()).join("cmdline")).expect("create unreadable cmdline");
+
+        let dead_pid = 999_999u32;
+        let old = SystemTime::now() - Duration::from_secs(STAGING_GRACE_SECS * 4);
+        let make_expired = |name: &str| {
+            let path = dir.join(name);
+            fs::create_dir(&path).expect("create stage dir");
+            fs::File::open(&path).expect("open dir").set_modified(old).expect("age dir");
+            path
+        };
+        let missing_proc_live = make_expired(&format!("owner--nonproc.partial.{my_pid}"));
+        let unreadable_entry = make_expired(&format!("owner--unreadable.partial.{unreadable_pid}"));
+        let dead_expired = make_expired(&format!("owner--dead.partial.{dead_pid}"));
+
+        sweep_stale_staging_dirs_in(&dir, &fake_proc);
+
+        assert!(missing_proc_live.exists(), "live pid with ENOENT cmdline must survive");
+        assert!(unreadable_entry.exists(), "unreadable procfs entry must be treated as live");
+        assert!(!dead_expired.exists(), "confirmed dead pid with missing cmdline must be removed");
+
+        let recycled_proc = fake_proc.join(my_pid.to_string());
+        fs::create_dir_all(&recycled_proc).expect("create recycled proc dir");
+        fs::write(recycled_proc.join("cmdline"), b"other-tool\0--arg\0").expect("write non-inkwell cmdline");
+        sweep_stale_staging_dirs_in(&dir, &fake_proc);
+        assert!(!missing_proc_live.exists(), "readable non-inkwell cmdline must allow removal");
+
+        fs::remove_dir_all(&dir).expect("clean fixture");
+        fs::remove_dir_all(&fake_proc).expect("clean fake proc");
     }
 }
