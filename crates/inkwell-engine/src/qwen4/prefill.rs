@@ -39,7 +39,6 @@ pub fn pf_rows() -> usize {
         .unwrap_or(PF_ROWS_DEFAULT)
         .clamp(1, 256)
 }
-
 /// Prefill `tokens`; returns the last token's logits.
 ///
 /// # Errors
