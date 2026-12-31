@@ -11,11 +11,14 @@ use inkwell_cuda::arena::{DeviceSlice, PinnedRing};
 use inkwell_cuda::qwen4 as k;
 use inkwell_cuda::stream::{CudaEvent, CudaStream};
 use inkwell_cuda::sys;
-use inkwell_st::decode_ngram_row;
+use inkwell_st::{decode_ngram_row, NgramTable};
 
 use super::glue;
 use super::state::Scratch;
 use super::weights::{nlen, Weights};
+
+mod advice;
+use advice::{Residency, Retention};
 
 /// Heads in the n-gram table (8 bigram + 8 trigram).
 pub const N_HEADS: usize = 16;
@@ -23,6 +26,7 @@ pub const N_HEADS: usize = 16;
 pub const HEAD_DIM: usize = 128;
 /// Stored row words: one scale word + `HEAD_DIM * K / 16` payload words.
 pub const ROW_WORDS: usize = 33;
+const ROW_BYTES: usize = ROW_WORDS * 2;
 
 /// The device side of the Engram layer.
 #[derive(Debug)]
@@ -31,7 +35,8 @@ pub struct PleDev {
     pub hist: [DeviceSlice; 2],
     /// which history is live
     pub live: usize,
-    cache: Vec<Option<(u64, [u8; 66])>>,
+    cache: Vec<PackedRow>,
+    residency: Residency,
     stage: inkwell_cuda::arena::PinnedBlock,
     copied: CudaEvent,
     pending: bool,
@@ -49,6 +54,7 @@ impl PleDev {
             hist: [a, b],
             live: 0,
             cache: vec![None; 131_072],
+            residency: Residency::default(),
             stage: PinnedRing::new(STAGE_BYTES, STAGE_BYTES)?.alloc(STAGE_BYTES)?,
             copied: CudaEvent::dependency()?,
             pending: false,
@@ -108,10 +114,17 @@ pub fn indices(
 
 const STAGE_BYTES: usize = super::MAX_ROWS * 2048 * 4;
 
-type PackedRow = Option<(u64, [u8; 66])>;
+type PackedRow = Option<(u64, [u8; ROW_BYTES])>;
 
-fn cached_row(entry: &PackedRow, key: u64) -> Option<[u8; 66]> {
+fn cached_row(entry: &PackedRow, key: u64) -> Option<[u8; ROW_BYTES]> {
     entry.filter(|(stored, _)| *stored == key).map(|(_, bytes)| bytes)
+}
+
+/// The table tensor id and byte offset holding row `global`.
+fn locate(ng: &NgramTable, global: u64) -> (u32, usize) {
+    let shard_rows = u64::from(ng.shard_rows);
+    let shard = usize::try_from(global / shard_rows).unwrap_or(0);
+    (ng.shards[shard.min(ng.shards.len() - 1)], nlen(global % shard_rows) * ROW_BYTES)
 }
 
 #[test]
@@ -145,6 +158,30 @@ fn tail(committed: &[u32], prefix: &[u32]) -> ([u32; 2], usize) {
     (out, start)
 }
 
+/// Append the table location of every uncached row `token` needs.
+fn uncached_rows(
+    w: &Weights,
+    plan: &super::Plan,
+    committed: &[u32],
+    prefix: &[u32],
+    token: u32,
+    out: &mut Vec<(u32, usize)>,
+) {
+    let (Some(ple), Some(ng), Some(dev)) = (&w.global.ple, &w.dir.ngram, &plan.ple) else {
+        return;
+    };
+    let (prev, start) = tail(committed, prefix);
+    let ctx = window(token, &prev[start..], ple.eos);
+    let ids = indices(&ctx, &ple.layer_multipliers, &ple.head_vocab_sizes, &ple.head_offsets);
+    for id in ids {
+        let global = u64::from(id);
+        let slot = id as usize % dev.cache.len();
+        if cached_row(&dev.cache[slot], global).is_none() {
+            out.push(locate(ng, global));
+        }
+    }
+}
+
 /// Issue asynchronous OS readahead (`MADV_WILLNEED`) for any uncached n-gram
 /// rows needed by `token` (preceded by `committed` then `prefix`).
 pub fn prefetch_token(
@@ -154,49 +191,38 @@ pub fn prefetch_token(
     prefix: &[u32],
     token: u32,
 ) {
-    let (Some(ple), Some(ng), Some(dev)) = (&w.global.ple, &w.dir.ngram, &plan.ple) else {
-        return;
-    };
-    let (prev, start) = tail(committed, prefix);
-    let ctx = window(token, &prev[start..], ple.eos);
-    let ids = indices(&ctx, &ple.layer_multipliers, &ple.head_vocab_sizes, &ple.head_offsets);
-    let shard_rows = u64::from(ng.shard_rows);
-    for id in ids {
-        let global = u64::from(id);
-        let slot = id as usize % dev.cache.len();
-        if cached_row(&dev.cache[slot], global).is_some() {
-            continue;
-        }
-        let shard = usize::try_from(global / shard_rows).unwrap_or(0);
-        let tre = &w.dir.tensors()[ng.shards[shard.min(ng.shards.len() - 1)] as usize];
-        let at = nlen(global % shard_rows) * ROW_WORDS * 2;
-        let _ = w.dir.advise_willneed_offset(tre, at, 66);
-    }
+    let mut rows = Vec::with_capacity(N_HEADS);
+    uncached_rows(w, plan, committed, prefix, token, &mut rows);
+    advice::will_need(w, &advice::row_spans(w, rows));
 }
 
 /// Issue asynchronous OS readahead (`MADV_WILLNEED`) for any uncached n-gram
-/// rows across `rows_tokens` so SSD reads overlap Layer 0 on the GPU.
+/// rows across `rows_tokens` so SSD reads overlap Layer 0 on the GPU. Rows
+/// sharing or adjoining a page take one call.
 pub fn prefetch_rows(
     w: &Weights,
     plan: &super::Plan,
     committed: &[u32],
     rows_tokens: &[u32],
 ) {
+    let mut rows = Vec::with_capacity(rows_tokens.len() * N_HEADS);
     for (r, &token) in rows_tokens.iter().enumerate() {
-        prefetch_token(w, plan, committed, &rows_tokens[..r], token);
+        uncached_rows(w, plan, committed, &rows_tokens[..r], token, &mut rows);
     }
+    advice::will_need(w, &advice::row_spans(w, rows));
 }
 
+/// Decode the table rows of `tokens[batch]` into `host`. All of the batch's
+/// misses are advised together, so rows sharing a page share the syscall.
 fn fill(
-    w: &Weights, cache: &mut [Option<(u64, [u8; 66])>], committed: &[u32], tokens: &[u32],
-    first: usize, rows: usize, host: &mut [u8],
+    w: &Weights, cache: &mut [PackedRow], retention: Retention, committed: &[u32],
+    tokens: &[u32], batch: std::ops::Range<usize>, host: &mut [u8],
 ) -> Result<()> {
     let ple = w.global.ple.as_ref().ok_or_else(|| Error::Format("checkpoint has no Engram layer".into()))?;
     let ng = w.dir.ngram.as_ref().ok_or_else(|| Error::Format("checkpoint has no ngram table".into()))?;
-    let mut raw = [[[0u8; 66]; N_HEADS]; super::MAX_ROWS];
-    let mut misses = Vec::with_capacity(rows * N_HEADS);
-    for (r, heads) in raw.iter_mut().take(rows).enumerate() {
-        let t = first + r;
+    let mut raw = vec![[[0u8; ROW_BYTES]; N_HEADS]; batch.len()];
+    let mut misses = Vec::with_capacity(raw.len() * N_HEADS);
+    for (r, (heads, t)) in raw.iter_mut().zip(batch).enumerate() {
         let (prev, start) = tail(committed, &tokens[..t]);
         let ctx = window(tokens[t], &prev[start..], ple.eos);
         let ids = indices(&ctx, &ple.layer_multipliers, &ple.head_vocab_sizes, &ple.head_offsets);
@@ -207,26 +233,21 @@ fn fill(
                 heads[h] = bytes;
                 continue;
             }
-            let shard_rows = u64::from(ng.shard_rows);
-            let shard = usize::try_from(global / shard_rows).unwrap_or(0);
-            let tre = &w.dir.tensors()[ng.shards[shard.min(ng.shards.len() - 1)] as usize];
-            let at = nlen(global % shard_rows) * ROW_WORDS * 2;
-            misses.push((r, h, global, slot, tre, at));
+            misses.push((r, h, global, slot, locate(ng, global)));
         }
     }
-    for &(_, _, _, _, tre, at) in &misses {
-        let _ = w.dir.advise_willneed_offset(tre, at, 66);
-    }
-    for &(r, h, global, slot, tre, at) in &misses {
-        let bytes = w.dir.data(tre)?.get(at..at + 66)
+    let spans = advice::row_spans(w, misses.iter().map(|miss| miss.4));
+    advice::will_need(w, &spans);
+    for &(r, h, global, slot, (tensor, at)) in &misses {
+        let bytes = w.dir.data(&w.dir.tensors()[tensor as usize])?.get(at..at + ROW_BYTES)
             .ok_or_else(|| Error::Format(format!("ngram row {global} leaves its shard")))?;
         raw[r][h].copy_from_slice(bytes);
         cache[slot] = Some((global, raw[r][h]));
     }
-    for &(_, _, _, _, tre, at) in &misses {
-        let _ = w.dir.advise_dontneed_offset(tre, at, 66);
+    if retention == Retention::Drop {
+        advice::dont_need(w, &spans);
     }
-    for (r, heads) in raw.iter().take(rows).enumerate() {
+    for (r, heads) in raw.iter().enumerate() {
         for (h, packed) in heads.iter().enumerate() {
             let mut decoded = [0.0; HEAD_DIM];
             decode_ngram_row(packed, ng.k, Some(&ple.head_bias[h * HEAD_DIM..(h + 1) * HEAD_DIM]), &mut decoded)?;
@@ -272,18 +293,15 @@ pub fn apply(
     let Some(dev) = plan.ple.as_mut() else {
         return Err(Error::Invalid("no PLE device state for a PLE checkpoint".to_owned()));
     };
+    let retention = dev.residency.refresh(w)?;
     let ple_emb = scratch.all("ple_emb");
     if rows > super::MAX_ROWS {
         for first in (0..rows).step_by(64) {
             let chunk = (rows - first).min(64);
             let bytes = chunk * 2048 * 4;
             let mut block = ring.alloc(bytes)?;
-            for sub in (0..chunk).step_by(super::MAX_ROWS) {
-                let count = (chunk - sub).min(super::MAX_ROWS);
-                let off = sub * 2048 * 4;
-                fill(w, &mut dev.cache, committed, rows_tokens, first + sub, count,
-                    &mut block.as_mut_slice()[off..off + count * 2048 * 4])?;
-            }
+            fill(w, &mut dev.cache, retention, committed, rows_tokens, first..first + chunk,
+                &mut block.as_mut_slice()[..bytes])?;
             sys::memcpy_async(
                 ple_emb.range(first * 2048 * 4, bytes).as_ptr().cast(),
                 block.ptr().cast(), bytes, sys::MEMCPY_H2D, compute.raw(),
@@ -297,7 +315,8 @@ pub fn apply(
                 dev.copied.synchronize()?;
                 dev.pending = false;
             }
-            fill(w, &mut dev.cache, committed, rows_tokens, first, count, dev.stage.as_mut_slice())?;
+            fill(w, &mut dev.cache, retention, committed, rows_tokens, first..first + count,
+                dev.stage.as_mut_slice())?;
             sys::memcpy_async(
                 ple_emb.range(first * 2048 * 4, bytes).as_ptr().cast(),
                 dev.stage.ptr().cast(), bytes, sys::MEMCPY_H2D, compute.raw(),
@@ -422,3 +441,6 @@ fn tail_matches_concatenation() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
