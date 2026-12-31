@@ -140,25 +140,13 @@ fn sweep_stale_staging_dirs(dir: &Path) {
             // the staging directory's mtime, so age only makes a directory
             // eligible; holding the lock proves no live downloader owns it.
             if !staging_dir_expired(&entry) { continue; }
-            let Some(_lock) = try_lock_staging_dir(entry.path().as_path()) else { continue; };
+            // A held lock or any lock failure means ownership is live or unknown.
+            let Ok(Some(_lock)) = lock_staging_dir(&entry.path()) else { continue; };
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = dir;
-}
-
-/// Acquire the staging lock for a sweep. `None` means the directory is still
-/// owned by a live download or its state cannot be determined; leave it alone.
-#[cfg(target_os = "linux")]
-fn try_lock_staging_dir(path: &Path) -> Option<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    let file = std::fs::File::open(path).ok()?;
-    // SAFETY: `file` owns a valid open directory descriptor for the call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return None;
-    }
-    Some(file)
 }
 
 #[cfg(target_os = "linux")]
@@ -272,7 +260,7 @@ mod tests {
         fs::remove_dir_all(&stage).expect("clean fixture");
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn sweep_keeps_locked_and_fresh_staging_dirs_and_removes_expired_unlocked() {
         use super::{lock_staging_dir, sweep_stale_staging_dirs, STAGING_GRACE_SECS};

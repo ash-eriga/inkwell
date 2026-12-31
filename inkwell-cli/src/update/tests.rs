@@ -349,7 +349,7 @@ use super::install::{wrapper_script, refresh_wrapper_to};
 
     #[cfg(unix)]
     #[test]
-    fn tar_manifest_rejects_symlinks_and_fifos() {
+    fn tar_manifest_rejects_symlinks() {
         use std::os::unix::fs::symlink;
         let base = tar_fixture_root("manifest-links");
         let stage = base.join("stage");
@@ -359,6 +359,33 @@ use super::install::{wrapper_script, refresh_wrapper_to};
         let archive = base.join("symlink.tar.gz");
         pack_stage(&stage, &archive);
         let err = super::verify::validate_tar_manifest(&archive).unwrap_err();
-        assert!(err.contains("unsupported type 'l'"), "{err}");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(err.contains("v0.2.0") && err.contains("manually"), "{err}");
+        fs::remove_dir_all(&base).expect("clean fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_manifest_rejects_legacy_v0_1_bundle_layout() {
+        use std::os::unix::fs::symlink;
+        let base = tar_fixture_root("manifest-legacy");
+        let stage = base.join("stage");
+        write_release_stage(&stage);
+        // v0.1.x bundles copied `cp -a` library trees, so tar entries include
+        // symlinks such as these under lib/.
+        fs::write(stage.join("lib/libggml.so.0"), b"ggml").expect("write libggml");
+        symlink("libggml.so.0", stage.join("lib/libggml.so")).expect("symlink libggml");
+        fs::remove_file(stage.join("lib/libcudart.so.12")).expect("remove libcudart");
+        fs::write(stage.join("lib/libcudart.so.12.4.127"), b"cuda").expect("write real libcudart");
+        symlink("libcudart.so.12.4.127", stage.join("lib/libcudart.so.12"))
+            .expect("symlink libcudart");
+        let archive = base.join("legacy.tar.gz");
+        pack_stage(&stage, &archive);
+        let err = super::verify::validate_tar_manifest(&archive).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            err.contains("v0.2.0 and newer") && err.contains("must be installed manually"),
+            "{err}"
+        );
         fs::remove_dir_all(&base).expect("clean fixture");
     }

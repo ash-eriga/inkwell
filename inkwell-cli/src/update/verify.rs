@@ -153,8 +153,10 @@ pub(super) fn verify_sha256(tarball: &Path, sums_path: &Path, asset_name: &str) 
 /// Validate every entry of a release tarball before extracting it.
 ///
 /// `scripts/package-release.sh` produces only `./`, `./inkwell`, `./lib/`, and
-/// flat files under `./lib/`. Any other layout entry, path traversal, absolute
-/// path, symlink, hardlink, or device/fifo node is rejected. Names and entry
+/// flat regular files under `./lib/` from v0.2.0 onward. Any other layout
+/// entry, path traversal, absolute path, symlink, hardlink, or device/fifo
+/// node is rejected; legacy bundles (v0.1.x and earlier) contain library
+/// symlinks and get an actionable install-manually error. Names and entry
 /// kinds are read from two `tar` listings of the same local file and must line
 /// up one-to-one.
 pub(super) fn validate_tar_manifest(tarball: &Path) -> Result<(), String> {
@@ -200,6 +202,11 @@ pub(super) fn validate_tar_manifest(tarball: &Path) -> Result<(), String> {
                 return Err(format!("release archive root entry is not a directory: {name}"));
             }
             continue;
+        }
+        if kind == 'l' {
+            return Err(format!(
+                "release archive contains a symlink ({name}); the self-updater supports only v0.2.0 and newer release bundles. Legacy bundles (v0.1.x and earlier) ship library symlinks and must be installed manually."
+            ));
         }
         if !matches!(kind, '-' | 'd') {
             return Err(format!(

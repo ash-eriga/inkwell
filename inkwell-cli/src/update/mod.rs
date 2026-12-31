@@ -84,7 +84,10 @@ pub fn run_update(mut args: impl Iterator<Item = String>) -> Result<(), String> 
                        --check            Check for a newer release without installing\n\
                        --rollback         Switch back to the previously installed version\n\
                        --refresh-wrapper  Rewrite ~/.local/bin/inkwell for the active version\n\
-                       --version <tag>    Install a specific release tag (e.g. v0.1.2)\n\
+                       --version <tag>    Install a specific release tag (e.g. v0.2.0)\n\
+                     \n\
+                     Supported releases: v0.2.0 and newer. Legacy bundles (v0.1.x and\n\
+                     earlier) contain library symlinks and must be installed manually.\n\
                      \n\
                      Note: SHA256SUMS is downloaded from the same GitHub release as the\n\
                      archive. It detects download corruption, not a compromised release\n\
