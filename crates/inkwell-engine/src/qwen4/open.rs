@@ -29,14 +29,11 @@ fn resolve_dfly_path_from(disabled: bool, explicit: Option<&str>, model: &Path) 
     adjacent_dfly_path(model)
 }
 
-/// Auto-discovered drafter weights must live in the selected model tree: the
-/// checkpoint directory itself, or a sibling `qwen4-dfly2-qsa` directory.
+/// Auto-discovered drafter weights must live inside the selected checkpoint
+/// directory; sibling directories are external and need an explicit path.
 fn adjacent_dfly_path(model: &Path) -> Option<PathBuf> {
-    let mut candidates = vec![model.join("dfly2_qsa_q4.safetensors")];
-    if let Some(parent) = model.parent() {
-        candidates.push(parent.join("qwen4-dfly2-qsa").join("dfly2_qsa_q4.safetensors"));
-    }
-    candidates.into_iter().find(|p| p.is_file())
+    let path = model.join("dfly2_qsa_q4.safetensors");
+    path.is_file().then_some(path)
 }
 
 impl Engine {
@@ -356,6 +353,14 @@ mod tests {
         // engine keeps its native MTP drafter.
         let discovered = resolve_dfly_path_from(false, None, &model);
         assert_eq!(discovered, None);
+
+        // A sibling drafter directory is external and is not auto-discovered:
+        // the user must pass INKWELL_Q4_DFLY2_PATH explicitly.
+        let sibling = root.join("qwen4-dfly2-qsa");
+        std::fs::create_dir_all(&sibling).expect("create sibling dir");
+        std::fs::write(sibling.join("dfly2_qsa_q4.safetensors"), b"")
+            .expect("create sibling weights");
+        assert_eq!(resolve_dfly_path_from(false, None, &model), None);
 
         // An explicit path is still honored for weights outside the model tree.
         let external = root.join("elsewhere.safetensors");
