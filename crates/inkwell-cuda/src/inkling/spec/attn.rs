@@ -155,6 +155,119 @@ pub fn attn_decode_exact_causal_b(
     check(ctx)
 }
 
+/// Dual-row (`B2`) causal exact GQA3 decode attention sharing KV tile reads
+/// across pairs `(r0, r0 + 1)` (`max_nkv_smem <= EXACT_MAX_NKV`).
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_exact_causal_b2(
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    q: &DeviceSlice,
+    q_bstride: usize,
+    bias: &DeviceSlice,
+    b_bstride: usize,
+    mask: &DeviceSlice,
+    out: &DeviceSlice,
+    o_bstride: usize,
+    n_kv_head: usize,
+    n_kv_base: usize,
+    d_nkv0: Option<&DeviceSlice>,
+    d_swa_row0: Option<&DeviceSlice>,
+    swa_win: usize,
+    st: AttnStrides,
+    scale: f32,
+    max_nkv_smem: usize,
+    bsz: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_attn_decode_exact_causal_b2";
+    let b_i = check_b(ctx, bsz)?;
+    if max_nkv_smem == 0 || max_nkv_smem > EXACT_MAX_NKV {
+        return Err(invalid(ctx, "max_nkv_smem outside 1..=EXACT_MAX_NKV"));
+    }
+    // SAFETY: caller sizes KV, Q, bias, mask and out for `bsz` causal queries.
+    unsafe {
+        ffi::inkwell_spec_attn_decode_gqa3_exact_causal_b2(
+            k.as_const_ptr(), v.as_const_ptr(), q.as_f32(), dim(ctx, "q_bstride", q_bstride)?,
+            bias.as_f32(), dim(ctx, "b_bstride", b_bstride)?, mask.as_f32(), out.as_f32(),
+            dim(ctx, "o_bstride", o_bstride)?, dim(ctx, "n_kv_head", n_kv_head)?,
+            dim(ctx, "n_kv_base", n_kv_base)?, d_nkv0.map_or(std::ptr::null(), ptr::<i32>),
+            d_swa_row0.map_or(std::ptr::null(), ptr::<i32>), dim(ctx, "swa_win", swa_win)?,
+            dim(ctx, "k_s1", st.k_s1)?, dim(ctx, "k_s2", st.k_s2)?, dim(ctx, "v_s1", st.v_s1)?,
+            dim(ctx, "v_s2", st.v_s2)?, dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?,
+            scale, dim(ctx, "max_nkv_smem", max_nkv_smem)?, b_i, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Dual-row (`B2`) causal split-K attention + reduce sharing historical KV
+/// reads across pairs `(r0, r0 + 1)` (`B=3` handles row 2 in pair `(2, 3)`).
+///
+/// # Errors
+/// Invalid shape or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_split_causal_b2(
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    q: &DeviceSlice,
+    q_bstride: usize,
+    bias: &DeviceSlice,
+    b_bstride: usize,
+    mask: &DeviceSlice,
+    part: &DeviceSlice,
+    out: &DeviceSlice,
+    o_bstride: usize,
+    nh: usize,
+    n_kv_head: usize,
+    n_kv_cap: usize,
+    d_nkv0: Option<&DeviceSlice>,
+    d_swa_row0: Option<&DeviceSlice>,
+    swa_win: usize,
+    st: AttnStrides,
+    chunk_len: usize,
+    scale: f32,
+    bsz: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_attn_decode_split_causal_b2";
+    let b_i = check_b(ctx, bsz)?;
+    if n_kv_cap == 0 || chunk_len == 0 {
+        return Err(invalid(ctx, "n_kv_cap and chunk_len must be positive"));
+    }
+    let nchunks = n_kv_cap.div_ceil(chunk_len);
+    if nchunks > MAX_SPLIT {
+        return Err(Error::Invalid(format!("{ctx}: nchunks {nchunks} past MAX_SPLIT")));
+    }
+    let part_bstride = split_partials_len(nh, nchunks);
+    if part.len() < bsz * part_bstride * 4 {
+        return Err(invalid(ctx, "partials buffer too small for batch"));
+    }
+    if !(q.as_const_ptr() as usize).is_multiple_of(16)
+        || !q_bstride.is_multiple_of(4)
+        || !st.q_s2.is_multiple_of(4)
+    {
+        return Err(invalid(ctx, "Q pointer and strides must be 16-byte (float4) aligned"));
+    }
+    // SAFETY: caller sizes KV, Q, bias, mask, part and out for `bsz`.
+    unsafe {
+        ffi::inkwell_spec_attn_decode_split_causal_b2(
+            k.as_const_ptr(), v.as_const_ptr(), q.as_f32(), dim(ctx, "q_bstride", q_bstride)?,
+            bias.as_f32(), dim(ctx, "b_bstride", b_bstride)?, mask.as_f32(), part.as_f32(),
+            part_bstride, out.as_f32(), dim(ctx, "o_bstride", o_bstride)?, dim(ctx, "nh", nh)?,
+            dim(ctx, "n_kv_head", n_kv_head)?, dim(ctx, "n_kv_cap", n_kv_cap)?,
+            d_nkv0.map_or(std::ptr::null(), ptr::<i32>),
+            d_swa_row0.map_or(std::ptr::null(), ptr::<i32>), dim(ctx, "swa_win", swa_win)?,
+            dim(ctx, "k_s1", st.k_s1)?, dim(ctx, "k_s2", st.k_s2)?, dim(ctx, "v_s1", st.v_s1)?,
+            dim(ctx, "v_s2", st.v_s2)?, dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?,
+            scale, dim(ctx, "chunk_len", chunk_len)?, b_i, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
 /// Causal batched split-K attention + reduce for 4K/16K full-attn layers.
 ///
 /// # Errors

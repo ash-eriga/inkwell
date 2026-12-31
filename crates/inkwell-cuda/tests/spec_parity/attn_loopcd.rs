@@ -187,6 +187,137 @@ fn spec_attn_decode_exact_and_split_causal_b_bit_exact() {
 }
 
 #[test]
+fn spec_attn_decode_exact_and_split_causal_b2_bit_exact() {
+    crate::common::with_ctx(|c: &mut Ctx| {
+        let (nh, hkv, cap) = (24usize, 8usize, 80usize);
+        let k16 = halves(&refops::lcg_f32(9301, hkv * cap * HEAD_DIM));
+        let v16 = halves(&refops::lcg_f32(9302, hkv * cap * HEAD_DIM));
+        let kd = upload_bits(c, &k16);
+        let vd = upload_bits(c, &v16);
+        let mut mask_h = vec![0.0f32; cap + 8];
+        mask_h[3] = -1e30f32;
+        mask_h[17] = -1e30f32;
+        mask_h[cap] = 0.0f32;
+        let mask_d = c.upload_f32(&mask_h);
+        let st = AttnStrides {
+            k_s1: 256, k_s2: cap * 256, v_s1: 256, v_s2: cap * 256,
+            m_s1: 0, m_s2: 0, q_s2: 128, b_s2: cap,
+        };
+        // Cover: full-attn, SWA pre-saturation, SWA exact transition (pos=14,15,16 for swa=16),
+        // SWA post-saturation wraparound, and exact chunk boundary (n_kv=16,32 with chunk=16).
+        let cases = [
+            (false, 15usize, 0usize, 16usize),
+            (false, 31usize, 0usize, 16usize),
+            (false, 35usize, 0usize, 16usize),
+            (true, 10usize, 16usize, 16usize),
+            (true, 14usize, 16usize, 16usize),
+            (true, 15usize, 16usize, 16usize),
+            (true, 16usize, 16usize, 16usize),
+            (true, 37usize, 16usize, 16usize),
+            (true, 37usize, 16usize, 7usize),
+        ];
+        for (is_swa, pos0, swa, chunk_len) in cases {
+            for bsz in [2usize, 3, 4] {
+                let nkv0 = if is_swa { (pos0 + 1).min(swa) } else { pos0 + 1 };
+                let nkv_max = if is_swa { (pos0 + bsz).min(swa) } else { pos0 + bsz };
+                let seed = (pos0 as u64) * 100 + bsz as u64 + u64::from(is_swa) * 10_000 + chunk_len as u64;
+                let qd = c.upload_f32(&refops::lcg_f32(9400 + seed, bsz * nh * HEAD_DIM));
+                let bd = c.upload_f32(&refops::lcg_f32(9500 + seed, bsz * nh * cap));
+                let ob_e2 = c.arena.alloc(bsz * nh * HEAD_DIM * 4).expect("ob_e2");
+                let ob_s2 = c.arena.alloc(bsz * nh * HEAD_DIM * 4).expect("ob_s2");
+                let ob_e1 = c.arena.alloc(bsz * nh * HEAD_DIM * 4).expect("ob_e1");
+                let ob_s1 = c.arena.alloc(bsz * nh * HEAD_DIM * 4).expect("ob_s1");
+                let nchunks = nkv_max.div_ceil(chunk_len).max(1);
+                let part_2 = c.arena.alloc(bsz * inkling::split_partials_len(nh, nchunks) * 4).expect("part_2");
+                let part_1 = c.arena.alloc(bsz * inkling::split_partials_len(nh, nchunks) * 4).expect("part_1");
+                let nkv0_d = upload_i32(c, &[nkv0 as i32]);
+                let swa0_d = is_swa.then(|| upload_i32(c, &[pos0 as i32]));
+
+                sk::attn_decode_exact_causal_b(
+                    &kd, &vd, &qd, nh * HEAD_DIM, &bd, nh * cap, &mask_d, &ob_e1, nh * HEAD_DIM,
+                    hkv, nkv0, Some(&nkv0_d), swa0_d.as_ref(), swa, st, SCALE, nkv_max, bsz, &c.gpu.streams.compute,
+                ).expect("exact_causal_b");
+                sk::attn_decode_exact_causal_b2(
+                    &kd, &vd, &qd, nh * HEAD_DIM, &bd, nh * cap, &mask_d, &ob_e2, nh * HEAD_DIM,
+                    hkv, nkv0, Some(&nkv0_d), swa0_d.as_ref(), swa, st, SCALE, nkv_max, bsz, &c.gpu.streams.compute,
+                ).expect("exact_causal_b2");
+                sk::attn_decode_split_causal_b(
+                    &kd, &vd, &qd, nh * HEAD_DIM, &bd, nh * cap, &mask_d, &part_1, &ob_s1, nh * HEAD_DIM,
+                    nh, hkv, nkv_max, Some(&nkv0_d), swa0_d.as_ref(), swa, st, chunk_len, SCALE, bsz, &c.gpu.streams.compute,
+                ).expect("split_causal_b");
+                sk::attn_decode_split_causal_b2(
+                    &kd, &vd, &qd, nh * HEAD_DIM, &bd, nh * cap, &mask_d, &part_2, &ob_s2, nh * HEAD_DIM,
+                    nh, hkv, nkv_max, Some(&nkv0_d), swa0_d.as_ref(), swa, st, chunk_len, SCALE, bsz, &c.gpu.streams.compute,
+                ).expect("split_causal_b2");
+                c.gpu.streams.compute.synchronize().expect("sync");
+
+                let want_e = c.download_f32(ob_e1, bsz * nh * HEAD_DIM, &c.gpu.streams.compute);
+                let got_e = c.download_f32(ob_e2, bsz * nh * HEAD_DIM, &c.gpu.streams.compute);
+                let want_s = c.download_f32(ob_s1, bsz * nh * HEAD_DIM, &c.gpu.streams.compute);
+                let got_s = c.download_f32(ob_s2, bsz * nh * HEAD_DIM, &c.gpu.streams.compute);
+                assert_bits_eq(&got_e, &want_e, &format!("exact_b2 swa={is_swa} pos0={pos0} bsz={bsz} cl={chunk_len}"));
+                assert_bits_eq(&got_s, &want_s, &format!("split_b2 swa={is_swa} pos0={pos0} bsz={bsz} cl={chunk_len}"));
+            }
+        }
+        // Also test full Inkling SWA width (1024) at pos0 = 1022, 1023, 1024, 1100 with chunk_len=128
+        // and non-zero mask on real window boundary.
+        let swa = 1024usize;
+        let big_cap = 1120usize;
+        let k_big = upload_bits(c, &halves(&refops::lcg_f32(9601, hkv * big_cap * HEAD_DIM)));
+        let v_big = upload_bits(c, &halves(&refops::lcg_f32(9602, hkv * big_cap * HEAD_DIM)));
+        let mask_big = alloc_zero_f32(c, big_cap + 8);
+        let st_big = AttnStrides {
+            k_s1: 256, k_s2: big_cap * 256, v_s1: 256, v_s2: big_cap * 256,
+            m_s1: 0, m_s2: 0, q_s2: 128, b_s2: big_cap,
+        };
+        for pos0 in [1022usize, 1023, 1024, 1100] {
+            for bsz in [2usize, 3, 4] {
+                let nkv0 = (pos0 + 1).min(swa);
+                let nkv_max = (pos0 + bsz).min(swa);
+                let qd = c.upload_f32(&refops::lcg_f32(9700 + pos0 as u64 + bsz as u64, bsz * nh * HEAD_DIM));
+                let bd = c.upload_f32(&refops::lcg_f32(9800 + pos0 as u64 + bsz as u64, bsz * nh * big_cap));
+                let ob_e2 = c.arena.alloc(bsz * nh * HEAD_DIM * 4).expect("ob_e2");
+                let ob_e1 = c.arena.alloc(bsz * nh * HEAD_DIM * 4).expect("ob_e1");
+                let ob_s2 = c.arena.alloc(bsz * nh * HEAD_DIM * 4).expect("ob_s2");
+                let ob_s1 = c.arena.alloc(bsz * nh * HEAD_DIM * 4).expect("ob_s1");
+                let nchunks = nkv_max.div_ceil(128).max(1);
+                let part_2 = c.arena.alloc(bsz * inkling::split_partials_len(nh, nchunks) * 4).expect("part_2");
+                let part_1 = c.arena.alloc(bsz * inkling::split_partials_len(nh, nchunks) * 4).expect("part_1");
+                let nkv0_d = upload_i32(c, &[nkv0 as i32]);
+                let swa0_d = upload_i32(c, &[pos0 as i32]);
+                sk::attn_decode_exact_causal_b(
+                    &k_big, &v_big, &qd, nh * HEAD_DIM, &bd, nh * big_cap, &mask_big, &ob_e1, nh * HEAD_DIM,
+                    hkv, nkv0, Some(&nkv0_d), Some(&swa0_d), swa, st_big, SCALE, nkv_max, bsz, &c.gpu.streams.compute,
+                ).expect("exact_1024_b");
+                sk::attn_decode_exact_causal_b2(
+                    &k_big, &v_big, &qd, nh * HEAD_DIM, &bd, nh * big_cap, &mask_big, &ob_e2, nh * HEAD_DIM,
+                    hkv, nkv0, Some(&nkv0_d), Some(&swa0_d), swa, st_big, SCALE, nkv_max, bsz, &c.gpu.streams.compute,
+                ).expect("exact_1024_b2");
+                sk::attn_decode_split_causal_b(
+                    &k_big, &v_big, &qd, nh * HEAD_DIM, &bd, nh * big_cap, &mask_big, &part_1, &ob_s1, nh * HEAD_DIM,
+                    nh, hkv, nkv_max, Some(&nkv0_d), Some(&swa0_d), swa, st_big, 128, SCALE, bsz, &c.gpu.streams.compute,
+                ).expect("split_1024_b");
+                sk::attn_decode_split_causal_b2(
+                    &k_big, &v_big, &qd, nh * HEAD_DIM, &bd, nh * big_cap, &mask_big, &part_2, &ob_s2, nh * HEAD_DIM,
+                    nh, hkv, nkv_max, Some(&nkv0_d), Some(&swa0_d), swa, st_big, 128, SCALE, bsz, &c.gpu.streams.compute,
+                ).expect("split_1024_b2");
+                c.gpu.streams.compute.synchronize().expect("sync");
+                assert_bits_eq(
+                    &c.download_f32(ob_e2, bsz * nh * HEAD_DIM, &c.gpu.streams.compute),
+                    &c.download_f32(ob_e1, bsz * nh * HEAD_DIM, &c.gpu.streams.compute),
+                    &format!("exact_b2_1024 pos0={pos0} bsz={bsz}"),
+                );
+                assert_bits_eq(
+                    &c.download_f32(ob_s2, bsz * nh * HEAD_DIM, &c.gpu.streams.compute),
+                    &c.download_f32(ob_s1, bsz * nh * HEAD_DIM, &c.gpu.streams.compute),
+                    &format!("split_b2_1024 pos0={pos0} bsz={bsz}"),
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn spec_loopcd_b_bit_exact() {
     crate::common::with_ctx(|c: &mut Ctx| {
         let (n, bstride) = (1024usize, 1152usize);

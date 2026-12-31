@@ -66,6 +66,8 @@ pub struct InklingAttentionPolicy {
     pub swa_bounded: bool,
     /// `PascalAttention` v8 `__dp4a` prefill attention (`INKWELL_INK_ATTN_DP4A=0` opts out).
     pub attn_dp4a: bool,
+    /// Dual-row (`B2`) verifier KV sharing (`INKWELL_INK_SPEC_KV_PAIR=0` opts out).
+    pub spec_kv_pair: bool,
 }
 
 /// Expert switches.
@@ -209,6 +211,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                     swa_dnk: present("INKWELL_SWA_DNK"),
                     swa_bounded: input.switch_default_on("INKWELL_INK_SWA_BOUNDED")?,
                     attn_dp4a: input.switch_default_on("INKWELL_INK_ATTN_DP4A")?,
+                    spec_kv_pair: input.switch_default_on("INKWELL_INK_SPEC_KV_PAIR")?,
                 },
                 ch2_policy: InklingCh2Policy {
                     ch2_nodn: present("INKWELL_CH2_NODN"),

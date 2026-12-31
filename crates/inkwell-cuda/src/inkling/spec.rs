@@ -12,7 +12,8 @@ mod mtp;
 mod ops;
 
 pub use attn::{
-    attn_decode_exact_causal_b, attn_decode_split_causal_b, attn_qkvr_prep_causal_b, SinkGatherB,
+    attn_decode_exact_causal_b, attn_decode_exact_causal_b2, attn_decode_split_causal_b,
+    attn_decode_split_causal_b2, attn_qkvr_prep_causal_b, SinkGatherB,
 };
 pub use dense::{
     dense_gemv_batchf_b, dense_gemv_batchf_b_strided, dense_gemv_sf_ch2_b,
@@ -48,8 +49,11 @@ pub const SPEC_MAX_B: usize = 4;
 /// otherwise.
 #[must_use]
 pub fn spec_cubin_init() -> bool {
-    // SAFETY: idempotent driver module loader; safe to call once or repeatedly.
-    unsafe { ffi::inkwell_spec_cubin_init() == 1 }
+    // SAFETY: idempotent driver module loaders; safe to call once or repeatedly.
+    unsafe {
+        let _ = ffi::inkwell_spec_attn_b2_init();
+        ffi::inkwell_spec_cubin_init() == 1
+    }
 }
 
 pub(super) fn check_b(ctx: &'static str, bsz: usize) -> Result<i32> {

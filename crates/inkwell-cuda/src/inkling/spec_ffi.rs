@@ -139,7 +139,32 @@ unsafe extern "C" {
         stream: crate::sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_spec_attn_decode_gqa3_exact_causal_b2(
+        k: *const u8, v: *const u8,
+        q: *const f32, q_bstride: i32,
+        bias: *const f32, b_bstride: i32,
+        mask: *const f32, out: *mut f32, o_bstride: i32,
+        n_kv_head: i32, n_kv_base: i32, d_nkv0: *const i32,
+        d_swa_row0: *const i32, swa_win: i32,
+        k_s1: i32, k_s2: i32, v_s1: i32, v_s2: i32, q_s2: i32, b_s2: i32,
+        scale: f32, max_nkv_smem: i32, bsz: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_spec_attn_decode_split_causal_b(
+        k: *const u8, v: *const u8,
+        q: *const f32, q_bstride: i32,
+        bias: *const f32, b_bstride: i32,
+        mask: *const f32, part: *mut f32, part_bstride: usize,
+        out: *mut f32, o_bstride: i32,
+        nh: i32, n_kv_head: i32, n_kv_cap: i32, d_nkv0: *const i32,
+        d_swa_row0: *const i32, swa_win: i32,
+        k_s1: i32, k_s2: i32, v_s1: i32, v_s2: i32, q_s2: i32, b_s2: i32,
+        scale: f32, chunk_len: i32, bsz: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_spec_attn_decode_split_causal_b2(
         k: *const u8, v: *const u8,
         q: *const f32, q_bstride: i32,
         bias: *const f32, b_bstride: i32,
@@ -216,6 +241,7 @@ unsafe extern "C" {
         stream: crate::sys::cudaStream_t,
     );
     pub(super) fn inkwell_spec_cubin_init() -> i32;
+    pub(super) fn inkwell_spec_attn_b2_init() -> i32;
     #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_spec_cubin_dense_sf_ch2_b(
         trel: *const u32, xh: *const f32, svh: *const u16,
