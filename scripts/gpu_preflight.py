@@ -115,9 +115,17 @@ def run_trial(command, min_ram, min_vram, timeout, sampler=sample, interval=0.25
         try:
             deadline = time.monotonic() + timeout
             while child.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return 1, f"the trial did not finish in {timeout:g} s"
                 try:
-                    now = sampler(child.pid)
+                    if sampler is sample:
+                        now = sampler(child.pid, timeout=min(TELEMETRY_TIMEOUT, remaining))
+                    else:
+                        now = sampler(child.pid)
                 except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        return 1, f"the trial did not finish in {timeout:g} s"
                     return 70, "telemetry timed out"
                 reason = breach(now, start, min_ram, min_vram)
                 if reason:

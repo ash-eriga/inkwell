@@ -141,6 +141,55 @@ class GpuPreflightTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("did not finish", reason)
 
+    def test_no_sampler_call_after_deadline(self):
+        calls = []
+        def fail_if_called_after_deadline(pid):
+            calls.append(pid)
+            if len(calls) >= 3:
+                raise subprocess.TimeoutExpired("nvidia-smi", preflight.TELEMETRY_TIMEOUT)
+            return GOOD
+        code, reason = preflight.run_trial(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            3072, 1120, 0.05, fail_if_called_after_deadline, interval=0.25)
+        self.assertEqual(code, 1)
+        self.assertIn("did not finish", reason)
+        self.assertEqual(len(calls), 2)
+
+    def test_sample_timeout_capped_to_remaining_deadline(self):
+        timeouts = []
+        def fake_run(*_args, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            return mock.Mock(stdout="2048\n")
+        with mock.patch.object(preflight.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(preflight, "_fields", return_value={"MemAvailable": 8000 * 1024, "pswpout": 5, "VmSwap": 0}):
+            code, reason = preflight.run_trial(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                3072, 1120, 0.05, interval=0.25)
+        self.assertEqual(code, 1)
+        self.assertIn("did not finish", reason)
+        self.assertEqual(timeouts[0], preflight.TELEMETRY_TIMEOUT)
+        self.assertGreaterEqual(len(timeouts), 2)
+        self.assertLessEqual(timeouts[1], 0.05)
+        self.assertGreater(timeouts[1], 0)
+
+    def test_capped_sample_timeout_at_deadline_reports_trial_timeout(self):
+        call_count = 0
+        def slow_on_second(*_args, **kwargs):
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                return mock.Mock(stdout="2048\n")
+            import time
+            time.sleep(max(0.0, kwargs["timeout"]))
+            raise subprocess.TimeoutExpired("nvidia-smi", kwargs["timeout"])
+        with mock.patch.object(preflight.subprocess, "run", side_effect=slow_on_second), \
+             mock.patch.object(preflight, "_fields", return_value={"MemAvailable": 8000 * 1024, "pswpout": 5, "VmSwap": 0}):
+            code, reason = preflight.run_trial(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                3072, 1120, 0.05, interval=0.25)
+        self.assertEqual(code, 1)
+        self.assertIn("did not finish", reason)
+
     def test_unreadable_inputs_are_found_without_a_trial(self):
         self.assertEqual(preflight.missing_inputs(["inkwell", "bench", "--model", "/no", "--prompt-file", "/nope"]),
                          ["/no", "/nope"])
