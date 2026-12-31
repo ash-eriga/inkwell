@@ -210,6 +210,11 @@ class GpuPreflightTests(unittest.TestCase):
             self.assertEqual(
                 preflight.missing_inputs(["inkwell", "bench", "--model", str(not_a_dir)]),
                 [str(not_a_dir)])
+            not_a_file = Path(temp) / "prompt_dir"
+            not_a_file.mkdir()
+            self.assertEqual(
+                preflight.missing_inputs(["inkwell", "bench", "--prompt-file", str(not_a_file)]),
+                [str(not_a_file)])
 
 
 if __name__ == "__main__":

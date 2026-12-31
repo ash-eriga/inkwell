@@ -48,7 +48,7 @@ def missing_inputs(command):
             missing.append(str(model))
     if "--prompt-file" in values:
         prompt = Path(values["--prompt-file"])
-        if not os.access(prompt, os.R_OK):
+        if not (prompt.is_file() and os.access(prompt, os.R_OK)):
             missing.append(str(prompt))
     return missing
 
