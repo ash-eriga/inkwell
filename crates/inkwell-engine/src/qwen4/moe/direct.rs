@@ -132,6 +132,12 @@ pub fn experts_forward_dp(
 }
 
 impl ExpertSources {
+    pub(in crate::qwen4) fn set_pending_kv_bytes(&self, bytes: usize) {
+        if let Some(cache) = &self.smart {
+            cache.lock().expect("smart cache poisoned").set_pending_kv_bytes(bytes);
+        }
+    }
+
     pub(in crate::qwen4) fn residency(&self) -> (usize, usize) {
         let count = self.smart.as_ref().map_or(0, |s| s.lock().expect("smart cache poisoned").resident());
         (count.saturating_add(self.preloaded.len()).min(self.pieces.len()), self.pieces.len())

@@ -141,7 +141,7 @@ impl Engine {
             }
         }
         if dp.is_none() {
-            sources.preload_host_ram(&w)?;
+            sources.preload_host_ram(&w, plan.pending_host_kv())?;
         }
         let pool = bank_budget;
         plan.slot_bytes = w.pager_layout().slot_bytes();

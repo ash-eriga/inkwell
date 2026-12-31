@@ -269,10 +269,11 @@ impl ExpertSources {
         )))
     }
 
-    pub(in crate::qwen4) fn preload_host_ram(&mut self, w: &Weights) -> Result<()> {
+    pub(in crate::qwen4) fn preload_host_ram(&mut self, w: &Weights, pending_kv: usize) -> Result<()> {
         let slot = w.pager_layout().slot_bytes();
         if let Ok(value) = inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_MB") {
             if let Some(mut cache) = crate::smart_mem::SmartMemory::new(&value, self.pieces.len(), slot) {
+                cache.set_pending_kv_bytes(pending_kv);
                 cache.configure_direct(inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.smart_pinned_mib);
                 if inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() == Ok("1") && cache.can_preload() {
                     self.preload_smart(w, &mut cache, &value)?;

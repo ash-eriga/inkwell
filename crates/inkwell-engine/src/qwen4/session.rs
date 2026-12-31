@@ -61,6 +61,8 @@ impl Engine {
         }
         #[cfg(target_os = "linux")]
         self.plan.release_host_kv();
+        // Released KV is pending again: the next prompt recommits it.
+        self.sources.set_pending_kv_bytes(self.plan.pending_host_kv());
         // Only the host-only path has a single authoritative slot map.
         if self.dp.is_some() {
             self.pager = Pager::new(
