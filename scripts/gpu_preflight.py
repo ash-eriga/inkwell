@@ -41,9 +41,16 @@ def trial_command(command, prompt_len):
 def missing_inputs(command):
     """Paths named by the long command that it could not open."""
     values = dict(zip(command, command[1:]))
-    paths = [Path(values["--model"]) / "config.json"] if "--model" in values else []
-    paths += [Path(values["--prompt-file"])] if "--prompt-file" in values else []
-    return [str(path) for path in paths if not os.access(path, os.R_OK)]
+    missing = []
+    if "--model" in values:
+        model = Path(values["--model"])
+        if not (model.is_dir() and os.access(model, os.R_OK)):
+            missing.append(str(model))
+    if "--prompt-file" in values:
+        prompt = Path(values["--prompt-file"])
+        if not os.access(prompt, os.R_OK):
+            missing.append(str(prompt))
+    return missing
 
 
 def _fields(path):
@@ -115,15 +122,21 @@ def run_trial(command, min_ram, min_vram, timeout, sampler=sample, interval=0.25
                 reason = breach(now, start, min_ram, min_vram)
                 if reason:
                     return 70, reason
-                if time.monotonic() > deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     return 1, f"the trial did not finish in {timeout:g} s"
-                time.sleep(interval)
+                try:
+                    child.wait(timeout=min(interval, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
         finally:
             stop(child)
         if child.returncode:
             log.seek(0)
             tail = log.read().decode(errors="replace").strip().splitlines()[-5:]
             return 1, "\n  ".join([f"the trial exited with {child.returncode}", *tail])
+        if time.monotonic() >= deadline:
+            return 1, f"the trial did not finish in {timeout:g} s"
         try:
             end = sampler(os.getpid())
         except subprocess.TimeoutExpired:

@@ -134,9 +134,33 @@ class GpuPreflightTests(unittest.TestCase):
         self.assertEqual(calls[0], os.getpid())
         self.assertEqual(calls[-1], os.getpid())
 
+    def test_timeout_enforced_within_poll_interval(self):
+        code, reason = preflight.run_trial(
+            [sys.executable, "-c", "import time; time.sleep(0.12)"],
+            3072, 1120, 0.05, readings(), interval=0.25)
+        self.assertEqual(code, 1)
+        self.assertIn("did not finish", reason)
+
     def test_unreadable_inputs_are_found_without_a_trial(self):
         self.assertEqual(preflight.missing_inputs(["inkwell", "bench", "--model", "/no", "--prompt-file", "/nope"]),
-                         ["/no/config.json", "/nope"])
+                         ["/no", "/nope"])
+        with tempfile.TemporaryDirectory() as temp:
+            for index_name in ("index.json", "model.safetensors.index.json"):
+                with self.subTest(index_name=index_name):
+                    model = Path(temp) / f"qwen4-v3-{index_name}"
+                    model.mkdir()
+                    (model / index_name).write_text("{}", encoding="utf-8")
+                    prompt = Path(temp) / "prompt.txt"
+                    prompt.write_text("hi", encoding="utf-8")
+                    self.assertEqual(
+                        preflight.missing_inputs(
+                            ["inkwell", "bench", "--model", str(model), "--prompt-file", str(prompt)]),
+                        [])
+            not_a_dir = Path(temp) / "file.bin"
+            not_a_dir.write_text("x", encoding="utf-8")
+            self.assertEqual(
+                preflight.missing_inputs(["inkwell", "bench", "--model", str(not_a_dir)]),
+                [str(not_a_dir)])
 
 
 if __name__ == "__main__":
