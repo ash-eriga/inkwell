@@ -229,7 +229,7 @@ fn d2d_copy(
 
 /// Run one multi-tile block of up to `block_tiles` tiles, pooling routed `MoE`
 /// inside each balanced sub-group of up to `pool_tiles` tiles per layer.
-#[expect(clippy::too_many_arguments, clippy::too_many_lines, reason = "mirrors run_tiled_block inputs plus pooled buffers")]
+#[expect(clippy::too_many_lines, reason = "mirrors run_tiled_block inputs plus pooled buffers")]
 pub(super) fn run_block(
     e: &mut Engine,
     scratch: &mut Scratch,
