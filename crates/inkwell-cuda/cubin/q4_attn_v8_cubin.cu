@@ -1811,14 +1811,16 @@ q4v8_sparse_pm_build(
             const unsigned slot = (h + probe) & (PM_HT_SIZE - 1);
             const int cur = ht_key[slot];
             if (cur == s4.x) {
-                atomicOr(&ht_val[slot], 1u << lr);
+                const unsigned bit = 1u << lr;
+                if (atomicOr(&ht_val[slot], bit) & bit) atomicExch(&s_ovf, 1);
                 placed = true;
                 break;
             }
             if (cur == -1) {
                 const int old = atomicCAS(&ht_key[slot], -1, s4.x);
                 if (old == -1 || old == s4.x) {
-                    atomicOr(&ht_val[slot], 1u << lr);
+                    const unsigned bit = 1u << lr;
+                    if (atomicOr(&ht_val[slot], bit) & bit) atomicExch(&s_ovf, 1);
                     placed = true;
                     break;
                 }
@@ -2149,7 +2151,7 @@ q4v8_sparse_pm_nvfp4(
 
     if (row_valid) {
         const int T = max(0, min(counts[row], ID_STRIDE));
-        const int base_tail = (T / 4) * 4;
+        const int base_tail = min((T / 4) * 4, 512 * 4);
         for (int idx = base_tail; idx < T; ++idx) {
             const int sl = __ldg(ids + static_cast<long long>(row) * ID_STRIDE + idx);
             if (sl < 0 || sl >= slots) continue;

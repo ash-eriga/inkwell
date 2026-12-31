@@ -111,22 +111,20 @@ fn teacher_forced_nll(
 )]
 #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
 fn run() -> Result<()> {
-    if let Some(path) = arg("--tokenize-file") {
-        let model = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();
+    let tokenize_input = if let Some(path) = arg("--tokenize-file") {
         let text = std::fs::read_to_string(&path).map_err(|e| inkwell_core::Error::Invalid(e.to_string()))?;
+        let limit = arg("--limit").and_then(|s| s.parse::<usize>().ok());
+        Some((text, limit))
+    } else {
+        arg("--tokenize-prose").map(|prose| (prose, None))
+    };
+    if let Some((text, limit)) = tokenize_input {
+        let model = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();
         let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(&model.join("tokenizer.json"), Some("<|im_end|>"))
             .map_err(|e| inkwell_core::Error::Invalid(e.to_string()))?;
         let ids = tokenizer.encode(&text);
-        let limit = arg("--limit").and_then(|s| s.parse::<usize>().ok()).unwrap_or(ids.len());
-        let ids = &ids[..ids.len().min(limit)];
+        let ids = &ids[..ids.len().min(limit.unwrap_or(ids.len()))];
         println!("{}", ids.iter().map(u32::to_string).collect::<Vec<_>>().join(","));
-        return Ok(());
-    }
-    if let Some(prose) = arg("--tokenize-prose") {
-        let model = std::env::var_os("INKWELL_MODEL").map(std::path::PathBuf::from).unwrap_or_default();
-        let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(&model.join("tokenizer.json"), Some("<|im_end|>"))
-            .map_err(|e| inkwell_core::Error::Invalid(e.to_string()))?;
-        println!("{}", tokenizer.encode(&prose).iter().map(u32::to_string).collect::<Vec<_>>().join(","));
         return Ok(());
     }
     eprintln!("note: engine micro-harness; diagnostic only, not an end-to-end reward.");
