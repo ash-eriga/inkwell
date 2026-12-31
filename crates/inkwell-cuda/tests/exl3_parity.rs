@@ -330,9 +330,11 @@ fn prefill_gemm_matches_f64_all_rates() {
                     exl3::PfInput::Had(&d_x, &d_suh), &d_trel, &d_xq, &d_fused, None, m, k, n, rate,
                     &c.gpu.streams.compute,
                 ).expect("try_pf_fused");
-                assert!(
+                let dp4a_enabled = exl3::pf_dp4a_enabled();
+                assert_eq!(
                     launched,
-                    "fused prefill fast path did not launch for supported shape {} m={m} tk={tk} tn={tn}",
+                    dp4a_enabled,
+                    "fused prefill fast path launch mismatch (dp4a_enabled={dp4a_enabled}) for {} m={m} tk={tk} tn={tn}",
                     rate_name(rate)
                 );
                 exl3::had_in_pf(&d_x, &d_suh, &d_xq, m, k, &c.gpu.streams.compute).expect("split had");
