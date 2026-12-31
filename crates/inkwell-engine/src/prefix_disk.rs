@@ -1,6 +1,7 @@
 //! Persistent SSD system-prompt KV cache with 3-of-5 wear protection and LCP.
 
-use std::fs::{self, File};
+use std::collections::HashSet;
+use std::fs;
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -184,6 +185,7 @@ impl DiskStore {
     /// shorter than `tokens.len()` without writing anything to disk. Any missing or
     /// corrupt blobs encountered along the way are invalidated from `index.json` so
     /// future requests can promote and rebuild them.
+    #[cfg(test)]
     pub(crate) fn lookup(&self, tokens: &[u32]) -> Option<CacheHit> {
         let (hit, invalid) = self.lookup_inner(tokens);
         if !invalid.is_empty() {
@@ -237,6 +239,7 @@ impl DiskStore {
 
     /// Append a missed prompt's block hashes to `index.json` atomically and return
     /// the longest block-aligned LCP reaching `min_hits` (if not already cached).
+    #[cfg(test)]
     pub(crate) fn record_miss(&self, tokens: &[u32]) -> Option<usize> {
         self.record_miss_with_invalid(tokens, &[])
     }
@@ -314,10 +317,11 @@ impl DiskStore {
         if total_len > self.limits.max_bytes {
             return Ok(false);
         }
-        fs::create_dir_all(&self.dir)?;
+        blob::create_private_dir(&self.dir)?;
         let mut idx = self
             .load_index_readonly()
             .unwrap_or_else(|| Index::new(self.key.format_version, self.key.block_len));
+        self.reconcile_orphans(&mut idx);
         let file_name = format!("pfx-{prefix_hash:016x}-{}.inkpfx", tokens.len());
         self.evict_for(&mut idx, &file_name, total_len);
         let tmp_name = format!(
@@ -364,6 +368,29 @@ impl DiskStore {
         }
     }
 
+    fn reconcile_orphans(&self, idx: &mut Index) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let indexed: HashSet<&str> = idx.entries.iter().map(|e| e.file.as_str()).collect();
+        let mut on_disk = HashSet::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            // Skip hidden/in-progress temporary writer files (`.tmp-*.inkpfx`, `.index-*.tmp`).
+            if name.starts_with('.') || !name.ends_with(".inkpfx") {
+                continue;
+            }
+            if indexed.contains(name.as_str()) {
+                on_disk.insert(name);
+            } else {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        idx.entries.retain(|e| on_disk.contains(e.file.as_str()));
+    }
+
     fn evict_for(&self, idx: &mut Index, replacing: &str, new_bytes: u64) {
         if let Some(pos) = idx.entries.iter().position(|e| e.file == replacing) {
             let old = idx.entries.remove(pos);
@@ -401,7 +428,7 @@ impl DiskStore {
     }
 
     fn write_index_atomic(&self, idx: &Index) -> Result<()> {
-        fs::create_dir_all(&self.dir)?;
+        blob::create_private_dir(&self.dir)?;
         let tmp_name = format!(
             ".index-{}-{}.tmp",
             std::process::id(),
@@ -411,7 +438,7 @@ impl DiskStore {
         let final_path = self.dir.join("index.json");
         let json = idx.to_json();
         let res = (|| -> Result<()> {
-            let mut file = File::create(&tmp_path)?;
+            let mut file = blob::create_private_file(&tmp_path)?;
             file.write_all(json.as_bytes())?;
             file.sync_all()?;
             Ok(())

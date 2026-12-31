@@ -406,10 +406,12 @@ fn equal_length_shard_replacement_changes_key_and_prevents_reuse() {
     let big_fp_hdr = model_fingerprint(&model.0).expect("big fp hdr");
     assert_ne!(big_fp_hdr, big_fp0, "header edit must change fingerprint");
 
-    // Restore header; mutate head, midpoint, and tail bytes (exact same shard length).
+    // Restore header; mutate head, gap between former sample chunks (70,000),
+    // midpoint, and tail bytes (exact same shard length).
     let body_start = 8 + header_a.len();
     for (label, offset) in [
         ("head", body_start),
+        ("between_samples_70k", body_start + 70_000),
         ("mid", body_start + body_len / 2),
         ("tail", body_start + body_len - 1),
     ] {
@@ -480,4 +482,95 @@ fn corrupt_or_missing_blob_is_invalidated_and_rebuilt() {
         store.lookup(&p1).expect("rebuilt hit 2").payload(),
         b"rebuilt-after-delete"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn cache_dir_and_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new("unix-perms");
+    let store = DiskStore::open_with_limits(
+        &tmp.0,
+        test_key("permkey", "nvfp4", FORMAT_VERSION, 256),
+        StoreLimits::default(),
+    );
+    let p = make_tokens(5, 256, 1);
+    assert!(store.save(&p, b"secret-prompt-kv").expect("save blob"));
+
+    let dir_mode = fs::metadata(store.dir()).expect("dir meta").permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "cache dir must be mode 0700");
+
+    let idx_mode = fs::metadata(store.dir().join("index.json"))
+        .expect("idx meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(idx_mode, 0o600, "index.json must be mode 0600");
+
+    let mut saw_blob = false;
+    for entry in fs::read_dir(store.dir()).expect("read dir") {
+        let entry = entry.expect("dir entry");
+        if entry.file_name().to_string_lossy().ends_with(".inkpfx") {
+            let mode = entry.metadata().expect("blob meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "blob {:?} must be mode 0600", entry.file_name());
+            saw_blob = true;
+        }
+    }
+    assert!(saw_blob, "expected at least one blob file");
+
+    // Even if the leaf cache directory existed with looser permissions, saving tightens it.
+    fs::set_permissions(store.dir(), fs::Permissions::from_mode(0o755)).expect("loosen dir");
+    assert!(store.save(&make_tokens(6, 256, 2), b"secret-2").expect("save blob 2"));
+    let tightened = fs::metadata(store.dir()).expect("dir meta").permissions().mode() & 0o777;
+    assert_eq!(tightened, 0o700, "existing leaf cache dir must be tightened to 0700");
+}
+
+#[test]
+fn orphaned_blobs_are_reconciled_against_disk_cap() {
+    let tmp = TempDir::new("orphan-cap");
+    let store = DiskStore::open_with_limits(
+        &tmp.0,
+        test_key("orphankey", "nvfp4", FORMAT_VERSION, 256),
+        StoreLimits {
+            min_hits: 1,
+            max_entries: 2,
+            max_bytes: 4_000,
+        },
+    );
+    let t1 = make_tokens(1, 256, 1);
+    let t2 = make_tokens(2, 256, 2);
+    let t3 = make_tokens(3, 256, 3);
+    assert!(store.save(&t1, &[1u8; 400]).expect("save 1"));
+    assert!(store.save(&t2, &[2u8; 400]).expect("save 2"));
+
+    // Place an active temp writer file and an extra unindexed orphan, then delete index.json.
+    let active_tmp = store.dir().join(".tmp-active-writer.inkpfx");
+    fs::write(&active_tmp, b"in-progress").expect("write tmp");
+    let extra_orphan = store.dir().join("pfx-deadbeefdeadbeef-256.inkpfx");
+    fs::write(&extra_orphan, [9u8; 2_500]).expect("write orphan");
+    fs::remove_file(store.dir().join("index.json")).expect("remove index");
+
+    assert!(store.save(&t3, &[3u8; 400]).expect("save 3 after missing index"));
+    assert!(active_tmp.exists(), "active temp file must not be removed");
+    assert!(!extra_orphan.exists(), "orphaned blob must be removed");
+
+    let finalized: Vec<_> = fs::read_dir(store.dir())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            !s.starts_with('.') && s.ends_with(".inkpfx")
+        })
+        .collect();
+    assert_eq!(finalized.len(), 1, "only newly indexed blob should remain after reconciliation");
+    let total_bytes: u64 = finalized
+        .iter()
+        .map(|e| e.metadata().expect("meta").len())
+        .sum();
+    assert!(total_bytes <= 4_000, "reconciled blobs must respect max_bytes");
+    assert!(store.lookup(&make_tokens(3, 300, 3)).is_some());
+    assert!(store.lookup(&make_tokens(1, 300, 1)).is_none());
+    assert!(store.lookup(&make_tokens(2, 300, 2)).is_none());
 }
