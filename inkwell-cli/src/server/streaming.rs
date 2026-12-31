@@ -41,6 +41,54 @@ pub(super) fn log_stats(route: &str, stats: &GenStats) {
     );
 }
 
+/// What one bounded wait on a job's event channel produced.
+#[derive(Debug)]
+pub(super) enum JobPoll {
+    /// The worker reported something.
+    Event(JobEvent),
+    /// Nothing yet, and the client is still there.
+    Idle,
+    /// The client hung up, or the worker stopped without a final event.
+    Closed,
+}
+
+/// Wait up to [`PEER_POLL_INTERVAL`] for an event, probing the client on
+/// silence. A client that hung up sets `cancel`, which is what stops a long
+/// prefill: no SSE write happens there that could fail instead.
+pub(super) fn poll_job_event(
+    rx: &mpsc::Receiver<JobEvent>,
+    stream: &TcpStream,
+    cancel: &AtomicBool,
+) -> JobPoll {
+    match rx.recv_timeout(PEER_POLL_INTERVAL) {
+        Ok(event) => JobPoll::Event(event),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if peer_hung_up(stream) {
+                cancel.store(true, Ordering::Relaxed);
+                JobPoll::Closed
+            } else {
+                JobPoll::Idle
+            }
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => JobPoll::Closed,
+    }
+}
+
+/// Next event of a streaming reply, or `None` once either end is gone.
+pub(super) fn recv_job_event(
+    rx: &mpsc::Receiver<JobEvent>,
+    stream: &TcpStream,
+    cancel: &AtomicBool,
+) -> Option<JobEvent> {
+    loop {
+        match poll_job_event(rx, stream, cancel) {
+            JobPoll::Event(event) => return Some(event),
+            JobPoll::Idle => {}
+            JobPoll::Closed => return None,
+        }
+    }
+}
+
 /// Stream one chat completion as `chat.completion.chunk` events.
 #[expect(
     clippy::fn_params_excessive_bools,
@@ -63,7 +111,7 @@ pub(super) fn stream_chat(
     }
     let mut streamed_tool_calls = 0usize;
     let mut tool_in_progress = false;
-    for event in rx {
+    while let Some(event) = recv_job_event(rx, stream, &sse.cancel) {
         match event {
             JobEvent::Chunk(chunk) => {
                 // Match by reference so the delta can borrow the chunk's text.
@@ -307,7 +355,7 @@ pub(super) fn stream_completion(
         return;
     }
     let mut sse = SseStream::new(cancel);
-    for event in rx {
+    while let Some(event) = recv_job_event(rx, stream, &sse.cancel) {
         match event {
             JobEvent::Chunk(GenChunk::Content(text)) => {
                 if !sse.event(stream, &context.completion_chunk(&text, None)) {

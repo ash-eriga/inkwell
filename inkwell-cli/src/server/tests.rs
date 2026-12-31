@@ -21,6 +21,9 @@ use std::net::{Shutdown, SocketAddr};
 use std::thread::JoinHandle;
 
 #[cfg(unix)]
+mod disconnect;
+
+#[cfg(unix)]
 #[test]
 #[expect(clippy::disallowed_methods, reason = "test subprocess selects its scenario by environment")]
 fn signals_stop_idle_and_active_server() {
