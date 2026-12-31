@@ -331,10 +331,12 @@ fn prefill_gemm_matches_f64_all_rates() {
                     &c.gpu.streams.compute,
                 ).expect("try_pf_fused");
                 let dp4a_enabled = exl3::pf_dp4a_enabled();
+                let grouped_supported = exl3::grouped_supported();
+                let expect_fused = dp4a_enabled && grouped_supported;
                 assert_eq!(
                     launched,
-                    dp4a_enabled,
-                    "fused prefill fast path launch mismatch (dp4a_enabled={dp4a_enabled}) for {} m={m} tk={tk} tn={tn}",
+                    expect_fused,
+                    "fused prefill fast path launch mismatch (dp4a_enabled={dp4a_enabled}, grouped_supported={grouped_supported}) for {} m={m} tk={tk} tn={tn}",
                     rate_name(rate)
                 );
                 exl3::had_in_pf(&d_x, &d_suh, &d_xq, m, k, &c.gpu.streams.compute).expect("split had");
