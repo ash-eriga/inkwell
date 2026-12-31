@@ -20,6 +20,8 @@ mod test_device;
 
 #[cfg(feature = "cuda")]
 use std::path::Path;
+#[cfg(feature = "cuda")]
+use std::sync::Arc;
 
 #[cfg(feature = "cuda")]
 use inkwell_core::{Error, InklingConfig, ModelKind, Qwen4Config, Result};
@@ -62,7 +64,7 @@ pub struct Qwen4Engine {
     /// the kernel engine
     pub engine: Box<qwen4::Engine>,
     /// HF byte-level BPE vocab from the checkpoint's `tokenizer.json`
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     /// end-of-turn id (`<|im_end|>`)
     eos: u32,
 }
@@ -125,7 +127,7 @@ impl Engine {
                     .unwrap_or(0);
                 Ok(Self::Qwen4(Qwen4Engine {
                     engine: Box::new(engine),
-                    tokenizer,
+                    tokenizer: Arc::new(tokenizer),
                     eos,
                 }))
             }
@@ -138,6 +140,16 @@ impl Engine {
         match self {
             Self::Inkling(_) => ModelKind::Inkling2Mini,
             Self::Qwen4(_) => ModelKind::Qwen4_35BA3B,
+        }
+    }
+
+    /// The loaded vocabulary, shared so other threads can encode while this
+    /// engine runs a forward. It is immutable host data and owns no GPU state.
+    #[must_use]
+    pub fn shared_tokenizer(&self) -> Arc<Tokenizer> {
+        match self {
+            Self::Inkling(e) => Arc::clone(e.tokenizer()),
+            Self::Qwen4(q) => Arc::clone(&q.tokenizer),
         }
     }
 

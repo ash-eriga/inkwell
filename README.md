@@ -143,9 +143,12 @@ Hosted tools such as web search, forced tool choice, and image input are
 rejected with a `400`.
 
 Local Qwen4 clients can send chat messages and tools to `POST /v1/prefix/warm`
-to prefill a prefix without generating a response. Warmup yields to chat,
-completion, and tokenization requests, and does not emit strict-eval generation
-provenance. Chat usage reports reused tokens in `prompt_tokens_details.cached_tokens`.
+to prefill a prefix without generating a response. Warmup yields to chat and
+completion requests, and does not emit strict-eval generation provenance. Chat
+usage reports reused tokens in `prompt_tokens_details.cached_tokens`.
+Token counting (`/tokenize`, `/v1/tokenize`, `/v1/messages/count_tokens`)
+encodes directly on the connection thread, so it answers while the worker is
+busy and never preempts a warm-up.
 
 Test with `curl`:
 

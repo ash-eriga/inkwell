@@ -218,7 +218,7 @@ pub(super) fn stream_messages(
                 }
                 last_sent = Instant::now();
             }
-            JobEvent::Tokens(_) | JobEvent::Warmed(_) => {}
+            JobEvent::Warmed(_) => {}
             JobEvent::Done(stats) => {
                 message.finish(&stats);
                 return;

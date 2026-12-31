@@ -5,24 +5,20 @@ mod stream;
 mod types;
 
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
-use std::sync::Arc;
 
 use serde_json::{json, Value};
 
 use crate::backend::GenParams;
 use crate::prepared::{PreparedRequest, RequestSurface};
-use crate::server::admission::{
-    await_tokens, submit_job, submit_prepared, InferJob, JobEvent, PromptInput, ServerInfo,
-};
+use crate::server::admission::{submit_prepared, JobEvent, ServerInfo};
 use crate::server::http::write_json;
 use crate::server::routes::{invalid_request, prepare_http_error, HttpError};
 use crate::server::sse::ReplyContext;
 use crate::server::streaming::{collect_reply, log_stats, next_id, unix_secs};
 use crate::server::types::{PromptKind, SamplingParams};
 use crate::server::validation::validate_model;
-use crate::server::TOKENIZE_TIMEOUT;
 use stream::stream_messages;
 use types::{
     chat_messages, input_usage, parse_tools, stop_reason, stop_sequence, thinking_effort,
@@ -193,23 +189,11 @@ pub(super) fn handle_count_tokens(
     body: &[u8],
     info: &ServerInfo,
 ) -> Result<(), String> {
-    let prepared = parse(body).and_then(|request| render(&request, &GenParams::default(), info));
-    let prepared = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => return respond_error(stream, &error),
-    };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (reply, events) = mpsc::channel();
-    let job = InferJob {
-        prompt: PromptInput::TokenizeParts(prepared.parts),
-        cancel: Arc::clone(&cancel),
-        reply,
-    };
-    match submit_job(info, job).and_then(|()| await_tokens(&events, TOKENIZE_TIMEOUT)) {
+    let ids = parse(body)
+        .and_then(|request| render(&request, &GenParams::default(), info))
+        .and_then(|prepared| info.tokenize(&prepared.parts));
+    match ids {
         Ok(ids) => write_json(stream, 200, &json!({ "input_tokens": ids.len() })),
-        Err(error) => {
-            cancel.store(true, Ordering::Relaxed);
-            respond_error(stream, &error)
-        }
+        Err(error) => respond_error(stream, &error),
     }
 }
