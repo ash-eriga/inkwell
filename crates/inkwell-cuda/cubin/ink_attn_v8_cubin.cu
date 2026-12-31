@@ -978,16 +978,23 @@ static AttnV8State g_v8;
 static pthread_mutex_t g_v8_mu = PTHREAD_MUTEX_INITIALIZER;
 
 // Packing scratch is owned per (device, stream) so concurrent launches on
-// different streams never overwrite each other's packed KV. Entries are
-// created on demand and never released (bounded by the stream count).
+// different streams never overwrite each other's packed KV. Each slot carries
+// a disable-timing completion event recorded after its launches so retired
+// streams (via CudaStream::drop) and completed entries can be reclaimed or
+// recycled safely without calling cudaStreamQuery on a destroyed handle.
 constexpr int kMaxWorkspaces = 64;
 struct AttnV8Workspace {
     int device = -1;
     cudaStream_t stream = nullptr;
     int* ptr = nullptr;
+    cudaEvent_t done = nullptr;
     size_t words = 0;
+    bool in_flight = false;
+    bool has_event = false;
+    bool retired = false;
 };
 static AttnV8Workspace g_v8_workspaces[kMaxWorkspaces];
+static int g_v8_live_workspaces = 0;
 
 static int init_locked(bool verbose) {
     if (g_v8.state != 0) return g_v8.state == 1;
@@ -1028,40 +1035,156 @@ static bool env_dp4a_disabled() {
     return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
+static void free_slot_locked(AttnV8Workspace& w) {
+    if (w.ptr != nullptr) {
+        (void)cudaFree(w.ptr);
+        w.ptr = nullptr;
+        __atomic_sub_fetch(&g_v8_live_workspaces, 1, __ATOMIC_RELEASE);
+    }
+    if (w.done != nullptr) {
+        (void)cudaEventDestroy(w.done);
+        w.done = nullptr;
+    }
+    w.device = -1;
+    w.stream = nullptr;
+    w.words = 0;
+    w.in_flight = false;
+    w.has_event = false;
+    w.retired = false;
+}
+
+static void reclaim_retired_locked(int device) {
+    for (int i = 0; i < kMaxWorkspaces; ++i) {
+        AttnV8Workspace& w = g_v8_workspaces[i];
+        if (w.ptr == nullptr || !w.retired || w.device != device) continue;
+        if (!w.in_flight || (w.has_event && cudaEventQuery(w.done) == cudaSuccess)) {
+            free_slot_locked(w);
+        }
+    }
+}
+
 // Caller holds g_v8_mu, which stays held until both kernels for this launch
-// are enqueued: a concurrent resize then cannot free a buffer before its
-// first launch is submitted. Resizing drains only the owning stream.
-static int* ensure_workspace_locked(size_t need_words, cudaStream_t stream, int device) {
+// are enqueued and the completion event is recorded: a concurrent resize or
+// recycle then cannot free or overwrite a buffer before its work is queued.
+static AttnV8Workspace* ensure_workspace_locked(size_t need_words, cudaStream_t stream, int device) {
+    reclaim_retired_locked(device);
     AttnV8Workspace* free_slot = nullptr;
+    AttnV8Workspace* recycle_slot = nullptr;
     for (int i = 0; i < kMaxWorkspaces; ++i) {
         AttnV8Workspace& w = g_v8_workspaces[i];
         if (w.ptr == nullptr) {
             if (free_slot == nullptr) free_slot = &w;
             continue;
         }
-        if (w.device != device || w.stream != stream) continue;
-        if (w.words >= need_words) return w.ptr;
-        if (cudaStreamSynchronize(stream) != cudaSuccess) return nullptr;
-        int* old = w.ptr;
-        w.ptr = nullptr;
-        w.words = 0;
-        (void)cudaFree(old);
-        int* p = nullptr;
-        if (cudaMalloc(&p, need_words * sizeof(int)) != cudaSuccess) return nullptr;
-        w.device = device;
-        w.stream = stream;
-        w.ptr = p;
-        w.words = need_words;
-        return p;
+        if (w.retired || w.device != device) continue;
+        if (w.stream == stream) {
+            if (w.words >= need_words) return &w;
+            if (w.in_flight) {
+                cudaError_t err = w.has_event
+                    ? cudaEventSynchronize(w.done)
+                    : cudaStreamSynchronize(stream);
+                if (err != cudaSuccess) return nullptr;
+            }
+            (void)cudaFree(w.ptr);
+            w.ptr = nullptr;
+            w.words = 0;
+            w.in_flight = false;
+            w.has_event = false;
+            __atomic_sub_fetch(&g_v8_live_workspaces, 1, __ATOMIC_RELEASE);
+            int* p = nullptr;
+            if (cudaMalloc(&p, need_words * sizeof(int)) != cudaSuccess || p == nullptr) {
+                free_slot_locked(w);
+                return nullptr;
+            }
+            if (w.done == nullptr &&
+                cudaEventCreateWithFlags(&w.done, cudaEventDisableTiming) != cudaSuccess) {
+                (void)cudaFree(p);
+                w.done = nullptr;
+                return nullptr;
+            }
+            w.ptr = p;
+            w.words = need_words;
+            __atomic_add_fetch(&g_v8_live_workspaces, 1, __ATOMIC_RELEASE);
+            return &w;
+        }
+        if (!w.in_flight || (w.has_event && cudaEventQuery(w.done) == cudaSuccess)) {
+            if (recycle_slot == nullptr ||
+                (recycle_slot->words < need_words && w.words >= need_words)) {
+                recycle_slot = &w;
+            }
+        }
     }
-    if (free_slot == nullptr) return nullptr;
+    AttnV8Workspace* target = (free_slot != nullptr) ? free_slot : recycle_slot;
+    if (target == nullptr) return nullptr;
+    if (target->ptr != nullptr) {
+        if (target->words >= need_words) {
+            target->stream = stream;
+            target->in_flight = false;
+            target->has_event = false;
+            target->retired = false;
+            return target;
+        }
+        (void)cudaFree(target->ptr);
+        target->ptr = nullptr;
+        target->words = 0;
+        target->in_flight = false;
+        target->has_event = false;
+        target->stream = nullptr;
+        target->retired = false;
+        __atomic_sub_fetch(&g_v8_live_workspaces, 1, __ATOMIC_RELEASE);
+    }
     int* p = nullptr;
-    if (cudaMalloc(&p, need_words * sizeof(int)) != cudaSuccess) return nullptr;
-    free_slot->device = device;
-    free_slot->stream = stream;
-    free_slot->ptr = p;
-    free_slot->words = need_words;
-    return p;
+    if (cudaMalloc(&p, need_words * sizeof(int)) != cudaSuccess || p == nullptr) {
+        free_slot_locked(*target);
+        return nullptr;
+    }
+    if (target->done == nullptr &&
+        cudaEventCreateWithFlags(&target->done, cudaEventDisableTiming) != cudaSuccess) {
+        (void)cudaFree(p);
+        target->done = nullptr;
+        return nullptr;
+    }
+    target->device = device;
+    target->stream = stream;
+    target->ptr = p;
+    target->words = need_words;
+    target->in_flight = false;
+    target->has_event = false;
+    target->retired = false;
+    __atomic_add_fetch(&g_v8_live_workspaces, 1, __ATOMIC_RELEASE);
+    return target;
+}
+
+extern "C" void inkwell_attn_v8_release_stream(void* stream) {
+    if (stream == nullptr) return;
+    if (__atomic_load_n(&g_v8_live_workspaces, __ATOMIC_ACQUIRE) == 0) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    pthread_mutex_lock(&g_v8_mu);
+    reclaim_retired_locked(dev);
+    for (int i = 0; i < kMaxWorkspaces; ++i) {
+        AttnV8Workspace& w = g_v8_workspaces[i];
+        if (w.ptr == nullptr || w.retired || w.device != dev || w.stream != st) continue;
+        if (!w.in_flight) {
+            free_slot_locked(w);
+        } else if (w.has_event) {
+            if (cudaEventQuery(w.done) == cudaSuccess) {
+                free_slot_locked(w);
+            } else {
+                // Keep scratch alive until its completion event signals; clear
+                // stream so a reused cudaStream_t pointer cannot alias it.
+                w.retired = true;
+                w.stream = nullptr;
+            }
+        } else if (cudaStreamSynchronize(st) == cudaSuccess) {
+            free_slot_locked(w);
+        } else {
+            w.retired = true;
+            w.stream = nullptr;
+        }
+    }
+    pthread_mutex_unlock(&g_v8_mu);
 }
 
 extern "C" int inkwell_attn_v8_init() {
@@ -1097,12 +1220,14 @@ extern "C" int inkwell_attn_v8_launch_ex(
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return 0;
     const size_t need_words = static_cast<size_t>(n_kv_head) * n_tiles * kTileWords;
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
     pthread_mutex_lock(&g_v8_mu);
-    int* pack = ensure_workspace_locked(need_words, static_cast<cudaStream_t>(stream), dev);
-    if (pack == nullptr) {
+    AttnV8Workspace* ws = ensure_workspace_locked(need_words, st, dev);
+    if (ws == nullptr) {
         pthread_mutex_unlock(&g_v8_mu);
         return 0;
     }
+    int* pack = ws->ptr;
 
     const __half* kh = static_cast<const __half*>(k);
     const __half* vh = static_cast<const __half*>(v);
@@ -1118,6 +1243,7 @@ extern "C" int inkwell_attn_v8_launch_ex(
         pthread_mutex_unlock(&g_v8_mu);
         return 0;
     }
+    ws->in_flight = true;
 
     const unsigned int gy = static_cast<unsigned int>((C * kGqa + kBm - 1) / kBm);
     void* kp_attn[12] = {
@@ -1132,6 +1258,7 @@ extern "C" int inkwell_attn_v8_launch_ex(
         1u,
         128u, 1u, 1u,
         0u, static_cast<CUstream>(stream), kp_attn, nullptr);
+    ws->has_event = (cudaEventRecord(ws->done, st) == cudaSuccess);
     pthread_mutex_unlock(&g_v8_mu);
     return (r == CUDA_SUCCESS) ? 1 : 0;
 }

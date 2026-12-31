@@ -70,6 +70,7 @@ unsafe extern "C" {
         stream: crate::sys::cudaStream_t,
     );
     pub(super) fn inkwell_attn_v8_init() -> i32;
+    pub(super) fn inkwell_attn_v8_release_stream(stream: crate::sys::cudaStream_t);
     #[allow(clippy::too_many_arguments, reason = "launch ABI mirrors the C signature")]
     pub(super) fn inkwell_attn_v8_launch_ex(
         k: *const u8,

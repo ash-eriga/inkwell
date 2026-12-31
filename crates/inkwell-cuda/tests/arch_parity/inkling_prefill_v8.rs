@@ -330,6 +330,71 @@ fn inkling_prefill_v8_concurrent_streams_are_isolated() {
     });
 }
 
+#[test]
+fn inkling_prefill_v8_stream_churn_reclaims_workspaces() {
+    const CHURN: usize = 80; // > kMaxWorkspaces (64)
+    crate::common::with_ctx(|c: &mut Ctx| {
+        let (rows, pos0, cap) = (1usize, 64usize, 128usize);
+        let q = refops::lcg_f32(601, rows * NH * HEAD_DIM);
+        let k = halves(&refops::lcg_f32(602, HKV * cap * HEAD_DIM));
+        let v = halves(&refops::lcg_f32(603, HKV * cap * HEAD_DIM));
+        let b = make_bias(604, rows, NH, 0.25);
+
+        let kd = c.upload_bytes(&bits_bytes(&k));
+        let vd = c.upload_bytes(&bits_bytes(&v));
+        let qd = c.upload_f32(&q);
+        let bd = c.upload_f32(&b);
+        c.gpu.streams.compute.synchronize().expect("uploads");
+
+        let out_bytes = rows * NH * HEAD_DIM * 4;
+        let out_ref = c.arena.alloc(out_bytes).expect("alloc out_ref");
+        let ok = inkling::prefill_attn_wide_v8(
+            &kd, &vd, &qd, Some(&bd), &out_ref, rows, pos0, NH, cap, 0, SCALE,
+            &c.gpu.streams.compute,
+        )
+        .expect("ref v8 launch");
+        assert!(ok, "ink_attn_v8_cubin must be active");
+        c.gpu.streams.compute.synchronize().expect("ref sync");
+        let want = c.download_f32(out_ref, rows * NH * HEAD_DIM, &c.gpu.streams.compute);
+
+        // Phase 1: synchronized sequential stream churn beyond table capacity.
+        let out_sync = c.arena.alloc(out_bytes).expect("alloc out_sync");
+        for i in 0..CHURN {
+            let s = CudaStream::new().expect("churn sync stream");
+            let ok = inkling::prefill_attn_wide_v8(
+                &kd, &vd, &qd, Some(&bd), &out_sync, rows, pos0, NH, cap, 0, SCALE, &s,
+            )
+            .expect("churn sync v8 launch");
+            assert!(ok, "sync stream {i}: v8 must not fall back after table capacity");
+            s.synchronize().expect("churn sync");
+        }
+        let got_sync = c.download_f32(out_sync, rows * NH * HEAD_DIM, &c.gpu.streams.compute);
+        assert_eq!(got_sync, want, "synced churn output diverged");
+
+        // Phase 2: drop streams without syncing first to exercise event-based retirement.
+        let out_ring = c.arena.alloc(CHURN * out_bytes).expect("alloc out_ring");
+        let mut done_events = Vec::with_capacity(CHURN);
+        for i in 0..CHURN {
+            let s = CudaStream::new().expect("churn retired stream");
+            let dst = out_ring.range(i * out_bytes, out_bytes);
+            let ok = inkling::prefill_attn_wide_v8(
+                &kd, &vd, &qd, Some(&bd), &dst, rows, pos0, NH, cap, 0, SCALE, &s,
+            )
+            .expect("churn retired v8 launch");
+            assert!(ok, "retired stream {i}: v8 must remain active across stream churn");
+            let ev = CudaEvent::dependency().expect("done event");
+            ev.record(&s).expect("record done event");
+            done_events.push(ev);
+        }
+        for (i, ev) in done_events.iter().enumerate() {
+            sys::event_sync(ev.raw()).expect("sync retired event");
+            let dst = out_ring.range(i * out_bytes, out_bytes);
+            let got = c.download_f32(dst, rows * NH * HEAD_DIM, &c.gpu.streams.compute);
+            assert_eq!(got, want, "retired stream {i} output diverged");
+        }
+    });
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn attn_flops(c: usize, pos0: usize, swa_win: usize) -> f64 {
     let mut pairs = 0usize;

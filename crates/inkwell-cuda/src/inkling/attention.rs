@@ -1,4 +1,4 @@
-use super::{AttnStrides, CudaStream, DeviceSlice, EXACT_MAX_NKV, KvFormat, MAX_SPLIT, Result, SPLIT_MIN_NKV, check, dim, inkwell_attn_decode_gqa3_exact, inkwell_attn_decode_reduce, inkwell_attn_decode_splitw, inkwell_attn_v8_init, inkwell_attn_v8_launch_ex, inkwell_flash_prefill_gqa3, inkwell_prefill_attn_wide, inkwell_prefill_attn_wide_fp32, invalid, ptr, split_partials_len};
+use super::{AttnStrides, CudaStream, DeviceSlice, EXACT_MAX_NKV, KvFormat, MAX_SPLIT, Result, SPLIT_MIN_NKV, check, dim, inkwell_attn_decode_gqa3_exact, inkwell_attn_decode_reduce, inkwell_attn_decode_splitw, inkwell_attn_v8_init, inkwell_attn_v8_launch_ex, inkwell_attn_v8_release_stream, inkwell_flash_prefill_gqa3, inkwell_prefill_attn_wide, inkwell_prefill_attn_wide_fp32, invalid, ptr, split_partials_len};
 
 /// Exact single-block GQA3 decode: one CTA per KV head scores the whole window
 /// in f32 and softmaxes it exactly, then applies it to V.
@@ -305,6 +305,13 @@ pub fn flash_prefill_gqa3(
 pub fn attn_v8_init() -> bool {
     // SAFETY: only loads the embedded cubin and resolves function handles.
     unsafe { inkwell_attn_v8_init() == 1 }
+}
+
+/// Release or retire any PascalAttention v8 packing workspace owned by `stream`.
+pub(crate) fn release_attn_v8_stream(stream: crate::sys::cudaStream_t) {
+    // SAFETY: safe for any CUDA stream handle about to be destroyed; never
+    // frees in-flight scratch before its recorded completion event signals.
+    unsafe { inkwell_attn_v8_release_stream(stream) };
 }
 
 /// Exact FP32 64x64-tiled prefill attention baseline (`pf_attn_wide_kernel`).
