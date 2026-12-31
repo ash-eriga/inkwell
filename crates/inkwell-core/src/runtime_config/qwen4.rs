@@ -43,6 +43,20 @@ fn rolling_residency_is_kept_by_default_and_can_be_disabled() {
 }
 
 #[test]
+fn session_stash_is_opt_in_and_strictly_boolean() {
+    use super::RuntimeConfig;
+    let key = "INKWELL_Q4_SESSION_STASH";
+    let defaults = RuntimeConfig::from_pairs([] as [(&str, &str); 0]).unwrap();
+    assert!(!defaults.qwen4().residency_policy.session_stash);
+    for (raw, expected) in [("0", false), ("1", true)] {
+        let runtime = RuntimeConfig::from_pairs([(key, raw)]).unwrap();
+        assert_eq!(runtime.qwen4().residency_policy.session_stash, expected);
+    }
+    let err = RuntimeConfig::from_pairs([(key, "yes")]).expect_err("malformed switch").to_string();
+    assert!(err.contains(key));
+}
+
+#[test]
 fn draft_probability_bounds() {
     use super::RuntimeConfig;
     let key = "INKWELL_Q4_MTP_MIN_PROB";
@@ -64,6 +78,9 @@ pub struct Qwen4ResidencyPolicy {
     /// Keep rolling bank residency across sequences (default on; set
     /// `INKWELL_Q4_KEEP_RESIDENCY=0` to clear rolling slots on reset).
     pub keep_residency: bool,
+    /// Keep a host copy of a long session while an unrelated request runs
+    /// (default off; set `INKWELL_Q4_SESSION_STASH=1` to enable).
+    pub session_stash: bool,
 }
 
 /// Telemetry switches.
@@ -166,6 +183,7 @@ pub(super) fn parse(input: &Inputs) -> Result<Qwen4ConfigPolicy> {
                     no_dp: present("INKWELL_Q4_NO_DP"),
                     keep_residency: !present("INKWELL_Q4_KEEP_RESIDENCY")
                         || input.switch("INKWELL_Q4_KEEP_RESIDENCY")?,
+                    session_stash: input.switch("INKWELL_Q4_SESSION_STASH")?,
                 },
                 mtp_policy: Qwen4MtpPolicy {
                     reclaim_mtp: present("INKWELL_Q4_RECLAIM_MTP"),

@@ -147,12 +147,15 @@ impl Plan {
         Ok(())
     }
 
-    pub(super) fn ensure_host_kv(&mut self, end: usize, sources: &super::ExpertSources) -> Result<()> {
+    pub(super) fn ensure_host_kv(
+        &mut self, end: usize, sources: &super::ExpertSources,
+        stash: &mut Option<super::stash::SessionStash>,
+    ) -> Result<()> {
         if self.kv_ram_work.is_none() || end <= self.kv_ram_rows { return Ok(()); }
         let end = kv_ram::host_tile_end(end, self.ctx_cap);
         let layers = self.attn.iter().flatten().count();
         let growth = (end - self.kv_ram_rows) * layers * k::KV_NVFP4_CELL_BYTES;
-        sources.make_room_for_kv(growth)?;
+        sources.make_room_for_kv(growth, stash)?;
         for ram in self.attn.iter_mut().flatten().filter_map(|at| at.kv_ram.as_mut()) {
             ram.bytes.commit(self.kv_ram_rows, end);
         }

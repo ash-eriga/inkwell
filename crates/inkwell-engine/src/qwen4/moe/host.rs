@@ -1,4 +1,5 @@
 use super::{TensorEntry, Weights, Result, fill_block, ModelDir, Error};
+use crate::qwen4::stash::{free_until, SessionStash};
 
 /// Per-layer routed-expert tensors, cached for the demand fills.
 #[derive(Debug)]
@@ -129,6 +130,12 @@ pub(in crate::qwen4) fn mem_available() -> usize {
         .saturating_mul(1024)
 }
 
+/// Host bytes that must stay available to other processes.
+pub(in crate::qwen4) fn host_reserve() -> Result<usize> {
+    let runtime = inkwell_core::runtime_config::RuntimeConfig::global()?;
+    Ok(runtime.resources().host_ram_reserve_mib.saturating_mul(MIB))
+}
+
 impl ExpertSources {
     pub(in crate::qwen4) fn smart_enabled(&self) -> bool {
         self.smart.is_some()
@@ -199,19 +206,23 @@ impl ExpertSources {
         }
     }
 
-    pub(in crate::qwen4) fn make_room_for_kv(&self, bytes: usize) -> Result<()> {
-        let reserve = inkwell_core::runtime_config::RuntimeConfig::global()?
-            .resources().host_ram_reserve_mib.saturating_mul(MIB);
-        let needed = reserve.saturating_add(bytes);
-        let avail = mem_available();
-        if avail >= needed { return Ok(()); }
-        if let Some(cache) = &self.smart {
-            cache.lock().expect("smart cache poisoned").reclaim_bytes(needed - avail);
-            if mem_available() >= needed { return Ok(()); }
-        }
+    /// Free host RAM until `bytes` more fit above the reserve, dropping the
+    /// stashed session before evicting any cached expert. Returns whether
+    /// they fit.
+    pub(in crate::qwen4) fn make_room(&self, bytes: usize, stash: &mut Option<SessionStash>) -> Result<bool> {
+        let needed = host_reserve()?.saturating_add(bytes);
+        Ok(free_until(needed, stash, mem_available, |deficit| {
+            if let Some(cache) = &self.smart {
+                cache.lock().expect("smart cache poisoned").reclaim_bytes(deficit);
+            }
+        }))
+    }
+
+    pub(in crate::qwen4) fn make_room_for_kv(&self, bytes: usize, stash: &mut Option<SessionStash>) -> Result<()> {
+        if self.make_room(bytes, stash)? { return Ok(()); }
         Err(inkwell_core::Error::Invalid(format!(
             "cannot grow NVFP4 RAM KV by {} MiB while preserving the {} MiB host reserve",
-            bytes.div_ceil(MIB), reserve / MIB,
+            bytes.div_ceil(MIB), host_reserve()? / MIB,
         )))
     }
 
