@@ -2348,10 +2348,11 @@ fn attn_v8_stream_churn_reclaims_workspaces() {
 
 #[test]
 #[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
-fn attn_v8_capture_defers_retired_workspace_reclaim() {
-    const SLOTS: usize = 2048;
+fn attn_v8_capture_fallback_safe_after_growth() {
+    const SLOTS: usize = 512;
     const ROWS: usize = 64;
-    const POS0: usize = 1984;
+    const POS0_SMALL: usize = 192; // T_kv = 256 (1 tile)
+    const POS0_LARGE: usize = 448; // T_kv = 512 (2 tiles -> grows & frees 1-tile workspace)
     let expect_ring = v8_pascal_device() && std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none();
     if expect_ring {
         assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
@@ -2368,42 +2369,83 @@ fn attn_v8_capture_defers_retired_workspace_reclaim() {
         let idd = ctx.arena.alloc(ROWS * DP4A_STRIDE * 4).expect("ids");
         let cd = ctx.arena.alloc(ROWS * 4).expect("counts");
         let out_bytes = ROWS * DP4A_ROW * 4;
+        let out_ref = ctx.arena.alloc(out_bytes).expect("out ref");
         let out_warm = ctx.arena.alloc(out_bytes).expect("out warm");
         let out_cap = ctx.arena.alloc(out_bytes).expect("out cap");
+        let out_grow = ctx.arena.alloc(out_bytes).expect("out grow");
         let out_ret = ctx.arena.alloc(out_bytes).expect("out ret");
-        let launch = |out: &DeviceSlice, st: &inkwell_cuda::CudaStream| -> inkwell_core::Result<()> {
-            if expect_ring {
-                let ok = q::attn_v8_dense_nvfp4(&kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, st)?;
-                assert!(ok, "expected PascalAttention v8 Ring dispatch");
-            } else {
-                q::attn_dp4a_nvfp4_rows(&kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st)?;
-            }
-            Ok(())
+        let launch_ring = |out: &DeviceSlice, pos0: usize, st: &inkwell_cuda::CudaStream| {
+            let ok = q::attn_v8_dense_nvfp4(&kv, &idd, &cd, &qd, &gd, out, pos0, ROWS, st)
+                .expect("attn_v8_dense_nvfp4");
+            assert!(ok, "expected PascalAttention v8 Ring dispatch at pos0={pos0}");
         };
 
-        // Warm the capture stream so it owns a reusable workspace before capture.
+        // Reference output from the capture-safe clang fallback at 256 KV positions.
         let cap_st = inkwell_cuda::CudaStream::new().expect("capture stream");
-        launch(&out_warm, &cap_st).expect("warm launch");
-        let want = ctx.download_f32(out_warm, ROWS * DP4A_ROW, &cap_st);
+        q::attn_dp4a_nvfp4_rows_clang(
+            &kv, &idd, &cd, &qd, &gd, &out_ref, POS0_SMALL, ROWS, ROWS, &cap_st,
+        )
+        .expect("clang reference launch");
+        let want = ctx.download_f32(out_ref, ROWS * DP4A_ROW, &cap_st);
+
+        // (a) Warm Ring at 256 KV positions so cap_st owns a 1-tile workspace.
+        if expect_ring {
+            launch_ring(&out_warm, POS0_SMALL, &cap_st);
+        } else {
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd, &cd, &qd, &gd, &out_warm, POS0_SMALL, ROWS, ROWS, &cap_st,
+            )
+            .expect("warm fallback launch");
+        }
+        cap_st.synchronize().expect("warm sync");
 
         // Queue work on a second stream and drop it in flight so its slot is retired,
         // then wait on its completion event so the retired slot's event has signaled
         // before entering graph capture.
         let retired_st = inkwell_cuda::CudaStream::new().expect("retired stream");
         for _ in 0..8 {
-            launch(&out_ret, &retired_st).expect("retired stream launch");
+            if expect_ring {
+                launch_ring(&out_ret, POS0_SMALL, &retired_st);
+            } else {
+                q::attn_dp4a_nvfp4_rows(
+                    &kv, &idd, &cd, &qd, &gd, &out_ret, POS0_SMALL, ROWS, ROWS, &retired_st,
+                )
+                .expect("retired fallback launch");
+            }
         }
         let ret_ev = inkwell_cuda::CudaEvent::dependency().expect("retired done event");
         ret_ev.record(&retired_st).expect("record retired done event");
         drop(retired_st);
         ret_ev.synchronize().expect("wait for retired slot event to signal");
 
-        // Capture must not call cudaFree on the signaled retired slot.
-        let graph = inkwell_cuda::Graph::capture(&cap_st, || launch(&out_cap, &cap_st))
-            .expect("graph capture with signaled retired workspace");
+        // (b) Capture at 256 positions: Ring must decline (no workspace reclaim, no
+        // dynamic scratch pointer baked into the graph) and production dispatch must
+        // capture safely via the clang fallback while a retired slot is pending.
+        let graph = inkwell_cuda::Graph::capture(&cap_st, || {
+            let launched =
+                q::attn_v8_dense_nvfp4(&kv, &idd, &cd, &qd, &gd, &out_cap, POS0_SMALL, ROWS, &cap_st)?;
+            assert!(!launched, "Ring must decline during stream capture");
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd, &cd, &qd, &gd, &out_cap, POS0_SMALL, ROWS, ROWS, &cap_st,
+            )
+        })
+        .expect("graph capture with signaled retired workspace");
+
+        // (c) Uncaptured 512-position launch on the same stream grows & frees the old workspace.
+        if expect_ring {
+            launch_ring(&out_grow, POS0_LARGE, &cap_st);
+        } else {
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd, &cd, &qd, &gd, &out_grow, POS0_LARGE, ROWS, ROWS, &cap_st,
+            )
+            .expect("grow fallback launch");
+        }
+        cap_st.synchronize().expect("grow sync");
+
+        // (d) Replay the captured graph and verify exact numerical parity.
         graph.launch(&cap_st).expect("graph launch");
         let got = ctx.download_f32(out_cap, ROWS * DP4A_ROW, &cap_st);
-        assert_close_bits(&want, &got, "captured ring replay");
+        assert_close_bits(&want, &got, "captured fallback replay after growth");
     });
 }
 

@@ -1802,9 +1802,11 @@ static bool stream_is_capturing(cudaStream_t st) {
 }
 
 static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st, bool capturing) {
-    if (!capturing) {
-        reclaim_retired_locked(dev);
-    }
+    // Never bind stream-table scratch pointers into a CUDA graph: a later
+    // uncaptured launch on the same stream can grow and cudaFree them, and
+    // callers must also avoid event queries / frees / allocs during capture.
+    if (capturing) return nullptr;
+    reclaim_retired_locked(dev);
     Q4V8Workspace* free_slot = nullptr;
     Q4V8Workspace* recycle_slot = nullptr;
     for (int i = 0; i < Q4V8_MAX_WS; ++i) {
@@ -1816,7 +1818,6 @@ static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st
         if (w.retired || w.dev != dev) continue;
         if (w.stream == st) {
             if (w.bytes >= need) return &w;
-            if (capturing) return nullptr;
             if (w.in_flight) {
                 cudaError_t err = w.has_event
                     ? cudaEventSynchronize(w.done)
@@ -1847,7 +1848,6 @@ static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st
             __atomic_add_fetch(&g_ws_live, 1, __ATOMIC_RELEASE);
             return &w;
         }
-        if (capturing) continue;
         if (!w.in_flight || (w.has_event && cudaEventQuery(w.done) == cudaSuccess)) {
             if (recycle_slot == nullptr ||
                 (recycle_slot->bytes < need && w.bytes >= need)) {
@@ -1855,7 +1855,6 @@ static Q4V8Workspace* get_workspace_locked(int dev, size_t need, cudaStream_t st
             }
         }
     }
-    if (capturing) return nullptr;
     // Check capacity and recycle completed slots BEFORE calling cudaMalloc.
     Q4V8Workspace* target = (free_slot != nullptr) ? free_slot : recycle_slot;
     if (target == nullptr) return nullptr;
