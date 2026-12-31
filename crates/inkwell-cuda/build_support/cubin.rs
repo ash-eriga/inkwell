@@ -115,22 +115,6 @@ pub(super) const NVCC_JOBS: &[NvccJob] = &[
     ("exl3_aux_cubin.cu", "-c", "exl3_aux_host.o", false),
 ];
 
-/// Call `run` once per item on at most `workers` threads. A panic in any call
-/// fails the build after the running calls finish.
-#[cfg(test)]
-pub(super) fn parallel<T: Sync>(items: &[T], workers: usize, run: impl Fn(&T) + Sync) {
-    let next = super::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..workers.clamp(1, items.len().max(1)) {
-            scope.spawn(|| {
-                while let Some(item) = items.get(next.fetch_add(1, super::Ordering::SeqCst)) {
-                    run(item);
-                }
-            });
-        }
-    });
-}
-
 /// Cargo's `-j` limit, or one worker when Cargo does not pass it.
 pub(super) fn build_jobs() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -165,8 +149,7 @@ fn parse_jobserver_auth(makeflags: &str) -> Option<JobserverAuth> {
 #[cfg(target_os = "linux")]
 mod sys {
     pub(super) const F_GETFD: i32 = 1;
-    pub(super) const F_GETFL: i32 = 3;
-    pub(super) const F_SETFL: i32 = 4;
+    pub(super) const F_DUPFD_CLOEXEC: i32 = 1030;
     pub(super) const O_NONBLOCK: i32 = 0o4000;
     pub(super) const POLLIN: i16 = 0x1;
 
@@ -182,12 +165,190 @@ mod sys {
         pub(super) fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
         pub(super) fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
         pub(super) fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+        pub(super) fn close(fd: i32) -> i32;
+    }
+
+    pub(super) fn dup_cloexec(fd: i32) -> Option<i32> {
+        // SAFETY: `F_DUPFD_CLOEXEC` only duplicates an open descriptor with FD_CLOEXEC
+        // on the new descriptor; it never mutates open-file-description flags (O_NONBLOCK).
+        let dup = unsafe { fcntl(fd, F_DUPFD_CLOEXEC, 0) };
+        (dup >= 0).then_some(dup)
+    }
+
+    pub(super) fn poll_readable(fd: i32) -> bool {
+        let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+        loop {
+            // SAFETY: `pfd` points to a valid single `PollFd` entry.
+            let rc = unsafe { poll(&mut pfd, 1, 0) };
+            if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return rc > 0 && (pfd.revents & POLLIN) != 0;
+        }
+    }
+
+    pub(super) fn read_token(fd: i32) -> Option<u8> {
+        let mut byte = 0u8;
+        loop {
+            // SAFETY: `byte` is a valid 1-byte buffer and `fd` is open.
+            let n = unsafe { read(fd, (&mut byte as *mut u8).cast(), 1) };
+            if n == 1 {
+                return Some(byte);
+            }
+            if n == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+    }
+
+    pub(super) fn write_token(fd: i32, byte: u8) {
+        loop {
+            // SAFETY: `fd` stays open while the caller's token guard or `PipeShared` lives.
+            let written = unsafe { write(fd, (&byte as *const u8).cast(), 1) };
+            if written == 1 {
+                return;
+            }
+            if written == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PipeFds {
+    read_fd: i32,
+    write_fd: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PipeFds {
+    fn drop(&mut self) {
+        // SAFETY: `PipeFds` owns these duplicated descriptors exclusively.
+        unsafe {
+            sys::close(self.read_fd);
+            sys::close(self.write_fd);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct PipeState {
+    busy: bool,
+    waiting: bool,
+    dropped: bool,
+    ready: Option<u8>,
+}
+
+#[cfg(target_os = "linux")]
+struct PipeShared {
+    fds: PipeFds,
+    lock: std::sync::Mutex<PipeState>,
+    cvar: std::sync::Condvar,
+}
+
+#[cfg(target_os = "linux")]
+struct PipeClient(std::sync::Arc<PipeShared>);
+
+#[cfg(target_os = "linux")]
+impl PipeClient {
+    fn new(read_fd: i32, write_fd: i32) -> Option<Self> {
+        let dup_r = sys::dup_cloexec(read_fd)?;
+        let Some(dup_w) = sys::dup_cloexec(write_fd) else {
+            // SAFETY: `dup_r` was just created by `dup_cloexec` and has no other owner.
+            unsafe { sys::close(dup_r) };
+            return None;
+        };
+        Some(Self(std::sync::Arc::new(PipeShared {
+            fds: PipeFds { read_fd: dup_r, write_fd: dup_w },
+            lock: std::sync::Mutex::new(PipeState::default()),
+            cvar: std::sync::Condvar::new(),
+        })))
+    }
+
+    fn try_acquire(&self) -> Option<(i32, u8)> {
+        {
+            let mut state = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(byte) = state.ready.take() {
+                return Some((self.0.fds.write_fd, byte));
+            }
+            if state.busy || !sys::poll_readable(self.0.fds.read_fd) {
+                return None;
+            }
+            state.busy = true;
+            state.waiting = true;
+        }
+        let shared = std::sync::Arc::clone(&self.0);
+        // Run the blocking 1-byte read on a helper thread so we never call
+        // F_SETFL(O_NONBLOCK) on the inherited pipe's shared open file description.
+        let spawned = std::thread::Builder::new().name("jobserver-read".to_owned()).spawn(move || {
+            let token = sys::read_token(shared.fds.read_fd);
+            let return_byte = {
+                let mut state = shared.lock.lock().unwrap_or_else(|e| e.into_inner());
+                let return_byte = match token {
+                    Some(byte) if state.waiting && !state.dropped => {
+                        state.waiting = false;
+                        state.ready = Some(byte);
+                        None
+                    }
+                    Some(byte) => Some(byte),
+                    None => {
+                        state.waiting = false;
+                        None
+                    }
+                };
+                if return_byte.is_none() {
+                    state.busy = false;
+                    shared.cvar.notify_all();
+                }
+                return_byte
+            };
+            if let Some(byte) = return_byte {
+                sys::write_token(shared.fds.write_fd, byte);
+                let mut state = shared.lock.lock().unwrap_or_else(|e| e.into_inner());
+                state.busy = false;
+                shared.cvar.notify_all();
+            }
+        });
+        if spawned.is_err() {
+            let mut state = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+            state.busy = false;
+            state.waiting = false;
+            return None;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let mut state = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while state.busy {
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            let (next, _) = self.0.cvar.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner());
+            state = next;
+        }
+        state.waiting = false;
+        state.ready.take().map(|byte| (self.0.fds.write_fd, byte))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PipeClient {
+    fn drop(&mut self) {
+        let mut state = self.0.lock.lock().unwrap_or_else(|e| e.into_inner());
+        state.dropped = true;
+        state.waiting = false;
+        if let Some(byte) = state.ready.take() {
+            drop(state);
+            sys::write_token(self.0.fds.write_fd, byte);
+        }
     }
 }
 
 enum JobserverKind {
     #[cfg(target_os = "linux")]
-    Pipe { read_fd: i32, write_fd: i32 },
+    Pipe(PipeClient),
     #[cfg(target_os = "linux")]
     Fifo(fs::File),
 }
@@ -210,17 +371,7 @@ pub(super) struct JobserverToken<'a> {
 #[cfg(target_os = "linux")]
 impl Drop for JobserverToken<'_> {
     fn drop(&mut self) {
-        // SAFETY: `write_fd` stays open while the borrowed `Jobserver` lives.
-        loop {
-            let written = unsafe { sys::write(self.write_fd, (&self.byte as *const u8).cast(), 1) };
-            if written == 1 {
-                return;
-            }
-            if written == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
-        }
+        sys::write_token(self.write_fd, self.byte);
     }
 }
 
@@ -242,7 +393,10 @@ impl Jobserver {
                     let valid = unsafe {
                         sys::fcntl(read_fd, sys::F_GETFD) != -1 && sys::fcntl(write_fd, sys::F_GETFD) != -1
                     };
-                    valid.then_some(Self { kind: JobserverKind::Pipe { read_fd, write_fd } })
+                    valid
+                        .then(|| PipeClient::new(read_fd, write_fd))
+                        .flatten()
+                        .map(|pipe| Self { kind: JobserverKind::Pipe(pipe) })
                 }
                 JobserverAuth::Fifo(path) => {
                     use std::os::unix::fs::OpenOptionsExt;
@@ -267,71 +421,18 @@ impl Jobserver {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::io::AsRawFd;
-            let (read_fd, write_fd, is_pipe) = match &self.kind {
-                JobserverKind::Pipe { read_fd, write_fd } => (*read_fd, *write_fd, true),
+            let (write_fd, byte) = match &self.kind {
+                JobserverKind::Pipe(pipe) => pipe.try_acquire()?,
                 JobserverKind::Fifo(file) => {
                     let fd = file.as_raw_fd();
-                    (fd, fd, false)
+                    (fd, sys::read_token(fd)?)
                 }
             };
-            // Check readiness before touching O_NONBLOCK so an empty shared pipe
-            // never has its open-file-description flags modified.
-            let mut pfd = sys::PollFd { fd: read_fd, events: sys::POLLIN, revents: 0 };
-            // SAFETY: `pfd` points to a valid single `PollFd` entry.
-            let ready = loop {
-                let rc = unsafe { sys::poll(&mut pfd, 1, 0) };
-                if rc == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break rc;
-            };
-            if ready <= 0 || (pfd.revents & sys::POLLIN) == 0 {
-                return None;
-            }
-            struct RestoreFlags {
-                fd: i32,
-                flags: i32,
-            }
-            impl Drop for RestoreFlags {
-                fn drop(&mut self) {
-                    // SAFETY: restoring previously retrieved file status flags on an open fd.
-                    unsafe { sys::fcntl(self.fd, sys::F_SETFL, self.flags) };
-                }
-            }
-            let _restore = if is_pipe {
-                // SAFETY: `F_GETFL` reads flags on an open fd.
-                let flags = unsafe { sys::fcntl(read_fd, sys::F_GETFL) };
-                if flags == -1 {
-                    return None;
-                }
-                if (flags & sys::O_NONBLOCK) == 0 {
-                    // SAFETY: temporarily enabling O_NONBLOCK prevents blocking if a sibling races us.
-                    if unsafe { sys::fcntl(read_fd, sys::F_SETFL, flags | sys::O_NONBLOCK) } == -1 {
-                        return None;
-                    }
-                    Some(RestoreFlags { fd: read_fd, flags })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let mut byte = 0u8;
-            loop {
-                // SAFETY: `byte` is a valid 1-byte buffer and `read_fd` is open and non-blocking.
-                let n = unsafe { sys::read(read_fd, (&mut byte as *mut u8).cast(), 1) };
-                if n == 1 {
-                    return Some(JobserverToken {
-                        write_fd,
-                        byte,
-                        _owner: std::marker::PhantomData,
-                    });
-                }
-                if n == -1 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return None;
-            }
+            Some(JobserverToken {
+                write_fd,
+                byte,
+                _owner: std::marker::PhantomData,
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
