@@ -216,4 +216,17 @@ void inkwell_qwen4_attn_nvfp4_rows(const void*, const int*, const int*, const fl
 void inkwell_qwen4_attn_online_nvfp4_rows(const void*, const int*, const int*, const float*, const float*,
                                         float*, int, int, void*);
 
+// Int8 dp4a prefill attention (kernels/qwen4/qwen4_attn_dp4a.cu), approximating
+// the online kernels above. Rows [0, dense) attend the causal cells
+// 0..pos0+row and ignore `ids`/`counts`; rows [dense, rows) attend
+// ids[row * 2056 ..][0 .. counts[row]), skipping cells outside [0, slots) and,
+// for FP16, cells past the row's own position. `gate` is already sigmoided.
+// `kv`, `ids`, `q`, `gate` and `out` are 16-byte aligned.
+void inkwell_qwen4_attn_dp4a_nvfp4_rows(const void* slab, const int* ids, const int* counts,
+                                        const float* q, const float* gate, float* out, int pos0,
+                                        int dense, int rows, int slots, void* stream);
+void inkwell_qwen4_attn_dp4a_fp16_rows(const void* kv, const int* ids, const int* counts,
+                                       const float* q, const float* gate, float* out, int pos0,
+                                       int dense, int rows, int slots, void* stream);
+
 }  // extern "C"

@@ -88,7 +88,44 @@ pub fn attn_nvfp4_rows(
         return Err(Error::Invalid("invalid NVFP4 split attention geometry".into()));
     }
     let slots = nvfp4_attention_capacity(slab, slot_ids, counts, [q, gate, out], rows)?;
+    let r = dim(ctx, "rows", rows)?;
+    let sc = dim(ctx, "split cap", split_cap)?;
     // SAFETY: all planes are sized and aligned; the kernels bound counts and slots.
+    unsafe {
+        if super::attn_v8::dp4a_enabled()
+            && super::attn_v8::decode_nvfp4(
+                slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(),
+                counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+                scratch.as_f32(), slots, r, sc, stream,
+            )
+        {
+            return check(ctx);
+        }
+        inkwell_qwen4_attn_nvfp4_rows(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
+            counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),
+            scratch.as_f32(), slots, r, sc, stream.raw());
+    }
+    check(ctx)
+}
+
+/// Exact FP32 split-K NVFP4 attention (bypasses the PascalAttention v8 cubin).
+///
+/// # Errors
+/// Invalid extents, alignment, or a CUDA launch failure.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn attn_nvfp4_rows_fp32(
+    slab: &DeviceSlice, slot_ids: &DeviceSlice, counts: &DeviceSlice, q: &DeviceSlice,
+    gate: &DeviceSlice, out: &DeviceSlice, scratch: &DeviceSlice, rows: usize,
+    split_cap: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "attn_nvfp4_rows_fp32";
+    if !(1..=8).contains(&rows) || !matches!(split_cap, 4 | 8 | 32)
+        || !nvfp4_extent(scratch, rows * N_HEAD * split_cap * (HEAD_DIM + 2) * 4, 4)
+    {
+        return Err(Error::Invalid("invalid NVFP4 split attention geometry".into()));
+    }
+    let slots = nvfp4_attention_capacity(slab, slot_ids, counts, [q, gate, out], rows)?;
     unsafe {
         inkwell_qwen4_attn_nvfp4_rows(slab.as_const_ptr(), slot_ids.as_const_ptr().cast(),
             counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(), out.as_f32(),

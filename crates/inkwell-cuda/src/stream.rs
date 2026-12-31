@@ -59,7 +59,9 @@ impl Default for CudaStream {
 
 impl Drop for CudaStream {
     fn drop(&mut self) {
-        // SAFETY: the stream is owned; the driver drains it on destroy.
+        crate::qwen4::release_attn_v8_stream(self.raw);
+        // SAFETY: the stream is owned; pending v8 scratch is retired via
+        // completion event before destroying the handle.
         unsafe { sys::stream_destroy(self.raw) };
     }
 }

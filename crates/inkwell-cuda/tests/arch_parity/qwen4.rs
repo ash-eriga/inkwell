@@ -35,7 +35,7 @@ use inkwell_cuda::qwen4::{
     self as q, CellList, DeltaRows, NormGate, NormReduce, QkPitches, RouterGate,
 };
 use crate::refops::qwen4 as rq;
-use crate::refops::{f64_to_f16, lcg_f32};
+use crate::refops::{f16_to_f64, f64_to_f16, lcg_f32};
 use inkwell_cuda::DeviceSlice;
 
 const N_EMBD: usize = q::N_EMBD;
@@ -1798,6 +1798,839 @@ fn nvfp4_attention_matches_decoded_reference() {
             q::attn_online_nvfp4_rows(&slab, &di, &counts, &dq, &dg, &out, rows, st).unwrap();
             let got = c.download_f32(out, rows * G, st);
             assert_parity(&reference[..rows * G], &got, "NVFP4 online");
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// int8 dp4a prefill attention
+// ---------------------------------------------------------------------------
+
+const DP4A_SLOTS: usize = 128;
+const DP4A_STRIDE: usize = 2056;
+const DP4A_ROW: usize = NQH * DH;
+
+#[derive(Clone, Copy)]
+enum KvFormat {
+    Fp16,
+    Nvfp4,
+}
+
+#[derive(Clone, Copy)]
+enum KvContent {
+    /// Uniform K and V: a flat softmax.
+    Plain,
+    /// `50 K[0]`, `5 V[0]`: cell 0 takes nearly all or none of each query.
+    Sink,
+    /// `50 K[0]` with `V = 2`: any softmax mass lost to rounding shows directly.
+    ConstVSink,
+}
+
+struct Dp4aCase {
+    what: &'static str,
+    pos0: usize,
+    dense: usize,
+    rows: usize,
+}
+
+/// `[slot][K0 K1]` and `[slot][V0 V1]` planes.
+fn dp4a_content(content: KvContent) -> (Vec<f32>, Vec<f32>) {
+    let cell = NKVH * DH;
+    let mut k = lcg_f32(201, DP4A_SLOTS * cell);
+    let mut v = lcg_f32(203, DP4A_SLOTS * cell);
+    if !matches!(content, KvContent::Plain) {
+        for x in &mut k[..cell] {
+            *x *= 50.0;
+        }
+    }
+    match content {
+        KvContent::Plain => {}
+        KvContent::Sink => {
+            for x in &mut v[..cell] {
+                *x *= 5.0;
+            }
+        }
+        KvContent::ConstVSink => v.fill(2.0),
+    }
+    (k, v)
+}
+
+/// The packed cache and the exact values it stores, as `[slot][K0 K1 V0 V1]`.
+fn dp4a_cache(format: KvFormat, k: &[f32], v: &[f32]) -> (Vec<u8>, Vec<f64>) {
+    let cell = NKVH * DH;
+    let mut packed = Vec::new();
+    let mut exact = Vec::with_capacity(2 * k.len());
+    for (k, v) in k.chunks_exact(cell).zip(v.chunks_exact(cell)) {
+        match format {
+            KvFormat::Fp16 => {
+                for plane in [k, v] {
+                    packed.extend(f16_bytes(plane));
+                    exact.extend(plane.iter().map(|&x| f16_to_f64(f16_bits(x))));
+                }
+            }
+            KvFormat::Nvfp4 => {
+                let bytes = nv_golden(k, v);
+                for plane in 0..2 {
+                    for ch in 0..cell {
+                        let code = (bytes[plane * 256 + ch / 2] >> (4 * (ch & 1))) & 15;
+                        let mag = [0., 0.5, 1., 1.5, 2., 3., 4., 6.][usize::from(code & 7)];
+                        let scale = f64::from(nv_scale(bytes[512 + plane * 32 + ch / 16]));
+                        exact.push(if code & 8 == 0 { mag * scale } else { -mag * scale });
+                    }
+                }
+                packed.extend(bytes);
+            }
+        }
+    }
+    (packed, exact)
+}
+
+/// Per-row lists with `-1` and past-the-slab holes. The entries beyond each count
+/// name a real cell, so reading past a count is visible. The final sparse row is
+/// all holes; one row's count exceeds the stride and must be clamped.
+fn dp4a_lists(case: &Dp4aCase) -> (Vec<i32>, Vec<i32>) {
+    let mut ids = vec![0i32; case.rows * DP4A_STRIDE];
+    let mut counts = vec![-1i32; case.rows];
+    for r in case.dense..case.rows {
+        let i = r - case.dense;
+        let count: usize = if i == 5 { 4000 } else { [1, 16, 17, 100, 128][i % 5] };
+        counts[r] = count as i32;
+        let all_holes = r + 1 == case.rows;
+        for j in 0..count.min(DP4A_STRIDE) {
+            ids[r * DP4A_STRIDE + j] = if all_holes || j % 9 == 4 {
+                -1
+            } else if j == 3 {
+                0
+            } else if j % 31 == 7 {
+                (DP4A_SLOTS + j) as i32
+            } else {
+                ((j * 13 + r * 7) % DP4A_SLOTS) as i32
+            };
+        }
+    }
+    (ids, counts)
+}
+
+/// `gate * softmax(q k^T / 16) v` in f64 over the values the cache stores.
+fn dp4a_reference(
+    format: KvFormat, case: &Dp4aCase, exact: &[f64], q: &[f32], gate: &[f32], ids: &[i32],
+    counts: &[i32],
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(case.rows * DP4A_ROW);
+    for r in 0..case.rows {
+        let causal = case.pos0 + r + 1;
+        let cells: Vec<usize> = if r < case.dense {
+            (0..causal).collect()
+        } else {
+            // NVFP4 lists name slab slots, which carry no position to bound.
+            let end = match format {
+                KvFormat::Fp16 => causal.min(DP4A_SLOTS),
+                KvFormat::Nvfp4 => DP4A_SLOTS,
+            };
+            let count = (counts[r] as usize).min(DP4A_STRIDE);
+            ids[r * DP4A_STRIDE..r * DP4A_STRIDE + count]
+                .iter()
+                .filter_map(|&id| usize::try_from(id).ok().filter(|&id| id < end))
+                .collect()
+        };
+        for h in 0..NQH {
+            let at = r * DP4A_ROW + h * DH;
+            let ch = h / (NQH / NKVH) * DH;
+            let query = &q[at..at + DH];
+            let logits: Vec<f64> = cells
+                .iter()
+                .map(|&cell| {
+                    let key = &exact[cell * 4 * DH + ch..][..DH];
+                    let dot: f64 = query.iter().zip(key).map(|(&a, &b)| f64::from(a) * b).sum();
+                    dot * f64::from(q::ATTN_SCALE)
+                })
+                .collect();
+            let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut mass = 0f64;
+            let mut acc = [0f64; DH];
+            for (&cell, &logit) in cells.iter().zip(&logits) {
+                let w = (logit - max).exp();
+                mass += w;
+                let value = &exact[(cell * 4 + NKVH) * DH + ch..][..DH];
+                for (a, &x) in acc.iter_mut().zip(value) {
+                    *a += w * x;
+                }
+            }
+            out.extend(acc.iter().zip(&gate[at..at + DH]).map(|(&a, &g)| {
+                if mass > 0.0 { (a / mass * f64::from(g)) as f32 } else { 0.0 }
+            }));
+        }
+    }
+    out
+}
+
+/// Int8 operands cannot meet the 60 dB gate of the FP32 kernels: one uniform
+/// plane against its own maximum is already about 48 dB. The floors leave room
+/// for Q, K, V and the weights together. A constant V removes all of that noise
+/// except the softmax normalization, so that case keeps the full 60 dB.
+fn dp4a_matches_ref(ctx: &mut Ctx, format: KvFormat) {
+    let max_rows = 64;
+    let q = lcg_f32(205, max_rows * DP4A_ROW);
+    let gate: Vec<f32> = lcg_f32(207, max_rows * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    let qd = upload(ctx, &q);
+    let gd = upload(ctx, &gate);
+    let out = ctx.arena.alloc(max_rows * DP4A_ROW * 4).expect("arena");
+    let cases = [
+        Dp4aCase { what: "dense, odd rows", pos0: 40, dense: 37, rows: 37 },
+        Dp4aCase { what: "dense from zero", pos0: 0, dense: 64, rows: 64 },
+        Dp4aCase { what: "mixed", pos0: 60, dense: 20, rows: 48 },
+        Dp4aCase { what: "sparse", pos0: 100, dense: 0, rows: 24 },
+    ];
+    for (content, name, floor) in [
+        (KvContent::Plain, "plain", 36.0),
+        (KvContent::Sink, "sink", 30.0),
+        (KvContent::ConstVSink, "constant-V sink", 60.0),
+    ] {
+        let (k, v) = dp4a_content(content);
+        let (packed, exact) = dp4a_cache(format, &k, &v);
+        let kv = ctx.upload_bytes(&packed);
+        for case in &cases {
+            let (ids, counts) = dp4a_lists(case);
+            let idd = ctx.upload_bytes(&i32_bytes(&ids));
+            let cd = ctx.upload_bytes(&i32_bytes(&counts));
+            let st = &ctx.gpu.streams.compute;
+            match format {
+                KvFormat::Fp16 => q::attn_dp4a_fp16_rows(
+                    &kv, &idd, &cd, &qd, &gd, &out, case.pos0, case.dense, case.rows, st,
+                ),
+                KvFormat::Nvfp4 => q::attn_dp4a_nvfp4_rows(
+                    &kv, &idd, &cd, &qd, &gd, &out, case.pos0, case.dense, case.rows, st,
+                ),
+            }
+            .expect("dp4a attention launch");
+            let got = ctx.download_f32(out, case.rows * DP4A_ROW, st);
+            let want = dp4a_reference(format, case, &exact, &q, &gate, &ids, &counts);
+            let what = format!("{name}, {}", case.what);
+            assert!(got.iter().all(|x| x.is_finite()), "{what}: nonfinite output");
+            let (cos, sqnr) = cosine_sqnr(&want, &got);
+            assert!(sqnr >= floor, "{what}: SQNR {sqnr:.2} dB below {floor} (cosine {cos:.7})");
+        }
+    }
+}
+
+#[test]
+fn attn_dp4a_fp16_dense_and_sparse_matches_ref() {
+    with_ctx(|ctx| dp4a_matches_ref(ctx, KvFormat::Fp16));
+}
+
+#[test]
+fn attn_dp4a_nvfp4_dense_and_sparse_matches_ref() {
+    with_ctx(|ctx| dp4a_matches_ref(ctx, KvFormat::Nvfp4));
+}
+
+/// Shapes the kernels would read or write out of bounds must not launch.
+#[test]
+fn attn_dp4a_rejects_bad_geometry() {
+    with_ctx(|ctx| {
+        let rows = 2;
+        let kv = ctx.arena.alloc(8 * 2048).expect("arena");
+        let slab = ctx.arena.alloc(8 * q::KV_NVFP4_CELL_BYTES).expect("arena");
+        let ids = ctx.arena.alloc(rows * DP4A_STRIDE * 4).expect("arena");
+        let counts = ctx.arena.alloc(rows * 4).expect("arena");
+        let plane = ctx.arena.alloc(rows * DP4A_ROW * 4).expect("arena");
+        let st = &ctx.gpu.streams.compute;
+        // (pos0, dense, rows): no rows, dense past rows, dense past the cache,
+        // more rows than the planes hold, more rows than the launch limit.
+        for (pos0, dense, n) in [(0, 0, 0), (0, 3, 2), (7, 2, 2), (0, 0, 3), (0, 0, 257)] {
+            assert!(q::attn_dp4a_fp16_rows(
+                &kv, &ids, &counts, &plane, &plane, &plane, pos0, dense, n, st).is_err());
+            assert!(q::attn_dp4a_nvfp4_rows(
+                &slab, &ids, &counts, &plane, &plane, &plane, pos0, dense, n, st).is_err());
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// PascalAttention v8 cubin parity & GTX 1060 microbenchmark
+// ---------------------------------------------------------------------------
+
+fn v8_content(slots: usize, content: KvContent) -> (Vec<f32>, Vec<f32>) {
+    let cell = NKVH * DH;
+    let mut k = lcg_f32(301, slots * cell);
+    let mut v = lcg_f32(307, slots * cell);
+    if !matches!(content, KvContent::Plain) {
+        for x in &mut k[..cell] {
+            *x *= 50.0;
+        }
+    }
+    match content {
+        KvContent::Plain => {}
+        KvContent::Sink => {
+            for x in &mut v[..cell] {
+                *x *= 5.0;
+            }
+        }
+        KvContent::ConstVSink => v.fill(2.0),
+    }
+    (k, v)
+}
+
+fn v8_sampled_rows(rows: usize) -> Vec<usize> {
+    if rows <= 32 {
+        return (0..rows).collect();
+    }
+    let mut out: Vec<usize> = (0..rows).step_by(8).collect();
+    for r in [rows - 1, 1, 2, 3, 4, 31, 32].into_iter().filter(|&r| r < rows) {
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn v8_ring_ref_rows(
+    exact: &[f64], q: &[f32], gate: &[f32], pos0: usize, sample_rows: &[usize],
+) -> Vec<f32> {
+    let mut out = Vec::with_capacity(sample_rows.len() * DP4A_ROW);
+    for &r in sample_rows {
+        let causal = pos0 + r + 1;
+        for h in 0..NQH {
+            let at = r * DP4A_ROW + h * DH;
+            let ch = h / (NQH / NKVH) * DH;
+            let query = &q[at..at + DH];
+            let mut logits = Vec::with_capacity(causal);
+            let mut max = f64::NEG_INFINITY;
+            for cell in 0..causal {
+                let key = &exact[cell * 4 * DH + ch..][..DH];
+                let dot: f64 = query.iter().zip(key).map(|(&a, &b)| f64::from(a) * b).sum();
+                let s = dot * f64::from(q::ATTN_SCALE);
+                if s > max {
+                    max = s;
+                }
+                logits.push(s);
+            }
+            let mut mass = 0f64;
+            let mut acc = [0f64; DH];
+            for (cell, &logit) in logits.iter().enumerate() {
+                let w = (logit - max).exp();
+                mass += w;
+                let value = &exact[(cell * 4 + NKVH) * DH + ch..][..DH];
+                for (a, &x) in acc.iter_mut().zip(value) {
+                    *a += w * x;
+                }
+            }
+            out.extend(acc.iter().zip(&gate[at..at + DH]).map(|(&a, &g)| {
+                if mass > 0.0 { (a / mass * f64::from(g)) as f32 } else { 0.0 }
+            }));
+        }
+    }
+    out
+}
+
+fn v8_ring_parity(format: KvFormat, label: &str) {
+    const SLOTS: usize = 2048;
+    const MAX_ROWS: usize = 256;
+    let q = lcg_f32(401, MAX_ROWS * DP4A_ROW);
+    let gate: Vec<f32> = lcg_f32(409, MAX_ROWS * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    let cases = [
+        (0usize, 32usize),
+        (0, 64),
+        (256, 32),
+        (256, 64),
+        (1792, 64),
+        (1792, 256),
+    ];
+    for (content, name, floor) in [
+        (KvContent::Plain, "plain", 36.0),
+        (KvContent::Sink, "sink", 30.0),
+        (KvContent::ConstVSink, "constant-V sink", 60.0),
+    ] {
+        let (k, v) = v8_content(SLOTS, content);
+        let (packed, exact) = dp4a_cache(format, &k, &v);
+        for &(pos0, rows) in &cases {
+            with_ctx(|ctx| {
+                let kv = ctx.upload_bytes(&packed);
+                let qd = upload(ctx, &q[..rows * DP4A_ROW]);
+                let gd = upload(ctx, &gate[..rows * DP4A_ROW]);
+                let idd = ctx.arena.alloc(rows * DP4A_STRIDE * 4).expect("ids");
+                let cd = ctx.arena.alloc(rows * 4).expect("counts");
+                let out = ctx.arena.alloc(rows * DP4A_ROW * 4).expect("out");
+                let st = &ctx.gpu.streams.compute;
+                match format {
+                    KvFormat::Fp16 => q::attn_dp4a_fp16_rows(&kv, &idd, &cd, &qd, &gd, &out, pos0, rows, rows, st),
+                    KvFormat::Nvfp4 => q::attn_dp4a_nvfp4_rows(&kv, &idd, &cd, &qd, &gd, &out, pos0, rows, rows, st),
+                }
+                .expect("v8 ring launch");
+                let got_all = ctx.download_f32(out, rows * DP4A_ROW, st);
+                assert!(got_all.iter().all(|x| x.is_finite()), "{label} {name} pos0={pos0} rows={rows}: nonfinite");
+                let sample = v8_sampled_rows(rows);
+                let mut got = Vec::with_capacity(sample.len() * DP4A_ROW);
+                for &r in &sample {
+                    got.extend_from_slice(&got_all[r * DP4A_ROW..(r + 1) * DP4A_ROW]);
+                }
+                let want = v8_ring_ref_rows(&exact, &q, &gate, pos0, &sample);
+                let (cos, sqnr) = cosine_sqnr(&want, &got);
+                assert!(
+                    sqnr >= floor,
+                    "{label} {name} pos0={pos0} rows={rows}: SQNR {sqnr:.2} dB below {floor} (cos {cos:.7})"
+                );
+            });
+        }
+    }
+}
+
+/// Whether the visible device is Pascal (`sm_61`), where the v8 cubin exists.
+/// Off Pascal the v8 module is deliberately disabled and tests exercise the
+/// fallback kernels instead.
+fn v8_pascal_device() -> bool {
+    with_ctx(|ctx| ctx.gpu.info.compute_capability.0 == 6)
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_ring_fp16_parity() {
+    if v8_pascal_device() {
+        if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
+            assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+        }
+    } else {
+        assert!(!q::attn_v8_init(), "v8 cubin must stay disabled off Pascal");
+    }
+    v8_ring_parity(KvFormat::Fp16, "v8-ring-fp16");
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_ring_nvfp4_parity() {
+    if v8_pascal_device() {
+        if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
+            assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+        }
+    } else {
+        assert!(!q::attn_v8_init(), "v8 cubin must stay disabled off Pascal");
+    }
+    v8_ring_parity(KvFormat::Nvfp4, "v8-ring-nvfp4");
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_decode_nvfp4_parity() {
+    const SLOTS: usize = 2048;
+    if v8_pascal_device() {
+        if std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none() {
+            assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+        }
+    } else {
+        assert!(!q::attn_v8_init(), "v8 cubin must stay disabled off Pascal");
+    }
+    let q = lcg_f32(503, 8 * DP4A_ROW);
+    let gate: Vec<f32> = lcg_f32(509, 8 * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    for (content, name, floor, cos_floor) in [
+        (KvContent::Plain, "plain", 40.0, 0.9999),
+        (KvContent::Sink, "sink", 30.0, 0.9995),
+        (KvContent::ConstVSink, "constant-V sink", 60.0, 0.99999),
+    ] {
+        let (k, v) = v8_content(SLOTS, content);
+        let (packed, exact) = dp4a_cache(KvFormat::Nvfp4, &k, &v);
+        for &rows in &[1usize, 5, 8] {
+            for &dense_mode in &[true, false] {
+                with_ctx(|ctx| {
+                    let slab = ctx.upload_bytes(&packed);
+                    let qd = upload(ctx, &q[..rows * DP4A_ROW]);
+                    let gd = upload(ctx, &gate[..rows * DP4A_ROW]);
+                    let out = ctx.arena.alloc(rows * DP4A_ROW * 4).expect("out");
+                    let scratch = ctx.arena.alloc(rows * NQH * 32 * (DH + 2) * 4).expect("scratch");
+                    let mut ids = vec![-1i32; rows * DP4A_STRIDE];
+                    let mut counts = vec![0i32; rows];
+                    if dense_mode {
+                        for r in 0..rows {
+                            counts[r] = -(SLOTS as i32);
+                        }
+                    } else {
+                        for r in 0..rows {
+                            let c = if r == rows - 1 && rows > 1 { 2500usize } else { 512 + r * 37 };
+                            counts[r] = c as i32;
+                            for j in 0..c.min(DP4A_STRIDE) {
+                                ids[r * DP4A_STRIDE + j] = if j == 0 {
+                                    0
+                                } else if j % 17 == 5 {
+                                    -1
+                                } else if j % 41 == 11 {
+                                    (SLOTS + j) as i32
+                                } else {
+                                    ((j * 13 + r * 29) % SLOTS) as i32
+                                };
+                            }
+                        }
+                    }
+                    let idd = ctx.upload_bytes(&i32_bytes(&ids));
+                    let cd = ctx.upload_bytes(&i32_bytes(&counts));
+                    let st = &ctx.gpu.streams.compute;
+                    q::attn_nvfp4_rows(&slab, &idd, &cd, &qd, &gd, &out, &scratch, rows, 32, st)
+                        .expect("attn_nvfp4_rows");
+                    let got = ctx.download_f32(out, rows * DP4A_ROW, st);
+                    assert!(got.iter().all(|x| x.is_finite()), "v8 decode nonfinite");
+                    let mut want = Vec::with_capacity(rows * DP4A_ROW);
+                    for r in 0..rows {
+                        let cells: Vec<usize> = if dense_mode {
+                            (0..SLOTS).collect()
+                        } else {
+                            let c = (counts[r] as usize).min(DP4A_STRIDE);
+                            ids[r * DP4A_STRIDE..r * DP4A_STRIDE + c]
+                                .iter()
+                                .filter_map(|&id| usize::try_from(id).ok().filter(|&id| id < SLOTS))
+                                .collect()
+                        };
+                        for h in 0..NQH {
+                            let at = r * DP4A_ROW + h * DH;
+                            let ch = h / (NQH / NKVH) * DH;
+                            let query = &q[at..at + DH];
+                            let mut max = f64::NEG_INFINITY;
+                            let mut logits = Vec::with_capacity(cells.len());
+                            for &cell in &cells {
+                                let key = &exact[cell * 4 * DH + ch..][..DH];
+                                let dot: f64 = query.iter().zip(key).map(|(&a, &b)| f64::from(a) * b).sum();
+                                let s = dot * f64::from(q::ATTN_SCALE);
+                                if s > max { max = s; }
+                                logits.push(s);
+                            }
+                            let mut mass = 0f64;
+                            let mut acc = [0f64; DH];
+                            for (&cell, &logit) in cells.iter().zip(&logits) {
+                                let w = (logit - max).exp();
+                                mass += w;
+                                let value = &exact[(cell * 4 + NKVH) * DH + ch..][..DH];
+                                for (a, &x) in acc.iter_mut().zip(value) {
+                                    *a += w * x;
+                                }
+                            }
+                            want.extend(acc.iter().zip(&gate[at..at + DH]).map(|(&a, &g)| {
+                                if mass > 0.0 { (a / mass * f64::from(g)) as f32 } else { 0.0 }
+                            }));
+                        }
+                    }
+                    let (cos, sqnr) = cosine_sqnr(&want, &got);
+                    let mode = if dense_mode { "dense" } else { "sparse" };
+                    eprintln!("MARGIN v8-decode-nvfp4 {name} {mode} rows={rows}: cos {cos:.7} sqnr {sqnr:.2} dB");
+                    assert!(
+                        sqnr >= floor && cos >= cos_floor,
+                        "v8-decode-nvfp4 {name} {mode} rows={rows}: SQNR {sqnr:.2} dB (min {floor}), cos {cos:.7} (min {cos_floor})"
+                    );
+                });
+            }
+        }
+    }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_concurrent_streams_keep_distinct_kv_workspaces() {
+    const SLOTS: usize = 2048;
+    const ROWS: usize = 64;
+    const POS0: usize = 1984;
+    let expect_ring = v8_pascal_device() && std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none();
+    if expect_ring {
+        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    }
+    let q_host = lcg_f32(601, ROWS * DP4A_ROW);
+    let gate_host: Vec<f32> =
+        lcg_f32(607, ROWS * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    for (format, label) in [(KvFormat::Fp16, "fp16"), (KvFormat::Nvfp4, "nvfp4")] {
+        let (ka, va) = v8_content(SLOTS, KvContent::Plain);
+        let (kb, vb) = v8_content(SLOTS, KvContent::Sink);
+        let (pack_a, _) = dp4a_cache(format, &ka, &va);
+        let (pack_b, _) = dp4a_cache(format, &kb, &vb);
+        with_ctx(|ctx| {
+            let kva = ctx.upload_bytes(&pack_a);
+            let kvb = ctx.upload_bytes(&pack_b);
+            let qd = upload(ctx, &q_host);
+            let gd = upload(ctx, &gate_host);
+            let idd = ctx.arena.alloc(ROWS * DP4A_STRIDE * 4).expect("ids");
+            let cd = ctx.arena.alloc(ROWS * 4).expect("counts");
+            let out_a = ctx.arena.alloc(ROWS * DP4A_ROW * 4).expect("out a");
+            let out_b = ctx.arena.alloc(ROWS * DP4A_ROW * 4).expect("out b");
+            let launch = |kv: &DeviceSlice,
+                          out: &DeviceSlice,
+                          st: &inkwell_cuda::CudaStream,
+                          who: &str| {
+                if expect_ring {
+                    let ok = match format {
+                        KvFormat::Fp16 => {
+                            q::attn_v8_dense_fp16(kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, st)
+                        }
+                        KvFormat::Nvfp4 => {
+                            q::attn_v8_dense_nvfp4(kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, st)
+                        }
+                    }
+                    .expect("attn_v8_dense launch");
+                    assert!(ok, "{label} {who}: expected PascalAttention v8 Ring dispatch");
+                } else {
+                    match format {
+                        KvFormat::Fp16 => q::attn_dp4a_fp16_rows(
+                            kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st,
+                        ),
+                        KvFormat::Nvfp4 => q::attn_dp4a_nvfp4_rows(
+                            kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st,
+                        ),
+                    }
+                    .expect("attn_dp4a launch");
+                }
+            };
+            let compute = &ctx.gpu.streams.compute;
+            launch(&kva, &out_a, compute, "serial A");
+            let serial_a = ctx.download_f32(out_a, ROWS * DP4A_ROW, compute);
+            launch(&kvb, &out_b, compute, "serial B");
+            let serial_b = ctx.download_f32(out_b, ROWS * DP4A_ROW, compute);
+            compute.synchronize().expect("upload sync");
+            let stream_a = inkwell_cuda::CudaStream::new().expect("stream a");
+            let stream_b = inkwell_cuda::CudaStream::new().expect("stream b");
+            for iter in 0..3 {
+                launch(&kva, &out_a, &stream_a, "stream A");
+                launch(&kvb, &out_b, &stream_b, "stream B");
+                let got_a = ctx.download_f32(out_a, ROWS * DP4A_ROW, &stream_a);
+                let got_b = ctx.download_f32(out_b, ROWS * DP4A_ROW, &stream_b);
+                assert_close_bits(&serial_a, &got_a, &format!("{label} stream A iter {iter}"));
+                assert_close_bits(&serial_b, &got_b, &format!("{label} stream B iter {iter}"));
+            }
+        });
+    }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_stream_churn_reclaims_workspaces() {
+    const SLOTS: usize = 256;
+    const ROWS: usize = 8;
+    const POS0: usize = 64;
+    const CHURN: usize = 48; // > Q4V8_MAX_WS (32)
+    let expect_ring = v8_pascal_device() && std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none();
+    if expect_ring {
+        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    }
+    let q_host = lcg_f32(613, ROWS * DP4A_ROW);
+    let gate_host: Vec<f32> =
+        lcg_f32(617, ROWS * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    let (k, v) = v8_content(SLOTS, KvContent::Plain);
+    let (pack, _) = dp4a_cache(KvFormat::Nvfp4, &k, &v);
+    with_ctx(|ctx| {
+        let kv = ctx.upload_bytes(&pack);
+        let qd = upload(ctx, &q_host);
+        let gd = upload(ctx, &gate_host);
+        let idd = ctx.arena.alloc(ROWS * DP4A_STRIDE * 4).expect("ids");
+        let cd = ctx.arena.alloc(ROWS * 4).expect("counts");
+        let out_bytes = ROWS * DP4A_ROW * 4;
+        let out_ref = ctx.arena.alloc(out_bytes).expect("out ref");
+        let launch = |out: &DeviceSlice, st: &inkwell_cuda::CudaStream, who: &str| {
+            if expect_ring {
+                let ok = q::attn_v8_dense_nvfp4(&kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, st)
+                    .expect("attn_v8_dense_nvfp4");
+                assert!(ok, "{who}: expected Ring dispatch across stream churn");
+            } else {
+                q::attn_dp4a_nvfp4_rows(&kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, ROWS, st)
+                    .expect("attn_dp4a_nvfp4_rows");
+            }
+        };
+        let compute = &ctx.gpu.streams.compute;
+        launch(&out_ref, compute, "ref");
+        let want = ctx.download_f32(out_ref, ROWS * DP4A_ROW, compute);
+        compute.synchronize().expect("ref sync");
+
+        // Phase 1: synchronized sequential stream churn beyond Q4V8_MAX_WS (32).
+        let out_sync = ctx.arena.alloc(out_bytes).expect("out sync");
+        for i in 0..CHURN {
+            let st = inkwell_cuda::CudaStream::new().expect("churn sync stream");
+            launch(&out_sync, &st, &format!("sync stream {i}"));
+            st.synchronize().expect("churn sync");
+        }
+        let got_sync = ctx.download_f32(out_sync, ROWS * DP4A_ROW, compute);
+        assert_close_bits(&want, &got_sync, "synced churn");
+
+        // Phase 2: drop streams without syncing first to exercise event-based retirement.
+        let out_ring = ctx.arena.alloc(CHURN * out_bytes).expect("out ring");
+        let mut done_events = Vec::with_capacity(CHURN);
+        for i in 0..CHURN {
+            let st = inkwell_cuda::CudaStream::new().expect("churn retired stream");
+            let dst = out_ring.range(i * out_bytes, out_bytes);
+            launch(&dst, &st, &format!("retired stream {i}"));
+            let ev = inkwell_cuda::CudaEvent::dependency().expect("done event");
+            ev.record(&st).expect("record done event");
+            done_events.push(ev);
+        }
+        for (i, ev) in done_events.iter().enumerate() {
+            ev.synchronize().expect("sync retired event");
+            let dst = out_ring.range(i * out_bytes, out_bytes);
+            let got = ctx.download_f32(dst, ROWS * DP4A_ROW, compute);
+            assert_close_bits(&want, &got, &format!("retired stream {i}"));
+        }
+    });
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_capture_fallback_safe_after_growth() {
+    const SLOTS: usize = 512;
+    const ROWS: usize = 64;
+    const POS0_SMALL: usize = 192; // T_kv = 256 (1 tile)
+    const POS0_LARGE: usize = 448; // T_kv = 512 (2 tiles -> grows & frees 1-tile workspace)
+    let expect_ring = v8_pascal_device() && std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none();
+    if expect_ring {
+        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    }
+    let q_host = lcg_f32(619, ROWS * DP4A_ROW);
+    let gate_host: Vec<f32> =
+        lcg_f32(631, ROWS * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    let (k, v) = v8_content(SLOTS, KvContent::Plain);
+    let (pack, _) = dp4a_cache(KvFormat::Nvfp4, &k, &v);
+    with_ctx(|ctx| {
+        let kv = ctx.upload_bytes(&pack);
+        let qd = upload(ctx, &q_host);
+        let gd = upload(ctx, &gate_host);
+        let idd = ctx.arena.alloc(ROWS * DP4A_STRIDE * 4).expect("ids");
+        let cd = ctx.arena.alloc(ROWS * 4).expect("counts");
+        let out_bytes = ROWS * DP4A_ROW * 4;
+        let out_ref = ctx.arena.alloc(out_bytes).expect("out ref");
+        let out_warm = ctx.arena.alloc(out_bytes).expect("out warm");
+        let out_cap = ctx.arena.alloc(out_bytes).expect("out cap");
+        let out_grow = ctx.arena.alloc(out_bytes).expect("out grow");
+        let out_ret = ctx.arena.alloc(out_bytes).expect("out ret");
+        let launch_ring = |out: &DeviceSlice, pos0: usize, st: &inkwell_cuda::CudaStream| {
+            let ok = q::attn_v8_dense_nvfp4(&kv, &idd, &cd, &qd, &gd, out, pos0, ROWS, st)
+                .expect("attn_v8_dense_nvfp4");
+            assert!(ok, "expected PascalAttention v8 Ring dispatch at pos0={pos0}");
+        };
+
+        // Reference output from the capture-safe clang fallback at 256 KV positions.
+        let cap_st = inkwell_cuda::CudaStream::new().expect("capture stream");
+        q::attn_dp4a_nvfp4_rows_clang(
+            &kv, &idd, &cd, &qd, &gd, &out_ref, POS0_SMALL, ROWS, ROWS, &cap_st,
+        )
+        .expect("clang reference launch");
+        let want = ctx.download_f32(out_ref, ROWS * DP4A_ROW, &cap_st);
+
+        // (a) Warm Ring at 256 KV positions so cap_st owns a 1-tile workspace.
+        if expect_ring {
+            launch_ring(&out_warm, POS0_SMALL, &cap_st);
+        } else {
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd, &cd, &qd, &gd, &out_warm, POS0_SMALL, ROWS, ROWS, &cap_st,
+            )
+            .expect("warm fallback launch");
+        }
+        cap_st.synchronize().expect("warm sync");
+
+        // Queue work on a second stream and drop it in flight so its slot is retired,
+        // then wait on its completion event so the retired slot's event has signaled
+        // before entering graph capture.
+        let retired_st = inkwell_cuda::CudaStream::new().expect("retired stream");
+        for _ in 0..8 {
+            if expect_ring {
+                launch_ring(&out_ret, POS0_SMALL, &retired_st);
+            } else {
+                q::attn_dp4a_nvfp4_rows(
+                    &kv, &idd, &cd, &qd, &gd, &out_ret, POS0_SMALL, ROWS, ROWS, &retired_st,
+                )
+                .expect("retired fallback launch");
+            }
+        }
+        let ret_ev = inkwell_cuda::CudaEvent::dependency().expect("retired done event");
+        ret_ev.record(&retired_st).expect("record retired done event");
+        drop(retired_st);
+        ret_ev.synchronize().expect("wait for retired slot event to signal");
+
+        // (b) Capture at 256 positions: Ring must decline (no workspace reclaim, no
+        // dynamic scratch pointer baked into the graph) and production dispatch must
+        // capture safely via the clang fallback while a retired slot is pending.
+        let graph = inkwell_cuda::Graph::capture(&cap_st, || {
+            let launched =
+                q::attn_v8_dense_nvfp4(&kv, &idd, &cd, &qd, &gd, &out_cap, POS0_SMALL, ROWS, &cap_st)?;
+            assert!(!launched, "Ring must decline during stream capture");
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd, &cd, &qd, &gd, &out_cap, POS0_SMALL, ROWS, ROWS, &cap_st,
+            )
+        })
+        .expect("graph capture with signaled retired workspace");
+
+        // (c) Uncaptured 512-position launch on the same stream grows & frees the old workspace.
+        if expect_ring {
+            launch_ring(&out_grow, POS0_LARGE, &cap_st);
+        } else {
+            q::attn_dp4a_nvfp4_rows(
+                &kv, &idd, &cd, &qd, &gd, &out_grow, POS0_LARGE, ROWS, ROWS, &cap_st,
+            )
+            .expect("grow fallback launch");
+        }
+        cap_st.synchronize().expect("grow sync");
+
+        // (d) Replay the captured graph and verify exact numerical parity.
+        graph.launch(&cap_st).expect("graph launch");
+        let got = ctx.download_f32(out_cap, ROWS * DP4A_ROW, &cap_st);
+        assert_close_bits(&want, &got, "captured fallback replay after growth");
+    });
+}
+
+#[test]
+#[ignore]
+fn bench_qwen4_attn_v8() {
+    const SLOTS: usize = 2048;
+    const ITERS: usize = 50;
+    const WARMUP: usize = 10;
+    assert!(q::attn_v8_init(), "q4_attn_v8 cubin must be enabled for benchmark");
+    with_ctx(|ctx| {
+        let (k, v) = v8_content(SLOTS, KvContent::Plain);
+        let (fp16_bytes, _) = dp4a_cache(KvFormat::Fp16, &k, &v);
+        let (nv_bytes, _) = dp4a_cache(KvFormat::Nvfp4, &k, &v);
+        let rows = 256usize;
+        let pos0 = 1792usize;
+        let q_host = lcg_f32(701, rows * DP4A_ROW);
+        let g_host: Vec<f32> = lcg_f32(709, rows * DP4A_ROW).iter().map(|x| 0.5 * (x + 1.0)).collect();
+        let kv16 = ctx.upload_bytes(&fp16_bytes);
+        let kvnv = ctx.upload_bytes(&nv_bytes);
+        let qd = upload(ctx, &q_host);
+        let gd = upload(ctx, &g_host);
+        let out = ctx.arena.alloc(rows * DP4A_ROW * 4).expect("out");
+        let idd = ctx.arena.alloc(rows * DP4A_STRIDE * 4).expect("ids");
+        let counts_d = ctx.upload_bytes(&i32_bytes(&vec![-(SLOTS as i32); rows]));
+        let scratch = ctx.arena.alloc(8 * NQH * 32 * (DH + 2) * 4).expect("scratch");
+        let st = &ctx.gpu.streams.compute;
+
+        fn measure(
+            st: &inkwell_cuda::CudaStream,
+            label: &str,
+            flops: f64,
+            mut f: impl FnMut(),
+        ) -> f32 {
+            for _ in 0..WARMUP { f(); }
+            st.synchronize().expect("warmup sync");
+            let ms = inkwell_cuda::time_stream(st, || {
+                for _ in 0..ITERS { f(); }
+                Ok(())
+            })
+            .expect("time_stream") / ITERS as f32;
+            let tflops = flops / (f64::from(ms) * 1e9);
+            eprintln!("BENCH {label}: {ms:.4} ms ({tflops:.3} TF/s)");
+            ms
+        }
+
+        let pf_flops = (NQH as f64) * (rows as f64) * ((pos0 + 1 + pos0 + rows) as f64 / 2.0) * 4.0 * (DH as f64);
+        let fp16_c = measure(st, "FP16 dense clang  (256, pos0=1792)", pf_flops, || {
+            q::attn_dp4a_fp16_rows_clang(&kv16, &idd, &counts_d, &qd, &gd, &out, pos0, rows, rows, st).unwrap();
+        });
+        let fp16_v = measure(st, "FP16 dense v8ring (256, pos0=1792)", pf_flops, || {
+            q::attn_dp4a_fp16_rows(&kv16, &idd, &counts_d, &qd, &gd, &out, pos0, rows, rows, st).unwrap();
+        });
+        let nv_c = measure(st, "NVFP4 dense clang  (256, pos0=1792)", pf_flops, || {
+            q::attn_dp4a_nvfp4_rows_clang(&kvnv, &idd, &counts_d, &qd, &gd, &out, pos0, rows, rows, st).unwrap();
+        });
+        let nv_v = measure(st, "NVFP4 dense v8ring (256, pos0=1792)", pf_flops, || {
+            q::attn_dp4a_nvfp4_rows(&kvnv, &idd, &counts_d, &qd, &gd, &out, pos0, rows, rows, st).unwrap();
+        });
+        eprintln!("SPEEDUP FP16 dense: {:.2}x | NVFP4 dense: {:.2}x", fp16_c / fp16_v, nv_c / nv_v);
+
+        for &dr in &[1usize, 5] {
+            let dec_flops = (NQH as f64) * (dr as f64) * (SLOTS as f64) * 4.0 * (DH as f64);
+            let fp32_ms = measure(st, &format!("NVFP4 dec FP32 (rows={dr}, T=2048)"), dec_flops, || {
+                q::attn_nvfp4_rows_fp32(&kvnv, &idd, &counts_d, &qd, &gd, &out, &scratch, dr, 32, st).unwrap();
+            });
+            let v8_ms = measure(st, &format!("NVFP4 dec v8QD (rows={dr}, T=2048)"), dec_flops, || {
+                q::attn_nvfp4_rows(&kvnv, &idd, &counts_d, &qd, &gd, &out, &scratch, dr, 32, st).unwrap();
+            });
+            eprintln!("SPEEDUP NVFP4 decode rows={dr}: {:.2}x", fp32_ms / v8_ms);
         }
     });
 }

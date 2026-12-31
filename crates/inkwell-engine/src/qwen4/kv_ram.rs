@@ -152,6 +152,7 @@ pub(super) struct Work {
     scatter_ids: DeviceSlice,
     ids: DeviceSlice,
     keep: bool,
+    attn_dp4a: bool,
     copy: CudaStream,
     ready: CudaEvent,
     copied: CudaEvent,
@@ -176,6 +177,7 @@ impl Work {
             scatter_ids: arena.alloc(seats * 4)?,
             ids: arena.alloc(rows * (STRIDE + 1) * 4)?,
             keep: inkwell_core::runtime_config::startup_var("INKWELL_Q4_KV_CACHE").as_deref() != Ok("0"),
+            attn_dp4a: inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().attn_dp4a,
             copy: CudaStream::new()?,
             ready: CudaEvent::dependency()?,
             copied: CudaEvent::dependency()?,
@@ -246,7 +248,9 @@ impl Work {
                 stream,
             )?;
         }
-        if attention == Attention::Online {
+        if attention == Attention::Online && self.attn_dp4a {
+            k::attn_dp4a_nvfp4_rows(slab, ids, counts, q, gate, out, pos, dense, rows, stream)?;
+        } else if attention == Attention::Online {
             if dense == rows && rows >= 2 {
                 k::attn_online_nvfp4_rows_dense(slab, ids, counts, q, gate, out, rows, stream)?;
             } else {
@@ -343,7 +347,10 @@ impl Work {
             let len = n * row_bytes;
             let (q, gate, out) = (q.range(start, len), gate.range(start, len), out.range(start, len));
             profile::prefill_event("kv_ram_h2d", stream)?;
-            if attention == Attention::Online {
+            if attention == Attention::Online && self.attn_dp4a {
+                // Seats are arbitrary here, so every row goes through its slot list.
+                k::attn_dp4a_nvfp4_rows(slab, &ids, &counts, &q, &gate, &out, 0, 0, n, stream)?;
+            } else if attention == Attention::Online {
                 k::attn_online_nvfp4_rows(slab, &ids, &counts, &q, &gate, &out, n, stream)?;
             } else {
                 k::attn_nvfp4_rows(slab, &ids, &counts, &q, &gate, &out, scratch, n, 32, stream)?;
