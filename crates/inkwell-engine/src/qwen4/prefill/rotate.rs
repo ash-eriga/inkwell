@@ -21,8 +21,9 @@ pub(super) fn carve_slab(
     dead
 }
 
-use inkwell_core::Result;
+use inkwell_core::{Error, Result};
 use inkwell_cuda::arena::DeviceSlice;
+use inkwell_cuda::qwen4 as k;
 
 use super::super::prefix::Checkpoint;
 use super::super::state::Scratch;
@@ -72,6 +73,16 @@ macro_rules! make_ctx {
     };
 }
 
+/// Validate that a rotating full layer has a tile-sized `moe_dn` plane from
+/// scratch or from cross-tile's pooled `dn` slab (whose scratch omits `moe_dn`).
+#[must_use]
+pub(super) fn rotate_dn_available(
+    pooled_tile_dn_bytes: Option<usize>,
+    needed_bytes: usize,
+) -> bool {
+    pooled_tile_dn_bytes.is_some_and(|bytes| bytes >= needed_bytes)
+}
+
 /// Try running one full-attention layer over a macro-block using an
 /// identity-mapped rotating NVFP4 KV slab. Returns `Ok(true)` if the layer
 /// was executed, or `Ok(false)` to fall back to the normal tile-by-tile path.
@@ -84,6 +95,7 @@ pub(super) fn try_run_rotating_layer(
     block: std::ops::Range<usize>,
     layer: u32,
     rotate_slab: Option<DeviceSlice>,
+    moe_dn: Option<DeviceSlice>,
     mut capture: Option<&mut (&mut Checkpoint, usize)>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<bool> {
@@ -105,6 +117,14 @@ pub(super) fn try_run_rotating_layer(
     if capture.as_deref().is_some_and(|&(_, at)| at > pos0 + tile_list[split_tile].1 && at < pos0 + block.end) {
         return Ok(false);
     }
+    let moe_dn = {
+        let needed = rows * k::N_EXPERT_USE * k::N_EMBD * 4;
+        let has_scratch = scratch.has_plane("moe_dn");
+        if !has_scratch && !rotate_dn_available(moe_dn.as_ref().map(DeviceSlice::len), needed) {
+            return Err(Error::Invalid("rotating KV layer requires a moe_dn plane".into()));
+        }
+        moe_dn.unwrap_or_else(|| scratch.all("moe_dn"))
+    };
     let scan = block.len() > rows;
     for &(tile, i) in &tile_list[..split_tile] {
         check_cancelled(e, cancelled)?;
@@ -112,10 +132,10 @@ pub(super) fn try_run_rotating_layer(
         let chunk = &tokens[i..(i + rows).min(block.end)];
         let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
         let mut ctx = make_ctx!(e, scratch);
-        step::run_layer(
+        step::run_layer_with_moe_dn(
             &mut ctx, &mut e.plan, &mut e.pager, &e.sources,
             step::LayerBatch { layer, rows: chunk.len(), pos0: pos0 + i, committed: &history[start..], tokens: chunk },
-            None, None, step::LayerMode::Prefill { scan },
+            None, None, step::LayerMode::Prefill { scan }, &moe_dn,
         )?;
         if let Some((slot, _)) = capture.as_deref_mut().filter(|(_, at)| pos0 + i + chunk.len() == *at) {
             slot.capture_layer(e, layer as usize)?;
@@ -148,7 +168,9 @@ pub(super) fn try_run_rotating_layer(
         let (history, start) = chunk_history(&e.sess.tokens, &tokens[..i]);
         let batch = step::LayerBatch { layer, rows: chunk.len(), pos0: pos0 + i, committed: &history[start..], tokens: chunk };
         let mut ctx = make_ctx!(e, scratch);
-        step::run_layer_ffn_half(&mut ctx, &mut e.plan, &mut e.pager, &e.sources, &batch, scan_mode)?;
+        step::run_layer_ffn_half(
+            &mut ctx, &mut e.plan, &mut e.pager, &e.sources, &batch, scan_mode, &moe_dn,
+        )?;
         if let Some((slot, _)) = capture.as_deref_mut().filter(|(_, at)| pos0 + i + chunk.len() == *at) {
             slot.capture_layer(e, layer as usize)?;
         }

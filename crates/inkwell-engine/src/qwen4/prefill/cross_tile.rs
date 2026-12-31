@@ -268,6 +268,7 @@ pub(super) fn run_block(
     for layer in 0..e.w.config.n_layer {
         if super::rotate::try_run_rotating_layer(
             e, scratch, &bufs.residuals, tokens, block.clone(), layer, rotate_slab,
+            Some(bufs.pooled_dn.range(0, lay.tile_dn_bytes)),
             capture.as_mut(), cancelled,
         )? {
             continue;

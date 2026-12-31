@@ -322,6 +322,12 @@ impl Scratch {
             .map_or_else(|| panic!("scratch plane {name} missing"), |(_, p)| p)
     }
 
+    /// Whether the scratch was allocated with the named plane.
+    #[must_use]
+    pub(super) fn has_plane(&self, name: &str) -> bool {
+        self.planes.iter().any(|(n, _)| *n == name)
+    }
+
     /// The plane's full slice (all rows).
     ///
     /// # Panics

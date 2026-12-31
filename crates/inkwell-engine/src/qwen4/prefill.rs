@@ -309,7 +309,7 @@ fn run_tiled_block(
     let lookahead_on = e.sources.lookahead_has_headroom();
     for layer in 0..e.w.config.n_layer {
         if rotate::try_run_rotating_layer(
-            e, scratch, residuals, tokens, block.clone(), layer, rotate_slab, capture.as_mut(), cancelled,
+            e, scratch, residuals, tokens, block.clone(), layer, rotate_slab, None, capture.as_mut(), cancelled,
         )? {
             continue;
         }

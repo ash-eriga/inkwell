@@ -117,3 +117,22 @@ fn vram_budget_steps_down_cleanly_at_exact_boundaries() {
     assert!(CrossTileLayout::plan(t4.total_bytes, 0, 256, 4, 4).is_none());
     assert!(CrossTileLayout::plan(usize::MAX, ALIGN, usize::MAX / 4, 4, 4).is_none());
 }
+
+#[test]
+fn cross_tile_rotating_kv_has_pooled_moe_dn_at_64k_desktop() {
+    // At 64K desktop (256 tiles of 256 rows), cross-tile keeps omitting the
+    // 16 MiB scratch moe_dn to preserve the 22-block layout; rotating KV
+    // layers (active past 12,288 tokens) reuse one pooled dn tile instead.
+    let spare_256 = (119 + 16) * 1024 * 1024;
+    let lay = CrossTileLayout::plan(spare_256, ALIGN, 256, 256, MAX_CROSS_TILES)
+        .expect("64K layout fits");
+    assert_eq!((lay.block_tiles, lay.pool_tiles), (12, 2));
+    assert_eq!(256usize.div_ceil(lay.block_tiles), 22);
+    let needed_dn = 256 * k::N_EXPERT_USE * k::N_EMBD * 4;
+    assert_eq!(lay.tile_dn_bytes, needed_dn);
+    assert!(lay.pool_tiles * lay.tile_dn_bytes >= needed_dn);
+    assert!(lay.pooled_dn_off + lay.tile_dn_bytes <= lay.total_bytes);
+    assert!(super::super::rotate::rotate_dn_available(Some(lay.tile_dn_bytes), needed_dn));
+    assert!(!super::super::rotate::rotate_dn_available(None, needed_dn));
+    assert!(!super::super::rotate::rotate_dn_available(Some(needed_dn - 1), needed_dn));
+}

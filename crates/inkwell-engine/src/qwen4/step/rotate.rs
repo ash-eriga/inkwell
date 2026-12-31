@@ -53,6 +53,7 @@ pub(in crate::qwen4) fn run_layer_ffn_half(
     sources: &moe::ExpertSources,
     batch: &LayerBatch<'_>,
     scan: ScanMode,
+    moe_dn: &DeviceSlice,
 ) -> Result<()> {
     let scan = matches!(scan, ScanMode::MultiTile);
     let LayerBatch { layer: il, rows, .. } = *batch;
@@ -92,7 +93,7 @@ pub(in crate::qwen4) fn run_layer_ffn_half(
     }
     ffn_shared(ctx, l, rows)?;
     profile::mark("moe_shared", ctx.compute)?;
-    let dn = ctx.scratch.all("moe_dn");
+    let dn = moe_dn;
     moe::experts_forward(
         &route,
         sources,
@@ -101,7 +102,7 @@ pub(in crate::qwen4) fn run_layer_ffn_half(
         il,
         &ctx.w.expert_geom[il as usize],
         &ctx.scratch.all("mixed"),
-        &dn,
+        dn,
         rows,
         k::N_EXPERT_USE,
         ctx.ring,
@@ -112,7 +113,7 @@ pub(in crate::qwen4) fn run_layer_ffn_half(
         ctx.scratch,
     ).inspect_err(|_| { let _ = ctx.h2d.synchronize(); })?;
     k::moe_combine(
-        &dn,
+        dn,
         &ctx.scratch.all("moe_w"),
         Some(&ctx.scratch.all("sh_y")),
         &ctx.scratch.all("y"),

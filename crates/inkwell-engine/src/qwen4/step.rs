@@ -141,8 +141,7 @@ pub(super) enum LayerMode {
     Batch { head_mode: HeadMode, segs_on: bool },
 }
 
-#[expect(clippy::too_many_arguments, clippy::too_many_lines,
-    reason = "one layer sequence with shared prefill and decode kernels")]
+#[expect(clippy::too_many_arguments, reason = "one layer sequence with shared prefill and decode kernels")]
 pub(super) fn run_layer(
     ctx: &mut Ctx<'_>,
     plan: &mut super::Plan,
@@ -152,6 +151,38 @@ pub(super) fn run_layer(
     ple_snaps: Option<&[DeviceSlice]>,
     marks: Option<&mut super::state::RowMarks>,
     mode: LayerMode,
+) -> Result<()> {
+    run_layer_inner(ctx, plan, pager, sources, batch, ple_snaps, marks, mode, None)
+}
+
+/// Variant of [`run_layer`] for rotating KV layers whose cross-tile scratch
+/// omits `moe_dn`; the caller supplies a tile-sized routed-output plane.
+#[expect(clippy::too_many_arguments, reason = "adds the explicit moe_dn plane to one layer sequence")]
+pub(super) fn run_layer_with_moe_dn(
+    ctx: &mut Ctx<'_>,
+    plan: &mut super::Plan,
+    pager: &mut Pager,
+    sources: &ExpertSources,
+    batch: LayerBatch<'_>,
+    ple_snaps: Option<&[DeviceSlice]>,
+    marks: Option<&mut super::state::RowMarks>,
+    mode: LayerMode,
+    moe_dn: &DeviceSlice,
+) -> Result<()> {
+    run_layer_inner(ctx, plan, pager, sources, batch, ple_snaps, marks, mode, Some(moe_dn))
+}
+
+#[expect(clippy::too_many_arguments, reason = "one layer sequence with shared prefill and decode kernels")]
+fn run_layer_inner(
+    ctx: &mut Ctx<'_>,
+    plan: &mut super::Plan,
+    pager: &mut Pager,
+    sources: &ExpertSources,
+    batch: LayerBatch<'_>,
+    ple_snaps: Option<&[DeviceSlice]>,
+    marks: Option<&mut super::state::RowMarks>,
+    mode: LayerMode,
+    moe_dn: Option<&DeviceSlice>,
 ) -> Result<()> {
     let LayerBatch { layer: il, rows, .. } = batch;
     let segs_on = match mode {
@@ -223,7 +254,7 @@ pub(super) fn run_layer(
         route
     };
     // ---- the miss fills + the fused routed-expert launches ----
-    let dn = ctx.scratch.all("moe_dn");
+    let dn = moe_dn.copied().unwrap_or_else(|| ctx.scratch.all("moe_dn"));
     moe::experts_forward(
         &route,
         sources,
