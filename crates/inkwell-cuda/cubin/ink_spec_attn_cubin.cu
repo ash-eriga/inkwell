@@ -453,6 +453,8 @@ SpecAttnB2Mod g_b2;
 int init_b2_locked(bool verbose) {
     if (g_b2.state != 0) return g_b2.state == 1 ? 1 : 0;
     g_b2.state = -1;
+    const char* v = getenv("INKWELL_INK_SPEC_KV_PAIR");
+    if (v != nullptr && v[0] == '0' && v[1] == '\0') return 0;
     const size_t bytes = static_cast<size_t>(ink_specattnb2_cubin_end - ink_specattnb2_cubin_start);
     if (bytes == 0) return 0;
     int dev = 0;
@@ -484,8 +486,6 @@ int init_b2_locked(bool verbose) {
 }  // namespace
 
 extern "C" int inkwell_spec_attn_b2_init() {
-    const char* v = getenv("INKWELL_INK_SPEC_KV_PAIR");
-    if (v != nullptr && v[0] == '0' && v[1] == '\0') return 0;
     pthread_mutex_lock(&g_b2_mu);
     const int ok = init_b2_locked(true);
     pthread_mutex_unlock(&g_b2_mu);
