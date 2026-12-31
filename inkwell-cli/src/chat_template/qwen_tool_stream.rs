@@ -2,7 +2,7 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 
 use super::qwen_stream::{first_marker, function_header, partial_marker_len, split_line_after_gt};
-use super::{StreamEvent, ToolProgress};
+use super::{StreamEvent, ToolParamTypes, ToolProgress};
 
 pub(super) const PARAMETER_OPEN: &str = "<parameter=";
 pub(super) const PARAMETER_CLOSE: &str = "\n</parameter>";
@@ -23,6 +23,7 @@ struct Argument {
     start: usize,
     next_probe: usize,
     streaming_string: bool,
+    opened: bool,
 }
 
 #[derive(Debug, Default)]
@@ -30,16 +31,19 @@ pub(super) struct QwenToolStream {
     phase: Phase,
     cursor: usize,
     separator: &'static str,
+    tool: String,
 }
 
 impl QwenToolStream {
-    pub(super) fn advance(&mut self, raw: &str, events: &mut Vec<StreamEvent>) {
+    pub(super) fn advance(&mut self, raw: &str, events: &mut Vec<StreamEvent>, param_types: &ToolParamTypes) {
         let mut delta = String::new();
         loop {
             match &mut self.phase {
                 Phase::Function => {
                     let Some((name, body)) = function_header(raw) else { break };
                     events.push(StreamEvent::ToolProgress(ToolProgress::Begin(name.to_owned())));
+                    self.tool.clear();
+                    self.tool.push_str(name);
                     delta.push('{');
                     self.cursor = raw.len() - body.len();
                     self.phase = Phase::Seek;
@@ -50,11 +54,13 @@ impl QwenToolStream {
                 Phase::Key(start) => {
                     let Some((key, tail)) = split_line_after_gt(&raw[*start..]) else { break };
                     self.cursor = raw.len() - tail.len();
+                    let string_param = param_types.is_string(&self.tool, key);
                     self.phase = Phase::Value(Argument {
                         key: key.to_owned(),
                         start: self.cursor,
                         next_probe: 1,
-                        streaming_string: false,
+                        streaming_string: string_param,
+                        opened: false,
                     });
                 }
                 Phase::Value(argument) => {
@@ -115,7 +121,7 @@ impl QwenToolStream {
     }
 
     pub(super) fn incomplete_field(&self) -> bool {
-        matches!(&self.phase, Phase::Value(argument) if argument.streaming_string)
+        matches!(&self.phase, Phase::Value(argument) if argument.streaming_string && argument.opened)
     }
 }
 
@@ -130,6 +136,11 @@ impl Argument {
         delta: &mut String,
     ) {
         if self.streaming_string {
+            if !self.opened {
+                self.write_key(separator, delta);
+                delta.push('"');
+                self.opened = true;
+            }
             push_escaped(delta, &raw[cursor..end]);
             if marker.is_some() {
                 delta.push('"');
@@ -149,6 +160,7 @@ impl Argument {
             if cannot_be_json_prefix(value) {
                 self.write_key(separator, delta);
                 self.streaming_string = true;
+                self.opened = true;
                 delta.push('"');
                 push_escaped(delta, value);
             }

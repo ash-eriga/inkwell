@@ -127,7 +127,7 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
     let bound = listener
         .local_addr()
         .map_err(|_| EngineError::Internal("server listener has no local address"))?;
-    apply_prefix_reuse(backend.as_mut(), bound.ip(), opts);
+    let prefix_reuse = apply_prefix_reuse(backend.as_mut(), bound.ip(), opts);
     #[cfg(unix)]
     let _signals = SignalHandlers::install()?;
     eprintln!(
@@ -150,7 +150,7 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
         created: unix_secs(),
         jobs: None,
         active_conns: AtomicU64::new(0),
-        local: bound.ip().is_loopback(),
+        prefix_reuse,
         priority: Mutex::default(),
     };
     if opts.announce_port {
@@ -231,6 +231,36 @@ fn try_admit_connection(active: &AtomicU64) -> bool {
     false
 }
 
+#[cfg(unix)]
+fn resource_exhausted(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if code == libc::EMFILE || code == libc::ENFILE)
+}
+
+#[cfg(not(unix))]
+fn resource_exhausted(_error: &std::io::Error) -> bool {
+    false
+}
+
+/// Accept errors that are transient: a peer that went away before accept, or
+/// descriptor exhaustion that clears when connections close.
+fn transient_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+    ) || resource_exhausted(error)
+}
+
+fn reject_unspawned_connection(mut stream: std::net::TcpStream, info: &ServerInfo) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = write_error(
+        &mut stream,
+        503,
+        "service_unavailable",
+        "cannot start a connection thread",
+    );
+    info.active_conns.fetch_sub(1, Ordering::Relaxed);
+}
+
 fn serve_with(
     listener: TcpListener,
     mut backend: Box<dyn Backend>,
@@ -263,17 +293,39 @@ fn serve_with(
                         );
                         continue;
                     }
+                    let handoff = Arc::new(Mutex::new(Some(stream)));
+                    let worker = Arc::clone(&handoff);
                     let conn_info = Arc::clone(&accept_info);
-                    std::thread::spawn(move || {
-                        let _ = handle_conn(stream, &conn_info);
-                        conn_info.active_conns.fetch_sub(1, Ordering::Relaxed);
-                    });
+                    let spawned = std::thread::Builder::new()
+                        .name("inkwell-conn".to_owned())
+                        .spawn(move || {
+                            if let Some(stream) = worker.lock().expect("connection handoff lock").take() {
+                                let _ = handle_conn(stream, &conn_info);
+                            }
+                            conn_info.active_conns.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    if let Err(error) = spawned {
+                        eprintln!("inkwell serve: failed to spawn a connection thread: {error}");
+                        match handoff.lock().expect("connection handoff lock").take() {
+                            Some(stream) => reject_unspawned_connection(stream, &accept_info),
+                            None => {
+                                accept_info.active_conns.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
                 }
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(ref e) if transient_accept_error(e) => {
+                    eprintln!("inkwell serve: transient accept error: {e}; retrying");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => {
+                    eprintln!("inkwell serve: accept failed: {e}");
+                    break;
+                }
             }
         }
         drop(listener);

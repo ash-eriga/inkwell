@@ -14,7 +14,7 @@ use super::routes::{prepare_chat, respond_error};
 use super::streaming::peer_hung_up;
 
 pub(super) fn handle_warm(stream: &mut TcpStream, body: &[u8], info: &ServerInfo) -> Result<(), String> {
-    if !info.local || info.prepare.kind != ModelKind::Qwen4_35BA3B {
+    if !info.prefix_reuse || info.prepare.kind != ModelKind::Qwen4_35BA3B {
         return write_error(stream, 400, "unsupported", "prefix warming requires a local Qwen4 server");
     }
     let mut parts = match prepare_chat(body, info) {

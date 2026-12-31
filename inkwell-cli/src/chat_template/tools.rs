@@ -1,10 +1,66 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use serde::de::{MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use crate::backend::EngineError;
 use super::{ToolSpec, ToolCall, ChatMessage};
+
+/// Parameters whose tool schema declares them as plain JSON strings, keyed by
+/// function name and parameter name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ToolParamTypes {
+    string_params: HashMap<String, HashSet<String>>,
+}
+
+impl ToolParamTypes {
+    /// Extract declared string parameters from the request's tool schemas.
+    #[must_use]
+    pub fn from_tools(tools: &[ToolSpec]) -> Self {
+        let mut string_params = HashMap::new();
+        for tool in tools {
+            let Some(properties) = tool.parameters.get("properties").and_then(Value::as_object) else {
+                continue;
+            };
+            let names: HashSet<String> = properties
+                .iter()
+                .filter(|(_, schema)| schema_declares_string(schema))
+                .map(|(name, _)| name.clone())
+                .collect();
+            if !names.is_empty() {
+                string_params.insert(tool.name.clone(), names);
+            }
+        }
+        Self { string_params }
+    }
+
+    /// Whether `param` of `tool` was declared as a JSON string.
+    #[must_use]
+    pub fn is_string(&self, tool: &str, param: &str) -> bool {
+        self.string_params
+            .get(tool)
+            .is_some_and(|params| params.contains(param))
+    }
+}
+
+fn schema_declares_string(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(kind)) => kind == "string",
+        Some(Value::Array(kinds)) => {
+            let mut has_string = false;
+            let only_string_or_null = kinds.iter().all(|kind| match kind.as_str() {
+                Some("string") => {
+                    has_string = true;
+                    true
+                }
+                Some("null") => true,
+                _ => false,
+            });
+            has_string && only_string_or_null
+        }
+        _ => false,
+    }
+}
 
 pub(super) fn validate_tools(tools: &[ToolSpec]) -> Result<(), EngineError> {
     for (index, tool) in tools.iter().enumerate() {

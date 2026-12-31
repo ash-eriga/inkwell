@@ -18,7 +18,7 @@ pub(super) struct ServerInfo {
     pub(super) created: u64,
     pub(super) jobs: Option<SyncSender<InferJob>>,
     pub(super) active_conns: AtomicU64,
-    pub(super) local: bool,
+    pub(super) prefix_reuse: bool,
     pub(super) priority: Mutex<Priority>,
 }
 
@@ -125,9 +125,16 @@ fn busy(message: &str) -> HttpError {
     (503, "service_unavailable", message.to_owned())
 }
 
+fn cancelled_event(message: &str) -> JobEvent {
+    JobEvent::Err {
+        status: 503,
+        code: "service_unavailable",
+        message: message.to_owned(),
+    }
+}
+
 fn warm_cancelled() -> JobEvent {
-    let (status, code, message) = busy("prefix warmup was cancelled");
-    JobEvent::Err { status, code, message }
+    cancelled_event("prefix warmup was cancelled")
 }
 
 /// Translate an engine failure into the event the waiting client sees.
@@ -150,6 +157,11 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
     } = job;
     let (ids, params, strict_eval) = match prompt {
         PromptInput::Prepared { parts, params, strict_eval } => {
+            if cancel.load(Ordering::Acquire) {
+                finish_job(info, JobKind::Foreground);
+                let _ = reply.send(cancelled_event("request was cancelled"));
+                return;
+            }
             match encode_parts(&|text, special| backend.encode(text, special), &parts) {
                 Ok(ids) => (ids, params, strict_eval),
                 Err(error) => {
@@ -197,6 +209,11 @@ pub(super) fn dispatch_job(backend: &mut dyn Backend, job: InferJob, info: &Serv
             return;
         }
     };
+    if cancel.load(Ordering::Acquire) {
+        finish_job(info, JobKind::Foreground);
+        let _ = reply.send(cancelled_event("request was cancelled"));
+        return;
+    }
     let result = backend.generate(&ids, &params, &cancel, &mut |chunk| {
         !STOP_SERVER.load(Ordering::Relaxed)
             && !cancel.load(Ordering::Relaxed)

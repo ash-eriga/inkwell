@@ -721,7 +721,7 @@ fn bench_chat_template_render_cache() {
 mod qwen_responses {
     use serde_json::Value;
     use super::super::qwen_stream::{QwenControl, QwenStreamParser};
-    use super::super::{StreamChannel, StreamEvent, ToolCall};
+    use super::super::{StreamChannel, StreamEvent, ToolCall, ToolParamTypes, ToolSpec};
     use serde_json::json;
 
     fn channel_text(events: &[StreamEvent], channel: StreamChannel) -> String {
@@ -964,6 +964,149 @@ mod qwen_responses {
         assert!(content.starts_with("hi</think>!<tool_call>plain "), "{content}");
         assert!(content.contains("<think>"), "{content}");
         assert!(content.ends_with("</tool_call>"), "{content}");
+    }
+
+    fn typed_tool_types() -> ToolParamTypes {
+        let tools = vec![ToolSpec {
+            tool_type: "function".to_owned(),
+            name: "write_tool".to_owned(),
+            description: String::new(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string"},
+                    "nullable": {"type": ["string", "null"]},
+                    "count": {"type": "integer"},
+                    "ratio": {"type": "number"},
+                    "flag": {"type": "boolean"},
+                    "meta": {"type": "object"},
+                    "items": {"type": "array"},
+                    "free": {},
+                    "mixed": {"type": ["string", "number"]}
+                }
+            }),
+        }];
+        ToolParamTypes::from_tools(&tools)
+    }
+
+    #[test]
+    fn declared_string_parameters_stay_raw_strings_in_both_parsers() {
+        let types = typed_tool_types();
+        assert!(types.is_string("write_tool", "content"));
+        assert!(types.is_string("write_tool", "nullable"));
+        assert!(!types.is_string("write_tool", "count"));
+        assert!(!types.is_string("write_tool", "mixed"));
+        for value in ["{\"a\": 1}", "42", "true", "null", "  spaced\ttext  "] {
+            let body = format!(
+                "\n<function=write_tool>\n<parameter=content>\n{value}\n</parameter>\n\
+                 <parameter=nullable>\nnull\n</parameter>\n\
+                 <parameter=count>\n42\n</parameter>\n\
+                 <parameter=ratio>\n0.5\n</parameter>\n\
+                 <parameter=flag>\ntrue\n</parameter>\n\
+                 <parameter=meta>\n{{\"a\": 1}}\n</parameter>\n\
+                 <parameter=items>\n[1, 2]\n</parameter>\n\
+                 <parameter=free>\n{{\"a\": 1}}\n</parameter>\n</function>\n"
+            );
+            let expected = json!({
+                "content": value,
+                "nullable": "null",
+                "count": 42,
+                "ratio": 0.5,
+                "flag": true,
+                "meta": {"a": 1},
+                "items": [1, 2],
+                "free": {"a": 1},
+            });
+
+            let mut typed_parser = QwenStreamParser::with_reasoning(false).with_tool_types(types.clone());
+            let mut events = typed_parser.push_control(QwenControl::ToolOpen);
+            events.extend(typed_parser.push_data(&body));
+            events.extend(typed_parser.push_control(QwenControl::ToolClose));
+            events.extend(typed_parser.finish());
+            let typed_calls = tool_calls(&events);
+            assert_eq!(typed_calls.len(), 1, "{events:?}");
+            let typed_args: Value = serde_json::from_str(&typed_calls[0].arguments).expect("typed JSON");
+            assert_eq!(typed_args, expected, "value {value:?}");
+
+            let mut textual = QwenStreamParser::new().with_tool_types(types.clone());
+            let mut events = textual.feed(&format!("<tool_call>{body}</tool_call>"));
+            events.extend(textual.finish());
+            let textual_calls = tool_calls(&events);
+            assert_eq!(textual_calls.len(), 1, "{events:?}");
+            let textual_args: Value = serde_json::from_str(&textual_calls[0].arguments).expect("textual JSON");
+            assert_eq!(textual_args, expected, "value {value:?}");
+        }
+    }
+
+    #[test]
+    fn streaming_fragments_match_final_args_for_declared_types_at_every_boundary() {
+        use super::super::ToolProgress;
+        let types = typed_tool_types();
+        let raw = concat!(
+            "\r\n<function=write_tool>\r\n",
+            "<parameter=content>\r\n{\"a\": 1}\r\n</parameter>\r\n",
+            "<parameter=nullable>\n 42 \n</parameter>\n",
+            "<parameter=count>\n7\n</parameter>\n",
+            "<parameter=flag>\ntrue\n</parameter>\n",
+            "<parameter=meta>\n{\"x\": 1}\n</parameter>\n",
+            "<parameter=items>\n[1, 2]\n</parameter>\n",
+            "<parameter=free>\n{\"y\": 2}\n</parameter>\n",
+            "</function>\r\n",
+        );
+        let expected = json!({
+            "content": "{\"a\": 1}",
+            "nullable": " 42 ",
+            "count": 7,
+            "flag": true,
+            "meta": {"x": 1},
+            "items": [1, 2],
+            "free": {"y": 2},
+        });
+        let final_args = {
+            let mut parser = QwenStreamParser::with_reasoning(false).with_tool_types(types.clone());
+            let mut events = parser.push_control(QwenControl::ToolOpen);
+            events.extend(parser.push_data(raw));
+            events.extend(parser.push_control(QwenControl::ToolClose));
+            let calls = tool_calls(&events);
+            assert_eq!(calls.len(), 1, "{events:?}");
+            serde_json::from_str::<Value>(&calls[0].arguments).expect("final JSON")
+        };
+        assert_eq!(final_args, expected);
+
+        for (split, _) in raw.char_indices() {
+            let mut parser = QwenStreamParser::with_reasoning(false).with_tool_types(types.clone());
+            let mut events = parser.push_control(QwenControl::ToolOpen);
+            events.extend(parser.push_data(&raw[..split]));
+            events.extend(parser.push_data(&raw[split..]));
+            let mut fragments: String = events.iter().filter_map(|event| match event {
+                StreamEvent::ToolProgress(ToolProgress::Arguments(fragment)) => Some(fragment.as_str()),
+                _ => None,
+            }).collect();
+            fragments.push('}');
+            events.extend(parser.push_control(QwenControl::ToolClose));
+            let calls = tool_calls(&events);
+            assert_eq!(calls.len(), 1, "split at {split}: {events:?}");
+            let streamed: Value = serde_json::from_str(&fragments).expect("streamed JSON");
+            let complete: Value = serde_json::from_str(&calls[0].arguments).expect("complete JSON");
+            assert_eq!(streamed, expected, "split at {split}");
+            assert_eq!(complete, expected, "split at {split}");
+        }
+
+        let mut parser = QwenStreamParser::with_reasoning(false).with_tool_types(types);
+        let mut events = parser.push_control(QwenControl::ToolOpen);
+        for ch in raw.chars() {
+            events.extend(parser.push_data(&ch.to_string()));
+        }
+        let mut fragments: String = events.iter().filter_map(|event| match event {
+            StreamEvent::ToolProgress(ToolProgress::Arguments(fragment)) => Some(fragment.as_str()),
+            _ => None,
+        }).collect();
+        fragments.push('}');
+        events.extend(parser.push_control(QwenControl::ToolClose));
+        let calls = tool_calls(&events);
+        assert_eq!(calls.len(), 1, "{events:?}");
+        assert_eq!(serde_json::from_str::<Value>(&fragments).unwrap(), expected);
+        assert_eq!(serde_json::from_str::<Value>(&calls[0].arguments).unwrap(), expected);
     }
 
     #[test]

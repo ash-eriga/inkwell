@@ -9,7 +9,7 @@ use inkwell_core::ModelKind;
 use crate::backend::{chat_event_chunk, Backend, GenChunk};
 use crate::chat_template::{ChatStreamParser, QwenStreamParser, ToolCall};
 use super::{MAX_PENDING_JOBS, MAX_TOKENIZE_BYTES, try_admit_connection, serve_with};
-use super::admission::{ServerInfo, PromptInput, JobEvent, InferJob, submit_job};
+use super::admission::{ServerInfo, PromptInput, JobEvent, InferJob, submit_job, dispatch_job};
 use super::http::{read_request, reason_phrase, error_type};
 use super::sse::ReplyContext;
 use super::routes::handle_conn;
@@ -157,7 +157,7 @@ fn full_inference_queue_returns_retry_after() {
             default_effort: 0.0,
             prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
             created: 1, jobs: Some(tx), active_conns: AtomicU64::new(0),
-            local: true, priority: std::sync::Mutex::default(),
+            prefix_reuse: true, priority: std::sync::Mutex::default(),
         };
         for _ in 0..64 {
             let (reply, _) = mpsc::channel();
@@ -205,6 +205,57 @@ fn start_mock_server(backend: crate::backend::MockBackend) -> TestServer {
     start_mock_server_serving(backend, "inkling-2-mini-mock")
 }
 
+#[derive(Clone, Copy)]
+enum PrefixWarm {
+    Disabled,
+    Allowed,
+}
+
+fn start_mock_server_configured(
+    backend: crate::backend::MockBackend,
+    host: &str,
+    prefix_warm: PrefixWarm,
+) -> TestServer {
+    let listener = TcpListener::bind((host, 0)).expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    listener.set_nonblocking(true).expect("nonblocking listener");
+    let mut backend = backend;
+    let opts = super::ServeOpts {
+        model: "mock".into(),
+        host: host.into(),
+        port: 0,
+        ctx: 4096,
+        default_effort: "none".into(),
+        strict_eval: false,
+        announce_port: false,
+        allow_prefix_reuse: matches!(prefix_warm, PrefixWarm::Allowed),
+        served_model_name: None,
+    };
+    let prefix_reuse = super::apply_prefix_reuse(&mut backend, addr.ip(), &opts);
+    let info = ServerInfo {
+        model_id: "inkling-2-mini-mock".into(),
+        max_ctx: 4096,
+        default_effort: 0.0,
+        prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
+        created: 1,
+        jobs: None,
+        active_conns: AtomicU64::new(0),
+        prefix_reuse,
+        priority: std::sync::Mutex::default(),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let backend: Box<dyn Backend> = Box::new(backend);
+    let handle = std::thread::spawn(move || {
+        serve_with(listener, backend, info, &stop_thread);
+    });
+    TestServer {
+        addr,
+        stop,
+        handle: Some(handle),
+    }
+}
+
 fn start_mock_server_serving(backend: crate::backend::MockBackend, model_id: &str) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
     let addr = listener.local_addr().expect("local addr");
@@ -217,7 +268,7 @@ fn start_mock_server_serving(backend: crate::backend::MockBackend, model_id: &st
         created: 1,
         jobs: None,
         active_conns: AtomicU64::new(0),
-        local: true,
+        prefix_reuse: true,
         priority: std::sync::Mutex::default(),
     };
     let stop = Arc::new(AtomicBool::new(false));
@@ -253,7 +304,7 @@ pub(crate) fn assert_pi_warm_token_prefix(warm: &str, chat: &str, path: &std::pa
         created: 1,
         jobs: None,
         active_conns: AtomicU64::new(0),
-        local: true,
+        prefix_reuse: true,
         priority: std::sync::Mutex::default(),
     };
     let tokenizer = inkwell_tokenizer::Tokenizer::from_hf_json(path, Some("<|im_end|>")).unwrap();
@@ -980,6 +1031,167 @@ fn prefix_reuse_is_loopback_by_default_and_opt_in_elsewhere() {
 }
 
 #[test]
+fn allow_prefix_reuse_enables_prefix_warm_on_a_non_loopback_bind() {
+    let qwen = || crate::backend::MockBackend::new().with_model_kind(ModelKind::Qwen4_35BA3B);
+    let denied = start_mock_server_configured(qwen(), "0.0.0.0", PrefixWarm::Disabled);
+    assert!(!denied.addr.ip().is_loopback());
+    let denied_addr = SocketAddr::from(([127, 0, 0, 1], denied.addr.port()));
+    let (status, _, body) = exchange(denied_addr, "POST", "/v1/prefix/warm", &warm_body().to_string());
+    assert_eq!(status, 400, "{body}");
+
+    let allowed = start_mock_server_configured(qwen(), "0.0.0.0", PrefixWarm::Allowed);
+    let allowed_addr = SocketAddr::from(([127, 0, 0, 1], allowed.addr.port()));
+    let (status, _, body) = exchange(allowed_addr, "POST", "/v1/prefix/warm", &warm_body().to_string());
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["cached_prompt_tokens"], 0);
+}
+
+#[test]
+fn prepared_chat_carries_declared_tool_parameter_types() {
+    let backend = crate::backend::MockBackend::new();
+    let info = ServerInfo {
+        model_id: "inkling-2-mini-mock".into(),
+        max_ctx: 4096,
+        default_effort: 0.0,
+        prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
+        created: 1,
+        jobs: None,
+        active_conns: AtomicU64::new(0),
+        prefix_reuse: true,
+        priority: std::sync::Mutex::default(),
+    };
+    let body = json!({
+        "model": "inkling-2-mini-mock",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "content": {"type": "string"},
+                        "note": {"type": ["string", "null"]},
+                        "count": {"type": "integer"}
+                    }
+                }
+            }
+        }]
+    }).to_string();
+    let prepared = super::routes::prepare_chat(body.as_bytes(), &info).expect("prepared");
+    let types = &prepared.request.params.tool_param_types;
+    assert!(types.is_string("write_file", "content"));
+    assert!(types.is_string("write_file", "note"));
+    assert!(!types.is_string("write_file", "count"));
+    assert!(!types.is_string("write_file", "missing"));
+    assert!(!types.is_string("other_tool", "content"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelled_queued_prepared_job_is_rejected_before_generation() {
+    let mut backend = crate::backend::MockBackend::new();
+    backend.before_reply = Some(|_| panic!("cancelled job reached generation"));
+    let (tx, queued) = mpsc::sync_channel(1);
+    let info = ServerInfo {
+        model_id: "inkling-2-mini-mock".into(),
+        max_ctx: 4096,
+        default_effort: 0.0,
+        prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
+        created: 1,
+        jobs: Some(tx),
+        active_conns: AtomicU64::new(0),
+        prefix_reuse: true,
+        priority: std::sync::Mutex::default(),
+    };
+    let (reply, events) = mpsc::channel();
+    submit_job(&info, InferJob {
+        prompt: PromptInput::Prepared {
+            parts: vec![crate::chat_template::PromptPart {
+                kind: crate::chat_template::PromptPartKind::Content,
+                text: "hello".to_owned(),
+            }],
+            params: crate::backend::GenParams::default(),
+            strict_eval: false,
+        },
+        cancel: Arc::new(AtomicBool::new(true)),
+        reply,
+    }).expect("queued");
+    let job = queued.try_recv().expect("job queued");
+    dispatch_job(&mut backend, job, &info);
+    match events.try_recv().expect("reply") {
+        JobEvent::Err { status, code, message } => {
+            assert_eq!(status, 503);
+            assert_eq!(code, "service_unavailable");
+            assert!(message.contains("cancelled"), "{message}");
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+}
+
+#[test]
+fn transient_accept_errors_are_classified_for_retry() {
+    use std::io::{Error, ErrorKind};
+    for kind in [ErrorKind::ConnectionAborted, ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
+        assert!(super::transient_accept_error(&Error::from(kind)), "{kind:?}");
+    }
+    #[cfg(unix)]
+    {
+        assert!(super::transient_accept_error(&Error::from_raw_os_error(libc::EMFILE)));
+        assert!(super::transient_accept_error(&Error::from_raw_os_error(libc::ENFILE)));
+    }
+    assert!(!super::transient_accept_error(&Error::from(ErrorKind::InvalidInput)));
+}
+
+#[test]
+fn connection_thread_spawn_failure_answers_503_and_releases_the_slot() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = TcpStream::connect(addr).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    let mock = crate::backend::MockBackend::new();
+    let info = ServerInfo {
+        model_id: "inkling-2-mini-mock".into(),
+        max_ctx: 4096,
+        default_effort: 0.0,
+        prepare: crate::prepared::PrepareContext::from_backend(&mock, crate::prepared::EvalMode::Normal),
+        created: 1,
+        jobs: None,
+        active_conns: AtomicU64::new(1),
+        prefix_reuse: true,
+        priority: std::sync::Mutex::default(),
+    };
+    super::reject_unspawned_connection(stream, &info);
+    assert_eq!(info.active_conns.load(Ordering::Relaxed), 0);
+    let mut raw = String::new();
+    client.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 503"), "{raw}");
+    assert!(raw.contains("service_unavailable"), "{raw}");
+    assert!(raw.contains("cannot start a connection thread"), "{raw}");
+}
+
+#[test]
+fn absurd_top_k_is_rejected_and_the_server_stays_alive() {
+    let server = start_server(Vec::new());
+    for (path, body) in [
+        ("/v1/completions", r#"{"prompt":"hi","top_k":1000000000000000000}"#.to_owned()),
+        ("/v1/chat/completions", r#"{"model":"inkling-2-mini-mock","messages":[{"role":"user","content":"hi"}],"top_k":1000000000000000000}"#.to_owned()),
+    ] {
+        let (status, _, reply) = exchange(server.addr, "POST", path, &body);
+        assert_eq!(status, 400, "{path}: {reply}");
+        assert!(
+            json_body(&reply)["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("top_k")),
+            "{reply}"
+        );
+    }
+    let (status, _, _) = exchange(server.addr, "GET", "/health", "");
+    assert_eq!(status, 200);
+}
+
+#[test]
 fn unknown_model_returns_not_found_in_both_generation_routes() {
     let server = start_server(Vec::new());
     for (path, body) in [
@@ -1140,6 +1352,11 @@ fn sampling_validation_and_stop_parsing_reject_bad_input() {
     assert!(params.validate().is_err());
     params.temperature = Some(0.7);
     assert!(params.validate().is_ok());
+    params.top_k = Some(1_048_577);
+    assert!(params.validate().is_err());
+    params.top_k = Some(1_048_576);
+    assert!(params.validate().is_ok());
+    params.top_k = None;
     params.max_tokens = Some(0);
     assert!(params.validate().is_err());
 

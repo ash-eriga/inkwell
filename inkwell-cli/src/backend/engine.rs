@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use inkwell_core::ModelKind;
 use super::Backend;
-use super::framing::{Flush, ReplyFraming, TokenFraming};
+use super::framing::{Flush, ReplyFraming, TokenFraming, flush_utf8, utf8_take};
 use super::types::{
     model_kind_name, BackendProvenance, EngineError, GenChunk, GenParams, GenStats,
     ModelSamplingConfig, RuntimeProvenance,
@@ -98,16 +98,6 @@ pub(super) fn sample_token(
 ) -> u32 {
     inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
     sampler.sample_into(&logits, rng, scratch)
-}
-
-/// Drain `bytes` up to the last UTF-8 boundary into a fresh `String`, keeping
-/// any partial character buffered for the next token.
-#[cfg(feature = "cuda")]
-pub(super) fn utf8_take(bytes: &mut Vec<u8>) -> String {
-    let valid = str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len);
-    let piece = String::from_utf8_lossy(&bytes[..valid]).into_owned();
-    bytes.drain(..valid);
-    piece
 }
 
 /// A time-derived seed for unseeded requests.
@@ -271,7 +261,7 @@ impl Backend for EngineBackend {
             )),
             (true, ModelKind::Qwen4_35BA3B) => ReplyFraming::Qwen(TokenFraming::new(
                 |marker| self.engine.token_id(marker), prompt,
-            )),
+            ).with_tool_types(params.tool_param_types.clone())),
         };
         let mut recent: Vec<u32> = prompt.to_vec();
         let mut bytes: Vec<u8> = Vec::new();
@@ -339,6 +329,8 @@ impl Backend for EngineBackend {
                 pending.next().ok_or(EngineError::Internal("missing sampled successor"))?
             };
         }
+        // Flush any trailing incomplete or invalid UTF-8 before the final emit.
+        flush_utf8(&mut bytes, &mut text);
         self.engine.profile_finish(completion_tokens as u64);
         if !disconnected && framing.forward(&text, &mut streamed, text.len(), Flush::Final, sink) {
             framing.finish(sink);

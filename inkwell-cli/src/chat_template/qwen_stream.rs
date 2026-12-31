@@ -1,6 +1,6 @@
 use inkwell_core::ModelKind;
 use serde_json::{Map, Value};
-use super::ToolCall;
+use super::{ToolCall, ToolParamTypes};
 use super::render::{THINK_OPEN, THINK_CLOSE};
 use super::stream::{StreamChannel, StreamEvent, InklingTextParser};
 use super::qwen_tool_stream::{PARAMETER_CLOSE, PARAMETER_OPEN, QwenToolStream};
@@ -93,6 +93,7 @@ pub struct QwenStreamParser {
     phase: Phase,
     tool_invalid: bool,
     tool_stream: QwenToolStream,
+    param_types: ToolParamTypes,
 }
 
 impl Default for QwenStreamParser {
@@ -113,6 +114,7 @@ impl QwenStreamParser {
             phase: Phase::Start,
             tool_invalid: false,
             tool_stream: QwenToolStream::default(),
+            param_types: ToolParamTypes::default(),
         }
     }
 
@@ -135,6 +137,18 @@ impl QwenStreamParser {
         let mut parser = Self::new();
         parser.set_phase(phase);
         parser
+    }
+
+    /// Attach declared tool parameter types so string parameters stay strings.
+    #[must_use]
+    pub fn with_tool_types(mut self, param_types: ToolParamTypes) -> Self {
+        self.set_tool_types(param_types);
+        self
+    }
+
+    /// Replace the declared tool parameter types.
+    pub fn set_tool_types(&mut self, param_types: ToolParamTypes) {
+        self.param_types = param_types;
     }
 
     fn set_phase(&mut self, phase: Phase) {
@@ -223,7 +237,7 @@ impl QwenStreamParser {
             Phase::Tool => {
                 self.tool.push_str(text);
                 if !self.tool_invalid {
-                    self.tool_stream.advance(&self.tool, events);
+                    self.tool_stream.advance(&self.tool, events, &self.param_types);
                 }
             }
             Phase::Reasoning => {
@@ -247,7 +261,7 @@ impl QwenStreamParser {
                 let tool_stream = std::mem::take(&mut self.tool_stream);
                 self.set_phase(Phase::Content);
                 if !invalid {
-                    if let Some(call) = parse_qwen_tool_call(&raw) {
+                    if let Some(call) = parse_qwen_tool_call(&raw, &self.param_types) {
                         events.push(StreamEvent::ToolCall(call));
                         return;
                     }
@@ -343,7 +357,11 @@ fn find_parameter_start(body: &str, from: usize) -> Option<usize> {
 }
 
 /// Parse `<parameter=key>\nvalue\n</parameter>` pairs out of a function body.
-fn parse_qwen_parameters(body: &str) -> Option<Map<String, Value>> {
+fn parse_qwen_parameters(
+    body: &str,
+    param_types: &ToolParamTypes,
+    tool: &str,
+) -> Option<Map<String, Value>> {
     let mut args = Map::new();
     let mut search = 0usize;
     while let Some(start) = find_parameter_start(body, search) {
@@ -351,8 +369,12 @@ fn parse_qwen_parameters(body: &str) -> Option<Map<String, Value>> {
         let (key, after_key) = body.get(key_start..).and_then(split_line_after_gt)?;
         let value_start = body.len() - after_key.len();
         let (value, after_close) = find_parameter_value(body, value_start)?;
-        let parsed = serde_json::from_str::<Value>(value)
-            .unwrap_or_else(|_| Value::String(value.to_owned()));
+        let parsed = if param_types.is_string(tool, key) {
+            Value::String(value.to_owned())
+        } else {
+            serde_json::from_str::<Value>(value)
+                .unwrap_or_else(|_| Value::String(value.to_owned()))
+        };
         args.insert(key.to_owned(), parsed);
         search = after_close;
     }
@@ -382,11 +404,11 @@ pub(super) fn function_header(raw: &str) -> Option<(&str, &str)> {
 }
 
 /// Parse the markup between real `<tool_call>` and `</tool_call>` controls.
-fn parse_qwen_tool_call(raw: &str) -> Option<ToolCall> {
+fn parse_qwen_tool_call(raw: &str, param_types: &ToolParamTypes) -> Option<ToolCall> {
     let (name, after_header) = function_header(raw)?;
     let body = after_header.strip_suffix("</function>\r\n")
         .or_else(|| after_header.strip_suffix("</function>\n"))?;
-    let args = parse_qwen_parameters(body)?;
+    let args = parse_qwen_parameters(body, param_types, name)?;
     Some(ToolCall {
         id: String::new(),
         name: name.to_owned(),
