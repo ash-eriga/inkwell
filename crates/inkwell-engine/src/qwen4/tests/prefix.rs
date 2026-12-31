@@ -5,11 +5,12 @@ use inkwell_tokenizer::Tokenizer;
 
 use crate::ModelConfig;
 use crate::qwen4::prefix::{
-    Checkpoint, MAX_BYTES, Source, admit_capture, reusable_boundary, reuse_source,
+    Checkpoint, MAX_BYTES, Source, admit_capture, capture_boundary, reusable_boundary,
+    reuse_source,
 };
 use crate::qwen4::{Engine, argmax, mtp};
 
-fn model_dir() -> PathBuf {
+pub(super) fn model_dir() -> PathBuf {
     std::env::var_os("INKWELL_MODEL")
         .map(PathBuf::from)
         .expect("set INKWELL_MODEL to a Qwen4 checkpoint directory before running this GPU test")
@@ -54,7 +55,7 @@ fn greedy_tokens(e: &mut Engine, logits: &[f32], count: usize) -> (Vec<u32>, u32
     (out, next)
 }
 
-fn assert_logits_eq(cached: &[f32], cold: &[f32], turn: &str) {
+pub(super) fn assert_logits_eq(cached: &[f32], cold: &[f32], turn: &str) {
     assert_eq!(cached.len(), cold.len(), "{turn}: logits length differs");
     for (index, (cached, cold)) in cached.iter().zip(cold).enumerate() {
         assert_eq!(
@@ -214,6 +215,24 @@ fn mid_capture_failure_drops_overwritten_checkpoint() {
     assert!(slot.reserve(512, 512, 4));
     slot.begin_capture();
     assert!(slot.surviving().is_none());
+}
+
+#[test]
+fn exact_chunk_multiples_can_be_retried_from_their_checkpoint() {
+    for (len, expected) in [
+        (0, 0), (1, 0), (255, 0), (256, 0), (257, 256), (511, 256), (512, 256), (513, 512),
+        (1024, 768), (1025, 1024),
+    ] {
+        assert_eq!(capture_boundary(len, 256), expected, "prompt of {len}");
+    }
+    // A 256-token prompt has no chunk boundary inside it, so it runs cold.
+    for len in [512_u32, 1024] {
+        let prompt: Vec<u32> = (0..len).collect();
+        let boundary = capture_boundary(prompt.len(), 256);
+        let slot = Checkpoint::synthetic(Vec::new(), boundary);
+        let kept = slot.committed(&prompt).expect("captured checkpoint");
+        assert_eq!(reusable_boundary(kept.tokens(), &prompt), prompt.len() - 256);
+    }
 }
 
 #[test]
