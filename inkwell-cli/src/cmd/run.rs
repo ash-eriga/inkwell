@@ -1,6 +1,7 @@
-use crate::{chat_template, cli_ui, config, hardware, models, onboarding, theme, CliError, EngineError, Backend};
-use crate::cli_ui::{CliRunOpts};
-use super::args::{next_val, parse_run_opts};
+use inkwell_core::ModelKind;
+use crate::{chat_template, cli_ui, config, hardware, loras, models, onboarding, theme, CliError, EngineError, Backend};
+use crate::cli_ui::CliRunOpts;
+use super::args::{next_val, parse_run_opts_with_lora, LoraMode, LoraSelection};
 
 #[expect(clippy::needless_pass_by_value, reason = "adapter for Result::map_err")]
 pub(crate) fn setup_error(error: std::io::Error) -> CliError {
@@ -61,9 +62,9 @@ fn configured_opts(
     args: &[String],
     prompt: &mut Option<String>,
     cfg: config::UserConfig,
-) -> Result<(CliRunOpts, config::MachineProfile, hardware::ProfileSelection), CliError> {
+ ) -> Result<(CliRunOpts, LoraSelection, config::UserConfig, hardware::ProfileSelection), CliError> {
     let (filtered, cfg, selection) = configured_args(args, cfg)?;
-    let mut opts = parse_run_opts(&filtered, prompt)?;
+    let (mut opts, lora) = parse_run_opts_with_lora(&filtered, prompt)?;
     if opts.model.is_none() {
         opts.model = cfg.defaults.model_path.as_ref().map(|p| p.to_string_lossy().into_owned());
     }
@@ -74,23 +75,83 @@ fn configured_opts(
         opts.effort = chat_template::parse_effort(Some(&cfg.defaults.effort))
             .map_err(|e| CliError::Usage(e.to_string()))?;
     }
-    Ok((opts, cfg.machine_profile, selection))
+    Ok((opts, lora, cfg, selection))
+}
+
+/// Resolve and apply `LoRA` environment variables strictly for `kind` (fail-closed).
+#[expect(clippy::disallowed_methods, reason = "Validates and resolves INKWELL_LORA env override before engine load")]
+pub(crate) fn apply_lora_for_model(
+    cfg: &config::UserConfig,
+    kind: ModelKind,
+    sel: &LoraSelection,
+) -> Result<(), CliError> {
+    let models_dir = cfg.effective_models_dir();
+    match &sel.mode {
+        LoraMode::Disabled => {
+            std::env::remove_var("INKWELL_LORA");
+            std::env::remove_var("INKWELL_LORA_SCALE");
+        }
+        LoraMode::Explicit(spec) => {
+            let (path, default_scale) = loras::resolve_for_model(&models_dir, kind, spec)?;
+            std::env::set_var("INKWELL_LORA", &path);
+            if let Some(scale) = sel.scale.or(default_scale) {
+                std::env::set_var("INKWELL_LORA_SCALE", scale.to_string());
+            } else if std::env::var_os("INKWELL_LORA_SCALE").is_none() {
+                std::env::remove_var("INKWELL_LORA_SCALE");
+            }
+        }
+        LoraMode::Auto => {
+            if let Some(env_val) = std::env::var_os("INKWELL_LORA").filter(|v| !v.is_empty()) {
+                let spec = env_val.to_string_lossy();
+                let (path, default_scale) = loras::resolve_for_model(&models_dir, kind, &spec)?;
+                std::env::set_var("INKWELL_LORA", &path);
+                if let Some(scale) = sel.scale {
+                    std::env::set_var("INKWELL_LORA_SCALE", scale.to_string());
+                } else if let Some(scale) =
+                    default_scale.filter(|_| std::env::var_os("INKWELL_LORA_SCALE").is_none())
+                {
+                    std::env::set_var("INKWELL_LORA_SCALE", scale.to_string());
+                }
+            } else if let Some(active) = cfg.active_lora(kind) {
+                let (path, _) = loras::resolve_for_model(&models_dir, kind, &active.slug)?;
+                std::env::set_var("INKWELL_LORA", &path);
+                let scale = sel.scale.unwrap_or(active.scale);
+                std::env::set_var("INKWELL_LORA_SCALE", scale.to_string());
+            } else {
+                std::env::remove_var("INKWELL_LORA");
+                std::env::remove_var("INKWELL_LORA_SCALE");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Load the GPU backend, or explain why this build cannot.
 #[cfg(feature = "cuda")]
-pub(crate) fn load_backend(model: Option<&str>, ctx: usize) -> Result<Box<dyn Backend>, CliError> {
+pub(crate) fn load_backend(
+    model: Option<&str>,
+    ctx: usize,
+    cfg: &config::UserConfig,
+    lora: &LoraSelection,
+) -> Result<Box<dyn Backend>, CliError> {
     let choice = models::select_or_detect(model.map(str::to_owned))?;
+    apply_lora_for_model(cfg, choice.kind, lora)?;
     Ok(Box::new(crate::backend::EngineBackend::load(&choice.path, ctx)?))
 }
 
 /// Builds without the engine can still bench, but cannot answer requests.
 #[cfg(not(feature = "cuda"))]
-pub(crate) fn load_backend(model: Option<&str>, ctx: usize) -> Result<Box<dyn Backend>, CliError> {
-    // Validate the model argument anyway, so a typo in `--model` is reported as
-    // a checkpoint problem instead of as a missing GPU.
+pub(crate) fn load_backend(
+    model: Option<&str>,
+    ctx: usize,
+    cfg: &config::UserConfig,
+    lora: &LoraSelection,
+) -> Result<Box<dyn Backend>, CliError> {
+    // Validate the model and LoRA arguments anyway, so a typo in `--model` or a
+    // cross-family adapter is reported as a problem instead of a missing GPU.
     if model.is_some() {
-        models::select_or_detect(model.map(str::to_owned))?;
+        let choice = models::select_or_detect(model.map(str::to_owned))?;
+        apply_lora_for_model(cfg, choice.kind, lora)?;
     }
     let _ = ctx;
     Err(CliError::Runtime(EngineError::Unsupported(
@@ -127,10 +188,10 @@ pub(super) fn resolve_prompt(opts: &CliRunOpts, prompt: Option<String>) -> Resul
 /// `inkwell run`: answer one prompt.
 pub(crate) fn run_prompt(args: &[String]) -> Result<(), CliError> {
     let mut prompt = None;
-    let (opts, profile, selection) = configured_opts(args, &mut prompt, load_config()?)?;
+    let (opts, lora, cfg, selection) = configured_opts(args, &mut prompt, load_config()?)?;
     let prompt = resolve_prompt(&opts, prompt)?;
-    hardware::print_dedicated_profile_hint(profile, selection);
-    let mut backend = load_backend(opts.model.as_deref(), opts.ctx)?;
+    hardware::print_dedicated_profile_hint(cfg.machine_profile, selection);
+    let mut backend = load_backend(opts.model.as_deref(), opts.ctx, &cfg, &lora)?;
     cli_ui::run_oneshot(&opts, backend.as_mut(), &prompt)?;
     Ok(())
 }
@@ -149,7 +210,7 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
     {
         return Ok(());
     }
-    let (opts, profile, selection) = configured_opts(args, &mut prompt, cfg)?;
+    let (opts, lora, cfg, selection) = configured_opts(args, &mut prompt, cfg)?;
     if opts.prompt_file.is_some() || opts.read_stdin {
         return Err(CliError::Usage(
             "chat does not accept --prompt-file or --stdin; use `inkwell run` for one-shot input"
@@ -164,6 +225,9 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
     #[cfg(all(feature = "server", unix))]
     if picking_model {
         if let Some(path) = opts.model.as_deref() {
+            if let Ok(choice) = models::select_or_detect(Some(path.to_owned())) {
+                apply_lora_for_model(&cfg, choice.kind, &lora)?;
+            }
             if crate::harness::offer_run_in(
                 std::path::Path::new(path), opts.ctx, &opts.effort.to_string(),
             ).map_err(setup_error)? {
@@ -178,8 +242,8 @@ pub(crate) fn chat(args: &[String]) -> Result<(), CliError> {
             let _ = std::io::stderr().flush();
         }
     }
-    hardware::print_dedicated_profile_hint(profile, selection);
-    let mut backend = load_backend(opts.model.as_deref(), opts.ctx)?;
+    hardware::print_dedicated_profile_hint(cfg.machine_profile, selection);
+    let mut backend = load_backend(opts.model.as_deref(), opts.ctx, &cfg, &lora)?;
     cli_ui::run_chat(&opts, backend.as_mut())?;
     Ok(())
 }

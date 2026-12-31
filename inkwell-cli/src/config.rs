@@ -1,9 +1,22 @@
+use std::collections::BTreeMap;
 use std::{fs, io, path::PathBuf};
 
+use inkwell_core::ModelKind;
 use serde::{Deserialize, Serialize};
 
 const DESKTOP_VRAM_RESERVE_MIB: usize = 1024;
 const LEGACY_DESKTOP_VRAM_RESERVE_MIB: usize = 1120;
+
+const fn default_lora_scale() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(crate) struct ActiveLora {
+    pub(crate) slug: String,
+    #[serde(default = "default_lora_scale")]
+    pub(crate) scale: f32,
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +96,8 @@ pub(crate) struct DefaultsConfig {
 pub(crate) struct UserConfig {
     #[serde(default)]
     pub(crate) my_models: Vec<PathBuf>,
+    #[serde(default)]
+    pub(crate) active_loras: BTreeMap<String, ActiveLora>,
     version: u32,
     pub(crate) onboarding_complete: bool,
     pub(crate) machine_profile: MachineProfile,
@@ -96,6 +111,7 @@ impl Default for UserConfig {
         Self {
             version: 1,
             my_models: Vec::new(),
+            active_loras: BTreeMap::new(),
             onboarding_complete: false,
             machine_profile: MachineProfile::MainDesktop,
             resources: MachineProfile::MainDesktop.resources(),
@@ -117,6 +133,31 @@ pub(crate) fn path() -> PathBuf {
 }
 
 impl UserConfig {
+    pub(crate) fn active_lora(&self, kind: ModelKind) -> Option<&ActiveLora> {
+        self.active_loras.get(crate::loras::family_slug(kind))
+    }
+
+    pub(crate) fn set_active_lora(&mut self, kind: ModelKind, value: Option<ActiveLora>) {
+        let key = crate::loras::family_slug(kind);
+        match value {
+            Some(active) => {
+                self.active_loras.insert(key.to_owned(), active);
+            }
+            None => {
+                self.active_loras.remove(key);
+            }
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
+    pub(crate) fn effective_models_dir(&self) -> PathBuf {
+        std::env::var_os("INKWELL_MODELS_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.models_dir.clone())
+            .unwrap_or_else(crate::models::models_dir)
+    }
+
     pub(crate) fn effective_my_models(&self) -> Vec<PathBuf> {
         let mut seen = std::collections::HashSet::new();
         let paths = if self.my_models.is_empty() {

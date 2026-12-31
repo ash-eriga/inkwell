@@ -7,7 +7,10 @@ use crate::chat_template::ChatMessage;
 use crate::prepared::{
     PrepareContext, PrepareError, PreparedRequest, RequestSurface, SamplingFieldSource,
 };
-use super::args::{suggest, nearest, edit_distance, parse_port, parse_ctx, parse_run_opts};
+use super::args::{
+    suggest, nearest, edit_distance, parse_port, parse_ctx, parse_run_opts,
+    parse_run_opts_with_lora, apply_lora, LoraMode, LoraSelection,
+};
 use super::bench::{bench_prompt_ids, parse_bench, resize_prompt, bench_summary};
 #[cfg(not(feature = "cuda"))]
 use super::bench::bench;
@@ -52,6 +55,64 @@ fn bench_and_serve_apply_config_before_loading_backend() {
         }
     }
     std::fs::remove_dir_all(base).unwrap();
+}
+
+/// Structured `LoRA` flags are captured across every command without prematurely mutating env vars.
+#[test]
+fn lora_flags_reach_the_environment_from_every_command() {
+    let lora = |scale: &str| args(&["--lora", "/adapters/a", "--lora-scale", scale]);
+
+    let mut prompt = None;
+    let (_, run_lora) =
+        parse_run_opts_with_lora(&[lora("-0.5"), args(&["hello"])].concat(), &mut prompt).unwrap();
+    assert_eq!(prompt.as_deref(), Some("hello"));
+    assert_eq!(run_lora.mode, LoraMode::Explicit("/adapters/a".to_owned()));
+    assert_eq!(run_lora.scale.unwrap().to_bits(), (-0.5_f32).to_bits());
+
+    let (_, no_lora) = parse_run_opts_with_lora(&args(&["--no-lora", "hi"]), &mut None).unwrap();
+    assert_eq!(no_lora.mode, LoraMode::Disabled);
+
+    let bench_opts = parse_bench(&lora("-0.5")).unwrap();
+    assert_eq!(bench_opts.lora.mode, LoraMode::Explicit("/adapters/a".to_owned()));
+    assert_eq!(bench_opts.lora.scale.unwrap().to_bits(), (-0.5_f32).to_bits());
+    assert_eq!(parse_bench(&args(&["--no-lora"])).unwrap().lora.mode, LoraMode::Disabled);
+
+    #[cfg(feature = "server")]
+    {
+        let line = [args(&["serve"]), lora("-0.5"), args(&["--no-lora", "--invalid-test-option"])].concat();
+        let err = run(&line).unwrap_err().to_string();
+        assert!(err.contains("unknown flag --invalid-test-option"), "{err}");
+    }
+}
+
+#[test]
+fn lora_flags_reject_bad_values() {
+    let cases: [(&[&str], &str); 8] = [
+        (&["--lora"], "--lora needs a value"),
+        (&["--lora", ""], "non-empty"),
+        (&["--lora", " \t"], "non-empty"),
+        (&["--lora-scale"], "--lora-scale needs a value"),
+        (&["--lora-scale", "strong"], "finite number"),
+        (&["--lora-scale", "NaN"], "finite number"),
+        (&["--lora-scale", "-inf"], "finite number"),
+        (&["--lora-scale", "1e99"], "finite number"),
+    ];
+    for (line, needle) in cases {
+        let line = args(line);
+        let err = apply_lora(&line, &mut 0, &mut LoraSelection::default()).expect_err("bad adapter flag");
+        assert_eq!(err.exit_code(), 2);
+        assert!(err.to_string().contains(needle), "{line:?}: {err}");
+        assert!(matches!(parse_run_opts(&line, &mut None), Err(CliError::Usage(_))), "{line:?}");
+        assert!(matches!(parse_bench(&line), Err(CliError::Usage(_))), "{line:?}");
+    }
+    let mut index = 0;
+    let mut sel = LoraSelection::default();
+    assert!(!apply_lora(&args(&["--loopcd", "off"]), &mut index, &mut sel).unwrap());
+    assert_eq!(index, 0);
+    assert_eq!(sel, LoraSelection::default());
+    assert_eq!(nearest("--lroa", FLAGS), Some("--lora"));
+    assert_eq!(nearest("--lora-scal", FLAGS), Some("--lora-scale"));
+    assert_eq!(nearest("--no-lroa", FLAGS), Some("--no-lora"));
 }
 
 #[test]

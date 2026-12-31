@@ -15,6 +15,8 @@ pub struct Exl3W {
     pub k: usize,
     /// output width
     pub n: usize,
+    /// unmerged adapter delta added to every output of this projection
+    pub lora: Option<crate::lora::LoraW>,
 }
 
 impl Exl3W {
@@ -267,7 +269,8 @@ pub fn align256(v: usize) -> usize {
 /// (`[k/16][n/16][words]`), so an output prefix is strided in the parent
 /// tensor and cannot be served by a slice; the gather runs once at load.
 /// The input scales are shared with the parent head and the output scales
-/// are a contiguous prefix (`svh` is one `u16` per output row).
+/// are a contiguous prefix (`svh` is one `u16` per output row), as are the
+/// up rows of an attached adapter.
 ///
 /// # Errors
 /// [`Error::Invalid`] when the arena is full; [`Error::Cuda`] on the copies.
@@ -307,6 +310,7 @@ pub fn draft_head(
         rate: head.rate,
         k: head.k,
         n: dv,
+        lora: head.lora.map(|lora| lora.output_prefix(dv)),
     })
 }
 

@@ -2,6 +2,7 @@ use std::path::Path;
 use inkwell_core::{Error, Result};
 use inkwell_cuda::{exl3, sys, CudaStream, DeviceSlice, PinnedRing};
 use inkwell_st::ModelDir;
+use crate::lora::{LoraAttach, LoraW};
 
 /// bf16 2-byte slice to f32 (exact widening).
 #[must_use]
@@ -65,10 +66,12 @@ pub(super) struct Exl3W {
     pub(super) n: usize,
     pub(super) rate: exl3::Rate,
     pub(super) nky: usize,
+    /// unmerged adapter delta; the call sites add it after the projection
+    pub(super) lora: Option<LoraW>,
 }
 
 impl Exl3W {
-    pub(super) fn load(md: &ModelDir, base: &str, up: &mut Up) -> Result<Self> {
+    pub(super) fn load(md: &ModelDir, base: &str, up: &mut Up, lora: &mut LoraAttach) -> Result<Self> {
         let t = md
             .tensor(&format!("{base}.trellis"))
             .ok_or_else(|| Error::Format(format!("missing tensor {base}.trellis")))?;
@@ -94,11 +97,19 @@ impl Exl3W {
         let suh = up.upload(b)?;
         let b = md.data(hout_t)?;
         let svh = up.upload(b)?;
-        Ok(Self { trel, suh, svh, k, n, rate, nky })
+        let lora = match lora.claim(base, k, n)? {
+            Some(pair) => {
+                let down = up.upload(&f32_bytes(&pair.a))?;
+                Some(pair.on_device(down, up.upload(&f32_bytes(&pair.b))?))
+            }
+            None => None,
+        };
+        Ok(Self { trel, suh, svh, k, n, rate, nky, lora })
     }
 
     /// `had_in` -> gemv -> `had_out` for one row. `xh`/`t` are shared scratch
-    /// (`t` sized for the largest `nky * n` in the model).
+    /// (`t` sized for the largest `nky * n` in the model). The adapter delta
+    /// is left to the caller, which shares it with the fused paths.
     pub(super) fn forward(
         &self,
         x: &DeviceSlice,

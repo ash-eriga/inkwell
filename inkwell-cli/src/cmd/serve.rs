@@ -2,7 +2,7 @@ use crate::CliError;
 #[cfg(feature = "server")]
 use crate::{chat_template, config, server, FLAGS};
 #[cfg(feature = "server")]
-use super::args::{suggest, next_val, parse_port, parse_ctx};
+use super::args::{suggest, next_val, parse_port, parse_ctx, apply_loopcd, apply_lora, LoraSelection};
 #[cfg(feature = "server")]
 use super::run::{load_config, configured_args, load_backend};
 
@@ -21,6 +21,7 @@ pub(crate) struct ServeArgs {
     pub(crate) allow_prefix_reuse: bool,
     pub(crate) accept_any_model: bool,
     pub(crate) served_model_name: Option<String>,
+    pub(crate) lora: LoraSelection,
 }
 
 /// Parse `inkwell serve` flags over the configured defaults.
@@ -37,6 +38,7 @@ pub(crate) fn parse_serve_args(args: &[String], cfg: &config::UserConfig) -> Res
         allow_prefix_reuse: false,
         accept_any_model: false,
         served_model_name: None,
+        lora: LoraSelection::default(),
     };
     let mut index = 0usize;
     while index < args.len() {
@@ -60,7 +62,7 @@ pub(crate) fn parse_serve_args(args: &[String], cfg: &config::UserConfig) -> Res
                 }
                 parsed.served_model_name = Some(value);
             }
-            _ if super::args::apply_loopcd(args, &mut index)? => {}
+            _ if apply_loopcd(args, &mut index)? || apply_lora(args, &mut index, &mut parsed.lora)? => {}
             other => {
                 return Err(CliError::Usage(format!(
                     "unknown flag {other}{}",
@@ -81,7 +83,7 @@ pub(crate) fn serve(args: &[String]) -> Result<(), CliError> {
     let (args, cfg, selection) = configured_args(args, load_config()?)?;
     let parsed = parse_serve_args(args.as_slice(), &cfg)?;
     crate::hardware::print_dedicated_profile_hint(cfg.machine_profile, selection);
-    let backend = load_backend(parsed.model.as_deref(), parsed.ctx)?;
+    let backend = load_backend(parsed.model.as_deref(), parsed.ctx, &cfg, &parsed.lora)?;
     let opts = server::ServeOpts {
         model: parsed.model.unwrap_or_else(|| backend.model_id().to_owned()),
         host: parsed.host,

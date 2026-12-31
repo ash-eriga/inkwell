@@ -380,7 +380,8 @@ impl InklingEngine {
     /// (kk in 3..=8 or 10): the runtime `gemv_m1`+`had_out` chain runs this
     /// 201088-column projection well under the memory bandwidth the trellis
     /// read allows, and the fused core closes most of that gap. The
-    /// counters start zeroed once and the kernel self-resets them.
+    /// counters start zeroed once and the kernel self-resets them. An
+    /// attached adapter adds its delta after either path.
     pub(super) fn head_unembed(&mut self) -> Result<()> {
         let ue = &self.ws.unembed;
         let kk = i32::from(ue.rate.ka) * 2 + i32::from(ue.rate.halfk);
@@ -401,11 +402,13 @@ impl InklingEngine {
                 1,
                 &self.stream,
             )?;
-            return Ok(());
+        } else {
+            ue.forward(&self.sc.cur_h, &self.sc.xh, &self.sc.t, &self.sc.logits, &self.stream)?;
         }
-        self.ws
-            .unembed
-            .forward(&self.sc.cur_h, &self.sc.xh, &self.sc.t, &self.sc.logits, &self.stream)
+        match &ue.lora {
+            Some(lora) => lora.apply(&self.sc.cur_h, &self.sc.xh, &self.sc.logits, 1, &self.stream),
+            None => Ok(()),
+        }
     }
 
     /// Output mix over the block ring + residual, then the final norm, into

@@ -71,6 +71,14 @@ void inkwell_f32_to_f16(void* dst, const float* src, long long n, void* stream);
 void inkwell_gate_mul_f32(const float* gates, const float* src, float* dst,
                           int m, int n, void* stream);
 
+// Unmerged LoRA delta: y[m][n] += scale * b[n][r] @ (a[r][k] @ xv[m][k]), f32
+// throughout, with xv = x, or x * sigmoid(gate) when `gate` is non-null
+// (gate: [m][k]). `tmp` is [m][r] scratch. Launches nothing when `scale` is 0
+// or any dimension is not positive.
+void inkwell_lora_add_f32(const float* x, const float* gate, const float* a,
+                          const float* b, float* tmp, float* y, int m, int k,
+                          int n, int r, float scale, void* stream);
+
 // ---- EXL3 (kernels/exl3/) ----
 
 // M=1 stock mul1 stream GEMV for every rate K in {1.5..5} plus K=6.

@@ -10,6 +10,8 @@
 #[cfg(feature = "cuda")]
 pub mod inkling;
 #[cfg(feature = "cuda")]
+pub mod lora;
+#[cfg(feature = "cuda")]
 pub mod qwen4;
 #[cfg(feature = "cuda")]
 mod loopcd;

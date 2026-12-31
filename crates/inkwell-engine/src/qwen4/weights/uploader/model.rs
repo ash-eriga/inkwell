@@ -196,6 +196,7 @@ impl Uploader<'_> {
             },
             k: 2048,
             n: svh.len() / 2,
+            lora: self.attach_lora("lm_head", 2048, svh.len() / 2)?,
         };
         let embed = self.tensor("model.language_model.embed_tokens.weight")?.clone();
         let ple = self.load_ple()?;

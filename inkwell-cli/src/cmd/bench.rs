@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool};
 use crate::{chat_template, FLAGS, CliError, GenParams, Backend};
 use crate::chat_template::{encode_parts, render_parts, ChatMessage};
-use super::args::{suggest, next_val, parse_ctx, parse_count, is_sampling_flag, apply_sampling};
+use super::args::{suggest, next_val, parse_ctx, parse_count, is_sampling_flag, apply_sampling, apply_lora, LoraSelection};
 use super::run::{load_config, configured_args, load_backend};
 
 /// Built-in realistic coding benchmark prompt (~350 tokens) that exercises
@@ -32,6 +32,7 @@ pub(super) struct BenchOpts {
     effort: Option<f32>,
     max_tokens_explicit: bool,
     pub(super) params: GenParams,
+    pub(super) lora: LoraSelection,
 }
 
 pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
@@ -46,6 +47,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     let mut effort = None;
     let mut max_tokens_explicit = false;
     let mut params = GenParams::default();
+    let mut lora = LoraSelection::default();
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -69,6 +71,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| CliError::Usage("--prompt-tokens expects comma-separated token IDs".into()))?);
             }
+            _ if apply_lora(args, &mut index, &mut lora)? => {}
             other if is_sampling_flag(other) => {
                 if other == "--max-tokens" {
                     max_tokens_explicit = true;
@@ -87,7 +90,7 @@ pub(super) fn parse_bench(args: &[String]) -> Result<BenchOpts, CliError> {
     if prompt_file.is_some() && prompt_tokens.is_some() {
         return Err(CliError::Usage("--prompt-file and --prompt-tokens are mutually exclusive".into()));
     }
-    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params })
+    Ok(BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params, lora })
 }
 
 pub(crate) fn resize_prompt(prefix: Vec<u32>, body: &[u32], suffix: Vec<u32>, n: usize) -> Result<Vec<u32>, CliError> {
@@ -155,15 +158,15 @@ fn check_bench_ram(backend: &dyn Backend, require: bool) -> Result<(), CliError>
 /// \`inkwell bench\`: repeated generation passes with min/median/max throughput.
 pub(crate) fn bench(args: &[String]) -> Result<(), CliError> {
     let (args, cfg, selection) = configured_args(args, load_config()?)?;
-    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params } = parse_bench(&args)?;
+    let BenchOpts { model, ctx, passes, warmup, require_ram, prompt_len, prompt_file, prompt_tokens, effort, max_tokens_explicit, params, lora } = parse_bench(&args)?;
     let effort = match effort {
         Some(v) => v,
         None => chat_template::parse_effort(Some("medium")).map_err(|e| CliError::Usage(e.to_string()))?,
     };
-    let model = model.or_else(|| cfg.defaults.model_path.map(|p| p.to_string_lossy().into_owned()));
+    let model = model.or_else(|| cfg.defaults.model_path.as_ref().map(|p| p.to_string_lossy().into_owned()));
     let ctx = if args.iter().any(|v| v == "--ctx") { ctx } else { cfg.defaults.ctx };
     crate::hardware::print_dedicated_profile_hint(cfg.machine_profile, selection);
-    let mut backend = load_backend(model.as_deref(), ctx)?;
+    let mut backend = load_backend(model.as_deref(), ctx, &cfg, &lora)?;
     check_bench_ram(backend.as_ref(), require_ram)?;
     let mut params = params.with_model_defaults(&backend.sampling_defaults());
     let parity = if params.temperature == 0.0 && args.windows(2).any(|pair| pair[0] == "--temperature") {
