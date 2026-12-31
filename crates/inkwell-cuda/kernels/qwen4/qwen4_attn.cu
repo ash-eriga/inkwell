@@ -1151,7 +1151,7 @@ __device__ __forceinline__ void q4_bm2_load_cell(
 
 __device__ __forceinline__ void q4_bm2_store_cell(
     float* dst, int base_slot, unsigned packed, unsigned scale_byte) {
-    const float sc = q4_nvfp4::scales[min(scale_byte, 127u)];
+    const float sc = q4_nvfp4::scale_fast(scale_byte);
     float2* dst2 = reinterpret_cast<float2*>(dst + base_slot);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
