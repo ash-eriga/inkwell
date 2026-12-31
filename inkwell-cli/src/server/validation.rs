@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use crate::chat_template::{parse_effort, ToolCall, ToolSpec};
 use super::MAX_STOP_SEQUENCES;
 use super::admission::ServerInfo;
@@ -131,31 +131,90 @@ pub(super) fn validate_model(requested: Option<&str>, info: &ServerInfo) -> Resu
     }
 }
 
-/// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
+/// Accepted `tool_choice` values, quoted in validation messages.
+const TOOL_CHOICE_FORMS: &str = r#""auto" or "none""#;
+
+/// Read the function name out of an object-form `tool_choice`.
+///
+/// Unknown fields are rejected rather than ignored, so a constraint this server
+/// does not implement is never dropped silently.
+fn parse_named_tool_choice(choice: &Map<String, Value>) -> Result<&str, String> {
+    match choice.get("type") {
+        Some(Value::String(kind)) if kind == "function" => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported tool_choice.type: {other}; supported tool_choice values are {TOOL_CHOICE_FORMS}"
+            ))
+        }
+        None => {
+            return Err(format!(
+                "tool_choice.type is required; supported tool_choice values are {TOOL_CHOICE_FORMS}"
+            ))
+        }
+    }
+    if let Some(key) = choice.keys().find(|key| !matches!(key.as_str(), "type" | "function")) {
+        return Err(format!("tool_choice has an unknown field '{key}'"));
+    }
+    let function = choice
+        .get("function")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "tool_choice.function must be an object".to_owned())?;
+    if let Some(key) = function.keys().find(|key| key.as_str() != "name") {
+        return Err(format!("tool_choice.function has an unknown field '{key}'"));
+    }
+    function
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "tool_choice.function.name must be a non-empty string".to_owned())
+}
+
+/// Resolve `tools` and `tool_choice` into the tools offered to the model.
+///
+/// An object-form `tool_choice` forces a named call, which generation cannot
+/// enforce: narrowing the offered list still lets plain text succeed. Reject
+/// it rather than silently behave like `"auto"`.
 pub(super) fn parse_chat_tools(
     tools: Option<&Value>,
     tool_choice: Option<&Value>,
 ) -> Result<Vec<ToolSpec>, String> {
-    if let Some(choice) = tool_choice {
-        match choice {
-            Value::Null => {}
-            Value::String(s) if s == "none" => return Ok(Vec::new()),
-            Value::String(s) if s == "auto" => {}
-            // Forced tool calls are not enforced anywhere, so accepting
-            // `"required"` would silently downgrade to `"auto"`.
-            Value::String(s) if s == "required" => {
-                return Err(
-                    "tool_choice \"required\" is not supported: forced tool calls are not enforced; use \"auto\" and inspect tool_calls in the reply"
-                        .to_owned(),
-                )
-            }
-            other => {
-                return Err(format!(
-                    "unsupported tool_choice: {other}; supported values are \"auto\" or \"none\""
-                ))
-            }
+    let named = match tool_choice {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "none" => return Ok(Vec::new()),
+        Some(Value::String(s)) if s == "auto" => None,
+        // Forced tool calls are not enforced anywhere, so accepting
+        // `"required"` would silently downgrade to `"auto"`.
+        Some(Value::String(s)) if s == "required" => {
+            return Err(
+                "tool_choice \"required\" is not supported: forced tool calls are not enforced; use \"auto\" and inspect tool_calls in the reply"
+                    .to_owned(),
+            )
         }
+        Some(Value::Object(choice)) => Some(parse_named_tool_choice(choice)?),
+        Some(other) => {
+            return Err(format!(
+                "unsupported tool_choice: {other}; supported values are {TOOL_CHOICE_FORMS}"
+            ))
+        }
+    };
+    let specs = parse_tool_specs(tools)?;
+    let Some(name) = named else { return Ok(specs) };
+    if specs.is_empty() {
+        return Err(format!(
+            "tool_choice names function '{name}', but tools is missing or empty"
+        ));
     }
+    if !specs.iter().any(|spec| spec.name == name) {
+        return Err(format!("tool_choice names function '{name}', which is not defined in tools"));
+    }
+    Err(format!(
+        "tool_choice names function '{name}', but forced tool_choice is not supported; use \"auto\" or \"none\""
+    ))
+}
+
+/// Parse `OpenAI` `tools` definitions for `/v1/chat/completions`.
+fn parse_tool_specs(tools: Option<&Value>) -> Result<Vec<ToolSpec>, String> {
     let defs = match tools {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(defs)) => defs,

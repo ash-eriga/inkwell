@@ -1575,6 +1575,118 @@ fn tools_and_tool_calls_translate_from_the_api_shape() {
     assert_eq!(generated["id"], "call_chatcmpl-1_3");
 }
 
+/// Two tool definitions for the `tool_choice` tests.
+fn weather_and_time_tools() -> Value {
+    json!([
+        {
+            "type":"function",
+            "function":{
+                "name":"get_time",
+                "description":"Current time",
+                "parameters":{"type":"object"}
+            }
+        },
+        {
+            "type":"function",
+            "function":{
+                "name":"get_weather",
+                "description":"Current weather",
+                "parameters":{"type":"object","properties":{"city":{"type":"string"}}}
+            }
+        }
+    ])
+}
+
+#[test]
+fn object_tool_choice_is_rejected_until_generation_can_force_it() {
+    let defs = weather_and_time_tools();
+    let error = parse_chat_tools(
+        Some(&defs),
+        Some(&json!({"type":"function","function":{"name":"get_weather"}})),
+    )
+    .expect_err("forced named tool_choice");
+    assert!(error.contains("get_weather"), "{error}");
+    assert!(error.contains("not supported"), "{error}");
+}
+
+#[test]
+fn forced_named_tool_choice_is_rejected_before_a_plain_text_completion() {
+    let server = start_server(parsed_chunks(ModelKind::Inkling2Mini, INKLING_VISIBLE_TEXT_FRAGMENTS));
+    for stream in ["", r#","stream":true"#] {
+        let body = chat_body(&format!(
+            r#","tools":[{{"type":"function","function":{{"name":"get_weather","parameters":{{"type":"object"}}}}}}],"tool_choice":{{"type":"function","function":{{"name":"get_weather"}}}}{stream}"#
+        ));
+        let (status, _, response) =
+            exchange(server.addr, "POST", "/v1/chat/completions", &body);
+        assert_eq!(status, 400, "{response}");
+        assert!(response.contains("forced tool_choice is not supported"), "{response}");
+    }
+}
+
+#[test]
+fn string_and_null_tool_choice_keep_their_meaning() {
+    let defs = weather_and_time_tools();
+    for choice in [json!(null), json!("auto")] {
+        let tools = parse_chat_tools(Some(&defs), Some(&choice)).expect("tool_choice");
+        assert_eq!(tools.len(), 2, "tool_choice {choice}");
+        let tools = parse_chat_tools(None, Some(&choice)).expect("tool_choice without tools");
+        assert!(tools.is_empty(), "tool_choice {choice} without tools");
+    }
+    let tools = parse_chat_tools(Some(&defs), Some(&json!("none"))).expect("tool_choice none");
+    assert_eq!(tools, Vec::new());
+}
+
+#[test]
+fn object_tool_choice_must_name_a_defined_tool() {
+    let defs = weather_and_time_tools();
+    let choice = json!({"type":"function","function":{"name":"get_news"}});
+    let error = parse_chat_tools(Some(&defs), Some(&choice)).expect_err("unknown function");
+    assert!(error.contains("get_news"), "{error}");
+    assert!(error.contains("not defined in tools"), "{error}");
+
+    let choice = json!({"type":"function","function":{"name":"get_weather"}});
+    for tools in [None, Some(json!(null)), Some(json!([]))] {
+        let error = parse_chat_tools(tools.as_ref(), Some(&choice)).expect_err("no tools");
+        assert!(error.contains("missing or empty"), "{error}");
+    }
+}
+
+#[test]
+fn malformed_tool_choice_is_rejected() {
+    let defs = weather_and_time_tools();
+    for (choice, expected) in [
+        (json!({}), "tool_choice.type"),
+        (json!({"function":{"name":"get_weather"}}), "tool_choice.type"),
+        (json!({"type":"custom","function":{"name":"get_weather"}}), "tool_choice.type"),
+        (json!({"type":1,"function":{"name":"get_weather"}}), "tool_choice.type"),
+        (json!({"type":"function"}), "tool_choice.function must"),
+        (json!({"type":"function","function":"get_weather"}), "tool_choice.function must"),
+        (json!({"type":"function","name":"get_weather"}), "unknown field 'name'"),
+        (json!({"type":"function","function":{}}), "tool_choice.function.name"),
+        (json!({"type":"function","function":{"name":""}}), "tool_choice.function.name"),
+        (json!({"type":"function","function":{"name":"  "}}), "tool_choice.function.name"),
+        (json!({"type":"function","function":{"name":7}}), "tool_choice.function.name"),
+        (
+            json!({"type":"function","function":{"name":"get_weather","strict":true}}),
+            "unknown field 'strict'",
+        ),
+    ] {
+        let error = parse_chat_tools(Some(&defs), Some(&choice)).expect_err("malformed choice");
+        assert!(error.contains(expected), "{choice}: {error}");
+    }
+
+    for choice in [json!("bogus"), json!(true), json!(["auto"])] {
+        let error = parse_chat_tools(Some(&defs), Some(&choice)).expect_err("unsupported choice");
+        for form in [r#""auto""#, r#""none""#] {
+            assert!(error.contains(form), "{choice}: {error}");
+        }
+        assert!(
+            !error.contains(r#"{"type":"function","function":{"name":"..."}}"#),
+            "{choice}: {error}"
+        );
+    }
+}
+
 #[test]
 fn a_chunked_body_is_accepted_and_a_huge_one_is_refused() {
     let server = start_server(Vec::new());
