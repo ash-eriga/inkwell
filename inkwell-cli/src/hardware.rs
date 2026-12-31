@@ -1,5 +1,58 @@
 use crate::config::MachineProfile;
 
+/// Minimum total host RAM (28 GiB) before suggesting `--profile dedicated`,
+/// keeping 16 GiB desktops well clear of swap risk.
+const DEDICATED_HINT_MIN_TOTAL_MIB: u64 = 28 * 1024;
+/// Minimum currently available host RAM (16 GiB) before suggesting
+/// `--profile dedicated`: room for ~10-12 GiB of Qwen4 experts plus headroom.
+const DEDICATED_HINT_MIN_AVAILABLE_MIB: u64 = 16 * 1024;
+
+/// Whether the active machine profile came from an explicit `--profile` flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileSelection {
+    Auto,
+    Explicit,
+}
+
+/// Read host RAM figures (`(total_mib, available_mib)`) from `/proc/meminfo`
+/// without probing CUDA.
+pub(crate) fn host_ram_mib() -> (u64, u64) {
+    let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    (meminfo(&text, "MemTotal:"), meminfo(&text, "MemAvailable:"))
+}
+
+/// Return a one-line stderr hint suggesting `--profile dedicated` when the
+/// user did not pass `--profile`, the active profile is `MainDesktop`, and host
+/// RAM comfortably fits expert preloading.
+pub(crate) fn dedicated_profile_hint(
+    ram_total_mib: u64,
+    ram_available_mib: u64,
+    profile: MachineProfile,
+    selection: ProfileSelection,
+) -> Option<String> {
+    if selection != ProfileSelection::Auto || profile != MachineProfile::MainDesktop {
+        return None;
+    }
+    if ram_total_mib < DEDICATED_HINT_MIN_TOTAL_MIB
+        || ram_available_mib < DEDICATED_HINT_MIN_AVAILABLE_MIB
+    {
+        return None;
+    }
+    let avail_gib = ram_available_mib / 1024;
+    let total_gib = ram_total_mib / 1024;
+    Some(format!(
+        "inkwell: hint: {avail_gib}/{total_gib} GiB RAM available; pass --profile dedicated to preload experts into RAM (desktop stays the default)"
+    ))
+}
+
+/// Print [`dedicated_profile_hint`] to stderr if applicable.
+pub(crate) fn print_dedicated_profile_hint(profile: MachineProfile, selection: ProfileSelection) {
+    let (total_mib, available_mib) = host_ram_mib();
+    if let Some(hint) = dedicated_profile_hint(total_mib, available_mib, profile, selection) {
+        eprintln!("{hint}");
+    }
+}
+
 pub(crate) struct Hardware {
     pub(crate) desktop: bool,
     pub(crate) ram_total: u64,
@@ -36,7 +89,7 @@ pub(crate) fn assess_fit(hw: &Hardware, kind: inkwell_core::ModelKind, size_gib:
 impl Hardware {
     #[expect(clippy::disallowed_methods, reason = "This entry point reads build, bootstrap, or test environment settings")]
     pub(crate) fn probe() -> Self {
-        let text = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+        let (ram_total, ram_available) = host_ram_mib();
         #[cfg(feature = "cuda")]
         let device = inkwell_cuda::sys::device_info(0).ok();
         #[cfg(feature = "cuda")]
@@ -47,8 +100,8 @@ impl Hardware {
         Self {
             desktop: ["WAYLAND_DISPLAY", "DISPLAY", "XDG_CURRENT_DESKTOP"].iter()
                 .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())),
-            ram_total: meminfo(&text, "MemTotal:"),
-            ram_available: meminfo(&text, "MemAvailable:"),
+            ram_total,
+            ram_available,
             gpu,
             #[cfg(feature = "cuda")]
             gpu_name: device.map(|d| d.name),
@@ -84,4 +137,70 @@ fn paged_moe_fit_respects_resident_floor() {
     assert!(assess_fit(&hw, Inkling2Mini, 8.3, &policy).starts_with('✓'));
     hw.gpu = Some((2000, 2048));
     assert_eq!(assess_fit(&hw, Qwen4_35BA3B, 12.0, &policy), "× Low VRAM");
+}
+
+#[test]
+fn dedicated_profile_hint_respects_ram_and_selection() {
+    // 16 GiB desktop: never emit the hint, even if fully free.
+    assert!(dedicated_profile_hint(
+        16 * 1024,
+        16 * 1024,
+        MachineProfile::MainDesktop,
+        ProfileSelection::Auto,
+    )
+    .is_none());
+
+    // 32 GiB host with tight available RAM: do not emit the hint.
+    assert!(dedicated_profile_hint(
+        32 * 1024,
+        12 * 1024,
+        MachineProfile::MainDesktop,
+        ProfileSelection::Auto,
+    )
+    .is_none());
+
+    // 32 GiB host with plentiful available RAM and auto-desktop: emit hint.
+    let hint = dedicated_profile_hint(
+        32 * 1024,
+        24 * 1024,
+        MachineProfile::MainDesktop,
+        ProfileSelection::Auto,
+    )
+    .expect("expected dedicated profile hint");
+    assert!(hint.contains("--profile dedicated"), "{hint}");
+    assert!(hint.contains("24/32 GiB"), "{hint}");
+
+    // 64 GiB host with plentiful available RAM and auto-desktop: emit hint.
+    assert!(dedicated_profile_hint(
+        64 * 1024,
+        48 * 1024,
+        MachineProfile::MainDesktop,
+        ProfileSelection::Auto,
+    )
+    .is_some());
+
+    // Explicit --profile desktop: stay silent.
+    assert!(dedicated_profile_hint(
+        32 * 1024,
+        24 * 1024,
+        MachineProfile::MainDesktop,
+        ProfileSelection::Explicit,
+    )
+    .is_none());
+
+    // Already dedicated (or custom): stay silent.
+    assert!(dedicated_profile_hint(
+        32 * 1024,
+        24 * 1024,
+        MachineProfile::Dedicated,
+        ProfileSelection::Auto,
+    )
+    .is_none());
+    assert!(dedicated_profile_hint(
+        32 * 1024,
+        24 * 1024,
+        MachineProfile::Custom,
+        ProfileSelection::Auto,
+    )
+    .is_none());
 }

@@ -106,6 +106,8 @@ inkwell run --model ~/models/qwen4-35b-a3b-exl3-v3-12gb -p "Explain trellis quan
 ```bash
 inkwell serve                   # uses the checkpoint if exactly one is found locally
 inkwell serve --model ~/models/qwen4-35b-a3b-exl3-v3-12gb --host 127.0.0.1 --port 8080 --ctx 4096
+# Single-tenant container (e.g. Docker `-p 127.0.0.1:8080:8080`):
+inkwell serve --model ~/models/qwen4-35b-a3b-exl3-v3-12gb --host 0.0.0.0 --port 8080 --ctx 4096 --allow-prefix-reuse
 ```
 
 On loopback, Qwen4 chat can reuse a tiled prefill checkpoint when the new
@@ -114,7 +116,8 @@ token. The suffix after the checkpoint can differ from the previous prompt.
 This uses one host checkpoint, subject to the host RAM reserve: up to 64 MiB
 for checkpoint state, plus a 16 MiB drafter ring when a long context can wrap
 the ring and its memory has not been reclaimed. Non-loopback listeners do not reuse checkpoints
-unless started with `--allow-prefix-reuse`, which is intended for single-tenant
+unless started with `--allow-prefix-reuse` (they log a startup warning and
+re-prefill the full prompt on every turn); the flag is intended for single-tenant
 container port-forwarding (for example `127.0.0.1:<port>:8080`).
 Do not expose a loopback listener through a multi-tenant proxy.
 
