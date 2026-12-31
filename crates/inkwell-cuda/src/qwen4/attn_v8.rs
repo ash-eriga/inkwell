@@ -183,6 +183,33 @@ pub fn attn_v8_dense_fp16(
     Ok(launched)
 }
 
+/// Launch the PascalAttention v8 pool-major sparse NVFP4 kernel directly
+/// without falling back to the `clang++` kernel. Returns `Ok(true)` iff it launched.
+///
+/// # Errors
+/// Invalid geometry, extents, alignment, or a CUDA launch failure.
+#[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
+pub fn attn_v8_sparse_pm_nvfp4(
+    slab: &DeviceSlice, slot_ids: &DeviceSlice, counts: &DeviceSlice,
+    q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
+    pos0: usize, rows: usize, stream: &CudaStream,
+) -> Result<bool> {
+    let ctx = "attn_v8_sparse_pm_nvfp4";
+    let capacity = nvfp4_capacity(slab)?;
+    dp4a_extents(slot_ids, counts, [q, gate, out], pos0, 0, rows, slab.len() / KV_NVFP4_CELL_BYTES)?;
+    let nr = dim(ctx, "rows", rows)?;
+    // SAFETY: extents and vector-load alignment were validated above.
+    let ok = rows >= 48 && attn_v8_init() && unsafe {
+        inkwell_q4_attn_v8_sparse_pm_nvfp4(
+            slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(),
+            counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(),
+            out.as_f32(), nr, capacity, stream.raw(),
+        ) == 1
+    };
+    check(ctx)?;
+    Ok(ok)
+}
+
 /// Whether `INKWELL_Q4_ATTN_DP4A` is enabled (default `true`; `0` reverts to exact FP32).
 pub(super) fn dp4a_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -288,20 +315,8 @@ pub fn attn_dp4a_nvfp4_rows(
 ) -> Result<()> {
     let ctx = "attn_dp4a_nvfp4_rows";
     let capacity = nvfp4_capacity(slab)?;
-    dp4a_extents(
-        slot_ids,
-        counts,
-        [q, gate, out],
-        pos0,
-        dense,
-        rows,
-        slab.len() / KV_NVFP4_CELL_BYTES,
-    )?;
-    let (p0, dn, nr) = (
-        dim(ctx, "position", pos0)?,
-        dim(ctx, "dense", dense)?,
-        dim(ctx, "rows", rows)?,
-    );
+    dp4a_extents(slot_ids, counts, [q, gate, out], pos0, dense, rows, slab.len() / KV_NVFP4_CELL_BYTES)?;
+    let (p0, dn, nr) = (dim(ctx, "position", pos0)?, dim(ctx, "dense", dense)?, dim(ctx, "rows", rows)?);
     // SAFETY: extents and vector-load alignment were validated above.
     unsafe {
         if try_launch_ring(
@@ -311,21 +326,12 @@ pub fn attn_dp4a_nvfp4_rows(
             if dense < rows {
                 let (skip, id_skip) = (dense * N_HEAD * HEAD_DIM * 4, dense * 2056 * 4);
                 let tail = rows - dense;
-                let tail_ids = slot_ids.as_const_ptr().cast::<u8>().add(id_skip).cast();
-                let tail_cnt = counts.as_const_ptr().cast::<u8>().add(dense * 4).cast();
-                let tail_q = q.as_f32().cast::<u8>().add(skip).cast();
-                let tail_g = gate.as_f32().cast::<u8>().add(skip).cast();
-                let tail_o = out.as_f32().cast::<u8>().add(skip).cast();
+                let (tail_ids, tail_cnt) = (slot_ids.as_const_ptr().cast::<u8>().add(id_skip).cast(), counts.as_const_ptr().cast::<u8>().add(dense * 4).cast());
+                let (tail_q, tail_g, tail_o) = (q.as_f32().cast::<u8>().add(skip).cast(), gate.as_f32().cast::<u8>().add(skip).cast(), out.as_f32().cast::<u8>().add(skip).cast());
                 let tail_nr = dim(ctx, "tail rows", tail)?;
-                if tail >= 48
-                    && sparse_pm_enabled()
-                    && inkwell_q4_attn_v8_sparse_pm_nvfp4(
-                        slab.as_const_ptr().cast(), tail_ids, tail_cnt,
-                        tail_q, tail_g, tail_o, tail_nr, capacity, stream.raw(),
-                    ) == 1
-                {
-                    return check(ctx);
-                }
+                if tail >= 48 && sparse_pm_enabled() && inkwell_q4_attn_v8_sparse_pm_nvfp4(
+                    slab.as_const_ptr().cast(), tail_ids, tail_cnt, tail_q, tail_g, tail_o, tail_nr, capacity, stream.raw(),
+                ) == 1 { return check(ctx); }
                 inkwell_qwen4_attn_dp4a_nvfp4_rows(
                     slab.as_const_ptr().cast(), tail_ids, tail_cnt, tail_q, tail_g, tail_o,
                     dim(ctx, "tail position", pos0 + dense)?, 0, tail_nr, capacity, stream.raw(),
@@ -333,18 +339,10 @@ pub fn attn_dp4a_nvfp4_rows(
             }
             return check(ctx);
         }
-        if dense == 0
-            && rows >= 48
-            && sparse_pm_enabled()
-            && attn_v8_init()
-            && inkwell_q4_attn_v8_sparse_pm_nvfp4(
-                slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(),
-                counts.as_const_ptr().cast(), q.as_f32(), gate.as_f32(),
-                out.as_f32(), nr, capacity, stream.raw(),
-            ) == 1
-        {
-            return check(ctx);
-        }
+        if dense == 0 && rows >= 48 && sparse_pm_enabled() && attn_v8_init() && inkwell_q4_attn_v8_sparse_pm_nvfp4(
+            slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(), nr, capacity, stream.raw(),
+        ) == 1 { return check(ctx); }
         inkwell_qwen4_attn_dp4a_nvfp4_rows(
             slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
             q.as_f32(), gate.as_f32(), out.as_f32(), p0, dn, nr, capacity, stream.raw(),
@@ -360,42 +358,19 @@ pub fn attn_dp4a_nvfp4_rows(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
 pub fn attn_dp4a_nvfp4_rows_clang(
-    slab: &DeviceSlice,
-    slot_ids: &DeviceSlice,
-    counts: &DeviceSlice,
-    q: &DeviceSlice,
-    gate: &DeviceSlice,
-    out: &DeviceSlice,
-    pos0: usize,
-    dense: usize,
-    rows: usize,
-    stream: &CudaStream,
+    slab: &DeviceSlice, slot_ids: &DeviceSlice, counts: &DeviceSlice,
+    q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
+    pos0: usize, dense: usize, rows: usize, stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "attn_dp4a_nvfp4_rows_clang";
     let capacity = nvfp4_capacity(slab)?;
-    dp4a_extents(
-        slot_ids,
-        counts,
-        [q, gate, out],
-        pos0,
-        dense,
-        rows,
-        slab.len() / KV_NVFP4_CELL_BYTES,
-    )?;
+    dp4a_extents(slot_ids, counts, [q, gate, out], pos0, dense, rows, slab.len() / KV_NVFP4_CELL_BYTES)?;
     // SAFETY: extents and alignment were validated above.
     unsafe {
         inkwell_qwen4_attn_dp4a_nvfp4_rows(
-            slab.as_const_ptr().cast(),
-            slot_ids.as_const_ptr().cast(),
-            counts.as_const_ptr().cast(),
-            q.as_f32(),
-            gate.as_f32(),
-            out.as_f32(),
-            dim(ctx, "position", pos0)?,
-            dim(ctx, "dense", dense)?,
-            dim(ctx, "rows", rows)?,
-            capacity,
-            stream.raw(),
+            slab.as_const_ptr().cast(), slot_ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(),
+            dim(ctx, "position", pos0)?, dim(ctx, "dense", dense)?, dim(ctx, "rows", rows)?, capacity, stream.raw(),
         );
     }
     check(ctx)
@@ -412,16 +387,9 @@ pub fn attn_dp4a_nvfp4_rows_clang(
 /// Invalid geometry, extents, alignment, or a CUDA launch failure.
 #[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
 pub fn attn_dp4a_fp16_rows(
-    kv: &DeviceSlice,
-    ids: &DeviceSlice,
-    counts: &DeviceSlice,
-    q: &DeviceSlice,
-    gate: &DeviceSlice,
-    out: &DeviceSlice,
-    pos0: usize,
-    dense: usize,
-    rows: usize,
-    stream: &CudaStream,
+    kv: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice,
+    q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
+    pos0: usize, dense: usize, rows: usize, stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "attn_dp4a_fp16_rows";
     let slots = kv.len() / (4 * N_HEAD_KV * HEAD_DIM);
@@ -429,12 +397,7 @@ pub fn attn_dp4a_fp16_rows(
         return Err(Error::Invalid("misaligned FP16 KV cache".into()));
     }
     dp4a_extents(ids, counts, [q, gate, out], pos0, dense, rows, slots)?;
-    let (p0, dn, nr, sl) = (
-        dim(ctx, "position", pos0)?,
-        dim(ctx, "dense", dense)?,
-        dim(ctx, "rows", rows)?,
-        dim(ctx, "slots", slots)?,
-    );
+    let (p0, dn, nr, sl) = (dim(ctx, "position", pos0)?, dim(ctx, "dense", dense)?, dim(ctx, "rows", rows)?, dim(ctx, "slots", slots)?);
     // SAFETY: extents and vector-load alignment were validated above.
     unsafe {
         if try_launch_ring(
@@ -444,17 +407,10 @@ pub fn attn_dp4a_fp16_rows(
             if dense < rows {
                 let (skip, id_skip) = (dense * N_HEAD * HEAD_DIM * 4, dense * 2056 * 4);
                 inkwell_qwen4_attn_dp4a_fp16_rows(
-                    kv.as_const_ptr().cast(),
-                    ids.as_const_ptr().cast::<u8>().add(id_skip).cast(),
-                    counts.as_const_ptr().cast::<u8>().add(dense * 4).cast(),
-                    q.as_f32().cast::<u8>().add(skip).cast(),
-                    gate.as_f32().cast::<u8>().add(skip).cast(),
-                    out.as_f32().cast::<u8>().add(skip).cast(),
-                    dim(ctx, "tail position", pos0 + dense)?,
-                    0,
-                    dim(ctx, "tail rows", rows - dense)?,
-                    sl,
-                    stream.raw(),
+                    kv.as_const_ptr().cast(), ids.as_const_ptr().cast::<u8>().add(id_skip).cast(),
+                    counts.as_const_ptr().cast::<u8>().add(dense * 4).cast(), q.as_f32().cast::<u8>().add(skip).cast(),
+                    gate.as_f32().cast::<u8>().add(skip).cast(), out.as_f32().cast::<u8>().add(skip).cast(),
+                    dim(ctx, "tail position", pos0 + dense)?, 0, dim(ctx, "tail rows", rows - dense)?, sl, stream.raw(),
                 );
             }
             return check(ctx);
@@ -474,16 +430,9 @@ pub fn attn_dp4a_fp16_rows(
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments, reason = "mirrors the C ABI")]
 pub fn attn_dp4a_fp16_rows_clang(
-    kv: &DeviceSlice,
-    ids: &DeviceSlice,
-    counts: &DeviceSlice,
-    q: &DeviceSlice,
-    gate: &DeviceSlice,
-    out: &DeviceSlice,
-    pos0: usize,
-    dense: usize,
-    rows: usize,
-    stream: &CudaStream,
+    kv: &DeviceSlice, ids: &DeviceSlice, counts: &DeviceSlice,
+    q: &DeviceSlice, gate: &DeviceSlice, out: &DeviceSlice,
+    pos0: usize, dense: usize, rows: usize, stream: &CudaStream,
 ) -> Result<()> {
     let ctx = "attn_dp4a_fp16_rows_clang";
     let slots = kv.len() / (4 * N_HEAD_KV * HEAD_DIM);
@@ -494,17 +443,9 @@ pub fn attn_dp4a_fp16_rows_clang(
     // SAFETY: extents and alignment were validated above.
     unsafe {
         inkwell_qwen4_attn_dp4a_fp16_rows(
-            kv.as_const_ptr().cast(),
-            ids.as_const_ptr().cast(),
-            counts.as_const_ptr().cast(),
-            q.as_f32(),
-            gate.as_f32(),
-            out.as_f32(),
-            dim(ctx, "position", pos0)?,
-            dim(ctx, "dense", dense)?,
-            dim(ctx, "rows", rows)?,
-            dim(ctx, "slots", slots)?,
-            stream.raw(),
+            kv.as_const_ptr().cast(), ids.as_const_ptr().cast(), counts.as_const_ptr().cast(),
+            q.as_f32(), gate.as_f32(), out.as_f32(),
+            dim(ctx, "position", pos0)?, dim(ctx, "dense", dense)?, dim(ctx, "rows", rows)?, dim(ctx, "slots", slots)?, stream.raw(),
         );
     }
     check(ctx)

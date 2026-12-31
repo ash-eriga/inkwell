@@ -165,7 +165,7 @@ pub use attention::{attn_qk_prep, QkPitches, attn_qk_prep_rows, attn_fp16, KV_NV
 
 mod attn_v8;
 pub(crate) use attn_v8::release_attn_v8_stream;
-pub use attn_v8::{attn_dp4a_fp16_rows, attn_dp4a_fp16_rows_clang, attn_dp4a_nvfp4_rows, attn_dp4a_nvfp4_rows_clang, attn_v8_dense_fp16, attn_v8_dense_nvfp4, attn_v8_init};
+pub use attn_v8::{attn_dp4a_fp16_rows, attn_dp4a_fp16_rows_clang, attn_dp4a_nvfp4_rows, attn_dp4a_nvfp4_rows_clang, attn_v8_dense_fp16, attn_v8_dense_nvfp4, attn_v8_init, attn_v8_sparse_pm_nvfp4};
 
 mod paged_attention;
 pub use paged_attention::{kv_pack_nvfp4, kv_scatter_nvfp4, attn_nvfp4_rows, attn_nvfp4_rows_fp32, attn_online_nvfp4_rows, attn_online_fp16_rows, attn_fp16_rows, attn_paged_q8, CellList, attn_online_rows};

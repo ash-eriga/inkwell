@@ -2450,6 +2450,97 @@ fn attn_v8_capture_fallback_safe_after_growth() {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "test checks opt-out env var")]
+fn attn_v8_sparse_pm_stream_churn_reclaims_workspaces() {
+    const SLOTS: usize = 256;
+    const ROWS: usize = 48;
+    const POS0: usize = 64;
+    const K: usize = 64;
+    const CHURN: usize = 48; // > Q4V8_MAX_WS (32)
+    let expect_pm = v8_pascal_device() && std::env::var_os("INKWELL_NO_Q4_ATTN_V8").is_none();
+    if expect_pm {
+        assert!(q::attn_v8_init(), "expected q4_attn_v8 cubin enabled on sm_61");
+    }
+    let q_host = lcg_f32(701, ROWS * DP4A_ROW);
+    let gate_host: Vec<f32> =
+        lcg_f32(709, ROWS * DP4A_ROW).iter().map(|v| 0.5 * (v + 1.0)).collect();
+    let (k, v) = v8_content(SLOTS, KvContent::Plain);
+    let (pack, _) = dp4a_cache(KvFormat::Nvfp4, &k, &v);
+    let mut ids_host = vec![0i32; ROWS * DP4A_STRIDE];
+    let counts_host = vec![K as i32; ROWS];
+    for r in 0..ROWS {
+        for j in 0..K {
+            ids_host[r * DP4A_STRIDE + j] = ((r * 3 + j) % SLOTS) as i32;
+        }
+    }
+    with_ctx(|ctx| {
+        let kv = ctx.upload_bytes(&pack);
+        let qd = upload(ctx, &q_host);
+        let gd = upload(ctx, &gate_host);
+        let idd = ctx.upload_bytes(&i32_bytes(&ids_host));
+        let cd = ctx.upload_bytes(&i32_bytes(&counts_host));
+        let out_bytes = ROWS * DP4A_ROW * 4;
+        let out_ref = ctx.arena.alloc(out_bytes).expect("out ref");
+        let launch = |out: &DeviceSlice, st: &inkwell_cuda::CudaStream, who: &str| {
+            if expect_pm {
+                let ok = q::attn_v8_sparse_pm_nvfp4(&kv, &idd, &cd, &qd, &gd, out, POS0, ROWS, st)
+                    .expect("attn_v8_sparse_pm_nvfp4");
+                assert!(ok, "{who}: expected pool-major sparse dispatch across stream churn");
+            } else {
+                q::attn_dp4a_nvfp4_rows(&kv, &idd, &cd, &qd, &gd, out, POS0, 0, ROWS, st)
+                    .expect("attn_dp4a_nvfp4_rows");
+            }
+        };
+        let compute = &ctx.gpu.streams.compute;
+        launch(&out_ref, compute, "ref");
+        let want = ctx.download_f32(out_ref, ROWS * DP4A_ROW, compute);
+        compute.synchronize().expect("ref sync");
+
+        let mut got = vec![0f32; ROWS * DP4A_ROW];
+        let mut copy_and_check = |src: DeviceSlice, label: &str| {
+            // Copy straight into a reusable host buffer so 48 retired outputs do
+            // not exhaust the shared 16 MiB test pinned-download ring.
+            inkwell_cuda::sys::memcpy_async(
+                got.as_mut_ptr().cast(),
+                src.as_ptr().cast(),
+                out_bytes,
+                inkwell_cuda::sys::MEMCPY_D2H,
+                compute.raw(),
+            )
+            .expect("pm d2h");
+            compute.synchronize().expect("pm d2h sync");
+            assert_close_bits(&want, &got, label);
+        };
+
+        // Phase 1: synchronized sequential stream churn beyond Q4V8_MAX_WS (32).
+        let out_sync = ctx.arena.alloc(out_bytes).expect("out sync");
+        for i in 0..CHURN {
+            let st = inkwell_cuda::CudaStream::new().expect("pm churn sync stream");
+            launch(&out_sync, &st, &format!("sync stream {i}"));
+            st.synchronize().expect("pm churn sync");
+        }
+        copy_and_check(out_sync, "pm synced churn");
+
+        // Phase 2: drop streams without syncing first to exercise event-based retirement.
+        let out_ring = ctx.arena.alloc(CHURN * out_bytes).expect("out ring");
+        let mut done_events = Vec::with_capacity(CHURN);
+        for i in 0..CHURN {
+            let st = inkwell_cuda::CudaStream::new().expect("pm churn retired stream");
+            let dst = out_ring.range(i * out_bytes, out_bytes);
+            launch(&dst, &st, &format!("retired stream {i}"));
+            let ev = inkwell_cuda::CudaEvent::dependency().expect("pm done event");
+            ev.record(&st).expect("record pm done event");
+            done_events.push(ev);
+        }
+        for (i, ev) in done_events.iter().enumerate() {
+            ev.synchronize().expect("sync pm retired event");
+            let dst = out_ring.range(i * out_bytes, out_bytes);
+            copy_and_check(dst, &format!("pm retired stream {i}"));
+        }
+    });
+}
+
+#[test]
 #[ignore]
 fn bench_qwen4_attn_v8() {
     const SLOTS: usize = 2048;
