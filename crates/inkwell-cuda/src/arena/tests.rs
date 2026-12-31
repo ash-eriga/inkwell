@@ -17,6 +17,40 @@ fn copy_2d_extent_checks_pitch_and_row_bounds() {
 
 
 #[test]
+fn pinned_ring_reset_guard_drains_or_fences_before_rewinding() {
+    let mut ring = PinnedRing::new(64 * 1024, 16 * 1024).expect("ring");
+    ring.cur = 1;
+    ring.off = 64;
+    ring.reset();
+    assert_eq!((ring.cur, ring.off), (0, 0), "clean ring rewinds");
+    ring.cur = 1;
+    ring.off = 64;
+    ring.mark_h2d();
+    ring.reset();
+    assert_eq!((ring.cur, ring.off), (1, 64), "unguarded dirty ring fails closed");
+    assert!(ring.h2d_dirty);
+    ring.h2d_guard = Some(0x10);
+    ring.note_synced_raw(0x11);
+    assert!(ring.h2d_dirty, "unrelated stream sync leaves the guard dirty");
+    ring.note_synced_raw(0x10);
+    assert!(!ring.h2d_dirty);
+    ring.reset();
+    assert_eq!((ring.cur, ring.off), (0, 0));
+    ring.cur = 1;
+    ring.off = 64;
+    ring.mark_h2d();
+    ring.mark_fenced();
+    assert!(ring.h2d_dirty && ring.h2d_fenced);
+    ring.reset();
+    assert_eq!((ring.cur, ring.off), (0, 0));
+    assert!(!ring.h2d_dirty && !ring.h2d_fenced);
+    ring.mark_h2d();
+    ring.mark_fenced();
+    ring.mark_h2d();
+    assert!(ring.h2d_dirty && !ring.h2d_fenced, "copy after fence is uncovered");
+}
+
+#[test]
 fn pinned_ring_reset_bounds_growth_and_reuses_chunks() {
     let _gpu = crate::GpuContext::open(0).expect("native CUDA test");
     let cap = 64 * 1024;

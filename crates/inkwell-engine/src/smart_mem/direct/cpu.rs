@@ -14,8 +14,11 @@ impl Direct {
     pub(in crate::smart_mem) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
 
     pub(in crate::smart_mem) fn configure(&mut self, slots: usize, stride: usize) {
-        if slots == 0 { return; }
         self.slots.clear();
+        if slots == 0 {
+            self.free.clear();
+            return;
+        }
         self.free = (0..slots).map(|_| vec![0; stride]).collect();
     }
 

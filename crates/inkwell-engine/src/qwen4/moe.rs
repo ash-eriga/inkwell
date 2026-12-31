@@ -39,3 +39,6 @@ mod fills;
 pub(crate) use fills::{ChunkSink, stage_fills, stage_fills_streaming, stage_expert_pub};
 mod direct;
 pub use direct::{experts_forward_dp};
+
+#[cfg(test)]
+mod tests;

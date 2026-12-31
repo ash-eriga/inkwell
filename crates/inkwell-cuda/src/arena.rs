@@ -353,6 +353,13 @@ pub struct PinnedRing {
     cur: usize,
     off: usize,
     allocated: usize,
+    /// H2D stream whose copies can source from this ring (`None` disables the
+    /// reset guard, e.g. for rings only used on the compute stream).
+    h2d_guard: Option<usize>,
+    /// A ring-backed H2D copy is un-fenced since the last reset/drain.
+    h2d_dirty: bool,
+    /// A stream wait covers every dirty ring-backed H2D copy.
+    h2d_fenced: bool,
 }
 
 impl PinnedRing {
@@ -378,6 +385,9 @@ impl PinnedRing {
             cur: 0,
             off: 0,
             allocated: 0,
+            h2d_guard: None,
+            h2d_dirty: false,
+            h2d_fenced: false,
         })
     }
 
@@ -448,12 +458,6 @@ impl PinnedRing {
         self.alloc_aligned(len, PINNED_ALIGN)
     }
 
-    /// Rewind the bump cursor. All transfers using earlier blocks must be
-    /// complete.
-    pub fn reset(&mut self) {
-        self.cur = 0;
-        self.off = 0;
-    }
 
     /// Cap in bytes.
     #[must_use]
@@ -483,6 +487,8 @@ impl std::fmt::Debug for PinnedRing {
 pub fn mib(n: usize) -> usize {
     n * MIB
 }
+
+mod pinned_guard;
 
 #[cfg(test)]
 mod tests;

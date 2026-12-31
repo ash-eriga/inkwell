@@ -571,6 +571,34 @@ fn bench_pager_hit_path() {
 }
 
 #[test]
+fn populate_fixed_ranks_counts_then_expert_and_reuses_scratch() {
+    let layout = ExpertLayout { bytes_per_expert: vec![16; 2], n_expert: 4, n_expert_used: 2 };
+    let mut p = Pager::partitioned(layout, 2, 8 * 16, 2);
+    assert_eq!(p.fixed_slots, 4);
+    let mut out = Vec::new();
+    p.resolve_into(0, &[2, 3, 3, 1, 1], &mut out);
+    assert_eq!(p.take_fills(), [(0, 1, 0), (0, 3, 1), (0, 2, 4)]);
+    assert_eq!(p.fixed_next[0], 2);
+    p.resolve_into(0, &[2], &mut out);
+    assert!(p.take_fills().is_empty(), "full fixed layer queues no fills");
+    p.resolve_into(1, &[0], &mut out);
+    assert_eq!(p.take_fills(), [(1, 0, 2)]);
+    assert_eq!(p.fixed_next[1], 3);
+    let counts_cap = p.fixed_counts.capacity();
+    let ranked_cap = p.fixed_ranked.capacity();
+    p.resolve_into(1, &[0], &mut out);
+    assert!(p.take_fills().is_empty(), "empty ranking leaves the fixed plan alone");
+    assert_eq!(p.fixed_next[1], 3);
+    p.resolve_into(1, &[1, 1], &mut out);
+    assert_eq!(p.take_fills(), [(1, 1, 3)]);
+    assert_eq!(p.fixed_next[1], 4);
+    assert_eq!(p.fixed_counts.capacity(), counts_cap, "counts scratch grew");
+    assert_eq!(p.fixed_ranked.capacity(), ranked_cap, "ranked scratch grew");
+    p.resolve_into(1, &[2], &mut out);
+    assert_eq!(p.fixed_next[1], 4);
+}
+
+#[test]
 fn decay_uses_keeps_residency_and_demotes_classes_preserving_order() {
     let layout = ExpertLayout { bytes_per_expert: vec![16; 2], n_expert: 8, n_expert_used: 1 };
     let mut p = Pager::new(layout, 2, 4 * 16);

@@ -17,10 +17,31 @@ pub struct Route {
 
 impl Route {
     pub(super) fn fill_mask(&self) -> Vec<bool> {
-        let mut pending: std::collections::HashSet<u32> =
-            self.fills.iter().map(|&(_, _, slot)| slot).collect();
-        pending.extend(self.inflight_slots.iter().copied());
-        self.slots.iter().map(|slot| pending.contains(slot)).collect()
+        // Slot indices fit a stack bitset for the usual bank sizes; unusual
+        // oversized banks fall back to a linear membership scan.
+        const WORDS: usize = 128;
+        let mut pending = [0u64; WORDS];
+        let mut overflow = false;
+        for slot in self.fills.iter().map(|&(_, _, slot)| slot)
+            .chain(self.inflight_slots.iter().copied())
+        {
+            let index = slot as usize;
+            if let Some(word) = pending.get_mut(index / 64) {
+                *word |= 1u64 << (index % 64);
+            } else {
+                overflow = true;
+            }
+        }
+        let contains = |slot: u32| {
+            let index = slot as usize;
+            if overflow {
+                self.fills.iter().any(|&(_, _, s)| s == slot)
+                    || self.inflight_slots.contains(&slot)
+            } else {
+                pending.get(index / 64).is_some_and(|&word| word & (1u64 << (index % 64)) != 0)
+            }
+        };
+        self.slots.iter().map(|&slot| contains(slot)).collect()
     }
 
     /// Whether any drawn slot has a weight transfer in flight (demand fill
@@ -207,6 +228,7 @@ pub fn experts_forward(
     if route.has_pending_transfers() {
         ev.record(h2d)?;
         compute.wait_event(ev)?;
+        ring.mark_fenced();
     }
     profile::mark("moe_fill", compute)?;
     // 4. the miss items, off the filled slots.

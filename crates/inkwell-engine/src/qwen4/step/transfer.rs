@@ -111,6 +111,7 @@ pub(super) fn d2h_selection(
     queued?;
     let decode = |bytes: &[u8]| bytes.as_chunks::<4>().0.iter().copied().map(i32::from_le_bytes).collect();
     let result = (decode(&block.as_slice()[..count_b]), decode(&block.as_slice()[count_b..count_b + id_b]));
+    ring.note_stream_synced(stream);
     ring.reset();
     Ok(result)
 }
@@ -129,6 +130,7 @@ pub(super) fn d2h_i32(
         .iter()
         .map(|c| i32::from_le_bytes(*c))
         .collect();
+    ring.note_stream_synced(stream);
     ring.reset();
     Ok(v)
 }
@@ -187,6 +189,7 @@ pub(super) fn h2d_bytes(
         stream.raw(),
     )?;
     stream.synchronize()?;
+    ring.note_stream_synced(stream);
     ring.reset();
     Ok(())
 }

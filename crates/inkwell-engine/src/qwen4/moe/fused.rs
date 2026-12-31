@@ -32,13 +32,14 @@ pub(super) fn run_fused(
 ) -> Result<()> {
     let descriptors = scratch.all("moe_host_desc");
     let stride = desc_stride(rows);
+    let policy = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy;
     if !route.fills.is_empty() && !evs.is_empty() && !route.staged {
         let mask = route.fill_mask();
         let has_hit = mask.contains(&false);
         let has_inflight = !route.inflight_slots.is_empty();
         let mut slot = 0usize;
         if has_hit {
-            let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, Some((&mask, false)))?;
+            let prep = prepare_wave(geom, route, rows, n_use, policy, scratch, ring, Some((&mask, false)))?;
             let slice = descriptors.range(slot * stride, stride);
             slot += 1;
             if has_inflight {
@@ -48,8 +49,10 @@ pub(super) fn run_fused(
                 // Upload descriptor ahead of fill DMAs on the H2D stream so it
                 // never starves behind them on the lower-priority compute stream.
                 prep.upload(&slice, h2d)?;
+                ring.mark_h2d();
                 ev.record(h2d)?;
                 compute.wait_event(ev)?;
+                ring.mark_fenced();
             }
             launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, &slice, &prep)?;
         }
@@ -58,11 +61,12 @@ pub(super) fn run_fused(
                 .map(|s| route.inflight_slots.contains(s))
                 .collect();
             if inf_mask.contains(&true) {
-                let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, Some((&inf_mask, true)))?;
+                let prep = prepare_wave(geom, route, rows, n_use, policy, scratch, ring, Some((&inf_mask, true)))?;
                 let slice = descriptors.range(slot * stride, stride);
                 slot += 1;
                 prep.upload(&slice, compute)?;
                 compute.wait_event(ev)?;
+                ring.mark_fenced();
                 launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, &slice, &prep)?;
             }
         }
@@ -77,16 +81,17 @@ pub(super) fn run_fused(
             max_chunks
         };
         let mut sink = ChunkSink::new_tiered(&fills, direct_count, evs, h2d, target_chunks);
-        let mut waves = Vec::with_capacity(sink.slots().len());
-        for chunk_slots in sink.slots() {
+        let mut waves = Vec::with_capacity(sink.chunks().len());
+        for chunk in sink.chunks() {
             let chunk_mask: Vec<bool> = route.slots.iter()
-                .map(|s| chunk_slots.contains(s))
+                .map(|s| chunk.iter().any(|&(_, slot)| slot == *s))
                 .collect();
-            let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, Some((&chunk_mask, true)))?;
+            let prep = prepare_wave(geom, route, rows, n_use, policy, scratch, ring, Some((&chunk_mask, true)))?;
             let slice = descriptors.range(slot * stride, stride);
             // Upload every chunk's descriptors ahead of the fill DMAs in the
             // same H2D stream so each chunk's completion event covers them.
             prep.upload(&slice, h2d)?;
+            ring.mark_h2d();
             waves.push((prep, slice));
             slot += 1;
         }
@@ -96,22 +101,25 @@ pub(super) fn run_fused(
                 let (prep, slice) = &waves[ci];
                 launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, slice, prep)
             })?;
+        ring.mark_fenced();
         let chunks = sink.finish()?;
         debug_assert_eq!(chunks.len(), waves.len());
         return Ok(());
     }
-    let prep = prepare_wave(geom, route, rows, n_use, scratch, ring, None)?;
+    let prep = prepare_wave(geom, route, rows, n_use, policy, scratch, ring, None)?;
     let slice = descriptors.range(0, stride);
     if !route.has_pending_transfers() {
         prep.upload(&slice, compute)?;
     } else {
         prep.upload(&slice, h2d)?;
+        ring.mark_h2d();
         if !route.staged && !route.fills.is_empty() {
             stage_fills(w, sources, bank, geom.total, geom, layer, &route.fills, ring, h2d, dp,
                 route.scan, None)?;
         }
         ev.record(h2d)?;
         compute.wait_event(ev)?;
+        ring.mark_fenced();
     }
     launch_wave(bank, geom, x, dn, rows, n_use, scratch, ring, compute, &slice, &prep)
 }

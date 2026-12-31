@@ -28,7 +28,11 @@ impl Direct {
     pub(in crate::smart_mem) fn is_pinned(&self, slot: usize) -> bool { self.slots.contains_key(&slot) }
 
     pub(in crate::smart_mem) fn configure(&mut self, slots: usize, stride: usize) {
-        if slots == 0 { return; }
+        if slots == 0 {
+            self.free.clear();
+            self.events.clear();
+            return;
+        }
         let Ok(events) = (0..1024).map(|_| CudaEvent::dependency()).collect::<Result<Vec<_>>>() else { return; };
         let Ok(free) = PinnedBlock::fixed_pool(slots, stride) else { return; };
         self.free = free;
@@ -154,6 +158,19 @@ fn pressure_discards_anonymous_slots_before_pinned_slots() {
     assert_eq!(out, [1; 4096]);
     assert!(!cache.has_hit((0, 2)));
     assert!(!cache.has_hit((0, 3)));
+}
+
+#[test]
+fn configure_zero_clears_previous_blocks_and_events() {
+    let _gpu = inkwell_cuda::GpuContext::open(0).expect("native CUDA test");
+    let mut cache = SmartMemory::new("auto", 4, 4096).expect("cache");
+    cache.direct.configure(2, cache.slab.stride);
+    assert_eq!(cache.direct.free_slots(), 2);
+    assert!(!cache.direct.events.is_empty());
+    cache.direct.configure(0, cache.slab.stride);
+    assert_eq!(cache.direct.free_slots(), 0);
+    assert_eq!(cache.direct.cap(), 0);
+    assert!(cache.direct.events.is_empty());
 }
 
 #[test]

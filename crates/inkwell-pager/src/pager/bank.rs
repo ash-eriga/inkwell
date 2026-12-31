@@ -41,23 +41,30 @@ impl Pager {
         if start == end { return; }
         let n = self.n_expert as usize;
         let base = l * n;
-        let mut counts = vec![0usize; n];
+        if self.fixed_counts.len() != n { self.fixed_counts.resize(n, 0); }
+        self.fixed_counts.fill(0);
         for &id in ids {
-            if let Some(count) = counts.get_mut(id as usize) { *count += 1; }
+            if let Some(count) = self.fixed_counts.get_mut(id as usize) { *count += 1; }
         }
-        let mut ranked: Vec<_> = counts.into_iter().enumerate()
-            .filter(|&(e, count)| count > 0 && self.slot_map[base + e] == NONE)
-            .collect();
-        ranked.sort_unstable_by_key(|&(e, count)| (std::cmp::Reverse(count), e));
-        for (slot, (expert, _)) in (start..end).zip(ranked) {
+        self.fixed_ranked.clear();
+        for (expert, &count) in self.fixed_counts.iter().enumerate() {
+            if count > 0 && self.slot_map[base + expert] == NONE {
+                self.fixed_ranked.push((expert as u32, count));
+            }
+        }
+        self.fixed_ranked.sort_unstable_by_key(|&(expert, count)| (std::cmp::Reverse(count), expert));
+        let mut next = start;
+        for slot in start..end {
+            let Some(&(expert, _)) = self.fixed_ranked.get((slot - start) as usize) else { break; };
             let i = slot as usize;
             self.slots[i].layer = layer;
-            self.slots[i].expert = expert as u32;
-            self.slot_map[base + expert] = slot;
+            self.slots[i].expert = expert;
+            self.slot_map[base + expert as usize] = slot;
             self.pending_fill[i] = self.fills.len() as u32;
-            self.fills.push((layer, expert as u32, slot));
-            self.fixed_next[l] = slot + 1;
+            self.fills.push((layer, expert, slot));
+            next = slot + 1;
         }
+        self.fixed_next[l] = next;
     }
 
     /// Demote all live rolling slots to class 0 (`uses = 0`) without evicting,

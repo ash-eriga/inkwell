@@ -75,6 +75,7 @@ impl Engine {
             )));
         }
         let mut ring = PinnedRing::standard()?;
+        ring.set_h2d_guard(&gpu.streams.h2d);
         // one group's worst case: 4 draft nodes x (32 KiB embedding + ids +
         // token slot) plus the batched verdict readback, and the accepted
         // re-appends stay on `ring`
@@ -224,12 +225,14 @@ impl Engine {
                 pending += mtp_geom.total;
                 if pending >= 160 * 1024 * 1024 {
                     gpu.streams.h2d.synchronize()?;
+                    ring.note_stream_synced(&gpu.streams.h2d);
                     ring.reset();
                     pending = 0;
                 }
             }
             mtp_pager.drain_fills(&mut Vec::new());
             gpu.streams.h2d.synchronize()?;
+            ring.note_stream_synced(&gpu.streams.h2d);
             ring.reset();
             w.dir.advise_dontneed_tensors(w.dir.tensors().iter()
                 .filter(|t| t.name.starts_with("mtp.layers.") && t.name.contains(".mlp.experts.")));

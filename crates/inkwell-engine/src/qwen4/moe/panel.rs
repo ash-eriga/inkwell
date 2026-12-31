@@ -209,6 +209,7 @@ pub(super) fn d2h_i32(
         .iter()
         .map(|c| i32::from_le_bytes(*c))
         .collect();
+    ring.note_stream_synced(stream);
     ring.reset();
     Ok(v)
 }
