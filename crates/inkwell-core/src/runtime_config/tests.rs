@@ -125,7 +125,7 @@ fn inkling_kv_mode_parses_and_rejects_unknown_values() {
     assert!(matches!(err, Error::Config(_)), "expected Error::Config, got {err:?}");
     assert!(err.to_string().contains("INKWELL_KV"));
     assert!(err.to_string().contains("int8"));
-    assert!(unknown_env_warnings_from(["INKWELL_KV"]).is_empty());
+    assert_eq!(unknown_env_warnings_from(["INKWELL_KV"]), Vec::<&str>::new());
 }
 
 #[test]
@@ -211,6 +211,6 @@ fn inkling_kv_quality_policy_defaults_and_interactions() {
         let err = RuntimeConfig::from_pairs([(key, "bad")]).expect_err("invalid kvq");
         assert!(matches!(err, Error::Config(_)), "expected Error::Config, got {err:?}");
         assert!(err.to_string().contains(key));
-        assert!(unknown_env_warnings_from([key]).is_empty());
+        assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
     }
 }
