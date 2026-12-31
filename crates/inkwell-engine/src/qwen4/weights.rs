@@ -17,6 +17,7 @@ use inkwell_cuda::stream::CudaStream;
 use inkwell_cuda::sys;
 use inkwell_st::{Exl3Tensor, ModelDir, StDType, TensorEntry};
 
+use super::moe;
 use crate::lora::LoraAttach;
 
 /// `model.language_model.layers.{L}.{rest}`
@@ -191,15 +192,20 @@ impl Weights {
         // process's memory cap: after load only the routed-expert tier, the
         // MTP expert tier (pager fills) and the embedding table (per-token
         // gathers) are re-read from the mmaps; drop the rest so the expert
-        // tier keeps the page cache.
-        let uploaded = md.tensors().iter().filter(|t| {
-            !t.name.contains(".mlp.experts.") && !t.name.contains("embed_tokens")
-        });
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        md.advise_dontneed_tensors(uploaded);
-        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-        for t in uploaded {
-            md.drop_tensor_pages(t)?;
+        // tier keeps the page cache. With RAM to spare for the whole expert
+        // tier, keep them instead: the next start then skips the disk.
+        let expert_bytes = expert_geom.iter().map(ExpertGeom::total_slot).sum::<usize>()
+            .saturating_mul(config.n_expert as usize);
+        if moe::drops_page_cache(expert_bytes)? {
+            let uploaded = md.tensors().iter().filter(|t| {
+                !t.name.contains(".mlp.experts.") && !t.name.contains("embed_tokens")
+            });
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            md.advise_dontneed_tensors(uploaded);
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+            for t in uploaded {
+                md.drop_tensor_pages(t)?;
+            }
         }
         // (A WILLNEED prefault of the expert tier was tried here and
         // reverted: under the 9 GiB cgroup cap the kernel evicts the pages

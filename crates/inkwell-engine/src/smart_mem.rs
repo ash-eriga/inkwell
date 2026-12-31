@@ -1,5 +1,6 @@
 use std::{collections::HashMap, time::{Duration, Instant}};
 pub(crate) mod fill;
+pub(crate) mod preload;
 mod direct;
 
 fn count_metric(name: &'static str, delta: u64) {

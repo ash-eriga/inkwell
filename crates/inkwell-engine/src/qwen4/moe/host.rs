@@ -17,7 +17,7 @@ pub struct ExpertSources {
     /// `(layer * n_expert + expert)` -> the nine piece entries in slot order
     pub(super) pieces: Vec<[TensorEntry; PIECES]>,
     /// experts per layer
-    n_expert: usize,
+    pub(super) n_expert: usize,
 }
 
 pub(super) type ExpertKey = (u32, u32);
@@ -232,31 +232,7 @@ impl ExpertSources {
             if let Some(mut cache) = crate::smart_mem::SmartMemory::new(&value, self.pieces.len(), slot) {
                 cache.configure_direct(inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.smart_pinned_mib);
                 if inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_PRELOAD").as_deref() == Ok("1") && cache.can_preload() {
-                    let n_layers = (self.pieces.len() / self.n_expert).max(1);
-                    let direct_cap = cache.direct_cap();
-                    let pin_per_layer = direct_cap / n_layers;
-                    let extra_pins = direct_cap % n_layers;
-                    let mut image = vec![0; slot];
-                    for i in 0..self.pieces.len() {
-                        cache.sample(crate::smart_mem::Sample::Throttled);
-                        if value == "all" && !cache.can_preload() {
-                            cache.sample(crate::smart_mem::Sample::Immediate);
-                        }
-                        if !cache.can_preload() { break; }
-                        let l = u32::try_from(i / self.n_expert).expect("layer index");
-                        let e = u32::try_from(i % self.n_expert).expect("expert index");
-                        image.fill(0);
-                        fill_block(&w.dir, self, &w.expert_geom[l as usize], l, e, &mut image)?;
-                        let pin_limit = pin_per_layer + usize::from((l as usize) < extra_pins);
-                        let admitted = if (e as usize) < pin_limit {
-                            cache.admit((l, e), &image)
-                        } else {
-                            cache.admit_slab_only((l, e), &image)
-                        };
-                        if admitted {
-                            w.dir.advise_dontneed_tensors(self.get(l, e).iter());
-                        }
-                    }
+                    self.preload_smart(w, &mut cache, &value)?;
                 }
                 self.fill_threads = inkwell_core::runtime_config::RuntimeConfig::global()?.qwen4().moe_policy.fill_threads;
                 if self.fill_threads > 1 {
