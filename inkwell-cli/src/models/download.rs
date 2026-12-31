@@ -55,6 +55,14 @@ pub(crate) fn disk_mib(path: &Path) -> Option<u64> {
 }
 
 pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> {
+    download_with(dir, preset, lock_staging_dir)
+}
+
+fn download_with(
+    dir: &Path,
+    preset: &Preset,
+    lock_dir: fn(&Path) -> std::io::Result<Option<std::fs::File>>,
+) -> std::io::Result<PathBuf> {
     use std::io::Error;
     let repo = preset.repo;
     let valid = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.starts_with('-')
@@ -79,7 +87,7 @@ pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> 
         // download; the kernel releases it when this process exits, so a sweep can
         // recognize live ownership without trusting PID or command-line identity.
         // Keep this inside the closure so a lock failure takes the cleanup path.
-        let _stage_lock = lock_staging_dir(&stage)?;
+        let _stage_lock = lock_dir(&stage)?;
         // `hf` stays PATH-resolved on purpose: users install it with pipx, uv, or
         // a per-project venv, so pinning /usr/bin would break those setups. The
         // downloaded data is verified below, not the CLI.
@@ -103,8 +111,9 @@ pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> 
 }
 
 /// Take the exclusive non-blocking lock that marks a staging directory as owned
-/// by a live download. Returns `Ok(None)` when the filesystem cannot lock
-/// directories; sweeps also fail closed there.
+/// by a live download. Returns `Ok(None)` only when the filesystem cannot lock
+/// directories (sweeps fail closed there); resource exhaustion such as `ENOLCK`
+/// propagates so the download fails and cleans up instead of running unlocked.
 #[cfg(unix)]
 fn lock_staging_dir(stage: &Path) -> std::io::Result<Option<std::fs::File>> {
     use std::os::fd::AsRawFd;
@@ -115,7 +124,7 @@ fn lock_staging_dir(stage: &Path) -> std::io::Result<Option<std::fs::File>> {
     }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(None),
+        Some(libc::EOPNOTSUPP | libc::ENOSYS) => Ok(None),
         _ => Err(err),
     }
 }
@@ -309,6 +318,34 @@ mod tests {
         sweep_stale_staging_dirs(&dir);
         assert!(!locked.exists(), "expired staging dir must be removed after its owner exits");
 
+        fs::remove_dir_all(&dir).expect("clean fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enolck_lock_failure_stops_download_before_hf_and_cleans_stage() {
+        use super::{download_with, Preset};
+        use inkwell_core::ModelKind;
+        use std::io::Error;
+
+        let dir = fixture("enolck");
+        let preset = Preset {
+            repo: "owner/name",
+            disk_mib: 0,
+            index_sha256: "00",
+            kind: ModelKind::Inkling2Mini,
+        };
+        let err = download_with(&dir, &preset, |_| {
+            Err(Error::from_raw_os_error(libc::ENOLCK))
+        })
+        .expect_err("ENOLCK must stop the download instead of running hf unlocked");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOLCK), "unexpected error: {err}");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read model dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "failed lock must remove the staging dir, left: {leftovers:?}");
         fs::remove_dir_all(&dir).expect("clean fixture");
     }
 }

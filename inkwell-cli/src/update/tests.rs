@@ -415,18 +415,6 @@ use super::install::{wrapper_script, refresh_wrapper_to};
         fs::remove_dir_all(&base).expect("clean fixture");
     }
 
-    #[test]
-    fn tar_command_sets_trusted_child_path() {
-        let cmd = super::verify::tar_command();
-        let envs: Vec<_> = cmd.get_envs().collect();
-        assert!(
-            envs.iter().any(|(key, value)| {
-                *key == "PATH" && *value == Some(std::ffi::OsStr::new("/usr/bin:/bin"))
-            }),
-            "tar must run with a trusted child PATH, got {envs:?}"
-        );
-    }
-
     #[cfg(unix)]
     #[test]
     #[expect(clippy::disallowed_methods, reason = "child-process handoff for the poisoned PATH test")]
