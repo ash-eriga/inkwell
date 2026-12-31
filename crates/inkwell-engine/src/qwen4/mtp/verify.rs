@@ -376,7 +376,12 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
                 total_ms,
                 draft_ms,
                 trunk_ms: None,
-                skip_cost_curve: (kd > 0 && actual_kd == 0) || (native && executed_nodes > actual_kd),
+                skip_cost_curve: crate::depth_ctrl::should_skip_cost_curve(
+                    if native { crate::depth_ctrl::DrafterKind::Sequential } else { crate::depth_ctrl::DrafterKind::Block },
+                    kd,
+                    actual_kd,
+                    executed_nodes,
+                ),
                 signals: slot_signals,
             });
         } else if kd > 0 {

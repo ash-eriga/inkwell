@@ -36,7 +36,7 @@ impl InklingEngine {
         (cap, adaptive)
     }
 
-    fn paged_misses(&self) -> u64 {
+    pub(super) fn paged_misses(&self) -> u64 {
         match &self.pool.host {
             super::super::residency::HostBacking::Paged(ph) => ph.pager.misses,
             super::super::residency::HostBacking::Pinned(_) => self.pool.pager.misses,

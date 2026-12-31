@@ -459,10 +459,13 @@ mod tests {
         let r0 = p.resolve_visit_gated(0, &[1, 2], &[2, 2], small);
         assert!(matches!(r0[0], SlotPlacement::Fill { expert: 1, evicted: None, .. }));
         assert!(matches!(r0[1], SlotPlacement::Fill { expert: 2, evicted: None, .. }));
-        // Colder miss (cnt=1 < 2) overflows instead of evicting hot residents.
+        assert_eq!(p.misses, 2);
+        // Colder miss (cnt=1 < 2) overflows instead of evicting hot residents,
+        // and still increments the pager miss counter used by serial & block rounds.
         let r1 = p.resolve_visit_gated(0, &[3], &[1], small);
         assert_eq!(r1, vec![SlotPlacement::Overflow { expert: 3 }]);
         assert_eq!((p.map[0][1], p.map[0][2], p.map[0][3]), (Some(0), Some(1), None));
+        assert_eq!(p.misses, 3);
         // Second visit pushes expert 3 to cnt=2 == victim cnt=2 -> evicts lowest slot (1).
         let r2 = p.resolve_visit_gated(0, &[3], &[1], small);
         assert_eq!(
@@ -470,5 +473,6 @@ mod tests {
             vec![SlotPlacement::Fill { expert: 3, local_slot: 0, cache_off: 0, evicted: Some(1) }]
         );
         assert_eq!((p.map[0][1], p.map[0][2], p.map[0][3]), (None, Some(1), Some(0)));
+        assert_eq!(p.misses, 4);
     }
 }

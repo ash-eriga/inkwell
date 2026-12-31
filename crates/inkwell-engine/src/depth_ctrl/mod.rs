@@ -491,5 +491,10 @@ impl DepthController {
     }
 }
 
+/// True when clipped draft work would distort `T_hat(actual_kd)`.
+pub(crate) const fn should_skip_cost_curve(kind: DrafterKind, kd: usize, actual_kd: usize, executed_nodes: usize) -> bool {
+    let clipped = match kind { DrafterKind::Sequential => executed_nodes > actual_kd, DrafterKind::Block => actual_kd < kd };
+    (kd > 0 && actual_kd == 0) || clipped
+}
 #[cfg(test)]
 mod tests;

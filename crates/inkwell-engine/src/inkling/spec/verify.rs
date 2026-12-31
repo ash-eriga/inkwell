@@ -412,9 +412,9 @@ impl InklingEngine {
         // 6. Ragged deduplicated MoE (byte-packed ring + LFU gate + resident experts first)
         let vram_stage = self.chunk.as_ref().and_then(|c| c.stage.map(|s| (s, c.stage_slots)));
         let mut paged_prep = if self.pool.is_paged() {
+            let misses_before = self.paged_misses();
             let prep = prepare_ragged_paged(&mut self.pool, &sp.ids_compact, &sp.desc_stage, vram_stage, &self.route_pin, &self.route_ev[0], layer_ix, kv_slot, bsz, &self.stream)?;
-            #[expect(clippy::cast_precision_loss, reason = "miss counts fit u64")]
-            { sp.block_misses = sp.block_misses.saturating_add(prep.miss_m_cnt.iter().sum::<usize>() as u64); }
+            sp.block_misses = sp.block_misses.saturating_add(self.paged_misses().saturating_sub(misses_before));
             Some(prep)
         } else { None };
         let rtab = erng(&self.pool.desc_rows, layer_ix * 128 * 9 * 2, 128 * 9 * 2);

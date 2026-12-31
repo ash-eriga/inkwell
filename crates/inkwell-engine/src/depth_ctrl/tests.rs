@@ -596,3 +596,16 @@ fn skip_cost_curve_keeps_acceptance_while_skipping_timing() {
     assert!((ctrl.measured_ms(1).expect("t1") - before_t1).abs() < 1e-12);
     assert!(ctrl.alpha_pos[0].hits > before_hits);
 }
+
+#[test]
+fn should_skip_cost_curve_excludes_partial_dfly2_and_native_clips() {
+    assert!(!should_skip_cost_curve(DrafterKind::Sequential, 0, 0, 0));
+    assert!(!should_skip_cost_curve(DrafterKind::Block, 0, 0, 0));
+    assert!(!should_skip_cost_curve(DrafterKind::Sequential, 2, 2, 2));
+    assert!(!should_skip_cost_curve(DrafterKind::Block, 2, 2, 0));
+    assert!(!should_skip_cost_curve(DrafterKind::Sequential, 2, 1, 1));
+    assert!(should_skip_cost_curve(DrafterKind::Block, 2, 0, 0));
+    assert!(should_skip_cost_curve(DrafterKind::Block, 2, 1, 0));
+    assert!(should_skip_cost_curve(DrafterKind::Sequential, 2, 0, 1));
+    assert!(should_skip_cost_curve(DrafterKind::Sequential, 2, 1, 2));
+}
