@@ -1,5 +1,56 @@
 use super::{Ctx, Result, need, exl3_proj, Error, k, sys, glue, select_batch, select_top_batch, expand_cells, ATTN_ONLINE, h2d_f32};
 
+/// Copy sparse QSA selection rows for the DFly2 tap out of the per-pass
+/// scratch into the plan's persistent per-QSA-layer buffers.
+#[expect(clippy::too_many_arguments, reason = "capture hook kept explicit at each selection site")]
+fn capture_dfly_row(
+    compute: &inkwell_cuda::stream::CudaStream,
+    capture_abs: Option<usize>,
+    capture_all: bool,
+    il: u32,
+    slot: Option<usize>,
+    dst: Option<inkwell_cuda::arena::DeviceSlice>,
+    mask: &std::cell::Cell<u32>,
+    pos0: usize,
+    rows: usize,
+    ids: &inkwell_cuda::arena::DeviceSlice,
+) -> Result<()> {
+    let (Some(q), Some(dst)) = (slot, dst) else { return Ok(()) };
+    if capture_all {
+        for row in 0..rows {
+            let end = pos0 + row + 1;
+            if end <= crate::qwen4::dfly2::QSA_DENSE || row >= crate::qwen4::MAX_ROWS {
+                continue;
+            }
+            let n_ids = crate::qwen4::state::QSA_TOP_POOLS * crate::qwen4::state::QSA_POOL
+                + end % crate::qwen4::state::QSA_POOL;
+            let src = ids.range(row * 2056 * 4, n_ids * 4);
+            let d = dst.range(row * 2056 * 4, n_ids * 4);
+            k::conv_copy(&d, &src, n_ids, compute)?;
+            mask.set(mask.get() | (1u32 << q));
+        }
+        return Ok(());
+    }
+    let Some(abs) = capture_abs else { return Ok(()) };
+    if abs < pos0 || abs >= pos0.saturating_add(rows) {
+        return Ok(());
+    }
+    let end = abs + 1;
+    if end <= crate::qwen4::dfly2::QSA_DENSE {
+        return Ok(());
+    }
+    let n_ids = crate::qwen4::state::QSA_TOP_POOLS * crate::qwen4::state::QSA_POOL
+        + end % crate::qwen4::state::QSA_POOL;
+    let row = abs - pos0;
+    let target_slot = crate::qwen4::MAX_ROWS;
+    let src = ids.range(row * 2056 * 4, n_ids * 4);
+    let d = dst.range(target_slot * 2056 * 4, n_ids * 4);
+    k::conv_copy(&d, &src, n_ids, compute)?;
+    mask.set(mask.get() | (1u32 << q));
+    let _ = il;
+    Ok(())
+}
+
 /// The full-attention half's input projections (static segment tail):
 /// `q`/`k`/`v` and the indexer's `qk` projection.
 ///
@@ -69,6 +120,13 @@ pub(super) fn full_attn_rows(
     let ids_identity = plan.ids_identity;
     let qsa_scores = plan.qsa_scores;
     let qsa_top = plan.qsa_top;
+    let dfly_capture_abs = plan.dfly_capture_abs;
+    let dfly_capture_all = plan.dfly_capture_all;
+    let dfly_capture_slot = crate::qwen4::dfly2::QSA_LAYERS
+        .iter()
+        .position(|&l| l == il as usize);
+    let dfly_capture_dst = dfly_capture_slot.map(|q| plan.dfly_sel[q]);
+    let dfly_mask = &plan.dfly_sel_mask;
 
     let batched = rows > 1 && marks.is_none();
     let kv_elems = k::N_HEAD_KV * k::HEAD_DIM;
@@ -111,8 +169,11 @@ pub(super) fn full_attn_rows(
         let sparse = rows - dense;
         if sparse > 0 {
             let stride = k::IDX_N_HEAD * k::IDX_DIM * 4;
+            let ids_plane = ctx.scratch.all("sel_ids");
             select_batch(ctx, layer, dense, layer.cells + dense + 1, sparse,
                 &idx_q.range(dense * stride, sparse * stride))?;
+            capture_dfly_row(ctx.compute, dfly_capture_abs, dfly_capture_all, il,
+                dfly_capture_slot, dfly_capture_dst, dfly_mask, pos0, rows, &ids_plane)?;
         }
         layer.cells = end;
         layer.pools = end / 4;
@@ -278,6 +339,9 @@ pub(super) fn full_attn_rows(
             if sparse > 0 {
                 let queries = ctx.scratch.all("idx_q").range(dense * iq_w, sparse * iq_w);
                 select_batch(ctx, layer, dense, pos0 + dense + 1, sparse, &queries)?;
+                let ids_plane = ctx.scratch.all("sel_ids");
+                capture_dfly_row(ctx.compute, dfly_capture_abs, dfly_capture_all, il,
+                    dfly_capture_slot, dfly_capture_dst, dfly_mask, pos0, rows, &ids_plane)?;
             }
             let counts_dev = ctx.scratch.all("attn_counts");
             let ids = ctx.scratch.all("sel_ids");
@@ -317,6 +381,9 @@ pub(super) fn full_attn_rows(
     if sparse > 0 {
         let queries = ctx.scratch.all("idx_q").range(dense * iq_w, sparse * iq_w);
         select_batch(ctx, layer, dense, pos0 + dense + 1, sparse, &queries)?;
+        let ids_plane = ctx.scratch.all("sel_ids");
+        capture_dfly_row(ctx.compute, dfly_capture_abs, dfly_capture_all, il,
+            dfly_capture_slot, dfly_capture_dst, dfly_mask, pos0, rows, &ids_plane)?;
     }
     let attn_w = k::N_HEAD * k::HEAD_DIM * 4;
     let sel_ids = ctx.scratch.all("sel_ids");

@@ -36,44 +36,60 @@ impl MtpDrafter {
         rows: usize,
         stream: &CudaStream,
     ) -> Result<()> {
-        let kk = i32::from(w.rate.ka) * 2 + i32::from(w.rate.halfk);
-        let sf_ok = (3..=8).contains(&kk) || kk == 10;
-        let mut done = 0usize;
-        while done < rows {
-            let rem = rows - done;
-            let ch = rem.min(4);
-            let xs = erng(x, done * w.k, ch * w.k);
-            let ys = erng(y, done * w.n, ch * w.n);
-            if sf_ok && ch >= 2 {
-                let xh_s = erng(&self.xh, 0, ch * w.k);
-                exl3::had_in_b(&xs, &w.suh, &xh_s, w.k, ch, stream)?;
-                let nky = if w.n >= 32_768 { 1 } else { w.nky.min(4) };
-                let t_s = erng(&self.t_part, 0, ch * nky * w.n);
-                sk::dense_gemv_sf_ch2_b(
-                    &w.trel, &xh_s, &w.svh, &ys, &t_s, &self.ctr,
-                    w.k, w.n, w.rate, nky, ch, stream,
-                )?;
-            } else if sf_ok && w.k <= 3072 {
-                let xh_s = erng(&self.xh, 0, w.k);
-                exl3::had_in(&xs, &w.suh, &xh_s, w.k, stream)?;
-                let nky = if w.n >= 32_768 { 1 } else { w.nky };
-                let t_s = erng(&self.t_part, 0, nky * w.n);
-                exl3::dense_gemv_sf_ch2(
-                    &w.trel, &xh_s, &w.svh, &ys, &t_s, &self.ctr,
-                    w.k, w.n, w.rate, nky, stream,
-                )?;
-            } else {
-                for r in 0..ch {
-                    let xr = erng(&xs, r * w.k, w.k);
-                    let yr = erng(&ys, r * w.n, w.n);
-                    w.forward(&xr, &self.xh, &self.t_part, &yr, stream)?;
-                }
-            }
-            done += ch;
-        }
-        Ok(())
+        exl3_rows(w, x, y, rows, [&self.xh, &self.t_part, &self.ctr], stream)
     }
+}
 
+/// Run one EXL3 weight over `rows` consecutive input rows, at most four per
+/// launch, with caller-owned `[xh, t_part, ctr]` scratch. Output rows are
+/// `w.n` apart. Shared by both model drafters.
+pub(in crate::inkling) fn exl3_rows(
+    w: &Exl3W,
+    x: &DeviceSlice,
+    y: &DeviceSlice,
+    rows: usize,
+    [xh, t_part, ctr]: [&DeviceSlice; 3],
+    stream: &CudaStream,
+) -> Result<()> {
+    let kk = i32::from(w.rate.ka) * 2 + i32::from(w.rate.halfk);
+    let sf_ok = (3..=8).contains(&kk) || kk == 10;
+    let mut done = 0usize;
+    while done < rows {
+        let rem = rows - done;
+        let ch = rem.min(4);
+        let xs = erng(x, done * w.k, ch * w.k);
+        let ys = erng(y, done * w.n, ch * w.n);
+        if sf_ok && ch >= 2 {
+            let xh_s = erng(xh, 0, ch * w.k);
+            exl3::had_in_b(&xs, &w.suh, &xh_s, w.k, ch, stream)?;
+            let nky = if w.n >= 32_768 { 1 } else { w.nky.min(4) };
+            let t_s = erng(t_part, 0, ch * nky * w.n);
+            sk::dense_gemv_sf_ch2_b(
+                &w.trel, &xh_s, &w.svh, &ys, &t_s, ctr,
+                w.k, w.n, w.rate, nky, ch, stream,
+            )?;
+        } else if sf_ok && w.k <= 3072 {
+            let xh_s = erng(xh, 0, w.k);
+            exl3::had_in(&xs, &w.suh, &xh_s, w.k, stream)?;
+            let nky = if w.n >= 32_768 { 1 } else { w.nky };
+            let t_s = erng(t_part, 0, nky * w.n);
+            exl3::dense_gemv_sf_ch2(
+                &w.trel, &xh_s, &w.svh, &ys, &t_s, ctr,
+                w.k, w.n, w.rate, nky, stream,
+            )?;
+        } else {
+            for r in 0..ch {
+                let xr = erng(&xs, r * w.k, w.k);
+                let yr = erng(&ys, r * w.n, w.n);
+                w.forward(&xr, xh, t_part, &yr, stream)?;
+            }
+        }
+        done += ch;
+    }
+    Ok(())
+}
+
+impl MtpDrafter {
     /// Fused multi-projection EXL3 forward (`q/k/v`, `gate/up`, `kctx/vctx`)
     /// sharing the same input matrix `x` via `sk::dense_gemv_batchf_b` when
     /// `rows >= 2`. Falls back cleanly to serial `exl3_forward` otherwise.

@@ -40,7 +40,9 @@ impl InklingEngine {
         match self.spec_cfg.mode {
             super::super::mtp::SpecMode::Off => Ok(Vec::new()),
             super::super::mtp::SpecMode::Ngram => Ok(self.ngram.propose(seed, cap, false)),
-            super::super::mtp::SpecMode::Mtp => self.propose_mtp(seed, cap),
+            super::super::mtp::SpecMode::Mtp | super::super::mtp::SpecMode::DFlash2 => {
+                self.propose_mtp(seed, cap)
+            }
             super::super::mtp::SpecMode::Hybrid => {
                 let ng = self.ngram.propose(seed, cap, false);
                 if !ng.is_empty() {
@@ -56,7 +58,7 @@ impl InklingEngine {
         let Some(mtp) = self.mtp.as_ref() else {
             return Ok(Vec::new());
         };
-        if mtp.ctx_pos != self.pos as usize || self.pos == 0 {
+        if mtp.ctx_pos() != self.pos as usize || self.pos == 0 {
             return Ok(Vec::new());
         }
         let conf_ths = match self.spec_cfg.mtp_th {
@@ -109,8 +111,8 @@ impl InklingEngine {
         self.rollback_spec(emit)?;
         self.ngram.extend(&block[..emit]);
         if let Some(mut mtp) = self.mtp.take() {
-            let tap = mtp.tap_buf;
-            let stride = mtp.max_b * EMB;
+            let tap = mtp.tap_buf();
+            let stride = mtp.max_b() * EMB;
             let res = mtp.ctx_append(&tap, stride, emit, &self.stream);
             self.mtp = Some(mtp);
             res?;
@@ -146,7 +148,7 @@ impl InklingEngine {
         match self.spec_cfg.mode {
             super::super::mtp::SpecMode::Off => Ok((Vec::new(), Vec::new())),
             super::super::mtp::SpecMode::Ngram => Ok(one_hot_pair(self.ngram.propose(seed, cap, false))),
-            super::super::mtp::SpecMode::Mtp => {
+            super::super::mtp::SpecMode::Mtp | super::super::mtp::SpecMode::DFlash2 => {
                 self.propose_mtp_sampled(seed, cap, sampler, penalties, recent, rng, scratch)
             }
             super::super::mtp::SpecMode::Hybrid => {
@@ -174,7 +176,7 @@ impl InklingEngine {
         let Some(mtp) = self.mtp.as_ref() else {
             return Ok((Vec::new(), Vec::new()));
         };
-        if mtp.ctx_pos != self.pos as usize || self.pos == 0 {
+        if mtp.ctx_pos() != self.pos as usize || self.pos == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
         let conf_ths = match self.spec_cfg.mtp_th {
@@ -286,8 +288,8 @@ impl InklingEngine {
         self.rollback_spec(emit)?;
         self.ngram.extend(&block[..emit]);
         if let Some(mut mtp) = self.mtp.take() {
-            let tap = mtp.tap_buf;
-            let stride = mtp.max_b * EMB;
+            let tap = mtp.tap_buf();
+            let stride = mtp.max_b() * EMB;
             let res = mtp.ctx_append(&tap, stride, emit, &self.stream);
             self.mtp = Some(mtp);
             res?;
@@ -296,7 +298,7 @@ impl InklingEngine {
     }
 
     #[cfg(test)]
-    pub(super) fn configure_spec_for_test(
+    pub(in crate::inkling) fn configure_spec_for_test(
         &mut self,
         mode: super::super::mtp::SpecMode,
         max_k: usize,
@@ -305,18 +307,32 @@ impl InklingEngine {
         self.spec_cfg.mode = mode;
         self.spec_cfg.k_explicit = true;
         self.spec_cfg.max_k = max_k.clamp(1, SPEC_MAX_B - 1);
-        if matches!(mode, super::super::mtp::SpecMode::Mtp | super::super::mtp::SpecMode::Hybrid)
-            && self.mtp.is_none()
-        {
+        let need_drafter = matches!(
+            mode,
+            super::super::mtp::SpecMode::Mtp
+                | super::super::mtp::SpecMode::Hybrid
+                | super::super::mtp::SpecMode::DFlash2
+        );
+        if need_drafter && self.mtp.is_none() {
             let nb = self.spec_cfg.mtp_nb.max(self.spec_cfg.max_k + 1);
-            let m = super::super::mtp::MtpDrafter::load(
-                &self.model_dir,
-                self.max_ctx,
-                SPEC_MAX_B,
-                nb,
-                &mut self.up,
-            )?;
-            self.mtp = Some(Box::new(m));
+            let d = if mode == super::super::mtp::SpecMode::DFlash2 {
+                super::super::mtp::Drafter::DFlash2(super::super::dflash::DFlashDrafter::load(
+                    &self.model_dir,
+                    self.max_ctx,
+                    SPEC_MAX_B,
+                    nb,
+                    &mut self.up,
+                )?)
+            } else {
+                super::super::mtp::Drafter::Mtp(super::super::mtp::MtpDrafter::load(
+                    &self.model_dir,
+                    self.max_ctx,
+                    SPEC_MAX_B,
+                    nb,
+                    &mut self.up,
+                )?)
+            };
+            self.mtp = Some(Box::new(d));
             for slot in &mut self.token_exec {
                 if let Some(exec) = slot.take() {
                     // SAFETY: owned by this engine; stream drained above.

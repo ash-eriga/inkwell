@@ -65,16 +65,28 @@ pub(super) fn run_with_checkpoint(
         return Err(inkwell_core::Error::Invalid("empty prompt".into()));
     }
     e.ensure_host_kv(pos0 + tokens.len())?;
+    if e.dfly2.is_some() {
+        e.plan.dfly_capture_abs = Some(pos0 + tokens.len() - 1);
+        e.plan.dfly_capture_all = false;
+        e.plan.dfly_sel_mask.set(0);
+    }
     // the drafter's entry residual: the embedding broadcast at position 0,
     // otherwise the residual after the previous committed token (still in
     // the drafter's input plane from the last pass)
     if pos0 == 0 && !e.reclaim_mtp {
         set_emb_res_in(e, tokens[0])?;
     }
-    if pf_rows <= MAX_ROWS {
-        return run_legacy(e, tokens, pf_rows, pos0, cancelled);
+    let result = if pf_rows <= MAX_ROWS {
+        run_legacy(e, tokens, pf_rows, pos0, cancelled)
+    } else {
+        run_tiled(e, tokens, pf_rows, capture, cancelled)
+    };
+    if result.is_err() {
+        e.plan.dfly_capture_abs = None;
+        e.plan.dfly_capture_all = false;
+        e.plan.dfly_sel_mask.set(0);
     }
-    run_tiled(e, tokens, pf_rows, capture, cancelled)
+    result
 }
 
 fn check_cancelled(e: &Engine, cancelled: &dyn Fn() -> bool) -> Result<()> {
@@ -382,6 +394,14 @@ fn finish_head(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
         };
         super::step::head(&mut ctx, 1, super::step::HeadMode::Argmax)?;
     }
+    let dfly_target = e.plan.dfly_capture_abs.take();
+    if let (Some(d), Some(target_pos)) = (e.dfly2.as_mut(), dfly_target) {
+        super::dfly2::capture_tap(
+            d, &e.plan, &e.scratch, &e.gpu.streams.compute, target_pos, 0,
+            super::MAX_ROWS,
+        )?;
+    }
+    e.plan.dfly_sel_mask.set(0);
     e.sess.tokens.extend_from_slice(tokens);
     e.sess.prefilled_until = e.sess.tokens.len();
     let last_res = e.read_res(0)?;

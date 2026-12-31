@@ -75,8 +75,8 @@ impl InklingEngine {
             }
         };
         if let Some(mut mtp) = self.mtp.take() {
-            let tap = mtp.tap_buf;
-            let stride = mtp.max_b * 2304;
+            let tap = mtp.tap_buf();
+            let stride = mtp.max_b() * 2304;
             let res = mtp.ctx_append(&tap, stride, 1, &self.stream);
             self.mtp = Some(mtp);
             res?;
@@ -158,7 +158,7 @@ impl InklingEngine {
             };
             if let Some(mtp) = self.mtp.as_ref() {
                 if let Some(tap) = match v { 5 => Some(0usize), 23 => Some(1), 41 => Some(2), _ => None } {
-                    let dst = erng(&mtp.tap_buf, tap * mtp.max_b * 2304, 2304);
+                    let dst = erng(&mtp.tap_buf(), tap * mtp.max_b() * 2304, 2304);
                     self.d2d(&dst, &self.sc.cur, 2304)?;
                 }
             }
@@ -235,8 +235,8 @@ impl InklingEngine {
         // deterministic, so the head's mix rows are the captured token's
         self.block_slots = self.token_slots.clone();
         if let Some(mut mtp) = self.mtp.take() {
-            let tap = mtp.tap_buf;
-            let stride = mtp.max_b * 2304;
+            let tap = mtp.tap_buf();
+            let stride = mtp.max_b() * 2304;
             let res = mtp.ctx_append(&tap, stride, 1, &self.stream);
             self.mtp = Some(mtp);
             res?;
@@ -434,7 +434,7 @@ impl InklingEngine {
         let rows = self.mix_rows();
         self.head_mix_norm_rows(&rows)?;
         if let Some(mtp) = self.mtp.as_ref() {
-            let dst = erng(&mtp.tap_buf, 3 * mtp.max_b * 2304, 2304);
+            let dst = erng(&mtp.tap_buf(), 3 * mtp.max_b() * 2304, 2304);
             self.d2d(&dst, &self.sc.cur_h, 2304)?;
         }
         Ok(())

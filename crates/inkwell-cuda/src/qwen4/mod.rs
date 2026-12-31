@@ -182,3 +182,13 @@ pub use moe::{moe_route, moe_gather, moe_scatter, moe_combine, moe_gate_up, moe_
 
 mod qsa_rows;
 pub use qsa_rows::{qsa_rows, qsa_indexer_prep, qsa_indexer_prep_snaps, qsa_rows_metadata, qsa_expand_rows};
+
+mod dfly2;
+pub use dfly2::{
+    add3 as dfly2_add3, add_inplace as dfly2_add_inplace, attn_batch as dfly2_attn_batch,
+    attn_combine as dfly2_attn_combine, capture_fp16 as dfly2_capture_fp16,
+    capture_nvfp4 as dfly2_capture_nvfp4, conf_sigmoid as dfly2_conf_sigmoid,
+    cat2 as dfly2_cat2, mtp_slot0 as dfly2_mtp_slot0, norm_rope as dfly2_norm_rope,
+    rmsnorm_f16g as dfly2_rmsnorm_f16g, sigmoid_inplace as dfly2_sigmoid,
+    split_qgate as dfly2_split_qgate, ATTN_PARTIAL_FLOATS,
+};

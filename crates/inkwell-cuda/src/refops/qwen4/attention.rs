@@ -76,10 +76,10 @@ pub fn qk_prep(
             for j in 0..n_rot / 2 {
                 let angle = pos as f64 * freq[j];
                 let (s, c) = (angle.sin(), angle.cos());
-                let x0 = f64::from(dst[2 * j]);
-                let x1 = f64::from(dst[2 * j + 1]);
-                dst[2 * j] = (x0 * c - x1 * s) as f32;
-                dst[2 * j + 1] = (x0 * s + x1 * c) as f32;
+                let x0 = f64::from(dst[j]);
+                let x1 = f64::from(dst[j + n_rot / 2]);
+                dst[j] = (x0 * c - x1 * s) as f32;
+                dst[j + n_rot / 2] = (x0 * s + x1 * c) as f32;
             }
         }
     }

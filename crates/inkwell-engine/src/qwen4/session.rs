@@ -70,6 +70,12 @@ impl Engine {
         if let Some(policy) = self.mtp_adaptive.as_mut() {
             policy.reset();
         }
+        if let Some(d) = self.dfly2.as_mut() {
+            d.tap_ready = false;
+        }
+        self.plan.dfly_capture_abs = None;
+        self.plan.dfly_capture_all = false;
+        self.plan.dfly_sel_mask.set(0);
     }
 
     /// One greedy decode token at the session's next position; returns its

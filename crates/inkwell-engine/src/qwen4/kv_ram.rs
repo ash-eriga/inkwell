@@ -126,6 +126,10 @@ impl Layer {
         })
     }
 
+    pub(super) fn identity_through(&self, end: usize) -> bool {
+        self.seats.identity_through(end)
+    }
+
     pub(super) fn truncate(&mut self, end: usize) {
         self.seats.invalidate(end);
         for slot in self.pending.iter_mut().flatten() {

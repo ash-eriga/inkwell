@@ -3299,3 +3299,680 @@ void inkwell_spec_had_in_gated_b(
 }
 
 }  // extern "C"
+
+// ---------------------------------------------------------------------------
+// 6. DFlash 2 block drafter kernels (Q4 g128 trunk + FP16 ring KV + top-16)
+//    These only shape drafts; the target verifies every token, so none of
+//    them is part of the bit-exactness contract at the top of this file.
+//    Row counts are template parameters so per-row accumulators stay in
+//    registers.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr int DFLASH_GROUP = 128;
+constexpr int DFLASH_G = 4;
+constexpr int DFLASH_HD = 128;
+constexpr int DFLASH_TOPK = 16;
+constexpr int DFLASH_TOPK_PARTS = 256;
+constexpr int DFLASH_TOPK_SPAN = 1024;  // logits per partial: 256 threads x 4
+constexpr float DFLASH_NEG = -1e38f;
+
+__device__ __forceinline__ int dflash_dp4a(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        c += static_cast<int>(static_cast<signed char>((a >> (8 * i)) & 0xff))
+           * static_cast<int>(static_cast<signed char>((b >> (8 * i)) & 0xff));
+    }
+    return c;
+#endif
+}
+
+// Concatenate the four target taps of each row: `[4][rows][dim]` -> `[rows][4 * dim]`.
+__global__ void dflash_pack_taps_k(
+        const float* __restrict__ feats, int feat_stride, int row_stride,
+        float* __restrict__ out, int n_rows, int dim) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    const int wide = 4 * dim;
+    if (idx >= n_rows * wide) return;
+    const int r = idx / wide;
+    const int rem = idx - r * wide;
+    const int t = rem / dim;
+    const int d = rem - t * dim;
+    out[idx] = feats[static_cast<size_t>(t) * feat_stride + static_cast<size_t>(r) * row_stride + d];
+}
+
+// Quantize the block's 128 values (one per thread) to symmetric int8 with one
+// shared scale. `xq` is the thread's own slot, `xs` the group's.
+__device__ __forceinline__ void dflash_quant_group(float v, int8_t* xq, float* xs) {
+    __shared__ float s_max[4];
+    const int tid = static_cast<int>(threadIdx.x);
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    if ((tid & 31) == 0) s_max[tid >> 5] = am;
+    __syncthreads();
+    const float amax = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+    const bool live = amax > 1e-12f;
+    const float inv = live ? 127.0f / amax : 0.0f;
+    *xq = static_cast<int8_t>(max(-127, min(127, static_cast<int>(rintf(v * inv)))));
+    if (tid == 0) *xs = live ? amax / 127.0f : 1.0f;
+}
+
+__global__ void __launch_bounds__(128) dflash_quant_x_g128_k(
+        const float* __restrict__ x, int8_t* __restrict__ xq,
+        float* __restrict__ xs, int k) {
+    const int g = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    const size_t e = static_cast<size_t>(r) * k + g * DFLASH_GROUP + threadIdx.x;
+    dflash_quant_group(x[e], xq + e, xs + r * (k / DFLASH_GROUP) + g);
+}
+
+// Sum two per-lane accumulators over the warp in five shuffles instead of ten:
+// lanes 0-15 end with the total of `a`, lanes 16-31 with the total of `b`.
+__device__ __forceinline__ float dflash_sum_pair(float a, float b, int lane) {
+    const bool upper = (lane & 16) != 0;
+    float s = (upper ? b : a) + __shfl_xor_sync(0xffffffffu, upper ? a : b, 16);
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    return s;
+}
+
+// Write a warp's two adjacent output columns `out` and `out + 1`.
+template <int R>
+__device__ __forceinline__ void dflash_store_pair(
+        const float (&ya)[R], const float (&yb)[R], float* y, int n, int out) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float s = dflash_sum_pair(ya[r], yb[r], lane);
+        if ((lane & 15) == 0) y[static_cast<size_t>(r) * n + out + (lane >> 4)] = s;
+    }
+}
+
+// 32 Q4 weights as signed bytes scaled by 16. A nibble stores `q + 8`, so
+// flipping its top bit gives two's complement `q`, and leaving it in the high
+// half of a byte gives `16 * q` without sign extension.
+struct DflashQ4x32 {
+    int lo[4], hi[4];
+};
+
+__device__ __forceinline__ DflashQ4x32 dflash_q4_unpack(const uint4& p) {
+    const uint32_t w[4] = {p.x, p.y, p.z, p.w};
+    DflashQ4x32 q;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t t = w[i] ^ 0x88888888u;
+        q.lo[i] = static_cast<int>((t << 4) & 0xf0f0f0f0u);
+        q.hi[i] = static_cast<int>(t & 0xf0f0f0f0u);
+    }
+    return q;
+}
+
+__device__ __forceinline__ float dflash_q4_dot(
+        const DflashQ4x32& q, const int4& x0, const int4& x1) {
+    int s = dflash_dp4a(q.lo[0], x0.x, 0);
+    s = dflash_dp4a(q.hi[0], x0.y, s);
+    s = dflash_dp4a(q.lo[1], x0.z, s);
+    s = dflash_dp4a(q.hi[1], x0.w, s);
+    s = dflash_dp4a(q.lo[2], x1.x, s);
+    s = dflash_dp4a(q.hi[2], x1.y, s);
+    s = dflash_dp4a(q.lo[3], x1.z, s);
+    s = dflash_dp4a(q.hi[3], x1.w, s);
+    return static_cast<float>(s);
+}
+
+// Q4 (group 128) x int8 dot products of two weight rows `a` and `b` per warp
+// against R activation rows. A warp covers eight groups per step, four lanes
+// each. The group scale is common to those lanes, so each lane scales its own
+// partial and the caller reduces once at the end. The block's 256 threads share
+// each step's activations through shared memory; the weight loads are issued
+// first so they overlap that fill.
+template <int R>
+__device__ __forceinline__ void dflash_q4_pair(
+        const uint4* wa, const uint16_t* sa, const uint4* wb, const uint16_t* sb,
+        const int4* xq, const float* xs, int k, float (&ya)[R], float (&yb)[R]) {
+    __shared__ int4 s_x[R][64];
+    __shared__ float s_s[R][8];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int slot = lane >> 2;
+    const int ng = k / DFLASH_GROUP;
+#pragma unroll
+    for (int r = 0; r < R; ++r) ya[r] = yb[r] = 0.f;
+    for (int g0 = 0; g0 < ng; g0 += 8) {
+        const int g = g0 + slot;
+        const bool live = g < ng;
+        uint4 pa = make_uint4(0u, 0u, 0u, 0u), pb = pa;
+        float ca = 0.f, cb = 0.f;
+        if (live) {
+            pa = __ldg(wa + g0 * 4 + lane);
+            pb = __ldg(wb + g0 * 4 + lane);
+            ca = __half2float(__ushort_as_half(__ldg(sa + g)));
+            cb = __half2float(__ushort_as_half(__ldg(sb + g)));
+        }
+        for (int i = tid; i < R * 64; i += 256) {
+            const int r = i >> 6;
+            const int at = g0 * 8 + (i & 63);
+            if (at < ng * 8) s_x[r][i & 63] = __ldg(xq + static_cast<size_t>(r) * (k / 16) + at);
+        }
+        if (tid < R * 8 && g0 + (tid & 7) < ng) {
+            // The 1/16 undoes the scaling of `DflashQ4x32`.
+            s_s[tid >> 3][tid & 7] = 0.0625f * __ldg(xs + (tid >> 3) * ng + g0 + (tid & 7));
+        }
+        __syncthreads();
+        if (live) {
+            const DflashQ4x32 qa = dflash_q4_unpack(pa);
+            const DflashQ4x32 qb = dflash_q4_unpack(pb);
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int4 x0 = s_x[r][lane * 2];
+                const int4 x1 = s_x[r][lane * 2 + 1];
+                const float s = s_s[r][slot];
+                ya[r] += dflash_q4_dot(qa, x0, x1) * (ca * s);
+                yb[r] += dflash_q4_dot(qb, x0, x1) * (cb * s);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Up to three Q4 matrices sharing one input, 16 output columns per block. The
+// matrices are separate arguments because indexing an array of them would
+// force the parameters into local memory. Every `n` is a multiple of 16.
+template <int R>
+__global__ void __launch_bounds__(256) dflash_q4_g128_gemm_k(
+        const uint4* __restrict__ w0, const uint16_t* __restrict__ s0, float* __restrict__ y0, int n0,
+        const uint4* __restrict__ w1, const uint16_t* __restrict__ s1, float* __restrict__ y1, int n1,
+        const uint4* __restrict__ w2, const uint16_t* __restrict__ s2, float* __restrict__ y2, int n2,
+        const int4* __restrict__ xq, const float* __restrict__ xs, int k) {
+    int out = static_cast<int>(blockIdx.x) * 16;
+    const uint4* w = w0;
+    const uint16_t* s = s0;
+    float* y = y0;
+    int n = n0;
+    if (out >= n0 + n1) {
+        w = w2; s = s2; y = y2; n = n2;
+        out -= n0 + n1;
+    } else if (out >= n0) {
+        w = w1; s = s1; y = y1; n = n1;
+        out -= n0;
+    }
+    out += static_cast<int>(threadIdx.x >> 5) * 2;
+    const int ng = k / DFLASH_GROUP;
+    const uint4* wa = w + static_cast<size_t>(out) * (k / 32);
+    const uint16_t* sa = s + static_cast<size_t>(out) * ng;
+    float ya[R], yb[R];
+    dflash_q4_pair<R>(wa, sa, wa + k / 32, sa + ng, xq, xs, k, ya, yb);
+    dflash_store_pair<R>(ya, yb, y, n, out);
+}
+
+// Fused `silu(gate x) * (up x)`, 8 output columns per block: each warp's pair
+// is the same row of both matrices. `n` is a multiple of 8.
+template <int R>
+__global__ void __launch_bounds__(256) dflash_q4_g128_gate_up_k(
+        const uint4* __restrict__ wg, const uint16_t* __restrict__ sg,
+        const uint4* __restrict__ wu, const uint16_t* __restrict__ su,
+        const int4* __restrict__ xq, const float* __restrict__ xs,
+        float* __restrict__ act, int k, int n) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int out = static_cast<int>(blockIdx.x * 8 + (threadIdx.x >> 5));
+    const size_t wo = static_cast<size_t>(out) * (k / 32);
+    const size_t so = static_cast<size_t>(out) * (k / DFLASH_GROUP);
+    float yg[R], yu[R];
+    dflash_q4_pair<R>(wg + wo, sg + so, wu + wo, su + so, xq, xs, k, yg, yu);
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float g = dflash_sum_pair(yg[r], yu[r], lane);
+        const float u = __shfl_xor_sync(0xffffffffu, g, 16);
+        if (lane == 0) act[static_cast<size_t>(r) * n + out] = (g / (1.f + expf(-g))) * u;
+    }
+}
+
+__device__ __forceinline__ void dflash_widen8(const uint4& p, float (&f)[8]) {
+    const uint32_t w[4] = {p.x, p.y, p.z, p.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        f[2 * i] = __half2float(__ushort_as_half(static_cast<unsigned short>(w[i] & 0xffffu)));
+        f[2 * i + 1] = __half2float(__ushort_as_half(static_cast<unsigned short>(w[i] >> 16)));
+    }
+}
+
+__device__ __forceinline__ float dflash_f16_dot(
+        const float (&w)[8], const float4& x0, const float4& x1, float acc) {
+    acc = fmaf(w[0], x0.x, acc);
+    acc = fmaf(w[1], x0.y, acc);
+    acc = fmaf(w[2], x0.z, acc);
+    acc = fmaf(w[3], x0.w, acc);
+    acc = fmaf(w[4], x1.x, acc);
+    acc = fmaf(w[5], x1.y, acc);
+    acc = fmaf(w[6], x1.z, acc);
+    return fmaf(w[7], x1.w, acc);
+}
+
+// Small dense FP16 projection with the Q4 kernel's layout: 16 output columns
+// per block, two per warp, 256 shared activations per step. `k` is a multiple
+// of 256 and `n` of 16.
+template <int R>
+__global__ void __launch_bounds__(256) dflash_f16_gemm_k(
+        const uint16_t* __restrict__ w, const float* __restrict__ x,
+        float* __restrict__ y, int k, int n) {
+    __shared__ float4 s_x[R][64];
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int out = static_cast<int>(blockIdx.x) * 16 + (tid >> 5) * 2;
+    const uint4* wa = reinterpret_cast<const uint4*>(w + static_cast<size_t>(out) * k) + lane;
+    const uint4* wb = wa + k / 8;
+    const float4* x4 = reinterpret_cast<const float4*>(x);
+    float ya[R], yb[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) ya[r] = yb[r] = 0.f;
+    for (int j = 0; j < k; j += 256) {
+        const uint4 pa = __ldg(wa + j / 8);
+        const uint4 pb = __ldg(wb + j / 8);
+        for (int i = tid; i < R * 64; i += 256) {
+            s_x[i >> 6][i & 63] = __ldg(x4 + static_cast<size_t>(i >> 6) * (k / 4) + j / 4 + (i & 63));
+        }
+        __syncthreads();
+        float fa[8], fb[8];
+        dflash_widen8(pa, fa);
+        dflash_widen8(pb, fb);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float4 x0 = s_x[r][lane * 2];
+            const float4 x1 = s_x[r][lane * 2 + 1];
+            ya[r] = dflash_f16_dot(fa, x0, x1, ya[r]);
+            yb[r] = dflash_f16_dot(fb, x0, x1, yb[r]);
+        }
+        __syncthreads();
+    }
+    dflash_store_pair<R>(ya, yb, y, n, out);
+}
+
+// Two-tap causal depthwise conv over the block: a static per-channel kernel
+// plus a per-row dynamic correction shared by 16 channels.
+__device__ __forceinline__ float dflash_conv_at(
+        const float* x, const float* base, const float* cf,
+        int h, int r, int d, int is_finish) {
+    const int groups = h >> 4;
+    const int g = d >> 4;
+    const float* xr = x + static_cast<size_t>(r) * h + d;
+    const float* bs = base + (is_finish ? 2 * h : 0);
+    const float* cr = cf + static_cast<size_t>((r * 2 + (is_finish ? 1 : 0)) * 2) * groups;
+    const float val1 = (r > 0) ? *(xr - h) : 0.0f;
+    return *xr * (bs[d] + cr[g]) + val1 * (bs[h + d] + cr[groups + g]);
+}
+
+// `out` must not alias `x`, since row r reads row r - 1.
+__global__ void dflash_dyn_conv_k(
+        const float* __restrict__ x, const float* __restrict__ base,
+        const float* __restrict__ cf, float* __restrict__ out,
+        int nb, int h, int is_finish) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx >= nb * h) return;
+    const int r = idx / h;
+    out[idx] = dflash_conv_at(x, base, cf, h, r, idx - r * h, is_finish);
+}
+
+// The start conv, quantized in place of a separate `dflash_quant_x_g128_k`.
+__global__ void __launch_bounds__(128) dflash_conv_quant_g128_k(
+        const float* __restrict__ x, const float* __restrict__ base,
+        const float* __restrict__ cf, int8_t* __restrict__ xq,
+        float* __restrict__ xs, int h) {
+    const int g = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    const int d = g * DFLASH_GROUP + static_cast<int>(threadIdx.x);
+    const float v = dflash_conv_at(x, base, cf, h, r, d, 0);
+    dflash_quant_group(v, xq + static_cast<size_t>(r) * h + d, xs + r * (h / DFLASH_GROUP) + g);
+}
+
+// Non-causal GQA over the FP16 context ring plus the FP32 block, with the
+// symmetric window `|kp - qp| < window`. One block serves the four query heads
+// of a KV head for Q consecutive rows, so those rows share each ring read. Each
+// warp runs an online softmax over every fourth key and the four partial
+// softmaxes merge at the end.
+template <int Q>
+__global__ void __launch_bounds__(128) dflash_gqa_attn_f16_k(
+        const float* __restrict__ q,
+        const __half* __restrict__ kc, const __half* __restrict__ vc,
+        const float* __restrict__ kb, const float* __restrict__ vb,
+        float* __restrict__ out,
+        int r0, int c, int cap, int nb, int nkv, int window) {
+    __shared__ float s_m[4][Q][DFLASH_G];
+    __shared__ float s_l[4][Q][DFLASH_G];
+    __shared__ float4 s_acc[4][Q][DFLASH_G][32];
+    const int rb = r0 + static_cast<int>(blockIdx.x) * Q;
+    const int kvh = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int nh = nkv * DFLASH_G;
+    // The first row has the widest window; later rows mask its oldest keys.
+    const int hi = c + rb + 1;
+    const int lo = (hi > window) ? (hi - window) : 0;
+    const int nctx = (c > lo) ? (c - lo) : 0;
+    const int total = nctx + nb;
+    const int slot0 = lo % cap;
+    // In float4 units: 32 per head.
+    const size_t head0 = (static_cast<size_t>(rb) * nh + kvh * DFLASH_G) * 32 + lane;
+    const float4* q4 = reinterpret_cast<const float4*>(q) + head0;
+    const float4* kb4 = reinterpret_cast<const float4*>(kb) + kvh * 32 + lane;
+    const float4* vb4 = reinterpret_cast<const float4*>(vb) + kvh * 32 + lane;
+
+    float4 qv[Q][DFLASH_G], acc[Q][DFLASH_G];
+    float m_run[Q][DFLASH_G], l_run[Q][DFLASH_G];
+#pragma unroll
+    for (int r = 0; r < Q; ++r) {
+#pragma unroll
+        for (int g = 0; g < DFLASH_G; ++g) {
+            qv[r][g] = __ldg(q4 + (r * nh + g) * 32);
+            acc[r][g] = make_float4(0.f, 0.f, 0.f, 0.f);
+            m_run[r][g] = -1e30f;
+            l_run[r][g] = 0.f;
+        }
+    }
+    for (int t = wid; t < total; t += 4) {
+        float4 kv, vv;
+        if (t < nctx) {
+            int slot = slot0 + t;
+            if (slot >= cap) slot -= cap;
+            const size_t off = (static_cast<size_t>(slot) * nkv + kvh) * DFLASH_HD;
+            float k4[4], v4[4];
+            ink::load4<ink::kF16>(reinterpret_cast<const char*>(kc + off), lane, k4);
+            ink::load4<ink::kF16>(reinterpret_cast<const char*>(vc + off), lane, v4);
+            kv = make_float4(k4[0], k4[1], k4[2], k4[3]);
+            vv = make_float4(v4[0], v4[1], v4[2], v4[3]);
+        } else {
+            const size_t off = static_cast<size_t>(t - nctx) * nkv * 32;
+            kv = __ldg(kb4 + off);
+            vv = __ldg(vb4 + off);
+        }
+#pragma unroll
+        for (int r = 0; r < Q; ++r) {
+            const bool masked = r > 0 && lo + t <= c + rb + r - window;
+#pragma unroll
+            for (int g = 0; g < DFLASH_G; ++g) {
+                const float4 qx = qv[r][g];
+                float dot = qx.x * kv.x + qx.y * kv.y + qx.z * kv.z + qx.w * kv.w;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                // A masked key gets zero weight and leaves the maximum alone.
+                dot = masked ? -INFINITY : dot * INV_SQRT128;
+                const bool up = dot > m_run[r][g];
+                const float e = expf(-fabsf(dot - m_run[r][g]));
+                const float keep = up ? e : 1.f;
+                const float add = up ? 1.f : e;
+                m_run[r][g] = up ? dot : m_run[r][g];
+                l_run[r][g] = l_run[r][g] * keep + add;
+                float4& a = acc[r][g];
+                a.x = a.x * keep + add * vv.x;
+                a.y = a.y * keep + add * vv.y;
+                a.z = a.z * keep + add * vv.z;
+                a.w = a.w * keep + add * vv.w;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Q; ++r) {
+#pragma unroll
+        for (int g = 0; g < DFLASH_G; ++g) {
+            if (lane == 0) {
+                s_m[wid][r][g] = m_run[r][g];
+                s_l[wid][r][g] = l_run[r][g];
+            }
+            s_acc[wid][r][g][lane] = acc[r][g];
+        }
+    }
+    __syncthreads();
+    if (wid != 0) return;
+    float4* o4 = reinterpret_cast<float4*>(out) + head0;
+#pragma unroll
+    for (int r = 0; r < Q; ++r) {
+#pragma unroll
+        for (int g = 0; g < DFLASH_G; ++g) {
+            const float mx = fmaxf(fmaxf(s_m[0][r][g], s_m[1][r][g]),
+                                   fmaxf(s_m[2][r][g], s_m[3][r][g]));
+            float den = 0.f;
+            float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int w = 0; w < 4; ++w) {
+                const float l = s_l[w][r][g];
+                const float e = (l > 0.f) ? expf(s_m[w][r][g] - mx) : 0.f;
+                const float4 a = s_acc[w][r][g][lane];
+                den += e * l;
+                s.x += e * a.x;
+                s.y += e * a.y;
+                s.z += e * a.z;
+                s.w += e * a.w;
+            }
+            const float inv = 1.f / den;
+            o4[(r * nh + g) * 32] = make_float4(s.x * inv, s.y * inv, s.z * inv, s.w * inv);
+        }
+    }
+}
+
+// Block-wide maximum (256 threads); ties go to the lowest id. Every thread
+// returns the same winner.
+__device__ __forceinline__ void dflash_block_max(float& bv, int& bi) {
+    __shared__ float s_v[8];
+    __shared__ int s_i[8];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if ((threadIdx.x & 31) == 0) {
+        s_v[threadIdx.x >> 5] = bv;
+        s_i[threadIdx.x >> 5] = bi;
+    }
+    __syncthreads();
+    bv = s_v[0];
+    bi = s_i[0];
+#pragma unroll
+    for (int w = 1; w < 8; ++w) {
+        if (s_v[w] > bv || (s_v[w] == bv && s_i[w] < bi)) { bv = s_v[w]; bi = s_i[w]; }
+    }
+    __syncthreads();
+}
+
+// Clamp a logit above the -INFINITY that marks consumed entries. Maps NaN too.
+__device__ __forceinline__ float dflash_topk_key(float v) {
+    return (v > DFLASH_NEG) ? v : DFLASH_NEG;
+}
+
+// Stage 1: exact top-16 of each 1024-logit vocabulary slice, four consecutive
+// logits per thread. A short last slice pads its list with -INFINITY.
+__global__ void __launch_bounds__(256) dflash_topk16_part_k(
+        const float* __restrict__ logits, int vocab, int row_stride,
+        int* __restrict__ part_ids, float* __restrict__ part_vals) {
+    const int bid = static_cast<int>(blockIdx.x);
+    const int r = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int i0 = bid * DFLASH_TOPK_SPAN + tid * 4;
+    float v0 = -INFINITY, v1 = -INFINITY, v2 = -INFINITY, v3 = -INFINITY;
+    if (i0 < vocab) {
+        const float4 l = __ldg(reinterpret_cast<const float4*>(
+            logits + static_cast<size_t>(r) * row_stride + i0));
+        v0 = dflash_topk_key(l.x);
+        if (i0 + 1 < vocab) v1 = dflash_topk_key(l.y);
+        if (i0 + 2 < vocab) v2 = dflash_topk_key(l.z);
+        if (i0 + 3 < vocab) v3 = dflash_topk_key(l.w);
+    }
+    const size_t po = static_cast<size_t>(r * DFLASH_TOPK_PARTS + bid) * DFLASH_TOPK;
+    for (int k = 0; k < DFLASH_TOPK; ++k) {
+        // Strict comparisons keep the lowest id on ties.
+        float bv = v0;
+        int bi = i0;
+        if (v1 > bv) { bv = v1; bi = i0 + 1; }
+        if (v2 > bv) { bv = v2; bi = i0 + 2; }
+        if (v3 > bv) { bv = v3; bi = i0 + 3; }
+        dflash_block_max(bv, bi);
+        if (bi == i0) v0 = -INFINITY;
+        if (bi == i0 + 1) v1 = -INFINITY;
+        if (bi == i0 + 2) v2 = -INFINITY;
+        if (bi == i0 + 3) v3 = -INFINITY;
+        if (tid == 0) {
+            part_vals[po + k] = bv;
+            part_ids[po + k] = bi;
+        }
+    }
+}
+
+// Stage 2: merge the sorted partials, one per thread, into the exact
+// descending top-16. The launcher's `vocab` bound guarantees 16 real entries,
+// so padding never wins.
+__global__ void __launch_bounds__(256) dflash_topk16_merge_k(
+        const int* __restrict__ part_ids, const float* __restrict__ part_vals,
+        int* __restrict__ out_ids, float* __restrict__ out_vals, int n_parts) {
+    const int r = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    const size_t po = static_cast<size_t>(r * DFLASH_TOPK_PARTS + tid) * DFLASH_TOPK;
+    int head = 0;
+    float v = (tid < n_parts) ? part_vals[po] : -INFINITY;
+    int id = (tid < n_parts) ? part_ids[po] : 0x7fffffff;
+    for (int k = 0; k < DFLASH_TOPK; ++k) {
+        float bv = v;
+        int bi = id;
+        dflash_block_max(bv, bi);
+        if (id == bi) {
+            ++head;
+            v = (head < DFLASH_TOPK) ? part_vals[po + head] : -INFINITY;
+            id = (head < DFLASH_TOPK) ? part_ids[po + head] : 0x7fffffff;
+        }
+        if (tid == 0) {
+            out_vals[r * DFLASH_TOPK + k] = bv;
+            out_ids[r * DFLASH_TOPK + k] = bi;
+        }
+    }
+}
+
+}  // namespace
+
+// Launch the instantiation for a runtime row count in 1..=8; the Rust wrappers
+// reject anything else.
+#define DFLASH_FOR_ROWS(rows, LAUNCH) \
+    switch (rows) { \
+        case 1: LAUNCH(1); break; \
+        case 2: LAUNCH(2); break; \
+        case 3: LAUNCH(3); break; \
+        case 4: LAUNCH(4); break; \
+        case 5: LAUNCH(5); break; \
+        case 6: LAUNCH(6); break; \
+        case 7: LAUNCH(7); break; \
+        case 8: LAUNCH(8); break; \
+        default: break; \
+    }
+
+extern "C" {
+
+void inkwell_dflash_pack_taps(
+        const float* feats, int feat_stride, int row_stride,
+        float* out, int n_rows, int dim, void* stream) {
+    const unsigned grid = static_cast<unsigned>((n_rows * 4 * dim + 255) / 256);
+    dflash_pack_taps_k<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        feats, feat_stride, row_stride, out, n_rows, dim);
+}
+
+void inkwell_dflash_quant_x_g128(
+        const float* x, int8_t* xq, float* xs, int rows, int k, void* stream) {
+    const dim3 g(static_cast<unsigned>(k / DFLASH_GROUP), static_cast<unsigned>(rows), 1);
+    dflash_quant_x_g128_k<<<g, 128, 0, static_cast<cudaStream_t>(stream)>>>(x, xq, xs, k);
+}
+
+void inkwell_dflash_conv_quant_g128(
+        const float* x, const float* base, const float* cf, int8_t* xq, float* xs,
+        int nb, int h, void* stream) {
+    const dim3 g(static_cast<unsigned>(h / DFLASH_GROUP), static_cast<unsigned>(nb), 1);
+    dflash_conv_quant_g128_k<<<g, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        x, base, cf, xq, xs, h);
+}
+
+// One to three matrices in host arrays of three; unused slots have `n = 0`.
+void inkwell_dflash_q4_g128_gemm(
+        const uint8_t* const* qdata, const uint16_t* const* scales,
+        float* const* y, const int* n,
+        const int8_t* xq, const float* xs, int rows, int k, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const unsigned grid = static_cast<unsigned>((n[0] + n[1] + n[2]) / 16);
+#define DFLASH_LAUNCH(R) \
+    dflash_q4_g128_gemm_k<R><<<grid, 256, 0, st>>>( \
+        reinterpret_cast<const uint4*>(qdata[0]), scales[0], y[0], n[0], \
+        reinterpret_cast<const uint4*>(qdata[1]), scales[1], y[1], n[1], \
+        reinterpret_cast<const uint4*>(qdata[2]), scales[2], y[2], n[2], \
+        reinterpret_cast<const int4*>(xq), xs, k)
+    DFLASH_FOR_ROWS(rows, DFLASH_LAUNCH)
+#undef DFLASH_LAUNCH
+}
+
+void inkwell_dflash_q4_g128_gate_up(
+        const uint8_t* gate, const uint16_t* gate_scales,
+        const uint8_t* up, const uint16_t* up_scales,
+        const int8_t* xq, const float* xs, float* act,
+        int rows, int k, int n, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const unsigned grid = static_cast<unsigned>(n / 8);
+#define DFLASH_LAUNCH(R) \
+    dflash_q4_g128_gate_up_k<R><<<grid, 256, 0, st>>>( \
+        reinterpret_cast<const uint4*>(gate), gate_scales, \
+        reinterpret_cast<const uint4*>(up), up_scales, \
+        reinterpret_cast<const int4*>(xq), xs, act, k, n)
+    DFLASH_FOR_ROWS(rows, DFLASH_LAUNCH)
+#undef DFLASH_LAUNCH
+}
+
+void inkwell_dflash_f16_gemm(
+        const uint16_t* w, const float* x, float* y,
+        int rows, int k, int n, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const unsigned grid = static_cast<unsigned>(n / 16);
+#define DFLASH_LAUNCH(R) dflash_f16_gemm_k<R><<<grid, 256, 0, st>>>(w, x, y, k, n)
+    DFLASH_FOR_ROWS(rows, DFLASH_LAUNCH)
+#undef DFLASH_LAUNCH
+}
+
+void inkwell_dflash_dyn_conv(
+        const float* x, const float* base, const float* cf, float* out,
+        int nb, int h, int is_finish, void* stream) {
+    const unsigned grid = static_cast<unsigned>((nb * h + 255) / 256);
+    dflash_dyn_conv_k<<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        x, base, cf, out, nb, h, is_finish);
+}
+
+void inkwell_dflash_gqa_attn_f16(
+        const float* q, const void* kc, const void* vc,
+        const float* kb, const float* vb, float* out,
+        int c, int cap, int nb, int nkv, int g, int hd, int window, void* stream) {
+    if (g != DFLASH_G || hd != DFLASH_HD) return;  // rejected by the Rust wrapper
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const __half* kr = static_cast<const __half*>(kc);
+    const __half* vr = static_cast<const __half*>(vc);
+    const unsigned heads = static_cast<unsigned>(nkv);
+    if (nb >= 2) {
+        dflash_gqa_attn_f16_k<2><<<dim3(static_cast<unsigned>(nb / 2), heads), 128, 0, st>>>(
+            q, kr, vr, kb, vb, out, 0, c, cap, nb, nkv, window);
+    }
+    if (nb & 1) {
+        dflash_gqa_attn_f16_k<1><<<dim3(1, heads), 128, 0, st>>>(
+            q, kr, vr, kb, vb, out, nb - 1, c, cap, nb, nkv, window);
+    }
+}
+
+void inkwell_dflash_topk16_rows(
+        const float* logits, int rows, int vocab, int row_stride,
+        int* part_ids, float* part_vals, int* out_ids, float* out_vals, void* stream) {
+    const int n_parts = (vocab + DFLASH_TOPK_SPAN - 1) / DFLASH_TOPK_SPAN;
+    if (n_parts > DFLASH_TOPK_PARTS) return;  // rejected by the Rust wrapper
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    dflash_topk16_part_k<<<dim3(static_cast<unsigned>(n_parts), static_cast<unsigned>(rows)), 256, 0, st>>>(
+        logits, vocab, row_stride, part_ids, part_vals);
+    dflash_topk16_merge_k<<<dim3(1, static_cast<unsigned>(rows)), 256, 0, st>>>(
+        part_ids, part_vals, out_ids, out_vals, n_parts);
+}
+
+#undef DFLASH_FOR_ROWS
+
+}  // extern "C"

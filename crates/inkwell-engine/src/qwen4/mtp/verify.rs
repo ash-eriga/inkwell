@@ -177,14 +177,24 @@ pub(crate) fn group_impl(
     crate::qwen4::check_context(e.plan.ctx_cap, pos, 1)?;
     let sampled = sampling.is_some();
     let cap = e.drafts.min(max_drafts).min(e.plan.ctx_cap - pos - 1);
-    let kd = if sampled && e.force_reject {
+    let use_dfly = e.dfly2.is_some();
+    let mut kd = if sampled && e.force_reject {
         0
+    } else if use_dfly {
+        // DFly2's 8-slot trunk pass is fixed-cost and its correction cost is
+        // per slot; live sweeps of depths 1..4 peak at 3 on this target (the
+        // fourth verify row costs more than its acceptance returns).
+        cap.min(3)
     } else {
         e.mtp_adaptive.as_ref().map_or(cap, |policy| policy.choose(cap))
     };
-    if e.reclaim_mtp && kd > 0 {
+    if use_dfly && !e.dfly2.as_ref().is_some_and(|d| d.tap_ready) {
+        kd = 0;
+    }
+    if e.reclaim_mtp && kd > 0 && !use_dfly {
         return Err(Error::Invalid("MTP bank was reclaimed at engine startup".to_owned()));
     }
+    let native = !use_dfly;
     let mut proposals = Vec::new();
     let mut drafts: Vec<u32> = Vec::with_capacity(kd);
     // Draft nodes that wrote the drafter ring; forced tokens never do.
@@ -196,7 +206,7 @@ pub(crate) fn group_impl(
     let (anchored, skip_victims) = after_anchor(original, pos, MTP_KV_POS);
     let backup = e.scratch.all("m_victims");
     let cell = crate::qwen4::state::MTP_CELL;
-    if kd > 0 {
+    if native && kd > 0 {
         crate::qwen4::ple::prefetch_token(&e.w, &e.plan, &e.sess.tokens, &[], t0);
         for j in skip_victims..victims {
             let slot = (original.1 + j) % MTP_KV_POS;
@@ -233,6 +243,13 @@ pub(crate) fn group_impl(
             draft_chain(e, t0, pos, kd, &mut drafts)?;
             nodes_run = drafts.len();
         }
+    } else if use_dfly && kd > 0 {
+        let sm_count = usize::try_from(e.gpu.info.sm_count).unwrap_or(10);
+        crate::qwen4::dfly2::draft_forward(
+            e.dfly2.as_mut().expect("dfly2 drafter"), &e.w, &e.scratch, &e.plan,
+            &mut e.ring, &e.gpu.streams.compute, sm_count, &e.sess.tokens, t0, pos, kd,
+            sampling.as_mut(), &mut proposals, &mut drafts,
+        )?;
     }
     let mut rows_tokens = vec![t0];
     rows_tokens.extend_from_slice(&drafts);
@@ -241,7 +258,15 @@ pub(crate) fn group_impl(
     let mut marks = RowMarks::new(rows);
     let head_mode = if sampling.is_some() || guided.is_some() { crate::qwen4::step::HeadMode::Logits }
         else { crate::qwen4::step::HeadMode::Argmax };
+    if use_dfly {
+        e.plan.dfly_capture_abs = None;
+        e.plan.dfly_capture_all = true;
+        e.plan.dfly_sel_mask.set(0);
+    }
     e.pass_marked_async(&rows_tokens, pos, &mut marks, head_mode)?;
+    if use_dfly {
+        e.plan.dfly_capture_all = false;
+    }
     let (hits, a, next) = if let Some(guided) = guided.as_mut() {
         let verdict = verify_constrained(e, sampling.as_mut(), guided, &proposals, &drafts);
         if verdict.is_err() { guided.rewind(); }
@@ -303,6 +328,11 @@ pub(crate) fn group_impl(
         let accepted = if e.force_reject { 0 } else { hits };
         (hits, accepted, verdict[accepted])
     };
+    if let Some(d) = e.dfly2.as_mut() {
+        crate::qwen4::dfly2::capture_tap(
+            d, &e.plan, &e.scratch, &e.gpu.streams.compute, pos + a, a, a,
+        )?;
+    }
     profile::count("groups", 1);
     profile::count("drafts_proposed", actual_kd as u64);
     profile::count("tokens_emitted", (a + 1) as u64);
@@ -330,19 +360,21 @@ pub(crate) fn group_impl(
                 cell / 4, &e.gpu.streams.compute)?;
         }
         (e.sess.mtp_base, e.sess.mtp_head, e.sess.mtp_len) = anchored;
-    } else if e.drafts > 0 && !e.reclaim_mtp {
+    } else if native && e.drafts > 0 && !e.reclaim_mtp {
         // No node ran, so `m_res_in` still holds the residual before `t0` and
         // the ring lacks the anchor's cell. An engine that never drafts never
         // reads the ring and skips the work.
         push_cell_impl(e, t0, pos, CellInput::Chain)?;
     }
-    for (j, d) in drafts[..a].iter().enumerate() {
-        let res = e.scratch.row("res", j);
+    if native {
+        for (j, d) in drafts[..a].iter().enumerate() {
+            let res = e.scratch.row("res", j);
+            set_res_in(e, &res)?;
+            push_cell_impl(e, *d, pos + 1 + j, CellInput::Chain)?;
+        }
+        let res = e.scratch.row("res", a);
         set_res_in(e, &res)?;
-        push_cell_impl(e, *d, pos + 1 + j, CellInput::Chain)?;
     }
-    let res = e.scratch.row("res", a);
-    set_res_in(e, &res)?;
     let mut emitted = vec![t0];
     emitted.extend_from_slice(&drafts[..a]);
     // Forced tokens say nothing about the drafter's acceptance rate.

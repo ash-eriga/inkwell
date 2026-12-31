@@ -290,6 +290,59 @@ unsafe extern "C" {
         out_id: *mut i32, out_prob: *mut f32,
         stream: crate::sys::cudaStream_t,
     );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_dflash_pack_taps(
+        feats: *const f32, feat_stride: i32, row_stride: i32,
+        out: *mut f32, n_rows: i32, dim: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    pub(super) fn inkwell_dflash_quant_x_g128(
+        x: *const f32, xq: *mut i8, xs: *mut f32,
+        rows: i32, k: i32, stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_dflash_conv_quant_g128(
+        x: *const f32, base: *const f32, cf: *const f32, xq: *mut i8, xs: *mut f32,
+        nb: i32, h: i32, stream: crate::sys::cudaStream_t,
+    );
+    /// `qdata`, `scales`, `y`, and `n` are host arrays of three entries.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_dflash_q4_g128_gemm(
+        qdata: *const *const u8, scales: *const *const u16,
+        y: *const *mut f32, n: *const i32,
+        xq: *const i8, xs: *const f32,
+        rows: i32, k: i32, stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_dflash_q4_g128_gate_up(
+        gate: *const u8, gate_scales: *const u16, up: *const u8, up_scales: *const u16,
+        xq: *const i8, xs: *const f32, act: *mut f32,
+        rows: i32, k: i32, n: i32, stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_dflash_f16_gemm(
+        w: *const u16, x: *const f32, y: *mut f32,
+        rows: i32, k: i32, n: i32, stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_dflash_dyn_conv(
+        x: *const f32, base: *const f32, cf: *const f32, out: *mut f32,
+        nb: i32, h: i32, is_finish: i32, stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_dflash_gqa_attn_f16(
+        q: *const f32, kc: *const core::ffi::c_void, vc: *const core::ffi::c_void,
+        kb: *const f32, vb: *const f32, out: *mut f32,
+        c: i32, cap: i32, nb: i32, nkv: i32, g: i32, hd: i32, window: i32,
+        stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_dflash_topk16_rows(
+        logits: *const f32, rows: i32, vocab: i32, row_stride: i32,
+        part_ids: *mut i32, part_vals: *mut f32,
+        out_ids: *mut i32, out_vals: *mut f32,
+        stream: crate::sys::cudaStream_t,
+    );
     pub(super) fn inkwell_spec_scatter_desc_rows(
         updates: *const core::ffi::c_void, desc_rows: *mut u64, n: i32,
         stream: crate::sys::cudaStream_t,

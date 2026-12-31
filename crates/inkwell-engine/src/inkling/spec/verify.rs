@@ -105,7 +105,7 @@ impl InklingEngine {
                     } else { false };
                     if let Some(mtp) = eng.mtp.as_ref() {
                         if let Some(tap) = match v { 5 => Some(0usize), 23 => Some(1), 41 => Some(2), _ => None } {
-                            eng.d2d(&erng(&mtp.tap_buf, tap * mtp.max_b * EMB, bsz * EMB), &sp.cur, bsz * EMB)?;
+                            eng.d2d(&erng(&mtp.tap_buf(), tap * mtp.max_b() * EMB, bsz * EMB), &sp.cur, bsz * EMB)?;
                         }
                     }
                 eng.verify_visit(sp, layer, v, v, bsz, pos0, msgs)?;
