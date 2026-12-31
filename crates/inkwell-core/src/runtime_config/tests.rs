@@ -113,6 +113,9 @@ fn prefix_disk_cache_env_vars_are_recognized_and_validated() {
     assert_eq!(defaults.setting("INKWELL_PREFIX_DISK_CACHE"), None);
     assert_eq!(defaults.setting("INKWELL_PREFIX_CACHE_MIN_HITS"), None);
     assert_eq!(defaults.setting("INKWELL_PREFIX_CACHE_DIR"), None);
+    let enabled = RuntimeConfig::from_pairs([("INKWELL_PREFIX_DISK_CACHE", "1")])
+        .expect("enabled prefix cache");
+    assert_eq!(enabled.setting("INKWELL_PREFIX_DISK_CACHE"), Some(&RuntimeSetting::Switch(true)));
     let custom = RuntimeConfig::from_pairs([
         ("INKWELL_PREFIX_DISK_CACHE", "0"),
         ("INKWELL_PREFIX_CACHE_MIN_HITS", "2"),

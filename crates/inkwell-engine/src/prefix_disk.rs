@@ -12,6 +12,7 @@ use inkwell_core::{Error, Result};
 
 mod blob;
 mod index;
+mod lock;
 mod sha256;
 
 #[cfg(test)]
@@ -120,6 +121,13 @@ pub(crate) struct DiskStore {
 }
 
 impl DiskStore {
+    pub(crate) fn is_enabled(cfg: &RuntimeConfig) -> bool {
+        match cfg.setting("INKWELL_PREFIX_DISK_CACHE") {
+            Some(RuntimeSetting::Switch(v)) => *v,
+            _ => matches!(cfg.setting("INKWELL_PREFIX_CACHE_DIR"), Some(RuntimeSetting::Path(p)) if !p.as_os_str().is_empty()),
+        }
+    }
+
     /// Open a store using the global runtime config, returning `None` when disabled
     /// or when no cache directory / model fingerprint is available.
     pub(crate) fn open_for_model(
@@ -129,11 +137,7 @@ impl DiskStore {
         block_len: usize,
     ) -> Option<Self> {
         let cfg = RuntimeConfig::global().ok()?;
-        let enabled = match cfg.setting("INKWELL_PREFIX_DISK_CACHE") {
-            Some(RuntimeSetting::Switch(v)) => *v,
-            _ => true,
-        };
-        if !enabled || block_len == 0 {
+        if !Self::is_enabled(cfg) || block_len == 0 {
             return None;
         }
         let min_hits = match cfg.setting("INKWELL_PREFIX_CACHE_MIN_HITS") {
@@ -194,7 +198,7 @@ impl DiskStore {
         hit
     }
 
-    fn lookup_inner(&self, tokens: &[u32]) -> (Option<CacheHit>, Vec<String>) {
+    fn lookup_inner(&self, tokens: &[u32]) -> (Option<CacheHit>, Vec<(String, u64)>) {
         if tokens.len() <= self.key.block_len {
             return (None, Vec::new());
         }
@@ -215,7 +219,7 @@ impl DiskStore {
                 Ok(None) => {}
                 Err(()) => {
                     self.warn_corrupt(&path, "invalid or truncated blob");
-                    invalid.push(entry.file.clone());
+                    invalid.push((entry.file.clone(), entry.last_used));
                 }
             }
         }
@@ -244,11 +248,12 @@ impl DiskStore {
         self.record_miss_with_invalid(tokens, &[])
     }
 
-    fn record_miss_with_invalid(&self, tokens: &[u32], invalid: &[String]) -> Option<usize> {
+    fn record_miss_with_invalid(&self, tokens: &[u32], invalid: &[(String, u64)]) -> Option<usize> {
         let hashes = block_hashes(tokens, self.key.block_len);
         if hashes.is_empty() && invalid.is_empty() {
             return None;
         }
+        let _lock = self.acquire_lock()?;
         let mut idx = self
             .load_index_readonly()
             .unwrap_or_else(|| Index::new(self.key.format_version, self.key.block_len));
@@ -261,18 +266,16 @@ impl DiskStore {
             return None;
         }
         let target = promote?;
-        let blocks = target / self.key.block_len;
-        let prefix_hash = hashes.get(blocks.checked_sub(1)?)?;
-        if idx.has_exact(target, *prefix_hash) {
-            return None;
-        }
-        Some(target)
+        let prefix_hash = hashes.get((target / self.key.block_len).checked_sub(1)?)?;
+        (!idx.has_exact(target, *prefix_hash)).then_some(target)
     }
 
-    fn invalidate_entries(&self, invalid: &[String]) {
-        let Some(mut idx) = self.load_index_readonly() else {
+    fn invalidate_entries(&self, invalid: &[(String, u64)]) {
+        if invalid.is_empty() {
             return;
-        };
+        }
+        let Some(_lock) = self.acquire_existing_lock() else { return };
+        let Some(mut idx) = self.load_index_readonly() else { return };
         if self.remove_invalid_files(&mut idx, invalid) {
             if let Err(err) = self.write_index_atomic(&idx) {
                 self.warn_corrupt(&self.dir.join("index.json"), &err.to_string());
@@ -280,16 +283,33 @@ impl DiskStore {
         }
     }
 
-    fn remove_invalid_files(&self, idx: &mut Index, invalid: &[String]) -> bool {
-        if invalid.is_empty() {
-            return false;
+    fn acquire_lock(&self) -> Option<lock::FileLock> {
+        if let Err(err) = blob::create_private_dir(&self.dir) {
+            self.warn_corrupt(&self.dir, &err.to_string());
+            return None;
         }
-        for file in invalid {
-            let _ = fs::remove_file(self.dir.join(file));
+        self.acquire_existing_lock()
+    }
+
+    fn acquire_existing_lock(&self) -> Option<lock::FileLock> {
+        if !self.dir.exists() {
+            return None;
         }
-        let before = idx.entries.len();
-        idx.entries.retain(|e| !invalid.iter().any(|bad| bad == &e.file));
-        idx.entries.len() != before
+        lock::lock_cache_dir(&self.dir)
+            .map_err(|err| self.warn_corrupt(&self.dir.join(".cache.lock"), &err.to_string()))
+            .ok()
+    }
+
+    fn remove_invalid_files(&self, idx: &mut Index, invalid: &[(String, u64)]) -> bool {
+        let mut changed = false;
+        for (file, last_used) in invalid {
+            if let Some(pos) = idx.entries.iter().position(|e| e.file == *file && e.last_used == *last_used) {
+                idx.entries.remove(pos);
+                let _ = fs::remove_file(self.dir.join(file));
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Save a prefix blob atomically via `tmp + rename`, enforcing hard FIFO caps
@@ -318,24 +338,26 @@ impl DiskStore {
             return Ok(false);
         }
         blob::create_private_dir(&self.dir)?;
-        let mut idx = self
-            .load_index_readonly()
-            .unwrap_or_else(|| Index::new(self.key.format_version, self.key.block_len));
-        self.reconcile_orphans(&mut idx);
-        let file_name = format!("pfx-{prefix_hash:016x}-{}.inkpfx", tokens.len());
-        self.evict_for(&mut idx, &file_name, total_len);
-        let tmp_name = format!(
-            ".tmp-{}-{}.inkpfx",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        let tmp_path = self.dir.join(tmp_name);
-        let final_path = self.dir.join(&file_name);
-        if let Err(err) = blob::write_blob(&tmp_path, &self.key, tokens, payload_len, write_payload)
+        let tmp_name = format!(".tmp-{}-{}.inkpfx", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
+        let tmp_path = self.dir.join(&tmp_name);
+        let tmp_lock = {
+            let _dir_lock = lock::lock_cache_dir(&self.dir)?;
+            lock::create_locked_tmp(&tmp_path)?
+        };
+        if let Err(err) =
+            blob::write_blob(tmp_lock.file(), &self.key, tokens, payload_len, write_payload)
         {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
+        let file_name = format!("pfx-{prefix_hash:016x}-{}.inkpfx", tokens.len());
+        let final_path = self.dir.join(&file_name);
+        let _dir_lock = lock::lock_cache_dir(&self.dir)?;
+        let mut idx = self
+            .load_index_readonly()
+            .unwrap_or_else(|| Index::new(self.key.format_version, self.key.block_len));
+        self.reconcile_orphans(&mut idx, Some(&tmp_name));
+        self.evict_for(&mut idx, &file_name, total_len);
         if let Err(err) = fs::rename(&tmp_path, &final_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(Error::Io(err));
@@ -368,7 +390,7 @@ impl DiskStore {
         }
     }
 
-    fn reconcile_orphans(&self, idx: &mut Index) {
+    fn reconcile_orphans(&self, idx: &mut Index, own_tmp: Option<&str>) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
@@ -378,7 +400,13 @@ impl DiskStore {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            // Skip hidden/in-progress temporary writer files (`.tmp-*.inkpfx`, `.index-*.tmp`).
+            if name.starts_with(".tmp-") && name.ends_with(".inkpfx") {
+                if own_tmp != Some(name.as_str()) {
+                    let _ = lock::try_remove_abandoned_tmp(&entry.path());
+                }
+                continue;
+            }
+            // Skip other hidden/in-progress files (`.cache.lock`, `.index-*.tmp`).
             if name.starts_with('.') || !name.ends_with(".inkpfx") {
                 continue;
             }
@@ -429,11 +457,7 @@ impl DiskStore {
 
     fn write_index_atomic(&self, idx: &Index) -> Result<()> {
         blob::create_private_dir(&self.dir)?;
-        let tmp_name = format!(
-            ".index-{}-{}.tmp",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
+        let tmp_name = format!(".index-{}-{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
         let tmp_path = self.dir.join(tmp_name);
         let final_path = self.dir.join("index.json");
         let json = idx.to_json();

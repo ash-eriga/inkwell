@@ -54,13 +54,12 @@ pub(super) fn header_len(key: &ModelKey, token_count: usize) -> usize {
 }
 
 pub(super) fn write_blob(
-    tmp_path: &Path,
+    file: &File,
     key: &ModelKey,
     tokens: &[u32],
     payload_len: usize,
     write_payload: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
-    let file = create_private_file(tmp_path)?;
     let mut hw = HashWriter {
         inner: BufWriter::with_capacity(256 * 1024, file),
         hasher: Sha256::new(),

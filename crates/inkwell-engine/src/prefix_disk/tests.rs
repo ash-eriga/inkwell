@@ -508,6 +508,13 @@ fn cache_dir_and_files_are_private() {
         & 0o777;
     assert_eq!(idx_mode, 0o600, "index.json must be mode 0600");
 
+    let lock_mode = fs::metadata(store.dir().join(".cache.lock"))
+        .expect("lock meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(lock_mode, 0o600, ".cache.lock must be mode 0600");
+
     let mut saw_blob = false;
     for entry in fs::read_dir(store.dir()).expect("read dir") {
         let entry = entry.expect("dir entry");
@@ -544,15 +551,19 @@ fn orphaned_blobs_are_reconciled_against_disk_cap() {
     assert!(store.save(&t1, &[1u8; 400]).expect("save 1"));
     assert!(store.save(&t2, &[2u8; 400]).expect("save 2"));
 
-    // Place an active temp writer file and an extra unindexed orphan, then delete index.json.
+    // Place a locked active temp writer file and an extra unindexed orphan, then delete index.json.
     let active_tmp = store.dir().join(".tmp-active-writer.inkpfx");
+    let _active_lock = super::lock::create_locked_tmp(&active_tmp).expect("lock active tmp");
     fs::write(&active_tmp, b"in-progress").expect("write tmp");
     let extra_orphan = store.dir().join("pfx-deadbeefdeadbeef-256.inkpfx");
     fs::write(&extra_orphan, [9u8; 2_500]).expect("write orphan");
     fs::remove_file(store.dir().join("index.json")).expect("remove index");
 
     assert!(store.save(&t3, &[3u8; 400]).expect("save 3 after missing index"));
-    assert!(active_tmp.exists(), "active temp file must not be removed");
+    assert!(
+        cfg!(not(unix)) || active_tmp.exists(),
+        "locked active temp file must not be removed"
+    );
     assert!(!extra_orphan.exists(), "orphaned blob must be removed");
 
     let finalized: Vec<_> = fs::read_dir(store.dir())
@@ -573,4 +584,89 @@ fn orphaned_blobs_are_reconciled_against_disk_cap() {
     assert!(store.lookup(&make_tokens(3, 300, 3)).is_some());
     assert!(store.lookup(&make_tokens(1, 300, 1)).is_none());
     assert!(store.lookup(&make_tokens(2, 300, 2)).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn interrupted_tmp_file_is_reclaimed_while_locked_tmp_is_preserved() {
+    let tmp = TempDir::new("tmp-reclaim");
+    let store = DiskStore::open_with_limits(
+        &tmp.0,
+        test_key("reclaimkey", "nvfp4", FORMAT_VERSION, 256),
+        StoreLimits {
+            min_hits: 1,
+            max_entries: 2,
+            max_bytes: 4_000,
+        },
+    );
+    let t1 = make_tokens(1, 256, 1);
+    assert!(store.save(&t1, &[1u8; 400]).expect("initial save"));
+
+    // Simulate an interrupted partial write left behind by a dead process
+    // (unlocked, large enough to blow past max_bytes alongside saved blobs).
+    let abandoned_tmp = store.dir().join(".tmp-99999-1.inkpfx");
+    fs::write(&abandoned_tmp, [0xaa_u8; 3_500]).expect("write abandoned tmp");
+
+    // Simulate a live concurrent writer holding an exclusive flock on its temp file.
+    let active_tmp = store.dir().join(".tmp-active-2.inkpfx");
+    let active_lock = super::lock::create_locked_tmp(&active_tmp).expect("create active tmp");
+    fs::write(&active_tmp, [0xbb_u8; 128]).expect("write active tmp");
+
+    // Restarting/saving reclaims the abandoned temp file and preserves the locked one.
+    let t2 = make_tokens(2, 256, 2);
+    assert!(store.save(&t2, &[2u8; 400]).expect("save after restart"));
+    assert!(!abandoned_tmp.exists(), "abandoned temp file must be reclaimed");
+    assert!(active_tmp.exists(), "locked active temp file must be preserved");
+    assert!(store.lookup(&make_tokens(2, 300, 2)).is_some());
+
+    let non_locked_bytes: u64 = fs::read_dir(store.dir())
+        .expect("read dir")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name() != ".tmp-active-2.inkpfx" && e.file_name() != ".cache.lock")
+        .map(|e| e.metadata().expect("meta").len())
+        .sum();
+    assert!(
+        non_locked_bytes <= 4_000,
+        "reclaimed cache usage {non_locked_bytes} must stay within max_bytes"
+    );
+
+    // Once the writer drops its lock, the next save reclaims that temp file too.
+    drop(active_lock);
+    let t3 = make_tokens(3, 256, 3);
+    assert!(store.save(&t3, &[3u8; 400]).expect("save after lock release"));
+    assert!(!active_tmp.exists(), "released temp file must be reclaimed");
+}
+
+#[test]
+fn prefix_cache_is_opt_in_by_default() {
+    use inkwell_core::runtime_config::RuntimeConfig;
+
+    let defaults = RuntimeConfig::from_pairs([
+        ("HOME", "/tmp/home-dir"),
+        ("XDG_CACHE_HOME", "/tmp/xdg-cache"),
+    ])
+    .expect("defaults");
+    assert!(!DiskStore::is_enabled(&defaults));
+
+    let opt_in = RuntimeConfig::from_pairs([
+        ("INKWELL_PREFIX_DISK_CACHE", "1"),
+        ("HOME", "/tmp/home-dir"),
+    ])
+    .expect("opt-in");
+    assert!(DiskStore::is_enabled(&opt_in));
+
+    let explicit_dir = RuntimeConfig::from_pairs([("INKWELL_PREFIX_CACHE_DIR", "/tmp/pfx")])
+        .expect("explicit dir");
+    assert!(DiskStore::is_enabled(&explicit_dir));
+
+    let empty_dir =
+        RuntimeConfig::from_pairs([("INKWELL_PREFIX_CACHE_DIR", "")]).expect("empty dir");
+    assert!(!DiskStore::is_enabled(&empty_dir));
+
+    let explicit_off = RuntimeConfig::from_pairs([
+        ("INKWELL_PREFIX_DISK_CACHE", "0"),
+        ("INKWELL_PREFIX_CACHE_DIR", "/tmp/pfx"),
+    ])
+    .expect("explicit off");
+    assert!(!DiskStore::is_enabled(&explicit_off));
 }

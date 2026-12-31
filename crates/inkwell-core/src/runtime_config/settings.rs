@@ -27,6 +27,7 @@ const COUNTS: &[(&str, usize, usize)] = &[
     ("INKWELL_DEBUG_POOL", 0, usize::MAX >> 20),
 ];
 const OPT_IN: &[&str] = &[
+    "INKWELL_PREFIX_DISK_CACHE",
     "INKWELL_Q4_ATTN_ONLINE_PF", "INKWELL_Q4_ATTN_ONLINE_PP",
     "INKWELL_Q4_BATCH_DRAFTER",
     "INKWELL_Q4_HC_F16_DP4A", "INKWELL_Q4_HC_F16_GEMM",
@@ -36,7 +37,6 @@ const OPT_IN: &[&str] = &[
     "INKWELL_Q4_HC_NORM_F32", "INKWELL_CH2NOPLESS",
 ];
 const OPT_OUT: &[&str] = &[
-    "INKWELL_PREFIX_DISK_CACHE",
     "INKWELL_Q4_KV_CACHE",
     "INKWELL_FUSED_HOST",
     "INKWELL_LOOPCD_PROTECT_CTRL",
