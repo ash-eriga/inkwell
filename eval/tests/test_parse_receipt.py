@@ -17,6 +17,7 @@ spec.loader.exec_module(parse_receipt)
 PARITY_IDS = sorted(parse_receipt.REQUIRED_CUDA_PARITY)
 SMART_MEM_IDS = sorted(parse_receipt.REQUIRED_SMART_MEM_TESTS)
 KV_BACKING_IDS = sorted(parse_receipt.REQUIRED_KV_BACKING_TESTS)
+LFU_DECAY_IDS = sorted(parse_receipt.REQUIRED_LFU_DECAY_TESTS)
 
 
 def make_cuda_log(*, result="ok", missing=(), ignored=(), failed=0, filtered=0,
@@ -61,6 +62,20 @@ def make_kv_backing_log(*, result="ok", missing=(), ignored=(), failed=0, filter
     return "\n".join(lines) + "\n"
 
 
+def make_lfu_decay_log(*, result="ok", missing=(), ignored=(), failed=0, filtered=0,
+                       foreign=(), ignored_count=None):
+    passed = [name for name in LFU_DECAY_IDS if name not in missing]
+    lines = [f"test {name} ... ok" for name in passed]
+    lines += [f"test {name} ... ok" for name in foreign]
+    lines += [f"test {name} ... ignored, debug only" for name in ignored]
+    ignored_total = len(ignored) if ignored_count is None else ignored_count
+    lines.append(
+        f"test result: {result}. {len(passed) + len(foreign)} passed; {failed} failed; "
+        f"{ignored_total} ignored; {filtered} filtered out; finished in 0.01s"
+    )
+    return "\n".join(lines) + "\n"
+
+
 class ParseReceiptGpuTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="inkwell-parse-receipt-")
@@ -71,7 +86,8 @@ class ParseReceiptGpuTests(unittest.TestCase):
         (self.work / "gpu").write_text("NVIDIA GeForce GTX 1060, 6144, 5000\n", encoding="utf-8")
         (self.work / "mem").write_text("MemAvailable: 8388608 kB\n", encoding="utf-8")
 
-    def run_receipt(self, cuda_log, smart_mem_log=None, kv_backing_log=None, **overrides):
+    def run_receipt(self, cuda_log, smart_mem_log=None, kv_backing_log=None,
+                    lfu_decay_log=None, **overrides):
         (self.work / "cuda").write_text(cuda_log, encoding="utf-8")
         (self.work / "smart_mem").write_text(
             make_smart_mem_log() if smart_mem_log is None else smart_mem_log,
@@ -83,6 +99,11 @@ class ParseReceiptGpuTests(unittest.TestCase):
             encoding="utf-8",
         )
         (self.work / "kv_backing-time").write_text("0.125\n", encoding="utf-8")
+        (self.work / "lfu_decay").write_text(
+            make_lfu_decay_log() if lfu_decay_log is None else lfu_decay_log,
+            encoding="utf-8",
+        )
+        (self.work / "lfu_decay-time").write_text("0.0625\n", encoding="utf-8")
         args = dict(
             work=self.work,
             out=self.out,
@@ -152,6 +173,9 @@ class ParseReceiptGpuTests(unittest.TestCase):
         self.assertEqual(receipt["kv_backing_tests"]["passed"], len(KV_BACKING_IDS))
         self.assertEqual(receipt["kv_backing_tests"]["filter"], KV_BACKING_IDS[0])
         self.assertEqual(receipt["kv_backing_tests"]["wall_s"], 0.125)
+        self.assertEqual(receipt["lfu_decay_tests"]["passed"], len(LFU_DECAY_IDS))
+        self.assertEqual(receipt["lfu_decay_tests"]["filter"], LFU_DECAY_IDS[0])
+        self.assertEqual(receipt["lfu_decay_tests"]["wall_s"], 0.0625)
 
     def test_missing_required_smart_mem_id_fails(self):
         missing = SMART_MEM_IDS[0]
@@ -244,6 +268,44 @@ class ParseReceiptGpuTests(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(receipt["status"], "fail")
         self.assertIn("host KV backing leak test did not pass", receipt["reason"])
+
+    def test_missing_required_lfu_decay_id_fails(self):
+        missing = LFU_DECAY_IDS[0]
+        rc, receipt = self.run_receipt(
+            make_cuda_log(), lfu_decay_log=make_lfu_decay_log(missing=(missing,))
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("missing required LFU decay ID", receipt["reason"])
+        self.assertIn(missing, receipt["reason"])
+
+    def test_ignored_lfu_decay_test_fails(self):
+        rc, receipt = self.run_receipt(
+            make_cuda_log(),
+            lfu_decay_log=make_lfu_decay_log(ignored=(LFU_DECAY_IDS[0],)),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn(
+            f"unexpected ignored LFU decay tests: {LFU_DECAY_IDS[0]}", receipt["reason"]
+        )
+
+    def test_unexpected_lfu_decay_test_in_inventory_fails(self):
+        rc, receipt = self.run_receipt(
+            make_cuda_log(),
+            lfu_decay_log=make_lfu_decay_log(foreign=("inkling::other_test",)),
+        )
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn(
+            "unexpected tests in LFU decay inventory: inkling::other_test", receipt["reason"]
+        )
+
+    def test_missing_lfu_decay_log_fails(self):
+        rc, receipt = self.run_receipt(make_cuda_log(), lfu_decay_log="")
+        self.assertEqual(rc, 1)
+        self.assertEqual(receipt["status"], "fail")
+        self.assertIn("LFU decay boundary test did not pass", receipt["reason"])
 
 
 if __name__ == "__main__":

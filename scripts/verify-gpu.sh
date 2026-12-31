@@ -155,6 +155,11 @@ kv_rc=0
 cat "$work/kv_backing-stderr"
 cat "$work/kv_backing"
 ((kv_rc == 0)) || finish 6 "host KV backing leak test failed"
+lfu_rc=0
+{ time "${sm_env[@]}" cargo test --locked --release "-j$jobs" "${target[@]}" -p inkwell-engine --lib inkling::tests::decay_lfu_in_zeroes_only_counters_and_leaves_tags_and_rings -- --exact --ignored --test-threads=1 >"$work/lfu_decay" 2>"$work/lfu_decay-stderr"; } 2>"$work/lfu_decay-time" || lfu_rc=$?
+cat "$work/lfu_decay-stderr"
+cat "$work/lfu_decay"
+((lfu_rc == 0)) || finish 6 "LFU decay boundary test failed"
 if ((skip)); then
     parity=skipped
 else
