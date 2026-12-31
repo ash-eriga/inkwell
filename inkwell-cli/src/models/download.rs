@@ -282,7 +282,14 @@ mod tests {
         let locked = make("owner--locked.partial.101");
         age(&locked);
         let lock = lock_staging_dir(&locked).expect("lock staging dir");
-        assert!(lock.is_some(), "directory locking is expected on local filesystems");
+        let Some(lock) = lock else {
+            // Filesystems without directory locks (EOPNOTSUPP) make the sweep
+            // fail closed: the expired fixture must survive untouched.
+            sweep_stale_staging_dirs(&dir);
+            assert!(locked.exists(), "unsupported locking must retain the expired fixture");
+            fs::remove_dir_all(&dir).expect("clean fixture");
+            return;
+        };
         // An unlocked directory is stale after the grace period, even when its
         // PID suffix names a live process whose command line mentions inkwell.
         let unlocked_live_pid = make(&format!("owner--livepid.partial.{}", std::process::id()));

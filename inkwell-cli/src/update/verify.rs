@@ -67,6 +67,18 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Directories searched for helpers tar spawns (such as `gzip`), independent
+/// of the caller's `PATH`.
+const TRUSTED_TOOL_PATH: &str = "/usr/bin:/bin";
+
+/// Build every tar invocation with the system binary and a trusted child
+/// `PATH` so a writable `PATH` entry cannot supply the decompressor either.
+pub(super) fn tar_command() -> Command {
+    let mut cmd = Command::new(tool_path("tar"));
+    cmd.env("PATH", TRUSTED_TOOL_PATH);
+    cmd
+}
+
 pub(super) fn fetch_latest_tag() -> Result<String, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let out = Command::new(tool_path("curl"))
@@ -160,8 +172,7 @@ pub(super) fn verify_sha256(tarball: &Path, sums_path: &Path, asset_name: &str) 
 /// kinds are read from two `tar` listings of the same local file and must line
 /// up one-to-one.
 pub(super) fn validate_tar_manifest(tarball: &Path) -> Result<(), String> {
-    let tar = tool_path("tar");
-    let names_out = Command::new(&tar)
+    let names_out = tar_command()
         .args(["-tzf"])
         .arg(tarball)
         .output()
@@ -176,7 +187,7 @@ pub(super) fn validate_tar_manifest(tarball: &Path) -> Result<(), String> {
         return Err("release archive is empty".to_owned());
     }
 
-    let verbose_out = Command::new(&tar)
+    let verbose_out = tar_command()
         .args(["-tvzf"])
         .arg(tarball)
         .output()

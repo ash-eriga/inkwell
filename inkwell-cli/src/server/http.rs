@@ -219,13 +219,9 @@ pub(super) fn read_framing<R: BufRead>(reader: &mut R) -> Result<Framing, ReadEr
 /// while the read itself stays bounded by [`MAX_BODY_BYTES`].
 const BODY_INITIAL_RESERVATION: usize = 64 * 1024;
 
-/// Initial allocation for a body of the declared length.
-pub(super) const fn initial_body_capacity(content_len: usize) -> usize {
-    if content_len < BODY_INITIAL_RESERVATION {
-        content_len
-    } else {
-        BODY_INITIAL_RESERVATION
-    }
+/// Allocate the buffer `read_body` fills for a declared body length.
+pub(super) fn body_buffer(content_len: usize) -> Vec<u8> {
+    Vec::with_capacity(content_len.min(BODY_INITIAL_RESERVATION))
 }
 
 /// Read the body `framing` announced.
@@ -237,7 +233,7 @@ pub(super) fn read_body<R: BufRead>(reader: &mut R, framing: &Framing) -> Result
     if content_len > MAX_BODY_BYTES {
         return Err(ReadError::bad_request("request body exceeds 16 MiB"));
     }
-    let mut body = Vec::with_capacity(initial_body_capacity(content_len));
+    let mut body = body_buffer(content_len);
     if content_len > 0 {
         let got = reader
             .by_ref()

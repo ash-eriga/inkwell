@@ -1287,11 +1287,11 @@ fn a_chunked_body_is_accepted_and_a_huge_one_is_refused() {
 
 #[test]
 fn read_body_caps_initial_reservation_and_still_limits_actual_bytes() {
-    use super::http::{initial_body_capacity, read_body, Framing};
+    use super::http::{body_buffer, read_body, Framing};
     use super::MAX_BODY_BYTES;
-    assert_eq!(initial_body_capacity(0), 0);
-    assert_eq!(initial_body_capacity(1024), 1024);
-    assert_eq!(initial_body_capacity(MAX_BODY_BYTES), 64 * 1024);
+    assert_eq!(body_buffer(0).capacity(), 0);
+    assert_eq!(body_buffer(1024).capacity(), 1024);
+    assert_eq!(body_buffer(MAX_BODY_BYTES).capacity(), 64 * 1024);
 
     let mut reader = std::io::Cursor::new(b"hello".to_vec());
     let framing = Framing { content_len: Some(5), ..Framing::default() };

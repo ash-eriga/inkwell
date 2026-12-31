@@ -389,3 +389,92 @@ use super::install::{wrapper_script, refresh_wrapper_to};
         );
         fs::remove_dir_all(&base).expect("clean fixture");
     }
+
+    #[test]
+    fn staging_guards_are_scoped_to_one_attempt() {
+        let base = std::env::temp_dir().join(format!("inkwell-staging-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let first_path = super::staging_dir(&base, "v0.2.6");
+        let second_path = super::staging_dir(&base, "v0.2.6");
+        assert_ne!(first_path, second_path, "attempts for the same tag need distinct staging dirs");
+        fs::create_dir_all(&first_path).expect("create first staging");
+        fs::create_dir_all(&second_path).expect("create second staging");
+        fs::write(first_path.join("first"), b"a").expect("write first file");
+        fs::write(second_path.join("second"), b"b").expect("write second file");
+
+        let first_guard = super::DirCleanup::new(first_path.clone());
+        let second_guard = super::DirCleanup::new(second_path.clone());
+        drop(first_guard);
+        assert!(!first_path.exists(), "dropped attempt's staging dir is removed");
+        assert_eq!(
+            fs::read(second_path.join("second")).expect("second attempt keeps its files"),
+            b"b"
+        );
+        drop(second_guard);
+        assert!(!second_path.exists(), "second attempt cleans up when its guard drops");
+        fs::remove_dir_all(&base).expect("clean fixture");
+    }
+
+    #[test]
+    fn tar_command_sets_trusted_child_path() {
+        let cmd = super::verify::tar_command();
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(
+            envs.iter().any(|(key, value)| {
+                *key == "PATH" && *value == Some(std::ffi::OsStr::new("/usr/bin:/bin"))
+            }),
+            "tar must run with a trusted child PATH, got {envs:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "child-process handoff for the poisoned PATH test")]
+    fn tar_commands_ignore_poisoned_parent_path() {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(archive) = std::env::var_os("INKWELL_POISONED_TAR_ARCHIVE") {
+            let archive = PathBuf::from(archive);
+            super::verify::validate_tar_manifest(&archive)
+                .expect("manifest with poisoned parent PATH");
+            let dest = PathBuf::from(
+                std::env::var_os("INKWELL_POISONED_TAR_DEST").expect("child dest"),
+            );
+            let status = super::verify::tar_command()
+                .args(["-xzf"])
+                .arg(&archive)
+                .args(["-C"])
+                .arg(&dest)
+                .status()
+                .expect("run extraction");
+            assert!(status.success(), "extraction with poisoned parent PATH failed");
+            assert!(dest.join("inkwell").is_file());
+            return;
+        }
+        let base = tar_fixture_root("manifest-poisoned-path");
+        let stage = base.join("stage");
+        write_release_stage(&stage);
+        let archive = base.join("release.tar.gz");
+        pack_stage(&stage, &archive);
+        let poison = base.join("poison-bin");
+        fs::create_dir(&poison).expect("create poison dir");
+        let fake_gzip = poison.join("gzip");
+        fs::write(&fake_gzip, "#!/bin/sh\nexit 97\n").expect("write fake gzip");
+        fs::set_permissions(&fake_gzip, fs::Permissions::from_mode(0o755)).expect("chmod fake gzip");
+        let dest = base.join("extracted");
+        fs::create_dir(&dest).expect("create extract dir");
+
+        let status = Command::new(std::env::current_exe().expect("current test binary"))
+            .args([
+                "--exact",
+                "update::tests::tar_commands_ignore_poisoned_parent_path",
+                "--nocapture",
+            ])
+            .env("PATH", &poison)
+            .env("INKWELL_POISONED_TAR_ARCHIVE", &archive)
+            .env("INKWELL_POISONED_TAR_DEST", &dest)
+            .status()
+            .expect("run child test");
+        assert!(status.success(), "tar commands must not resolve gzip from the caller's PATH");
+        assert!(dest.join("inkwell").is_file());
+        fs::remove_dir_all(&base).expect("clean fixture");
+    }

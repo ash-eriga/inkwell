@@ -17,9 +17,9 @@ mod tests;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use verify::{
-    validate_tag, validate_tar_manifest, tool_path, data_root, bin_wrapper_path, fetch_latest_tag,
+    validate_tag, validate_tar_manifest, tar_command, data_root, bin_wrapper_path, fetch_latest_tag,
     download_file, verify_sha256,
 };
 use install::{write_wrapper, rollback, activate, prune_old_versions};
@@ -51,6 +51,15 @@ impl Drop for DirCleanup {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+/// Staging directory for one update attempt. PID plus a process-local counter
+/// keep concurrent attempts for the same tag from sharing a directory that one
+/// attempt's cleanup guard could delete out from under the other.
+fn staging_dir(root: &Path, tag: &str) -> PathBuf {
+    static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+    let attempt = ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+    root.join("staging").join(format!("{tag}-{}-{attempt}", std::process::id()))
 }
 
 /// Entry point for `inkwell update [--check | --rollback | --refresh-wrapper | --version <tag>]`.
@@ -139,10 +148,10 @@ pub fn run_update(mut args: impl Iterator<Item = String>) -> Result<(), String> 
 
     let asset = format!("inkwell-{tag}-{ASSET_SUFFIX}");
     let base_url = format!("https://github.com/{REPO}/releases/download/{tag}");
-    let staging = root.join("staging").join(&tag);
-    let _staging_guard = DirCleanup::new(staging.clone());
+    let staging = staging_dir(&root, &tag);
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| format!("failed to create staging dir: {e}"))?;
+    let _staging_guard = DirCleanup::new(staging.clone());
 
     let tarball = staging.join(&asset);
     let sums = staging.join("SHA256SUMS");
@@ -169,7 +178,7 @@ pub fn run_update(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     fs::create_dir_all(&tmp_dest)
         .map_err(|e| format!("failed to create {}: {e}", tmp_dest.display()))?;
 
-    let status = Command::new(tool_path("tar"))
+    let status = tar_command()
         .args(["-xzf"])
         .arg(&tarball)
         .args(["-C"])
