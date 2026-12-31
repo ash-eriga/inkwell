@@ -539,16 +539,42 @@ fn tail_reprobe_takes_priority_over_older_stale_depth() {
         ctrl.observe(&obs(4, 0, 450, 200.0));
     }
     // Make k=4 strictly older than k=2 while keeping k=1 optimal (best_k = 1).
-    ctrl.since_seen[0] = 0;
-    ctrl.since_seen[1] = 0;
-    ctrl.since_seen[2] = REPROBE_TAIL;
-    ctrl.since_seen[3] = 0;
-    ctrl.since_seen[4] = REPROBE_TAIL + 6;
+    ctrl.since_seen = [0, 0, REPROBE_TAIL, 0, REPROBE_TAIL + 6];
+    ctrl.since_probed = ctrl.since_seen;
     assert_eq!(ctrl.plan_depth(4), DepthChoice { depth: 2, probe: true });
 
     // Once k=2 is refreshed, the stalest remaining depth (k=4) is probed next.
     ctrl.observe(&obs(2, 0, 250, 120.0));
     assert_eq!(ctrl.plan_depth(4), DepthChoice { depth: 4, probe: true });
+}
+
+#[test]
+fn short_proposals_do_not_starve_normal_selection_or_serial_refresh() {
+    let mut ctrl = DepthController::new(DrafterKind::Sequential, 3, 320);
+    let mut choices = Vec::with_capacity(100);
+    for _ in 0..100 {
+        let ch = ctrl.plan_depth(3);
+        choices.push(ch);
+        if ch.depth == 0 {
+            ctrl.observe(&obs(0, 0, 120, 40.0));
+        } else {
+            // Proposer stops at 1 draft regardless of requested depth (2 or 3).
+            ctrl.observe(&obs(1, 1, 200, 48.0));
+        }
+    }
+    let after_stale = &choices[STALE_DEPTH_GROUPS as usize..];
+    let normal_count = after_stale.iter().filter(|c| !c.probe).count();
+    let serial_refresh_count = after_stale
+        .iter()
+        .filter(|c| **c == DepthChoice { depth: 0, probe: true })
+        .count();
+    let depth3_probes = after_stale
+        .iter()
+        .filter(|c| **c == DepthChoice { depth: 3, probe: true })
+        .count();
+    assert!(normal_count > 50, "normal choices must resume after stale threshold: {normal_count} in {after_stale:?}");
+    assert!(serial_refresh_count >= 1, "serial refresh (k=0) must not be starved: {after_stale:?}");
+    assert!(depth3_probes <= 4, "unreachable depth 3 must back off between probes: {depth3_probes}");
 }
 
 #[test]

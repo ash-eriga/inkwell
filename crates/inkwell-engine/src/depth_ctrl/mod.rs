@@ -175,6 +175,7 @@ pub(crate) struct DepthController {
     max_drafts: usize,
     cost: CostModel,
     since_seen: [u32; MAX_CTRL_DRAFTS + 1],
+    since_probed: [u32; MAX_CTRL_DRAFTS + 1],
     warmup_attempts: [u32; MAX_CTRL_DRAFTS + 1],
     rate_ema: f64,
     alpha_pos: [BetaStat; MAX_CTRL_DRAFTS],
@@ -196,6 +197,7 @@ impl DepthController {
             max_drafts,
             cost: CostModel::new(kind, max_drafts, to_f64(draws_per_row)),
             since_seen: [0; MAX_CTRL_DRAFTS + 1],
+            since_probed: [0; MAX_CTRL_DRAFTS + 1],
             warmup_attempts: [0; MAX_CTRL_DRAFTS + 1],
             rate_ema: -1.0,
             alpha_pos: [BetaStat::default(); MAX_CTRL_DRAFTS],
@@ -216,8 +218,9 @@ impl DepthController {
         self.zero_streak = 0;
         self.active_probe = false;
         // Encourage a quick refresh of older depths when sequence/cache warmth shifts.
-        for s in &mut self.since_seen {
-            *s = (*s).max(STALE_DEPTH_GROUPS);
+        for (seen, probed) in self.since_seen.iter_mut().zip(&mut self.since_probed) {
+            *seen = (*seen).max(STALE_DEPTH_GROUPS);
+            *probed = (*probed).max(STALE_DEPTH_GROUPS);
         }
     }
 
@@ -322,11 +325,13 @@ impl DepthController {
         let zero_tries = self.cost.t_count[0].max(self.warmup_attempts[0]);
         if anchor_tries < MIN_BASE_SAMPLES && anchor_tries <= zero_tries {
             self.warmup_attempts[anchor_draft] = self.warmup_attempts[anchor_draft].saturating_add(1);
+            self.since_probed[anchor_draft] = 0;
             self.active_probe = true;
             return DepthChoice { depth: anchor_draft, probe: true };
         }
         if zero_tries < MIN_BASE_SAMPLES {
             self.warmup_attempts[0] = self.warmup_attempts[0].saturating_add(1);
+            self.since_probed[0] = 0;
             self.active_probe = true;
             return DepthChoice { depth: 0, probe: true };
         }
@@ -335,6 +340,7 @@ impl DepthController {
             .find(|&k| self.cost.t_count[k] == 0 && self.warmup_attempts[k] == 0)
         {
             self.warmup_attempts[unseen] = self.warmup_attempts[unseen].saturating_add(1);
+            self.since_probed[unseen] = 0;
             self.active_probe = true;
             return DepthChoice { depth: unseen, probe: true };
         }
@@ -360,15 +366,15 @@ impl DepthController {
             REPROBE_FROM_ZERO
         };
         let stalest = (1..=cap)
-            .filter(|&k| self.since_seen[k] >= STALE_DEPTH_GROUPS)
+            .filter(|&k| self.since_seen[k] >= STALE_DEPTH_GROUPS && self.since_probed[k] >= STALE_DEPTH_GROUPS)
             .max_by_key(|&k| self.since_seen[k]);
         let choice = if best_k == 0 && self.zero_streak >= reprobe_from_zero {
             DepthChoice { depth: anchor_draft, probe: true }
-        } else if best_k > 0 && best_k < cap && self.since_seen[best_k + 1] >= REPROBE_TAIL {
+        } else if best_k > 0 && best_k < cap && self.since_probed[best_k + 1] >= REPROBE_TAIL {
             DepthChoice { depth: best_k + 1, probe: true }
         } else if let Some(k) = stalest {
             DepthChoice { depth: k, probe: true }
-        } else if best_k > 0 && self.since_seen[0] >= REPROBE_ZERO {
+        } else if best_k > 0 && self.since_probed[0] >= REPROBE_ZERO {
             DepthChoice { depth: 0, probe: true }
         } else if best_k > 0 && self.cost.kind == DrafterKind::Block {
             // Once the fixed trunk is paid, let per-slot causal clipping
@@ -377,6 +383,9 @@ impl DepthController {
         } else {
             DepthChoice { depth: best_k, probe: false }
         };
+        if choice.probe {
+            self.since_probed[choice.depth] = 0;
+        }
         self.active_probe = choice.probe;
         choice
     }
@@ -445,8 +454,9 @@ impl DepthController {
         self.active_probe = false;
         self.groups_total = self.groups_total.saturating_add(1);
         self.actual_hist[k] = self.actual_hist[k].saturating_add(1);
-        for (j, slot) in self.since_seen.iter_mut().enumerate() {
-            *slot = if j == k && !obs.skip_cost_curve { 0 } else { slot.saturating_add(1) };
+        for (j, (seen, probed)) in self.since_seen.iter_mut().zip(&mut self.since_probed).enumerate() {
+            *seen = if j == k && !obs.skip_cost_curve { 0 } else { seen.saturating_add(1) };
+            *probed = if j == k && !obs.skip_cost_curve { 0 } else { probed.saturating_add(1) };
         }
         self.zero_streak = if k == 0 && !obs.skip_cost_curve {
             self.zero_streak.saturating_add(1)
