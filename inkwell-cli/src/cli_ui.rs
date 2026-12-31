@@ -102,7 +102,7 @@ impl StreamPrinter {
                     eprintln!("\n  [tool call {} {}]", call.name, call.arguments);
                 }
             }
-            GenChunk::ToolProgress(_) => {}
+            GenChunk::ToolProgress(_) | GenChunk::Prefilled { .. } => {}
         }
         true
     }

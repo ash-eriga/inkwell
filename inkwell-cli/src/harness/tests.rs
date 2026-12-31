@@ -169,6 +169,7 @@ fn managed_launch_waits_for_http_syncs_then_stops_server() {
             strict_eval: false,
             announce_port: true,
             allow_prefix_reuse: false,
+            accept_any_model: false,
             served_model_name: None,
         };
         let backend = crate::backend::MockBackend::new().with_context(CTX);

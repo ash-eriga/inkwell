@@ -165,6 +165,11 @@ impl Backend for MockBackend {
             before_reply(cancel);
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        let cached_tokens = self.cached_prompt_tokens(prompt);
+        let connected = sink(GenChunk::Prefilled {
+            prompt_tokens: prompt.len(),
+            cached_tokens,
+        });
         let pieces = if self.reply.is_empty() {
             vec![
                 GenChunk::Content("Mock reply: ".to_owned()),
@@ -177,8 +182,9 @@ impl Backend for MockBackend {
         let decode_start = Instant::now();
         let mut completion_tokens = 0usize;
         let mut finish_reason = "stop";
+        let mut stop_sequence = None;
         for piece in pieces {
-            if cancel.load(Ordering::Relaxed) {
+            if !connected || cancel.load(Ordering::Relaxed) {
                 break;
             }
             if completion_tokens >= params.max_tokens {
@@ -186,7 +192,8 @@ impl Backend for MockBackend {
                 break;
             }
             if let GenChunk::Content(text) = &piece {
-                if let Some(stop) = stop_prefix(text, &params.stop) {
+                if let Some((stop, sequence)) = stop_prefix(text, &params.stop) {
+                    stop_sequence = Some(sequence.to_owned());
                     if stop > 0 {
                         let _ = sink(GenChunk::Content(text[..stop].to_owned()));
                         completion_tokens += 1;
@@ -201,11 +208,12 @@ impl Backend for MockBackend {
         }
         Ok(GenStats {
             prompt_tokens: prompt.len(),
-            prefilled_tokens: prompt.len() - self.cached_prompt_tokens(prompt),
+            prefilled_tokens: prompt.len() - cached_tokens,
             completion_tokens,
             prefill_ms,
             decode_ms: decode_start.elapsed().as_secs_f64() * 1000.0,
             finish_reason,
+            stop_sequence,
         })
     }
 }
@@ -221,10 +229,10 @@ impl MockBackend {
     }
 }
 
-/// Byte offset where the first stop sequence starts in `text`.
-pub(super) fn stop_prefix(text: &str, stop: &[String]) -> Option<usize> {
+/// Byte offset where the first stop sequence starts in `text`, and which one.
+pub(super) fn stop_prefix<'a>(text: &str, stop: &'a [String]) -> Option<(usize, &'a str)> {
     stop.iter()
         .filter(|s| !s.is_empty())
-        .filter_map(|s| text.find(s.as_str()))
-        .min()
+        .filter_map(|s| text.find(s.as_str()).map(|pos| (pos, s.as_str())))
+        .min_by_key(|(pos, _)| *pos)
 }

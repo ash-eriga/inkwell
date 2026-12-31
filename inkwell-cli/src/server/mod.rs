@@ -1,4 +1,6 @@
-//! OpenAI-compatible HTTP/1.1 + SSE inference server (`inkwell serve`).
+//! OpenAI-compatible HTTP/1.1 + SSE inference server (`inkwell serve`), with
+//! protocol adapters for Codex CLI (`/v1/responses`) and Claude Code
+//! (`/v1/messages`).
 //!
 //! One inference worker thread owns the backend; connection threads only parse
 //! requests and write responses. SSE bytes are therefore never written while the
@@ -6,6 +8,8 @@
 
 mod admission;
 mod http;
+mod messages;
+mod responses;
 mod sse;
 mod routes;
 mod types;
@@ -47,17 +51,19 @@ const MAX_HEADERS: usize = 128;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Largest body `/tokenize` accepts: bigger text only monopolizes the worker.
 const MAX_TOKENIZE_BYTES: usize = 1024 * 1024;
-/// How often a non-streaming reply checks whether its client is still there.
+/// How often a waiting reply checks whether its client is still there.
 const PEER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// `/tokenize`'s wait for the shared worker.
 const TOKENIZE_TIMEOUT: Duration = Duration::from_secs(30);
 /// `max_tokens` a request gets when it names none.
 const DEFAULT_MAX_TOKENS: usize = 2048;
-/// The API caps `stop` at four sequences.
-const MAX_STOP_SEQUENCES: usize = 4;
+/// Stop sequences one request may carry. `OpenAI` caps `stop` at four, but
+/// Claude Code sends more.
+const MAX_STOP_SEQUENCES: usize = 8;
 
 /// Server launch configuration.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools, reason = "each bool is one independent CLI switch")]
 pub struct ServeOpts {
     /// Checkpoint directory or label, echoed in the banner.
     pub model: String,
@@ -75,6 +81,8 @@ pub struct ServeOpts {
     pub announce_port: bool,
     /// Allow prefix reuse on a non-loopback bind (single-tenant containers).
     pub allow_prefix_reuse: bool,
+    /// Serve requests naming any model with the loaded one.
+    pub accept_any_model: bool,
     /// Model id reported and accepted instead of the backend's default label.
     pub served_model_name: Option<String>,
 }
@@ -144,6 +152,7 @@ pub fn run_server(opts: &ServeOpts, mut backend: Box<dyn Backend>) -> Result<(),
 
     let info = ServerInfo {
         model_id: served_model_id,
+        accept_any_model: opts.accept_any_model,
         max_ctx: backend.max_ctx(),
         default_effort,
         prepare,

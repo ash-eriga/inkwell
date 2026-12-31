@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use crate::chat_template::ChatMessage;
 use crate::prepared::{PrepareError, PreparedRequest, RequestSurface};
 use super::{MAX_TOKENIZE_BYTES, TOKENIZE_TIMEOUT, DEFAULT_MAX_TOKENS};
-use super::admission::{ServerInfo, PromptInput, InferJob, submit_job, await_tokens};
+use super::admission::{ServerInfo, PromptInput, InferJob, submit_job, submit_prepared, await_tokens};
 use super::http::{HttpRequest, read_request, write_json, write_error_with_headers, write_error, write_no_content};
 use super::sse::ReplyContext;
 use super::types::{PromptKind, ChatRequest, CompletionRequest, TokenizeRequest};
@@ -21,6 +21,9 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
     ("/v1/chat/completions", "POST"),
     ("/v1/prefix/warm", "POST"),
     ("/v1/completions", "POST"),
+    ("/v1/responses", "POST"),
+    ("/v1/messages", "POST"),
+    ("/v1/messages/count_tokens", "POST"),
     ("/tokenize", "POST"),
 ];
 
@@ -28,7 +31,8 @@ pub(super) const ROUTES: &[(&str, &str)] = &[
 pub(super) fn allowed_methods(path: &str) -> Option<&'static str> {
     match path {
         "/" | "/health" | "/v1/models" | "/v1/models/" => Some("GET"),
-        "/v1/chat/completions" | "/v1/prefix/warm" | "/v1/completions" | "/tokenize" | "/v1/tokenize" => Some("POST"),
+        "/v1/chat/completions" | "/v1/prefix/warm" | "/v1/completions" | "/v1/responses"
+        | "/v1/messages" | "/v1/messages/count_tokens" | "/tokenize" | "/v1/tokenize" => Some("POST"),
         other if model_id_from_path(other).is_some() => Some("GET"),
         _ => None,
     }
@@ -116,6 +120,11 @@ pub(super) fn handle_request(
         ("POST", "/v1/chat/completions") => handle_chat(stream, &request.body, info),
         ("POST", "/v1/prefix/warm") => super::warm::handle_warm(stream, &request.body, info),
         ("POST", "/v1/completions") => handle_completions(stream, &request.body, info),
+        ("POST", "/v1/responses") => super::responses::handle_responses(stream, &request.body, info),
+        ("POST", "/v1/messages") => super::messages::handle_messages(stream, &request.body, info),
+        ("POST", "/v1/messages/count_tokens") => {
+            super::messages::handle_count_tokens(stream, &request.body, info)
+        }
         ("POST", "/tokenize" | "/v1/tokenize") => handle_tokenize(stream, &request.body, info),
         _ => match allowed_methods(&request.path) {
             Some(allow) => write_error_with_headers(
@@ -177,7 +186,8 @@ pub(super) struct PreparedChat {
     pub(super) include_usage: bool,
 }
 
-fn prepare_http_error(error: PrepareError) -> HttpError {
+/// Status and code for a request the shared preparation path refused.
+pub(super) fn prepare_http_error(error: PrepareError) -> HttpError {
     match error {
         PrepareError::Engine(error) => invalid_request(error.to_string()),
         PrepareError::Request(message) => invalid_request(message),
@@ -197,7 +207,7 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
     if request.messages.is_empty() {
         return Err(invalid_request("messages must not be empty"));
     }
-    validate_model(request.model.as_deref(), &info.model_id)
+    validate_model(request.model.as_deref(), info)
         .map_err(|message| (404, "model_not_found", message))?;
     let effort = parse_effort_value(request.reasoning_effort.as_ref(), info.default_effort)
         .map_err(invalid_request)?;
@@ -262,20 +272,10 @@ pub(super) fn handle_chat(stream: &mut TcpStream, body: &[u8], info: &ServerInfo
         model: &info.model_id,
         created: unix_secs(),
     };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let job = InferJob {
-        prompt: PromptInput::Prepared {
-            parts: prepared.request.parts,
-            params: prepared.request.params,
-            strict_eval: info.prepare.strict_eval,
-        },
-        cancel: Arc::clone(&cancel),
-        reply: tx,
+    let (cancel, rx) = match submit_prepared(info, prepared.request) {
+        Ok(queued) => queued,
+        Err(error) => return respond_error(stream, &error),
     };
-    if let Err(error) = submit_job(info, job) {
-        return respond_error(stream, &error);
-    }
     if prepared.stream {
         stream_chat(stream, &context, prepared.include_usage, cancel, &rx);
         Ok(())
@@ -323,7 +323,7 @@ pub(super) fn prepare_completion(body: &[u8], info: &ServerInfo) -> Result<Prepa
     let request: CompletionRequest = serde_json::from_slice(body)
         .map_err(|e| invalid_request(format!("invalid JSON: {e}")))?;
     let prompt = extract_prompt(&request.prompt)?;
-    validate_model(request.model.as_deref(), &info.model_id)
+    validate_model(request.model.as_deref(), info)
         .map_err(|message| (404, "model_not_found", message))?;
     request.sampling.validate().map_err(invalid_request)?;
     let params = request
@@ -359,20 +359,10 @@ pub(super) fn handle_completions(stream: &mut TcpStream, body: &[u8], info: &Ser
         model: &info.model_id,
         created: unix_secs(),
     };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let job = InferJob {
-        prompt: PromptInput::Prepared {
-            parts: prepared.request.parts,
-            params: prepared.request.params,
-            strict_eval: info.prepare.strict_eval,
-        },
-        cancel: Arc::clone(&cancel),
-        reply: tx,
+    let (cancel, rx) = match submit_prepared(info, prepared.request) {
+        Ok(queued) => queued,
+        Err(error) => return respond_error(stream, &error),
     };
-    if let Err(error) = submit_job(info, job) {
-        return respond_error(stream, &error);
-    }
     if prepared.stream {
         stream_completion(stream, &context, cancel, &rx);
         Ok(())

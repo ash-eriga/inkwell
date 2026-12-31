@@ -188,14 +188,16 @@ fn bench_summary_ignores_warmup() {
         let defaults = super::serve::parse_serve_args(&[], &cfg).expect("defaults");
         assert_eq!(defaults.served_model_name, None);
         assert!(!defaults.allow_prefix_reuse);
+        assert!(!defaults.accept_any_model);
 
         let parsed = super::serve::parse_serve_args(
-            &args(&["--served-model-name", "local-ai-model", "--allow-prefix-reuse"]),
+            &args(&["--served-model-name", "local-ai-model", "--allow-prefix-reuse", "--accept-any-model"]),
             &cfg,
         )
         .expect("serve flags");
         assert_eq!(parsed.served_model_name.as_deref(), Some("local-ai-model"));
         assert!(parsed.allow_prefix_reuse);
+        assert!(parsed.accept_any_model);
 
         let missing = super::serve::parse_serve_args(&args(&["--served-model-name"]), &cfg)
             .expect_err("missing served model name");
