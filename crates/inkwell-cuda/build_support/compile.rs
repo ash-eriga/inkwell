@@ -10,6 +10,19 @@ pub(super) const CLANG_FLAGS: &[&str] = &[
     "-Wno-unused-value",
 ];
 
+/// Variables that add header or tool directories to clang and GCC drivers.
+/// They can change an object without changing any argument.
+pub(super) const SEARCH_ENV: &[&str] = &[
+    "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX",
+    "CCC_OVERRIDE_OPTIONS",
+];
+
+/// Names and values of `names` as one cache-key component. An unset variable
+/// differs from an empty one: an empty `CPATH` means the current directory.
+pub(super) fn env_identity(names: &[&str], get: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
+    names.iter().map(|name| format!("{name}={:?};", get(name))).collect()
+}
+
 pub(super) const DEFAULT_ARCH: &str = "sm_61";
 
 /// Parse `INKWELL_CUDA_ARCH` (single or comma-separated `sm_XX` entries).

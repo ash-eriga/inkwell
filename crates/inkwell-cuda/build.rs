@@ -24,13 +24,15 @@ const DEFAULT_CUDA_CC: &str = "/usr/bin/clang++";
 
 #[path = "build_support/cache.rs"]
 mod cache;
-use cache::{fingerprint, lock, publish_archive};
+use cache::{fingerprint, key_path, lock, publish_archive, source_fingerprint};
 #[path = "build_support/compile.rs"]
 mod compile;
-use compile::{CLANG_FLAGS, DEFAULT_ARCH, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
+use compile::{CLANG_FLAGS, DEFAULT_ARCH, SEARCH_ENV, env_identity, Job, collect_dirs, collect_files, compile_one, compiler_version, local_deps, parse_arches};
 #[path = "build_support/cubin.rs"]
 mod cubin;
-use cubin::{NVCC_ENV, embed, nvcc_compile};
+use cubin::{NVCC_ENV, embed, host_compiler_identity, nvcc_compile};
+#[path = "build_support/nopless.rs"]
+mod nopless;
 
 #[cfg(test)]
 #[path = "build_support/tests.rs"]
@@ -68,7 +70,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
     println!("cargo:rerun-if-changed={}", manifest.join("build.rs").display());
-    for helper in ["cache", "compile", "cubin"] {
+    for helper in ["cache", "compile", "cubin", "nopless"] {
         println!("cargo:rerun-if-changed={}", manifest.join(format!("build_support/{helper}.rs")).display());
     }
     println!("cargo:rerun-if-changed={}", cc.display());
@@ -113,16 +115,20 @@ fn main() {
     let mut flags = vec!["-x", "cuda", "--cuda-include-ptx=all", "-I", "-c", "-o"];
     flags.extend(arch_flags.iter().map(String::as_str));
     flags.push(cc_version.as_ref());
+    let search_env = env_identity(SEARCH_ENV, |name| env::var_os(name));
+    flags.push(&search_env);
     flags.extend(CLANG_FLAGS);
-    let tool_key = fingerprint(&[&cc], &flags, cache::sdk_fingerprint(&cuda_home)).expect("hash CUDA compiler and SDK");
+    let sdk_key = cache::sdk_fingerprint(&cuda_home);
+    let tool_key = fingerprint(&[&cc], &flags, sdk_key).expect("hash CUDA compiler and SDK");
     let cuda_path = cuda_home.to_string_lossy();
-    let include_path = include.to_string_lossy();
+    let include_key = key_path(&manifest, &include).expect("resolve CUDA include directory");
+    let include_path = include_key.to_string_lossy();
     let mut objects = Vec::new();
     let mut jobs = Vec::new();
     for src in &sources {
         let deps = local_deps(src, std::slice::from_ref(&include), &headers);
         let paths = std::iter::once(src.as_path()).chain(deps.iter().map(PathBuf::as_path)).collect::<Vec<_>>();
-        let key = fingerprint(&paths, &[&cuda_path, &include_path], tool_key).expect("hash CUDA inputs");
+        let key = source_fingerprint(&manifest, &paths, &[&cuda_path, &include_path], tool_key).expect("hash CUDA inputs");
         let stem = src.file_stem().expect("source stem").to_string_lossy();
         let artifact_dir = cache.join(format!("{key:016x}"));
         fs::create_dir_all(&artifact_dir).expect("create artifact directory");
@@ -170,23 +176,20 @@ fn main() {
 
     let archive = out_dir.join("libinkwell_cuda.a");
     let ch2 = manifest.join("ch2");
-    for tool in [&nvcc, &gxx, &ch2.join("build_nopless.py")] {
-        if tool.is_file() {
-            println!("cargo:rerun-if-changed={}", tool.display());
-        }
+    println!("cargo:rerun-if-changed={}", ch2.display());
+    for input in [nvcc.clone(), gxx.clone()].into_iter().chain(nopless::scripts(&ch2)) {
+        println!("cargo:rerun-if-changed={}", input.display());
     }
-    for name in NVCC_ENV {
+    for name in NVCC_ENV.iter().chain(SEARCH_ENV).chain(nopless::ENV) {
         println!("cargo:rerun-if-env-changed={name}");
     }
     let mut extra_objects = Vec::new();
     {
-        let env = NVCC_ENV.iter().map(|name| format!("{:?}", env::var_os(name))).collect::<Vec<_>>();
-        let env = env.iter().map(String::as_str).collect::<Vec<_>>();
+        let nvcc_env = env_identity(NVCC_ENV, |name| env::var_os(name));
         let version = compiler_version(&nvcc);
         let version = String::from_utf8_lossy(&version);
-        let mut env = env;
-        env.push(&version);
-        let tools = fingerprint(&[&nvcc, &gxx], &env, 0);
+        let host = host_compiler_identity(&gxx);
+        let tools = fingerprint(&[&nvcc, &gxx], &[&nvcc_env, &search_env, &version, &host], 0);
         // The previous cache compiled CH2 and aux with fast math. Keep those
         // binaries out of the new archive even when source mtimes are unchanged.
         let modules = out_dir.join("nvcc-strict");
@@ -198,35 +201,20 @@ fn main() {
             let cuasm = Path::new("/home/ash/.cache/inkwell-sass-reasm/CuAssembler/bin/cuasm.py");
             let python = Path::new("/home/ash/.cache/inkwell-sass-reasm/cuasm-venv/bin/python");
             let payload = modules.join("ch2nopless.payload");
-            let real = modules.join("ch2nopless.real.cubin");
-            let mut usable = false;
-            if !arches.iter().any(|arch| arch == "sm_61") {
-                println!("cargo:warning=ch2nopless: target architectures omit sm_61; MoE gemv uses the clang-built kernel");
+            let note = if !arches.iter().any(|arch| arch == "sm_61") {
+                Some("target architectures omit sm_61; MoE gemv uses the clang-built kernel".to_owned())
             } else if cuasm.is_file() && python.is_file() {
-                let _ = fs::remove_file(&real);
-                let result = Command::new(python)
-                    .arg(ch2.join("build_nopless.py"))
-                    .arg(&obj)
-                    .arg(&real)
-                    .arg(modules.join("ch2nopless-work"))
-                    .arg(&cuda_home)
-                    .output()
-                    .expect("ch2nopless generator");
-                usable = result.status.success() && real.is_file();
-                if !usable {
-                    let note = String::from_utf8_lossy(&result.stdout);
-                    println!("cargo:warning=ch2nopless: {}", note.lines().next().unwrap_or("failed"));
-                }
+                let root = cuasm.ancestors().nth(2).expect("CuAssembler root");
+                let key = nopless::key(&ch2, &obj, root, python, sdk_key);
+                nopless::generate(&cache, key, python, &ch2, &obj, cuda_home.as_os_str(), &payload).err()
             } else {
-                println!("cargo:warning=ch2nopless: CuAssembler unavailable; MoE gemv uses the clang-built kernel");
-            }
-            if usable {
-                let bytes = fs::read(&real).expect("read generated ch2nopless payload");
-                if fs::read(&payload).as_deref().ok() != Some(bytes.as_slice()) {
-                    fs::rename(&real, &payload).expect("publish ch2nopless payload");
+                Some("CuAssembler unavailable; MoE gemv uses the clang-built kernel".to_owned())
+            };
+            if let Some(note) = note {
+                println!("cargo:warning=ch2nopless: {note}");
+                if !fs::metadata(&payload).is_ok_and(|m| m.len() == 0) {
+                    cache::replace(&payload, &[]);
                 }
-            } else if !fs::metadata(&payload).is_ok_and(|m| m.len() == 0) {
-                fs::write(&payload, []).expect("write empty ch2nopless payload");
             }
             extra_objects.push(obj);
             extra_objects.push(embed(&gxx, &modules, "ch2nopless", &payload, tools));
