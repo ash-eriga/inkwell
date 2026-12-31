@@ -1,4 +1,6 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use crate::sha256::sha256_hex;
 use inkwell_core::ModelKind;
 use super::{detect_model, qwen4_label};
 
@@ -53,6 +55,14 @@ pub(crate) fn disk_mib(path: &Path) -> Option<u64> {
 }
 
 pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> {
+    download_with(dir, preset, lock_staging_dir)
+}
+
+fn download_with(
+    dir: &Path,
+    preset: &Preset,
+    lock_dir: fn(&Path) -> std::io::Result<Option<std::fs::File>>,
+) -> std::io::Result<PathBuf> {
     use std::io::Error;
     let repo = preset.repo;
     let valid = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.starts_with('-')
@@ -73,6 +83,14 @@ pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> 
     let stage = dir.join(format!("{slug}.partial.{}", std::process::id()));
     std::fs::create_dir(&stage)?;
     let result = (|| {
+        // Hold an exclusive advisory lock on the staging directory for the whole
+        // download; the kernel releases it when this process exits, so a sweep can
+        // recognize live ownership without trusting PID or command-line identity.
+        // Keep this inside the closure so a lock failure takes the cleanup path.
+        let _stage_lock = lock_dir(&stage)?;
+        // `hf` stays PATH-resolved on purpose: users install it with pipx, uv, or
+        // a per-project venv, so pinning /usr/bin would break those setups. The
+        // downloaded data is verified below, not the CLI.
         let run = |cmd| std::process::Command::new(cmd).args(["download", repo, "--local-dir"])
             .arg(&stage).status();
         let status = match run("hf") {
@@ -83,6 +101,7 @@ pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> 
         if index_hash(&stage).as_deref() != Some(preset.index_sha256) {
             return Err(Error::other("downloaded index does not match curated checksum"));
         }
+        verify_shards(&stage)?;
         detect_model(&stage).map_err(Error::other)?;
         std::fs::rename(&stage, &target)?;
         Ok(target)
@@ -90,6 +109,41 @@ pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> 
     if result.is_err() { let _ = std::fs::remove_dir_all(stage); }
     result
 }
+
+/// Take the exclusive non-blocking lock that marks a staging directory as owned
+/// by a live download. Returns `Ok(None)` only when the filesystem cannot lock
+/// directories (sweeps fail closed there); resource exhaustion such as `ENOLCK`
+/// propagates so the download fails and cleans up instead of running unlocked.
+#[cfg(unix)]
+fn lock_staging_dir(stage: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(stage)?;
+    // SAFETY: `file` owns a valid open directory descriptor for the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let err = std::io::Error::last_os_error();
+    lock_error_outcome(err)
+}
+
+/// Only filesystems that cannot lock directories may proceed unlocked;
+/// resource exhaustion such as `ENOLCK` stays fatal.
+#[cfg(unix)]
+fn lock_error_outcome(err: std::io::Error) -> std::io::Result<Option<std::fs::File>> {
+    match err.raw_os_error() {
+        Some(libc::EOPNOTSUPP | libc::ENOSYS) => Ok(None),
+        _ => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_staging_dir(stage: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let _ = stage;
+    Ok(None)
+}
+
+/// Grace period before an unlocked staging directory can be removed.
+const STAGING_GRACE_SECS: u64 = 60;
 
 fn sweep_stale_staging_dirs(dir: &Path) {
     #[cfg(target_os = "linux")]
@@ -99,85 +153,222 @@ fn sweep_stale_staging_dirs(dir: &Path) {
             let name = entry.file_name();
             let Some((slug, pid)) = name.to_str().and_then(|v| v.rsplit_once(".partial.").or_else(|| v.rsplit_once(".old."))) else { continue; };
             if !slug.contains("--") || pid.parse::<u32>().ok().is_none_or(|n| n == 0) { continue; }
-            if std::fs::metadata(Path::new("/proc").join(pid)).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
+            // A long download can write inside subdirectories without touching
+            // the staging directory's mtime, so age only makes a directory
+            // eligible; holding the lock proves no live downloader owns it.
+            if !staging_dir_expired(&entry) { continue; }
+            // A held lock or any lock failure means ownership is live or unknown.
+            let Ok(Some(_lock)) = lock_staging_dir(&entry.path()) else { continue; };
+            let _ = std::fs::remove_dir_all(entry.path());
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = dir;
 }
 
-#[test]
-fn sha256_matches_fips_vector() {
-    assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+#[cfg(target_os = "linux")]
+fn staging_dir_expired(entry: &std::fs::DirEntry) -> bool {
+    entry.metadata().and_then(|m| m.modified()).is_ok_and(|mtime| {
+        std::time::SystemTime::now()
+            .duration_since(mtime)
+            .is_ok_and(|age| age >= std::time::Duration::from_secs(STAGING_GRACE_SECS))
+    })
 }
 
-#[expect(clippy::many_single_char_names, reason = "FIPS 180-4 working variables")]
-fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
-        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
-        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
-        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
-        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
-        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
-    ];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let rem = data.len() % 64;
-    let pad_len = if rem < 56 { 56 - rem } else { 120 - rem };
-    let mut buf = Vec::with_capacity(data.len() + pad_len + 8);
-    buf.extend_from_slice(data);
-    buf.push(0x80);
-    buf.resize(data.len() + pad_len, 0);
-    buf.extend_from_slice(&bit_len.to_be_bytes());
+/// Verify every weight shard named by the curated index exists as a non-empty
+/// regular file inside `stage`. Presets carry only the index digest, so shard
+/// bytes are checked for presence and size rather than a per-shard checksum.
+fn verify_shards(stage: &Path) -> std::io::Result<()> {
+    use std::io::Error;
+    let index = std::fs::read(stage.join("model.safetensors.index.json"))?;
+    let parsed: serde_json::Value = serde_json::from_slice(&index)
+        .map_err(|e| Error::other(format!("invalid model index JSON: {e}")))?;
+    let weights = parsed
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| Error::other("model index is missing weight_map"))?;
+    let mut shards = BTreeSet::new();
+    for value in weights.values() {
+        let Some(name) = value.as_str() else {
+            return Err(Error::other("model index weight_map entry is not a shard name"));
+        };
+        if !shards.insert(name) { continue; }
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(Error::other(format!("model index names an unsafe shard path: {name}")));
+        }
+        let path = stage.join(name);
+        let meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| Error::other(format!("model shard {name} is missing: {e}")))?;
+        if !meta.file_type().is_file() {
+            return Err(Error::other(format!("model shard {name} is not a regular file")));
+        }
+        if meta.len() == 0 {
+            return Err(Error::other(format!("model shard {name} is empty")));
+        }
+    }
+    if shards.is_empty() {
+        return Err(Error::other("model index has no weight shards"));
+    }
+    Ok(())
+}
 
-    for chunk in buf.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
+#[cfg(test)]
+mod tests {
+    use super::verify_shards;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("inkwell-download-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create fixture");
+        dir
+    }
+
+    #[test]
+    fn shard_verification_requires_present_non_empty_regular_files() {
+        let stage = fixture("shards");
+        let index = serde_json::json!({
+            "weight_map": {
+                "layer.0.weight": "model-00001.safetensors",
+                "layer.1.weight": "model-00001.safetensors",
+                "layer.2.weight": "model-00002.safetensors"
+            }
+        });
+        fs::write(stage.join("model.safetensors.index.json"), index.to_string()).expect("write index");
+        assert!(verify_shards(&stage).is_err(), "missing shards must fail");
+        fs::write(stage.join("model-00001.safetensors"), b"x").expect("write shard 1");
+        assert!(verify_shards(&stage).is_err(), "missing shard 2 must fail");
+        fs::write(stage.join("model-00002.safetensors"), b"").expect("write empty shard 2");
+        assert!(verify_shards(&stage).is_err(), "empty shard must fail");
+        fs::write(stage.join("model-00002.safetensors"), b"y").expect("write shard 2");
+        assert!(verify_shards(&stage).is_ok());
+        fs::remove_dir_all(&stage).expect("clean fixture");
+    }
+
+    #[test]
+    fn shard_verification_rejects_traversal_and_non_regular_shards() {
+        let stage = fixture("shards-unsafe");
+        for bad in ["../escape.safetensors", "/etc/passwd", "sub/../x.safetensors"] {
+            let index = serde_json::json!({ "weight_map": { "w": bad } });
+            fs::write(stage.join("model.safetensors.index.json"), index.to_string()).expect("write index");
+            assert!(verify_shards(&stage).is_err(), "unsafe shard {bad} must fail");
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        let target = stage.join("real.safetensors");
+        fs::write(&target, b"not empty").expect("write target");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, stage.join("link.safetensors")).expect("symlink shard");
+            let index = serde_json::json!({ "weight_map": { "w": "link.safetensors" } });
+            fs::write(stage.join("model.safetensors.index.json"), index.to_string()).expect("write index");
+            assert!(verify_shards(&stage).is_err(), "symlink shard must fail");
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(delta);
+        fs::create_dir(stage.join("dir.safetensors")).expect("create dir shard");
+        let index = serde_json::json!({ "weight_map": { "w": "dir.safetensors" } });
+        fs::write(stage.join("model.safetensors.index.json"), index.to_string()).expect("write index");
+        assert!(verify_shards(&stage).is_err(), "directory shard must fail");
+        let index = serde_json::json!({ "weight_map": { "w": "real.safetensors" } });
+        fs::write(stage.join("model.safetensors.index.json"), index.to_string()).expect("write index");
+        assert!(verify_shards(&stage).is_ok());
+        fs::remove_dir_all(&stage).expect("clean fixture");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sweep_keeps_locked_and_fresh_staging_dirs_and_removes_expired_unlocked() {
+        use super::{lock_staging_dir, sweep_stale_staging_dirs, STAGING_GRACE_SECS};
+        use std::time::{Duration, SystemTime};
+
+        let dir = fixture("sweep");
+        let make = |name: &str| {
+            let path = dir.join(name);
+            fs::create_dir(&path).expect("create stage dir");
+            path
+        };
+        let old = SystemTime::now() - Duration::from_secs(STAGING_GRACE_SECS * 4);
+        let age = |path: &std::path::Path| {
+            fs::File::open(path).expect("open dir").set_modified(old).expect("age dir");
+        };
+
+        // A live download holds the exclusive lock for its whole lifetime.
+        let locked = make("owner--locked.partial.101");
+        age(&locked);
+        let lock = lock_staging_dir(&locked).expect("lock staging dir");
+        let Some(lock) = lock else {
+            // Filesystems without directory locks (EOPNOTSUPP) make the sweep
+            // fail closed: the expired fixture must survive untouched.
+            sweep_stale_staging_dirs(&dir);
+            assert!(locked.exists(), "unsupported locking must retain the expired fixture");
+            fs::remove_dir_all(&dir).expect("clean fixture");
+            return;
+        };
+        // An unlocked directory is stale after the grace period, even when its
+        // PID suffix names a live process whose command line mentions inkwell.
+        let unlocked_live_pid = make(&format!("owner--livepid.partial.{}", std::process::id()));
+        age(&unlocked_live_pid);
+        let dead = make("owner--dead.partial.102");
+        age(&dead);
+        let fresh = make("owner--fresh.partial.102");
+
+        sweep_stale_staging_dirs(&dir);
+
+        assert!(locked.exists(), "locked active staging dir must survive regardless of age");
+        assert!(!unlocked_live_pid.exists(), "unlocked expired staging dir must be removed");
+        assert!(!dead.exists(), "expired unlocked staging dir must be removed");
+        assert!(fresh.exists(), "fresh staging dir must survive the grace period");
+
+        drop(lock);
+        sweep_stale_staging_dirs(&dir);
+        assert!(!locked.exists(), "expired staging dir must be removed after its owner exits");
+
+        fs::remove_dir_all(&dir).expect("clean fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enolck_lock_failure_stops_download_before_hf_and_cleans_stage() {
+        use super::{download_with, Preset};
+        use inkwell_core::ModelKind;
+        use std::io::Error;
+
+        let dir = fixture("enolck");
+        let preset = Preset {
+            repo: "owner/name",
+            disk_mib: 0,
+            index_sha256: "00",
+            kind: ModelKind::Inkling2Mini,
+        };
+        let err = download_with(&dir, &preset, |_| {
+            Err(Error::from_raw_os_error(libc::ENOLCK))
+        })
+        .expect_err("ENOLCK must stop the download instead of running hf unlocked");
+        assert_eq!(err.raw_os_error(), Some(libc::ENOLCK), "unexpected error: {err}");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .expect("read model dir")
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert!(leftovers.is_empty(), "failed lock must remove the staging dir, left: {leftovers:?}");
+        fs::remove_dir_all(&dir).expect("clean fixture");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_error_mapping_propagates_enolck_and_allows_unsupported_locking() {
+        use super::lock_error_outcome;
+        use std::io::Error;
+
+        let enolck = lock_error_outcome(Error::from_raw_os_error(libc::ENOLCK))
+            .expect_err("ENOLCK must propagate as a download error");
+        assert_eq!(enolck.raw_os_error(), Some(libc::ENOLCK));
+        for errno in [libc::EOPNOTSUPP, libc::ENOSYS] {
+            let outcome = lock_error_outcome(Error::from_raw_os_error(errno))
+                .unwrap_or_else(|e| panic!("errno {errno} must be treated as unsupported: {e}"));
+            assert!(outcome.is_none(), "errno {errno} must return Ok(None)");
         }
     }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        use std::fmt::Write as _;
-        let _ = write!(out, "{word:08x}");
-    }
-    out
 }
