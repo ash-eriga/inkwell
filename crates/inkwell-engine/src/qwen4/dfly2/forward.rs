@@ -75,7 +75,6 @@ pub(crate) fn draft_forward(
     t0: u32,
     pos: usize,
     kd: usize,
-    min_draft_prob: f64,
     mut sampling: Option<&mut Sampling<'_>>,
     proposals: &mut Vec<SampleDist>,
     drafts: &mut Vec<u32>,
@@ -286,9 +285,6 @@ pub(crate) fn draft_forward(
             prev = tok;
             if let Some(r) = &mut recent {
                 r.push(tok);
-            }
-            if min_draft_prob > 0.0 && proposals.last().is_some_and(|p| p.prob(tok) < min_draft_prob) {
-                break;
             }
         } else {
             glue::argmax_rows(

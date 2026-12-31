@@ -216,9 +216,7 @@ pub(crate) fn group_impl(e: &mut Engine, t0: u32, max_drafts: usize, mut samplin
         crate::qwen4::dfly2::draft_forward(
             e.dfly2.as_mut().expect("dfly2 drafter"), &e.w, &e.scratch, &e.plan,
             &mut e.ring, &e.gpu.streams.compute, &e.sess.tokens, t0, pos, kd,
-            // The DFly2 trunk already paid for every slot, so a low-probability
-            // early stop only drops useful verify rows.
-            0.0, sampling.as_mut(), &mut proposals, &mut drafts,
+            sampling.as_mut(), &mut proposals, &mut drafts,
         )?;
     }
     let mut rows_tokens = vec![t0];
