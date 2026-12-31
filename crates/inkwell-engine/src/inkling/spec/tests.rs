@@ -297,3 +297,80 @@ fn spec_mtp_and_ngram_bit_exact_parity() {
     eprintln!("[spec e2e] MTP VRAM (host markov_w1, shared scratch, F16 KV): {mtp_mib:.2} MiB");
     run_mode(&mut eng_mtp, "mtp", SpecMode::Mtp);
 }
+
+#[test]
+#[ignore = "loads /home/ash/models/inkling on GPU; run explicitly with --ignored"]
+fn spec_sampled_block_verify_ab() {
+    use inkwell_sampler::{Penalties, Rng, Sampler, SamplerScratch};
+
+    const N_GEN: usize = 128;
+    const PROMPTS: &[&str] = &[
+        "Write a concise Rust function that parses a CSV line with quoted fields and escaped quotes.",
+        "Explain how TCP congestion control balances throughput and packet loss in modern networks.",
+    ];
+    const SEEDS: &[u64] = &[42, 137];
+
+    let model_dir = startup_var("INKWELL_MODEL_DIR")
+        .unwrap_or_else(|_| "/home/ash/models/inkling".to_owned());
+    let mut eng = InklingEngine::load(Path::new(&model_dir), 4096).expect("load inkling");
+    let mode = eng.spec_cfg.mode;
+    eprintln!("[ink ab] spec mode={mode:?} max_k={}", eng.spec_cfg.max_k);
+    let sampler = Sampler { top_k: 20, top_p: 0.95, min_p: 0.0, temperature: 0.8 };
+    let penalties = Penalties { repeat: 1.0, frequency: 0.0, presence: 0.0, last_n: 0 };
+
+    for block_verify in [false, true] {
+        eng.block_verify = block_verify;
+        let label = if block_verify { "block" } else { "tokenwise" };
+        let mut tot_toks = 0usize;
+        let mut tot_rounds = 0usize;
+        let mut tot_accepted = 0usize;
+        let mut tot_ms = 0.0f64;
+        for &prompt in PROMPTS {
+            let prompt_ids = eng.tokenizer().encode(prompt);
+            let prefill_ids = &prompt_ids[..prompt_ids.len() - 1];
+            let seed_tok = prompt_ids[prompt_ids.len() - 1];
+            for &seed in SEEDS {
+                eng.reset();
+                eng.prefill(prefill_ids).expect("prefill");
+                let mut rng = Rng::new(seed);
+                let mut scratch = SamplerScratch::new(64);
+                let mut recent = prompt_ids.clone();
+                let mut cur = seed_tok;
+                let mut gen = 0usize;
+                let mut rounds = 0usize;
+                let mut accepted = 0usize;
+                let t0 = Instant::now();
+                while gen < N_GEN {
+                    let out = eng
+                        .step_speculative_sampled(
+                            cur, N_GEN - gen, &sampler, &penalties, &mut rng, &mut scratch, &recent,
+                        )
+                        .expect("step_speculative_sampled");
+                    assert!(!out.is_empty());
+                    rounds += 1;
+                    accepted += out.len() - 1;
+                    gen += out.len();
+                    cur = *out.last().expect("non-empty");
+                    recent.extend_from_slice(&out);
+                }
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                tot_toks += gen;
+                tot_rounds += rounds;
+                tot_accepted += accepted;
+                tot_ms += ms;
+                #[expect(clippy::cast_precision_loss, reason = "benchmark display")]
+                let tps = gen as f64 / (ms / 1000.0);
+                #[expect(clippy::cast_precision_loss, reason = "benchmark display")]
+                let acc_avg = accepted as f64 / rounds as f64;
+                eprintln!("[ink ab] {label:9} seed={seed:3} gen={gen} rounds={rounds:3} acc/rnd={acc_avg:.3} emit/rnd={:.3} ms={ms:.1} tok/s={tps:.2}", gen as f64 / rounds as f64);
+            }
+        }
+        #[expect(clippy::cast_precision_loss, reason = "benchmark display")]
+        let tot_tps = tot_toks as f64 / (tot_ms / 1000.0);
+        #[expect(clippy::cast_precision_loss, reason = "benchmark display")]
+        let tot_acc = tot_accepted as f64 / tot_rounds as f64;
+        #[expect(clippy::cast_precision_loss, reason = "benchmark display")]
+        let tot_emit = tot_toks as f64 / tot_rounds as f64;
+        eprintln!("[ink ab] SUMMARY {label:9}: toks={tot_toks} rounds={tot_rounds} acc/rnd={tot_acc:.4} emit/rnd={tot_emit:.4} total_ms={tot_ms:.1} tok/s={tot_tps:.2}");
+    }
+}

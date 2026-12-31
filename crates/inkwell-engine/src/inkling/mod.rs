@@ -109,6 +109,8 @@ pub struct InklingEngine {
     spec: Option<Box<spec::SpecState>>,
     /// Speculative decoding runtime configuration (`INKWELL_INK_SPEC*`).
     spec_cfg: mtp::InkSpecConfig,
+    /// Use exact block verification (Sun et al., Algorithm 2) for sampled spec decoding.
+    block_verify: bool,
     /// Host-side prompt-lookup n-gram drafter (`0 MiB` VRAM).
     ngram: ngram::NgramDrafter,
     /// Optional model drafter: DSpark MTP for `INKWELL_INK_SPEC=mtp|hybrid`,

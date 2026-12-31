@@ -317,6 +317,7 @@ impl Engine {
             drafts,
             mtp_adaptive: adaptive_dfly.then(|| mtp::Adaptive::new(drafts, fill_draws_per_row)),
             min_draft_prob: runtime.qwen4().mtp_policy.min_draft_prob,
+            block_verify: runtime.resources().block_verify,
             reclaim_mtp,
             prefill_rows,
             force_reject: inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.qwen4().mtp_policy.force_reject),

@@ -299,3 +299,16 @@ fn inkling_attn_dp4a_defaults_on_and_allows_opt_out() {
     assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
     assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
 }
+
+#[test]
+fn block_verify_defaults_on_and_allows_opt_out() {
+    let key = "INKWELL_BLOCK_VERIFY";
+    let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
+    assert!(defaults.resources().block_verify);
+    for (value, enabled) in [("0", false), ("1", true)] {
+        let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
+        assert_eq!(cfg.resources().block_verify, enabled);
+    }
+    assert!(RuntimeConfig::from_pairs([(key, "yes")]).expect_err("not a switch").to_string().contains(key));
+    assert_eq!(unknown_env_warnings_from([key]), Vec::<&str>::new());
+}

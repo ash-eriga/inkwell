@@ -331,7 +331,6 @@ impl InklingEngine {
         blob.extend_from_slice(&ws.msg_query);
         let glue_dev = up.upload(&f32_bytes(&blob))?;
         let ws = Box::new(Ws { glue_dev, ..ws });
-
         let sc = Self::alloc_scratch(max_ctx.max(cfg.swa as usize), &mut mem)?;
         let scratch_bytes = sc.1;
         let sc = sc.0;
@@ -453,6 +452,7 @@ impl InklingEngine {
             chunk,
             spec,
             spec_cfg,
+            block_verify: runtime.resources().block_verify,
             ngram: super::ngram::NgramDrafter::new(),
             mtp,
             model_dir: dir.to_path_buf(),

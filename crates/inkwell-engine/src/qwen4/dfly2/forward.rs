@@ -9,30 +9,14 @@ use inkwell_cuda::sys;
 use inkwell_sampler::SampleDist;
 
 use super::{CELL_BYTES, Dfly2, DH, EPS, FF, H, NKV, NH, N_LAYERS, SLOTS};
-use crate::qwen4::mtp::Sampling;
+use crate::qwen4::mtp::{can_gpu_topk, penalty_history, Sampling};
 use crate::qwen4::{bf16_to_f32, glue, ple, profile, step, weights::Weights, Plan, Scratch};
-
-fn penalty_history(s: &Sampling<'_>) -> Option<Vec<u32>> {
-    let p = s.penalties;
-    let repeat_on = p.repeat > 0.0 && (p.repeat - 1.0).abs() > f32::EPSILON;
-    (p.last_n != 0 && (repeat_on || p.frequency != 0.0 || p.presence != 0.0))
-        .then(|| s.recent[s.recent.len().saturating_sub(p.last_n)..].to_vec())
-}
 
 fn sample_row(s: &mut Sampling<'_>, logits: &mut Vec<f32>, history: Option<&[u32]>) -> SampleDist {
     if let Some(recent) = history {
         inkwell_sampler::apply_penalties(logits, recent, s.penalties);
     }
     s.sampler.distribution(logits, s.scratch)
-}
-
-fn can_gpu_topk(sampler: &inkwell_sampler::Sampler, vocab: usize) -> bool {
-    cfg!(not(feature = "host-glue"))
-        && sampler.top_k >= 1
-        && sampler.top_k <= 64
-        && sampler.top_k < vocab
-        && sampler.temperature.is_finite()
-        && sampler.temperature > 0.0
 }
 
 fn row_embed_f32(w: &Weights, tok: u32, out: &mut [f32; H]) -> Result<()> {
