@@ -54,7 +54,6 @@ impl InklingEngine {
         }
         taus
     }
-    pub(super) fn shift_swa_visit(&mut self, _v: usize, _swa_base: &mut usize, pos0: usize, _c: usize) -> Result<usize> { Ok(pos0) }
     pub(super) fn step_visit_plan(&mut self, layer: u32, pass: u32, loop_entered: &mut bool) -> Result<VisitPlan> {
         let mut loop_enter = false;
         let mut pass2_reset = None;

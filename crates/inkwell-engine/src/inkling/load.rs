@@ -439,7 +439,6 @@ impl InklingEngine {
             kv_hk_rot,
             kv_hv_rot,
             kv_pkv,
-            swa_base: 0,
             kv_cap: kv.kv_cap,
             kv_k: kv.kv_k,
             kv_v: kv.kv_v,

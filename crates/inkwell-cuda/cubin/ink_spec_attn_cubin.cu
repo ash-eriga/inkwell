@@ -141,6 +141,12 @@ __device__ __forceinline__ void b2_epilogue_g3(
     }
 }
 
+__device__ __forceinline__ int b2_ring_row(int row, int cap) {
+    if (cap <= 0) return row;
+    const int r = row % cap;
+    return r < 0 ? r + cap : r;
+}
+
 template <bool CHECK_SWA>
 __device__ __forceinline__ void b2_kernel_body(
         const void* __restrict__ K,
@@ -184,6 +190,7 @@ __device__ __forceinline__ void b2_kernel_body(
         }
     }
     const int shift = (CHECK_SWA && has_r1) ? (row0_1 - row0_0) : 0;
+    const int ring_cap = (CHECK_SWA && swa_win > 0 && k_s1 > 0) ? k_s2 / k_s1 : 0;
 
     const int tid = static_cast<int>(threadIdx.x);
     const int lane = tid & 31;
@@ -206,8 +213,8 @@ __device__ __forceinline__ void b2_kernel_body(
     const float* Bb1 = bias + static_cast<size_t>(r1) * b_bstride;
     float* Pb0 = part + static_cast<size_t>(r0) * part_bstride;
     float* Pb1 = part + static_cast<size_t>(r1) * part_bstride;
-    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2 + static_cast<size_t>(row0_0) * k_s1;
-    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2 + static_cast<size_t>(row0_0) * v_s1;
+    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2;
+    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2;
 
     if (w == 0) {
         *reinterpret_cast<float4*>(qs0 + 0 * SPEC_B2_HD + d0) = *reinterpret_cast<const float4*>(Qb0 + static_cast<size_t>(qbase + 0) * q_s2 + d0);
@@ -269,8 +276,9 @@ __device__ __forceinline__ void b2_kernel_body(
         const int j_both = has_r1 ? min(j1_0, j1_1) : j0;
         float kval[4] = {}, vval[4] = {}, knxt[4] = {}, vnxt[4] = {};
         if (j0 + w < j_end) {
-            ink::load4<ink::kF16>(Kh + static_cast<size_t>(j0 + w) * k_s1, lane, kval);
-            ink::load4<ink::kF16>(Vh + static_cast<size_t>(j0 + w) * v_s1, lane, vval);
+            const int row = b2_ring_row(row0_0 + j0 + w, ring_cap);
+            ink::load4<ink::kF16>(Kh + static_cast<size_t>(row) * k_s1, lane, kval);
+            ink::load4<ink::kF16>(Vh + static_cast<size_t>(row) * v_s1, lane, vval);
         }
         int j = j0 + w;
         (void)j_both;
@@ -344,8 +352,9 @@ __device__ __forceinline__ void b2_kernel_body(
         for (; j < j_end; j += nw) {
             const int jn = j + nw;
             if (jn < j_end) {
-                ink::load4<ink::kF16>(Kh + static_cast<size_t>(jn) * k_s1, lane, knxt);
-                ink::load4<ink::kF16>(Vh + static_cast<size_t>(jn) * v_s1, lane, vnxt);
+                const int row = b2_ring_row(row0_0 + jn, ring_cap);
+                ink::load4<ink::kF16>(Kh + static_cast<size_t>(row) * k_s1, lane, knxt);
+                ink::load4<ink::kF16>(Vh + static_cast<size_t>(row) * v_s1, lane, vnxt);
             }
             pair_step(kval, vval, kval, vval, j < j1_0, has_r1 && (j < j1_1), j);
 #pragma unroll
@@ -355,15 +364,18 @@ __device__ __forceinline__ void b2_kernel_body(
         uint2* sm_k = reinterpret_cast<uint2*>(sacc);
         uint2* sm_v = sm_k + 9 * 32;
         if (w == 0) {
-            sm_k[lane] = __ldcs(reinterpret_cast<const uint2*>(Kh + static_cast<size_t>(j0) * k_s1 + lane * 8));
-            sm_v[lane] = __ldcs(reinterpret_cast<const uint2*>(Vh + static_cast<size_t>(j0) * v_s1 + lane * 8));
+            const int row = b2_ring_row(row0_0 + j0, ring_cap);
+            sm_k[lane] = __ldcs(reinterpret_cast<const uint2*>(Kh + static_cast<size_t>(row) * k_s1 + lane * 8));
+            sm_v[lane] = __ldcs(reinterpret_cast<const uint2*>(Vh + static_cast<size_t>(row) * v_s1 + lane * 8));
         }
         for (int base = j0; base < j_end; base += 8) {
             const int cnt = min(8, j_end - base);
             for (int r = w; r < cnt; r += nw) {
-                const size_t jp = static_cast<size_t>(base + 1 + r);
-                sm_k[(1 + r) * 32 + lane] = __ldcs(reinterpret_cast<const uint2*>(Kh + jp * k_s1 + lane * 8));
-                sm_v[(1 + r) * 32 + lane] = __ldcs(reinterpret_cast<const uint2*>(Vh + jp * v_s1 + lane * 8));
+                const int row = b2_ring_row(row0_0 + base + 1 + r, ring_cap);
+                sm_k[(1 + r) * 32 + lane] = __ldcs(reinterpret_cast<const uint2*>(
+                    Kh + static_cast<size_t>(row) * k_s1 + lane * 8));
+                sm_v[(1 + r) * 32 + lane] = __ldcs(reinterpret_cast<const uint2*>(
+                    Vh + static_cast<size_t>(row) * v_s1 + lane * 8));
             }
             __syncthreads();
             for (int r = w; r < cnt; r += nw) {
@@ -381,9 +393,11 @@ __device__ __forceinline__ void b2_kernel_body(
             }
             __syncthreads();
             if (w == 0 && cnt == 8 && base + 8 < j_end) {
-                const size_t jp0 = static_cast<size_t>(base + 8);
-                sm_k[lane] = __ldcg(reinterpret_cast<const uint2*>(Kh + jp0 * k_s1 + lane * 8));
-                sm_v[lane] = __ldcg(reinterpret_cast<const uint2*>(Vh + jp0 * v_s1 + lane * 8));
+                const int row = b2_ring_row(row0_0 + base + 8, ring_cap);
+                sm_k[lane] = __ldcg(reinterpret_cast<const uint2*>(
+                    Kh + static_cast<size_t>(row) * k_s1 + lane * 8));
+                sm_v[lane] = __ldcg(reinterpret_cast<const uint2*>(
+                    Vh + static_cast<size_t>(row) * v_s1 + lane * 8));
             }
         }
     }

@@ -34,6 +34,14 @@ constexpr int SPEC_GQA_HD = 128;
 constexpr int SPEC_MIX_MAX_ROWS = 9;
 constexpr int SPEC_MIX_NPL = 72;
 
+// Physical row in a bounded sliding-window KV ring. `cap == 0` keeps the
+// linear full-attention layout unchanged.
+__device__ __forceinline__ int spec_ring_row(int row, int cap) {
+    if (cap <= 0) return row;
+    const int r = row % cap;
+    return r < 0 ? r + cap : r;
+}
+
 // ---------------------------------------------------------------------------
 // Shared Hadamard & bit-exact EXL3 decode helpers
 // ---------------------------------------------------------------------------
@@ -1410,8 +1418,9 @@ __global__ void __launch_bounds__(256) spec_attn_qkvr_prep_causal_b(
                 ob[static_cast<size_t>(nh) * hd + static_cast<size_t>(h) * hd + i] = y;
                 if (kdst) {
                     const int pos = pos_base + b;
-                    if (pos >= 0 && pos < kvcap)
-                        kdst[(static_cast<size_t>(h) * kvcap + pos) * hd + i] = __float2half(y);
+                    const int row = spec_ring_row(pos, kvcap);
+                    if (pos >= 0 && row < kvcap)
+                        kdst[(static_cast<size_t>(h) * kvcap + row) * hd + i] = __float2half(y);
                 }
             }
             __syncthreads();
@@ -1466,8 +1475,9 @@ __global__ void __launch_bounds__(256) spec_attn_qkvr_prep_causal_b(
                 *reinterpret_cast<float4*>(ob + static_cast<size_t>(nh + hkv) * hd + static_cast<size_t>(h) * hd + 4 * i) = r;
                 if (vdst) {
                     const int pos = pos_base + b;
-                    if (pos >= 0 && pos < kvcap) {
-                        __half* d = vdst + (static_cast<size_t>(h) * kvcap + pos) * hd + 4 * i;
+                    const int row = spec_ring_row(pos, kvcap);
+                    if (pos >= 0 && row < kvcap) {
+                        __half* d = vdst + (static_cast<size_t>(h) * kvcap + row) * hd + 4 * i;
                         d[0] = __float2half(r.x); d[1] = __float2half(r.y);
                         d[2] = __float2half(r.z); d[3] = __float2half(r.w);
                     }
@@ -1627,13 +1637,15 @@ __global__ void spec_attn_gqa3_exact_causal_b(
     }
     __syncthreads();
 
-    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2 + static_cast<size_t>(row0) * k_s1;
-    const size_t kstep = static_cast<size_t>(8) * k_s1;
+    const int ring_cap = (swa_win > 0 && k_s1 > 0) ? k_s2 / k_s1 : 0;
+    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2;
     for (int base = 0; base < n_kv; base += SPEC_V_TILE) {
         const int cnt = min(SPEC_V_TILE, n_kv - base);
-        const char* kj = Kh + static_cast<size_t>(base + w) * k_s1;
-        for (int r = w; r < cnt; r += 8, kj += kstep)
-            kvbuf[r][lane] = __ldcs(reinterpret_cast<const uint2*>(kj + lane * 8));
+        for (int r = w; r < cnt; r += 8) {
+            const int row = spec_ring_row(row0 + base + r, ring_cap);
+            kvbuf[r][lane] = __ldcs(reinterpret_cast<const uint2*>(
+                Kh + static_cast<size_t>(row) * k_s1 + lane * 8));
+        }
         __syncthreads();
         for (int r = w; r < cnt; r += 8) {
             const int j = base + r;
@@ -1728,13 +1740,14 @@ __global__ void spec_attn_gqa3_exact_causal_b(
     const float inv0 = 1.f / red[0][0], inv1 = 1.f / red[1][0], inv2 = 1.f / red[2][0];
 
     float acc0 = 0.f, acc1 = 0.f, acc2 = 0.f;
-    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2 + static_cast<size_t>(row0) * v_s1;
-    const size_t vstep = static_cast<size_t>(8) * v_s1;
+    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2;
     for (int base = 0; base < n_kv; base += SPEC_V_TILE) {
         const int cnt = min(SPEC_V_TILE, n_kv - base);
-        const char* vj = Vh + static_cast<size_t>(base + w) * v_s1;
-        for (int r = w; r < cnt; r += 8, vj += vstep)
-            kvbuf[r][lane] = __ldcs(reinterpret_cast<const uint2*>(vj + lane * 8));
+        for (int r = w; r < cnt; r += 8) {
+            const int row = spec_ring_row(row0 + base + r, ring_cap);
+            kvbuf[r][lane] = __ldcs(reinterpret_cast<const uint2*>(
+                Vh + static_cast<size_t>(row) * v_s1 + lane * 8));
+        }
         __syncthreads();
         if (tid < SPEC_GQA_HD) {
             for (int r = 0; r < cnt; ++r) {
@@ -1855,14 +1868,16 @@ __global__ void spec_attn_gqa3_exact_causal_b2(
     }
     __syncthreads();
 
-    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2 + static_cast<size_t>(row0_0) * k_s1;
-    const size_t kstep = static_cast<size_t>(8) * k_s1;
+    const int ring_cap = (swa_win > 0 && k_s1 > 0) ? k_s2 / k_s1 : 0;
+    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2;
     for (int base = 0; base < n_kv_max; base += SPEC_V_TILE_B2) {
         const int cnt = min(SPEC_V_TILE_B2, n_kv_max - base);
         const int load_cnt = cnt + shift;
-        const char* kj = Kh + static_cast<size_t>(base + w) * k_s1;
-        for (int r = w; r < load_cnt; r += 8, kj += kstep)
-            kvbuf[r][lane] = __ldcs(reinterpret_cast<const uint2*>(kj + lane * 8));
+        for (int r = w; r < load_cnt; r += 8) {
+            const int row = spec_ring_row(row0_0 + base + r, ring_cap);
+            kvbuf[r][lane] = __ldcs(reinterpret_cast<const uint2*>(
+                Kh + static_cast<size_t>(row) * k_s1 + lane * 8));
+        }
         __syncthreads();
         for (int r = w; r < cnt; r += 8) {
             const int j = base + r;
@@ -2058,14 +2073,15 @@ __global__ void spec_attn_gqa3_exact_causal_b2(
 
     float acc0[3] = {0.f, 0.f, 0.f};
     float acc1[3] = {0.f, 0.f, 0.f};
-    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2 + static_cast<size_t>(row0_0) * v_s1;
-    const size_t vstep = static_cast<size_t>(8) * v_s1;
+    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2;
     for (int base = 0; base < n_kv_max; base += SPEC_V_TILE_B2) {
         const int cnt = min(SPEC_V_TILE_B2, n_kv_max - base);
         const int load_cnt = cnt + shift;
-        const char* vj = Vh + static_cast<size_t>(base + w) * v_s1;
-        for (int r = w; r < load_cnt; r += 8, vj += vstep)
-            kvbuf[r][lane] = __ldcs(reinterpret_cast<const uint2*>(vj + lane * 8));
+        for (int r = w; r < load_cnt; r += 8) {
+            const int row = spec_ring_row(row0_0 + base + r, ring_cap);
+            kvbuf[r][lane] = __ldcs(reinterpret_cast<const uint2*>(
+                Vh + static_cast<size_t>(row) * v_s1 + lane * 8));
+        }
         __syncthreads();
         if (tid < SPEC_GQA_HD) {
             for (int r = 0; r < cnt; ++r) {
@@ -2100,6 +2116,7 @@ __global__ void spec_attn_gqa3_exact_causal_b2(
 
 // Causal batched split-K attention (4K/16K full-attn): exact match with
 // `ink_attn_splitw<false>` + `ink_attn_reduce` for every token b.
+template <bool RING>
 __global__ void __launch_bounds__(128) spec_attn_splitw_causal_b(
         const void* __restrict__ K,
         const void* __restrict__ V,
@@ -2144,8 +2161,11 @@ __global__ void __launch_bounds__(128) spec_attn_splitw_causal_b(
     const float* Qb = Q + static_cast<size_t>(b) * q_bstride;
     const float* Bb = bias + static_cast<size_t>(b) * b_bstride;
     float* Pb = part + static_cast<size_t>(b) * part_bstride;
-    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2 + static_cast<size_t>(row0) * k_s1;
-    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2 + static_cast<size_t>(row0) * v_s1;
+    const int ring_cap = (RING && swa_win > 0 && k_s1 > 0) ? k_s2 / k_s1 : 0;
+    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2
+        + (RING ? 0 : static_cast<size_t>(row0) * k_s1);
+    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2
+        + (RING ? 0 : static_cast<size_t>(row0) * v_s1);
 
     float qr[SPEC_MAX_QG][4] = {};
     float acc[SPEC_MAX_QG][4] = {};
@@ -2160,14 +2180,16 @@ __global__ void __launch_bounds__(128) spec_attn_splitw_causal_b(
 
     float kval[4] = {}, vval[4] = {}, knxt[4] = {}, vnxt[4] = {};
     if (j0 + w < j1) {
-        ink::load4<ink::kF16>(Kh + static_cast<size_t>(j0 + w) * k_s1, lane, kval);
-        ink::load4<ink::kF16>(Vh + static_cast<size_t>(j0 + w) * v_s1, lane, vval);
+        const int row = RING ? spec_ring_row(row0 + j0 + w, ring_cap) : (j0 + w);
+        ink::load4<ink::kF16>(Kh + static_cast<size_t>(row) * k_s1, lane, kval);
+        ink::load4<ink::kF16>(Vh + static_cast<size_t>(row) * v_s1, lane, vval);
     }
     for (int j = j0 + w; j < j1; j += nw) {
         const int jn = j + nw;
         if (jn < j1) {
-            ink::load4<ink::kF16>(Kh + static_cast<size_t>(jn) * k_s1, lane, knxt);
-            ink::load4<ink::kF16>(Vh + static_cast<size_t>(jn) * v_s1, lane, vnxt);
+            const int row = RING ? spec_ring_row(row0 + jn, ring_cap) : jn;
+            ink::load4<ink::kF16>(Kh + static_cast<size_t>(row) * k_s1, lane, knxt);
+            ink::load4<ink::kF16>(Vh + static_cast<size_t>(row) * v_s1, lane, vnxt);
         }
         float a[SPEC_MAX_QG] = {};
 #pragma unroll
@@ -2442,8 +2464,9 @@ __global__ void __launch_bounds__(128) spec_attn_splitw_causal_b2(
     const float* Bb1 = bias + static_cast<size_t>(r1) * b_bstride;
     float* Pb0 = part + static_cast<size_t>(r0) * part_bstride;
     float* Pb1 = part + static_cast<size_t>(r1) * part_bstride;
-    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2 + static_cast<size_t>(row0_0) * k_s1;
-    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2 + static_cast<size_t>(row0_0) * v_s1;
+    const int ring_cap = (swa_win > 0 && k_s1 > 0) ? k_s2 / k_s1 : 0;
+    const char* Kh = static_cast<const char*>(K) + static_cast<size_t>(hk) * k_s2;
+    const char* Vh = static_cast<const char*>(V) + static_cast<size_t>(hk) * v_s2;
 
     const float4 q0_0 = *reinterpret_cast<const float4*>(Qb0 + static_cast<size_t>(qbase + 0) * q_s2 + d0);
     const float4 q0_1 = *reinterpret_cast<const float4*>(Qb0 + static_cast<size_t>(qbase + 1) * q_s2 + d0);
@@ -2505,14 +2528,16 @@ __global__ void __launch_bounds__(128) spec_attn_splitw_causal_b2(
     if (!CHECK_SWA || shift == 0) {
         float kval[4] = {}, vval[4] = {}, knxt[4] = {}, vnxt[4] = {};
         if (j0 + w < j_end) {
-            ink::load4<ink::kF16>(Kh + static_cast<size_t>(j0 + w) * k_s1, lane, kval);
-            ink::load4<ink::kF16>(Vh + static_cast<size_t>(j0 + w) * v_s1, lane, vval);
+            const int row = spec_ring_row(row0_0 + j0 + w, ring_cap);
+            ink::load4<ink::kF16>(Kh + static_cast<size_t>(row) * k_s1, lane, kval);
+            ink::load4<ink::kF16>(Vh + static_cast<size_t>(row) * v_s1, lane, vval);
         }
         for (int j = j0 + w; j < j_end; j += nw) {
             const int jn = j + nw;
             if (jn < j_end) {
-                ink::load4<ink::kF16>(Kh + static_cast<size_t>(jn) * k_s1, lane, knxt);
-                ink::load4<ink::kF16>(Vh + static_cast<size_t>(jn) * v_s1, lane, vnxt);
+                const int row = spec_ring_row(row0_0 + jn, ring_cap);
+                ink::load4<ink::kF16>(Kh + static_cast<size_t>(row) * k_s1, lane, knxt);
+                ink::load4<ink::kF16>(Vh + static_cast<size_t>(row) * v_s1, lane, vnxt);
             }
             pair_step(kval, vval, kval, vval, j < j1_0, has_r1 && (j < j1_1), j);
 #pragma unroll
@@ -2525,15 +2550,18 @@ __global__ void __launch_bounds__(128) spec_attn_splitw_causal_b2(
         uint2* sm_k = reinterpret_cast<uint2*>(sacc);
         uint2* sm_v = sm_k + 9 * 32;
         if (w == 0) {
-            sm_k[lane] = __ldcs(reinterpret_cast<const uint2*>(Kh + static_cast<size_t>(j0) * k_s1 + lane * 8));
-            sm_v[lane] = __ldcs(reinterpret_cast<const uint2*>(Vh + static_cast<size_t>(j0) * v_s1 + lane * 8));
+            const int row = spec_ring_row(row0_0 + j0, ring_cap);
+            sm_k[lane] = __ldcs(reinterpret_cast<const uint2*>(Kh + static_cast<size_t>(row) * k_s1 + lane * 8));
+            sm_v[lane] = __ldcs(reinterpret_cast<const uint2*>(Vh + static_cast<size_t>(row) * v_s1 + lane * 8));
         }
         for (int base = j0; base < j_end; base += 8) {
             const int cnt = min(8, j_end - base);
             for (int r = w; r < cnt; r += nw) {
-                const size_t jp = static_cast<size_t>(base + 1 + r);
-                sm_k[(1 + r) * 32 + lane] = __ldcs(reinterpret_cast<const uint2*>(Kh + jp * k_s1 + lane * 8));
-                sm_v[(1 + r) * 32 + lane] = __ldcs(reinterpret_cast<const uint2*>(Vh + jp * v_s1 + lane * 8));
+                const int row = spec_ring_row(row0_0 + base + 1 + r, ring_cap);
+                sm_k[(1 + r) * 32 + lane] = __ldcs(reinterpret_cast<const uint2*>(
+                    Kh + static_cast<size_t>(row) * k_s1 + lane * 8));
+                sm_v[(1 + r) * 32 + lane] = __ldcs(reinterpret_cast<const uint2*>(
+                    Vh + static_cast<size_t>(row) * v_s1 + lane * 8));
             }
             __syncthreads();
             for (int r = w; r < cnt; r += nw) {
@@ -2552,9 +2580,11 @@ __global__ void __launch_bounds__(128) spec_attn_splitw_causal_b2(
             __syncthreads();
             // Reload boundary row `base + 8` from L2 (saves 4 live uint regs/thread).
             if (w == 0 && cnt == 8 && base + 8 < j_end) {
-                const size_t jp0 = static_cast<size_t>(base + 8);
-                sm_k[lane] = __ldcg(reinterpret_cast<const uint2*>(Kh + jp0 * k_s1 + lane * 8));
-                sm_v[lane] = __ldcg(reinterpret_cast<const uint2*>(Vh + jp0 * v_s1 + lane * 8));
+                const int row = spec_ring_row(row0_0 + base + 8, ring_cap);
+                sm_k[lane] = __ldcg(reinterpret_cast<const uint2*>(
+                    Kh + static_cast<size_t>(row) * k_s1 + lane * 8));
+                sm_v[lane] = __ldcg(reinterpret_cast<const uint2*>(
+                    Vh + static_cast<size_t>(row) * v_s1 + lane * 8));
             }
         }
     }
@@ -3332,10 +3362,17 @@ void inkwell_spec_attn_decode_split_causal_b2(
                          static_cast<unsigned>(n_kv_head * nsub),
                          static_cast<unsigned>(bsz));
         const size_t smw_fb = static_cast<size_t>(3 * SPEC_MAX_QG * SPEC_GQA_HD + 8 * SPEC_MAX_QG) * sizeof(float);
-        spec_attn_splitw_causal_b<<<gp_fb, dim3(128), smw_fb, st>>>(
-            k, v, q, q_bstride, bias, b_bstride, mask, part, part_bstride,
-            nh, n_kv_head, n_kv_cap, d_nkv0, d_swa_row0, swa_win,
-            k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
+        if (swa_win > 0) {
+            spec_attn_splitw_causal_b<true><<<gp_fb, dim3(128), smw_fb, st>>>(
+                k, v, q, q_bstride, bias, b_bstride, mask, part, part_bstride,
+                nh, n_kv_head, n_kv_cap, d_nkv0, d_swa_row0, swa_win,
+                k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
+        } else {
+            spec_attn_splitw_causal_b<false><<<gp_fb, dim3(128), smw_fb, st>>>(
+                k, v, q, q_bstride, bias, b_bstride, mask, part, part_bstride,
+                nh, n_kv_head, n_kv_cap, d_nkv0, d_swa_row0, swa_win,
+                k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
+        }
         spec_attn_reduce_causal_b<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(bsz), 1),
                                     128, 0, st>>>(
             part, part_bstride, mask, out, o_bstride,
@@ -3389,10 +3426,17 @@ void inkwell_spec_attn_decode_split_causal_b(
                   static_cast<unsigned>(bsz));
     const size_t smw = static_cast<size_t>(3 * SPEC_MAX_QG * SPEC_GQA_HD + 8 * SPEC_MAX_QG) * sizeof(float);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    spec_attn_splitw_causal_b<<<gp, dim3(128), smw, st>>>(
-        k, v, q, q_bstride, bias, b_bstride, mask, part, part_bstride,
-        nh, n_kv_head, n_kv_cap, d_nkv0, d_swa_row0, swa_win,
-        k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
+    if (swa_win > 0) {
+        spec_attn_splitw_causal_b<true><<<gp, dim3(128), smw, st>>>(
+            k, v, q, q_bstride, bias, b_bstride, mask, part, part_bstride,
+            nh, n_kv_head, n_kv_cap, d_nkv0, d_swa_row0, swa_win,
+            k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
+    } else {
+        spec_attn_splitw_causal_b<false><<<gp, dim3(128), smw, st>>>(
+            k, v, q, q_bstride, bias, b_bstride, mask, part, part_bstride,
+            nh, n_kv_head, n_kv_cap, d_nkv0, d_swa_row0, swa_win,
+            k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, qper, nsub);
+    }
     spec_attn_reduce_causal_b<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(bsz), 1),
                                 128, 0, st>>>(
         part, part_bstride, mask, out, o_bstride,

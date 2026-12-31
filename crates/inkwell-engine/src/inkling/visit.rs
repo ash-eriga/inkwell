@@ -4,6 +4,7 @@ use super::InklingEngine;
 use super::weights::erng;
 use super::staging::{ST_TAU, ST_NKV, ST_ARG, ST_KVOFF, ST_MIX, ST_MIX_SLICE};
 use super::scratch::swa_window_start;
+use super::swa::swa_ring_row;
 use super::helpers::FUSED_MOE;
 use super::profile::PROF_GPU;
 
@@ -131,7 +132,7 @@ impl InklingEngine {
             }
             self.stage.write_u32(ST_NKV, u32::try_from(n_kv).unwrap_or(u32::MAX));
             if is_swa {
-                let row0 = swa_window_start(pos as usize, n_kv) % self.kv_cap[kv_slot];
+                let row0 = swa_ring_row(swa_window_start(pos as usize, n_kv), self.kv_cap[kv_slot]);
                 self.stage.write_u32(ST_KVOFF, u32::try_from(row0).unwrap_or(u32::MAX));
             }
         }

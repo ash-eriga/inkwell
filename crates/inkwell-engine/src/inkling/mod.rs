@@ -90,7 +90,6 @@ pub struct InklingEngine {
     /// rows per sliding-window arena: `max_ctx`, or fewer when bounded
     /// absolute position of sliding-window row 0, always a multiple of 32;
     /// stays 0 unless a bounded arena has been compacted
-    swa_base: usize,
     kv_cap: Vec<usize>,
     kv_k: Vec<DeviceSlice>,
     kv_v: Vec<DeviceSlice>,
@@ -344,7 +343,6 @@ impl InklingEngine {
             sp.reset_adaptive();
         }
         self.pos = 0;
-        self.swa_base = 0;
         // Session boundary: age the expert LFU state so a previous prompt's
         // hot set cannot dominate eviction forever (matches the serial
         // pager's `decay_uses`). Residency itself is preserved.

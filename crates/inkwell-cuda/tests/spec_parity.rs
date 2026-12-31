@@ -24,6 +24,8 @@ mod refops;
 
 #[path = "spec_parity/attn_loopcd.rs"]
 mod attn_loopcd;
+#[path = "spec_parity/attn_swa_ring.rs"]
+mod attn_swa_ring;
 #[path = "spec_parity/exl3_moe.rs"]
 mod exl3_moe;
 #[path = "spec_parity/glue.rs"]

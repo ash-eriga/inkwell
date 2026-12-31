@@ -6,6 +6,7 @@ use super::profile::{T_HEAD, PROF_GPU, acc};
 use super::weights::{bf16_to_f32, erng, f32_bytes};
 use super::staging::{ST_ARG, ST_MIX, ST_MIX_SLICE, ST_VSCALAR, ST_VSLICE};
 use super::scratch::{position_fits_context, swa_window_start};
+use super::swa::swa_ring_row;
 use super::helpers::{FUSED_MOE, f32s, rms_ng};
 use super::residency::HostBacking;
 
@@ -312,7 +313,7 @@ impl InklingEngine {
             }
             self.stage.write_u32(vs + 4, u32::try_from(n_kv).unwrap_or(u32::MAX));
             if is_swa {
-                let row0 = swa_window_start(pos as usize, n_kv) % self.kv_cap[v];
+                let row0 = swa_ring_row(swa_window_start(pos as usize, n_kv), self.kv_cap[v]);
                 self.stage.write_u32(vs + 8, u32::try_from(row0).unwrap_or(u32::MAX));
             }
         }

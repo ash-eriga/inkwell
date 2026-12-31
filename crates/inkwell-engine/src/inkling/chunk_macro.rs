@@ -86,21 +86,19 @@ impl InklingEngine {
         layer: u32,
         pass: u32,
         plan: &VisitPlan,
-        swa_base_start: usize,
         tap_buf: Option<DeviceSlice>,
         vram_act: &MacroVramAct,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let layer_ix = layer as usize;
         let is_swa = !self.cfg.is_full_attn(layer);
         let msgs = pass >= 2;
         let need_bank = needed_bank_slots(layer_ix, msgs, plan);
         let tap_ix = tap_buf.and(match v { 5 => Some(0usize), 23 => Some(1), 41 => Some(2), _ => None });
-        let mut swa_base_v = swa_base_start;
         let sets = vram_sets(states.len());
         let batch = self.route_batch(sets && tap_ix.is_none(), states.len(), ch.c);
         for (ix, st) in states.iter_mut().enumerate() {
             let c = st.c;
-            let swa_row0_i = if is_swa { i32_of(self.shift_swa_visit(v, &mut swa_base_v, st.pos0, c)?)? } else { 0 };
+            let swa_row0_i = if is_swa { i32_of(st.pos0)? } else { 0 };
             if sets {
                 ch.select_set(ix);
             } else {
@@ -119,7 +117,7 @@ impl InklingEngine {
             self.fetch_route_out(ch, st, ix, batch.as_ref())?;
         }
         self.finish_route_out(batch.as_ref(), states, ch.c)?;
-        Ok(swa_base_v)
+        Ok(())
     }
 
     #[expect(clippy::too_many_arguments, reason = "per-visit Phase B MoE dispatch")]
@@ -416,7 +414,6 @@ impl InklingEngine {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<()> {
         let pos_start = self.pos;
-        let swa_base_start = self.swa_base;
         let chunk_lens: Vec<usize> = ids.chunks(ch.c).map(<[u32]>::len).collect();
         let vram_act = MacroVramAct::allocate(ch, &chunk_lens, macro_vram_act_enabled());
         let mut states = self.init_macro_states(ch.c, ids, pos_start, vram_act.plan.fcur_n_pinned)?;
@@ -441,13 +438,11 @@ impl InklingEngine {
         let loopcd = self.loopcd.as_ref().map(|s| (s.cfg.mode, s.cfg.reference, s.cfg.omega));
         let mut tap_alloc = super::scratch::OwnedAllocs::new();
         let tap_buf = if self.mtp.is_some() { Some(tap_alloc.alloc_f32(ch.c * EMB)?) } else { None };
-        let mut swa_base_final = swa_base_start;
         let run_res = (|| -> Result<()> {
             for (v, &(layer, pass)) in visits.iter().enumerate() {
                 self.check_prefill_cancelled(cancelled)?;
                 let plan = self.step_visit_plan(layer, pass, &mut loop_entered)?;
-                let swa_base_v = self.macro_phase_a(ch, &mut states, v, layer, pass, &plan, swa_base_start, tap_buf, &vram_act)?;
-                if !self.cfg.is_full_attn(layer) { swa_base_final = swa_base_v; }
+                self.macro_phase_a(ch, &mut states, v, layer, pass, &plan, tap_buf, &vram_act)?;
                 let next_layer = visits.get(v + 1).map(|&(l, _)| l as usize);
                 let is_last_layer_visit = !visits[v + 1..].iter().any(|&(l, _)| l == layer);
                 let vram_slabs = self.macro_phase_b(ch, &mut states, layer as usize, next_layer, is_last_layer_visit, cache, &vram_act)?;
@@ -480,7 +475,6 @@ impl InklingEngine {
         drop(vram_act);
         run_res?;
         sync_res?;
-        self.swa_base = swa_base_final;
         self.pos = pos_start + u32::try_from(ids.len()).map_err(|_| Error::Invalid("macro length overflow".into()))?;
         self.up.ring.reset();
         self.down.reset();
