@@ -74,6 +74,10 @@ pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> 
     if target.exists() { return Err(Error::other("checkpoint destination already exists")); }
     let stage = dir.join(format!("{slug}.partial.{}", std::process::id()));
     std::fs::create_dir(&stage)?;
+    // Hold an exclusive advisory lock on the staging directory for the whole
+    // download; the kernel releases it when this process exits, so a sweep can
+    // recognize live ownership without trusting PID or command-line identity.
+    let _stage_lock = lock_staging_dir(&stage)?;
     let result = (|| {
         // `hf` stays PATH-resolved on purpose: users install it with pipx, uv, or
         // a per-project venv, so pinning /usr/bin would break those setups. The
@@ -97,34 +101,64 @@ pub(crate) fn download(dir: &Path, preset: &Preset) -> std::io::Result<PathBuf> 
     result
 }
 
-/// Grace period before a staging directory with no live owner can be removed.
+/// Take the exclusive non-blocking lock that marks a staging directory as owned
+/// by a live download. Returns `Ok(None)` when the filesystem cannot lock
+/// directories; sweeps also fail closed there.
+#[cfg(unix)]
+fn lock_staging_dir(stage: &Path) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(stage)?;
+    // SAFETY: `file` owns a valid open directory descriptor for the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        return Ok(Some(file));
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENOLCK | libc::EOPNOTSUPP | libc::ENOSYS) => Ok(None),
+        _ => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_staging_dir(stage: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let _ = stage;
+    Ok(None)
+}
+
+/// Grace period before an unlocked staging directory can be removed.
 const STAGING_GRACE_SECS: u64 = 60;
 
 fn sweep_stale_staging_dirs(dir: &Path) {
     #[cfg(target_os = "linux")]
-    sweep_stale_staging_dirs_in(dir, Path::new("/proc"));
-    #[cfg(not(target_os = "linux"))]
-    let _ = dir;
-}
-
-#[cfg(target_os = "linux")]
-fn sweep_stale_staging_dirs_in(dir: &Path, proc_root: &Path) {
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             if !entry.file_type().is_ok_and(|kind| kind.is_dir()) { continue; }
             let name = entry.file_name();
             let Some((slug, pid)) = name.to_str().and_then(|v| v.rsplit_once(".partial.").or_else(|| v.rsplit_once(".old."))) else { continue; };
-            let Some(pid) = pid.parse::<u32>().ok().filter(|&n| n != 0) else { continue; };
-            if !slug.contains("--") { continue; }
-            // A recycled PID looks alive even though the original inkwell process
-            // is gone. Require both an elapsed grace period (so a just-spawned
-            // download is never raced) and confirmed non-ownership: either the
-            // PID is gone or its readable cmdline no longer names inkwell.
+            if !slug.contains("--") || pid.parse::<u32>().ok().is_none_or(|n| n == 0) { continue; }
+            // A long download can write inside subdirectories without touching
+            // the staging directory's mtime, so age only makes a directory
+            // eligible; holding the lock proves no live downloader owns it.
             if !staging_dir_expired(&entry) { continue; }
-            if process_may_be_inkwell_in(proc_root, pid) { continue; }
+            let Some(_lock) = try_lock_staging_dir(entry.path().as_path()) else { continue; };
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
+/// Acquire the staging lock for a sweep. `None` means the directory is still
+/// owned by a live download or its state cannot be determined; leave it alone.
+#[cfg(target_os = "linux")]
+fn try_lock_staging_dir(path: &Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: `file` owns a valid open directory descriptor for the call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return None;
+    }
+    Some(file)
 }
 
 #[cfg(target_os = "linux")]
@@ -134,32 +168,6 @@ fn staging_dir_expired(entry: &std::fs::DirEntry) -> bool {
             .duration_since(mtime)
             .is_ok_and(|age| age >= std::time::Duration::from_secs(STAGING_GRACE_SECS))
     })
-}
-
-#[cfg(target_os = "linux")]
-const INKWELL_CMDLINE: &[u8] = b"inkwell";
-
-#[cfg(target_os = "linux")]
-fn pid_confirmed_dead(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else { return true; };
-    if pid <= 0 { return true; }
-    // SAFETY: signal 0 only checks whether the process exists and is accessible.
-    if unsafe { libc::kill(pid, 0) } == 0 {
-        return false;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-}
-
-#[cfg(target_os = "linux")]
-fn process_may_be_inkwell_in(proc_root: &Path, pid: u32) -> bool {
-    match std::fs::read(proc_root.join(pid.to_string()).join("cmdline")) {
-        Ok(cmdline) => cmdline
-            .split(|&b| b == 0)
-            .any(|arg| arg.windows(INKWELL_CMDLINE.len()).any(|window| window == INKWELL_CMDLINE)),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => !pid_confirmed_dead(pid),
-        // Unreadable procfs entries (EACCES, EIO, etc.) do not prove the owner is gone.
-        Err(_) => true,
-    }
 }
 
 /// Verify every weight shard named by the curated index exists as a non-empty
@@ -264,10 +272,10 @@ mod tests {
         fs::remove_dir_all(&stage).expect("clean fixture");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
-    fn sweep_removes_only_expired_dirs_not_owned_by_inkwell() {
-        use super::{sweep_stale_staging_dirs, STAGING_GRACE_SECS};
+    fn sweep_keeps_locked_and_fresh_staging_dirs_and_removes_expired_unlocked() {
+        use super::{lock_staging_dir, sweep_stale_staging_dirs, STAGING_GRACE_SECS};
         use std::time::{Duration, SystemTime};
 
         let dir = fixture("sweep");
@@ -276,62 +284,35 @@ mod tests {
             fs::create_dir(&path).expect("create stage dir");
             path
         };
-        let dead_expired = make("owner--dead.partial.999999");
-        let fresh_dead = make("owner--fresh.partial.999999");
-        let live_expired = make(&format!("owner--live.partial.{}", std::process::id()));
         let old = SystemTime::now() - Duration::from_secs(STAGING_GRACE_SECS * 4);
-        for path in [&dead_expired, &live_expired] {
-            let handle = fs::File::open(path).expect("open dir");
-            handle.set_modified(old).expect("age dir");
-        }
-        let _ = fresh_dead;
+        let age = |path: &std::path::Path| {
+            fs::File::open(path).expect("open dir").set_modified(old).expect("age dir");
+        };
+
+        // A live download holds the exclusive lock for its whole lifetime.
+        let locked = make("owner--locked.partial.101");
+        age(&locked);
+        let lock = lock_staging_dir(&locked).expect("lock staging dir");
+        assert!(lock.is_some(), "directory locking is expected on local filesystems");
+        // An unlocked directory is stale after the grace period, even when its
+        // PID suffix names a live process whose command line mentions inkwell.
+        let unlocked_live_pid = make(&format!("owner--livepid.partial.{}", std::process::id()));
+        age(&unlocked_live_pid);
+        let dead = make("owner--dead.partial.102");
+        age(&dead);
+        let fresh = make("owner--fresh.partial.102");
 
         sweep_stale_staging_dirs(&dir);
 
-        assert!(!dead_expired.exists(), "expired dead-pid staging dir must be removed");
-        assert!(fresh_dead.exists(), "fresh dead-pid staging dir must survive the grace period");
-        assert!(live_expired.exists(), "staging dir owned by live inkwell must survive");
-        fs::remove_dir_all(&dir).expect("clean fixture");
-    }
+        assert!(locked.exists(), "locked active staging dir must survive regardless of age");
+        assert!(!unlocked_live_pid.exists(), "unlocked expired staging dir must be removed");
+        assert!(!dead.exists(), "expired unlocked staging dir must be removed");
+        assert!(fresh.exists(), "fresh staging dir must survive the grace period");
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn sweep_treats_unreadable_procfs_as_live_and_cleans_confirmed_dead_pid() {
-        use super::{sweep_stale_staging_dirs_in, STAGING_GRACE_SECS};
-        use std::time::{Duration, SystemTime};
-
-        let dir = fixture("sweep-procfs");
-        let fake_proc = fixture("fake-proc");
-        let my_pid = std::process::id();
-        // Use a directory at cmdline so std::fs::read fails with EISDIR even under root.
-        let unreadable_pid = 999_998u32;
-        fs::create_dir_all(fake_proc.join(unreadable_pid.to_string()).join("cmdline")).expect("create unreadable cmdline");
-
-        let dead_pid = 999_999u32;
-        let old = SystemTime::now() - Duration::from_secs(STAGING_GRACE_SECS * 4);
-        let make_expired = |name: &str| {
-            let path = dir.join(name);
-            fs::create_dir(&path).expect("create stage dir");
-            fs::File::open(&path).expect("open dir").set_modified(old).expect("age dir");
-            path
-        };
-        let missing_proc_live = make_expired(&format!("owner--nonproc.partial.{my_pid}"));
-        let unreadable_entry = make_expired(&format!("owner--unreadable.partial.{unreadable_pid}"));
-        let dead_expired = make_expired(&format!("owner--dead.partial.{dead_pid}"));
-
-        sweep_stale_staging_dirs_in(&dir, &fake_proc);
-
-        assert!(missing_proc_live.exists(), "live pid with ENOENT cmdline must survive");
-        assert!(unreadable_entry.exists(), "unreadable procfs entry must be treated as live");
-        assert!(!dead_expired.exists(), "confirmed dead pid with missing cmdline must be removed");
-
-        let recycled_proc = fake_proc.join(my_pid.to_string());
-        fs::create_dir_all(&recycled_proc).expect("create recycled proc dir");
-        fs::write(recycled_proc.join("cmdline"), b"other-tool\0--arg\0").expect("write non-inkwell cmdline");
-        sweep_stale_staging_dirs_in(&dir, &fake_proc);
-        assert!(!missing_proc_live.exists(), "readable non-inkwell cmdline must allow removal");
+        drop(lock);
+        sweep_stale_staging_dirs(&dir);
+        assert!(!locked.exists(), "expired staging dir must be removed after its owner exits");
 
         fs::remove_dir_all(&dir).expect("clean fixture");
-        fs::remove_dir_all(&fake_proc).expect("clean fake proc");
     }
 }
