@@ -3,6 +3,7 @@
 //! bounded min-heap over packed `(key, id)` words, so a 248k vocabulary is
 //! scanned exactly once and only the surviving candidates are touched again.
 
+mod constraint;
 mod full;
 mod distribution;
 mod scratch;
@@ -11,6 +12,7 @@ mod simd;
 #[cfg(test)]
 mod tests;
 
+pub use constraint::{LogitBias, TokenBitmask, TokenConstraint};
 use full::draw_full;
 pub use distribution::{SampleDist};
 use distribution::{apply_thresholds, draw, softmax_weights};
