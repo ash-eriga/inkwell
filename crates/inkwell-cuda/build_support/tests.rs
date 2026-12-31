@@ -100,7 +100,11 @@ fn nvcc_version_parser_and_arch_gate_work() {
     let err = validate_arches_for_cuda(&parse_arches("sm_61,sm_120").unwrap(), (12, 6)).unwrap_err();
     assert!(err.contains("sm_120") && err.contains("12.8") && err.contains("12.6"), "{err}");
     assert!(validate_arches_for_cuda(&parse_arches("sm_120").unwrap(), (12, 8)).is_ok());
-    assert!(validate_arches_for_cuda(&parse_arches("sm_90").unwrap(), (11, 8)).is_err());
+    let err = validate_arches_for_cuda(&parse_arches("sm_100").unwrap(), (12, 6)).unwrap_err();
+    assert!(err.contains("sm_100") && err.contains("12.8") && err.contains("12.6"), "{err}");
+    assert!(validate_arches_for_cuda(&parse_arches("sm_100").unwrap(), (12, 8)).is_ok());
+    assert!(validate_arches_for_cuda(&parse_arches("sm_90").unwrap(), (11, 8)).is_ok());
+    assert!(validate_arches_for_cuda(&parse_arches("sm_90").unwrap(), (11, 7)).is_err());
     assert!(validate_arches_for_cuda(&parse_arches("sm_89").unwrap(), (11, 7)).is_err());
     assert!(validate_arches_for_cuda(&parse_arches("sm_86").unwrap(), (11, 0)).is_err());
     assert!(validate_arches_for_cuda(&parse_arches("sm_80").unwrap(), (10, 2)).is_err());
