@@ -69,6 +69,7 @@ pub(super) fn run_with_checkpoint(
         e.plan.dfly_capture_abs = Some(pos0 + tokens.len() - 1);
         e.plan.dfly_capture_all = false;
         e.plan.dfly_sel_mask.set(0);
+        e.plan.dfly_compact.reset();
     }
     // the drafter's entry residual: the embedding broadcast at position 0,
     // otherwise the residual after the previous committed token (still in
@@ -85,6 +86,7 @@ pub(super) fn run_with_checkpoint(
         e.plan.dfly_capture_abs = None;
         e.plan.dfly_capture_all = false;
         e.plan.dfly_sel_mask.set(0);
+        e.plan.dfly_compact.reset();
     }
     result
 }
@@ -398,10 +400,11 @@ fn finish_head(e: &mut Engine, tokens: &[u32]) -> Result<Vec<f32>> {
     if let (Some(d), Some(target_pos)) = (e.dfly2.as_mut(), dfly_target) {
         super::dfly2::capture_tap(
             d, &e.plan, &e.scratch, &e.gpu.streams.compute, target_pos, 0,
-            super::MAX_ROWS,
+            super::MAX_ROWS, 0,
         )?;
     }
     e.plan.dfly_sel_mask.set(0);
+    e.plan.dfly_compact.reset();
     e.sess.tokens.extend_from_slice(tokens);
     e.sess.prefilled_until = e.sess.tokens.len();
     let last_res = e.read_res(0)?;

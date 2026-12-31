@@ -147,6 +147,20 @@ unsafe extern "C" {
         src_cells: i32,
         stream: cudaStream_t,
     );
+    pub(super) fn inkwell_dfly2_gather_nvfp4(
+        src: *const core::ffi::c_void,
+        ids: *const i32,
+        dst: *mut core::ffi::c_void,
+        n_ids: i32,
+        src_slots: i32,
+        stream: cudaStream_t,
+    );
+    pub(super) fn inkwell_dfly2_dequant_nvfp4_compact(
+        src: *const core::ffi::c_void,
+        dst: *mut core::ffi::c_void,
+        n_ids: i32,
+        stream: cudaStream_t,
+    );
     pub(super) fn inkwell_dfly2_split_qgate(
         qraw: *const f32,
         q: *mut f32,

@@ -4,9 +4,9 @@ use super::{check, dim, Error, Result, DeviceSlice, CudaStream};
 use super::ffi1::{
     inkwell_dfly2_add3, inkwell_dfly2_add_inplace, inkwell_dfly2_attn_batch,
     inkwell_dfly2_attn_combine, inkwell_dfly2_capture_fp16, inkwell_dfly2_capture_nvfp4,
-    inkwell_dfly2_cat2, inkwell_dfly2_conf_sigmoid, inkwell_dfly2_mtp_slot0,
-    inkwell_dfly2_norm_rope, inkwell_dfly2_rmsnorm_f16g, inkwell_dfly2_sigmoid,
-    inkwell_dfly2_split_qgate,
+    inkwell_dfly2_cat2, inkwell_dfly2_conf_sigmoid, inkwell_dfly2_dequant_nvfp4_compact,
+    inkwell_dfly2_gather_nvfp4, inkwell_dfly2_mtp_slot0, inkwell_dfly2_norm_rope,
+    inkwell_dfly2_rmsnorm_f16g, inkwell_dfly2_sigmoid, inkwell_dfly2_split_qgate,
 };
 
 /// Splits used by the batched drafter attention kernel.
@@ -192,6 +192,46 @@ pub fn capture_nvfp4(
         inkwell_dfly2_capture_nvfp4(
             src.as_const_ptr().cast::<core::ffi::c_void>(), ids.as_const_ptr().cast(), dst.as_ptr().cast(),
             nn, sc, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Copy selected NVFP4 target KV cells by resolved physical slot id into a
+/// contiguous compact immutable NVFP4 tap buffer (`576 B/cell`).
+pub fn gather_nvfp4(
+    src: &DeviceSlice, ids: &DeviceSlice, dst: &DeviceSlice, n_ids: usize, src_slots: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_dfly2_gather_nvfp4";
+    need(ctx, "src", src, src_slots * 576)?;
+    need(ctx, "ids", ids, n_ids * 4)?;
+    need(ctx, "dst", dst, n_ids * 576)?;
+    let (nn, ss) = (dim(ctx, "n_ids", n_ids)?, dim(ctx, "src_slots", src_slots)?);
+    // SAFETY: buffers were bounds-checked above.
+    unsafe {
+        inkwell_dfly2_gather_nvfp4(
+            src.as_const_ptr().cast::<core::ffi::c_void>(), ids.as_const_ptr().cast(), dst.as_ptr().cast(),
+            nn, ss, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Dequantize a contiguous compact NVFP4 tap buffer (`576 B/cell`) into the
+/// drafter's fp16 tap buffer (`2048 B/cell`).
+pub fn dequant_nvfp4_compact(
+    src: &DeviceSlice, dst: &DeviceSlice, n_ids: usize, stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "qwen4_dfly2_dequant_nvfp4_compact";
+    need(ctx, "src", src, n_ids * 576)?;
+    need(ctx, "dst", dst, n_ids * 2048)?;
+    let nn = dim(ctx, "n_ids", n_ids)?;
+    // SAFETY: buffers were bounds-checked above.
+    unsafe {
+        inkwell_dfly2_dequant_nvfp4_compact(
+            src.as_const_ptr().cast::<core::ffi::c_void>(), dst.as_ptr().cast(),
+            nn, stream.raw(),
         );
     }
     check(ctx)

@@ -129,6 +129,7 @@ pub(super) fn build_plan(
         dfly_capture_abs: None,
         dfly_capture_all: false,
         dfly_sel_mask: std::cell::Cell::new(0),
+        dfly_compact: super::dfly2::CompactTap::empty(),
     })
 }
 
@@ -139,6 +140,21 @@ impl Plan {
         let rows = MAX_ROWS + 1;
         for slot in &mut self.dfly_sel {
             *slot = perm.alloc(rows * 2056 * 4)?;
+        }
+        Ok(())
+    }
+
+    /// Allocate the immutable per-row compact NVFP4 tap buffer when `kv_ram`
+    /// can enter non-identity/wave mode (`seats < ctx_cap` or cache off).
+    pub(super) fn alloc_dfly_compact(&mut self, perm: &mut VramArena) -> Result<()> {
+        let Some(work) = self.kv_ram_work.as_ref() else {
+            return Ok(());
+        };
+        let seats = self.attn.iter().flatten()
+            .find_map(|a| a.kv_ram.as_ref().map(kv_ram::Layer::seats_len))
+            .unwrap_or(self.ctx_cap);
+        if seats < self.ctx_cap || !work.cache_enabled() {
+            self.dfly_compact.alloc(perm)?;
         }
         Ok(())
     }

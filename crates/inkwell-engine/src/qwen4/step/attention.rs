@@ -201,8 +201,19 @@ pub(super) fn full_attn_rows(
                 let at = (r - dense) * crate::qwen4::kv_ram::STRIDE;
                 Ok(selected[at..at + n].to_vec())
             }).collect::<Result<Vec<_>>>()?;
+            let attn_mode = if rows > crate::qwen4::MAX_ROWS {
+                crate::qwen4::kv_ram::Attention::Online
+            } else {
+                crate::qwen4::kv_ram::Attention::Split
+            };
+            let compact = &mut plan.dfly_compact;
+            let wave_cap = dfly_capture_slot
+                .filter(|_| compact.is_allocated() && (dfly_capture_all || dfly_capture_abs.is_some()))
+                .map(|q_idx| crate::qwen4::dfly2::WaveCapture {
+                    q_idx, abs_target: dfly_capture_abs, capture_all: dfly_capture_all, tap: compact,
+                });
             return work.attend(ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out,
-                &ctx.scratch.all("attn_batch"), &cells, if rows > crate::qwen4::MAX_ROWS { crate::qwen4::kv_ram::Attention::Online } else { crate::qwen4::kv_ram::Attention::Split }, ctx.ring, ctx.compute);
+                &ctx.scratch.all("attn_batch"), &cells, attn_mode, wave_cap, ctx.ring, ctx.compute);
         }
         if rows >= 16 && *ATTN_ONLINE.get_or_init(|| {
             inkwell_core::runtime_config::startup_var("INKWELL_Q4_ATTN_ONLINE_PF").as_deref() != Ok("0")
@@ -373,9 +384,15 @@ pub(super) fn full_attn_rows(
             }
         }
         let ram = layer.kv_ram.as_mut().expect("checked kv_ram");
+        let compact = &mut plan.dfly_compact;
+        let wave_cap = dfly_capture_slot
+            .filter(|_| compact.is_allocated() && (dfly_capture_all || dfly_capture_abs.is_some()))
+            .map(|q_idx| crate::qwen4::dfly2::WaveCapture {
+                q_idx, abs_target: dfly_capture_abs, capture_all: dfly_capture_all, tap: compact,
+            });
         return work.attend(
             ram, &layer.kv, pos0, &kk, &vv, &q, &gsig, &attn_out, &scratch, &ram_cells,
-            crate::qwen4::kv_ram::Attention::Split, ctx.ring, ctx.compute,
+            crate::qwen4::kv_ram::Attention::Split, wave_cap, ctx.ring, ctx.compute,
         );
     }
     if sparse > 0 {

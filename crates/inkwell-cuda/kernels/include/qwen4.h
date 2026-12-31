@@ -247,6 +247,10 @@ void inkwell_dfly2_capture_fp16(const void* src, const int* ids, void* dst, int 
                                 int src_cells, void* stream);
 void inkwell_dfly2_capture_nvfp4(const void* src, const int* ids, void* dst, int n_ids,
                                  int src_cells, void* stream);
+void inkwell_dfly2_gather_nvfp4(const void* src, const int* ids, void* dst, int n_ids,
+                                int src_slots, void* stream);
+void inkwell_dfly2_dequant_nvfp4_compact(const void* src, void* dst, int n_ids,
+                                         void* stream);
 void inkwell_dfly2_split_qgate(const float* qraw, float* q, float* gate,
                                int rows, int heads, int dh, void* stream);
 void inkwell_dfly2_sigmoid(float* x, int n, void* stream);

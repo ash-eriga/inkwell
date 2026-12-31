@@ -190,6 +190,18 @@ __global__ void __launch_bounds__(256) dfly2_capture_fp16_k(
     for (int i = static_cast<int>(threadIdx.x); i < 1024; i += 256) d[i] = __ldg(s + i);
 }
 
+__device__ __forceinline__ void dfly2_dequant_cell(
+        const unsigned char* __restrict__ cell, unsigned short* __restrict__ out, int tid) {
+    for (int idx = tid; idx < 512; idx += 256) {
+        const int head = idx >> 8;
+        const int d = idx & 255;
+        const float k = q4_nvfp4::load(cell, head, d, false);
+        const float v = q4_nvfp4::load(cell, head, d, true);
+        out[idx] = __half_as_ushort(__float2half_rn(k));
+        out[512 + idx] = __half_as_ushort(__float2half_rn(v));
+    }
+}
+
 // Dequantize selected target NVFP4 cells (576 B each, identity slot == cell)
 // into compact fp16 cells ([K 512 halfs][V 512 halfs]).
 __global__ void __launch_bounds__(256) dfly2_capture_nvfp4_k(
@@ -201,15 +213,39 @@ __global__ void __launch_bounds__(256) dfly2_capture_nvfp4_k(
     if (id < 0 || id >= src_cells) return;
     const unsigned char* cell = src + static_cast<size_t>(id) * q4_nvfp4::cell_bytes;
     unsigned short* out = dst + static_cast<size_t>(t) * 1024;
+    dfly2_dequant_cell(cell, out, static_cast<int>(threadIdx.x));
+}
+
+// Copy selected target NVFP4 cells (576 B = 36 uint4 each) by resolved
+// physical slot id into a compact immutable NVFP4 tap buffer.
+// Packs 4 cells per 256-thread block (64 threads/cell, 36 active).
+__global__ void __launch_bounds__(256) dfly2_gather_nvfp4_k(
+        const unsigned char* __restrict__ src, const int* __restrict__ ids,
+        unsigned char* __restrict__ dst, int n_ids, int src_slots) {
     const int tid = static_cast<int>(threadIdx.x);
-    for (int idx = tid; idx < 512; idx += 256) {
-        const int head = idx >> 8;
-        const int d = idx & 255;
-        const float k = q4_nvfp4::load(cell, head, d, false);
-        const float v = q4_nvfp4::load(cell, head, d, true);
-        out[idx] = __half_as_ushort(__float2half_rn(k));
-        out[512 + idx] = __half_as_ushort(__float2half_rn(v));
-    }
+    const int cell_in_blk = tid >> 6;
+    const int w = tid & 63;
+    const int t = static_cast<int>(blockIdx.x) * 4 + cell_in_blk;
+    if (t >= n_ids || w >= 36) return;
+    const int id = __ldg(ids + t);
+    if (id < 0 || id >= src_slots) return;
+    const uint4* s = reinterpret_cast<const uint4*>(
+        src + static_cast<size_t>(id) * q4_nvfp4::cell_bytes);
+    uint4* d = reinterpret_cast<uint4*>(
+        dst + static_cast<size_t>(t) * q4_nvfp4::cell_bytes);
+    d[w] = __ldg(s + w);
+}
+
+// Dequantize a contiguous compact NVFP4 tap buffer (576 B/cell) into the
+// drafter's fp16 tap cells ([K 512 halfs][V 512 halfs]).
+__global__ void __launch_bounds__(256) dfly2_dequant_nvfp4_k(
+        const unsigned char* __restrict__ src, unsigned short* __restrict__ dst,
+        int n_ids) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= n_ids) return;
+    const unsigned char* cell = src + static_cast<size_t>(t) * q4_nvfp4::cell_bytes;
+    unsigned short* out = dst + static_cast<size_t>(t) * 1024;
+    dfly2_dequant_cell(cell, out, static_cast<int>(threadIdx.x));
 }
 
 // q_proj output layout is [rows][heads][2][dh] = [q | gate] per head.
@@ -449,6 +485,24 @@ void inkwell_dfly2_capture_nvfp4(const void* src, const int* ids, void* dst,
         static_cast<cudaStream_t>(stream)>>>(
         static_cast<const unsigned char*>(src), ids, static_cast<unsigned short*>(dst),
         n_ids, src_cells);
+}
+
+void inkwell_dfly2_gather_nvfp4(const void* src, const int* ids, void* dst,
+                                int n_ids, int src_slots, void* stream) {
+    if (n_ids <= 0) return;
+    const unsigned blocks = static_cast<unsigned>((n_ids + 3) / 4);
+    dfly2_gather_nvfp4_k<<<blocks, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const unsigned char*>(src), ids, static_cast<unsigned char*>(dst),
+        n_ids, src_slots);
+}
+
+void inkwell_dfly2_dequant_nvfp4_compact(const void* src, void* dst,
+                                         int n_ids, void* stream) {
+    if (n_ids <= 0) return;
+    dfly2_dequant_nvfp4_k<<<static_cast<unsigned>(n_ids), 256, 0,
+        static_cast<cudaStream_t>(stream)>>>(
+        static_cast<const unsigned char*>(src), static_cast<unsigned short*>(dst),
+        n_ids);
 }
 
 void inkwell_dfly2_split_qgate(const float* qraw, float* q, float* gate,

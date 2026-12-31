@@ -22,7 +22,7 @@ mod safetensors;
 mod capture;
 mod forward;
 
-pub(super) use capture::capture_tap;
+pub(super) use capture::{capture_tap, capture_wave, CompactTap, WaveCapture};
 pub(super) use forward::draft_forward;
 
 pub const H: usize = 2048;
@@ -32,6 +32,10 @@ pub const NKV: usize = 2;
 pub const DH: usize = 256;
 pub const N_LAYERS: usize = 5;
 pub const SLOTS: usize = 8;
+/// Maximum speculative draft depth for DFly2's fixed-cost 8-slot trunk.
+pub const MAX_DRAFTS: usize = 3;
+/// Verify rows captured per DFly2 step (anchor + `MAX_DRAFTS` proposals).
+pub const TAP_ROWS: usize = MAX_DRAFTS + 1;
 pub const EPS: f32 = 1e-6;
 pub const QSA_LAYERS: [usize; 5] = [23, 27, 31, 35, 39];
 /// `QSA_TOP_POOLS * QSA_POOL + 3`: dense identity below, sparse above.
@@ -421,3 +425,6 @@ impl Dfly2 {
         self.weight_bytes
     }
 }
+
+#[cfg(test)]
+mod tests;
