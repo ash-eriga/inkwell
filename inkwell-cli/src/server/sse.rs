@@ -2,15 +2,23 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::Value;
 use super::types::UsageObj;
+
+/// Longest silence before an SSE keepalive comment (`: keepalive\n\n`) or
+/// Anthropic `ping`, shortened in tests so they need not wait seconds.
+pub(super) const KEEPALIVE_INTERVAL: Duration =
+    Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
 
 /// SSE writer that reuses one buffer instead of building a `String` per token.
 pub(super) struct SseStream {
     pub(super) buf: Vec<u8>,
     /// Set as soon as a write fails: the peer is gone, so stop generating.
     pub(super) cancel: Arc<AtomicBool>,
+    /// When the last SSE bytes were successfully written and flushed.
+    last_sent: Instant,
 }
 
 impl SseStream {
@@ -18,6 +26,7 @@ impl SseStream {
         Self {
             buf: Vec::with_capacity(512),
             cancel,
+            last_sent: Instant::now(),
         }
     }
 
@@ -25,6 +34,28 @@ impl SseStream {
     fn fail(&self) -> bool {
         self.cancel.store(true, Ordering::Relaxed);
         false
+    }
+
+    /// Write and flush `self.buf`, advancing `last_sent` on success.
+    fn write_buf(&mut self, stream: &mut TcpStream) -> bool {
+        if stream.write_all(&self.buf).and_then(|()| stream.flush()).is_err() {
+            return self.fail();
+        }
+        self.last_sent = Instant::now();
+        true
+    }
+
+    /// Whether the stream has been silent for at least [`KEEPALIVE_INTERVAL`].
+    pub(super) fn keepalive_due(&self) -> bool {
+        self.last_sent.elapsed() >= KEEPALIVE_INTERVAL
+    }
+
+    /// Write one SSE comment keepalive (`: keepalive\n\n`) and flush; `false`
+    /// on a dead socket.
+    pub(super) fn keepalive(&mut self, stream: &mut TcpStream) -> bool {
+        self.buf.clear();
+        self.buf.extend_from_slice(b": keepalive\n\n");
+        self.write_buf(stream)
     }
 
     /// Write one `data: <json>\n\n` event; `false` on a dead socket.
@@ -38,10 +69,7 @@ impl SseStream {
             return self.fail();
         }
         self.buf.extend_from_slice(b"\n\n");
-        if stream.write_all(&self.buf).is_err() {
-            return self.fail();
-        }
-        true
+        self.write_buf(stream)
     }
 
     /// Write one `event: <name>\ndata: <json>\n\n` event; `false` on a dead socket.
@@ -59,10 +87,7 @@ impl SseStream {
             return self.fail();
         }
         self.buf.extend_from_slice(b"\n\n");
-        if stream.write_all(&self.buf).is_err() {
-            return self.fail();
-        }
-        true
+        self.write_buf(stream)
     }
 
     /// Write one Anthropic `ping` keepalive.
@@ -74,10 +99,7 @@ impl SseStream {
     pub(super) fn done(&mut self, stream: &mut TcpStream) -> bool {
         self.buf.clear();
         self.buf.extend_from_slice(b"data: [DONE]\n\n");
-        if stream.write_all(&self.buf).is_err() {
-            return self.fail();
-        }
-        true
+        self.write_buf(stream)
     }
 }
 

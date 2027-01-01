@@ -4,7 +4,6 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -13,14 +12,10 @@ use crate::chat_template::{ToolCall, ToolProgress};
 use crate::server::admission::JobEvent;
 use crate::server::http::write_sse_headers;
 use crate::server::sse::{ReplyContext, SseStream};
-use crate::server::streaming::{log_stats, poll_job_event, JobPoll};
+use crate::server::streaming::{log_stats, wait_job_event, KeepaliveKind, StreamEventWait};
 
 use super::error_payload;
 use super::types::{input_usage, stop_reason, stop_sequence, tool_use_id};
-
-/// Longest silence before a `ping`, shortened in tests so they need not block
-/// a worker for seconds.
-const PING_INTERVAL: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 5_000 });
 
 /// Kind of the content block currently open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +172,7 @@ impl MessageStream<'_> {
 
 /// Stream one message as Messages API events, with `ping` keepalives whenever
 /// the worker is silent (queued, prefilling, or buffering a tool call).
-pub(super) fn stream_messages(
+pub(in crate::server) fn stream_messages(
     stream: &mut TcpStream,
     context: &ReplyContext<'_>,
     cancel: Arc<AtomicBool>,
@@ -196,27 +191,22 @@ pub(super) fn stream_messages(
         open: None,
         tool_calls: 0,
     };
-    let mut last_sent = Instant::now();
     loop {
-        let event = match poll_job_event(rx, message.stream, &message.sse.cancel) {
-            JobPoll::Event(event) => event,
-            JobPoll::Idle => {
-                if last_sent.elapsed() >= PING_INTERVAL {
-                    if !message.sse.ping(message.stream) {
-                        return;
-                    }
-                    last_sent = Instant::now();
-                }
-                continue;
-            }
-            JobPoll::Closed => break,
+        let event = match wait_job_event(
+            rx,
+            message.stream,
+            &mut message.sse,
+            KeepaliveKind::AnthropicPing,
+        ) {
+            StreamEventWait::Event(event) => event,
+            StreamEventWait::WriteFailed => return,
+            StreamEventWait::Closed => break,
         };
         match event {
             JobEvent::Chunk(chunk) => {
                 if !message.chunk(chunk) {
                     return;
                 }
-                last_sent = Instant::now();
             }
             JobEvent::Warmed(_) => {}
             JobEvent::Done(stats) => {

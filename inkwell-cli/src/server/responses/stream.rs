@@ -12,7 +12,7 @@ use crate::chat_template::{ToolCall, ToolProgress};
 use crate::server::admission::JobEvent;
 use crate::server::http::write_sse_headers;
 use crate::server::sse::{ReplyContext, SseStream};
-use crate::server::streaming::{log_stats, recv_job_event};
+use crate::server::streaming::{log_stats, wait_job_event, KeepaliveKind, StreamEventWait};
 
 use super::types::{finished_response, is_truncated, response_object, ItemKind, OutputItem};
 
@@ -194,7 +194,7 @@ impl ResponseStream<'_> {
 }
 
 /// Stream one response as Responses API events.
-pub(super) fn stream_responses(
+pub(in crate::server) fn stream_responses(
     stream: &mut TcpStream,
     context: &ReplyContext<'_>,
     cancel: Arc<AtomicBool>,
@@ -216,7 +216,17 @@ pub(super) fn stream_responses(
     if !response.begin() {
         return;
     }
-    while let Some(event) = recv_job_event(rx, response.stream, &response.sse.cancel) {
+    loop {
+        let event = match wait_job_event(
+            rx,
+            response.stream,
+            &mut response.sse,
+            KeepaliveKind::Comment,
+        ) {
+            StreamEventWait::Event(event) => event,
+            StreamEventWait::WriteFailed => return,
+            StreamEventWait::Closed => break,
+        };
         match event {
             JobEvent::Chunk(chunk) => {
                 if !response.chunk(chunk) {

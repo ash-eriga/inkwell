@@ -525,7 +525,7 @@ fn sse_chunks(response: &str) -> Vec<Value> {
 fn named_events(response: &str) -> Vec<(String, Value)> {
     response
         .split("\n\n")
-        .filter(|frame| !frame.is_empty())
+        .filter(|frame| !frame.is_empty() && !frame.starts_with(':'))
         .map(|frame| {
             let (name, data) = frame.split_once('\n').expect("event and data lines");
             let name = name.strip_prefix("event: ").expect("event line");

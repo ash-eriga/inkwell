@@ -74,19 +74,58 @@ pub(super) fn poll_job_event(
     }
 }
 
-/// Next event of a streaming reply, or `None` once either end is gone.
-pub(super) fn recv_job_event(
+/// How a streaming route keeps an otherwise silent SSE connection alive.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum KeepaliveKind {
+    /// SSE comment (`: keepalive\n\n`), ignored by compliant SSE parsers.
+    Comment,
+    /// Anthropic `ping` event (`event: ping\ndata: {"type":"ping"}\n\n`).
+    AnthropicPing,
+}
+
+/// Outcome of waiting for the next worker event on a streaming reply.
+#[derive(Debug)]
+pub(super) enum StreamEventWait {
+    /// The worker sent an event.
+    Event(JobEvent),
+    /// The client hung up or the worker closed before a terminal event.
+    Closed,
+    /// Writing a keepalive failed; `cancel` is already set and the socket is dead.
+    WriteFailed,
+}
+
+/// Next event of a streaming reply, emitting keepalives during silent waits
+/// (prefill, buffered tool calls, or suppressed chunks).
+pub(super) fn wait_job_event(
     rx: &mpsc::Receiver<JobEvent>,
-    stream: &TcpStream,
-    cancel: &AtomicBool,
-) -> Option<JobEvent> {
+    stream: &mut TcpStream,
+    sse: &mut SseStream,
+    keepalive: KeepaliveKind,
+) -> StreamEventWait {
     loop {
-        match poll_job_event(rx, stream, cancel) {
-            JobPoll::Event(event) => return Some(event),
+        if sse.keepalive_due() {
+            let ok = match keepalive {
+                KeepaliveKind::Comment => sse.keepalive(stream),
+                KeepaliveKind::AnthropicPing => sse.ping(stream),
+            };
+            if !ok {
+                return StreamEventWait::WriteFailed;
+            }
+        }
+        match poll_job_event(rx, stream, &sse.cancel) {
+            JobPoll::Event(event) => return StreamEventWait::Event(event),
             JobPoll::Idle => {}
-            JobPoll::Closed => return None,
+            JobPoll::Closed => return StreamEventWait::Closed,
         }
     }
+}
+
+/// End an SSE stream with an error payload and the terminal `[DONE]` sentinel.
+fn emit_stream_error(sse: &mut SseStream, stream: &mut TcpStream, status: u16, code: &str, message: &str) {
+    let _ = sse.event(stream, &error_payload(status, code, message));
+    // A terminal error still ends the stream explicitly: every other exit
+    // writes `[DONE]`, and a client reading to the sentinel would otherwise hang.
+    let _ = sse.done(stream);
 }
 
 /// Stream one chat completion as `chat.completion.chunk` events.
@@ -111,7 +150,12 @@ pub(super) fn stream_chat(
     }
     let mut streamed_tool_calls = 0usize;
     let mut tool_in_progress = false;
-    while let Some(event) = recv_job_event(rx, stream, &sse.cancel) {
+    loop {
+        let event = match wait_job_event(rx, stream, &mut sse, KeepaliveKind::Comment) {
+            StreamEventWait::Event(event) => event,
+            StreamEventWait::WriteFailed => return,
+            StreamEventWait::Closed => break,
+        };
         match event {
             JobEvent::Chunk(chunk) => {
                 // Match by reference so the delta can borrow the chunk's text.
@@ -136,10 +180,7 @@ pub(super) fn stream_chat(
                         if sse.event(stream, &context.chat_chunk(delta, None)) {
                             // OpenAI SSE has no retraction. Fail the turn rather than
                             // let a client execute a provisional call.
-                            let _ = sse.event(stream, &error_payload(
-                                500, "incomplete_tool_call", "generated tool call did not complete",
-                            ));
-                            let _ = sse.done(stream);
+                            emit_stream_error(&mut sse, stream, 500, "incomplete_tool_call", "generated tool call did not complete");
                         }
                         sse.cancel.store(true, Ordering::Relaxed);
                         return;
@@ -186,11 +227,7 @@ pub(super) fn stream_chat(
                 return;
             }
             JobEvent::Err { status, code, message } => {
-                let _ = sse.event(stream, &error_payload(status, code, &message));
-                // A terminal error still ends the stream explicitly: every other
-                // exit writes `[DONE]`, and a client reading to the sentinel
-                // would otherwise hang.
-                let _ = sse.done(stream);
+                emit_stream_error(&mut sse, stream, status, code, &message);
                 return;
             }
         }
@@ -198,15 +235,7 @@ pub(super) fn stream_chat(
     // The worker dropped its sender without a final event (shutdown, or a job
     // cancelled mid-reply). Ending a 200 stream silently leaves the client
     // waiting for tokens that will never come.
-    let _ = sse.event(
-        stream,
-        &error_payload(
-            503,
-            "service_unavailable",
-            "engine stopped before the reply completed",
-        ),
-    );
-    let _ = sse.done(stream);
+    emit_stream_error(&mut sse, stream, 503, "service_unavailable", "engine stopped before the reply completed");
 }
 
 /// A non-streaming reply, drained from the worker's events.
@@ -366,7 +395,12 @@ pub(super) fn stream_completion(
         return;
     }
     let mut sse = SseStream::new(cancel);
-    while let Some(event) = recv_job_event(rx, stream, &sse.cancel) {
+    loop {
+        let event = match wait_job_event(rx, stream, &mut sse, KeepaliveKind::Comment) {
+            StreamEventWait::Event(event) => event,
+            StreamEventWait::WriteFailed => return,
+            StreamEventWait::Closed => break,
+        };
         match event {
             JobEvent::Chunk(GenChunk::Content(text)) => {
                 if !sse.event(stream, &context.completion_chunk(&text, None)) {

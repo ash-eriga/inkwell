@@ -19,7 +19,7 @@ use crate::server::sse::ReplyContext;
 use crate::server::streaming::{collect_reply, log_stats, next_id, unix_secs, CollectedReply};
 use crate::server::types::{PromptKind, SamplingParams};
 use crate::server::validation::{parse_chat_tools, parse_effort_value, validate_model};
-use stream::stream_responses;
+pub(super) use stream::stream_responses;
 use types::{
     chat_messages, check_tool_choice, finished_response, is_truncated, ItemKind, OutputItem,
     ResponsesRequest,

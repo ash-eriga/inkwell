@@ -396,6 +396,9 @@ mod tests {
         let sizes = inkling_sizes();
         let mut cache = SmartMemory::new_packed("auto", 24, 128, &sizes).expect("packed");
         cache.reserve = 3072 * MIB;
+        // Clear host-sample state from `new_packed` so the assertions are deterministic on any machine.
+        cache.tier = None;
+        cache.exclusive_mode = false;
         let total = cache.slab.total_bytes();
         // Fits above the 3 GiB reserve without subtracting GROWTH_CUSHION -> inclusive.
         cache.update(&PressureSample { available: 3072 * MIB + total + 128 * MIB, ..PressureSample::default() });
@@ -427,6 +430,7 @@ mod tests {
         // Explicit byte cap below total forces exclusive regardless of free RAM.
         let mut capped = SmartMemory::new_packed("4096", 24, 128, &sizes).expect("capped");
         capped.reserve = 3072 * MIB;
+        capped.tier = None; capped.exclusive_mode = false;
         capped.update(&PressureSample { available: 16 * 1024 * MIB, ..PressureSample::default() });
         assert!(capped.is_exclusive_mode());
     }

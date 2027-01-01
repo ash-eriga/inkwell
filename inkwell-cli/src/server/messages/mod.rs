@@ -20,7 +20,7 @@ use crate::server::sse::ReplyContext;
 use crate::server::streaming::{collect_reply, log_stats, next_id, unix_secs};
 use crate::server::types::{PromptKind, SamplingParams};
 use crate::server::validation::validate_model;
-use stream::stream_messages;
+pub(super) use stream::stream_messages;
 use types::{
     chat_messages, input_usage, parse_tools, stop_reason, stop_sequence, thinking_effort,
     tool_use_id, MessagesRequest,
