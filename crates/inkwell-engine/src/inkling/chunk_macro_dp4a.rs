@@ -74,57 +74,6 @@ pub(super) fn moe_vram_slabs(ch: &ChunkScratch, count: usize) -> Vec<DeviceSlice
     out
 }
 
-/// GEMM work of an expert with `rows` routed rows, in 64-row tiles.
-fn tile_work(rows: usize) -> usize {
-    rows.div_ceil(64)
-}
-
-/// Spreads the experts that already sit in VRAM over the DMA steps of a visit.
-///
-/// A staged wave can only be overwritten once its kernels are done, so running
-/// all resident experts first leaves the copy engine idle as soon as both stage
-/// buffers are full. Instead, enough resident work runs ahead of each step to
-/// keep the compute stream busy for that step's share of the transfers.
-pub(super) struct HotFiller {
-    queue: Vec<usize>,
-    next: usize,
-    done: usize,
-    total: usize,
-    step: usize,
-    steps: usize,
-}
-
-impl HotFiller {
-    /// `queue` holds the resident experts and `steps` the number of DMA steps.
-    /// With `spread` unset everything runs before the first step.
-    pub(super) fn new(queue: Vec<usize>, pair_counts: &[usize; 128], steps: usize, spread: bool) -> Self {
-        let total = if spread { pair_counts.iter().map(|&n| tile_work(n)).sum() } else { usize::MAX };
-        Self { queue, next: 0, done: 0, total, step: 0, steps }
-    }
-
-    /// Resident experts to run before the step that computes `wave`.
-    pub(super) fn before_step(&mut self, wave: &[usize], pair_counts: &[usize; 128]) -> Vec<usize> {
-        self.step += 1;
-        let target = if self.total == usize::MAX {
-            usize::MAX
-        } else {
-            self.total * self.step / (self.steps + 1)
-        };
-        let first = self.next;
-        while self.next < self.queue.len() && self.done < target {
-            self.done += tile_work(pair_counts[self.queue[self.next]]);
-            self.next += 1;
-        }
-        self.done += wave.iter().map(|&e| tile_work(pair_counts[e])).sum::<usize>();
-        self.queue[first..self.next].to_vec()
-    }
-
-    /// Resident experts no step has taken.
-    pub(super) fn rest(&self) -> &[usize] {
-        &self.queue[self.next..]
-    }
-}
-
 /// Partition a wave into pooled `dp4a` experts and exact FP32 grouped-GEMV
 /// fallback experts. The fallback costs several launches and uploads per chunk
 /// while an extra tile in a row-table wave costs neither, so once the row

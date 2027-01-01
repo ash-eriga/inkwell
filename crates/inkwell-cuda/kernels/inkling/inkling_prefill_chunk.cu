@@ -1326,9 +1326,29 @@ __global__ void pf_wsum_kernel(const float* __restrict__ dn,
     const int t = blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= ncols) return;
+    // Accumulate the 8 routed experts in ascending expert id order so a chunk
+    // produces the same bits as macro-block prefill, which visits one expert
+    // at a time in that order.
+    const float* r = route + (size_t)t * 16;
+    int ord[8];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) ord[s] = s;
+#pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        const int key = ord[i];
+        const int kid = __float_as_int(r[8 + key]);
+        int j = i;
+        while (j > 0 && __float_as_int(r[8 + ord[j - 1]]) > kid) {
+            ord[j] = ord[j - 1];
+            --j;
+        }
+        ord[j] = key;
+    }
     float acc = 0.f;
-    for (int s = 0; s < 8; ++s) {
-        acc += route[(size_t)t * 16 + s] * dn[((size_t)t * 8 + s) * ncols + c];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int s = ord[i];
+        acc += r[s] * dn[((size_t)t * 8 + s) * ncols + c];
     }
     out[(size_t)t * ncols + c] = acc;
 }
