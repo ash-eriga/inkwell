@@ -110,75 +110,96 @@ fn control_for_marker(marker: &str) -> Option<InklingControl> {
         .find_map(|(control, text)| (*text == marker).then_some(*control))
 }
 
+/// Match a malformed object key at `i`: `""key:`, `""key":`, or `"key:` in
+/// key position (after `{` or `,` inside an object). Returns `(start, end, next_i)`.
+fn repaired_key_range(
+    chars: &[char],
+    i: usize,
+    in_object: &[bool],
+    prev: Option<char>,
+) -> Option<(usize, usize, usize)> {
+    let double = chars.get(i + 1) == Some(&'"');
+    let key_pos = in_object.last() == Some(&true) && matches!(prev, Some('{' | ','));
+    if !double && !key_pos {
+        return None;
+    }
+    let start = i + if double { 2 } else { 1 };
+    let mut end = start;
+    while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+        end += 1;
+    }
+    if end == start {
+        return None;
+    }
+    if chars.get(end) == Some(&':') {
+        Some((start, end, end + 1))
+    } else if double && chars.get(end) == Some(&'"') && chars.get(end + 1) == Some(&':') {
+        Some((start, end, end + 2))
+    } else {
+        None
+    }
+}
+
 /// Repair the recurring Inkling tool-JSON quote slips before giving up on a
-/// frame: a key with its closing quote moved to the opening (`""args:` instead
-/// of `"args":`), and literal double quotes left unescaped inside a string.
-fn repair_inkling_tool_payload(payload: &str) -> String {
-    let mut keys = String::with_capacity(payload.len());
+/// frame: a key with its closing quote moved to the opening or missing before
+/// `:` (`""args:` / `"args:` instead of `"args":`), and literal double quotes
+/// left unescaped inside a string.
+pub(super) fn repair_inkling_tool_payload(payload: &str) -> String {
     let chars: Vec<char> = payload.chars().collect();
+    let mut out = String::with_capacity(payload.len() + 8);
+    let (mut in_string, mut escaped) = (false, false);
+    let (mut in_object, mut last_non_ws) = (Vec::new(), None);
     let mut i = 0usize;
     while i < chars.len() {
-        if chars[i] == '"' && chars.get(i + 1) == Some(&'"') {
-            let start = i + 2;
-            let mut end = start;
-            while end < chars.len()
-                && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
-            {
-                end += 1;
-            }
-            if end > start && chars.get(end) == Some(&':') {
-                keys.push('"');
-                keys.extend(&chars[start..end]);
-                keys.push_str("\":");
-                i = end + 1;
-                continue;
-            }
-            if end > start && chars.get(end) == Some(&'"') && chars.get(end + 1) == Some(&':') {
-                keys.push('"');
-                keys.extend(&chars[start..end]);
-                keys.push_str("\":");
-                i = end + 2;
-                continue;
-            }
-        }
-        keys.push(chars[i]);
-        i += 1;
-    }
-
-    let chars: Vec<char> = keys.chars().collect();
-    let mut out = String::with_capacity(keys.len() + 8);
-    let mut in_string = false;
-    let mut escaped = false;
-    for (i, &ch) in chars.iter().enumerate() {
+        let ch = chars[i];
         if !in_string {
-            out.push(ch);
             if ch == '"' {
+                if let Some((start, end, next_i)) =
+                    repaired_key_range(&chars, i, &in_object, last_non_ws)
+                {
+                    out.push('"');
+                    out.extend(&chars[start..end]);
+                    out.push_str("\":");
+                    last_non_ws = Some(':');
+                    i = next_i;
+                    continue;
+                }
                 in_string = true;
             }
+            match ch {
+                '{' => in_object.push(true),
+                '[' => in_object.push(false),
+                '}' | ']' => {
+                    in_object.pop();
+                }
+                _ => {}
+            }
+            out.push(ch);
+            if !ch.is_whitespace() {
+                last_non_ws = Some(ch);
+            }
+            i += 1;
             continue;
         }
         if escaped {
             out.push(ch);
             escaped = false;
-            continue;
-        }
-        if ch == '\\' {
+        } else if ch == '\\' {
             out.push(ch);
             escaped = true;
-            continue;
-        }
-        if ch == '"' {
+        } else if ch == '"' {
             let next = chars[i + 1..].iter().copied().find(|c| !c.is_whitespace());
-            let closes = next.is_none_or(|c| matches!(c, ':' | ',' | '}' | ']'));
-            if closes {
+            if next.is_none_or(|c| matches!(c, ':' | ',' | '}' | ']')) {
                 out.push('"');
                 in_string = false;
+                last_non_ws = Some('"');
             } else {
                 out.push_str("\\\"");
             }
-            continue;
+        } else {
+            out.push(ch);
         }
-        out.push(ch);
+        i += 1;
     }
     out
 }

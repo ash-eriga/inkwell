@@ -678,6 +678,77 @@ fn inkling_tool_parser_repairs_swapped_quote_and_unescaped_quotes() {
 }
 
 #[test]
+fn inkling_tool_parser_repairs_missing_closing_key_quote() {
+    use super::stream::{InklingControl, repair_inkling_tool_payload};
+    const PAYLOAD: &str = r#"{"name":"bash","args:{"command":"ls -la && pwd"}}"#;
+    const REPAIRED: &str = r#"{"name":"bash","args":{"command":"ls -la && pwd"}}"#;
+    const COMMAND: &str = "ls -la && pwd";
+
+    assert_eq!(repair_inkling_tool_payload(PAYLOAD), REPAIRED);
+
+    let assert_call = |events: Vec<StreamEvent>| {
+        let calls: Vec<&ToolCall> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "expected one tool call: {events:?}");
+        assert_eq!(calls[0].name, "bash");
+        let args: serde_json::Value =
+            serde_json::from_str(&calls[0].arguments).expect("repaired arguments JSON");
+        assert_eq!(args["command"], serde_json::json!(COMMAND));
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                StreamEvent::Text(StreamChannel::Content, text)
+                    if text.contains("<|message_model|>")
+                        || text.contains("<|content_invoke_tool_json|>")
+            )),
+            "raw frame markers leaked into content: {events:?}"
+        );
+    };
+
+    // Native typed-control path (used by the CUDA backend).
+    let mut typed = InklingTextParser::new();
+    let mut events = typed.push_control(InklingControl::MessageModel);
+    events.extend(typed.push_data("bash"));
+    events.extend(typed.push_control(InklingControl::ContentInvokeToolJson));
+    events.extend(typed.push_data(PAYLOAD));
+    events.extend(typed.push_control(InklingControl::EndMessage));
+    events.extend(typed.push_control(InklingControl::ContentModelEndSampling));
+    assert_call(events);
+
+    // Text-marker path (fragmented decoded text).
+    let mut parser = InklingTextParser::new();
+    let mut events = parser.feed("<|message_model|>bash<|content_invoke_tool_json|>");
+    events.extend(parser.feed(&PAYLOAD[..19]));
+    events.extend(parser.feed(&PAYLOAD[19..]));
+    events.extend(parser.feed("<|end_message|><|content_model_end_sampling|>"));
+    events.extend(parser.finish());
+    assert_call(events);
+}
+
+#[test]
+fn inkling_tool_repair_preserves_colons_in_string_values() {
+    use super::stream::repair_inkling_tool_payload;
+    for payload in [
+        r#"{"command":"echo \"exit: $?\""}"#,
+        r#"{"name":"bash","args":{"command":"echo \"a, \\\"exit: $?\\\"\""}}"#,
+        r#"{"name":"bash","args":{"command":"echo \"{\\\"args:1}\""}}"#,
+        r#"{"name":"bash","args":{"tags":["ok", "exit:0"]}}"#,
+        r#"{"name":"bash","args":{"command":"echo \"exit: $?\""}}"#,
+    ] {
+        assert_eq!(repair_inkling_tool_payload(payload), payload, "{payload}");
+    }
+    assert_eq!(
+        repair_inkling_tool_payload(r#"{"name":"bash","args:{"command":"echo \"exit: $?\""}}"#),
+        r#"{"name":"bash","args":{"command":"echo \"exit: $?\""}}"#
+    );
+}
+
+#[test]
 fn bench_chat_template_render_cache() {
     let turns = 40usize;
     let mut messages = vec![msg("system", "You are a terse weather assistant.")];
