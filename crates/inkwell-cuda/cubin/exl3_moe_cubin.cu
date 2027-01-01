@@ -905,7 +905,9 @@ __global__ void __launch_bounds__(256) inkwell_exl3_gemv_batchf(const GemvSfBatc
             case 7:  ch2_run_impl<3, 1, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 8:  ch2_run_impl<4, 0, 0, false>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
             case 10: sgemv_run<5, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
-            case 12: sgemv_run<6, 0>(trel, tn, tn_i, tk_lo, tk_hi, xs, a0, a1); break;
+            // K=6 (kk==12) is routed to the runtime-linked kernel by
+            // `inkwell_dense_batchf_launch` so this kernel stays at STACK:0
+            // for `ch2/compact_sm61.py`.
             default: __trap();
         }
     }
@@ -1296,6 +1298,13 @@ extern "C" int inkwell_dense_sf_ch2_launch(const uint32_t* trel, const float* xh
 extern "C" int inkwell_dense_batchf_launch(const void* args, unsigned int total,
                                            void* stream) {
     if (g_ch2np.state != 1 || g_ch2np.fn_batchf == nullptr) return 0;
+    const GemvSfBatchArgs* ba = static_cast<const GemvSfBatchArgs*>(args);
+    if (ba == nullptr || ba->np < 0 || ba->np > GEMV_SF_BATCH_MAXP) return 0;
+    // The compacted sm_61 module omits case 12 (K=6) in gemv_batchf to keep
+    // its stack frame at 0 bytes; fall back to the runtime-linked kernel.
+    for (int i = 0; i < ba->np; ++i) {
+        if (ba->p[i].ka * 2 + ba->p[i].halfk == 12) return 0;
+    }
     void* kp[1] = {const_cast<void*>(args)};
     const CUresult r = cuLaunchKernel(g_ch2np.fn_batchf, total, 1, 1, 256, 1, 1,
                                       0, (CUstream)stream, kp, nullptr);
