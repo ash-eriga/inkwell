@@ -81,6 +81,7 @@ impl HostTierPager {
     }
 
     /// Enable the global exact-size coalescing byte arena covering `[0, capacity)`.
+    #[allow(dead_code, reason = "kept disabled on desktop after arena regression")]
     pub(crate) fn with_arena(mut self, capacity: usize) -> Self {
         self.arena = Some(crate::inkling_arena::GlobalArena::new(capacity, self.nsl.len()));
         self

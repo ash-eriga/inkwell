@@ -259,7 +259,7 @@ impl ExpertPool {
                     strides.clone(),
                     small_strides.clone(),
                     reg_off.clone(),
-                ).with_arena(cache_bytes);
+                ); // Static 2-tier 5:2 layout; global arena regressed decode via per-miss scan, fragmentation, and churn.
                 let paged = PagedHost::new(
                     md,
                     mem,
