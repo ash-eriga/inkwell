@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use inkwell_core::{Error, Result};
-use inkwell_cuda::{sys, CudaEvent, DeviceSlice};
+use inkwell_cuda::{sys, CudaEvent, CudaStream, DeviceSlice};
 use memmap2::Mmap;
 
 use super::super::scratch::{OwnedAllocs, OwnedPinned};
@@ -122,6 +122,90 @@ fn drop_file_cache(path: &Path) {
 }
 
 impl MtpDrafter {
+    /// Device bytes of the persistent context state (three layer rings plus
+    /// `tap_last`), for the checkpoint snapshot and load-time estimation.
+    pub(in crate::inkling) fn context_size_estimate(max_ctx: usize) -> usize {
+        (0..N_LAYERS)
+            .map(|l| {
+                let cap = if l == 1 { max_ctx.min(2048).max(WINDOW) } else { WINDOW };
+                2 * cap * NKV * HD * 2
+            })
+            .sum::<usize>()
+            + 4 * H * 4
+    }
+
+    /// Conservative load-time VRAM estimate for [`Self::load`]: exact KV and
+    /// scratch sizes plus the fixed DSpark EXL3 weight payload.
+    pub(in crate::inkling) fn vram_estimate(max_ctx: usize, max_b: usize, max_nb: usize) -> usize {
+        // 29 EXL3 projections in mtp.safetensors total 133,570,560 bytes.
+        const WEIGHT_BOUND: usize = 136 << 20;
+        let nb = max_nb.clamp(2, 8);
+        let words = 4 * FF.max(RNN_IN)
+            + 4 * 8 * FF.max(LOGITS_PAD / 8)
+            + 4096
+            + nb * (5 * H + 2 * NH * HD + 2 * NKV * HD + 3 * FF)
+            + 11 * H + 8 * NKV * HD + 6 * RANK + RNN_IN + LOGITS_PAD + 194
+            + 4 * max_b * H;
+        WEIGHT_BOUND + Self::context_size_estimate(max_ctx) + words * 4
+    }
+
+    fn context_planes(&self) -> impl Iterator<Item = &DeviceSlice> {
+        self.layers.iter().flat_map(|l| [&l.kc, &l.vc]).chain(std::iter::once(&self.tap_last))
+    }
+
+    /// Snapshot the persistent context state into host RAM.
+    pub(in crate::inkling) fn save_context(&self, stream: &CudaStream, out: &mut Vec<u8>) -> Result<()> {
+        out.resize(self.context_planes().map(DeviceSlice::len).sum(), 0);
+        let mut off = 0usize;
+        for plane in self.context_planes() {
+            let len = plane.len();
+            // SAFETY: `out` is sized to the sum of the plane lengths and the
+            // stream sync below completes every transfer before returning.
+            unsafe {
+                sys::memcpy_async(
+                    out.as_mut_ptr().add(off).cast(),
+                    plane.as_const_ptr().cast(),
+                    len,
+                    sys::MEMCPY_D2H,
+                    stream.raw(),
+                )?;
+            }
+            off += len;
+        }
+        stream.synchronize()
+    }
+
+    /// Restore a snapshot from [`Self::save_context`], aligning `ctx_pos` to `pos`.
+    pub(in crate::inkling) fn restore_context(
+        &mut self,
+        stream: &CudaStream,
+        data: &[u8],
+        pos: usize,
+    ) -> Result<()> {
+        if data.len() != self.context_planes().map(DeviceSlice::len).sum::<usize>() {
+            return Err(Error::Invalid("MTP context snapshot size mismatch".into()));
+        }
+        let mut off = 0usize;
+        for plane in self.context_planes() {
+            let len = plane.len();
+            // SAFETY: `data` is checked to cover all planes and the stream
+            // sync below completes every transfer before returning.
+            unsafe {
+                sys::memcpy_async(
+                    plane.as_ptr().cast(),
+                    data.as_ptr().add(off).cast(),
+                    len,
+                    sys::MEMCPY_H2D,
+                    stream.raw(),
+                )?;
+            }
+            off += len;
+        }
+        stream.synchronize()?;
+        self.ctx_pos = pos;
+        Ok(())
+    }
+
     /// Load `model_dir/mtp.safetensors` lazily onto `up`. Keeps `markov_w1`
     /// in host mmap and shares one EXL3 scratch buffer across all 29 weights.
     ///

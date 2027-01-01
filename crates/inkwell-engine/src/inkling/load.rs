@@ -267,7 +267,8 @@ impl InklingEngine {
         let pool_reserve_mib = rc.and_then(|cfg| cfg.resources().pool_reserve_mib).unwrap_or(1504);
         let free_vram = sys::device_info(0).map_or(0, |i| i.free_mem);
         let fp16_bytes = inkwell_core::inkling_kv_bytes(&cfg, max_ctx, prefill_chunk);
-        let kv_fmt = select_kv_format(kv_mode, fp16_bytes, free_vram, pool_reserve_mib << 20);
+        let post_kv = super::vram_plan::post_kv_bytes(&cfg, dir, &md, max_ctx, prefill_chunk, contrast, spec_cubin)?;
+        let kv_fmt = select_kv_format(kv_mode, fp16_bytes, free_vram, pool_reserve_mib << 20, post_kv);
         if kv_mode == InklingKvMode::Auto && kv_fmt == ink::KvFormat::K8V4 {
             let k8v4_bytes = inkwell_core::inkling_kv_bytes_k8v4(&cfg, max_ctx, prefill_chunk);
             eprintln!(

@@ -512,3 +512,180 @@ fn desktop_arena_parity_and_bench() {
     run_arm(&mut eng, "arena_v2", true);
     run_arm(&mut eng, "base_v2 ", false);
 }
+
+fn prefix_argmax(logits: &[f32]) -> u32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    u32::try_from(best_i).expect("vocab fits u32")
+}
+
+fn prefix_greedy_tokens(eng: &mut InklingEngine, logits: &[f32], count: usize) -> (Vec<u32>, usize) {
+    let mut out = Vec::with_capacity(count);
+    let mut cur = prefix_argmax(logits);
+    out.push(cur);
+    let mut max_step = 1usize;
+    while out.len() < count {
+        let step = eng
+            .step_speculative_greedy(cur, count - out.len())
+            .expect("speculative greedy step");
+        max_step = max_step.max(step.len());
+        for tok in step {
+            if out.len() == count {
+                break;
+            }
+            out.push(tok);
+            cur = tok;
+        }
+    }
+    (out, max_step)
+}
+
+fn fill_prompt(eng: &InklingEngine, base: &[u32], seed: &str, len: usize) -> Vec<u32> {
+    let mut out = base.to_vec();
+    let extra = eng.tokenizer().encode(seed);
+    assert!(!extra.is_empty());
+    while out.len() < len {
+        let need = len - out.len();
+        out.extend_from_slice(&extra[..need.min(extra.len())]);
+    }
+    out
+}
+
+#[test]
+#[ignore = "loads /home/ash/models/inkling on GPU; run with --ignored and INKWELL_KV=f16|k8v4"]
+fn spec_mtp_prefix_reuse_matches_cold_prefill() {
+    const N_GEN: usize = 24;
+    let model_dir = startup_var("INKWELL_MODEL_DIR")
+        .unwrap_or_else(|_| "/home/ash/models/inkling".to_owned());
+    let mut eng = InklingEngine::load(Path::new(&model_dir), 4096).expect("load inkling");
+    eprintln!(
+        "[prefix mtp] kv_fmt={:?} spec_mode={:?} auto={} drafter={}",
+        eng.kv_fmt, eng.spec_cfg.mode, eng.spec_cfg.auto, eng.mtp.is_some()
+    );
+    assert_eq!(eng.spec_cfg.mode, SpecMode::Mtp, "expected auto-MTP default; unset INKWELL_INK_SPEC");
+    assert!(eng.spec_cfg.auto, "MTP must be auto-selected when mtp.safetensors exists");
+    assert!(eng.mtp.is_some(), "auto-MTP drafter must be loaded");
+    let kv_env = startup_var("INKWELL_KV").unwrap_or_default().to_ascii_lowercase();
+    if matches!(kv_env.as_str(), "f16" | "fp16") {
+        assert_eq!(eng.kv_fmt, inkwell_cuda::inkling::KvFormat::F16, "INKWELL_KV=f16");
+    } else if kv_env == "k8v4" {
+        assert_eq!(eng.kv_fmt, inkwell_cuda::inkling::KvFormat::K8V4, "INKWELL_KV=k8v4");
+    }
+
+    let seed = "The quick brown fox jumps over the lazy dog while a careful engineer checks the KV cache alignment. ";
+    let tokenizer_seed = eng.tokenizer().encode(seed);
+    assert!(!tokenizer_seed.is_empty());
+    let mut turn1 = tokenizer_seed.clone();
+    while turn1.len() < 320 {
+        turn1.extend_from_slice(&tokenizer_seed);
+    }
+    turn1.truncate(320);
+    let suffix = "Please continue with a precise explanation of the next step and keep the answer concise. ";
+    let turn2 = fill_prompt(&eng, &turn1, suffix, 520);
+    let turn3 = fill_prompt(&eng, &turn2, suffix, 720);
+    let turn4 = fill_prompt(&eng, &turn3, suffix, 1320);
+    let mut divergent = turn1[..120].to_vec();
+    let other = "A completely different conversation about procedural macros, trait objects, and async runtimes. ";
+    divergent = fill_prompt(&eng, &divergent, other, 560);
+
+    // (label, prompt, prefilled tokens, warm prefill logits, warm greedy tokens)
+    let mut refs: Vec<(&'static str, Vec<u32>, usize, Vec<f32>, Vec<u32>)> = Vec::new();
+    eng.reset();
+    let (logits1, pref1) = eng.prefill_continuation(&turn1, &|| false).expect("turn1 prefill");
+    assert_eq!(pref1, turn1.len(), "turn1 is cold");
+    assert_eq!(eng.prefix_checkpoint_len(), turn1.len() - 1, "turn1 checkpoint");
+    let (toks1, max1) = prefix_greedy_tokens(&mut eng, &logits1, N_GEN);
+    assert!(max1 > 1, "auto-MTP did not draft during turn1 decode");
+    refs.push(("turn1-cold", turn1.clone(), pref1, logits1, toks1));
+
+    let boundary1 = turn1.len() - 1;
+    let (logits2, pref2) = eng.prefill_continuation(&turn2, &|| false).expect("turn2 prefill");
+    assert_eq!(pref2, turn2.len() - boundary1, "turn2 must reuse the turn1 checkpoint");
+    assert!(pref2 < turn2.len(), "turn2 cached tokens must be > 0");
+    assert_eq!(eng.mtp.as_ref().expect("mtp").ctx_pos(), eng.pos as usize, "turn2 MTP ctx_pos");
+    assert_eq!(eng.prefix_checkpoint_len(), turn2.len() - 1, "turn2 recapture");
+    let (toks2, max2) = prefix_greedy_tokens(&mut eng, &logits2, N_GEN);
+    assert!(max2 > 1, "auto-MTP did not draft during turn2 decode");
+    refs.push(("turn2-extension", turn2.clone(), pref2, logits2, toks2));
+
+    let boundary2 = turn2.len() - 1;
+    let (logits3, pref3) = eng.prefill_continuation(&turn3, &|| false).expect("turn3 prefill");
+    assert_eq!(pref3, turn3.len() - boundary2, "turn3 must reuse the turn2 checkpoint");
+    assert_eq!(eng.mtp.as_ref().expect("mtp").ctx_pos(), eng.pos as usize, "turn3 MTP ctx_pos");
+    let (toks3, _) = prefix_greedy_tokens(&mut eng, &logits3, N_GEN);
+    refs.push(("turn3-extension", turn3.clone(), pref3, logits3, toks3));
+
+    let boundary3 = turn3.len() - 1;
+    let (logits4, pref4) = eng.prefill_continuation(&turn4, &|| false).expect("turn4 wrapped prefill");
+    assert_eq!(pref4, turn4.len() - boundary3, "turn4 must reuse the turn3 checkpoint");
+    assert_eq!(eng.mtp.as_ref().expect("mtp").ctx_pos(), eng.pos as usize, "turn4 MTP ctx_pos");
+    let (toks4, _) = prefix_greedy_tokens(&mut eng, &logits4, N_GEN);
+    refs.push(("turn4-wrapped-ring", turn4.clone(), pref4, logits4, toks4));
+
+    // Force SWA ring wrap past the post-boundary slack, then retry turn4 so
+    // restore has to bring both the SWA rows and the MTP rings back.
+    let advance = fill_prompt(&eng, &turn1, suffix, 320);
+    let checkpoint4 = eng.prefix_checkpoint_len();
+    eng.prefill(&advance).expect("advance to overwrite wrapped SWA rows");
+    assert!(
+        checkpoint4 >= 1024 && eng.pos as usize > checkpoint4 + 256,
+        "test must exceed the wrapped SWA slack: checkpoint={checkpoint4} pos={}",
+        eng.pos
+    );
+    let (logits5, pref5) = eng.prefill_continuation(&turn4, &|| false).expect("turn4 retry prefill");
+    assert_eq!(pref5, 1, "retry of the checkpointed prompt replays one token");
+    assert_eq!(eng.mtp.as_ref().expect("mtp").ctx_pos(), eng.pos as usize, "retry MTP ctx_pos");
+    let (toks5, max5) = prefix_greedy_tokens(&mut eng, &logits5, N_GEN);
+    assert!(max5 > 1, "auto-MTP did not draft during wrapped-ring retry decode");
+    refs.push(("turn4-wrapped-ring-retry", turn4.clone(), pref5, logits5, toks5));
+
+    let (logits6, pref6) = eng.prefill_continuation(&divergent, &|| false).expect("divergent prefill");
+    assert_eq!(pref6, divergent.len(), "divergent suffix must prefill cold");
+    assert_eq!(eng.mtp.as_ref().expect("mtp").ctx_pos(), eng.pos as usize, "divergent MTP ctx_pos");
+    let (toks6, _) = prefix_greedy_tokens(&mut eng, &logits6, N_GEN);
+    refs.push(("divergent-suffix", divergent.clone(), pref6, logits6, toks6));
+
+    // Reset clears both the checkpoint and drafter position.
+    eng.reset();
+    assert_eq!(eng.prefix_checkpoint_len(), 0, "reset must invalidate the checkpoint");
+    let (logits7, pref7) = eng.prefill_continuation(&turn2, &|| false).expect("post-reset prefill");
+    assert_eq!(pref7, turn2.len(), "post-reset prefill must be cold");
+    assert_eq!(eng.mtp.as_ref().expect("mtp").ctx_pos(), eng.pos as usize, "post-reset MTP ctx_pos");
+    let (toks7, _) = prefix_greedy_tokens(&mut eng, &logits7, N_GEN);
+    refs.push(("post-reset", turn2.clone(), pref7, logits7, toks7));
+
+    for (label, ids, prefilled, warm_logits, warm_tokens) in &refs {
+        eng.reset();
+        let (cold_logits, cold_prefilled) = eng
+            .prefill_continuation(ids, &|| false)
+            .unwrap_or_else(|e| panic!("{label}: cold prefill failed: {e}"));
+        assert_eq!(cold_prefilled, ids.len(), "{label}: cold prefill must not reuse");
+        assert_eq!(warm_logits.len(), cold_logits.len(), "{label}: logits length");
+        let mut max_diff = 0f32;
+        for (warm, cold) in warm_logits.iter().zip(&cold_logits) {
+            assert!(warm.is_finite() && cold.is_finite(), "{label}: non-finite logits");
+            max_diff = max_diff.max((warm - cold).abs());
+        }
+        assert_eq!(
+            prefix_argmax(warm_logits),
+            prefix_argmax(&cold_logits),
+            "{label}: warm vs cold argmax differs (max abs logit diff {max_diff})"
+        );
+        let (cold_tokens, _) = prefix_greedy_tokens(&mut eng, &cold_logits, N_GEN);
+        assert_eq!(
+            warm_tokens, &cold_tokens,
+            "{label}: warm-prefix greedy tokens diverged from cold prefill (max abs logit diff {max_diff})"
+        );
+        eprintln!(
+            "[prefix mtp] PASS {label}: cached={} prefilled={} greedy={N_GEN}/{N_GEN} exact max_logit_diff={max_diff:.3e}",
+            ids.len() - prefilled,
+            prefilled
+        );
+    }
+}

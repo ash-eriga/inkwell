@@ -222,6 +222,41 @@ impl SpecState {
         Ok(Self { bytes, ..st })
     }
 
+    /// Device bytes [`Self::alloc`] requests, without touching the device.
+    pub(in crate::inkling) fn size_estimate(
+        max_b: usize,
+        max_ctx: usize,
+        n_visits: usize,
+        has_loopcd: bool,
+        has_ref_logits: bool,
+    ) -> usize {
+        if !(2..=SPEC_MAX_B).contains(&max_b) {
+            return 0;
+        }
+        let max_u = 8 * max_b;
+        let max_c = 8 * max_b;
+        let out_bstride = 5504 + 24 * (max_ctx + max_b);
+        let nchunks = if max_ctx + max_b <= 4096 {
+            (max_ctx + max_b).div_ceil(128).max(8)
+        } else {
+            (max_ctx + max_b).div_ceil(256).max(32)
+        };
+        let mut w = max_ctx + max_b + 2;
+        w += max_b * 8 * (3072 + 1024 + 1024 + 384 + 3072 + 2304) + 6 * 512;
+        w += 128 * 2 * max_u;
+        if has_ref_logits { w += max_b * LOGITS_PAD + max_b; }
+        if has_loopcd { w += 33 * max_b * EMB; }
+        w += n_visits * ((max_b - 1) * 3 * EMB * 2 + (max_b - 1) * 6 * 1024);
+        w += 10 * max_b * EMB + 32 * max_b * EMB + 6 * max_b * EMB + max_b * 4 * EMB;
+        w += max_b * (256 + 3072 * 2 + 64 + 5 * 3072 + out_bstride + 5 * EMB + 3072 + EMB * 2
+            + 24 * nchunks * 130 + 16 + 2 + LOGITS_PAD);
+        w += 2 + n_visits + max_b + max_c * 6 + 1 + max_u + max_u + 1 + 12 + 12 * max_u;
+        w += max_c * EMB * 2 + max_c * 1152 * 3 + max_c * EMB;
+        let bytes = max_u.max(256) + (max_u * 80).max(256) + (max_u * 72).max(256)
+            + (max_u * 6).max(256);
+        w * 4 + bytes
+    }
+
     fn total_bytes(&self) -> usize {
         let mut s = self.cur.len() + self.fcur.len() + self.fcur_n.len() + self.prelude.len()
             + self.in0.len() + self.in1.len() + self.in2.len() + self.wo_out.len()

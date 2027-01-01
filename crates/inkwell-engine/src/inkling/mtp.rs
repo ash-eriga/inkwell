@@ -118,6 +118,31 @@ impl Drafter {
         }
     }
 
+    /// Host snapshot size of the persistent drafter context (`ctx_pos` is
+    /// restored explicitly to the checkpoint boundary).
+    pub(in crate::inkling) fn save_context(
+        &self,
+        stream: &CudaStream,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        match self {
+            Self::Mtp(d) => d.save_context(stream, out),
+            Self::DFlash2(d) => d.save_context(stream, out),
+        }
+    }
+
+    pub(in crate::inkling) fn restore_context(
+        &mut self,
+        stream: &CudaStream,
+        data: &[u8],
+        pos: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Mtp(d) => d.restore_context(stream, data, pos),
+            Self::DFlash2(d) => d.restore_context(stream, data, pos),
+        }
+    }
+
     /// Append `n_rows` committed tap rows (decode steps and prefill chunks).
     pub(in crate::inkling) fn ctx_append(
         &mut self,

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use inkwell_core::{Error, Result};
 use inkwell_cuda::inkling::spec::{DflashQ4, DFLASH_MAX_ROWS as ROWS, DFLASH_TOPK_PARTS};
-use inkwell_cuda::{sys, DeviceSlice};
+use inkwell_cuda::{sys, CudaStream, DeviceSlice};
 use memmap2::Mmap;
 
 use super::super::mtp::{StFile, LOGITS_PAD};
@@ -257,6 +257,75 @@ fn codebook_off(st: &StFile, name: &str) -> Result<usize> {
 }
 
 impl DFlashDrafter {
+    /// Device bytes of the persistent per-layer context rings.
+    pub(in crate::inkling) fn context_size_estimate(max_ctx: usize) -> usize {
+        N_LAYERS * 2 * ring_cap(max_ctx) * NKV * HD * 2
+    }
+
+    /// Conservative load-time VRAM estimate for [`Self::load`].
+    pub(in crate::inkling) fn vram_estimate(max_ctx: usize, max_b: usize, _max_nb: usize) -> usize {
+        const WEIGHT_BOUND: usize = 236 << 20;
+        const SCRATCH_BOUND: usize = 16 << 20;
+        WEIGHT_BOUND + SCRATCH_BOUND + Self::context_size_estimate(max_ctx) + 4 * max_b * H * 4
+    }
+
+    fn context_planes(&self) -> impl Iterator<Item = &DeviceSlice> {
+        self.layers.iter().flat_map(|l| [&l.kc, &l.vc])
+    }
+
+    /// Snapshot the persistent context rings into host RAM.
+    pub(in crate::inkling) fn save_context(&self, stream: &CudaStream, out: &mut Vec<u8>) -> Result<()> {
+        out.resize(self.context_planes().map(DeviceSlice::len).sum(), 0);
+        let mut off = 0usize;
+        for plane in self.context_planes() {
+            let len = plane.len();
+            // SAFETY: `out` covers every plane and the sync below completes
+            // all transfers before returning.
+            unsafe {
+                sys::memcpy_async(
+                    out.as_mut_ptr().add(off).cast(),
+                    plane.as_const_ptr().cast(),
+                    len,
+                    sys::MEMCPY_D2H,
+                    stream.raw(),
+                )?;
+            }
+            off += len;
+        }
+        stream.synchronize()
+    }
+
+    /// Restore a snapshot from [`Self::save_context`], aligning `ctx_pos` to `pos`.
+    pub(in crate::inkling) fn restore_context(
+        &mut self,
+        stream: &CudaStream,
+        data: &[u8],
+        pos: usize,
+    ) -> Result<()> {
+        if data.len() != self.context_planes().map(DeviceSlice::len).sum::<usize>() {
+            return Err(Error::Invalid("DFlash context snapshot size mismatch".into()));
+        }
+        let mut off = 0usize;
+        for plane in self.context_planes() {
+            let len = plane.len();
+            // SAFETY: `data` is checked to cover every plane and the sync
+            // below completes all transfers before returning.
+            unsafe {
+                sys::memcpy_async(
+                    plane.as_ptr().cast(),
+                    data.as_ptr().add(off).cast(),
+                    len,
+                    sys::MEMCPY_H2D,
+                    stream.raw(),
+                )?;
+            }
+            off += len;
+        }
+        stream.synchronize()?;
+        self.ctx_pos = pos;
+        Ok(())
+    }
+
     /// Load `model_dir/dflash2.safetensors` for blocks of up to `max_nb` rows.
     /// The selector codebooks stay in host mmap.
     ///

@@ -266,7 +266,7 @@ impl Engine {
     pub fn prefix_checkpoint_len(&self) -> usize {
         match self {
             Self::Qwen4(q) => q.engine.prefix_checkpoint_len(),
-            Self::Inkling(_) => 0,
+            Self::Inkling(e) => e.prefix_checkpoint_len(),
         }
     }
 

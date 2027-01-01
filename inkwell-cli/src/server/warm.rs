@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
-use inkwell_core::ModelKind;
 use serde_json::json;
 
 use crate::chat_template::remove_assistant_seed;
@@ -16,8 +15,8 @@ use super::routes::{prepare_chat, respond_error};
 use super::streaming::peer_hung_up;
 
 pub(super) fn handle_warm(stream: &mut TcpStream, body: &[u8], info: &ServerInfo) -> Result<(), String> {
-    if !info.prefix_reuse || info.prepare.kind != ModelKind::Qwen4_35BA3B {
-        return write_error(stream, 400, "unsupported", "prefix warming requires a local Qwen4 server");
+    if !info.prefix_reuse {
+        return write_error(stream, 400, "unsupported", "prefix warming requires prefix reuse on a local server");
     }
     let mut parts = match prepare_chat(body, info) {
         Ok(prepared) => prepared.request.parts,

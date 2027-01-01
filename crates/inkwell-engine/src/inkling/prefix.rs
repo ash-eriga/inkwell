@@ -12,6 +12,9 @@ pub(super) struct Checkpoint {
     state: DeviceSlice,
     /// Host-RAM snapshot of the SWA visits' KV rings (zero VRAM).
     swa_kv: Vec<u8>,
+    /// Host-RAM snapshot of the model drafter's context rings and tap state,
+    /// taken at the same boundary (`None` when the engine has no drafter).
+    drafter: Option<Vec<u8>>,
 }
 
 /// Leading `incoming` tokens the checkpoint covers: all of `previous`, or none.
@@ -32,6 +35,18 @@ fn split_prompt(ids: &[u32]) -> Result<(u32, &[u32])> {
 
 fn swa_ring_overwritten(boundary: usize, current_pos: usize, swa: usize, swa_cap: usize) -> bool {
     boundary > 0 && current_pos > boundary + swa_cap.saturating_sub(boundary.min(swa))
+}
+
+fn reusable_boundary_with(
+    previous: &[u32],
+    incoming: &[u32],
+    saved_drafter: bool,
+    live_drafter: bool,
+) -> usize {
+    if saved_drafter != live_drafter {
+        return 0;
+    }
+    reusable_len(previous, incoming)
 }
 
 fn swa_kv_bytes(engine: &InklingEngine) -> usize {
@@ -55,7 +70,7 @@ impl Checkpoint {
     pub(super) fn new(bytes: usize) -> Result<Self> {
         let mut arena = VramArena::with_capacity(0, bytes)?;
         let state = arena.alloc(bytes)?;
-        Ok(Self { prompt: Vec::new(), arena, state, swa_kv: Vec::new() })
+        Ok(Self { prompt: Vec::new(), arena, state, swa_kv: Vec::new(), drafter: None })
     }
 
     pub(super) fn bytes(&self) -> usize {
@@ -64,6 +79,13 @@ impl Checkpoint {
 
     pub(super) fn invalidate(&mut self) {
         self.prompt.clear();
+        self.drafter = None;
+    }
+
+    /// Leading `incoming` tokens this checkpoint can restore. The drafter's
+    /// context must have been captured with the same presence it has now.
+    fn reusable_boundary(&self, engine: &InklingEngine, ids: &[u32]) -> usize {
+        reusable_boundary_with(&self.prompt, ids, self.drafter.is_some(), engine.mtp.is_some())
     }
 
     fn copy_state(&self, engine: &InklingEngine, restore: bool) -> Result<()> {
@@ -139,6 +161,14 @@ impl Checkpoint {
         self.invalidate();
         self.copy_state(engine, false)?;
         self.copy_swa_kv(engine, false)?;
+        if let Some(drafter) = &engine.mtp {
+            if drafter.ctx_pos() != engine.pos as usize {
+                return Err(Error::Invalid("drafter position diverged at checkpoint".into()));
+            }
+            let mut snap = Vec::new();
+            drafter.save_context(&engine.stream, &mut snap)?;
+            self.drafter = Some(snap);
+        }
         self.prompt.extend_from_slice(prompt);
         Ok(())
     }
@@ -146,7 +176,8 @@ impl Checkpoint {
     /// Return the engine to the checkpointed position. Full-attention KV, and
     /// sliding-window KV that spans the context, is append-only at absolute
     /// rows, so later tokens only overwrite the convolution histories. A
-    /// wrapped SWA ring also needs its rows back.
+    /// wrapped SWA ring also needs its rows back. The drafter rings are
+    /// always restored because later decode/prefill may have wrapped them.
     fn restore(&mut self, engine: &mut InklingEngine) -> Result<()> {
         let boundary = self.prompt.len();
         let current_pos = engine.pos as usize;
@@ -159,6 +190,13 @@ impl Checkpoint {
         self.copy_state(engine, true)?;
         if swa_ring_overwritten(boundary, current_pos, engine.cfg.swa as usize, swa_cap) {
             self.copy_swa_kv(engine, true)?;
+        }
+        match (self.drafter.as_deref(), engine.mtp.as_mut()) {
+            (Some(snap), Some(drafter)) => {
+                drafter.restore_context(&engine.stream, snap, boundary)?;
+            }
+            (None, None) => {}
+            _ => return Err(Error::Invalid("drafter checkpoint mismatch".into())),
         }
         engine.pos = u32::try_from(boundary)
             .map_err(|_| Error::Invalid("Inkling position exceeds u32".into()))?;
@@ -202,6 +240,11 @@ impl InklingEngine {
         Err(Error::Cancelled)
     }
 
+    /// Tokens in the reusable checkpoint (the stored prompt head), or zero.
+    pub(crate) fn prefix_checkpoint_len(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |p| p.prompt.len())
+    }
+
     pub(crate) fn prefill_continuation(&mut self, ids: &[u32], cancelled: &dyn Fn() -> bool) -> Result<(Vec<f32>, usize)> {
         if ids.is_empty() || ids.len() > self.max_ctx.min(self.cfg.ctx_train as usize) {
             return Err(Error::Invalid("prompt exceeds the Inkling context or is empty".into()));
@@ -222,9 +265,7 @@ impl InklingEngine {
         &mut self, ids: &[u32], prefix: &mut Checkpoint, cancelled: &dyn Fn() -> bool,
     ) -> Result<(Vec<f32>, usize)> {
         let (last, head) = split_prompt(ids)?;
-        // When MTP is active, skip checkpoint reuse so its FP16 KV cache and
-        // `tap_last` stay strictly aligned with the prompt.
-        let boundary = if self.mtp.is_some() { 0 } else { reusable_len(&prefix.prompt, ids) };
+        let boundary = prefix.reusable_boundary(self, ids);
         if boundary == 0 {
             // The new prompt overwrites the KV rows the checkpoint relies on.
             prefix.invalidate();
@@ -266,6 +307,22 @@ fn checkpoint_before_the_last_token_replays_one_token_on_retry() {
     assert_eq!(reusable_len(captured, captured), 0);
     assert_eq!(reusable_len(captured, &[1]), 0);
     assert_eq!(reusable_len(captured, &[1, 4, 3]), 0);
+}
+
+#[test]
+fn drafter_context_reuse_requires_a_matching_snapshot() {
+    let captured = [1, 2, 3];
+    // Auto-MTP active in both capture and restore: retry/extension reuse the
+    // shared head instead of forcing a full re-prefill.
+    assert_eq!(reusable_boundary_with(&captured, &[1, 2, 3, 4], true, true), 3);
+    assert_eq!(reusable_boundary_with(&captured, &[1, 2, 3, 4, 9], true, true), 3);
+    assert_eq!(reusable_boundary_with(&captured, &[1, 2, 3, 9], true, true), 3);
+    // Without MTP the same checkpoint keeps working.
+    assert_eq!(reusable_boundary_with(&captured, &[1, 2, 3, 4, 9], false, false), 3);
+    // A checkpoint captured without a drafter cannot seed a drafter session
+    // (and vice versa); it falls back to a fresh prefill.
+    assert_eq!(reusable_boundary_with(&captured, &[1, 2, 3, 4, 9], false, true), 0);
+    assert_eq!(reusable_boundary_with(&captured, &[1, 2, 3, 4, 9], true, false), 0);
 }
 
 #[test]

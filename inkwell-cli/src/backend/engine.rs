@@ -118,8 +118,8 @@ impl Backend for EngineBackend {
 
     #[cfg(feature = "server")]
     fn warm_prefix(&mut self, prompt: &[u32], cancel: &AtomicBool) -> Result<super::WarmStats, EngineError> {
-        if !self.local_prefix_reuse || self.kind != ModelKind::Qwen4_35BA3B {
-            return Err(EngineError::Unsupported("prefix warming requires a local Qwen4 server".into()));
+        if !self.local_prefix_reuse {
+            return Err(EngineError::Unsupported("prefix warming requires prefix reuse on a local server".into()));
         }
         if prompt.is_empty() {
             return Err(EngineError::EmptyPrompt);

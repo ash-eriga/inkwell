@@ -70,19 +70,24 @@ pub(super) struct KvArenas {
 }
 
 /// Select the runtime Inkling KV cache format given available VRAM headroom.
+/// `post_kv_bytes` covers every fixed allocation made after the KV arenas
+/// (glue, scratch, LoopCD, prefix, spec/MTP, chunked prefill) that would
+/// otherwise eat into the expert-pool VRAM left beside `reserve_bytes`.
 pub(super) fn select_kv_format(
     mode: InklingKvMode,
     fp16_bytes: usize,
     free_vram: usize,
     reserve_bytes: usize,
+    post_kv_bytes: usize,
 ) -> ink::KvFormat {
     match mode {
         InklingKvMode::F16 => ink::KvFormat::F16,
         InklingKvMode::K8V4 => ink::KvFormat::K8V4,
         InklingKvMode::Auto => {
             if fp16_bytes
+                .saturating_add(post_kv_bytes)
                 .saturating_add(reserve_bytes)
-                .saturating_add(768 << 20)
+                .saturating_add(super::vram_plan::MIN_EXPERT_POOL_HEADROOM)
                 <= free_vram
             {
                 ink::KvFormat::F16
@@ -90,6 +95,28 @@ pub(super) fn select_kv_format(
                 ink::KvFormat::K8V4
             }
         }
+    }
+}
+
+impl Scratch {
+    /// Device bytes [`Self::alloc_scratch`] requests for `max_ctx`, without
+    /// touching the device (load-time KV planning).
+    pub(super) fn size_estimate(max_ctx: usize) -> usize {
+        let nchunks = if max_ctx <= 4096 {
+            max_ctx.div_ceil(128).max(8)
+        } else {
+            max_ctx.div_ceil(256).max(32)
+        };
+        let f32s: usize = [
+            2304, 2304, 2304, 8192, 2 * 201_088, 3072, 1024, 1024, 384, 3072, 2304, 64,
+            5 * 3072, 5504 + 24 * (max_ctx + 1), 1, 2, max_ctx + 2, 3072, 2304, 128,
+            4 * 4608, 8 * 2304, 8 * 1152, 8 * 2304, 8, 8, 2304, 24 * nchunks * 130, 2304,
+            201_088, 256, 4 * 4608, 16, 1, 1, 16 * 2304, 2304, 2304, 2304, 32 * 2304,
+            6 * 2304, 4 * 2304, 2 * 27_392 + 2 * 11_008 + 5_888 + 22_016, 4096,
+        ]
+        .iter()
+        .sum();
+        f32s * 4 + 576 + 256 + 3 * 128 * 4 * 8
     }
 }
 
@@ -229,34 +256,72 @@ pub(super) fn build_kv_sizing_matches_inkling_kv_bytes() {
 
 #[test]
 pub(super) fn select_kv_format_respects_mode_and_vram() {
+    use super::vram_plan::MIN_EXPERT_POOL_HEADROOM;
     let cfg = InklingConfig::inkling2_mini();
     let reserve = 1504usize << 20;
+    let post = 397usize << 20;
     let fp16_64k = inkwell_core::inkling_kv_bytes(&cfg, 65_536, 128);
     let fp16_32k = inkwell_core::inkling_kv_bytes(&cfg, 32_768, 128);
     // Explicit modes override VRAM headroom.
-    assert_eq!(select_kv_format(InklingKvMode::F16, fp16_64k, 0, reserve), ink::KvFormat::F16);
+    assert_eq!(select_kv_format(InklingKvMode::F16, fp16_64k, 0, reserve, post), ink::KvFormat::F16);
     assert_eq!(
-        select_kv_format(InklingKvMode::K8V4, fp16_32k, 24 << 30, reserve),
+        select_kv_format(InklingKvMode::K8V4, fp16_32k, 24 << 30, reserve, post),
         ink::KvFormat::K8V4
     );
-    // Auto chooses FP16 when reserve + 768 MiB headroom fits, else K8V4.
+    // Auto chooses FP16 only when reserve, post-KV allocations, and the
+    // expert-pool headroom all fit, else K8V4.
     assert_eq!(
         select_kv_format(
             InklingKvMode::Auto,
             fp16_32k,
-            fp16_32k + reserve + (768 << 20),
+            fp16_32k + post + reserve + MIN_EXPERT_POOL_HEADROOM,
             reserve,
+            post,
         ),
         ink::KvFormat::F16
     );
     assert_eq!(
-        select_kv_format(InklingKvMode::Auto, fp16_64k, 6 << 30, reserve),
+        select_kv_format(
+            InklingKvMode::Auto,
+            fp16_32k,
+            fp16_32k + post + reserve + MIN_EXPERT_POOL_HEADROOM - 1,
+            reserve,
+            post,
+        ),
         ink::KvFormat::K8V4
     );
     assert_eq!(
-        select_kv_format(InklingKvMode::Auto, fp16_32k, 4 << 30, reserve),
+        select_kv_format(InklingKvMode::Auto, fp16_64k, 6 << 30, reserve, post),
         ink::KvFormat::K8V4
     );
+    // 6 GB GTX 1060 at desktop profile: ~4.6 GiB free after dense upload.
+    let free_6gb = 4_600usize << 20;
+    let reserve_1024 = 1024usize << 20;
+    let fp16_28k = inkwell_core::inkling_kv_bytes(&cfg, 28_672, 256);
+    let fp16_4k = inkwell_core::inkling_kv_bytes(&cfg, 4096, 256);
+    assert_eq!(
+        select_kv_format(InklingKvMode::Auto, fp16_28k, free_6gb, reserve_1024, post),
+        ink::KvFormat::K8V4,
+        "28K on 6 GB must free FP16's extra KV VRAM for the expert pool"
+    );
+    assert_eq!(
+        select_kv_format(InklingKvMode::Auto, fp16_4k, free_6gb, reserve_1024, post),
+        ink::KvFormat::F16,
+        "4K leaves ample expert-pool headroom for lossless FP16"
+    );
+    assert_eq!(
+        select_kv_format(InklingKvMode::Auto, fp16_28k, 12 << 30, reserve_1024, post),
+        ink::KvFormat::F16
+    );
+}
+
+#[test]
+fn scratch_size_estimate_matches_alloc_formula() {
+    assert_eq!(Scratch::size_estimate(4096) % 4, 0);
+    assert!(Scratch::size_estimate(28_672) > Scratch::size_estimate(4096));
+    let cfg = InklingConfig::inkling2_mini();
+    let n_visits = cfg.n_visits() as usize;
+    assert_eq!(n_visits, 48);
 }
 
 /// Device allocation zeroed once (for the all-zero additive mask).

@@ -41,6 +41,7 @@ mod ngram;
 mod mtp;
 mod dflash;
 mod prefix;
+mod vram_plan;
 mod swa;
 #[cfg(test)]
 mod tests;
