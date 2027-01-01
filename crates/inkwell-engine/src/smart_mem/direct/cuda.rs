@@ -130,16 +130,22 @@ impl Direct {
         self.slots.insert(hot_slot, Arc::new(Resident { bytes, epoch: self.epoch }));
         true
     }
-}
-
-impl SmartMemory {
-
-    pub(crate) fn configure_direct(&mut self, cap_mib: Option<usize>) {
-        self.configure_direct_with_stride(cap_mib, self.slab.stride);
+    pub(in crate::smart_mem) fn replace_pin(&mut self, hot_slot: usize, hot_src: &[u8], victim_slot: usize) -> bool {
+        if self.leased(victim_slot) || self.slots.get(&victim_slot).is_none_or(|v| hot_src.len() > v.bytes.len()) { return false; }
+        let Some(victim) = self.slots.remove(&victim_slot) else { return false; };
+        let mut bytes = Arc::try_unwrap(victim).expect("leased slots cannot be evicted").bytes;
+        bytes.as_mut_slice()[..hot_src.len()].copy_from_slice(hot_src);
+        self.epoch = self.epoch.wrapping_add(1);
+        self.slots.insert(hot_slot, Arc::new(Resident { bytes, epoch: self.epoch }));
+        true
     }
-
+}
+impl SmartMemory {
+    pub(crate) fn configure_direct(&mut self, cap_mib: Option<usize>) {
+        self.configure_direct_with_stride(cap_mib, self.slab.max_stride());
+    }
     pub(crate) fn configure_direct_with_stride(&mut self, cap_mib: Option<usize>, stride: usize) {
-        let aligned = stride.next_multiple_of(4096).min(self.slab.stride);
+        let aligned = stride.next_multiple_of(4096).min(self.slab.max_stride());
         if aligned == 0 { return; }
         let available = crate::smart_mem::available_bytes();
         let slots = self.pin_budget_with_stride(cap_mib, available, aligned);
@@ -168,19 +174,18 @@ impl SmartMemory {
         if !self.can_lock_in_place(slot) { return false; }
         #[cfg(unix)]
         {
-            let len = self.locked_len(slot);
-            // SAFETY: `slot` is a live slab index, so its stride is in bounds.
-            let ptr = unsafe { self.slab.map.as_mut_ptr().add(slot * self.slab.stride) };
-            // SAFETY: slab strides are page-aligned and disjoint. Every path that
+            let (len, off) = (self.locked_len(slot), self.slab.range(slot).0);
+            // SAFETY: `slot` is a live slab index, so its range is in bounds.
+            let ptr = unsafe { self.slab.map.as_mut_ptr().add(off) };
+            // SAFETY: slab ranges are page-aligned and disjoint. Every path that
             // discards a slot releases it first, and `direct` drops before `slab`.
             unsafe { self.direct.lock_in_place(slot, ptr, len) }
         }
         #[cfg(not(unix))]
         { false }
     }
-
     fn locked_len(&self, slot: usize) -> usize {
-        self.slot_len[slot].next_multiple_of(4096).min(self.slab.stride)
+        self.slot_len[slot].next_multiple_of(4096).min(self.slab.cap(slot))
     }
 
     pub(crate) fn reap_direct(&mut self) -> Result<()> {
@@ -329,7 +334,6 @@ fn in_place_slots_dma_without_copying_and_stay_evictable() {
     assert!(!cache.has_hit((0, 0)));
     assert_eq!(cache.direct.in_place_bytes, 0);
     assert_eq!(cache.slab.slice(slot, 8192), [0; 8192]);
-    // The slot is reusable and can be locked again with new contents.
     assert!(cache.admit((0, 2), &[9; 6000]));
     assert!(cache.lock_in_place(cache.keys[&(0, 2)]));
 }
@@ -366,12 +370,9 @@ fn configure_zero_clears_previous_blocks_and_events() {
     let _gpu = inkwell_cuda::GpuContext::open(0).expect("native CUDA test");
     let mut cache = SmartMemory::new("auto", 4, 4096).expect("cache");
     cache.direct.configure(2, cache.slab.stride);
-    assert_eq!(cache.direct.free_slots(), 2);
-    assert!(!cache.direct.events.is_empty());
+    assert_eq!((cache.direct.free_slots(), cache.direct.events.is_empty()), (2, false));
     cache.direct.configure(0, cache.slab.stride);
-    assert_eq!(cache.direct.free_slots(), 0);
-    assert_eq!(cache.direct.cap(), 0);
-    assert!(cache.direct.events.is_empty());
+    assert_eq!((cache.direct.free_slots(), cache.direct.cap(), cache.direct.events.is_empty()), (0, 0, true));
 }
 #[test]
 fn paid_pinned_slots_stay_usable_under_pressure_and_hot_slab_promotes() {
@@ -379,17 +380,13 @@ fn paid_pinned_slots_stay_usable_under_pressure_and_hot_slab_promotes() {
     let mut cache = SmartMemory::new("auto", 4, 4096).expect("cache");
     cache.direct.configure(2, cache.slab.stride);
     cache.reserve = 3072 * MIB;
-    // Severe pressure before any admission must still allow filling the 2 paid-for pinned slots.
     cache.update(&crate::smart_mem::PressureSample { available: 2048 * MIB, ..Default::default() });
     assert_eq!(cache.target, 2);
-    assert!(cache.admit((0, 0), &[10; 4096]));
-    assert!(cache.admit((0, 1), &[11; 4096]));
+    assert!(cache.admit((0, 0), &[10; 4096]) && cache.admit((0, 1), &[11; 4096]));
     assert_eq!(cache.direct.resident_slots(), 2);
-    // Admit two more into the slab while Active, then hit (0, 2) twice to promote it.
     cache.tier = Some(crate::smart_mem::MemoryTier::RamActive);
     cache.target = 4;
-    assert!(cache.admit((0, 2), &[12; 4096]));
-    assert!(cache.admit((0, 3), &[13; 4096]));
+    assert!(cache.admit((0, 2), &[12; 4096]) && cache.admit((0, 3), &[13; 4096]));
     assert!(!cache.has_direct_hit((0, 2)));
     let mut out = [0; 4096];
     assert!(cache.copy_hit((0, 2), &mut out)); // 1st hit sets touched

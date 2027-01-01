@@ -32,12 +32,13 @@ pub(in crate::inkling) struct DownJob {
     pub(super) dst: *mut u8,
     pub(super) stage_slot: usize,
     pub(super) in_stage: bool,
+    pub(super) exclusive: bool,
     pub(super) direct_lease: Option<crate::smart_mem::DirectLease>,
 }
 
 impl Default for DownJob {
     fn default() -> Self {
-        Self { expert: 0, dst: std::ptr::null_mut(), stage_slot: 0, in_stage: false, direct_lease: None }
+        Self { expert: 0, dst: std::ptr::null_mut(), stage_slot: 0, in_stage: false, exclusive: false, direct_lease: None }
     }
 }
 
@@ -143,10 +144,12 @@ pub(in crate::inkling) fn stage_gu_group(
             let mut promotes = [0usize; MAX_U];
             let mut n_prom = 0usize;
             if let Some(sm) = ph.smart.as_mut() {
-                for &(_, expert, _, _) in &hit_wave[..n_hit] {
-                    if let Some(s) = sm.touch_hit_deferred((l, u32::try_from(expert).unwrap_or(0))) {
-                        promotes[n_prom] = s;
-                        n_prom += 1;
+                for &(ji, expert, _, _) in &hit_wave[..n_hit] {
+                    if jobs[ji].admit != AdmitPolicy::Exclusive {
+                        if let Some(s) = sm.touch_hit_deferred((l, u32::try_from(expert).unwrap_or(0))) {
+                            promotes[n_prom] = s;
+                            n_prom += 1;
+                        }
                     }
                 }
             }
@@ -199,6 +202,7 @@ pub(in crate::inkling) fn stage_gu_group(
             dst: job.dst,
             stage_slot: slots[i],
             in_stage,
+            exclusive: job.admit == AdmitPolicy::Exclusive,
             direct_lease: lease,
         };
         *n_dn += 1;
@@ -221,7 +225,7 @@ pub(super) fn stage_ragged_paged_down(
     let hi_end = prep.n_hi_dn.min(prep.n_dn);
     let n_dn = prep.n_dn;
     let res = (|| -> Result<ColdAdmits> {
-        let mut cold = ColdAdmits { jobs: [(0, 0, AdmitPolicy::Decode); MAX_U], n: 0 };
+        let mut cold = ColdAdmits::default();
         if hi_end > 0 {
             queue_down_slice(pool, layer_ix, &mut prep.dn_jobs[..hi_end], &mut cold, true)?;
             pool.ev_dn_hi.record(&pool.h2d)?;
@@ -243,17 +247,37 @@ pub(super) fn stage_ragged_paged_down(
     Ok(())
 }
 
-/// Cold experts whose whole blob sits in the staging ring, waiting for
-/// [`finish_down_group`] to admit them into `SmartMemory`.
+/// Cold experts awaiting `SmartMemory::admit`, plus exclusive VRAM drops
+/// whose CPU copies finished in `queue_down_slice`.
 pub(in crate::inkling) struct ColdAdmits {
     jobs: [(usize, usize, AdmitPolicy); MAX_U],
     n: usize,
+    excl_drops: [(usize, usize); MAX_U],
+    n_excl_drops: usize,
+    direct_drops: [(usize, usize); MAX_U],
+    n_direct_drops: usize,
+}
+
+impl Default for ColdAdmits {
+    fn default() -> Self {
+        Self {
+            jobs: [(0, 0, AdmitPolicy::Decode); MAX_U], n: 0,
+            excl_drops: [(0, 0); MAX_U], n_excl_drops: 0,
+            direct_drops: [(0, 0); MAX_U], n_direct_drops: 0,
+        }
+    }
 }
 
 impl ColdAdmits {
     /// Postpone [`finish_down_group`]'s work to `PagedHost::finish_deferred`,
     /// so it cannot delay submitting the next visit.
     pub(in crate::inkling) fn defer(&self, ph: &mut PagedHost, layer_ix: usize, lgeom: &[ExpertGeom]) {
+        for &(layer, expert) in &self.excl_drops[..self.n_excl_drops] {
+            ph.deferred.push_excl_drop(layer, expert);
+        }
+        for &(layer, expert) in &self.direct_drops[..self.n_direct_drops] {
+            ph.queue_direct_drop(layer, expert);
+        }
         for &(expert, slot, admit) in &self.jobs[..self.n] {
             ph.deferred.push_cold(layer_ix, expert, slot, lgeom[expert].bytes, admit);
         }
@@ -275,12 +299,18 @@ pub(in crate::inkling) fn stage_down_group(
     queued
 }
 
-/// Host-only work left after [`stage_down_group`]: admit cold experts, then
-/// run deferred promotions. Nothing on the GPU waits for it.
+/// Host-only work left after [`stage_down_group`]: drop exclusive RAM copies,
+/// admit ephemeral cold experts, then run deferred promotions.
 pub(in crate::inkling) fn finish_down_group(pool: &mut ExpertPool, layer_ix: usize, cold: &ColdAdmits) {
     let HostBacking::Paged(ph) = &mut pool.host else {
         return;
     };
+    for &(layer, expert) in &cold.excl_drops[..cold.n_excl_drops] {
+        ph.drop_exclusive_key(layer, expert);
+    }
+    for &(layer, expert) in &cold.direct_drops[..cold.n_direct_drops] {
+        ph.queue_direct_drop(layer, expert);
+    }
     if cold.n > 0 {
         ph.admit_staged_cold(layer_ix, &pool.geom[layer_ix], &cold.jobs[..cold.n]);
     }
@@ -288,7 +318,7 @@ pub(in crate::inkling) fn finish_down_group(pool: &mut ExpertPool, layer_ix: usi
 }
 
 fn queue_down(pool: &mut ExpertPool, layer_ix: usize, jobs: &mut [DownJob]) -> Result<ColdAdmits> {
-    let mut cold = ColdAdmits { jobs: [(0, 0, AdmitPolicy::Decode); MAX_U], n: 0 };
+    let mut cold = ColdAdmits::default();
     queue_down_slice(pool, layer_ix, jobs, &mut cold, false)?;
     pool.ev_dn.record(&pool.h2d)?;
     Ok(cold)
@@ -326,6 +356,10 @@ fn queue_down_slice(
             if let Some(sm) = ph.smart.as_mut() {
                 sm.retain_direct(tr);
             }
+            if job.exclusive {
+                cold.direct_drops[cold.n_direct_drops] = (layer_ix, expert);
+                cold.n_direct_drops += 1;
+            }
             continue;
         }
         if job.in_stage {
@@ -334,14 +368,26 @@ fn queue_down_slice(
             let dst_dn = unsafe { dst.add(g.down_off) };
             sys::memcpy_async(dst_dn.cast(), src.cast(), g.bytes - g.down_off, sys::MEMCPY_H2D, h2d)?;
             ph.record_staging_event(slot, h2d)?;
-            cold.jobs[cold.n] = (expert, slot, AdmitPolicy::Decode);
-            cold.n += 1;
+            if job.exclusive {
+                if super::super::paged_wave::should_drop_cold_pages(false, ph.smart.is_some()) {
+                    if let Some(entries) = ph.entries.get(layer_ix * 128 + expert).and_then(Option::as_ref) {
+                        ph.md.advise_dontneed_tensors(entries.iter());
+                    }
+                }
+            } else {
+                cold.jobs[cold.n] = (expert, slot, AdmitPolicy::Decode);
+                cold.n += 1;
+            }
             continue;
         }
         let key = (l, u32::try_from(expert).unwrap_or(0));
         if ph.smart.as_ref().is_some_and(|sm| sm.has_hit(key)) {
             hit_wave[n_hit] = (i, slot, g.down_off, g.bytes - g.down_off);
             n_hit += 1;
+            if job.exclusive {
+                cold.excl_drops[cold.n_excl_drops] = (layer_ix, expert);
+                cold.n_excl_drops += 1;
+            }
         } else {
             evicted_jobs[n_evicted] = i;
             n_evicted += 1;
@@ -375,7 +421,7 @@ fn queue_down_slice(
         if is_hi { pool.ev_gu_hi.synchronize()?; } else { pool.ev_gu.synchronize()?; }
     }
     for &ji in &evicted_jobs[..n_evicted] {
-        let DownJob { expert, dst, stage_slot: slot, .. } = jobs[ji];
+        let DownJob { expert, dst, stage_slot: slot, exclusive, .. } = jobs[ji];
         let g = &lgeom[expert];
         let entries = ph
             .entries
@@ -386,13 +432,22 @@ fn queue_down_slice(
         let full = unsafe { std::slice::from_raw_parts_mut(ph.stage_ptr(slot), g.bytes) };
         copy_expert_from_entries(&ph.md, entries, &g.off, full)?;
         ph.pager.ssd_reads = ph.pager.ssd_reads.saturating_add(1);
+        if exclusive {
+            if super::super::paged_wave::should_drop_cold_pages(false, ph.smart.is_some()) {
+                // Bytes are already copied into the pinned staging ring, so the
+                // shard page-cache pages can be dropped before the mutable borrow below.
+                ph.md.advise_dontneed_tensors(entries.iter());
+            }
+        }
         // SAFETY: `stage_ptr` covers `g.bytes >= g.down_off`, `dst` covers `g.bytes`.
         let src = unsafe { ph.stage_ptr(slot).add(g.down_off) };
         let dst_dn = unsafe { dst.add(g.down_off) };
         sys::memcpy_async(dst_dn.cast(), src.cast(), g.bytes - g.down_off, sys::MEMCPY_H2D, h2d)?;
         ph.record_staging_event(slot, h2d)?;
-        cold.jobs[cold.n] = (expert, slot, AdmitPolicy::Decode);
-        cold.n += 1;
+        if !exclusive {
+            cold.jobs[cold.n] = (expert, slot, AdmitPolicy::Decode);
+            cold.n += 1;
+        }
     }
     Ok(())
 }

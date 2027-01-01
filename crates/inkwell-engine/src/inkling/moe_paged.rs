@@ -70,17 +70,21 @@ fn stage_whole(pool: &mut ExpertPool, layer_ix: usize, jobs: &[H2dJob]) -> Resul
     for &H2dJob { expert, dst, admit } in jobs {
         let g = &pool.geom[layer_ix][expert];
         let key = (l, u32::try_from(expert).unwrap_or(0));
+        let excl = admit == AdmitPolicy::Exclusive;
         if let Some(sm) = ph.smart.as_mut() {
             if let Some(lease) = sm.lease_direct(key) {
                 // SAFETY: `dst` covers `g.bytes`.
                 let tr = unsafe { lease.enqueue_finish_raw(dst, 0, g.bytes, h2d)? };
                 sm.retain_direct(tr);
+                if excl { ph.deferred.push_direct_drop(layer_ix, expert); }
                 continue;
             }
         }
+        let was_hit = excl && ph.smart.as_ref().is_some_and(|sm| sm.has_hit(key));
         let slot = ph.fetch_into_staging(layer_ix, expert, g, admit)?;
         sys::memcpy_async(dst.cast(), ph.stage_ptr(slot).cast(), g.bytes, sys::MEMCPY_H2D, h2d)?;
         ph.record_staging_event(slot, h2d)?;
+        if was_hit { ph.drop_exclusive_key(layer_ix, expert); }
     }
     pool.ev_gu.record(&pool.h2d)?;
     pool.ev_dn.record(&pool.h2d)

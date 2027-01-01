@@ -24,8 +24,8 @@ pub(super) struct VisitPlan {
 }
 
 impl VisitPlan {
-    fn push_job(&mut self, layer_ix: usize, expert: usize, dst: *mut u8, g: &ExpertGeom) {
-        self.jobs[self.n_jobs] = H2dJob { expert, dst, admit: AdmitPolicy::Decode };
+    fn push_job(&mut self, layer_ix: usize, expert: usize, dst: *mut u8, g: &ExpertGeom, admit: AdmitPolicy) {
+        self.jobs[self.n_jobs] = H2dJob { expert, dst, admit };
         self.n_jobs += 1;
         self.push_desc(layer_ix, expert, dst as usize, g);
     }
@@ -84,14 +84,16 @@ pub(super) fn plan_visit(
         miss_ids[n_miss] = expert;
         n_miss += 1;
         let g = &lgeom[expert];
-        if let SlotPlacement::Fill { cache_off, .. } = placement {
+        let fill_admit = ph.fill_admit_policy();
+        if let SlotPlacement::Fill { cache_off, evicted, .. } = placement {
+            ph.note_vram_fill(layer_ix, expert, evicted);
             // SAFETY: `cache_off` is inside the VRAM pool covering `g.bytes`.
-            plan.push_job(layer_ix, expert, unsafe { cache.add(cache_off) }, g);
+            plan.push_job(layer_ix, expert, unsafe { cache.add(cache_off) }, g, fill_admit);
         } else if ephem_ix < stage_slots && g.bytes <= stage_stride {
             let sv = if ephem_ix < half_cap { half_base + ephem_ix } else { (half_base + ephem_ix) % stage_slots };
             ephem_ix += 1;
             // SAFETY: `sv < stage_slots` and `g.bytes <= stage_stride`.
-            plan.push_job(layer_ix, expert, unsafe { stage_ptr.add(sv * stage_stride) }, g);
+            plan.push_job(layer_ix, expert, unsafe { stage_ptr.add(sv * stage_stride) }, g, AdmitPolicy::Decode);
         } else {
             plan.host_ov[plan.n_host_ov] = expert;
             plan.n_host_ov += 1;

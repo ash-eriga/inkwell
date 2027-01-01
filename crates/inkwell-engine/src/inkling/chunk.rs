@@ -329,6 +329,8 @@ impl InklingEngine {
             c.store(0, std::sync::atomic::Ordering::Relaxed);
         }
         self.stream.synchronize()?;
+        self.pool.h2d.synchronize()?;
+        self.finish_deferred_experts();
         let mut cache = match PoolCache::new(&self.pool) {
             Ok(c) => c,
             Err(e) => {
@@ -354,6 +356,7 @@ impl InklingEngine {
                         cache.misses,
                         cache.fill_bytes,
                     );
+                    ph.sync_vram_mask();
                 }
                 if let Some(rows_bytes) = self.pool.paged_desc_rows_bytes() {
                     Self::h2d(&mut self.up, &self.stream, &[(self.pool.desc_rows, rows_bytes)])?;

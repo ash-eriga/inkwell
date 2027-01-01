@@ -174,8 +174,8 @@ pub(super) fn prepare_ragged_paged(
         let mut ephem_ids = [0usize; MAX_U];
         let mut n_ephem = 0usize;
 
-        let mut push_h2d = |expert: usize, dst: *mut u8| {
-            let job = H2dJob { expert, dst, admit: AdmitPolicy::Decode };
+        let mut push_h2d = |expert: usize, dst: *mut u8, admit: AdmitPolicy| {
+            let job = H2dJob { expert, dst, admit };
             if id_freq[expert] >= 2 {
                 hi_jobs[n_hi] = job;
                 n_hi += 1;
@@ -193,15 +193,17 @@ pub(super) fn prepare_ragged_paged(
             n_desc += 1;
         };
 
+        let fill_admit = ph.fill_admit_policy();
         for p in &placements {
             match *p {
                 SlotPlacement::Hit { .. } => {}
-                SlotPlacement::Fill { expert, cache_off, .. } if expert < 128 && !miss_seen[expert] => {
+                SlotPlacement::Fill { expert, cache_off, evicted, .. } if expert < 128 && !miss_seen[expert] => {
                     miss_seen[expert] = true;
                     miss_ids[n_miss] = expert;
                     n_miss += 1;
+                    ph.note_vram_fill(layer_ix, expert, evicted);
                     // SAFETY: `cache_off` lies inside `pool.cache` covering `g.bytes`.
-                    push_h2d(expert, unsafe { cache_ptr.add(cache_off) });
+                    push_h2d(expert, unsafe { cache_ptr.add(cache_off) }, fill_admit);
                 }
                 SlotPlacement::Overflow { expert } if expert < 128 && !miss_seen[expert] => {
                     miss_seen[expert] = true;
@@ -222,7 +224,7 @@ pub(super) fn prepare_ragged_paged(
                 };
                 ephem_ix += 1;
                 // SAFETY: `slot_v < stage_slots_vram` and `g.bytes <= stage_stride_vram`.
-                push_h2d(expert, unsafe { stage_ptr_vram.add(slot_v * stage_stride_vram) });
+                push_h2d(expert, unsafe { stage_ptr_vram.add(slot_v * stage_stride_vram) }, AdmitPolicy::Decode);
             } else {
                 host_ovs[n_host_ov] = expert;
                 n_host_ov += 1;
@@ -278,6 +280,7 @@ pub(super) fn prepare_ragged_paged(
                 for j in hi_jobs[..n_hi].iter().chain(m1_jobs[..n_m1].iter()) {
                     let g = &lgeom[j.expert];
                     let key = (l_u32, u32::try_from(j.expert).unwrap_or(0));
+                    let excl = j.admit == AdmitPolicy::Exclusive;
                     if ph.smart.as_ref().is_some_and(|sm| sm.has_direct_hit(key)) {
                         if let Some(lease) = ph.smart.as_mut().and_then(|sm| sm.lease_direct(key)) {
                             // SAFETY: `j.dst` covers `g.bytes` in device memory.
@@ -285,12 +288,15 @@ pub(super) fn prepare_ragged_paged(
                             if let Some(sm) = ph.smart.as_mut() {
                                 sm.retain_direct(tr);
                             }
+                            if excl { ph.queue_direct_drop(layer_ix, j.expert); }
                             continue;
                         }
                     }
+                    let was_hit = excl && ph.smart.as_ref().is_some_and(|sm| sm.has_hit(key));
                     let slot = ph.fetch_into_staging(layer_ix, j.expert, g, j.admit)?;
                     sys::memcpy_async(j.dst.cast(), ph.stage_ptr(slot).cast(), g.bytes, sys::MEMCPY_H2D, h2d)?;
                     ph.record_staging_event(slot, h2d)?;
+                    if was_hit { ph.drop_exclusive_key(layer_ix, j.expert); }
                 }
                 pool.ev_gu_hi.record(&pool.h2d)?;
                 pool.ev_gu.record(&pool.h2d)?;

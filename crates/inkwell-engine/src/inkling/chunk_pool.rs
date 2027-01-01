@@ -4,7 +4,6 @@ use inkwell_core::{Error, Result};
 use inkwell_cuda::sys;
 
 use super::chunk::CS;
-use super::paged_host::AdmitPolicy;
 use super::residency::{ExpertPool, HostBacking};
 
 /// Host-side mirror of the device expert pool's residency during a chunked
@@ -190,8 +189,29 @@ impl PoolCache {
                 |e| pool.geom[layer][e].bytes,
                 |l, e| smart_ref.map_or(2, |sm| sm.tier_rank((u32::try_from(l).unwrap_or(0), u32::try_from(e).unwrap_or(0)))),
             );
+            let evicted: Vec<(u8, u8)> = arena.take_evicted().collect();
             if prom.is_empty() {
+                if !evicted.is_empty() {
+                    if let HostBacking::Paged(ph) = &mut pool.host {
+                        if let Some(sm) = ph.smart.as_mut() {
+                            for (el, ex) in evicted {
+                                sm.clear_vram_resident((u32::from(el), u32::from(ex)));
+                            }
+                        }
+                    }
+                }
                 return Ok(Vec::new());
+            }
+            if let HostBacking::Paged(ph) = &mut pool.host {
+                if let Some(sm) = ph.smart.as_mut() {
+                    for (el, ex) in evicted {
+                        sm.clear_vram_resident((u32::from(el), u32::from(ex)));
+                    }
+                    let lu = u32::try_from(layer).unwrap_or(0);
+                    for &(e, _) in &prom {
+                        sm.set_vram_resident((lu, u32::try_from(e).unwrap_or(0)));
+                    }
+                }
             }
             let ids: Vec<usize> = prom.iter().map(|&(e, _)| e).collect();
             pool.prefetch_experts(layer, &ids);
@@ -202,7 +222,8 @@ impl PoolCache {
                 // SAFETY: `off` lies inside the pool cache covering `geom[layer][e].bytes`.
                 wave_items.push((e, unsafe { pool.cache.as_ptr().add(off) }));
             }
-            pool.copy_wave_h2d(layer, &wave_items, stream, AdmitPolicy::Decode)?;
+            let admit = pool.fill_admit_policy();
+            pool.copy_wave_h2d(layer, &wave_items, stream, admit)?;
             CS[1].fetch_add(wave_bytes, std::sync::atomic::Ordering::Relaxed);
             CS[3].fetch_add(ids.len() as u64, std::sync::atomic::Ordering::Relaxed);
             return Ok(ids);
@@ -279,9 +300,11 @@ impl PoolCache {
                 let mut wave_bytes = 0u64;
                 let wave_cnt = missing.len() as u64;
                 for (e, (_, _, slot)) in missing.drain(..).zip(victims.into_iter()) {
-                    if let Some(old) = self.slot_expert[layer][slot] {
+                    let evicted = self.slot_expert[layer][slot];
+                    if let Some(old) = evicted {
                         self.map[layer][old] = None;
                     }
+                    pool.note_vram_fill(layer, e, evicted);
                     let bytes = pool.geom[layer][e].bytes;
                     let off = self.slot_off(layer, slot);
                     // SAFETY: slot lies inside the pool cache allocation.
@@ -293,7 +316,8 @@ impl PoolCache {
                     self.tags[self.base[layer] as usize + slot] = i32::try_from(layer * 128 + e)
                         .map_err(|_| Error::Invalid("expert key exceeds i32".into()))?;
                 }
-                pool.copy_wave_h2d(layer, &wave_items, stream, AdmitPolicy::Decode)?;
+                let admit = pool.fill_admit_policy();
+                pool.copy_wave_h2d(layer, &wave_items, stream, admit)?;
                 CS[1].fetch_add(wave_bytes, std::sync::atomic::Ordering::Relaxed);
                 CS[3].fetch_add(wave_cnt, std::sync::atomic::Ordering::Relaxed);
                 self.fill_bytes = self.fill_bytes.saturating_add(wave_bytes);

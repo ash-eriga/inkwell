@@ -36,6 +36,9 @@ struct RingSlot {
 pub(super) enum AdmitPolicy {
     Decode,
     Scan,
+    /// Permanent VRAM `ExpertPool` fill: never admit cold reads to
+    /// `SmartMemory`, drop clean shard pages, and drop any existing RAM copy.
+    Exclusive,
 }
 
 /// Where an `Overflow` expert's staging bytes live for the current visit.
@@ -87,10 +90,13 @@ impl PagedHost {
         pager: HostTierPager,
     ) -> Result<Box<Self>> {
         let mut entries: Vec<Option<[TensorEntry; 9]>> = vec![None; n_layers * 128];
+        let mut expert_sizes = vec![0usize; n_layers * 128];
         for e in &md.experts {
             let l = usize::try_from(e.layer).map_err(|_| Error::Format("expert layer".into()))?;
             let x = usize::try_from(e.expert).map_err(|_| Error::Format("expert index".into()))?;
-            entries[l * 128 + x] = Some(expert_tensor_entries(&md, e)?);
+            let flat = l * 128 + x;
+            entries[flat] = Some(expert_tensor_entries(&md, e)?);
+            expert_sizes[flat] = super::residency::expert_geom(e, 0)?.bytes;
         }
         #[cfg(target_os = "linux")]
         for s in 0..md.shard_count() {
@@ -102,7 +108,7 @@ impl PagedHost {
             HostRam::Off => "off".to_owned(),
             HostRam::Megabytes(mib) => mib.to_string(),
         };
-        let mut smart = SmartMemory::new(&host_ram_str, n_layers * 128, slot_stride);
+        let mut smart = SmartMemory::new_packed(&host_ram_str, n_layers, 128, &expert_sizes);
         if let Some(ref mut sm) = smart {
             if host_ram_mb != HostRam::Off {
                 let explicit = inkwell_core::runtime_config::RuntimeConfig::global()
@@ -152,27 +158,16 @@ impl PagedHost {
     pub(super) fn reserve_staging_slot(&mut self, bytes: usize) -> Result<usize> {
         let cap = self.stage.len();
         let need = bytes.next_multiple_of(256).max(256);
-        if need > cap {
-            return Err(Error::Invalid(format!("expert size {bytes} exceeds staging ring {cap}")));
-        }
-        // Normally empty here; a leftover must never admit overwritten bytes.
-        self.deferred.discard_cold();
-        if self.ring_head + need > cap {
-            self.ring_head = 0;
-        }
-        let start = self.ring_head;
-        let end = start + need;
-        for r in &mut self.ring {
-            if r.armed && !(r.end <= start || r.off >= end) {
-                r.ev.synchronize()?;
-                r.armed = false;
-            }
-        }
+        if need > cap { return Err(Error::Invalid(format!("expert size {bytes} exceeds staging ring {cap}"))); }
+        if self.ring_head + need > cap { self.ring_head = 0; }
+        let (start, end) = (self.ring_head, self.ring_head + need);
         let slot = self.ring_next;
         self.ring_next = (slot + 1) % self.ring.len();
-        if self.ring[slot].armed {
-            self.ring[slot].ev.synchronize()?;
-            self.ring[slot].armed = false;
+        for (idx, r) in self.ring.iter_mut().enumerate() {
+            if idx == slot || (r.end > r.off && !(r.end <= start || r.off >= end)) {
+                if r.armed { r.ev.synchronize()?; r.armed = false; }
+                self.deferred.discard_cold_slot(idx);
+            }
         }
         self.ring[slot].off = start;
         self.ring[slot].end = end;
@@ -189,29 +184,17 @@ impl PagedHost {
     /// spawning per-visit threads. Caller calls [`Self::admit_staged_cold`]
     /// after `hit_wave` copies finish so new admissions cannot evict active hits.
     pub(super) fn read_cold_into_staging(
-        &mut self,
-        layer: usize,
-        lgeom: &[ExpertGeom],
-        jobs: &[(usize, usize, AdmitPolicy)],
+        &mut self, layer: usize, lgeom: &[ExpertGeom], jobs: &[(usize, usize, AdmitPolicy)],
     ) -> Result<()> {
-        if jobs.is_empty() {
-            return Ok(());
-        }
+        if jobs.is_empty() { return Ok(()); }
         let mut raw_jobs = Vec::with_capacity(jobs.len());
         for &(expert, slot, _admit) in jobs {
-            let entries = self
-                .entries
-                .get(layer * 128 + expert)
-                .and_then(Option::as_ref)
+            let entries = self.entries.get(layer * 128 + expert).and_then(Option::as_ref)
                 .ok_or_else(|| Error::Format(format!("expert {layer}.{expert} entries missing")))?;
             let g = &lgeom[expert];
-            let dst = self.stage_ptr(slot);
             raw_jobs.push(ColdJob {
-                md: std::ptr::from_ref(&self.md),
-                entries: std::ptr::from_ref(entries),
-                offs: std::ptr::from_ref(&g.off),
-                dst,
-                len: g.bytes,
+                md: std::ptr::from_ref(&self.md), entries: std::ptr::from_ref(entries),
+                offs: std::ptr::from_ref(&g.off), dst: self.stage_ptr(slot), len: g.bytes,
             });
         }
         self.cold_pool.run(&raw_jobs)?;
@@ -262,14 +245,9 @@ impl PagedHost {
 
     /// Admit cold experts already residing in staging slots into `SmartMemory`.
     pub(super) fn admit_staged_cold(
-        &mut self,
-        layer: usize,
-        lgeom: &[ExpertGeom],
-        jobs: &[(usize, usize, AdmitPolicy)],
+        &mut self, layer: usize, lgeom: &[ExpertGeom], jobs: &[(usize, usize, AdmitPolicy)],
     ) {
-        let Some(sm) = self.smart.as_mut() else {
-            return;
-        };
+        let Some(sm) = self.smart.as_mut() else { return; };
         let l = u32::try_from(layer).unwrap_or(0);
         let stage_base = self.stage.as_ptr();
         for &(expert, slot, admit) in jobs {
@@ -281,6 +259,7 @@ impl PagedHost {
             let _ = match admit {
                 AdmitPolicy::Decode => sm.admit(key, src),
                 AdmitPolicy::Scan => sm.admit_scan(key, src),
+                AdmitPolicy::Exclusive => false,
             };
         }
     }
@@ -476,6 +455,7 @@ fn fill_expert_dst(
         match admit {
             AdmitPolicy::Decode => sm.admit(key, dst),
             AdmitPolicy::Scan => sm.admit_scan(key, dst),
+            AdmitPolicy::Exclusive => false,
         }
     } else {
         false

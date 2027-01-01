@@ -13,6 +13,7 @@ mod residency;
 mod residency_suh;
 mod residency_tiers;
 mod paged_host;
+mod paged_excl;
 mod paged_wave;
 mod cold_pool;
 mod expert_copy;

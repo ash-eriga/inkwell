@@ -106,6 +106,7 @@ impl PagedHost {
         }
         let mut hits: Vec<(usize, *mut u8, usize)> = Vec::new();
         let mut cold: Vec<(usize, *mut u8, usize)> = Vec::new();
+        let excl = admit == AdmitPolicy::Exclusive;
         for &(expert, dst_vram) in items {
             let g = &lgeom[expert];
             let key = (l, u32::try_from(expert).unwrap_or(0));
@@ -115,6 +116,9 @@ impl PagedHost {
                         // SAFETY: `dst_vram` covers `g.bytes` in device memory.
                         let tr = unsafe { lease.enqueue_finish_raw(dst_vram, 0, g.bytes, stream)? };
                         sm.retain_direct(tr);
+                        if excl {
+                            self.deferred.push_direct_drop(layer, expert);
+                        }
                         continue;
                     }
                 }
@@ -128,8 +132,10 @@ impl PagedHost {
         // Copy all resident hits before any cold admission so new admissions
         // can never evict an active hit in this wave.
         if !hits.is_empty() {
-            self.stage_hits_wave(l, &hits, stream)?;
-            self.flush_deferred_promote();
+            self.stage_hits_wave(l, &hits, stream, admit)?;
+            if !excl {
+                self.flush_deferred_promote();
+            }
         }
         if !cold.is_empty() {
             cold.sort_unstable_by_key(|&(expert, _, _)| {
@@ -145,7 +151,9 @@ impl PagedHost {
         l: u32,
         hits: &[(usize, *mut u8, usize)],
         stream: sys::cudaStream_t,
+        admit: AdmitPolicy,
     ) -> Result<()> {
+        let excl = admit == AdmitPolicy::Exclusive;
         let cap_bytes = self.stage.len();
         let max_slots = self.stage_slots;
         let mut h_off = 0usize;
@@ -160,16 +168,18 @@ impl PagedHost {
                 roffs.push(self.ring_off(slot));
                 slots.push(slot);
             }
-            let mut promotes = Vec::new();
-            if let Some(sm) = self.smart.as_mut() {
-                for &(expert, _, _) in sub {
-                    if let Some(s) = sm.touch_hit_deferred((l, u32::try_from(expert).unwrap_or(0))) {
-                        promotes.push(s);
+            if !excl {
+                let mut promotes = Vec::new();
+                if let Some(sm) = self.smart.as_mut() {
+                    for &(expert, _, _) in sub {
+                        if let Some(s) = sm.touch_hit_deferred((l, u32::try_from(expert).unwrap_or(0))) {
+                            promotes.push(s);
+                        }
                     }
                 }
-            }
-            for s in promotes {
-                self.note_promote(s);
+                for s in promotes {
+                    self.note_promote(s);
+                }
             }
             if let Some(sm) = self.smart.as_ref() {
                 let base = self.stage.as_ptr();
@@ -184,6 +194,13 @@ impl PagedHost {
                 let src = self.stage_ptr(slots[i]);
                 sys::memcpy_async(dst_vram.cast(), src.cast(), bytes, sys::MEMCPY_H2D, stream)?;
                 self.record_staging_event(slots[i], stream)?;
+            }
+            if excl {
+                if let Some(sm) = self.smart.as_mut() {
+                    for &(expert, _, _) in sub {
+                        sm.drop_exclusive((l, u32::try_from(expert).unwrap_or(0)));
+                    }
+                }
             }
             h_off = h_end;
         }
@@ -243,16 +260,19 @@ impl PagedHost {
                 self.record_staging_event(slots[i], stream)?;
             }
             let mut admitted_flags = vec![false; sub.len()];
-            if let Some(sm) = self.smart.as_mut() {
-                for (i, &(expert, _, bytes)) in sub.iter().enumerate() {
-                    // SAFETY: `roffs[i]` covers `bytes` in `self.stage`; CPU only
-                    // reads while H2D DMA reads the same pinned memory.
-                    let src = unsafe { std::slice::from_raw_parts(stage_base.add(roffs[i]), bytes) };
-                    let key = (l, u32::try_from(expert).unwrap_or(0));
-                    admitted_flags[i] = match admit {
-                        AdmitPolicy::Decode => sm.admit(key, src),
-                        AdmitPolicy::Scan => sm.admit_scan(key, src),
-                    };
+            if admit != AdmitPolicy::Exclusive {
+                if let Some(sm) = self.smart.as_mut() {
+                    for (i, &(expert, _, bytes)) in sub.iter().enumerate() {
+                        // SAFETY: `roffs[i]` covers `bytes` in `self.stage`; CPU only
+                        // reads while H2D DMA reads the same pinned memory.
+                        let src = unsafe { std::slice::from_raw_parts(stage_base.add(roffs[i]), bytes) };
+                        let key = (l, u32::try_from(expert).unwrap_or(0));
+                        admitted_flags[i] = match admit {
+                            AdmitPolicy::Decode => sm.admit(key, src),
+                            AdmitPolicy::Scan => sm.admit_scan(key, src),
+                            AdmitPolicy::Exclusive => false,
+                        };
+                    }
                 }
             }
             let has_smart = self.smart.is_some();

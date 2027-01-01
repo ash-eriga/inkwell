@@ -21,14 +21,7 @@ impl SmartMemory {
     pub(crate) fn resident_bytes(&self, key: Key, len: usize) -> &[u8] {
         let slot = self.keys[&key];
         if let Some(bytes) = self.direct.bytes(slot, len) { return bytes; }
-        #[cfg(unix)]
-        { &self.slab.map[slot * self.slab.stride..slot * self.slab.stride + len] }
-        #[cfg(not(unix))]
-        {
-            let bytes = self.slab.map[slot].as_deref().expect("resident slot");
-            assert_eq!(bytes.len(), len);
-            bytes
-        }
+        self.slab.slice(slot, len)
     }
 }
 

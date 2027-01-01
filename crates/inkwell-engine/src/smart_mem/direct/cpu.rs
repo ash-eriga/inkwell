@@ -70,4 +70,14 @@ impl Direct {
         self.slots.insert(hot_slot, bytes);
         true
     }
+
+    pub(in crate::smart_mem) fn replace_pin(&mut self, hot_slot: usize, hot_src: &[u8], victim_slot: usize) -> bool {
+        if self.leased(victim_slot) || self.slots.get(&victim_slot).is_none_or(|v| hot_src.len() > v.len()) {
+            return false;
+        }
+        let Some(mut bytes) = self.slots.remove(&victim_slot) else { return false; };
+        bytes[..hot_src.len()].copy_from_slice(hot_src);
+        self.slots.insert(hot_slot, bytes);
+        true
+    }
 }

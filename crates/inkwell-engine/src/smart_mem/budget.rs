@@ -22,7 +22,7 @@ impl SmartMemory {
     /// Pinned slots that fit `available` once the pending KV is committed.
     #[cfg(test)]
     pub(super) fn pin_budget(&self, cap_mib: Option<usize>, available: usize) -> usize {
-        self.pin_budget_with_stride(cap_mib, available, self.slab.stride)
+        self.pin_budget_with_stride(cap_mib, available, self.slab.max_stride())
     }
 
     pub(super) fn pin_budget_with_stride(&self, cap_mib: Option<usize>, available: usize, stride: usize) -> usize {
@@ -38,13 +38,27 @@ fn pinned_slots(cap_mib: Option<usize>, total: usize, stride: usize, available: 
     total.min(cap.min(spare) / stride)
 }
 
-/// Slots the cache may add on top of the `held` bytes it already owns, which
+/// Bytes the cache may add on top of the `held` bytes it already owns, which
 /// `spare` no longer contains.
-pub(super) fn growth_slots(spare: usize, pending_kv: usize, held: usize, stride: usize) -> usize {
+pub(super) fn growth_bytes(spare: usize, pending_kv: usize, held: usize) -> usize {
     let above = spare.saturating_sub(GROWTH_CUSHION);
     let sustained = above.saturating_sub(pending_kv);
     let warm = above.min(WARM_FLOOR.saturating_sub(held));
-    sustained.max(warm).saturating_mul(3) / 4 / stride
+    sustained.max(warm).saturating_mul(3) / 4
+}
+
+/// Slots the cache may add on top of the `held` bytes it already owns, which
+/// `spare` no longer contains.
+pub(super) fn growth_slots(spare: usize, pending_kv: usize, held: usize, stride: usize) -> usize {
+    growth_bytes(spare, pending_kv, held) / stride
+}
+
+/// Bytes to evict for a reserve `deficit`, rounded up to `unit`.
+pub(super) fn reserve_trim_bytes(deficit: usize, slab_bytes: usize, unit: usize) -> usize {
+    if deficit == 0 { return 0; }
+    let needed = deficit.div_ceil(unit).saturating_mul(unit);
+    let cushioned = deficit.saturating_add(TRIM_CUSHION).div_ceil(unit).saturating_mul(unit);
+    cushioned.min(needed.saturating_add(slab_bytes.saturating_sub(needed) / 2))
 }
 
 /// Slots to evict for a reserve `deficit`. The deficit is always covered in

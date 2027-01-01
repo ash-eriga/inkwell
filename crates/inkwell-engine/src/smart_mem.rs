@@ -3,8 +3,11 @@ pub(crate) mod fill;
 pub(crate) mod preload;
 mod budget;
 mod direct;
+mod packed;
+mod slab;
 #[cfg(feature = "cuda")]
 pub(crate) use direct::Lease as DirectLease;
+use slab::SmartRamSlab;
 
 fn count_metric(name: &'static str, delta: u64) {
     #[cfg(feature = "cuda")]
@@ -76,58 +79,6 @@ impl PressureSample {
 }
 
 #[derive(Debug)]
-struct SmartRamSlab {
-    #[cfg(unix)]
-    map: memmap2::MmapMut,
-    #[cfg(not(unix))]
-    map: Vec<Option<Box<[u8]>>>,
-    stride: usize,
-}
-
-impl SmartRamSlab {
-    fn new(slots: usize, bytes: usize) -> Option<Self> {
-        #[cfg(unix)]
-        {
-            extern "C" { fn getpagesize() -> std::ffi::c_int; }
-            // SAFETY: getpagesize has no preconditions.
-            let page = usize::try_from(unsafe { getpagesize() }).ok()?;
-            let stride = bytes.checked_add(page - 1)? / page * page;
-            let map = memmap2::MmapOptions::new().len(stride.checked_mul(slots)?).map_anon().ok()?;
-            Some(Self { map, stride })
-        }
-        #[cfg(not(unix))]
-        { Some(Self { map: vec![None; slots], stride: bytes }) }
-    }
-    fn slice(&self, slot: usize, len: usize) -> &[u8] {
-        #[cfg(unix)]
-        { &self.map[slot * self.stride..slot * self.stride + len] }
-        #[cfg(not(unix))]
-        { &self.map[slot].as_deref().expect("resident slot")[..len] }
-    }
-    fn copy(&self, slot: usize, dst: &mut [u8]) {
-        dst.copy_from_slice(self.slice(slot, dst.len()));
-    }
-    fn write(&mut self, slot: usize, src: &[u8]) {
-        #[cfg(unix)]
-        self.map[slot * self.stride..slot * self.stride + src.len()].copy_from_slice(src);
-        #[cfg(not(unix))]
-        { self.map[slot] = Some(src.into()); }
-    }
-    fn release(&mut self, slot: usize) {
-        #[cfg(target_os = "linux")]
-        {
-            // SAFETY: exclusive access; no references escape and the slot is logically dead.
-            let _ = unsafe { self.map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed,
-                slot * self.stride, self.stride) };
-        }
-        #[cfg(not(unix))]
-        { self.map[slot] = None; }
-        #[cfg(all(unix, not(target_os = "linux")))]
-        let _ = slot;
-    }
-}
-
-#[derive(Debug)]
 pub(crate) struct SmartMemory {
     direct: direct::Direct,
     slab: SmartRamSlab,
@@ -135,6 +86,15 @@ pub(crate) struct SmartMemory {
     slots: Vec<Option<(Key, bool)>>,
     slot_len: Vec<usize>,
     free: Vec<usize>,
+    free_by_cap: HashMap<usize, Vec<usize>>,
+    slab_bytes: usize,
+    byte_cap: Option<usize>,
+    target_bytes: usize,
+    exclusive_mode: bool,
+    /// Optional 1-bit-per-slot VRAM residency bitmap (packed mode only).
+    /// Eviction always prefers VRAM-backed duplicates before non-VRAM experts.
+    vram_bits: Option<Vec<u64>>,
+    dup_hand: usize,
     hand: usize,
     pin_hand: usize,
     reserve: usize,
@@ -145,10 +105,14 @@ pub(crate) struct SmartMemory {
     last_warning: Option<Instant>,
 }
 
+fn parse_reserve() -> usize {
+    inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok()
+        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(3072).saturating_mul(MIB)
+}
+
 impl SmartMemory {
     pub(crate) fn new(value: &str, total: usize, bytes: usize) -> Option<Self> {
-        let reserve = inkwell_core::runtime_config::startup_var("INKWELL_Q4_HOST_RAM_RESERVE_MB").ok()
-            .and_then(|s| s.parse::<usize>().ok()).unwrap_or(3072).saturating_mul(MIB);
+        let reserve = parse_reserve();
         let max = match value {
             "auto" | "smart" | "all" => total,
             "off" => 0,
@@ -156,7 +120,39 @@ impl SmartMemory {
         };
         if max == 0 { return None; }
         let mut cache = Self { direct: direct::Direct::default(), slab: SmartRamSlab::new(max, bytes)?, keys: HashMap::new(),
-            slots: vec![None; max], slot_len: vec![0; max], free: (0..max).rev().collect(), hand: 0, pin_hand: 0, reserve,
+            slots: vec![None; max], slot_len: vec![0; max], free: (0..max).rev().collect(),
+            free_by_cap: HashMap::new(),
+            slab_bytes: 0, byte_cap: None, target_bytes: 0, exclusive_mode: false,
+            vram_bits: None, dup_hand: 0, hand: 0, pin_hand: 0, reserve,
+            pending_kv: 0, target: 0, tier: None, last: Instant::now(), last_warning: None };
+        cache.sample(Sample::Immediate);
+        Some(cache)
+    }
+
+    /// Create a tightly packed, exact page-aligned `SmartMemory` cache sized
+    /// to each expert's actual byte length (eliminating max-stride waste).
+    pub(crate) fn new_packed(value: &str, n_layers: usize, experts_per_layer: usize, sizes: &[usize]) -> Option<Self> {
+        let reserve = parse_reserve();
+        let byte_cap = match value {
+            "auto" | "smart" | "all" => None,
+            "off" => return None,
+            n => {
+                let cap = n.parse::<usize>().ok()?.saturating_mul(MIB);
+                if cap == 0 { return None; }
+                Some(cap)
+            }
+        };
+        let slab = SmartRamSlab::new_packed(n_layers, experts_per_layer, sizes)?;
+        let total = sizes.len();
+        let mut free_by_cap: HashMap<usize, Vec<usize>> = HashMap::new();
+        for i in (0..total).rev() {
+            let cap = slab.cap(i);
+            if cap > 0 { free_by_cap.entry(cap).or_default().push(i); }
+        }
+        let mut cache = Self { direct: direct::Direct::default(), slab, keys: HashMap::new(),
+            slots: vec![None; total], slot_len: vec![0; total], free: Vec::new(), free_by_cap,
+            slab_bytes: 0, byte_cap, target_bytes: 0, exclusive_mode: false,
+            vram_bits: Some(vec![0u64; total.div_ceil(64)]), dup_hand: 0, hand: 0, pin_hand: 0, reserve,
             pending_kv: 0, target: 0, tier: None, last: Instant::now(), last_warning: None };
         cache.sample(Sample::Immediate);
         Some(cache)
@@ -178,9 +174,14 @@ impl SmartMemory {
         let psi_some = if spare < FILE_CACHE_HEADROOM { pressure.some.unwrap_or(0.0) } else { 0.0 };
         let psi = psi_full.max(psi_some);
         let old_tier = self.tier;
+        let severe = avail < self.reserve || psi >= 20.0;
+        if self.slab.is_packed() {
+            let level = if severe { packed::PressureLevel::Severe } else { packed::PressureLevel::Normal };
+            self.update_packed(old_tier, avail, spare, psi, level);
+            return;
+        }
         let resident = self.keys.len();
         let direct_cap = self.direct.cap();
-        let severe = avail < self.reserve || psi >= 20.0;
         let target;
         let tier = if self.slots.is_empty() {
             target = 0;
@@ -222,21 +223,9 @@ impl SmartMemory {
                 }
             }
         };
-        if old_tier != Some(tier) {
-            match tier {
-                MemoryTier::SsdOffload if self.last_warning.is_none_or(|last| last.elapsed() >= Duration::from_secs(10)) => {
-                    self.last_warning = Some(Instant::now());
-                    eprintln!("inkwell: host RAM constrained ({} MiB available, {} MiB reserve) — offloading cold experts to SSD (reduced decode speed)", avail / MIB, self.reserve / MIB);
-                }
-                MemoryTier::RamActive if old_tier == Some(MemoryTier::SsdOffload) => {
-                    eprintln!("inkwell: host RAM recovered ({} MiB available) — resuming adaptive RAM expert cache", avail / MIB);
-                }
-                _ => {}
-            }
-            self.tier = Some(tier);
-            count_metric("smart_tier", match tier { MemoryTier::RamActive => 1, MemoryTier::RamConstrained => 2, MemoryTier::SsdOffload => 3 });
-        }
+        self.log_tier_change(old_tier, tier, avail);
         self.target = target;
+        self.target_bytes = target.saturating_mul(self.slab.stride);
         for _ in 0..resident.saturating_sub(target) {
             if !self.evict() { break; }
         }
@@ -244,6 +233,14 @@ impl SmartMemory {
     }
 
     pub(crate) fn reclaim_bytes(&mut self, bytes: usize) {
+        if self.slab.is_packed() {
+            let start = self.slab_bytes;
+            while start.saturating_sub(self.slab_bytes) < bytes {
+                if !self.evict() { break; }
+            }
+            self.target_bytes = self.target_bytes.min(self.slab_bytes.saturating_add(self.direct_pool_bytes()));
+            return;
+        }
         for _ in 0..bytes.div_ceil(self.slab.stride).min(self.keys.len()) {
             if !self.evict() { break; }
         }
@@ -253,7 +250,7 @@ impl SmartMemory {
     fn evict(&mut self) -> bool {
         if let Some(i) = self.take_victim(false) {
             self.slab.release(i);
-            self.free.push(i);
+            self.return_free_slot(i);
             true
         } else {
             false
@@ -263,20 +260,13 @@ impl SmartMemory {
     #[expect(clippy::fn_params_excessive_bools, reason = "selects whether pinned slots may be replaced")]
     fn take_victim(&mut self, allow_pinned: bool) -> Option<usize> {
         if self.keys.is_empty() { return None; }
-        for _ in 0..self.slots.len().saturating_mul(2) {
-            let i = self.hand;
-            self.hand = (i + 1) % self.slots.len();
-            if self.direct.leased(i) || (!allow_pinned && self.direct.is_pinned(i)) { continue; }
-            let Some((key, touched)) = self.slots[i].as_mut() else { continue; };
-            if std::mem::replace(touched, false) { continue; }
-            self.keys.remove(key);
-            self.slots[i] = None;
-            self.slot_len[i] = 0;
-            self.direct.release(i);
-            count_metric("smart_ram_evictions", 1);
-            return Some(i);
+        let pin_mode = if allow_pinned { PinFilter::AllowPinned } else { PinFilter::UnpinnedOnly };
+        if self.vram_bits.is_some() {
+            if let Some(i) = self.take_victim_filtered(pin_mode, VictimFilter::VramDuplicate) {
+                return Some(i);
+            }
         }
-        None
+        self.take_victim_filtered(pin_mode, VictimFilter::Any)
     }
 
     pub(crate) fn drop_exclusive(&mut self, key: Key) {
@@ -294,21 +284,25 @@ impl SmartMemory {
         self.slot_len[i] = 0;
         self.direct.release(i);
         self.slab.release(i);
-        self.free.push(i);
+        self.slab_bytes = self.slab_bytes.saturating_sub(self.slab.cap(i));
+        self.return_free_slot(i);
     }
 
     pub(crate) fn promote_if_hot(&mut self, hot_slot: usize) {
+        self.promote_if_hot_excl(hot_slot, |_| false);
+    }
+
+    /// Like [`Self::promote_if_hot`], but drops any pinned victim already
+    /// resident in VRAM instead of writing its duplicate back into the slab.
+    pub(crate) fn promote_if_hot_excl(&mut self, hot_slot: usize, is_vram_resident: impl Fn(Key) -> bool) {
         let hot_len = self.slot_len[hot_slot];
-        if self.slots[hot_slot].is_none()
-            || self.direct.is_direct(hot_slot)
-            || hot_len == 0
-            || hot_len > self.direct.max_len()
-        {
+        if self.slots[hot_slot].is_none() || self.direct.is_direct(hot_slot) || hot_len == 0 || hot_len > self.direct.max_len() {
             return;
         }
         if self.direct.has_free() {
             if self.direct.admit(hot_slot, self.slab.slice(hot_slot, hot_len), self.reserve) {
                 self.slab.release(hot_slot);
+                self.slab_bytes = self.slab_bytes.saturating_sub(self.slab.cap(hot_slot));
             }
             return;
         }
@@ -316,29 +310,30 @@ impl SmartMemory {
         for _ in 0..n.saturating_mul(2) {
             let v = self.pin_hand;
             self.pin_hand = (v + 1) % n;
-            if v == hot_slot || !self.direct.is_pinned(v) || self.direct.leased(v) {
-                continue;
-            }
-            let Some((_, touched)) = self.slots[v].as_mut() else {
-                continue;
-            };
-            if std::mem::replace(touched, false) {
-                continue;
+            if v == hot_slot || !self.direct.is_pinned(v) || self.direct.leased(v) { continue; }
+            let Some((vic_key, touched)) = self.slots[v].as_mut() else { continue; };
+            if std::mem::replace(touched, false) { continue; }
+            let vic_key = *vic_key;
+            if is_vram_resident(vic_key) {
+                if self.direct.replace_pin(hot_slot, self.slab.slice(hot_slot, hot_len), v) {
+                    self.keys.remove(&vic_key);
+                    self.slots[v] = None;
+                    self.slot_len[v] = 0;
+                    self.return_free_slot(v);
+                    self.slab.release(hot_slot);
+                    self.slab_bytes = self.slab_bytes.saturating_sub(self.slab.cap(hot_slot));
+                    count_metric("smart_pin_swaps", 1);
+                }
+                return;
             }
             let vic_len = self.slot_len[v];
             let slab = &mut self.slab;
             #[cfg(unix)]
-            let swapped = {
-                // SAFETY: `hot_slot` and `v` are distinct slot indices; `slab.stride >= max(hot_len, vic_len)`.
-                let base = slab.map.as_mut_ptr();
-                let hot_ptr = unsafe { base.add(hot_slot * slab.stride) };
-                let vic_ptr = unsafe { base.add(v * slab.stride) };
-                let hot_slice = unsafe { std::slice::from_raw_parts(hot_ptr, hot_len) };
-                let vic_slice = unsafe { std::slice::from_raw_parts_mut(vic_ptr, vic_len) };
+            let swapped = slab.with_pair_mut(hot_slot, hot_len, v, vic_len, |hot_slice, vic_slice| {
                 self.direct.swap_pin(hot_slot, hot_slice, v, vic_len, |pin_bytes| {
                     vic_slice[..pin_bytes.len()].copy_from_slice(pin_bytes);
                 })
-            };
+            });
             #[cfg(not(unix))]
             let swapped = {
                 let hot_buf = slab.map[hot_slot].as_deref().expect("resident hot slot")[..hot_len].to_vec();
@@ -349,6 +344,7 @@ impl SmartMemory {
             if swapped {
                 // The hot bytes now live in the pinned slot; the old anonymous copy is dead in every tier.
                 slab.release(hot_slot);
+                self.slab_bytes = self.slab_bytes.saturating_sub(slab.cap(hot_slot)).saturating_add(slab.cap(v));
                 count_metric("smart_pin_swaps", 1);
             }
             return;
@@ -411,6 +407,9 @@ impl SmartMemory {
     }
 
     fn admit_inner(&mut self, key: Key, src: &[u8], pin: PinPolicy) -> bool {
+        if self.slab.is_packed() {
+            return self.admit_packed(key, src, pin);
+        }
         let allow_pin = matches!(pin, PinPolicy::Allow);
         let free_pin = allow_pin && self.direct.has_free();
         if (!free_pin && self.target == 0) || self.keys.contains_key(&key) { return false; }
@@ -428,8 +427,12 @@ impl SmartMemory {
         } else {
             self.free.pop().expect("free slot")
         };
-        if allow_pin && self.direct.admit(i, src, self.reserve) { self.slab.release(i); }
-        else { self.slab.write(i, src); }
+        if allow_pin && self.direct.admit(i, src, self.reserve) {
+            self.slab.release(i);
+        } else {
+            self.slab.write(i, src);
+            self.slab_bytes = self.slab_bytes.saturating_add(self.slab.cap(i));
+        }
         self.slots[i] = Some((key, false));
         self.slot_len[i] = src.len();
         self.keys.insert(key, i);
@@ -438,7 +441,12 @@ impl SmartMemory {
     }
 
     pub(crate) fn can_preload(&self) -> bool {
-        self.tier == Some(MemoryTier::RamActive) && self.keys.len() < self.target
+        if self.tier != Some(MemoryTier::RamActive) { return false; }
+        if self.slab.is_packed() {
+            self.slab_bytes.saturating_add(self.direct_pool_bytes()) < self.target_bytes
+        } else {
+            self.keys.len() < self.target
+        }
     }
 
     pub(crate) fn admit_scan(&mut self, key: Key, src: &[u8]) -> bool {
@@ -449,11 +457,17 @@ impl SmartMemory {
 #[derive(Clone, Copy)]
 enum PinPolicy { Allow, #[cfg(feature = "cuda")] SlabOnly }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinFilter { UnpinnedOnly, AllowPinned }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VictimFilter { VramDuplicate, Any }
+
 
 impl SmartMemory {
     #[cfg(all(test, not(feature = "cuda")))]
     fn configure_test_pins(&mut self, slots: usize) {
-        self.direct.configure(slots, self.slab.stride);
+        self.direct.configure(slots, self.slab.max_stride());
     }
 
     pub(crate) fn resident(&self) -> usize { self.keys.len() }
@@ -461,10 +475,7 @@ impl SmartMemory {
     /// Bytes held in evictable anonymous `SmartMemory` slab slots (excludes
     /// direct-pinned slots already deducted from `MemAvailable`).
     pub(crate) fn reclaimable_bytes(&self) -> usize {
-        self.keys
-            .len()
-            .saturating_sub(self.direct.resident_slots())
-            .saturating_mul(self.slab.stride)
+        self.slab_bytes
     }
 
     pub(crate) fn audit(&self, gpu: impl Iterator<Item = Key>) -> (usize, usize, usize, usize, usize, usize) {

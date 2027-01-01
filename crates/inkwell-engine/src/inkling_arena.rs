@@ -55,24 +55,26 @@ pub(crate) struct GlobalArena {
     /// `loc[layer * 128 + expert]` holds the byte offset inside `pool.cache`.
     loc: Vec<Option<usize>>,
     used_bytes: usize,
+    evicted: Vec<(u8, u8)>,
 }
 
 impl GlobalArena {
     /// Create an empty arena covering `[0, capacity)` bytes (256 B aligned).
     pub(crate) fn new(capacity: usize, n_layers: usize) -> Self {
         let cap = capacity & !255usize;
-        let blocks = if cap > 0 {
-            vec![ArenaBlock { off: 0, len: cap, owner: None }]
-        } else {
-            Vec::new()
-        };
-        Self {
-            capacity: cap,
-            blocks,
-            loc: vec![None; n_layers * EXPERTS_PER_LAYER],
-            used_bytes: 0,
+        let blocks = if cap > 0 { vec![ArenaBlock { off: 0, len: cap, owner: None }] } else { Vec::new() };
+        Self { capacity: cap, blocks, loc: vec![None; n_layers * EXPERTS_PER_LAYER], used_bytes: 0, evicted: Vec::new() }
+    }
+
+    /// Call `f(layer, expert)` for every expert currently resident in the arena.
+    pub(crate) fn for_each_resident(&self, mut f: impl FnMut(usize, usize)) {
+        for b in &self.blocks {
+            if let Some((l, e)) = b.owner { f(usize::from(l), usize::from(e)); }
         }
     }
+
+    /// Drain `(layer, expert)` pairs evicted since the last call.
+    pub(crate) fn take_evicted(&mut self) -> std::vec::Drain<'_, (u8, u8)> { self.evicted.drain(..) }
 
     /// Arena byte capacity.
     #[cfg(test)]
@@ -324,6 +326,7 @@ impl GlobalArena {
                 let idx = usize::from(ol) * EXPERTS_PER_LAYER + usize::from(oe);
                 self.loc[idx] = None;
                 self.used_bytes -= b.len;
+                self.evicted.push((ol, oe));
             }
         }
         if r < self.blocks.len() && self.blocks[r].owner.is_none() {
