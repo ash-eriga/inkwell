@@ -193,6 +193,7 @@ unsafe extern "C" {
         stream: cudaStream_t,
     );
     pub(super) fn inkwell_qwen4_kv_pack_nvfp4(k: *const f32, v: *const f32, dst: *mut u8, rows: i32, stream: *mut core::ffi::c_void);
+    pub(super) fn inkwell_qwen4_nvfp4_scale_parity(mismatches: *mut f32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_kv_scatter_nvfp4(src: *const u8, slots: *const i32, slab: *mut u8, entrants: i32, capacity: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_attn_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, partial: *mut f32, slots: i32, rows: i32, split_cap: i32, stream: *mut core::ffi::c_void);
     pub(super) fn inkwell_qwen4_attn_online_nvfp4_rows(slab: *const u8, ids: *const i32, counts: *const i32, q: *const f32, gate: *const f32, out: *mut f32, slots: i32, rows: i32, stream: *mut core::ffi::c_void);

@@ -1722,6 +1722,26 @@ fn nv_i32(x: &[i32]) -> Vec<u8> {
 }
 
 #[test]
+fn nvfp4_scale_fast_matches_table_all_bytes() {
+    with_ctx(|c| {
+        let flags = c.arena.alloc(256 * 4).expect("scale parity");
+        let st = &c.gpu.streams.compute;
+        q::nvfp4_scale_parity(&flags, st).unwrap();
+        let got = c.download_f32(flags, 256, st);
+        let bad: Vec<usize> = got
+            .iter()
+            .enumerate()
+            .filter(|(_, &v)| v != 0.0)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            bad.is_empty(),
+            "scale_fast differs from scales[min(b, 127)] at byte values {bad:?}"
+        );
+    });
+}
+
+#[test]
 fn nvfp4_pack_scatter_golden() {
     with_ctx(|c| {
         let mut x = vec![0.; 8 * 512];

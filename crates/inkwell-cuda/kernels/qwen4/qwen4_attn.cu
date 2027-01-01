@@ -1092,6 +1092,15 @@ static bool q4_attn_ok(int n_qh, int n_kvh, int dh, int n_ids, float* scratch,
     return scratch != nullptr && scratch_bytes >= need;
 }
 
+// Device-side fixture for the E4M3FN scale decode used by the dense online
+// attention staging path. Writes 0 for a bit-exact match, 1 for a mismatch.
+__global__ void q4_nvfp4_scale_parity_kernel(float* mismatches) {
+    const unsigned b = threadIdx.x;
+    const float got = q4_nvfp4::scale_fast(b);
+    const float want = q4_nvfp4::scales[min(b, 127u)];
+    mismatches[b] = (__float_as_uint(got) == __float_as_uint(want)) ? 0.0f : 1.0f;
+}
+
 extern "C" {
 
 void inkwell_qwen4_attn_qk_prep_rows(const float*, const float*, const float*, const float*,
@@ -1638,6 +1647,13 @@ void inkwell_qwen4_attn_online_rows(const float* q, const float* kc, const float
     q4_attn_online_rows_kernel<256, 4><<<grid, 256, 0, (cudaStream_t)stream>>>(
         q, kc, vc, gate, out, ids, ids_stride, n_ids_per_row, pos0, n_kv, n_qh, ratio, scale,
         q_pitch, kv_pitch, g_pitch, o_pitch);
+}
+
+void inkwell_qwen4_nvfp4_scale_parity(float* mismatches, void* stream) {
+    if (mismatches == nullptr) {
+        return;
+    }
+    q4_nvfp4_scale_parity_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(mismatches);
 }
 
 }  // extern "C"
