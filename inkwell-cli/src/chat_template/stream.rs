@@ -110,6 +110,79 @@ fn control_for_marker(marker: &str) -> Option<InklingControl> {
         .find_map(|(control, text)| (*text == marker).then_some(*control))
 }
 
+/// Repair the recurring Inkling tool-JSON quote slips before giving up on a
+/// frame: a key with its closing quote moved to the opening (`""args:` instead
+/// of `"args":`), and literal double quotes left unescaped inside a string.
+fn repair_inkling_tool_payload(payload: &str) -> String {
+    let mut keys = String::with_capacity(payload.len());
+    let chars: Vec<char> = payload.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '"' && chars.get(i + 1) == Some(&'"') {
+            let start = i + 2;
+            let mut end = start;
+            while end < chars.len()
+                && (chars[end].is_ascii_alphanumeric() || chars[end] == '_')
+            {
+                end += 1;
+            }
+            if end > start && chars.get(end) == Some(&':') {
+                keys.push('"');
+                keys.extend(&chars[start..end]);
+                keys.push_str("\":");
+                i = end + 1;
+                continue;
+            }
+            if end > start && chars.get(end) == Some(&'"') && chars.get(end + 1) == Some(&':') {
+                keys.push('"');
+                keys.extend(&chars[start..end]);
+                keys.push_str("\":");
+                i = end + 2;
+                continue;
+            }
+        }
+        keys.push(chars[i]);
+        i += 1;
+    }
+
+    let chars: Vec<char> = keys.chars().collect();
+    let mut out = String::with_capacity(keys.len() + 8);
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &ch) in chars.iter().enumerate() {
+        if !in_string {
+            out.push(ch);
+            if ch == '"' {
+                in_string = true;
+            }
+            continue;
+        }
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            out.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            let next = chars[i + 1..].iter().copied().find(|c| !c.is_whitespace());
+            let closes = next.is_none_or(|c| matches!(c, ':' | ',' | '}' | ']'));
+            if closes {
+                out.push('"');
+                in_string = false;
+            } else {
+                out.push_str("\\\"");
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Parse a complete assistant tool frame into a [`ToolCall`].
 ///
 fn parse_inkling_tool_call(header: &str, payload: &str) -> Option<ToolCall> {
@@ -122,7 +195,14 @@ fn parse_inkling_tool_call(header: &str, payload: &str) -> Option<ToolCall> {
     if header.is_empty() {
         return None;
     }
-    let Invocation { name, args } = serde_json::from_str(payload).ok()?;
+    let parsed = serde_json::from_str::<Invocation>(payload).ok().or_else(|| {
+        let repaired = repair_inkling_tool_payload(payload);
+        if repaired == payload {
+            return None;
+        }
+        serde_json::from_str::<Invocation>(&repaired).ok()
+    });
+    let Invocation { name, args } = parsed?;
     if name != header {
         return None;
     }
