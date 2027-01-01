@@ -1,4 +1,4 @@
-use inkwell_core::{Error, Result};
+use inkwell_core::Result;
 use inkwell_cuda::{exl3, inkling as ink, sys, DeviceSlice};
 use inkwell_cuda::kernels::lora_add_gated_f32;
 use super::InklingEngine;
@@ -6,6 +6,24 @@ use super::ffi::inkwell_conv_post;
 use super::weights::erng;
 use super::staging::{ST_TAU, ST_NKV, ST_KVOFF};
 use super::helpers::ATTN_SCALE;
+
+/// Run the fused dense attention batch when it fits the 512-block ABI, or
+/// fall back to the bit-identical per-projection path when it cannot.
+fn run_dense_batch_or_fallback<F, G>(
+    projs: &[exl3::DenseGemvProj],
+    run_fused: F,
+    run_fallback: G,
+) -> Result<()>
+where
+    F: FnOnce(&exl3::DenseGemvBatchArgs) -> Result<()>,
+    G: FnOnce() -> Result<()>,
+{
+    if let Some(args) = exl3::DenseGemvBatchArgs::build(projs) {
+        run_fused(&args)
+    } else {
+        run_fallback()
+    }
+}
 
 impl InklingEngine {
     /// Context limit across full-attention visits (excluding wrapped SWA rings).
@@ -121,8 +139,7 @@ impl InklingEngine {
                 .iter()
                 .map(|&off| erng(&self.sc.dense_ws, off, 2304))
                 .collect();
-            let xhs: Vec<&DeviceSlice> = xhs.iter().collect();
-            exl3::dense_had_in_n(&xs, &suhs, &xhs, 2304, stream)?;
+            let xhs_ref: Vec<&DeviceSlice> = xhs.iter().collect();
             let tgt = i64::from(exl3::DenseGemvBatchArgs::split_k_target());
             let mut projs: Vec<exl3::DenseGemvProj> = Vec::with_capacity(5);
             for (z, w) in weights.iter().enumerate() {
@@ -148,9 +165,20 @@ impl InklingEngine {
                     nb,
                 });
             }
-            let args = exl3::DenseGemvBatchArgs::build(&projs)
-                .ok_or_else(|| Error::Invalid("dense gemv batch exceeds 512 blocks".into()))?;
-            exl3::dense_gemv_batchf(&args, stream)?;
+            run_dense_batch_or_fallback(
+                &projs,
+                |args| {
+                    exl3::dense_had_in_n(&xs, &suhs, &xhs_ref, 2304, stream)?;
+                    exl3::dense_gemv_batchf(args, stream)
+                },
+                || {
+                    wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 0, 3072), stream)?;
+                    wk.forward(kin, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
+                    wv.forward(vin, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 4 * 3072, 1024), stream)?;
+                    wr.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 2 * 3072, 384), stream)?;
+                    wg.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &self.sc.gate_lin, stream)
+                },
+            )?;
         } else {
             wq.forward(&self.sc.in0, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 0, 3072), stream)?;
             wk.forward(kin, &self.sc.xh, &self.sc.t, &erng(&self.sc.qkvr_proj, 3 * 3072, 1024), stream)?;
@@ -375,5 +403,71 @@ impl InklingEngine {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_proj(nb: i32, nky: i32) -> exl3::DenseGemvProj {
+        exl3::DenseGemvProj {
+            trel: std::ptr::null(),
+            xh: std::ptr::null(),
+            svh: std::ptr::null(),
+            y: std::ptr::null_mut(),
+            t: std::ptr::null_mut(),
+            ctr: std::ptr::null_mut(),
+            tk: 144,
+            tn: nb * 8,
+            ka: 4,
+            halfk: 0,
+            nky,
+            nb,
+        }
+    }
+
+    #[test]
+    fn huge_dense_batch_triggers_fallback_instead_of_error() {
+        // 5 projections with nb=120 => 600 base blocks even at nky=1 (> 512 ABI limit).
+        let projs: Vec<exl3::DenseGemvProj> = (0..5).map(|_| dummy_proj(120, 1)).collect();
+        let mut fused_called = false;
+        let mut fallback_called = false;
+        let res = run_dense_batch_or_fallback(
+            &projs,
+            |_| {
+                fused_called = true;
+                Ok(())
+            },
+            || {
+                fallback_called = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(!fused_called);
+        assert!(fallback_called);
+    }
+
+    #[test]
+    fn sm75_inkling_batch_uses_fused_path_within_512_blocks() {
+        // Inkling-2-Mini projections at sm_75 target (raw 536 blocks).
+        let projs = [24, 8, 8, 3, 24].map(|nb| dummy_proj(nb, 8));
+        let mut fused_total = None;
+        let mut fallback_called = false;
+        let res = run_dense_batch_or_fallback(
+            &projs,
+            |args| {
+                fused_total = Some(args.total);
+                Ok(())
+            },
+            || {
+                fallback_called = true;
+                Ok(())
+            },
+        );
+        assert!(res.is_ok());
+        assert!(!fallback_called);
+        assert!(fused_total.is_some_and(|t| t > 0 && t <= 512));
     }
 }

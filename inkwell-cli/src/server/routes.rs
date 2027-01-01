@@ -9,7 +9,7 @@ use super::http::{HttpRequest, read_request, write_json, write_text, write_error
 use super::metrics::{self, RouteLabel};
 use super::sse::ReplyContext;
 use super::types::{PromptKind, ChatRequest, CompletionRequest, TokenizeRequest};
-use super::validation::{json_type_name, parse_effort_value, extract_content_text, validate_model, parse_chat_tools, parse_api_tool_calls};
+use super::validation::{json_type_name, resolve_chat_effort, extract_content_text, validate_model, parse_chat_tools, parse_api_tool_calls};
 use super::streaming::{unix_secs, next_id, stream_chat, finish_chat, stream_completion, finish_completion};
 
 /// Routes with their method, in documentation order.
@@ -219,8 +219,12 @@ pub(super) fn prepare_chat(body: &[u8], info: &ServerInfo) -> Result<PreparedCha
     }
     validate_model(request.model.as_deref(), info)
         .map_err(|message| (404, "model_not_found", message))?;
-    let effort = parse_effort_value(request.reasoning_effort.as_ref(), info.default_effort)
-        .map_err(invalid_request)?;
+    let effort = resolve_chat_effort(
+        request.reasoning_effort.as_ref(),
+        request.chat_template_kwargs.as_ref(),
+        info.default_effort,
+    )
+    .map_err(invalid_request)?;
     request.sampling.validate().map_err(invalid_request)?;
     // `max_completion_tokens` overrides `max_tokens`, so its floor is checked
     // here: a zero used to reach the engine and return an empty reply.

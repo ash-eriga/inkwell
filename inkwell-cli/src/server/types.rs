@@ -167,6 +167,8 @@ pub(super) struct ChatRequest {
     pub(super) stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub(super) reasoning_effort: Option<Value>,
+    #[serde(default)]
+    pub(super) chat_template_kwargs: Option<Value>,
     #[serde(flatten)]
     pub(super) sampling: SamplingParams,
 }

@@ -15,7 +15,7 @@ use super::metrics::{RouteLabel, ServerMetrics};
 use super::sse::ReplyContext;
 use super::routes::handle_conn;
 use super::types::{ApiToolCallFunction, ApiToolCall, SamplingParams};
-use super::validation::{parse_effort_value, parse_stop, extract_content_text, parse_chat_tools, parse_api_tool_calls, format_tool_call_json};
+use super::validation::{parse_effort_value, resolve_chat_effort, parse_stop, extract_content_text, parse_chat_tools, parse_api_tool_calls, format_tool_call_json};
 use super::streaming::{finish_chat, stream_chat};
 
 use std::net::{Shutdown, SocketAddr};
@@ -1503,6 +1503,93 @@ fn effort_values_and_content_parts_are_validated() {
     assert_eq!(error_type(404), "not_found_error");
     assert_eq!(error_type(503), "server_error");
     assert_eq!(reason_phrase(405), "Method Not Allowed");
+}
+
+#[test]
+#[allow(clippy::float_cmp)]
+fn chat_template_kwargs_enable_thinking_resolves_with_precedence_and_validation() {
+    let off = json!({"enable_thinking": false});
+    let on = json!({"enable_thinking": true});
+
+    // Absent / null kwargs keep default_effort.
+    assert_eq!(resolve_chat_effort(None, None, 0.0).expect("default 0"), 0.0);
+    assert_eq!(resolve_chat_effort(None, Some(&Value::Null), 0.2).expect("null kwargs"), 0.2);
+
+    // enable_thinking: false turns thinking off regardless of default_effort.
+    assert_eq!(resolve_chat_effort(None, Some(&off), 0.0).expect("off from 0"), 0.0);
+    assert_eq!(resolve_chat_effort(None, Some(&off), 0.9).expect("off from 0.9"), 0.0);
+    assert_eq!(resolve_chat_effort(Some(&Value::Null), Some(&off), 0.9).expect("null effort + off"), 0.0);
+
+    // enable_thinking: true enables medium (0.7) when default_effort == 0, else keeps default_effort.
+    assert_eq!(resolve_chat_effort(None, Some(&on), 0.0).expect("on from 0"), 0.7);
+    assert_eq!(resolve_chat_effort(None, Some(&on), 0.2).expect("on from 0.2"), 0.2);
+    assert_eq!(resolve_chat_effort(None, Some(&on), 0.9).expect("on from 0.9"), 0.9);
+
+    // Explicit top-level reasoning_effort always takes precedence.
+    assert_eq!(
+        resolve_chat_effort(Some(&json!("none")), Some(&on), 0.9).expect("none beats on"),
+        0.0
+    );
+    assert_eq!(
+        resolve_chat_effort(Some(&json!("low")), Some(&off), 0.0).expect("low beats off"),
+        0.2
+    );
+
+    // Non-boolean enable_thinking and non-object chat_template_kwargs fail validation.
+    for bad in [
+        json!({"enable_thinking": "false"}),
+        json!({"enable_thinking": 0}),
+        json!({"enable_thinking": null}),
+        json!({"enable_thinking": []}),
+        json!(true),
+        json!("off"),
+    ] {
+        assert!(resolve_chat_effort(None, Some(&bad), 0.0).is_err(), "{bad}");
+        assert!(
+            resolve_chat_effort(Some(&json!("low")), Some(&bad), 0.0).is_err(),
+            "invalid kwargs must still fail with explicit effort: {bad}"
+        );
+    }
+
+    // Verify wire handling through prepare_chat and HTTP 400 on /v1/chat/completions.
+    let backend = crate::backend::MockBackend::new();
+    let info = ServerInfo {
+        model_id: "inkling-2-mini-mock".into(),
+        accept_any_model: false,
+        max_ctx: 4096,
+        default_effort: 0.0,
+        prepare: crate::prepared::PrepareContext::from_backend(&backend, crate::prepared::EvalMode::Normal),
+        created: 1,
+        encoder: backend.shared_encoder(),
+        jobs: None,
+        active_conns: AtomicU64::new(0),
+        prefix_reuse: true,
+        priority: std::sync::Mutex::default(),
+        metrics: ServerMetrics::new(),
+    };
+    let on_body = chat_body(r#","chat_template_kwargs":{"enable_thinking":true}"#);
+    let prepared = super::routes::prepare_chat(on_body.as_bytes(), &info).expect("on prepared");
+    assert_eq!(prepared.request.provenance.effort, Some(0.7));
+
+    let off_body = chat_body(r#","chat_template_kwargs":{"enable_thinking":false}"#);
+    let prepared = super::routes::prepare_chat(off_body.as_bytes(), &info).expect("off prepared");
+    assert_eq!(prepared.request.provenance.effort, Some(0.0));
+
+    let override_body = chat_body(r#","reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}"#);
+    let prepared = super::routes::prepare_chat(override_body.as_bytes(), &info).expect("override prepared");
+    assert_eq!(prepared.request.provenance.effort, Some(0.9));
+
+    let server = start_server(Vec::new());
+    let bad_body = chat_body(r#","chat_template_kwargs":{"enable_thinking":"false"}"#);
+    let (status, _, reply) = exchange(server.addr, "POST", "/v1/chat/completions", &bad_body);
+    assert_eq!(status, 400, "{reply}");
+    assert_eq!(json_body(&reply)["error"]["type"], "invalid_request_error");
+    assert!(
+        json_body(&reply)["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("chat_template_kwargs.enable_thinking")),
+        "{reply}"
+    );
 }
 
 #[test]

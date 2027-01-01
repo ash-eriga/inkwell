@@ -215,25 +215,81 @@ impl DenseGemvBatchArgs {
         unsafe { inkwell_dense_sgemv_tgt() }
     }
 
+    /// Cap per-projection `nky` (halving the largest `nky` first) so the batch
+    /// fits within the 512-block ABI limit. Leaves all `nky` untouched when the
+    /// batch already fits, and returns `None` when even `nky = 1` exceeds 512.
+    fn fit_split_k(projs: &mut [DenseGemvProj]) -> Option<()> {
+        const MAX_BLOCKS: usize = 512;
+        let mut total = 0usize;
+        let mut min_blocks = 0usize;
+        for pr in projs.iter() {
+            let nb = usize::try_from(pr.nb).ok()?;
+            let nky = usize::try_from(pr.nky).ok()?;
+            if nky > 8 {
+                return None;
+            }
+            total = total.checked_add(nb.checked_mul(nky)?)?;
+            min_blocks = min_blocks.checked_add(nb.checked_mul(usize::from(nky > 0))?)?;
+        }
+        if min_blocks > MAX_BLOCKS {
+            return None;
+        }
+        while total > MAX_BLOCKS {
+            let overshoot = total - MAX_BLOCKS;
+            let max_nky = projs.iter().map(|pr| pr.nky).filter(|&k| k > 1).max()?;
+            // Prefer the smallest `nb` at `max_nky` that clears the overshoot
+            // in one step; otherwise take the largest saver so we converge fast.
+            let idx = projs
+                .iter()
+                .enumerate()
+                .filter(|(_, pr)| pr.nky == max_nky && pr.nb > 0)
+                .filter_map(|(i, pr)| {
+                    let next = (pr.nky / 2).max(1);
+                    let saved = usize::try_from(pr.nb).ok()? * usize::try_from(pr.nky - next).ok()?;
+                    (saved > 0).then_some((i, saved))
+                })
+                .min_by_key(|&(_, saved)| {
+                    if saved >= overshoot {
+                        (0, saved)
+                    } else {
+                        (1, usize::MAX - saved)
+                    }
+                })
+                .map(|(i, _)| i)?;
+            let pr = &mut projs[idx];
+            let next = (pr.nky / 2).max(1);
+            total -= usize::try_from(pr.nb).ok()? * usize::try_from(pr.nky - next).ok()?;
+            pr.nky = next;
+        }
+        Some(())
+    }
+
     /// Pack `projs` (each with its `nb` block count) into the interleaved
-    /// ky-major launch map, mirroring master's `exl3_mz` builder. Returns
-    /// `None` when the batch exceeds the `512`-block ABI bound.
+    /// ky-major launch map, mirroring master's `exl3_mz` builder.
+    ///
+    /// When the requested split-K factors exceed the `512`-block ABI bound
+    /// (for example on higher-SM GPUs), per-projection `nky` values are halved
+    /// deterministically until the batch fits. Existing batches that already
+    /// fit in `<= 512` blocks are unchanged. Returns `None` when even `nky = 1`
+    /// exceeds `512` blocks or on invalid projection counts/shapes.
     #[must_use]
     pub fn build(projs: &[DenseGemvProj]) -> Option<Self> {
         if projs.is_empty() || projs.len() > 8 {
             return None;
         }
+        let np = projs.len();
         let mut args = Self::default();
         let mut maxnb = 0i32;
         for (z, pr) in projs.iter().enumerate() {
             args.p[z] = *pr;
             maxnb = maxnb.max(pr.nb);
         }
+        Self::fit_split_k(&mut args.p[..np])?;
         let mut total = 0usize;
         'outer: for ky in 0..8i32 {
             let mut any = false;
             for bx in 0..maxnb {
-                for (z, pr) in projs.iter().enumerate() {
+                for (z, pr) in args.p[..np].iter().enumerate() {
                     if bx < pr.nb && ky < pr.nky {
                         if total >= 512 {
                             return None;
@@ -254,7 +310,7 @@ impl DenseGemvBatchArgs {
                 break 'outer;
             }
         }
-        args.np = i32::try_from(projs.len()).unwrap_or(0);
+        args.np = i32::try_from(np).unwrap_or(0);
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_possible_wrap,

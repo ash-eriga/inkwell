@@ -100,3 +100,6 @@ pub use prefill::{had_in_pf, pf_swiglu, had_out_pf, gemm_pf, gemm_pf_q8, had_in_
 
 mod grouped;
 pub use grouped::{GroupedProj, GroupedGeom, grouped_supported, grouped};
+
+#[cfg(test)]
+mod tests;

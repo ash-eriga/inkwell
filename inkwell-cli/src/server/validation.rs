@@ -44,6 +44,60 @@ pub(super) fn parse_effort_value(raw: Option<&Value>, default_effort: f32) -> Re
     }
 }
 
+/// Default thinking effort when `chat_template_kwargs.enable_thinking` is
+/// `true` and the server default is `0.0`. Matches `"medium"` in
+/// `chat_template::parse_effort` and Anthropic `"adaptive"`.
+const DEFAULT_THINKING_EFFORT: f32 = 0.7;
+
+/// Extract and validate `chat_template_kwargs.enable_thinking`.
+fn parse_enable_thinking(chat_template_kwargs: Option<&Value>) -> Result<Option<bool>, String> {
+    let map = match chat_template_kwargs {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(map)) => map,
+        Some(other) => {
+            return Err(format!(
+                "chat_template_kwargs must be an object, got {}",
+                json_type_name(other)
+            ))
+        }
+    };
+    match map.get("enable_thinking") {
+        None => Ok(None),
+        Some(Value::Bool(enabled)) => Ok(Some(*enabled)),
+        Some(other) => Err(format!(
+            "chat_template_kwargs.enable_thinking must be a boolean, got {}",
+            json_type_name(other)
+        )),
+    }
+}
+
+/// Resolve chat reasoning effort from top-level `reasoning_effort` and
+/// `chat_template_kwargs.enable_thinking`.
+///
+/// Explicit top-level `reasoning_effort` always takes precedence; when absent
+/// or `null`, `enable_thinking: false` maps to `0.0` and `enable_thinking: true`
+/// preserves a positive `default_effort` or falls back to
+/// [`DEFAULT_THINKING_EFFORT`].
+pub(super) fn resolve_chat_effort(
+    reasoning_effort: Option<&Value>,
+    chat_template_kwargs: Option<&Value>,
+    default_effort: f32,
+) -> Result<f32, String> {
+    let enable_thinking = parse_enable_thinking(chat_template_kwargs)?;
+    if let Some(raw) = reasoning_effort.filter(|value| !value.is_null()) {
+        return parse_effort_value(Some(raw), default_effort);
+    }
+    match enable_thinking {
+        Some(false) => Ok(0.0),
+        Some(true) => Ok(if default_effort > 0.0 {
+            default_effort
+        } else {
+            DEFAULT_THINKING_EFFORT
+        }),
+        None => Ok(default_effort),
+    }
+}
+
 /// Validate `stop` (a string or up to [`MAX_STOP_SEQUENCES`] strings).
 ///
 /// A non-string entry used to be dropped silently, so the answer ran past a stop

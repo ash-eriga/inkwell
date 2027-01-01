@@ -285,14 +285,22 @@ impl InklingEngine {
                     tk, tn, ka: i32::from(w.rate.ka), halfk: i32::from(w.rate.halfk), nky, nb,
                 });
             }
-            let args = exl3::DenseGemvBatchArgs::build(&batch_projs).ok_or_else(|| Error::Invalid("spec dense batch exceeds 512 blocks".into()))?;
-            if !sk::dense_gemv_batchf_b_strided(&args, &y_bstrides, bsz, &eng.stream)? {
-                let mut fb_projs = batch_projs;
-                for (z, pr) in fb_projs.iter_mut().enumerate() {
-                    if z < 4 { pr.y = erng(&sp.qkvr_proj, z * max_b * 3072, bsz * 3072).as_f32(); }
+            let need_scatter = if let Some(mut args) = exl3::DenseGemvBatchArgs::build(&batch_projs) {
+                if sk::dense_gemv_batchf_b_strided(&args, &y_bstrides, bsz, &eng.stream)? { false } else {
+                    for z in 0..4 { args.p[z].y = erng(&sp.qkvr_proj, z * max_b * 3072, bsz * 3072).as_f32(); }
+                    sk::dense_gemv_batchf_b(&args, bsz, &eng.stream)?;
+                    true
                 }
-                let fb_args = exl3::DenseGemvBatchArgs::build(&fb_projs).ok_or_else(|| Error::Invalid("spec dense batch exceeds 512 blocks".into()))?;
-                sk::dense_gemv_batchf_b(&fb_args, bsz, &eng.stream)?;
+            } else {
+                for (z, &(w, _, n_out, _, _)) in projs_meta.iter().enumerate() {
+                    let (t_z, ctr_z) = sp.dense_slot(z);
+                    let xh_z = erng(&sp.xh_proj, z * max_b * EMB, bsz * EMB);
+                    let y_z = if z == 4 { erng(&sp.gate_lin, 0, bsz * n_out) } else { erng(&sp.qkvr_proj, z * max_b * 3072, bsz * 3072) };
+                    sk::dense_gemv_sf_ch2_b(&w.trel, &xh_z, &w.svh, &y_z, &t_z, &ctr_z, w.k, w.n, w.rate, w.nky, bsz, &eng.stream)?;
+                }
+                true
+            };
+            if need_scatter {
                 for b in 0..bsz {
                     let dst_b = erng(&sp.t_d, b * 5 * 3072, 5 * 3072);
                     eng.d2d(&erng(&dst_b, 0, 3072), &erng(&sp.qkvr_proj, b * 3072, 3072), 3072)?;
