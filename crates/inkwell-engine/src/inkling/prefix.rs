@@ -279,12 +279,11 @@ impl InklingEngine {
             // Nothing to capture for a retried prompt: it is already
             // checkpointed at this exact position.
             if boundary < head.len() {
-                // `head[boundary]` was the previous prompt's final token and
-                // went through the replay path, so replay it the same way;
-                // feeding it as prefill would change the kernel path and drift
-                // an extension away from a fresh run.
-                let _ = self.replay_last(head[boundary], cancelled)?;
-                self.prefill_head(&head[boundary + 1..], cancelled)?;
+                // `head[boundary]` was the previous prompt's final token, which
+                // the replay path fed through the single-token kernels. A fresh
+                // prompt prefills that same token, so prefill it here too; only
+                // then does an extension match a cold run.
+                self.prefill_head(&head[boundary..], cancelled)?;
                 prefix.capture(self, head)?;
             }
         }

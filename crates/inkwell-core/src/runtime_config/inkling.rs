@@ -64,7 +64,7 @@ pub struct InklingAttentionPolicy {
     pub swa_dnk: bool,
     /// Bounded sliding-window KV, enabled by default (`INKWELL_INK_SWA_BOUNDED=0` opts out).
     pub swa_bounded: bool,
-    /// `PascalAttention` v8 `__dp4a` prefill attention (`INKWELL_INK_ATTN_DP4A=0` opts out).
+    /// `PascalAttention` v8 `__dp4a` prefill attention (`INKWELL_INK_ATTN_DP4A=1` opts in; default exact FP32).
     pub attn_dp4a: bool,
     /// Dual-row (`B2`) verifier KV sharing (`INKWELL_INK_SPEC_KV_PAIR=0` opts out).
     pub spec_kv_pair: bool,
@@ -146,7 +146,7 @@ pub struct InklingConfigPolicy {
     pub kv_quality_policy: InklingKvQualityPolicy,
     /// Layer-major multi-chunk prefill macro-block cap in chunks; 1 disables macro-blocking.
     pub prefill_macro: usize,
-    /// Use pooled cross-chunk `dp4a` INT8 `MoE` GEMMs in macro-block prefill (`INKWELL_INK_PF_MOE_DP4A`).
+    /// Use pooled cross-chunk `dp4a` INT8 `MoE` GEMMs in macro-block prefill (`INKWELL_INK_PF_MOE_DP4A=1` opts in; default exact FP32).
     pub pf_moe_dp4a: bool,
     /// Keep macro-block `fcur_n`/`cur` activations resident in VRAM (`INKWELL_INK_MACRO_VRAM_ACT`).
     pub macro_vram_act: bool,
@@ -156,7 +156,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
     let present = |key| input.present(key);
     let prefill_chunk = input.bounded("INKWELL_INK_PREFILL_CHUNK", 0..=256)?.unwrap_or(256);
     let prefill_macro = input.bounded("INKWELL_INK_PREFILL_MACRO", 1..=64)?.unwrap_or(16);
-    let pf_moe_dp4a = input.switch_default_on("INKWELL_INK_PF_MOE_DP4A")?;
+    let pf_moe_dp4a = input.switch("INKWELL_INK_PF_MOE_DP4A")?;
     let kv_key = "INKWELL_KV";
     let kv_mode = match input.0.get(OsStr::new(kv_key)).map(|raw| raw.to_str()) {
         None | Some(Some("" | "auto")) => InklingKvMode::Auto,
@@ -210,7 +210,7 @@ pub(super) fn parse(input: &Inputs) -> Result<InklingConfigPolicy> {
                     attn_split: present("INKWELL_ATTN_SPLIT"),
                     swa_dnk: present("INKWELL_SWA_DNK"),
                     swa_bounded: input.switch_default_on("INKWELL_INK_SWA_BOUNDED")?,
-                    attn_dp4a: input.switch_default_on("INKWELL_INK_ATTN_DP4A")?,
+                    attn_dp4a: input.switch("INKWELL_INK_ATTN_DP4A")?,
                     spec_kv_pair: input.switch_default_on("INKWELL_INK_SPEC_KV_PAIR")?,
                 },
                 ch2_policy: InklingCh2Policy {

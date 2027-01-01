@@ -4,8 +4,8 @@
 //
 // Compiled WITHOUT --use_fast_math via build.rs (exact pattern of
 // exl3_aux_cubin.cu). Fail-closed: returns 0 when unavailable, unsupported, or
-// disabled via INKWELL_INK_ATTN_DP4A=0, letting callers fall back cleanly to
-// exact FP32 pf_attn_wide_kernel.
+// disabled (default; INKWELL_INK_ATTN_DP4A=1 opts in), letting callers fall
+// back cleanly to exact FP32 pf_attn_wide_kernel.
 //
 // Architecture (2 CTAs/SM on GTX 1060 sm_61, 128 threads, 48 KiB smem, 0 B spills):
 //   - Prepack: FP16 K/V [n_kv_head][kv_cap][128] -> PackTile (per-token int8 K
@@ -1032,7 +1032,7 @@ static int init_locked(bool verbose) {
 
 static bool env_dp4a_disabled() {
     const char* v = getenv("INKWELL_INK_ATTN_DP4A");
-    return v != nullptr && v[0] == '0' && v[1] == '\0';
+    return v == nullptr || !(v[0] == '1' && v[1] == '\0');
 }
 
 static void free_slot_locked(AttnV8Workspace& w) {
