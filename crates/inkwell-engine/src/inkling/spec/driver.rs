@@ -3,7 +3,6 @@
 
 use inkwell_core::Result;
 use inkwell_cuda::inkling::spec::SPEC_MAX_B;
-use inkwell_cuda::inkling::KvFormat;
 
 use super::super::InklingEngine;
 use super::{EMB, VOCAB};
@@ -96,31 +95,6 @@ impl InklingEngine {
         let drafts = self.propose_drafts(seed, max_emit.saturating_sub(1))?;
         if drafts.is_empty() {
             return Ok(vec![self.step_greedy(seed)?]);
-        }
-        if self.kv_fmt == KvFormat::K8V4 {
-            // The batched ragged verifier kernels are FP16-only. Verify the
-            // K8V4 draft block with exact single-token steps instead.
-            let mut out = Vec::with_capacity(drafts.len() + 1);
-            let mut cur = seed;
-            let mut accepted = 0usize;
-            for &draft in &drafts {
-                let next = self.step_greedy(cur)?;
-                if next != draft {
-                    out.push(next);
-                    if let Some(sp) = self.spec.as_mut() {
-                        sp.record_acceptance(drafts.len(), accepted);
-                    }
-                    return Ok(out);
-                }
-                out.push(draft);
-                accepted += 1;
-                cur = draft;
-            }
-            out.push(self.step_greedy(cur)?);
-            if let Some(sp) = self.spec.as_mut() {
-                sp.record_acceptance(drafts.len(), accepted);
-            }
-            return Ok(out);
         }
         let mut block = Vec::with_capacity(1 + drafts.len());
         block.push(seed);
@@ -250,12 +224,6 @@ impl InklingEngine {
     ) -> Result<Vec<u32>> {
         if max_emit == 0 {
             return Ok(Vec::new());
-        }
-        if self.kv_fmt == KvFormat::K8V4 {
-            // K8V4 has no batched verifier; sample one exact token per step.
-            let mut logits = self.step_logits(seed)?;
-            inkwell_sampler::apply_penalties(&mut logits, recent, penalties);
-            return Ok(vec![sampler.sample_into(&logits, rng, scratch)]);
         }
         let (drafts, proposals) = self.propose_drafts_sampled(
             seed,

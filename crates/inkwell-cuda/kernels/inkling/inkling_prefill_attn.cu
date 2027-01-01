@@ -269,7 +269,7 @@ extern "C" int inkwell_attn_v8_launch(const void* k, const void* v, const float*
                                       void* stream);
 
 // Exact FP32 64x64-tiled baseline for wide chunks (also used as fail-closed
-// fallback unless INKWELL_INK_ATTN_DP4A=1 enables v8 and ink_attn_v8_cubin is available).
+// fallback when ink_attn_v8_cubin is unavailable or INKWELL_INK_ATTN_DP4A=0).
 extern "C" void inkwell_prefill_attn_wide_fp32(const void* k, const void* v, const float* q,
                                                const float* bias, float* out, int C, int pos0,
                                                int nh, int kv_cap, int swa_win, float scale,
@@ -280,7 +280,7 @@ extern "C" void inkwell_prefill_attn_wide_fp32(const void* k, const void* v, con
         nh, kv_cap, swa_win, scale);
 }
 
-// Same contract as inkwell_prefill_attn, which routes C > 32 here. `q` and
+// Same contract as inkwell_prefill_attn, which routes C >= 16 here. `q` and
 // `out` must be 16-byte aligned.
 extern "C" void inkwell_prefill_attn_wide(const void* k, const void* v, const float* q,
                                           const float* bias, float* out, int C, int pos0,

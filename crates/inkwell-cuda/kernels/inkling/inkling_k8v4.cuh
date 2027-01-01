@@ -249,10 +249,10 @@ __device__ __forceinline__ void ink_k8v4_load4(
     kval[1] = (float)(signed char)((kb >> 8) & 0xffu) * ksc;
     kval[2] = (float)(signed char)((kb >> 16) & 0xffu) * ksc;
     kval[3] = (float)(signed char)((kb >> 24) & 0xffu) * ksc;
-    vval[0] = (float)(vb & 0xfu) * vsc + vmn;
-    vval[1] = (float)((vb >> 4) & 0xfu) * vsc + vmn;
-    vval[2] = (float)((vb >> 8) & 0xfu) * vsc + vmn;
-    vval[3] = (float)((vb >> 12) & 0xfu) * vsc + vmn;
+    vval[0] = fmaf((float)(vb & 0xfu), vsc, vmn);
+    vval[1] = fmaf((float)((vb >> 4) & 0xfu), vsc, vmn);
+    vval[2] = fmaf((float)((vb >> 8) & 0xfu), vsc, vmn);
+    vval[3] = fmaf((float)((vb >> 12) & 0xfu), vsc, vmn);
     if (pkv_pat_h != nullptr && pkv_idx_h != nullptr) {
         const unsigned int pid = (unsigned int)__ldg(pkv_idx_h + row);
         if (pid < (unsigned int)INK_PKV_MAX_PAT) {
@@ -262,5 +262,66 @@ __device__ __forceinline__ void ink_k8v4_load4(
             vval[2] += __ldg(pp + 2);
             vval[3] += __ldg(pp + 3);
         }
+    }
+}
+
+// Bit-exact K8V4 GQA-3 online-softmax step shared by B=1 `ink_attn_splitw`
+// and B=2..4 `spec_attn_splitw_k8v4_b2`. Explicit IEEE/FMA intrinsics pin
+// rounding identically across TUs compiled with `-ffp-contract=fast`.
+__device__ __forceinline__ void ink_k8v4_dot_step(
+        const float qr[3][4], const float kval[4], const float vval[4],
+        const float* bias_base, int b_s2, int qbase, int gc, int j,
+        float scale, float mk, float mst[3], float lst[3], float acc[3][4]) {
+    float a[3] = {};
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        if (g < gc) {
+            a[g] = fmaf(qr[g][3], kval[3],
+                        fmaf(qr[g][2], kval[2],
+                             fmaf(qr[g][1], kval[1], __fmul_rn(qr[g][0], kval[0]))));
+        }
+    }
+    for (int g = 0; g < gc; ++g) {
+        for (int o = 16; o > 0; o >>= 1) {
+            a[g] = __fadd_rn(a[g], __shfl_xor_sync(0xffffffffu, a[g], o));
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        if (g >= gc) continue;
+        const float bval = __ldg(&bias_base[static_cast<size_t>(j) + static_cast<size_t>(qbase + g) * b_s2]);
+        const float sc = __fadd_rn(fmaf(a[g], scale, bval), mk);
+        if (!(sc > -1e29f)) continue;
+        const float mold = mst[g];
+        if (sc > mold) {
+            const float c = expf(__fsub_rn(mold, sc));
+            mst[g] = sc;
+            lst[g] = fmaf(lst[g], c, 1.f);
+#pragma unroll
+            for (int f = 0; f < 4; ++f) acc[g][f] = fmaf(acc[g][f], c, vval[f]);
+        } else {
+            const float p = expf(__fsub_rn(sc, mold));
+            lst[g] = __fadd_rn(lst[g], p);
+#pragma unroll
+            for (int f = 0; f < 4; ++f) acc[g][f] = fmaf(p, vval[f], acc[g][f]);
+        }
+    }
+}
+
+// Bit-exact 2-warp partial merge shared by B=1 `ink_attn_splitw<INK_KV_K8V4>`
+// and B=2..4 `spec_attn_splitw_k8v4_b2`.
+__device__ __forceinline__ void ink_k8v4_merge_partial(
+        float* pb, float m0, float l0, const float* a0,
+        float m1, float l1, const float acc1[4], int lane, int d0) {
+    const float mx = fmaxf(m0, m1);
+    const float w0 = expf(__fsub_rn(m0, mx));
+    const float w1 = expf(__fsub_rn(m1, mx));
+    if (lane == 0) {
+        pb[0] = mx;
+        pb[1] = fmaf(l1, w1, __fmul_rn(l0, w0));
+    }
+#pragma unroll
+    for (int f = 0; f < 4; ++f) {
+        pb[2 + d0 + f] = fmaf(acc1[f], w1, __fmul_rn(a0[d0 + f], w0));
     }
 }

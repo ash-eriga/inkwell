@@ -348,38 +348,37 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
                 ink::load4<FMT>(Vh + (size_t)rn * v_s1, lane, vnxt);
             }
         }
-        float a[kMaxQg] = {};
+        if (FMT == INK_KV_K8V4) {
+            ink_k8v4_dot_step(qr, kval, vval, bias, b_s2, qbase, gc, j, scale,
+                              __ldg(&mask[j]), mst, lst, acc);
+        } else {
+            float a[kMaxQg] = {};
 #pragma unroll
-        for (int g = 0; g < kMaxQg; ++g) {
-            if (g < gc) {
-                a[g] = qr[g][0] * kval[0] + qr[g][1] * kval[1] + qr[g][2] * kval[2] +
-                       qr[g][3] * kval[3];
+            for (int g = 0; g < kMaxQg; ++g) {
+                if (g < gc) {
+                    a[g] = ink::dot4_rn(qr[g][0], qr[g][1], qr[g][2], qr[g][3], kval);
+                }
             }
-        }
-        for (int g = 0; g < gc; ++g) {
-            for (int o = 16; o > 0; o >>= 1) a[g] += __shfl_xor_sync(0xffffffffu, a[g], o);
-        }
-        const float mk = mask[j];
+            for (int g = 0; g < gc; ++g) {
+                for (int o = 16; o > 0; o >>= 1) {
+                    a[g] = __fadd_rn(a[g], __shfl_xor_sync(0xffffffffu, a[g], o));
+                }
+            }
+            const float mk = __ldg(&mask[j]);
 #pragma unroll
-        for (int g = 0; g < kMaxQg; ++g) {
-            if (g >= gc) continue;
-            const float sc = a[g] * scale
-                + bias[static_cast<size_t>(j) + (static_cast<size_t>(qbase) + g) * b_s2] + mk;
-            // A masked row contributes p = 0 instead of seeding the running
-            // max with the mask sentinel (which would count as p = 1).
-            if (!(sc > -1e29f)) continue;
-            const float mold = mst[g];
-            if (sc > mold) {
-                const float c = expf(mold - sc);
-                mst[g] = sc;
-                lst[g] = lst[g] * c + 1.f;
-#pragma unroll
-                for (int f = 0; f < 4; ++f) acc[g][f] = acc[g][f] * c + vval[f];
-            } else {
-                const float p = expf(sc - mold);
-                lst[g] += p;
-#pragma unroll
-                for (int f = 0; f < 4; ++f) acc[g][f] += p * vval[f];
+            for (int g = 0; g < kMaxQg; ++g) {
+                if (g >= gc) continue;
+                const float sc = ink::score_rn(
+                    a[g], scale,
+                    __ldg(&bias[static_cast<size_t>(j) + (static_cast<size_t>(qbase) + g) * b_s2]),
+                    mk);
+                // A masked row contributes p = 0 instead of seeding the running
+                // max with the mask sentinel (which would count as p = 1).
+                if (!(sc > -1e29f)) continue;
+                const float mold = mst[g];
+                const float e = expf(sc > mold ? __fsub_rn(mold, sc) : __fsub_rn(sc, mold));
+                ink::online_update_rn(sc, e, vval, mst[g], lst[g],
+                                      acc[g][0], acc[g][1], acc[g][2], acc[g][3]);
             }
         }
 #pragma unroll
@@ -411,16 +410,13 @@ __global__ void ink_attn_splitw(const void* __restrict__ K,
         for (int g = 0; g < kMaxQg; ++g) {
             if (g >= gc) continue;
             float* pb = part + ((size_t)chunk * nh + qbase + g) * (kGqaHd + 2);
-            const float mx = fmaxf(smm[g], mst[g]);
-            const float w0 = expf(smm[g] - mx);
-            const float w1 = expf(mst[g] - mx);
-            if (lane == 0) {
-                pb[0] = mx;
-                pb[1] = sml[g] * w0 + lst[g] * w1;
-            }
-#pragma unroll
-            for (int f = 0; f < 4; ++f) {
-                pb[2 + d0 + f] = sacc[g * kGqaHd + d0 + f] * w0 + acc[g][f] * w1;
+            if (FMT == INK_KV_K8V4) {
+                ink_k8v4_merge_partial(pb, smm[g], sml[g], sacc + g * kGqaHd,
+                                       mst[g], lst[g], acc[g], lane, d0);
+            } else {
+                ink::merge_partial2_rn(pb, smm[g], sml[g], sacc + g * kGqaHd,
+                                       mst[g], lst[g], acc[g][0], acc[g][1], acc[g][2], acc[g][3],
+                                       lane, d0);
             }
         }
     }
@@ -454,24 +450,24 @@ __global__ void ink_attn_reduce(const float* __restrict__ part,
     float den = 0.f;
     for (int c = tid; c < live; c += 128) {
         const float* pb = part + ((size_t)c * nh + h) * (kGqaHd + 2);
-        const float wc = expf(pb[0] - mx);
+        const float wc = expf(__fsub_rn(pb[0], mx));
         ws[c] = wc;
-        den += pb[1] * wc;
+        den = fmaf(pb[1], wc, den);
     }
     red[tid] = den;
     __syncthreads();
     for (int s = 64; s > 0; s >>= 1) {
-        if (tid < s) red[tid] += red[tid + s];
+        if (tid < s) red[tid] = __fadd_rn(red[tid], red[tid + s]);
         __syncthreads();
     }
-    const float inv = 1.f / (red[0] + expf(mask[n_kv] - mx));
+    const float inv = __fdiv_rn(1.f, __fadd_rn(red[0], expf(__fsub_rn(mask[n_kv], mx))));
     if (hv_rot != 0) {
         if (tid < kGqaHd) {
             float o = 0.f;
             for (int c = 0; c < live; ++c) {
-                o += part[((size_t)c * nh + h) * (kGqaHd + 2) + 2 + tid] * ws[c];
+                o = fmaf(part[((size_t)c * nh + h) * (kGqaHd + 2) + 2 + tid], ws[c], o);
             }
-            s_out[tid] = o * inv;
+            s_out[tid] = __fmul_rn(o, inv);
         }
         __syncthreads();
         ink_had128_smem(s_out, tid, tid < kGqaHd);
@@ -482,9 +478,9 @@ __global__ void ink_attn_reduce(const float* __restrict__ part,
         for (int d = tid; d < kGqaHd; d += blockDim.x) {
             float o = 0.f;
             for (int c = 0; c < live; ++c) {
-                o += part[((size_t)c * nh + h) * (kGqaHd + 2) + 2 + d] * ws[c];
+                o = fmaf(part[((size_t)c * nh + h) * (kGqaHd + 2) + 2 + d], ws[c], o);
             }
-            out[h * kGqaHd + d] = o * inv;
+            out[h * kGqaHd + d] = __fmul_rn(o, inv);
         }
     }
 }

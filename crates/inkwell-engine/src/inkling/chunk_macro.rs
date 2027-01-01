@@ -164,7 +164,7 @@ impl InklingEngine {
         // kernel probe switches paths, so residency cannot change rounding.
         let mut rest = wave;
         while let Some((&e, tail)) = rest.split_first() {
-            if row_kernels_ready() {
+            if row_kernels_ready() || inkwell_cuda::exl3::grouped_supported() {
                 if use_dp4a {
                     return self.run_rows_wave_to_slabs(ch, layer_ix, rest, bases, states, all_groups, slab_ptrs, up_used, Some(vram_act));
                 }

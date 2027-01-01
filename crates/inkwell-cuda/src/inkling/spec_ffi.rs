@@ -117,9 +117,11 @@ unsafe extern "C" {
         tau_b: *const f32, state: *mut f32, conv_snap: *mut f32,
         k_region_off: i32, v_region_off: i32,
         out: *mut f32, out_bstride: i32,
-        kvpos0: *const i32, kdst: *mut u8, vdst: *mut u8,
+        kvpos0: *const i32, kdst: *mut u8, vdst: *mut u8, mdst: *mut u8,
         kvcap: i32, hd: i32, nh: i32, hkv: i32, nrel: i32,
         conv_scale: f32, qk_thr: f32, rel_thr: f32,
+        hk_rot: i32, hv_rot: i32,
+        pkv_pat: *const f32, pkv_idx: *mut u8, pkv_npat: *const i32,
         sink_w: *const u8, sink_inp: *const f32, sink_inp_bstride: i32,
         sink_rel_bias: *const u8, sink_pos0: *const i32, sink_nkv0: *const i32,
         sink_bias_off: i32, sink_ystride: i32, sink_nkv_static: i32, sink_ncols2: i32,
@@ -149,6 +151,21 @@ unsafe extern "C" {
         k_s1: i32, k_s2: i32, v_s1: i32, v_s2: i32, q_s2: i32, b_s2: i32,
         scale: f32, max_nkv_smem: i32, bsz: i32,
         stream: crate::sys::cudaStream_t,
+    );
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inkwell_spec_attn_decode_split_causal_k8v4_b2(
+        k: *const u8, v: *const u8, meta: *const u8,
+        q: *const f32, q_bstride: i32,
+        bias: *const f32, b_bstride: i32,
+        mask: *const f32, part: *mut f32, part_bstride: usize,
+        out: *mut f32, o_bstride: i32,
+        nh: i32, n_kv_head: i32, n_kv_cap: i32, d_nkv0: *const i32,
+        d_swa_row0: *const i32, swa_win: i32,
+        k_s1: i32, k_s2: i32, v_s1: i32, v_s2: i32, m_s1: i32, m_s2: i32,
+        q_s2: i32, b_s2: i32, scale: f32, chunk_len: i32,
+        hk_rot: i32, hv_rot: i32,
+        pkv_pat: *const f32, pkv_idx: *const u8,
+        bsz: i32, stream: crate::sys::cudaStream_t,
     );
     #[allow(clippy::too_many_arguments)]
     pub(super) fn inkwell_spec_attn_decode_split_causal_b(

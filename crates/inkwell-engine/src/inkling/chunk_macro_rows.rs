@@ -317,13 +317,44 @@ impl InklingEngine {
                     || batch.tokens.len() >= max_tokens
                     || batch.meta_bytes > max_meta
                 {
-                    self.launch_row_batch(ch, layer_ix, &batch, bases, states, slab_ptrs, up_used, vram_act)?;
+                    self.launch_row_batch(ch, layer_ix, &batch, bases, None, states, slab_ptrs, up_used, vram_act)?;
                     batch = RowBatch::new(states.len(), ch.c);
                 }
                 batch.push(e, pair);
             }
         }
-        self.launch_row_batch(ch, layer_ix, &batch, bases, states, slab_ptrs, up_used, vram_act)
+        self.launch_row_batch(ch, layer_ix, &batch, bases, None, states, slab_ptrs, up_used, vram_act)
+    }
+
+    /// Run `experts` for a single device-resident chunk (`chunk_moe`), reading
+    /// activations directly from `ch.fcur_n` and accumulating into `ch.moe_out`.
+    #[expect(clippy::too_many_arguments, reason = "single-chunk row-table wave dispatch")]
+    pub(super) fn run_rows_single_chunk(
+        &mut self,
+        ch: &ChunkScratch,
+        layer_ix: usize,
+        experts: &[usize],
+        bases: &[usize; 128],
+        groups: &[Vec<usize>],
+        route_out: &[f32],
+        c: usize,
+        up_used: &mut usize,
+    ) -> Result<()> {
+        let x_base = ch.fcur_n.as_const_ptr() as u64;
+        let slab_ptrs = [ch.moe_out.as_const_ptr() as u64];
+        let max_meta = ch.meta.len().saturating_sub(META_ROW_BYTES + META_TOKEN_BYTES + META_TILE_BYTES);
+        let mut batch = RowBatch::new(1, c);
+        for &e in experts {
+            for &pair in &groups[e] {
+                if batch.pairs.len() >= ch.max_pad_rows || batch.meta_bytes > max_meta {
+                    self.launch_row_batch(ch, layer_ix, &batch, bases, Some(x_base), &[], &slab_ptrs, up_used, None)?;
+                    batch = RowBatch::new(1, c);
+                }
+                let tok = pair / 8;
+                batch.push(e, PooledPair { chunk: 0, tok, weight: route_out[tok * 16 + pair % 8] });
+            }
+        }
+        self.launch_row_batch(ch, layer_ix, &batch, bases, Some(x_base), &[], &slab_ptrs, up_used, None)
     }
 
     #[expect(clippy::too_many_arguments, reason = "one batch's tables and launches")]
@@ -333,6 +364,7 @@ impl InklingEngine {
         layer_ix: usize,
         batch: &RowBatch,
         bases: &[usize; 128],
+        single_x_base: Option<u64>,
         states: &[MacroChunkState],
         slab_ptrs: &[u64],
         up_used: &mut usize,
@@ -354,7 +386,9 @@ impl InklingEngine {
             return Err(Error::Invalid("unexpected expert shape for row-table MoE".into()));
         }
         let r = batch.pairs.len();
-        let x_ptrs: Vec<u64> = if vram_sets(states.len()) {
+        let x_ptrs: Vec<u64> = if let Some(base) = single_x_base {
+            batch.tokens.iter().map(|p| base + (p.tok * ROW_BYTES) as u64).collect()
+        } else if vram_sets(states.len()) {
             batch.tokens.iter()
                 .map(|p| ch.set(p.chunk).fcur_n.as_const_ptr() as u64 + (p.tok * ROW_BYTES) as u64)
                 .collect()
@@ -432,6 +466,18 @@ mod tests {
         assert_eq!(b.row_token, [0, 1, 0, 2]);
         assert_eq!(b.token_rows, [vec![0, 2], vec![1], vec![3]]);
         assert_eq!(b.meta_bytes, 4 * 72 + 3 * 16 + 2 * 144);
+    }
+
+    #[test]
+    fn single_chunk_row_batch_preserves_token_and_expert_order() {
+        let mut b = RowBatch::new(1, 4);
+        for (e, tok) in [(2, 3), (2, 1), (9, 3)] {
+            b.push(e, PooledPair { chunk: 0, tok, weight: 0.25 });
+        }
+        let runs: Vec<_> = b.runs.iter().map(|r| (r.expert, r.first, r.rows)).collect();
+        assert_eq!(runs, [(2, 0, 2), (9, 2, 1)]);
+        assert_eq!(b.row_token, [0, 1, 0]);
+        assert_eq!(b.token_rows, [vec![0, 2], vec![1]]);
     }
 
     #[test]

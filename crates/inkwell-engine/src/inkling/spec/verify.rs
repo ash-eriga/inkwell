@@ -315,24 +315,45 @@ impl InklingEngine {
                 swa: i32::try_from(eng.cfg.swa).unwrap_or(0),
                 rel_extent: usize::try_from(eng.cfg.rel_extent).unwrap_or(0),
             };
+            let is_k8v4 = eng.kv_fmt == ink::KvFormat::K8V4;
+            let is_pkv = is_k8v4 && eng.kv_pkv;
+            let meta_opt = is_k8v4.then(|| &eng.kv_m[kv_slot]);
+            let k8v4_opt = is_k8v4.then(|| ink::K8v4Quality {
+                hk_rot: eng.kv_hk_rot,
+                hv_rot: eng.kv_hv_rot,
+                pkv_pat: is_pkv.then(|| &eng.kv_pkv_pat[kv_slot]),
+                pkv_idx: is_pkv.then(|| &eng.kv_pkv_idx[kv_slot]),
+                pkv_npat: is_pkv.then(|| &eng.kv_pkv_npat[kv_slot]),
+            });
             sk::attn_qkvr_prep_causal_b(&sp.t_d, 5 * 3072, 3072, (!is_swa).then_some(&sp.dynkv), 64,
                 &g.k_conv_dev, &g.v_conv_dev, Some(&g.q_clip_dev), Some(&g.rel_clip_dev),
                 (!is_swa).then_some(&sp.tau_b_dev), &eng.kv_conv[kv_slot], Some(&sp.conv_kv_snap[conv_slot]),
                 0, 1024, &sp.qkvr_out, sp.out_bstride, if is_swa { &sp.swa_row0_dev } else { &sp.pos0_dev },
-                Some(&eng.kv_k[kv_slot]), Some(&eng.kv_v[kv_slot]), cap, 128, 24, 8, 16,
-                kv_scale, eng.cfg.qk_clip, eng.cfg.rel_clip, Some(sink), bsz, &eng.stream)?;
+                Some(&eng.kv_k[kv_slot]), Some(&eng.kv_v[kv_slot]), meta_opt, cap, 128, 24, 8, 16,
+                kv_scale, eng.cfg.qk_clip, eng.cfg.rel_clip, k8v4_opt, Some(sink), bsz, &eng.stream)?;
 
-            let st = ink::AttnStrides { k_s1: 256, k_s2: cap * 256, v_s1: 256, v_s2: cap * 256, m_s1: 0, m_s2: 0, q_s2: 128, b_s2: bstride };
+            let st = if is_k8v4 {
+                ink::AttnStrides { k_s1: 128, k_s2: cap * 128, v_s1: 64, v_s2: cap * 64, m_s1: 12, m_s2: cap * 12, q_s2: 128, b_s2: bstride }
+            } else {
+                ink::AttnStrides { k_s1: 256, k_s2: cap * 256, v_s1: 256, v_s2: cap * 256, m_s1: 0, m_s2: 0, q_s2: 128, b_s2: bstride }
+            };
             let bias_base = erng(&sp.qkvr_out, 5504, bsz * sp.out_bstride - 5504);
-            let exact_swa = eng.loopcd.is_some();
             let attn_split = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|c| c.inkling().attention_policy.attn_split);
             let spec_kv_pair = inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|c| c.inkling().attention_policy.spec_kv_pair);
             let swa_win = if is_swa { eng.cfg.swa as usize } else { 0 };
             let nkv_arg_b1 = if is_swa { cap.min(eng.cfg.swa as usize) } else { cap };
-            let chunk_len = if is_swa || nkv_arg_b1 <= 4096 { 128 } else { 256 };
-            let use_split_all = (is_swa && !exact_swa) || attn_split || nkv_arg_b1 > ink::EXACT_MAX_NKV;
+            let chunk_len = 512;
+            // Match B=1 `seg_attn_build`: SWA and K8V4 always use split attention
+            // with `chunk_len = 512` (even when LoopCD is enabled), so every row
+            // stays bit-identical to B=1 instead of diverging via `exact`.
+            let use_split_all = is_k8v4 || is_swa || attn_split || nkv_arg_b1 > ink::EXACT_MAX_NKV;
             let use_exact_all = !use_split_all && (nkv_arg_b1 <= ink::EXACT_MAX_NKV || nkv_max <= ink::EXACT_MAX_NKV);
-            if use_exact_all {
+            if is_k8v4 {
+                sk::attn_decode_split_causal_k8v4_b2(&eng.kv_k[kv_slot], &eng.kv_v[kv_slot], meta_opt.expect("k8v4 meta"),
+                    &sp.qkvr_out, sp.out_bstride, &bias_base, sp.out_bstride, &sp.zeros, &sp.part, &sp.attn_out,
+                    3072, 24, 8, nkv_arg_b1, Some(&nkv0_v), is_swa.then_some(&sp.swa_row0_dev), swa_win,
+                    st, k8v4_opt.expect("k8v4 quality"), chunk_len, ATTN_SCALE, bsz, &eng.stream)?;
+            } else if use_exact_all {
                 let max_nkv_smem = if nkv_arg_b1 <= ink::EXACT_MAX_NKV { nkv_arg_b1 } else { nkv_max };
                 sk::attn_decode_exact_causal_b(&eng.kv_k[kv_slot], &eng.kv_v[kv_slot], &sp.qkvr_out, sp.out_bstride,
                     &bias_base, sp.out_bstride, &sp.zeros, &sp.attn_out, 3072, 8, nkv0, Some(&nkv0_v),

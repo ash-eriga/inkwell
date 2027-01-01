@@ -41,39 +41,9 @@ __device__ __forceinline__ void b2_update_row(
         float& m0, float& m1, float& m2,
         float& l0, float& l1, float& l2,
         float4& acc0, float4& acc1, float4& acc2) {
-    if (sc0 > -1e29f) {
-        if (sc0 > m0) {
-            m0 = sc0; l0 = l0 * e0 + 1.f;
-            acc0.x = acc0.x * e0 + vval[0]; acc0.y = acc0.y * e0 + vval[1];
-            acc0.z = acc0.z * e0 + vval[2]; acc0.w = acc0.w * e0 + vval[3];
-        } else {
-            l0 += e0;
-            acc0.x += e0 * vval[0]; acc0.y += e0 * vval[1];
-            acc0.z += e0 * vval[2]; acc0.w += e0 * vval[3];
-        }
-    }
-    if (sc1 > -1e29f) {
-        if (sc1 > m1) {
-            m1 = sc1; l1 = l1 * e1 + 1.f;
-            acc1.x = acc1.x * e1 + vval[0]; acc1.y = acc1.y * e1 + vval[1];
-            acc1.z = acc1.z * e1 + vval[2]; acc1.w = acc1.w * e1 + vval[3];
-        } else {
-            l1 += e1;
-            acc1.x += e1 * vval[0]; acc1.y += e1 * vval[1];
-            acc1.z += e1 * vval[2]; acc1.w += e1 * vval[3];
-        }
-    }
-    if (sc2 > -1e29f) {
-        if (sc2 > m2) {
-            m2 = sc2; l2 = l2 * e2 + 1.f;
-            acc2.x = acc2.x * e2 + vval[0]; acc2.y = acc2.y * e2 + vval[1];
-            acc2.z = acc2.z * e2 + vval[2]; acc2.w = acc2.w * e2 + vval[3];
-        } else {
-            l2 += e2;
-            acc2.x += e2 * vval[0]; acc2.y += e2 * vval[1];
-            acc2.z += e2 * vval[2]; acc2.w += e2 * vval[3];
-        }
-    }
+    ink::online_update_rn(sc0, e0, vval, m0, l0, acc0.x, acc0.y, acc0.z, acc0.w);
+    ink::online_update_rn(sc1, e1, vval, m1, l1, acc1.x, acc1.y, acc1.z, acc1.w);
+    ink::online_update_rn(sc2, e2, vval, m2, l2, acc2.x, acc2.y, acc2.z, acc2.w);
 }
 
 __device__ __forceinline__ void b2_dot3_smem(
@@ -83,18 +53,18 @@ __device__ __forceinline__ void b2_dot3_smem(
     const float4 q0 = *reinterpret_cast<const float4*>(qs + 0 * SPEC_B2_HD + d0);
     const float4 q1 = *reinterpret_cast<const float4*>(qs + 1 * SPEC_B2_HD + d0);
     const float4 q2 = *reinterpret_cast<const float4*>(qs + 2 * SPEC_B2_HD + d0);
-    float a0 = q0.x * kval[0] + q0.y * kval[1] + q0.z * kval[2] + q0.w * kval[3];
-    float a1 = q1.x * kval[0] + q1.y * kval[1] + q1.z * kval[2] + q1.w * kval[3];
-    float a2 = q2.x * kval[0] + q2.y * kval[1] + q2.z * kval[2] + q2.w * kval[3];
+    float a0 = ink::dot4_rn(q0.x, q0.y, q0.z, q0.w, kval);
+    float a1 = ink::dot4_rn(q1.x, q1.y, q1.z, q1.w, kval);
+    float a2 = ink::dot4_rn(q2.x, q2.y, q2.z, q2.w, kval);
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        a0 += __shfl_xor_sync(0xffffffffu, a0, o);
-        a1 += __shfl_xor_sync(0xffffffffu, a1, o);
-        a2 += __shfl_xor_sync(0xffffffffu, a2, o);
+        a0 = __fadd_rn(a0, __shfl_xor_sync(0xffffffffu, a0, o));
+        a1 = __fadd_rn(a1, __shfl_xor_sync(0xffffffffu, a1, o));
+        a2 = __fadd_rn(a2, __shfl_xor_sync(0xffffffffu, a2, o));
     }
-    sc0 = a0 * scale + __ldg(&Bb[j + (qbase + 0) * b_s2]) + mk;
-    sc1 = a1 * scale + __ldg(&Bb[j + (qbase + 1) * b_s2]) + mk;
-    sc2 = a2 * scale + __ldg(&Bb[j + (qbase + 2) * b_s2]) + mk;
+    sc0 = ink::score_rn(a0, scale, __ldg(&Bb[j + (qbase + 0) * b_s2]), mk);
+    sc1 = ink::score_rn(a1, scale, __ldg(&Bb[j + (qbase + 1) * b_s2]), mk);
+    sc2 = ink::score_rn(a2, scale, __ldg(&Bb[j + (qbase + 2) * b_s2]), mk);
 }
 
 __device__ __forceinline__ void b2_epilogue_g3(
@@ -102,42 +72,26 @@ __device__ __forceinline__ void b2_epilogue_g3(
         float* __restrict__ Pb, int chunk, int nh, int qbase, int w, int lane, int d0,
         float m0, float m1, float m2, float l0, float l1, float l2,
         float4 acc0, float4 acc1, float4 acc2) {
-    if (lane == 0) {
-        smm[w * 3 + 0] = m0; smm[w * 3 + 1] = m1; smm[w * 3 + 2] = m2;
-        sml[w * 3 + 0] = l0; sml[w * 3 + 1] = l1; sml[w * 3 + 2] = l2;
-    }
-    if (w > 0) {
-        const int base = (w - 1) * 3;
-        *reinterpret_cast<float4*>(sacc + (base + 0) * SPEC_B2_HD + d0) = acc0;
-        *reinterpret_cast<float4*>(sacc + (base + 1) * SPEC_B2_HD + d0) = acc1;
-        *reinterpret_cast<float4*>(sacc + (base + 2) * SPEC_B2_HD + d0) = acc2;
+    if (w == 0) {
+        if (lane == 0) {
+            smm[0] = m0; smm[1] = m1; smm[2] = m2;
+            sml[0] = l0; sml[1] = l1; sml[2] = l2;
+        }
+        *reinterpret_cast<float4*>(sacc + 0 * SPEC_B2_HD + d0) = acc0;
+        *reinterpret_cast<float4*>(sacc + 1 * SPEC_B2_HD + d0) = acc1;
+        *reinterpret_cast<float4*>(sacc + 2 * SPEC_B2_HD + d0) = acc2;
     }
     __syncthreads();
-    if (w == 0) {
-        auto emit = [&](int g, float mg, float lg, float4 ag) {
-            const float mx = fmaxf(fmaxf(mg, smm[3 + g]), fmaxf(smm[6 + g], smm[9 + g]));
-            float w_lane = 0.f;
-            if (lane < 4) w_lane = expf(smm[lane * 3 + g] - mx);
-            const float w0 = __shfl_sync(0xffffffffu, w_lane, 0);
-            const float w1 = __shfl_sync(0xffffffffu, w_lane, 1);
-            const float w2 = __shfl_sync(0xffffffffu, w_lane, 2);
-            const float w3 = __shfl_sync(0xffffffffu, w_lane, 3);
-            float* pb = Pb + (static_cast<size_t>(chunk) * nh + qbase + g) * (SPEC_B2_HD + 2);
-            if (lane == 0) {
-                pb[0] = mx;
-                pb[1] = lg * w0 + sml[3 + g] * w1 + sml[6 + g] * w2 + sml[9 + g] * w3;
-            }
-            const float4 s1 = *reinterpret_cast<const float4*>(sacc + (0 * 3 + g) * SPEC_B2_HD + d0);
-            const float4 s2 = *reinterpret_cast<const float4*>(sacc + (1 * 3 + g) * SPEC_B2_HD + d0);
-            const float4 s3 = *reinterpret_cast<const float4*>(sacc + (2 * 3 + g) * SPEC_B2_HD + d0);
-            pb[2 + d0 + 0] = ag.x * w0 + s1.x * w1 + s2.x * w2 + s3.x * w3;
-            pb[2 + d0 + 1] = ag.y * w0 + s1.y * w1 + s2.y * w2 + s3.y * w3;
-            pb[2 + d0 + 2] = ag.z * w0 + s1.z * w1 + s2.z * w2 + s3.z * w3;
-            pb[2 + d0 + 3] = ag.w * w0 + s1.w * w1 + s2.w * w2 + s3.w * w3;
-        };
-        emit(0, m0, l0, acc0);
-        emit(1, m1, l1, acc1);
-        emit(2, m2, l2, acc2);
+    if (w == 1) {
+        float* pb0 = Pb + (static_cast<size_t>(chunk) * nh + qbase + 0) * (SPEC_B2_HD + 2);
+        float* pb1 = Pb + (static_cast<size_t>(chunk) * nh + qbase + 1) * (SPEC_B2_HD + 2);
+        float* pb2 = Pb + (static_cast<size_t>(chunk) * nh + qbase + 2) * (SPEC_B2_HD + 2);
+        ink::merge_partial2_rn(pb0, smm[0], sml[0], sacc + 0 * SPEC_B2_HD,
+                               m0, l0, acc0.x, acc0.y, acc0.z, acc0.w, lane, d0);
+        ink::merge_partial2_rn(pb1, smm[1], sml[1], sacc + 1 * SPEC_B2_HD,
+                               m1, l1, acc1.x, acc1.y, acc1.z, acc1.w, lane, d0);
+        ink::merge_partial2_rn(pb2, smm[2], sml[2], sacc + 2 * SPEC_B2_HD,
+                               m2, l2, acc2.x, acc2.y, acc2.z, acc2.w, lane, d0);
     }
 }
 
@@ -252,7 +206,7 @@ __device__ __forceinline__ void b2_kernel_body(
                              : (lane == 3) ? s10 : (lane == 4) ? s11 : s12;
             const float m_l  = (lane == 0) ? m0_0 : (lane == 1) ? m0_1 : (lane == 2) ? m0_2
                              : (lane == 3) ? m1_0 : (lane == 4) ? m1_1 : m1_2;
-            if (sc_l > -1e29f) ev = expf(sc_l > m_l ? (m_l - sc_l) : (sc_l - m_l));
+            if (sc_l > -1e29f) ev = expf(sc_l > m_l ? __fsub_rn(m_l, sc_l) : __fsub_rn(sc_l, m_l));
         }
         if (do0) {
             b2_update_row(
@@ -298,20 +252,20 @@ __device__ __forceinline__ void b2_kernel_body(
             const float4 q10 = *reinterpret_cast<const float4*>(qs1 + 0 * SPEC_B2_HD + d0);
             const float4 q11 = *reinterpret_cast<const float4*>(qs1 + 1 * SPEC_B2_HD + d0);
             const float4 q12 = *reinterpret_cast<const float4*>(qs1 + 2 * SPEC_B2_HD + d0);
-            float d00 = q00.x * kval[0] + q00.y * kval[1] + q00.z * kval[2] + q00.w * kval[3];
-            float d01 = q01.x * kval[0] + q01.y * kval[1] + q01.z * kval[2] + q01.w * kval[3];
-            float d02 = q02.x * kval[0] + q02.y * kval[1] + q02.z * kval[2] + q02.w * kval[3];
-            float d10 = q10.x * kval[0] + q10.y * kval[1] + q10.z * kval[2] + q10.w * kval[3];
-            float d11 = q11.x * kval[0] + q11.y * kval[1] + q11.z * kval[2] + q11.w * kval[3];
-            float d12 = q12.x * kval[0] + q12.y * kval[1] + q12.z * kval[2] + q12.w * kval[3];
+            float d00 = ink::dot4_rn(q00.x, q00.y, q00.z, q00.w, kval);
+            float d01 = ink::dot4_rn(q01.x, q01.y, q01.z, q01.w, kval);
+            float d02 = ink::dot4_rn(q02.x, q02.y, q02.z, q02.w, kval);
+            float d10 = ink::dot4_rn(q10.x, q10.y, q10.z, q10.w, kval);
+            float d11 = ink::dot4_rn(q11.x, q11.y, q11.z, q11.w, kval);
+            float d12 = ink::dot4_rn(q12.x, q12.y, q12.z, q12.w, kval);
 #pragma unroll
             for (int o = 16; o > 0; o >>= 1) {
-                d00 += __shfl_xor_sync(0xffffffffu, d00, o);
-                d01 += __shfl_xor_sync(0xffffffffu, d01, o);
-                d02 += __shfl_xor_sync(0xffffffffu, d02, o);
-                d10 += __shfl_xor_sync(0xffffffffu, d10, o);
-                d11 += __shfl_xor_sync(0xffffffffu, d11, o);
-                d12 += __shfl_xor_sync(0xffffffffu, d12, o);
+                d00 = __fadd_rn(d00, __shfl_xor_sync(0xffffffffu, d00, o));
+                d01 = __fadd_rn(d01, __shfl_xor_sync(0xffffffffu, d01, o));
+                d02 = __fadd_rn(d02, __shfl_xor_sync(0xffffffffu, d02, o));
+                d10 = __fadd_rn(d10, __shfl_xor_sync(0xffffffffu, d10, o));
+                d11 = __fadd_rn(d11, __shfl_xor_sync(0xffffffffu, d11, o));
+                d12 = __fadd_rn(d12, __shfl_xor_sync(0xffffffffu, d12, o));
             }
             const float b00 = __ldg(&Bb0[j + (qbase + 0) * b_s2]);
             const float b01 = __ldg(&Bb0[j + (qbase + 1) * b_s2]);
@@ -319,19 +273,19 @@ __device__ __forceinline__ void b2_kernel_body(
             const float b10 = __ldg(&Bb1[j + (qbase + 0) * b_s2]);
             const float b11 = __ldg(&Bb1[j + (qbase + 1) * b_s2]);
             const float b12 = __ldg(&Bb1[j + (qbase + 2) * b_s2]);
-            const float s00 = d00 * scale + b00 + mk;
-            const float s01 = d01 * scale + b01 + mk;
-            const float s02 = d02 * scale + b02 + mk;
-            const float s10 = d10 * scale + b10 + mk;
-            const float s11 = d11 * scale + b11 + mk;
-            const float s12 = d12 * scale + b12 + mk;
+            const float s00 = ink::score_rn(d00, scale, b00, mk);
+            const float s01 = ink::score_rn(d01, scale, b01, mk);
+            const float s02 = ink::score_rn(d02, scale, b02, mk);
+            const float s10 = ink::score_rn(d10, scale, b10, mk);
+            const float s11 = ink::score_rn(d11, scale, b11, mk);
+            const float s12 = ink::score_rn(d12, scale, b12, mk);
             float ev = 0.f;
             if (lane < 6) {
                 const float sc_l = (lane == 0) ? s00 : (lane == 1) ? s01 : (lane == 2) ? s02
                                  : (lane == 3) ? s10 : (lane == 4) ? s11 : s12;
                 const float m_l  = (lane == 0) ? m0_0 : (lane == 1) ? m0_1 : (lane == 2) ? m0_2
                                  : (lane == 3) ? m1_0 : (lane == 4) ? m1_1 : m1_2;
-                if (sc_l > -1e29f) ev = expf(sc_l > m_l ? (m_l - sc_l) : (sc_l - m_l));
+                if (sc_l > -1e29f) ev = expf(sc_l > m_l ? __fsub_rn(m_l, sc_l) : __fsub_rn(sc_l, m_l));
             }
             b2_update_row(
                 vval,
@@ -415,7 +369,7 @@ __device__ __forceinline__ void b2_kernel_body(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(128) ink_spec_attn_splitw_b2_full(
+extern "C" __global__ void __launch_bounds__(64) ink_spec_attn_splitw_b2_full(
         const void* __restrict__ K,
         const void* __restrict__ V,
         const float* __restrict__ Q, int q_bstride,
@@ -432,7 +386,7 @@ extern "C" __global__ void __launch_bounds__(128) ink_spec_attn_splitw_b2_full(
                           k_s1, k_s2, v_s1, v_s2, q_s2, b_s2, scale, chunk_len, bsz);
 }
 
-extern "C" __global__ void __launch_bounds__(128) ink_spec_attn_splitw_b2_swa(
+extern "C" __global__ void __launch_bounds__(64) ink_spec_attn_splitw_b2_swa(
         const void* __restrict__ K,
         const void* __restrict__ V,
         const float* __restrict__ Q, int q_bstride,
@@ -538,7 +492,7 @@ extern "C" int inkwell_spec_attn_b2_launch(
         static_cast<unsigned int>(nchunks),
         static_cast<unsigned int>(n_kv_head),
         static_cast<unsigned int>(npairs),
-        128u, 1u, 1u,
+        64u, 1u, 1u,
         smw,
         reinterpret_cast<CUstream>(stream),
         args, nullptr);

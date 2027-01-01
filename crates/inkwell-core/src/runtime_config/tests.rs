@@ -275,10 +275,10 @@ fn inkling_bounded_swa_defaults_on_and_allows_opt_out() {
 }
 
 #[test]
-fn inkling_pf_moe_dp4a_defaults_off_and_allows_opt_in() {
+fn inkling_pf_moe_dp4a_defaults_on_and_allows_opt_out() {
     let key = "INKWELL_INK_PF_MOE_DP4A";
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
-    assert!(!defaults.inkling().pf_moe_dp4a);
+    assert!(defaults.inkling().pf_moe_dp4a);
     for (value, enabled) in [("0", false), ("1", true)] {
         let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
         assert_eq!(cfg.inkling().pf_moe_dp4a, enabled);
@@ -288,10 +288,10 @@ fn inkling_pf_moe_dp4a_defaults_off_and_allows_opt_in() {
 }
 
 #[test]
-fn inkling_attn_dp4a_defaults_off_and_allows_opt_in() {
+fn inkling_attn_dp4a_defaults_on_and_allows_opt_out() {
     let key = "INKWELL_INK_ATTN_DP4A";
     let defaults = RuntimeConfig::from_pairs(std::iter::empty::<(&str, &str)>()).expect("defaults");
-    assert!(!defaults.inkling().attention_policy.attn_dp4a);
+    assert!(defaults.inkling().attention_policy.attn_dp4a);
     for (value, enabled) in [("0", false), ("1", true)] {
         let cfg = RuntimeConfig::from_pairs([(key, value)]).expect("valid switch");
         assert_eq!(cfg.inkling().attention_policy.attn_dp4a, enabled);

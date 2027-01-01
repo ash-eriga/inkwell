@@ -508,11 +508,11 @@ __device__ __forceinline__ void add_dim_group1(
         const int i = IH * 4 + z;
         const float qsc0 = s.qsc[0][row0 + i];
         const float qsc1 = s.qsc[1][row0 + i];
-        const float b = far ? s.bfar[row0 + i] : 0.f;
+        (void)far;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const float dot1 = magic_to_float(idot[z][j]) * ksc[j];
-            sc[i][j] = fmaf(dot1, qsc1, fmaf(sc[i][j], qsc0, b));
+            sc[i][j] = fmaf(dot1, qsc1, __fmul_rn(sc[i][j], qsc0));
         }
     }
 }
@@ -550,7 +550,7 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
 
     load_q(Q, rows, scale, hk_rot, w, lane, s);
     if (tid < kBq) {
-        s.bfar[tid] = kLog2E * __ldg(bias + rows.index(tid) * kBiasStride + kRelExtent);
+        s.bfar[tid] = __ldg(bias + rows.index(tid) * kBiasStride + kRelExtent);
     }
     s.pkv.init(tid);
 
@@ -644,6 +644,13 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
 #pragma unroll
                             for (int j = 0; j < 8; ++j) sc[i][j] = kMasked;
                     }
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float b = s.bfar[row0 + i];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) sc[i][j] = fmaf(b, kLog2E, sc[i][j]);
                 }
             }
 

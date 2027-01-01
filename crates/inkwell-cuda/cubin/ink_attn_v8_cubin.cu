@@ -4,19 +4,19 @@
 //
 // Compiled WITHOUT --use_fast_math via build.rs (exact pattern of
 // exl3_aux_cubin.cu). Fail-closed: returns 0 when unavailable, unsupported, or
-// disabled (default; INKWELL_INK_ATTN_DP4A=1 opts in), letting callers fall
-// back cleanly to exact FP32 pf_attn_wide_kernel.
+// disabled via INKWELL_INK_ATTN_DP4A=0, letting callers fall back cleanly to
+// exact FP32 pf_attn_wide_kernel.
 //
 // Architecture (2 CTAs/SM on GTX 1060 sm_61, 128 threads, 48 KiB smem, 0 B spills):
 //   - Prepack: FP16 K/V [n_kv_head][kv_cap][128] -> PackTile (per-token int8 K
-//     with float ksc[128], per-32-dim-block int8 V with float vsc[4] across the
-//     128-token tile, only tiles in [tile_start, tile_end) for SWA).
+//     with float ksc[128], per-token int8 V with float vsc[128], only tiles in
+//     [tile_start, tile_end) for SWA) so partial tail tiles never depend on k_end.
 //   - Attention: BM=64 interleaved GQA-3 query rows (q_linear = token*3 + lh)
 //     sharing one BN=128 K/V tile in a 2-slot 16 KiB ring buffer (2 barriers
 //     per tile), 4 warps x 16 rows x 128 cols (LC=16, LR=2, 8x8 __dp4a per
 //     lane), far-tile saturated-bias fast path, zero-logit sink (m=0, l=1),
-//     and conditional 16-bit P_lo positive/negative residual passes for extreme
-//     attention sinks (|rs - sum(P_hi)| / rs > 1/256).
+//     and unconditional 16-bit P_lo positive/negative residual passes so a
+//     row's P approximation never depends on CTA neighbours or chunk boundaries.
 //
 // Entry points: inkwell_attn_v8_init, inkwell_attn_v8_launch.
 
@@ -44,18 +44,21 @@ constexpr float kLog2E = 1.4426950408889634f;
 constexpr float kLog2_255 = 7.9943534f;
 constexpr float kRefHeadroom = 32.0f;
 constexpr float kResidualScale = 510.0f;
+// Strictly below 255 so peff * (kPeffMax / pm) never rounds up to 256 and wraps uint8.
+constexpr float kPeffMax = 254.99974f;
+constexpr float kInvPeffMax = 1.0f / kPeffMax;
 
 // Packed tile layout in 32-bit words (16B aligned):
 //   [0, 128)             float k_sc[128]      (per-token K scale)
-//   [128, 192)           float v_sc[4] + pad  (4 V blocks of 32 dims)
-//   [192, 192 + 4096)    int8x4 K[32][128]    (16 KiB)
-//   [4288, 4288 + 4096)  int8x4 V[32][128]    (16 KiB)
+//   [128, 256)           float v_sc[128]      (per-token V scale)
+//   [256, 256 + 4096)    int8x4 K[32][128]    (16 KiB)
+//   [4352, 4352 + 4096)  int8x4 V[32][128]    (16 KiB)
 constexpr int kCh = 4096;
 constexpr int kChRows = 32;
-constexpr int kVScWords = 64;
-constexpr int kKImg = kBn + kVScWords;    // 192
-constexpr int kVImg = kKImg + kCh;        // 4288
-constexpr int kTileWords = kVImg + kCh;   // 8384 (33,536 B)
+constexpr int kVScWords = kBn;
+constexpr int kKImg = kBn + kVScWords;    // 256
+constexpr int kVImg = kKImg + kCh;        // 4352
+constexpr int kTileWords = kVImg + kCh;   // 8448 (33,792 B)
 static_assert(kKImg % 4 == 0 && kVImg % 4 == 0 && kTileWords % 4 == 0,
               "PackTile sections must be 16B aligned");
 static_assert(kHd * 127 * 128 < (1 << 22), "QxK^T exceeds magic-number range");
@@ -326,14 +329,12 @@ __device__ __forceinline__ void bcast_rows16(float v, float (&out)[8]) {
 
 __device__ __forceinline__ void rescale_rows(
         bool raise, float mt, float& own_psc,
-        float& st_m, float (&st_bias)[2], float (&st_l)[8], float (&O_acc)[8][8]) {
+        float& st_m, float (&st_l)[8], float (&O_acc)[8][8]) {
     const float corr = raise ? ex2_approx(st_m - mt) : 1.0f;
     if (raise) {
         st_m = mt;
         own_psc = 1.0f / 255.0f;
     }
-    st_bias[0] *= corr;
-    st_bias[1] *= corr;
     float c[8];
     bcast_rows16(corr, c);
 #pragma unroll
@@ -342,48 +343,6 @@ __device__ __forceinline__ void rescale_rows(
 #pragma unroll
         for (int j = 0; j < 8; ++j) O_acc[i][j] *= c[i];
     }
-}
-
-__device__ __forceinline__ void quantize_row(const int (&score)[8], float off, int (&pw)[2],
-                                             float& rs, uint32_t& ds) {
-    int q[8];
-    float e[8];
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const float x = fadd_strict(__int_as_float(score[j]), off);
-        e[j] = ex2_approx(x);
-        q[j] = __float_as_int(fadd_strict(e[j], kMagicF));
-    }
-    pw[0] = pack4_i8(q[0], q[1], q[2], q[3]);
-    pw[1] = pack4_i8(q[4], q[5], q[6], q[7]);
-    rs = ((e[0] + e[1]) + (e[2] + e[3])) + ((e[4] + e[5]) + (e[6] + e[7]));
-
-    int w = magic_mul_round(rs, 128.0f);
-    w = dp4a_u8s8(static_cast<uint32_t>(pw[0]), static_cast<int>(0x80808080u), w);
-    w = dp4a_u8s8(static_cast<uint32_t>(pw[1]), static_cast<int>(0x80808080u), w);
-    ds = (static_cast<uint32_t>(w) << 16) + static_cast<uint32_t>(magic_mul_round(rs, 0.5f));
-}
-
-// Lossy check across LC=16 lanes: triggers conditional 16-bit P_lo residual
-// passes whenever |rs - sum(P_hi)| / rs > 1/256 (~0.39%), catching attention
-// sinks before rounding error corrupts the output.
-__device__ __forceinline__ bool row_is_lossy16(const uint32_t (&ds)[8], bool b4, bool b2, bool b1) {
-    uint32_t a[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        a[i] = (b4 ? ds[i + 4] : ds[i]) + __shfl_xor_sync(0xffffffffu, b4 ? ds[i] : ds[i + 4], 4);
-    }
-    uint32_t c[2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        c[i] = (b2 ? a[i + 2] : a[i]) + __shfl_xor_sync(0xffffffffu, b2 ? a[i] : a[i + 2], 2);
-    }
-    uint32_t t = (b1 ? c[1] : c[0]) + __shfl_xor_sync(0xffffffffu, b1 ? c[0] : c[1], 1);
-    t += __shfl_xor_sync(0xffffffffu, t, 8);
-    t -= 16u * static_cast<uint32_t>(kMagicI);
-    const int diff = static_cast<int>(t) >> 16;
-    const int half = static_cast<int>(t & 0xFFFFu);
-    return abs(diff) > half;
 }
 
 template <int OG>
@@ -396,29 +355,35 @@ __device__ __forceinline__ void store_p_rows(const int (&pw)[4][2], int* p_dst) 
 }
 
 template <int I0, int OG>
-__device__ __forceinline__ void quantize_4rows(
-        const int (&acc)[8][8], const float (&off)[4], int* p_dst, float (&rs)[4],
-        uint32_t (&ds)[8]) {
+__device__ __forceinline__ void quantize_peff_4rows(
+        const int (&peff)[8][8], const float (&pinv)[4], int* p_dst) {
     int pw[4][2];
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
-        quantize_row(acc[I0 + n], off[n], pw[n], rs[n], ds[I0 + n]);
+        int q[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float s = __int_as_float(peff[I0 + n][j]) * pinv[n];
+            q[j] = __float_as_int(fadd_strict(s, kMagicF));
+        }
+        pw[n][0] = pack4_i8(q[0], q[1], q[2], q[3]);
+        pw[n][1] = pack4_i8(q[4], q[5], q[6], q[7]);
     }
     store_p_rows<OG>(pw, p_dst);
 }
 
 template <int I0, int OG>
-__device__ __forceinline__ void residual_4rows(
-        const int (&acc)[8][8], const float (&off)[4], float scale, int* p_dst) {
+__device__ __forceinline__ void residual_peff_4rows(
+        const int (&peff)[8][8], const float (&pinv)[4], float rscale, int* p_dst) {
 #pragma unroll
     for (int n = 0; n < 4; ++n) {
         int r[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const float x = fadd_strict(__int_as_float(acc[I0 + n][j]), off[n]);
-            const float e = ex2_approx(x);
-            const int q = __float_as_int(fadd_strict(e, kMagicF));
-            r[j] = __float_as_int(fadd_strict(fmaxf((e - magic_i2f(q)) * scale, 0.0f), kMagicF));
+            const float s = __int_as_float(peff[I0 + n][j]) * pinv[n];
+            const int q = __float_as_int(fadd_strict(s, kMagicF));
+            const float err = (s - magic_i2f(q)) * rscale;
+            r[j] = __float_as_int(fadd_strict(fminf(fmaxf(err, 0.0f), 255.0f), kMagicF));
         }
         p_dst[n] = pack4_i8(r[0], r[1], r[2], r[3]);
         p_dst[OG + n] = pack4_i8(r[4], r[5], r[6], r[7]);
@@ -449,6 +414,7 @@ __device__ __forceinline__ void attn_v8_body(
     constexpr int SCR_STRIDE = 48;
     constexpr int SCR_OFF = 0;
     constexpr int SCR_PSC = 8;
+    constexpr int SCR_PINV = 16;
     constexpr int SCR_ST = 0;
     constexpr int SCR_LIM = 24;
     constexpr int SCR_QSC = 32;
@@ -551,7 +517,6 @@ __device__ __forceinline__ void attn_v8_body(
         for (int j = 0; j < CM; ++j) O_acc[i][j] = 0.0f;
     }
     float st_m = 0.0f;
-    float st_bias[2] = {0.0f, 0.0f};
 
     const bool has_tiles = (t_start < t_end);
     const int* tile = pack
@@ -563,17 +528,15 @@ __device__ __forceinline__ void attn_v8_body(
     lds_float8(reinterpret_cast<const float*>(w_scr + SCR_QSC), qsc);
     const int own_meta = w_own[SCR_LIM];
 
-    const int vb0 = lc >> 3;  // 0 for lc in 0..7, 1 for lc in 8..15
-
     if (has_tiles) {
         int t0 = t_start;
         int pass = 0;  // 0: P_hi, 1: P_lo+, 2: P_lo-
         float p_sc[RM];
         float own_psc;
         float mt;
+        float pm;
         bool raise;
         bool any_raise;
-        bool lossy;
         float l03[4];
         float rs[4];
 
@@ -687,7 +650,7 @@ __device__ __forceinline__ void attn_v8_body(
                     }
                 }
 
-                // Phase 2b: base-2 online softmax + uint8 P_hi (or P_lo+/P_lo-).
+                // Phase 2b: base-2 online softmax + per-token-V-scaled uint8 P_hi (or P_lo+/P_lo-).
                 float mraw = warp_row_max(acc, lc_b4, lc_b2, lc_b1);
                 mraw = fmaxf(mraw, __shfl_xor_sync(0xffffffffu, mraw, 8));
                 const bool vis = (mraw > -1e20f);
@@ -700,6 +663,50 @@ __device__ __forceinline__ void attn_v8_body(
                 lds_float4(w_scr + SCR_OFF + 4, off47);
                 lane_fence_v8();
 
+                const int4 vsc0 = __ldg(reinterpret_cast<const int4*>(tile + kBn + col0));
+                const int4 vsc1 = __ldg(reinterpret_cast<const int4*>(tile + kBn + col0 + OB));
+                const float vsc[CM] = {
+                    __int_as_float(vsc0.x), __int_as_float(vsc0.y),
+                    __int_as_float(vsc0.z), __int_as_float(vsc0.w),
+                    __int_as_float(vsc1.x), __int_as_float(vsc1.y),
+                    __int_as_float(vsc1.z), __int_as_float(vsc1.w),
+                };
+
+                // Convert scores -> e in place (0 extra regs), accumulate exact row sums for st_l,
+                // then scale e -> peff = e * vsc in place so P quantization is chunk-independent.
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < CM; ++j) {
+                        const float e = ex2_approx(fadd_strict(__int_as_float(acc[n][j]), off03[n]));
+                        acc[n][j] = __float_as_int(e * vsc[j]);
+                        s += e;
+                    }
+                    l03[n] = (pass == 0) ? s : 0.0f;
+                }
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    float s = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < CM; ++j) {
+                        const float e = ex2_approx(fadd_strict(__int_as_float(acc[4 + n][j]), off47[n]));
+                        acc[4 + n][j] = __float_as_int(e * vsc[j]);
+                        s += e;
+                    }
+                    rs[n] = (pass == 0) ? s : 0.0f;
+                }
+
+                pm = warp_row_max(acc, lc_b4, lc_b2, lc_b1);
+                pm = fmaxf(pm, __shfl_xor_sync(0xffffffffu, pm, 8));
+                const float own_pinv = (pm > 1e-30f) ? (kPeffMax / pm) : 0.0f;
+                if (owner) w_own[SCR_PINV] = __float_as_int(own_pinv);
+                lane_fence_v8();
+                float pinv03[4], pinv47[4];
+                lds_float4(w_scr + SCR_PINV, pinv03);
+                lds_float4(w_scr + SCR_PINV + 4, pinv47);
+                lane_fence_v8();
+
                 const float above = vis ? (mt - st_m) : -1000.0f;
                 own_psc = ex2_approx(above) * (1.0f / 255.0f);
                 raise = (above > kRefHeadroom);
@@ -707,30 +714,19 @@ __device__ __forceinline__ void attn_v8_body(
                 if (owner) w_own[SCR_PSC] = __float_as_int(own_psc);
 
                 int* const p_dst = w_p + lc * P_SG;
-                uint32_t ds[RM];
                 if (__builtin_expect(pass != 0, 0)) {
-                    const float sgn = (pass == 1) ? 1.0f : -1.0f;
-                    residual_4rows<0, P_OG>(acc, off03, sgn * kResidualScale, p_dst);
+                    const float rscale = (pass == 1) ? kResidualScale : -kResidualScale;
+                    residual_peff_4rows<0, P_OG>(acc, pinv03, rscale, p_dst);
                     lane_fence_v8();
                     lds_float8(reinterpret_cast<const float*>(w_scr + SCR_PSC), p_sc);
                     lane_fence_v8();
-                    residual_4rows<4, P_OG>(acc, off47, sgn * kResidualScale, p_dst + P_OH);
-                    const float unit = sgn * (1.0f / kResidualScale);
-                    own_psc *= unit;
-#pragma unroll
-                    for (int i = 0; i < RM; ++i) p_sc[i] *= unit;
-#pragma unroll
-                    for (int n = 0; n < 4; ++n) { l03[n] = 0.0f; rs[n] = 0.0f; }
-                    lossy = (pass == 1);
+                    residual_peff_4rows<4, P_OG>(acc, pinv47, rscale, p_dst + P_OH);
                 } else {
-                    quantize_4rows<0, P_OG>(acc, off03, p_dst, rs, ds);
-#pragma unroll
-                    for (int n = 0; n < 4; ++n) l03[n] = rs[n];
+                    quantize_peff_4rows<0, P_OG>(acc, pinv03, p_dst);
                     lane_fence_v8();
                     lds_float8(reinterpret_cast<const float*>(w_scr + SCR_PSC), p_sc);
                     lane_fence_v8();
-                    quantize_4rows<4, P_OG>(acc, off47, p_dst + P_OH, rs, ds);
-                    lossy = row_is_lossy16(ds, lc_b4, lc_b2, lc_b1);
+                    quantize_peff_4rows<4, P_OG>(acc, pinv47, p_dst + P_OH);
                 }
             }
 
@@ -742,14 +738,20 @@ __device__ __forceinline__ void attn_v8_body(
                 st_l[4 + n] = fmaf(p_sc[4 + n], rs[n], st_l[4 + n]);
             }
 
-            // CTA-wide vote publishes P and V chunk 0, and decides P_lo redo.
-            pass = (__syncthreads_or(lossy ? 1 : 0) != 0) ? (pass + 1) : 0;
+            float pm_row[RM];
+            bcast_rows16(pm * kInvPeffMax, pm_row);
+            const float pass_unit = (pass == 0) ? 1.0f
+                                  : ((pass == 1) ? (1.0f / kResidualScale) : (-1.0f / kResidualScale));
+
+            // Always run both P_lo residual passes (matching ink_k8v4_flash):
+            // skipping them via a CTA-wide vote makes a row's P approximation
+            // depend on its CTA neighbours, which shifts across chunk boundaries.
+            __syncthreads();
+            pass = (pass < 2) ? (pass + 1) : 0;
             const bool redo = (pass != 0);
             const bool last_tile = (t0 + kBn >= t_end);
 
             // Phase 3: 8x8 P x V (1 chunk for D=128).
-            const float vsc0 = __int_as_float(__ldg(tile + (kBn + vb0)));
-            const float vsc1 = __int_as_float(__ldg(tile + (kBn + vb0 + 2)));
             const int next = redo ? 0 : (last_tile ? kCh : kTileWords);
             const int toks = t_end - t0;
             const int n_pairs = (((toks < kBn) ? toks : kBn) + 7) / 8 - 1;
@@ -759,15 +761,12 @@ __device__ __forceinline__ void attn_v8_body(
 
 #pragma unroll
             for (int i = 0; i < RM; ++i) {
-                const float psc0 = p_sc[i] * vsc0;
-                const float psc1 = p_sc[i] * vsc1;
+                const float vpsc = (p_sc[i] * pm_row[i]) * pass_unit;
 #pragma unroll
                 for (int j = 0; j < CM; ++j) {
-                    O_acc[i][j] = fmaf(__int_as_float(pv[i][j]), (j < 4) ? psc0 : psc1, O_acc[i][j]);
+                    O_acc[i][j] = fmaf(magic_i2f(pv[i][j]), vpsc, O_acc[i][j]);
                 }
             }
-            st_bias[0] = fmaf(own_psc, vsc0, st_bias[0]);
-            st_bias[1] = fmaf(own_psc, vsc1, st_bias[1]);
 
             if (redo) continue;
             if (last_tile) break;
@@ -777,17 +776,16 @@ __device__ __forceinline__ void attn_v8_body(
         goto tiles_done;
 
     rescale_cold:
-        rescale_rows(raise, mt, own_psc, st_m, st_bias, st_l, O_acc);
+        rescale_rows(raise, mt, own_psc, st_m, st_l, O_acc);
         bcast_rows16(own_psc, p_sc);
         goto after_rescale;
 
     tiles_done:;
     }
 
-    // Step 3: epilogue (remove kMagicF * st_bias, divide by l_sum, store float4).
+    // Step 3: epilogue (divide by l_sum, store float4).
     {
         __syncwarp();
-        int* const w_bias = W + W_P + warp * P_WARP + lr * (RM * N_VBLKS);
         {
             const int gq = (own_meta >= 0) ? (own_meta >> 2) : C;
             const int row_idx = (own_meta >= 0) ? (gq * nh + bh_kv * kGqa + (own_meta & 3)) : -1;
@@ -795,9 +793,6 @@ __device__ __forceinline__ void attn_v8_body(
                 *reinterpret_cast<int2*>(w_scr + SCR_ST + own * 2) =
                     make_int2(__float_as_int(st_m), row_idx);
             }
-            int* const dst = w_bias + own * N_VBLKS + vb0;
-            dst[0] = __float_as_int(st_bias[0]);
-            dst[2] = __float_as_int(st_bias[1]);
         }
         __syncwarp();
 
@@ -815,12 +810,11 @@ __device__ __forceinline__ void attn_v8_body(
                 float* const o_ptr = out + static_cast<size_t>(row.y) * kHd + col0;
 #pragma unroll
                 for (int jh = 0; jh < 2; ++jh) {
-                    const float b = __int_as_float(w_bias[i * N_VBLKS + vb0 + jh * 2]);
                     *reinterpret_cast<float4*>(o_ptr + jh * OB) = make_float4(
-                        fmaf(-kMagicF, b, O_acc[0][jh * 4 + 0]) * out_sc,
-                        fmaf(-kMagicF, b, O_acc[0][jh * 4 + 1]) * out_sc,
-                        fmaf(-kMagicF, b, O_acc[0][jh * 4 + 2]) * out_sc,
-                        fmaf(-kMagicF, b, O_acc[0][jh * 4 + 3]) * out_sc);
+                        O_acc[0][jh * 4 + 0] * out_sc,
+                        O_acc[0][jh * 4 + 1] * out_sc,
+                        O_acc[0][jh * 4 + 2] * out_sc,
+                        O_acc[0][jh * 4 + 3] * out_sc);
                 }
             }
 #pragma unroll
@@ -841,14 +835,13 @@ ink_prepack_fp16_v8_kernel(
         const __half* __restrict__ K,
         const __half* __restrict__ V,
         int* __restrict__ pack,
-        int kv_cap, int tile_start, int k_end, int n_tiles) {
+        int kv_cap, int tile_start, int k_end, int n_tiles, int swa_win) {
     struct alignas(16) SharedPrepack {
         union {
             int k[32][129];      // 16,512 B (bank-conflict-free transpose)
             __half v[kBn][kHd];  // 32,768 B (coalesced uint4 staging)
         };
-        float vmax[8][4];
-        float vinv[4];
+        float vinv[kBn];         // 512 B (per-token inverse V scale)
     };
     static_assert(sizeof(SharedPrepack) <= 49152, "SharedPrepack exceeds 48 KiB");
     __shared__ __align__(16) SharedPrepack s;
@@ -871,8 +864,9 @@ ink_prepack_fp16_v8_kernel(
     // 1. Pack K: 1 warp per token (32 lanes x 4 halves = 256B coalesced load).
     for (int g = warp; g < kBn; g += 4) {
         const int gk = min(t0 + g, last_valid);
+        const int slot = (swa_win > 0) ? (gk % kv_cap) : gk;
         const uint2 raw = __ldg(reinterpret_cast<const uint2*>(
-            Kh + static_cast<size_t>(gk) * kHd + lane * 4));
+            Kh + static_cast<size_t>(slot) * kHd + lane * 4));
         const float f0 = __half2float(__ushort_as_half(static_cast<unsigned short>(raw.x & 0xFFFFu)));
         const float f1 = __half2float(__ushort_as_half(static_cast<unsigned short>(raw.x >> 16)));
         const float f2 = __half2float(__ushort_as_half(static_cast<unsigned short>(raw.y & 0xFFFFu)));
@@ -892,40 +886,39 @@ ink_prepack_fp16_v8_kernel(
     }
     __syncthreads();
 
-    // 2. Stage V as FP16 in shared memory while tracking per-32-dim-block max.
+    // 2. Stage V as FP16 in shared memory while computing per-token amax.
+    // 16 threads per token x 8 halves = all 128 dims of token `gk`.
+    // Per-token v_sc ensures partial tail tiles never alter earlier tokens'
+    // INT8 quantization across chunk boundaries.
     const int lane_d = tid & 15;
     const int g0 = tid >> 4;
-    const int vb = lane_d >> 2;
-    float amax = 0.0f;
 #pragma unroll 1
     for (int g = g0; g < kBn; g += 8) {
         const int gk = min(t0 + g, last_valid);
+        const int slot = (swa_win > 0) ? (gk % kv_cap) : gk;
         const uint4 raw = __ldg(reinterpret_cast<const uint4*>(
-            Vh + static_cast<size_t>(gk) * kHd + lane_d * 8));
+            Vh + static_cast<size_t>(slot) * kHd + lane_d * 8));
         *reinterpret_cast<uint4*>(&s.v[g][lane_d * 8]) = raw;
         const unsigned int w4[4] = {raw.x, raw.y, raw.z, raw.w};
+        float amax = 0.0f;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float a = fabsf(__half2float(__ushort_as_half(static_cast<unsigned short>(w4[i] & 0xFFFFu))));
             const float b = fabsf(__half2float(__ushort_as_half(static_cast<unsigned short>(w4[i] >> 16))));
             amax = fmaxf(amax, fmaxf(a, b));
         }
-    }
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-    if ((tid & 3) == 0) s.vmax[g0][vb] = amax;
-    __syncthreads();
-    if (tid < 4) {
-        float bm = s.vmax[0][tid];
-#pragma unroll
-        for (int r = 1; r < 8; ++r) bm = fmaxf(bm, s.vmax[r][tid]);
-        out_vsc[tid] = bm * (1.0f / 127.0f);
-        s.vinv[tid] = (bm > 0.0f) ? (127.0f / bm) : 0.0f;
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 8));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        if (lane_d == 0) {
+            out_vsc[g] = amax * (1.0f / 127.0f);
+            s.vinv[g] = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        }
     }
     __syncthreads();
 
     // 3. Quantize & transpose 4 consecutive tokens -> int8x4[32][128], coalesced STG.32.
-    const float inv_v = s.vinv[tid >> 5];
 #pragma unroll 1
     for (int gq = 0; gq < 32; ++gq) {
         const float v0 = __half2float(s.v[gq * 4 + 0][tid]);
@@ -933,8 +926,10 @@ ink_prepack_fp16_v8_kernel(
         const float v2 = __half2float(s.v[gq * 4 + 2][tid]);
         const float v3 = __half2float(s.v[gq * 4 + 3][tid]);
         out[kVImg + gq * kHd + tid] = pack4_i8(
-            magic_mul_round(v0, inv_v), magic_mul_round(v1, inv_v),
-            magic_mul_round(v2, inv_v), magic_mul_round(v3, inv_v));
+            magic_mul_round(v0, s.vinv[gq * 4 + 0]),
+            magic_mul_round(v1, s.vinv[gq * 4 + 1]),
+            magic_mul_round(v2, s.vinv[gq * 4 + 2]),
+            magic_mul_round(v3, s.vinv[gq * 4 + 3]));
     }
 }
 
@@ -1032,7 +1027,7 @@ static int init_locked(bool verbose) {
 
 static bool env_dp4a_disabled() {
     const char* v = getenv("INKWELL_INK_ATTN_DP4A");
-    return v == nullptr || !(v[0] == '1' && v[1] == '\0');
+    return v != nullptr && v[0] == '0' && v[1] == '\0';
 }
 
 static void free_slot_locked(AttnV8Workspace& w) {
@@ -1210,9 +1205,10 @@ extern "C" int inkwell_attn_v8_launch_ex(
     if (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(out)) & 15u) != 0u) return 0;
 
     const int n_kv_head = nh / kGqa;
-    int k_end = (pos0 + C < kv_cap) ? (pos0 + C) : kv_cap;
+    int k_end = (swa_win > 0) ? (pos0 + C) : ((pos0 + C < kv_cap) ? (pos0 + C) : kv_cap);
     if (k_end <= 0) return 0;
     const int min_kpos = (swa_win > 0 && pos0 - swa_win + 1 > 0) ? (pos0 - swa_win + 1) : 0;
+    if (swa_win > 0 && k_end - min_kpos > kv_cap) return 0;
     int tile_start = min_kpos / kBn;
     int n_tiles = (k_end - tile_start * kBn + kBn - 1) / kBn;
     if (n_tiles <= 0) return 0;
@@ -1231,7 +1227,7 @@ extern "C" int inkwell_attn_v8_launch_ex(
 
     const __half* kh = static_cast<const __half*>(k);
     const __half* vh = static_cast<const __half*>(v);
-    void* kp_pack[7] = {&kh, &vh, &pack, &kv_cap, &tile_start, &k_end, &n_tiles};
+    void* kp_pack[8] = {&kh, &vh, &pack, &kv_cap, &tile_start, &k_end, &n_tiles, &swa_win};
     CUresult r = cuLaunchKernel(
         g_v8.prepack,
         static_cast<unsigned int>(n_tiles),

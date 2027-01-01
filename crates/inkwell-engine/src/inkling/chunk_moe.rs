@@ -1,9 +1,11 @@
 use std::time::Instant;
 use inkwell_core::{Error, Result};
+use inkwell_cuda::{exl3, sys};
 
 use super::chunk::{
-    cp_add, i32_of, moe_nc, ChunkScratch, PoolCache, CS, MOE_STAGE_SLOTS,
+    cp_add, i32_of, moe_nc, ChunkScratch, PoolCache, CS, EMB, MOE_STAGE_SLOTS,
 };
+use super::chunk_macro_dp4a::pf_moe_dp4a_active;
 use super::ffi::{
     inkwell_prefill_epilogue_gu_had_in, inkwell_prefill_gather, inkwell_prefill_group_gemv,
     inkwell_prefill_had_in_rows, inkwell_prefill_had_out_scatter_rows, inkwell_prefill_wsum,
@@ -105,6 +107,60 @@ impl InklingEngine {
         }
         CS[4].fetch_add(hot.len() as u64, std::sync::atomic::Ordering::Relaxed);
         CS[5].fetch_add(cold.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let use_dp4a = pf_moe_dp4a_active() && exl3::grouped_supported();
+        let mut bases = [0usize; 128];
+        if use_dp4a {
+            sys::memset_async(ch.moe_out.as_ptr().cast(), 0, c * EMB * 4, self.stream.raw())?;
+            let active: Vec<usize> = (0..128).filter(|&e| !groups[e].is_empty()).collect();
+            let mut waves: Vec<Vec<usize>> = Vec::new();
+            let mut cold_waves: Vec<Vec<usize>> = Vec::new();
+            for chunk in active.chunks(per_buf) {
+                let mut cold_w = Vec::new();
+                for &e in chunk {
+                    if let Some(p) = resident[e] {
+                        bases[e] = p;
+                    } else {
+                        cold_w.push(e);
+                    }
+                }
+                waves.push(chunk.to_vec());
+                cold_waves.push(cold_w);
+            }
+            self.prefetch_next_layer_experts(layer_ix, next_layer);
+            if cold_waves.first().is_some_and(|w| !w.is_empty()) {
+                self.prefetch_wave(ch, layer_ix, &cold_waves[0], 0, stride_l, cache)?;
+                self.chunk_ev_copy[0].record(&self.pool.h2d)?;
+            }
+            let mut up_used = 0usize;
+            for (wi, wave) in waves.iter().enumerate() {
+                let b = wi % 2;
+                if !cold_waves[wi].is_empty() {
+                    self.stream.wait_event(&self.chunk_ev_copy[b])?;
+                    let stage_ptr = ch.stage.as_ref().expect("stage").as_ptr();
+                    for (j, &e) in cold_waves[wi].iter().enumerate() {
+                        // SAFETY: j < per_buf and the buffer is buf_bytes large.
+                        bases[e] = unsafe { stage_ptr.add(b * buf_bytes + j * stride_l) } as usize;
+                    }
+                }
+                self.run_rows_single_chunk(ch, layer_ix, wave, &bases, &groups, &rb, c, &mut up_used)?;
+                self.chunk_ev_done[b].record(&self.stream)?;
+                if let Some(next) = cold_waves.get(wi + 1).filter(|w| !w.is_empty()) {
+                    let nb = (wi + 1) % 2;
+                    if wi + 1 >= 2 {
+                        self.pool.h2d.wait_event(&self.chunk_ev_done[nb])?;
+                    }
+                    self.prefetch_wave(ch, layer_ix, next, nb, stride_l, cache)?;
+                    self.chunk_ev_copy[nb].record(&self.pool.h2d)?;
+                }
+            }
+            cp_add(3, t1);
+            if inkwell_core::runtime_config::RuntimeConfig::global().is_ok_and(|cfg| cfg.inkling().profiler_policy.host_prof) {
+                let ts = Instant::now();
+                self.stream.synchronize()?;
+                cp_add(5, ts);
+            }
+            return Ok(());
+        }
         let cold_waves: Vec<Vec<usize>> = cold.chunks(per_buf).map(|s| s.to_vec()).collect();
         self.prefetch_next_layer_experts(layer_ix, next_layer);
         // Prefetch the first cold wave on h2d while `hot` computes on self.stream.
@@ -112,7 +168,6 @@ impl InklingEngine {
             self.prefetch_wave(ch, layer_ix, w0, 0, stride_l, cache)?;
             self.chunk_ev_copy[0].record(&self.pool.h2d)?;
         }
-        let mut bases = [0usize; 128];
         if !hot.is_empty() {
             for &e in &hot {
                 if let Some(p) = resident[e] {

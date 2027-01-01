@@ -110,4 +110,54 @@ __device__ __forceinline__ float bf16_to_float(unsigned short b) {
     return __uint_as_float((unsigned int)b << 16);
 }
 
+// Deterministic IEEE/FMA helpers shared by B=1 `ink_attn_splitw` (clang++)
+// and B=2..4 `ink_spec_attn_splitw_b2` / `spec_attn_splitw_causal_b*`
+// (nvcc/clang++). Explicit intrinsics guarantee identical rounding across TUs.
+__device__ __forceinline__ float dot4_rn(float q0, float q1, float q2, float q3,
+                                         const float k[4]) {
+    return fmaf(q3, k[3], fmaf(q2, k[2], fmaf(q1, k[1], __fmul_rn(q0, k[0]))));
+}
+
+__device__ __forceinline__ float score_rn(float dot, float scale, float bias, float mk) {
+    return __fadd_rn(fmaf(dot, scale, bias), mk);
+}
+
+__device__ __forceinline__ void online_update_rn(
+        float sc, float e, const float vval[4],
+        float& m, float& l, float& ax, float& ay, float& az, float& aw) {
+    if (sc > -1e29f) {
+        if (sc > m) {
+            m = sc;
+            l = fmaf(l, e, 1.f);
+            ax = fmaf(ax, e, vval[0]);
+            ay = fmaf(ay, e, vval[1]);
+            az = fmaf(az, e, vval[2]);
+            aw = fmaf(aw, e, vval[3]);
+        } else {
+            l = __fadd_rn(l, e);
+            ax = fmaf(e, vval[0], ax);
+            ay = fmaf(e, vval[1], ay);
+            az = fmaf(e, vval[2], az);
+            aw = fmaf(e, vval[3], aw);
+        }
+    }
+}
+
+__device__ __forceinline__ void merge_partial2_rn(
+        float* pb, float m0, float l0, const float* a0,
+        float m1, float l1, float ax, float ay, float az, float aw,
+        int lane, int d0) {
+    const float mx = fmaxf(m0, m1);
+    const float w0 = expf(__fsub_rn(m0, mx));
+    const float w1 = expf(__fsub_rn(m1, mx));
+    if (lane == 0) {
+        pb[0] = mx;
+        pb[1] = fmaf(l1, w1, __fmul_rn(l0, w0));
+    }
+    pb[2 + d0 + 0] = fmaf(ax, w1, __fmul_rn(a0[d0 + 0], w0));
+    pb[2 + d0 + 1] = fmaf(ay, w1, __fmul_rn(a0[d0 + 1], w0));
+    pb[2 + d0 + 2] = fmaf(az, w1, __fmul_rn(a0[d0 + 2], w0));
+    pb[2 + d0 + 3] = fmaf(aw, w1, __fmul_rn(a0[d0 + 3], w0));
+}
+
 }  // namespace ink

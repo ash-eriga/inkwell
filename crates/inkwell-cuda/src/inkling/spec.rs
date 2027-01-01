@@ -13,7 +13,8 @@ mod ops;
 
 pub use attn::{
     attn_decode_exact_causal_b, attn_decode_exact_causal_b2, attn_decode_split_causal_b,
-    attn_decode_split_causal_b2, attn_qkvr_prep_causal_b, SinkGatherB,
+    attn_decode_split_causal_b2, attn_decode_split_causal_k8v4_b2, attn_qkvr_prep_causal_b,
+    SinkGatherB,
 };
 pub use dense::{
     dense_gemv_batchf_b, dense_gemv_batchf_b_strided, dense_gemv_sf_ch2_b,

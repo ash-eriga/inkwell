@@ -2,7 +2,7 @@
 
 use super::super::{
     check, dim, invalid, opt_f32, ptr, ptr_mut, spec_ffi as ffi, split_partials_len, AttnStrides,
-    CudaStream, DeviceSlice, Error, Result, EXACT_MAX_NKV, MAX_SPLIT,
+    CudaStream, DeviceSlice, Error, K8v4Quality, Result, EXACT_MAX_NKV, MAX_SPLIT,
 };
 use super::check_b;
 
@@ -63,6 +63,7 @@ pub fn attn_qkvr_prep_causal_b(
     kvpos0: &DeviceSlice,
     kdst: Option<&DeviceSlice>,
     vdst: Option<&DeviceSlice>,
+    mdst: Option<&DeviceSlice>,
     kvcap: usize,
     hd: usize,
     nh: usize,
@@ -71,6 +72,7 @@ pub fn attn_qkvr_prep_causal_b(
     conv_scale: f32,
     qk_thr: f32,
     rel_thr: f32,
+    k8v4: Option<K8v4Quality<'_>>,
     sink: Option<SinkGatherB<'_>>,
     bsz: usize,
     stream: &CudaStream,
@@ -88,8 +90,14 @@ pub fn attn_qkvr_prep_causal_b(
             out.as_f32(), dim(ctx, "out_bstride", out_bstride)?, ptr::<i32>(kvpos0),
             kdst.map_or(std::ptr::null_mut(), ptr_mut::<u8>),
             vdst.map_or(std::ptr::null_mut(), ptr_mut::<u8>),
+            mdst.map_or(std::ptr::null_mut(), ptr_mut::<u8>),
             dim(ctx, "kvcap", kvcap)?, dim(ctx, "hd", hd)?, dim(ctx, "nh", nh)?,
             dim(ctx, "hkv", hkv)?, dim(ctx, "nrel", nrel)?, conv_scale, qk_thr, rel_thr,
+            k8v4.map_or(0, |q| i32::from(q.hk_rot)),
+            k8v4.map_or(0, |q| i32::from(q.hv_rot)),
+            opt_f32(k8v4.and_then(|q| q.pkv_pat)),
+            k8v4.and_then(|q| q.pkv_idx).map_or(std::ptr::null_mut(), ptr_mut::<u8>),
+            k8v4.and_then(|q| q.pkv_npat).map_or(std::ptr::null(), ptr::<i32>),
             sink.map_or(std::ptr::null(), |s| ptr::<u8>(s.w)),
             sink.map_or(std::ptr::null(), |s| s.inp.as_f32()),
             sink.map_or(0, |s| i32::try_from(s.inp_bstride).unwrap_or(0)),
@@ -263,6 +271,84 @@ pub fn attn_decode_split_causal_b2(
             dim(ctx, "k_s1", st.k_s1)?, dim(ctx, "k_s2", st.k_s2)?, dim(ctx, "v_s1", st.v_s1)?,
             dim(ctx, "v_s2", st.v_s2)?, dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?,
             scale, dim(ctx, "chunk_len", chunk_len)?, b_i, stream.raw(),
+        );
+    }
+    check(ctx)
+}
+
+/// Dual-row (`B2`) causal split-K attention + reduce for `K8V4` (`nw = 2`,
+/// matching `B = 1` `ink_attn_splitw<INK_KV_K8V4>` bit-for-bit when
+/// `chunk_len = 512`).
+///
+/// # Errors
+/// Invalid shape, misaligned `Q`, or CUDA launch failure.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_decode_split_causal_k8v4_b2(
+    k: &DeviceSlice,
+    v: &DeviceSlice,
+    meta: &DeviceSlice,
+    q: &DeviceSlice,
+    q_bstride: usize,
+    bias: &DeviceSlice,
+    b_bstride: usize,
+    mask: &DeviceSlice,
+    part: &DeviceSlice,
+    out: &DeviceSlice,
+    o_bstride: usize,
+    nh: usize,
+    n_kv_head: usize,
+    n_kv_cap: usize,
+    d_nkv0: Option<&DeviceSlice>,
+    d_swa_row0: Option<&DeviceSlice>,
+    swa_win: usize,
+    st: AttnStrides,
+    k8v4: K8v4Quality<'_>,
+    chunk_len: usize,
+    scale: f32,
+    bsz: usize,
+    stream: &CudaStream,
+) -> Result<()> {
+    let ctx = "spec_attn_decode_split_causal_k8v4_b2";
+    let b_i = check_b(ctx, bsz)?;
+    if n_kv_cap == 0 || chunk_len == 0 || nh != n_kv_head * 3 {
+        return Err(invalid(ctx, "require nh == 3 * n_kv_head and positive n_kv_cap/chunk_len"));
+    }
+    let nchunks = n_kv_cap.div_ceil(chunk_len);
+    if nchunks > MAX_SPLIT {
+        return Err(Error::Invalid(format!("{ctx}: nchunks {nchunks} past MAX_SPLIT")));
+    }
+    let part_bstride = split_partials_len(nh, nchunks);
+    if part.len() < bsz * part_bstride * 4 {
+        return Err(invalid(ctx, "partials buffer too small for batch"));
+    }
+    if !(q.as_const_ptr() as usize).is_multiple_of(16)
+        || !q_bstride.is_multiple_of(4)
+        || !st.q_s2.is_multiple_of(4)
+    {
+        return Err(invalid(ctx, "Q pointer and strides must be 16-byte (float4) aligned"));
+    }
+    // SAFETY: caller sizes K8V4 KV/meta, Q, bias, mask, part and out for `bsz`.
+    unsafe {
+        ffi::inkwell_spec_attn_decode_split_causal_k8v4_b2(
+            k.as_const_ptr(), v.as_const_ptr(), meta.as_const_ptr(),
+            q.as_f32(), dim(ctx, "q_bstride", q_bstride)?,
+            bias.as_f32(), dim(ctx, "b_bstride", b_bstride)?,
+            mask.as_f32(), part.as_f32(), part_bstride,
+            out.as_f32(), dim(ctx, "o_bstride", o_bstride)?,
+            dim(ctx, "nh", nh)?, dim(ctx, "n_kv_head", n_kv_head)?,
+            dim(ctx, "n_kv_cap", n_kv_cap)?,
+            d_nkv0.map_or(std::ptr::null(), ptr::<i32>),
+            d_swa_row0.map_or(std::ptr::null(), ptr::<i32>),
+            dim(ctx, "swa_win", swa_win)?,
+            dim(ctx, "k_s1", st.k_s1)?, dim(ctx, "k_s2", st.k_s2)?,
+            dim(ctx, "v_s1", st.v_s1)?, dim(ctx, "v_s2", st.v_s2)?,
+            dim(ctx, "m_s1", st.m_s1)?, dim(ctx, "m_s2", st.m_s2)?,
+            dim(ctx, "q_s2", st.q_s2)?, dim(ctx, "b_s2", st.b_s2)?,
+            scale, dim(ctx, "chunk_len", chunk_len)?,
+            i32::from(k8v4.hk_rot), i32::from(k8v4.hv_rot),
+            opt_f32(k8v4.pkv_pat),
+            k8v4.pkv_idx.map_or(std::ptr::null(), ptr::<u8>),
+            b_i, stream.raw(),
         );
     }
     check(ctx)

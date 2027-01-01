@@ -1903,11 +1903,15 @@ void inkwell_prefill_qrbias(float* qproj, const float* rproj, const float* in0,
         (const unsigned short*)rel_bias, tau, full, bias, qk_thr, rel_thr);
 }
 
-// 64x64-tiled variant for wide chunks (inkling_prefill_attn.cu).
-void inkwell_prefill_attn_wide(const void* k, const void* v, const float* q,
-                               const float* bias, float* out, int C, int pos0,
-                               int nh, int kv_cap, int swa_win, float scale,
-                               void* stream);
+// 64x64-tiled variant and v8 dp4a cubin launcher for wide chunks.
+int inkwell_attn_v8_launch(const void* k, const void* v, const float* q,
+                           const float* bias, float* out, int C, int pos0,
+                           int nh, int kv_cap, int swa_win, float scale,
+                           void* stream);
+void inkwell_prefill_attn_wide_fp32(const void* k, const void* v, const float* q,
+                                    const float* bias, float* out, int C, int pos0,
+                                    int nh, int kv_cap, int swa_win, float scale,
+                                    void* stream);
 
 void inkwell_prefill_attn(const void* k, const void* v, const void* meta, const float* q,
                           const float* bias, float* out, int C, int pos0,
@@ -1923,9 +1927,14 @@ void inkwell_prefill_attn(const void* k, const void* v, const void* meta, const 
             (cudaStream_t)stream);
         return;
     }
-    if (C > kBq && (swa_win <= 0 || pos0 + C <= kv_cap)) {
-        inkwell_prefill_attn_wide(k, v, q, bias, out, C, pos0, nh, kv_cap, swa_win, scale, stream);
-        return;
+    if (C >= 16) {
+        if (inkwell_attn_v8_launch(k, v, q, bias, out, C, pos0, nh, kv_cap, swa_win, scale, stream)) {
+            return;
+        }
+        if (swa_win <= 0 || pos0 + C <= kv_cap) {
+            inkwell_prefill_attn_wide_fp32(k, v, q, bias, out, C, pos0, nh, kv_cap, swa_win, scale, stream);
+            return;
+        }
     }
     const dim3 g((unsigned)n_kv_head, (unsigned)((C + kBq - 1) / kBq));
     pf_attn_kernel<<<g, 128, 0, (cudaStream_t)stream>>>(
