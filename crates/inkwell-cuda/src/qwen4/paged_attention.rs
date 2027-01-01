@@ -1,5 +1,22 @@
-use super::{ATTN_SCALE, CudaStream, DeviceSlice, Error, HEAD_DIM, KV_NVFP4_CELL_BYTES, N_HEAD, N_HEAD_KV, Result, check, dim, inkwell_qwen4_attn_fp16_rows, inkwell_qwen4_attn_nvfp4_rows, inkwell_qwen4_attn_online_fp16_rows, inkwell_qwen4_attn_online_nvfp4_rows, inkwell_qwen4_attn_online_nvfp4_rows_dense, inkwell_qwen4_attn_online_rows, inkwell_qwen4_attn_paged_q8, inkwell_qwen4_kv_pack_nvfp4, inkwell_qwen4_kv_scatter_nvfp4, pitch};
+use super::{ATTN_SCALE, CudaStream, DeviceSlice, Error, HEAD_DIM, KV_NVFP4_CELL_BYTES, N_HEAD, N_HEAD_KV, Result, check, dim, inkwell_qwen4_attn_fp16_rows, inkwell_qwen4_attn_nvfp4_rows, inkwell_qwen4_attn_online_fp16_rows, inkwell_qwen4_attn_online_nvfp4_rows, inkwell_qwen4_attn_online_nvfp4_rows_dense, inkwell_qwen4_attn_online_rows, inkwell_qwen4_attn_paged_q8, inkwell_qwen4_kv_pack_nvfp4, inkwell_qwen4_kv_scatter_nvfp4, inkwell_qwen4_nvfp4_scale_parity, pitch};
 use super::attention::{nvfp4_capacity, nvfp4_extent};
+
+/// Device parity fixture for the E4M3FN scale decode used by dense online NVFP4
+/// staging. Writes 256 f32 flags to `mismatches`: 0 when `scale_fast(b)` is
+/// bit-equal to `scales[min(b, 127)]`, 1 otherwise. Covers zero, subnormals,
+/// `b = 127`, and the reserved range 128..=255.
+///
+/// # Errors
+/// Invalid extents/alignment or a CUDA launch failure.
+pub fn nvfp4_scale_parity(mismatches: &DeviceSlice, stream: &CudaStream) -> Result<()> {
+    let ctx = "nvfp4_scale_parity";
+    if !nvfp4_extent(mismatches, 256 * 4, 4) {
+        return Err(Error::Invalid("invalid NVFP4 scale parity extents or alignment".into()));
+    }
+    // SAFETY: the kernel writes exactly 256 f32 flags into the checked slice.
+    unsafe { inkwell_qwen4_nvfp4_scale_parity(mismatches.as_f32(), stream.raw()) };
+    check(ctx)
+}
 
 /// Pack post-RoPE K and projected V. Nonfinite channels encode as zero.
 ///
