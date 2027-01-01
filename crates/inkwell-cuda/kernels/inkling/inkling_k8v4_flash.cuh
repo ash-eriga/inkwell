@@ -41,11 +41,10 @@
 // Tile phases (each "|" is a __syncthreads):
 //   load K, meta | Q*K^T, row max | online softmax | quantize P, load V | P*V |
 //
-// Conditional 16-bit P_lo residual (attention sinks): pass 0 checks whether
-// uint8 rounding of peff = p * vsc changes any row's warp sum by > 1/64 and
-// > 8.0 P units (via __syncthreads_or, zero extra shared memory). If flagged,
-// the tile repeats for pass 1 (positive residuals * 510) and pass 2 (negative
-// residuals * 510), reusing the exact same Q*K^T, load_v, and uint8 gemm.
+// 16-bit P_lo residual: after pass 0, the tile always repeats for pass 1
+// (positive residuals * 510) and pass 2 (negative residuals * 510), reusing
+// the exact same Q*K^T, load_v, and uint8 gemm. The passes are unconditional
+// so a row's P approximation cannot depend on its CTA neighbours or chunk.
 //
 // Shared memory: 44,816 B, or 49,024 B with PatternKV (limit 49,152 B).
 
@@ -143,28 +142,6 @@ __device__ __forceinline__ float ink_fadd_rn(float a, float b) {
 #else
     return a + b;
 #endif
-}
-
-// True if rounding peff = p * vsc to uint8 changes any row's warp sum by more
-// than 1/64 (1.56%) and more than 8.0 P units (> 3.1% of the tile's >= 255 peak).
-// Each ds packs two 16-bit fields plus kMagicBits: (rsum - sum(q_hi)) * 128 in
-// [31:16] and rsum * 0.5 in [15:0]. Across 8 lanes (64 keys): |sum diff| <= 4096
-// (int16) and sum half <= 8160 (uint16).
-__device__ __forceinline__ bool row_is_lossy(const unsigned int (&ds)[8], int lc) {
-    const bool b4 = (lc & 4) != 0, b2 = (lc & 2) != 0, b1 = (lc & 1) != 0;
-    unsigned int a[4];
-#pragma unroll
-    for (int i = 0; i < 4; ++i)
-        a[i] = (b4 ? ds[i + 4] : ds[i]) + __shfl_xor_sync(0xffffffffu, b4 ? ds[i] : ds[i + 4], 4);
-    unsigned int c[2];
-#pragma unroll
-    for (int i = 0; i < 2; ++i)
-        c[i] = (b2 ? a[i + 2] : a[i]) + __shfl_xor_sync(0xffffffffu, b2 ? a[i] : a[i + 2], 2);
-    unsigned int t = (b1 ? c[1] : c[0]) + __shfl_xor_sync(0xffffffffu, b1 ? c[0] : c[1], 1);
-    t -= 8u * (unsigned int)kMagicBits;
-    const int diff = (int)t >> 16;
-    const int half = (int)(t & 0xffffu);
-    return abs(diff) > 4 * half && abs(diff) > 1024;
 }
 
 struct OpMax {
@@ -619,7 +596,6 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
         }
         __syncthreads();
 
-        bool need_lo = false;
         {  // Scope of sc: it must be dead before load_v and P * V.
         // ---- Q * K^T, relative bias, causal/SWA mask, warp row max ----
         float sc[8][8];  // logits, then softmax weights
@@ -779,13 +755,8 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
                 for (int g = 0; g < 2; ++g) {
                     float vsc[8];
                     load8(&s.meta.tile.vsc[g][col0], 32, vsc);
-                    unsigned int ds[8];
 #pragma unroll
                     for (int ih = 0; ih < 2; ++ih) {
-                        // Two independent accumulators cut the 8-deep serial FFMA chain in half.
-                        float rsum_a[4] = {0.f, 0.f, 0.f, 0.f};
-                        float rsum_b[4] = {0.f, 0.f, 0.f, 0.f};
-                        int qsum[4] = {0, 0, 0, 0};
 #pragma unroll
                         for (int jh = 0; jh < 2; ++jh) {
                             unsigned int word[4];
@@ -799,27 +770,15 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
                                 for (int e = 0; e < 4; ++e) {
                                     const int j = jh * 4 + e;
                                     qb[e] = __float_as_uint(fmaf(sc[i][j], vsc[j], kMagic));
-                                    float& rdst = (e & 1) ? rsum_b[z] : rsum_a[z];
-                                    rdst = fmaf(sc[i][j], vsc[j], rdst);
                                 }
                                 word[z] = __byte_perm(__byte_perm(qb[0], qb[1], 0x0040u),
                                                       __byte_perm(qb[2], qb[3], 0x0040u), 0x5410u);
-                                qsum[z] = ink_dp4a<true>((int)word[z], (int)0x80808080u, qsum[z]);
                             }
                             const int k4 = b_idx + jh * 8;  // k4 & 7 == lc
                             s.body.tile.p[g][k4][(a_idx + ih) ^ lc] = make_int4(
                                 (int)word[0], (int)word[1], (int)word[2], (int)word[3]);
                         }
-#pragma unroll
-                        for (int z = 0; z < 4; ++z) {
-                            const float rsum = rsum_a[z] + rsum_b[z];
-                            const int w_diff = __float_as_int(fmaf(rsum, 128.f, kMagic)) + qsum[z];
-                            const unsigned int h_rs =
-                                (unsigned int)__float_as_int(fmaf(rsum, 0.5f, kMagic));
-                            ds[ih * 4 + z] = ((unsigned int)w_diff << 16) + h_rs;
-                        }
                     }
-                    need_lo = need_lo || row_is_lossy(ds, lc);
                 }
             } else {
                 const float rscale = (pass == 1) ? kResidualScale : -kResidualScale;
@@ -863,8 +822,7 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
         } else {
             load_v<false>(V, kt, w, lane, s.body.tile.b);
         }
-        if (pass == 1) need_lo = true;
-        const bool any_lo = (__syncthreads_or(need_lo ? 1 : 0) != 0);  // P and V are ready.
+        __syncthreads();  // P and V are ready.
 
         // ---- P * V for this warp's rows and dim group ----
         if (live) {
@@ -885,7 +843,10 @@ __global__ void __launch_bounds__(kThreads, 2) ink_k8v4_flash_kernel(
             }
         }
         __syncthreads();  // Tile buffers may be overwritten.
-        if (__builtin_expect(any_lo, 0)) {
+        // Always run both residual passes: skipping them when no row in the
+        // CTA is lossy made a row's P approximation depend on its CTA
+        // neighbours, which changes with chunk boundaries.
+        if (pass < 2) {
             pass += 1;
         } else {
             pass = 0;

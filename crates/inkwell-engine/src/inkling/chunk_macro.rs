@@ -25,6 +25,9 @@ use super::ffi::inkwell_prefill_wsum_pairs;
 use super::InklingEngine;
 use crate::loopcd::Mode as LoopCdMode;
 
+/// Dense prefill uses Q8 dp4a at `m >= 16`; keep chunk tails above it.
+const MIN_DP4A_CHUNK: usize = 16;
+
 impl InklingEngine {
     /// Dispatch `ids` across macro-blocks of up to `M` chunks (`M = 1` falls
     /// straight through to `prefill_slice`).
@@ -58,11 +61,28 @@ impl InklingEngine {
                 self.pool.smart_reclaimable_bytes(),
                 reserve, hidden_loopcd, self.mtp.is_some(),
             );
-            let block_len = (m * chunk_size).min(usable.len());
+            let mut block_len = (m * chunk_size).min(usable.len());
+            // Leave at least MIN_DP4A_CHUNK tokens for any later block or tail
+            // chunk: the dense prefill switches from exact fp32 to Q8 dp4a at
+            // m == 16, so a short tail would take a different arithmetic path
+            // from a differently-segmented warm prefix.
+            if chunk_size >= 2 * MIN_DP4A_CHUNK {
+                let left = usable.len() - block_len;
+                if left > 0 {
+                    if left < MIN_DP4A_CHUNK {
+                        block_len -= MIN_DP4A_CHUNK - left;
+                    }
+                } else if usable.len() > chunk_size {
+                    let tail = usable.len() % chunk_size;
+                    if tail > 0 && tail < MIN_DP4A_CHUNK {
+                        block_len -= MIN_DP4A_CHUNK;
+                    }
+                }
+            }
             if cfg.is_some_and(|c| c.inkling().profiler_policy.host_prof) {
                 eprintln!("macro_m={m} macro_chunks={}", block_len.div_ceil(chunk_size));
             }
-            if m > 1 {
+            if m > 1 && block_len > chunk_size {
                 self.prefill_macro_block(ch, &usable[..block_len], cache, cancelled)?;
             } else {
                 self.prefill_slice(ch, &usable[..block_len], cache)?;
