@@ -75,12 +75,14 @@ impl InklingEngine {
                 None
             }
         };
-        if let Some(mut mtp) = self.mtp.take() {
-            let tap = mtp.tap_buf();
-            let stride = mtp.max_b() * 2304;
-            let res = mtp.ctx_append(&tap, stride, 1, &self.stream);
-            self.mtp = Some(mtp);
-            res?;
+        if !self.spec.as_ref().is_some_and(|sp| sp.capture_mtp) {
+            if let Some(mut mtp) = self.mtp.take() {
+                let tap = mtp.tap_buf();
+                let stride = mtp.max_b() * 2304;
+                let res = mtp.ctx_append(&tap, stride, 1, &self.stream);
+                self.mtp = Some(mtp);
+                res?;
+            }
         }
         // drain the pump before the next token reuses the ring slots: the
         // head paths synchronized the stream, so every pending readback has
@@ -235,12 +237,14 @@ impl InklingEngine {
         // a replay skips the loop's host bookkeeping; the visit sequence is
         // deterministic, so the head's mix rows are the captured token's
         self.block_slots = self.token_slots.clone();
-        if let Some(mut mtp) = self.mtp.take() {
-            let tap = mtp.tap_buf();
-            let stride = mtp.max_b() * 2304;
-            let res = mtp.ctx_append(&tap, stride, 1, &self.stream);
-            self.mtp = Some(mtp);
-            res?;
+        if !self.spec.as_ref().is_some_and(|sp| sp.capture_mtp) {
+            if let Some(mut mtp) = self.mtp.take() {
+                let tap = mtp.tap_buf();
+                let stride = mtp.max_b() * 2304;
+                let res = mtp.ctx_append(&tap, stride, 1, &self.stream);
+                self.mtp = Some(mtp);
+                res?;
+            }
         }
         // All graph variants reuse one pinned staging arena. Complete the
         // replay before the next token can overwrite or reset it.

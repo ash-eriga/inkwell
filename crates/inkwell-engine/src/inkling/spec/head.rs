@@ -22,6 +22,9 @@ impl InklingEngine {
         if bsz == 1 {
             return Ok(vec![self.step_greedy(tokens[0])?]);
         }
+        if self.kv_fmt == ink::KvFormat::K8V4 {
+            return self.verify_block_greedy_k8v4(tokens);
+        }
         self.verify_block_inner(tokens, Head::Greedy)?;
         let sp = self.spec.as_ref().expect("spec initialized");
         let pin = Self::d2h(&mut self.down, &self.stream, &[(&sp.arg_id, bsz)])?;
@@ -46,6 +49,9 @@ impl InklingEngine {
         let bsz = tokens.len();
         if bsz == 1 {
             return self.step_logits(tokens[0]);
+        }
+        if self.kv_fmt == ink::KvFormat::K8V4 {
+            return self.verify_block_logits_k8v4(tokens);
         }
         self.with_verify_block_logits(tokens, <[f32]>::to_vec)
     }
@@ -188,5 +194,71 @@ impl InklingEngine {
             }
         }
         ink::softcap(&sp.logits, bsz * LOGITS_PAD, self.cfg.softcap, &self.stream)
+    }
+}
+
+impl InklingEngine {
+    /// The ragged verifier kernels are FP16-only. Run the same block through
+    /// exact single-token feeds while filling the per-row conv snapshots and
+    /// MTP taps that [`Self::rollback_spec`] and `ctx_append` consume.
+    fn verify_block_greedy_k8v4(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        let rows = self.verify_block_sequential_k8v4(tokens, Head::Greedy)?;
+        Ok(rows.into_iter().map(|row| row.0).collect())
+    }
+
+    fn verify_block_logits_k8v4(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        let mut out = Vec::with_capacity(tokens.len() * VOCAB);
+        for (_, logits) in self.verify_block_sequential_k8v4(tokens, Head::Yes)? {
+            out.extend_from_slice(&logits.expect("Head::Yes returns logits"));
+        }
+        Ok(out)
+    }
+
+    fn verify_block_sequential_k8v4(
+        &mut self,
+        tokens: &[u32],
+        head: Head,
+    ) -> Result<Vec<(u32, Option<Vec<f32>>)>> {
+        let bsz = tokens.len();
+        let pos0 = self.pos;
+        let swa_row0 = self.swa_row();
+        let sp = self.spec.as_mut().expect("spec initialized");
+        sp.last_pos0 = pos0;
+        sp.last_swa_row0 = swa_row0;
+        sp.last_bsz = bsz;
+        sp.capture_mtp = true;
+        let result = (|| -> Result<Vec<(u32, Option<Vec<f32>>)>> {
+            let mut rows = Vec::with_capacity(bsz);
+            for (b, &token) in tokens.iter().enumerate() {
+                let logits = self.feed(token, head)?;
+                rows.push((self.greedy_id, logits));
+                if b > 0 {
+                    if let Some(mtp) = self.mtp.as_ref() {
+                        for tap in 0..4 {
+                            let base = tap * mtp.max_b() * EMB;
+                            let src = erng(&mtp.tap_buf(), base, EMB);
+                            let dst = erng(&mtp.tap_buf(), base + b * EMB, EMB);
+                            self.d2d(&dst, &src, EMB)?;
+                        }
+                    }
+                }
+                if b + 1 < bsz {
+                    let sp = self.spec.as_ref().expect("spec initialized");
+                    for v in 0..self.visits.len() {
+                        let a = erng(&sp.conv_a_snap[v], b * 3 * EMB, 3 * EMB);
+                        let f = erng(&sp.conv_f_snap[v], b * 3 * EMB, 3 * EMB);
+                        let k = erng(&sp.conv_kv_snap[v], b * 6 * 1024, 6 * 1024);
+                        self.d2d(&a, &self.conv_a[v], 3 * EMB)?;
+                        self.d2d(&f, &self.conv_f[v], 3 * EMB)?;
+                        self.d2d(&k, &self.kv_conv[v], 6 * 1024)?;
+                    }
+                }
+            }
+            Ok(rows)
+        })();
+        if let Some(sp) = self.spec.as_mut() {
+            sp.capture_mtp = false;
+        }
+        result
     }
 }

@@ -93,6 +93,9 @@ pub(in crate::inkling) struct SpecState {
     pub(super) last_pos0: u32,
     pub(super) last_swa_row0: usize,
     pub(super) last_bsz: usize,
+    /// Sequential K8V4 verify feeds must not append drafter context until the
+    /// accepted prefix is known (`rollback_spec` + `ctx_append`).
+    pub(in crate::inkling) capture_mtp: bool,
     /// Per-draft acceptance EMA for paged adaptive depth selection.
     pub(super) acc_ema: f32,
     pub(super) bytes: usize,
@@ -215,7 +218,7 @@ impl SpecState {
             xh_d: mem.alloc_f32(max_c * 1152)?,
             t_d: mem.alloc_f32(max_c * EMB)?,
             conv_a_snap, conv_f_snap, conv_kv_snap,
-            last_pos0: 0, last_swa_row0: 0, last_bsz: 0, acc_ema: 0.65, bytes: 0,
+            last_pos0: 0, last_swa_row0: 0, last_bsz: 0, capture_mtp: false, acc_ema: 0.65, bytes: 0,
             _allocs: mem,
         };
         let bytes = st.total_bytes();
