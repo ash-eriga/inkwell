@@ -74,28 +74,6 @@ pub(super) fn moe_vram_slabs(ch: &ChunkScratch, count: usize) -> Vec<DeviceSlice
     out
 }
 
-/// Partition a wave into pooled `dp4a` experts and exact FP32 grouped-GEMV
-/// fallback experts. The fallback costs several launches and uploads per chunk
-/// while an extra tile in a row-table wave costs neither, so once the row
-/// kernels are up every expert is pooled. The per-expert path needs 16 rows.
-pub(super) fn partition_wave_dp4a(
-    wave: &[usize],
-    pair_counts: &[usize; 128],
-    use_dp4a: bool,
-) -> (Vec<usize>, Vec<usize>) {
-    let min_rows = if row_kernels_ready() { 1 } else { 16 };
-    let mut dp4a = Vec::new();
-    let mut fp32 = Vec::new();
-    for &e in wave {
-        if use_dp4a && pair_counts[e] >= min_rows {
-            dp4a.push(e);
-        } else {
-            fp32.push(e);
-        }
-    }
-    (dp4a, fp32)
-}
-
 /// Slice length for `dp4a` batching that avoids leaving a `< 16` tail slice.
 pub(super) fn next_dp4a_slice(rem: usize, m_cap: usize) -> usize {
     if rem <= m_cap {
