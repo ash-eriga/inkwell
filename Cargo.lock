@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "inkwell-cli"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "inkwell-core",
  "inkwell-cuda",
@@ -41,21 +41,21 @@ dependencies = [
 
 [[package]]
 name = "inkwell-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "inkwell-cuda"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "inkwell-core",
 ]
 
 [[package]]
 name = "inkwell-engine"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "inkwell-core",
  "inkwell-cuda",
@@ -69,14 +69,14 @@ dependencies = [
 
 [[package]]
 name = "inkwell-pager"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "inkwell-core",
 ]
 
 [[package]]
 name = "inkwell-sampler"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "inkwell-core",
  "rustc-hash",
@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "inkwell-st"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "half",
  "inkwell-core",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "inkwell-tokenizer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "inkwell-core",
  "rustc-hash",
